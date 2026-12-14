@@ -368,6 +368,49 @@ func TestLaneSampleOffTheBlockPath(t *testing.T) {
 	require.Equal(t, int32(1), slow.reads.Load(), "a read the store has not answered keeps every later one from reaching it")
 }
 
+// TestLaneSampleQueuedOnceMarkedMined: at lanes both routes that mark a block mined, the setMined
+// worker's run and quick validation's commit, queue its sample.
+func TestLaneSampleQueuedOnceMarkedMined(t *testing.T) {
+	cases := []struct {
+		name string
+		mark func(ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation)
+	}{
+		{name: "the setMined worker's run", mark: func(ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation) {
+			require.NoError(t, bv.setMinedAndSample(ctx, f.block.Hash(), false))
+		}},
+		{name: "quick validation's commit", mark: func(ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation) {
+			bv.commitMinedLaneRows(ctx, f.block, true, "test")
+		}},
+	}
+
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SAMPLE_QUEUED_"+string(rune('a'+i)))
+			withSubtreeFiles(t, f)
+			storeWithBitmaps(t, f)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			results := make(chan laneSampleResult, 1)
+			f.bv.laneSampleChecked = func(_ chainhash.Hash, res laneSampleResult) { results <- res }
+			f.bv.startLaneSampler(ctx)
+
+			c.mark(ctx, f, f.bv)
+			require.True(t, blockMined(t, f))
+
+			select {
+			case res := <-results:
+				require.Equal(t, laneSampleResult{state: lane.SampleRun, picked: 5, checked: 5}, res)
+			case <-time.After(10 * time.Second):
+				t.Fatal("no sample ran")
+			}
+		})
+	}
+}
+
 // TestLaneSampleOnlyAtLanes: at off and shadow no sampler starts and the setMined run queues
 // nothing, so the full shadow check stays the only one.
 func TestLaneSampleOnlyAtLanes(t *testing.T) {
