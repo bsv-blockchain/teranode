@@ -13,15 +13,17 @@ import (
 // The readers at lanes act on Placement: a row names its block, a floor names none, and anything the
 // index cannot judge is Unjudged, never "not mined".
 func TestPlacement(t *testing.T) {
-	r := lanetest.Install(t, lanetest.Options{})
+	opts := lanetest.Options{IDBase: 5_000}
+	r := lanetest.Install(t, opts)
+	rowID := opts.ID(lanetest.RowHeight)
 	anchor := lanetest.Anchor
 
 	mainIDs := make(map[uint32]bool)
 	for id := uint32(1); id <= lanetest.Tip; id++ {
-		mainIDs[id] = true
+		mainIDs[opts.ID(id)] = true
 	}
 
-	recentIDs := map[uint32]bool{lanetest.RowHeight: true, lanetest.Tip: true}
+	recentIDs := map[uint32]bool{rowID: true, opts.ID(lanetest.Tip): true}
 
 	// A block the index has not loaded: above the anchor (numbered past it) it may hide a taker; below
 	// it (genesis, ID 0) it is an ancestor of the anchor, which the floor holds.
@@ -39,8 +41,8 @@ func TestPlacement(t *testing.T) {
 		ids     map[uint32]bool
 		takenBy []uint32
 	}{
-		{"row", lanetest.RowPos, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight},
-			lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, mainIDs, []uint32{lanetest.RowHeight}},
+		{"row", lanetest.RowPos, lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight},
+			lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}, lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}, mainIDs, []uint32{rowID}},
 		{"floor", lanetest.FloorPos, lanereader.Placement{Mined: true, Settled: true, AnchorHeight: anchor},
 			lanereader.Placement{Mined: true, Settled: true, AnchorHeight: anchor}, lanereader.Placement{Mined: true, Settled: true, AnchorHeight: anchor}, mainIDs, nil},
 		{"not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{}, lanereader.Placement{}, mainIDs, nil},
@@ -48,8 +50,8 @@ func TestPlacement(t *testing.T) {
 		{"no position", 0, lanereader.Placement{Unjudged: lanereader.KindNoPosition}, lanereader.Placement{Unjudged: lanereader.KindNoPosition}, lanereader.Placement{Unjudged: lanereader.KindNoPosition}, mainIDs, nil},
 		{"ids without the anchor cannot read not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{Unjudged: lanereader.KindNotLoaded}, lanereader.Placement{}, recentIDs, nil},
 		{"ids with an unloaded block above the anchor cannot read not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{Unjudged: lanereader.KindNotLoaded}, lanereader.Placement{}, withUnloaded, nil},
-		{"ids with an unloaded block above the anchor still read a row", lanetest.RowPos, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight},
-			lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, withUnloaded, []uint32{lanetest.RowHeight}},
+		{"ids with an unloaded block above the anchor still read a row", lanetest.RowPos, lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight},
+			lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}, lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}, withUnloaded, []uint32{rowID}},
 		{"ids with an unloaded ancestor below the anchor read not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{}, lanereader.Placement{}, withGenesis, nil},
 	}
 
@@ -69,10 +71,10 @@ func TestPlacement(t *testing.T) {
 		})
 	}
 
-	places := r.PlaceAllOnChain(context.Background(), lanetest.Hash(lanetest.Tip), []uint64{lanetest.RowPos, lanetest.UnminedPos, lanetest.ForkPos})
-	require.Equal(t, []lanereader.Placement{{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, {}, {}}, places)
+	places := r.PlaceAllOnChain(context.Background(), lanetest.Hash(opts.ID(lanetest.Tip)), []uint64{lanetest.RowPos, lanetest.UnminedPos, lanetest.ForkPos})
+	require.Equal(t, []lanereader.Placement{{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}, {}, {}}, places)
 
-	require.Equal(t, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, r.PlaceOnMain(lane.CoinbasePosition(lanetest.RowHeight)))
+	require.Equal(t, lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}, r.PlaceOnMain(lane.CoinbasePosition(rowID)))
 }
 
 // A main-chain block whose rows are not in yet sets Rowless on a "not mined" answer; a nil reader is
