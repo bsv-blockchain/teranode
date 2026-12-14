@@ -112,8 +112,8 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 		}
 	}
 
-	// lanes stops the mined write that every other store still needs for its delete heights and
-	// its readers, so it runs on Aerospike only, and any other store is refused before it opens.
+	// lanes runs on Aerospike only, the one store this build's lanes checks are built and tested
+	// on, so any other store is refused before it opens.
 	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && storeURL.Scheme != "aerospike" {
 		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes runs on the Aerospike UTXO store only, not %q", storeURL.Scheme)
 	}
