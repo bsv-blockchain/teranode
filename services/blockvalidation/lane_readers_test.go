@@ -528,30 +528,40 @@ func TestShadowLaneDuplicatesGivesUpOnItsOwnDeadline(t *testing.T) {
 // today's unmined parent is. With no lane index the block is not judged: it is retried, neither
 // stored nor marked invalid.
 func TestBlockValidationJudgesParentsFromTheLaneRowsAtLanes(t *testing.T) {
-	cases := []struct {
-		name      string
-		migration settings.LaneMigration
-		parentPos uint64
-		noReader  bool
-		wantErr   error
-		// invalid is whether the verdict reads as an invalid block, as today's does for a parent
-		// with no mined block (the off row).
-		invalid bool
-	}{
-		{name: "a parent an earlier block took", migration: settings.LaneMigrationLanes, parentPos: lane.Pack(3, 1)},
-		{name: "a parent no block took", migration: settings.LaneMigrationLanes, parentPos: lane.Pack(3, 2), wantErr: errors.ErrBlockIncomplete, invalid: true},
-		{name: "off, an unmined parent, the control", migration: settings.LaneMigrationOff, parentPos: lane.Pack(3, 1), wantErr: errors.ErrBlockIncomplete, invalid: true},
-		{name: "no lane index", migration: settings.LaneMigrationLanes, parentPos: lane.Pack(3, 1), noReader: true, wantErr: errors.ErrServiceError},
-	}
+	lanes := settings.LaneMigrationLanes
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			judgesParentsAtLanes(t, c.migration, c.parentPos, c.noReader, c.wantErr, c.invalid)
-		})
+	for _, c := range []parentsAtLanesCase{
+		{name: "a parent an earlier block took", migration: lanes, parentPos: lane.Pack(3, 1)},
+		{name: "a parent no block took", migration: lanes, parentPos: lane.Pack(3, 2), wantErr: errors.ErrBlockIncomplete, invalid: true},
+		{name: "off, an unmined parent, the control", migration: settings.LaneMigrationOff, parentPos: lane.Pack(3, 1), wantErr: errors.ErrBlockIncomplete, invalid: true},
+		{name: "no lane index", migration: lanes, parentPos: lane.Pack(3, 1), noReader: true, wantErr: errors.ErrServiceError},
+		// The parent's block reached the index before its mined step stored its rows: the check
+		// reads them again and judges, or, while they are missing, waits.
+		{name: "the parent's block loaded before its rows", migration: lanes, parentPos: lane.Pack(3, 1), rowsAfterLoad: true},
+		{name: "the parent's block has no rows", migration: lanes, parentPos: lane.Pack(3, 2), noRows: true, wantErr: errors.ErrServiceError},
+		// Under optimistic mining the block is stored before its check: one not judged stays stored,
+		// not invalid and not mined, and is queued to be validated again.
+		{name: "optimistic, no lane index", migration: lanes, parentPos: lane.Pack(3, 1), noReader: true, optimistic: true},
+	} {
+		t.Run(c.name, func(t *testing.T) { judgesParentsAtLanes(t, c) })
 	}
 }
 
-func judgesParentsAtLanes(t *testing.T, migration settings.LaneMigration, parentPos uint64, noReader bool, wantErr error, invalid bool) {
+type parentsAtLanesCase struct {
+	name      string
+	migration settings.LaneMigration
+	parentPos uint64
+	noReader  bool
+	// rowsAfterLoad stores the parent block's rows after the index loaded it; noRows stores none.
+	rowsAfterLoad, noRows bool
+	optimistic            bool
+	wantErr               error
+	// invalid is whether the verdict reads as an invalid block, as today's does for a parent with
+	// no mined block (the off row).
+	invalid bool
+}
+
+func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	initPrometheusMetrics()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -559,6 +569,8 @@ func judgesParentsAtLanes(t *testing.T, migration settings.LaneMigration, parent
 
 	logger := ulogger.TestLogger{}
 	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.BlockValidation.OptimisticMining = c.optimistic
+	tSettings.BlockValidation.OptimisticMiningPeerBlocks = c.optimistic
 
 	blockChainStore, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
@@ -589,9 +601,21 @@ func judgesParentsAtLanes(t *testing.T, migration settings.LaneMigration, parent
 
 	rows, err := lane.BuildMapRows(3, lanePositions(1))
 	require.NoError(t, err)
-	require.NoError(t, blockChainStore.InsertLaneMapRows(ctx, uint32(parentID), rows)) //nolint:gosec // a test block ID
+
+	// finishParentsMinedStep stores the parent block's rows, unless it has none, and sets its mined_set.
+	finishParentsMinedStep := func() {
+		if !c.noRows {
+			require.NoError(t, blockChainStore.InsertLaneMapRows(ctx, uint32(parentID), rows)) //nolint:gosec // a test block ID
+		}
+
+		require.NoError(t, blockchainClient.SetBlockMinedSet(ctx, parentBlock.Hash(), 0))
+	}
+
 	require.NoError(t, blockchainClient.SetBlockMinedSet(ctx, tSettings.ChainCfgParams.GenesisHash, 0))
-	require.NoError(t, blockchainClient.SetBlockMinedSet(ctx, parentBlock.Hash(), 0))
+
+	if !c.rowsAfterLoad {
+		finishParentsMinedStep()
+	}
 
 	privateKey, err := bec.NewPrivateKey()
 	require.NoError(t, err)
@@ -605,7 +629,7 @@ func judgesParentsAtLanes(t *testing.T, migration settings.LaneMigration, parent
 	parentTx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, 0x64, 0x00, 0x00, 0x00, '/', 'P'})
 	require.NoError(t, parentTx.AddP2PKHOutputFromAddress(address.AddressString, 50*100000000))
 
-	_, _, err = realUtxoStore.SpendAndCreate(ctx, parentTx, 1, utxostore.WithLanePosition(parentPos), utxostore.WithCreateOnly())
+	_, _, err = realUtxoStore.SpendAndCreate(ctx, parentTx, 1, utxostore.WithLanePosition(c.parentPos), utxostore.WithCreateOnly())
 	require.NoError(t, err)
 
 	txT := bt.NewTx()
@@ -648,7 +672,7 @@ func judgesParentsAtLanes(t *testing.T, migration settings.LaneMigration, parent
 	subtreeValidationClient.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
 	lanes := *tSettings
-	lanes.UtxoStore.LaneMigration = migration
+	lanes.UtxoStore.LaneMigration = c.migration
 
 	counting := &minedWriteCountingStore{Store: realUtxoStore}
 
@@ -673,33 +697,63 @@ func judgesParentsAtLanes(t *testing.T, migration settings.LaneMigration, parent
 
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
-	if noReader {
+	if c.noReader {
 		lanereader.Start(ctx, nil, test.CreateBaseTestSettings(t), nil)
 	} else {
-		_, stop := startLaneReaderOn(t, tSettings, blockChainStore)
+		r, stop := startLaneReaderOn(t, tSettings, blockChainStore)
 		defer stop()
+
+		if c.rowsAfterLoad {
+			// The index holds the parent's block, with no rows yet, before its mined step finishes.
+			require.Eventually(t, func() bool {
+				state, _ := r.Snapshot().Block(uint32(parentID)) //nolint:gosec // a test block ID
+				return state == lane.BlockNoRows
+			}, 10*time.Second, 10*time.Millisecond)
+
+			finishParentsMinedStep()
+		}
 	}
 
 	err = bv.ValidateBlock(ctx, block, "test")
+
+	if c.optimistic {
+		require.NoError(t, err)
+
+		select {
+		case queued := <-bv.revalidateBlockChan:
+			require.Equal(t, block.Hash(), queued.block.Hash())
+		case <-time.After(10 * time.Second):
+			t.Fatal("the block was not queued to be validated again")
+		}
+
+		_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
+		require.NoError(t, metaErr)
+		require.False(t, meta.Invalid)
+		require.False(t, meta.MinedSet)
+		require.Zero(t, counting.writes.Load(), "no mined write")
+
+		return
+	}
+
 	require.Zero(t, counting.writes.Load(), "no mined write")
 
 	exists, existsErr := blockchainClient.GetBlockExists(ctx, block.Hash())
 	require.NoError(t, existsErr)
 
-	if wantErr == nil {
+	if c.wantErr == nil {
 		require.NoError(t, err)
 		require.True(t, exists)
 
 		return
 	}
 
-	require.ErrorIs(t, err, wantErr)
-	require.Equal(t, invalid, errors.Is(err, errors.ErrBlockInvalid), "an invalid block: %v", err)
+	require.ErrorIs(t, err, c.wantErr)
+	require.Equal(t, c.invalid, errors.Is(err, errors.ErrBlockInvalid), "an invalid block: %v", err)
 
 	// An invalid block is stored marked invalid, as today; a block not judged is not stored.
-	require.Equal(t, invalid, exists)
+	require.Equal(t, c.invalid, exists)
 
-	if invalid {
+	if c.invalid {
 		_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
 		require.NoError(t, metaErr)
 		require.True(t, meta.Invalid)

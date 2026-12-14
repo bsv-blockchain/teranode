@@ -153,8 +153,9 @@ func (j *ParentJudge) load() {
 
 // JudgeParent answers whether a block of the chain took the parent's lane position. Mined needs a
 // row of the chain or its floor. "Not mined" is given only when nothing the chain holds could hide
-// the position: not on a disconnected chain, nor for a position below everything the index saw of
-// its lane, nor while a block of the chain holds no rows. Any of those, a position not valid, and a
+// the position: not on a chain the floors do not hold on (a disconnected one, or one that joins the
+// main chain below the anchor), nor for a position below everything the index saw of its lane, nor
+// while a block of the chain holds no rows. Any of those, a position not valid, and a
 // spilled row not in memory, leave it unjudged. A coinbase outside the coinbase lane goes back to its
 // record (ByRecord): no mined step lists it.
 func (j *ParentJudge) JudgeParent(_ chainhash.Hash, pos uint64, coinbase bool) model.LaneParentVerdict {
@@ -179,7 +180,7 @@ func (j *ParentJudge) JudgeParent(_ chainhash.Hash, pos uint64, coinbase bool) m
 		return model.LaneParentVerdict{Unjudged: KindNotLoaded}
 	case a.Mined:
 		return model.LaneParentVerdict{Mined: true}
-	case j.view.Disconnected() || j.view.Snapshot().BeforeStart(pos):
+	case !j.view.FloorValid() || j.view.Snapshot().BeforeStart(pos):
 		return model.LaneParentVerdict{Unjudged: KindNotLoaded}
 	case j.rowless > 0:
 		return model.LaneParentVerdict{Unjudged: KindNoRows}

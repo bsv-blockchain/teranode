@@ -1210,6 +1210,57 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 	})
 }
 
+// The lanes checks for a block whose parent is below the anchor judge on the parent's own chain, so
+// a block run again after it was folded into the floors, b2, does not meet its own positions.
+func TestReaderAtLanesJudgesBelowTheAnchorOnTheParentsChain(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		b1 := c.mined(nil, takes(t, 2, 10))
+		b2 := c.mined(b1, takes(t, 2, 20))
+
+		tip := b2
+		for i := range 3 {
+			tip = c.mined(tip, takes(t, 2, uint64(30+i))) //nolint:gosec // a small test position
+		}
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		follow(t, r)
+		require.Greater(t, r.Snapshot().AnchorHeight(), b2.height, "b2 is folded into the floors")
+
+		h := chainhash.Hash{1}
+
+		// Above the anchor the floors answer: b2's position is taken, an unused one is not.
+		taken, unjudged, err := r.BlockRepeats(ctx, tip.hash, takes(t, 2, 20))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Equal(t, uint64(1), taken)
+
+		taken, unjudged, err = r.BlockRepeats(ctx, tip.hash, takes(t, 2, 99))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Zero(t, taken)
+		require.Equal(t, model.LaneParentVerdict{}, r.ParentJudge(ctx, tip.hash).JudgeParent(h, lane.Pack(2, 99), false))
+
+		// From b1, below the anchor, the reader loads b1's own chain: b2, run again there, does not
+		// meet its own folded positions, and b1's position is still taken.
+		taken, unjudged, err = r.BlockRepeats(ctx, b1.hash, takes(t, 2, 20))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Zero(t, taken, "b2's own positions are not a repeat on b1's chain")
+
+		taken, unjudged, err = r.BlockRepeats(ctx, b1.hash, takes(t, 2, 10))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Equal(t, uint64(1), taken)
+
+		judge := r.ParentJudge(ctx, b1.hash)
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(2, 10), false))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(2, 20), false), "b2 is not on b1's chain")
+	})
+}
+
 // A reorg past rows already folded into the floors rebuilds the index on the new chain.
 func TestReaderRebuildsOnAReorgPastTheAnchor(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {

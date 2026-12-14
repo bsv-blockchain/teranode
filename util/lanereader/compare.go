@@ -403,8 +403,8 @@ func (r *Reader) ShadowDuplicates(ctx context.Context, hash chainhash.Hash, bloc
 // a lane's floor (lane.ChainView.TakenByRows). It loads that chain as the parent check does
 // (lanesView). A count above 0 is a repeat whatever else the chain holds. A count of 0 is given only
 // when nothing could hide one; otherwise unjudged names why: the chain did not load (not_ready,
-// not_loaded), a spilled row was not in memory or the chain is disconnected (not_loaded), or a block
-// of it holds no rows (no_rows). Rows that are not well-formed ranges are an error.
+// not_loaded), a spilled row was not in memory or the floors do not hold on the chain (not_loaded),
+// or a block of it holds no rows (no_rows). Rows that are not well-formed ranges are an error.
 func (r *Reader) BlockRepeats(ctx context.Context, parent chainhash.Hash, rows []lane.MapRow) (taken uint64, unjudged string, err error) {
 	if r == nil {
 		return 0, KindNotReady, nil
@@ -424,7 +424,9 @@ func (r *Reader) BlockRepeats(ctx context.Context, parent chainhash.Hash, rows [
 		return 0, KindNotLoaded, nil
 	case byRow+byFloor > 0:
 		return byRow + byFloor, "", nil
-	case v.Disconnected():
+	case !v.FloorValid():
+		// The chain left the loaded blocks, or joins the main chain below the anchor: blocks whose
+		// rows were folded into the floors, which do not hold on it, may hold the earlier copy.
 		return 0, KindNotLoaded, nil
 	case rowless > 0:
 		return 0, KindNoRows, nil
