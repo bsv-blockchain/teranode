@@ -270,6 +270,8 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 				r.Tx.Skip, r.Tx.TxInpoints = true, nil
 				r.ParentLanePositions = []uint64{lane.Pack(2, 400)}
 			})
+			// Mid create-first, inside the cap: left out, as the unmined scan leaves it out.
+			creating := store.add(t, p, 14, lane.Pack(1, 45), false, func(r *utxo.LaneWindowRecord) { r.Creating = true })
 
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
@@ -286,7 +288,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 				require.True(t, pool.Exists(h), "%s is loaded", h)
 			}
 
-			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip} {
+			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip, creating} {
 				require.False(t, pool.Exists(h), "%s is not loaded", h)
 			}
 

@@ -57,6 +57,9 @@ type LaneWindowRecord struct {
 	Missing bool
 	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
 	NotMaster bool
+	// Creating is an Aerospike record still mid create-first: its input spends are not confirmed, so
+	// the unmined reload leaves it out until recovery finalizes it. Its parents are not read.
+	Creating bool
 
 	// Tx is the record as the unmined reload reads it, nil for a NotMaster or Missing record: its hash,
 	// fee and size, creation time, lock flag, unmined_since (utxoset's off_chain_since), block IDs and

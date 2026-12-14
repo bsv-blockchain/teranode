@@ -59,7 +59,7 @@ func (j laneWindowJudge) capped(pos uint64) bool {
 }
 
 // verdict judges a master record that has an identity row: one of the laneRec outcomes but
-// laneRecNotMaster, laneRecMissing, laneRecAfterReload and laneRecCappedParent.
+// laneRecNotMaster, laneRecMissing, laneRecCreating, laneRecAfterReload and laneRecCappedParent.
 func (j laneWindowJudge) verdict(rec *utxo.LaneWindowRecord) string {
 	switch {
 	case !lane.Valid(rec.LanePosition):
@@ -261,6 +261,9 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 			outcome = laneRecNotMaster
 		case rec.Missing || rec.Tx == nil:
 			outcome = laneRecMissing
+		case rec.Creating:
+			// mid create-first, so left out until recovery finalizes it, as the unmined scan does
+			outcome = laneRecCreating
 		default:
 			outcome = l.judge.verdict(rec)
 		}

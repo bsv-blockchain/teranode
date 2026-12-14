@@ -93,6 +93,9 @@ const (
 	laneRecMissing = "missing"
 	// laneRecNotMaster: an Aerospike pagination record.
 	laneRecNotMaster = "not_master"
+	// laneRecCreating: an Aerospike record mid create-first (LaneWindowRecord.Creating), which the
+	// unmined reload leaves out.
+	laneRecCreating = "creating"
 	// laneRecCoinbase: a coinbase no row takes, which the window never keeps: one stored before
 	// coinbases took the coinbase lane, with an ordinary leased position the mined step does not
 	// list, or one in the coinbase lane whose block's row is not loaded. A coinbase a row does take,
@@ -112,8 +115,8 @@ const (
 )
 
 var laneRecOutcomes = []string{laneRecKeep, laneRecMinedRow, laneRecMinedFloor, laneRecCapped, laneRecConflicting,
-	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCoinbase, laneRecNotLoaded, laneRecCappedParent,
-	laneRecNoParentPosition}
+	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCreating, laneRecCoinbase, laneRecNotLoaded,
+	laneRecCappedParent, laneRecNoParentPosition}
 
 // Sample kinds: how a sampled transaction compares between today's pool and the window's.
 const (
@@ -638,6 +641,8 @@ func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 		return laneRecNotMaster
 	case rec.Missing:
 		return laneRecMissing
+	case rec.Creating:
+		return laneRecCreating
 	case rec.CreatedAt > 0 && rec.CreatedAt >= j.t.started.UnixMilli():
 		return laneRecAfterReload
 	}

@@ -33,6 +33,7 @@ var laneWindowBins = []string{
 	fields.SizeInBytes.String(),
 	fields.CreatedAt.String(),
 	fields.Conflicting.String(),
+	fields.Creating.String(),
 	fields.Locked.String(),
 	fields.BlockIDs.String(),
 	fields.UnminedSince.String(),
@@ -284,6 +285,7 @@ func (s *Store) laneWindowRecord(ctx context.Context, bins as.BinMap, w utxo.Lan
 	}
 
 	rec.Conflicting, _ = bins[fields.Conflicting.String()].(bool)
+	rec.Creating, _ = bins[fields.Creating.String()].(bool)
 	rec.Coinbase, _ = bins[fields.IsCoinbase.String()].(bool)
 	external, _ := bins[fields.External.String()].(bool)
 
@@ -302,7 +304,7 @@ func (s *Store) laneWindowRecord(ctx context.Context, bins as.BinMap, w utxo.Lan
 
 // laneWindowTx is what the unmined reload reads from one master record, as the unmined scan builds it
 // (rawUnminedHandler.buildTx). Its parents are read only when w wants the record and it is neither a
-// conflict loser nor a coinbase; then a record whose parents cannot be read is a Skip record with
+// conflict loser, a record mid create-first nor a coinbase; then a record whose parents cannot be read is a Skip record with
 // w.SkipMissingExternal, and an error without it, as in the scan.
 func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bins as.BinMap, external bool, w utxo.LaneWindow) (*utxo.UnminedTransaction, error) {
 	unminedSince, _ := bins[fields.UnminedSince.String()].(int)
@@ -330,7 +332,7 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 		tx.Node.SizeInBytes, _ = toUint64(v)
 	}
 
-	if rec.Conflicting || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
+	if rec.Conflicting || rec.Creating || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
 		return tx, nil
 	}
 

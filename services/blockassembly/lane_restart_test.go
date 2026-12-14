@@ -191,9 +191,11 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 		store func(t *testing.T) laneTestStore
 		// readsOldParent: the store reads P, whose last-update time the spend moved.
 		readsOldParent bool
+		// creating: the store has the create-first creating state.
+		creating bool
 	}{
-		{"utxoset", newLaneUtxosetCopyStore, false},
-		{"aerospike", newLaneAerospikeStore, true},
+		{"utxoset", newLaneUtxosetCopyStore, false, false},
+		{"aerospike", newLaneAerospikeStore, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -229,6 +231,13 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			// Stored without its parent's lane position: no_parent_position.
 			_, _, err := store.SpendAndCreate(ctx, laneTestTx(t, 15), 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(1, 50)))
 			require.NoError(t, err)
+
+			if tc.creating {
+				// Mid create-first: creating, left out as the unmined scan leaves it out.
+				_, err = store.(*utxoaerospike.Store).Create(ctx, laneTestTx(t, 16), 1000, utxo.WithCreating(true),
+					utxo.WithLanePosition(lane.Pack(1, 55)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1_000_000)}))
+				require.NoError(t, err)
+			}
 			z := create(11, nil, 1000, lane.None) // no_position, and in today's pool
 
 			// The child spends P inside the window, which moves P's last-update time: Aerospike
@@ -293,7 +302,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				read++
 			}
 
-			require.Equal(t, map[string]uint64{
+			want := map[string]uint64{
 				laneRecKeep:             5,
 				laneRecMinedRow:         minedRow,
 				laneRecMinedFloor:       1,
@@ -302,7 +311,14 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				laneRecNoPosition:       1,
 				laneRecAfterReload:      1,
 				laneRecNoParentPosition: 1,
-			}, res.records)
+			}
+
+			if tc.creating {
+				want[laneRecCreating] = 1
+				read++
+			}
+
+			require.Equal(t, want, res.records)
 			require.Equal(t, read, res.stats.Records)
 
 			require.Equal(t, map[string]uint64{

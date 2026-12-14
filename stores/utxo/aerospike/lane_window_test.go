@@ -179,6 +179,10 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.GetExternalStore().Del(ctx, broken.TxIDChainHash()[:], fileformat.FileTypeTx))
 
+	creating := laneParent(t, 23, 2)
+	_, err = store.Create(ctx, creating, 101, utxo.WithLanePosition(lane.Pack(3, 4)), utxo.WithCreating(true))
+	require.NoError(t, err)
+
 	read := func(w utxo.LaneWindow) (map[chainhash.Hash]utxo.LaneWindowRecord, utxo.LaneWindowStats, error) {
 		got := map[chainhash.Hash]utxo.LaneWindowRecord{}
 
@@ -214,8 +218,14 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.True(t, b.Locked, "a skipped record keeps its lock state for the cap")
 	require.Equal(t, []uint64{lane.Pack(3, 1)}, got[*broken.TxIDChainHash()].ParentLanePositions, "and its parents' positions, so the reload can judge them")
 	require.Equal(t, lane.Pack(3, 3), b.LanePosition)
-	require.Equal(t, uint64(3), st.External)
-	require.Equal(t, uint64(2), st.ExternalRead, "the skipped record's parents are not read")
+
+	cr := got[*creating.TxIDChainHash()]
+	require.True(t, cr.Creating, "a record mid create-first says so")
+	require.Nil(t, cr.Tx.TxInpoints, "and its parents are not read")
+	require.False(t, got[*parent.TxIDChainHash()].Creating)
+
+	require.Equal(t, uint64(4), st.External)
+	require.Equal(t, uint64(2), st.ExternalRead, "the skipped and creating records' parents are not read")
 
 	// Only the parent is wanted: neither other file is fetched, so the missing one fails nothing.
 	got, st, err = read(utxo.LaneWindow{From: from, Wants: func(pos uint64) bool { return pos == lane.Pack(3, 1) }})
