@@ -379,7 +379,7 @@ func openSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, er
 // returns its segment and how many blocks it numbers in. NumberStream refuses a continued manifest
 // the frozen source no longer gives. The set of placed transactions is built afresh under work on
 // every run, a continued one included.
-func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, seenCacheMiB int) (lane.ConversionSegment, int, error) {
+func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, seenCacheMiB int) (seg lane.ConversionSegment, blocks int, err error) {
 	m, err := openSegmentManifest(path, h)
 	if err != nil {
 		return lane.ConversionSegment{}, 0, err
@@ -392,9 +392,14 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 		return lane.ConversionSegment{}, 0, err
 	}
 
-	defer func() { _ = seen.Close() }()
+	// A set that cannot close or be removed is reported, as the numbering index is.
+	defer func() {
+		if closeErr := seen.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 
-	seg, err := index.Number(ctx, m, chain, seen)
+	seg, err = index.Number(ctx, m, chain, seen)
 
 	return seg, len(m.Blocks()), err
 }

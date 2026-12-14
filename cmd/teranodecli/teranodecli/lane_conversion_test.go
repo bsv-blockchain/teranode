@@ -779,6 +779,28 @@ func TestRunLaneConversionReportsAWorkDirectoryLeftBehind(t *testing.T) {
 	}, laneConversionOptions{dryRun: true, workDir: parent})
 	require.NoError(t, err, out)
 	require.Contains(t, out, "could not remove the work directory "+filepath.Join(parent, laneConversionCommand+"-"))
+
+	// A set of placed transactions that cannot be removed fails the count that built it.
+	restoreSeen := openLaneConversionSeen
+	t.Cleanup(func() { openLaneConversionSeen = restoreSeen })
+
+	var work string
+
+	openLaneConversionSeen = func(dir string, mib int) (*backfill.DiskSeen, error) {
+		s, err := restoreSeen(dir, mib)
+		work = filepath.Dir(dir)
+		require.NoError(t, os.Chmod(work, 0o500))
+
+		return s, err
+	}
+	t.Cleanup(func() {
+		if work != "" {
+			_ = os.Chmod(work, 0o700)
+		}
+	})
+
+	out, err = c.runWith(c.chain, c.numberingScan(nil), laneConversionOptions{manifest: filepath.Join(c.dir, "seen-left"), countOnly: true})
+	require.ErrorContains(t, err, "could not remove the scratch database "+filepath.Join(work, "seen"), out)
 }
 
 // A lease hand-out in the coinbase or the conversion lane, which the lease service never grants,
