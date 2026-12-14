@@ -306,6 +306,9 @@ func TestGetBlockIDsMapByLanes(t *testing.T) {
 	}{
 		{name: "lanes", migration: lanesettings.LaneMigrationLanes, tips: append([]*model.ChainTip{activeTip, forkTip}, skipped...),
 			want: map[uint32][]chainhash.Hash{100: {listedAndRow}, lanetest.RowHeight: {listedAndRow}, lanetest.ForkBlock: {forkOnly}}},
+		// Two chains whose rows name the same block list it once.
+		{name: "lanes, the same block named twice", migration: lanesettings.LaneMigrationLanes, tips: []*model.ChainTip{activeTip, activeTip},
+			want: map[uint32][]chainhash.Hash{100: {listedAndRow}, lanetest.RowHeight: {listedAndRow}, lanetest.ForkBlock: {forkOnly}}},
 		{name: "lanes, a fork tip the index cannot load", migration: lanesettings.LaneMigrationLanes, tips: []*model.ChainTip{unloadedTip}, wantErr: true},
 		{name: "lanes, a best block the index cannot load", migration: lanesettings.LaneMigrationLanes, tips: []*model.ChainTip{unloadedActive}, wantErr: true},
 		{name: "shadow", migration: lanesettings.LaneMigrationShadow, want: map[uint32][]chainhash.Hash{100: {listedAndRow}}},

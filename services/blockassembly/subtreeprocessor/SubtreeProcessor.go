@@ -11116,6 +11116,29 @@ func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[
 		return errors.NewServiceError("error getting chain tips", err)
 	}
 
+	// listed holds, per block a row names, the losers its slice already lists, built on first use, so
+	// adding a loser costs one map lookup rather than a scan of the slice.
+	listed := map[uint32]map[chainhash.Hash]struct{}{}
+	isNew := func(blockID uint32, tx chainhash.Hash) bool {
+		set, ok := listed[blockID]
+		if !ok {
+			set = make(map[chainhash.Hash]struct{}, len(blockIdsMap[blockID])+1)
+			for _, h := range blockIdsMap[blockID] {
+				set[h] = struct{}{}
+			}
+
+			listed[blockID] = set
+		}
+
+		if _, ok = set[tx]; ok {
+			return false
+		}
+
+		set[tx] = struct{}{}
+
+		return true
+	}
+
 	for _, tip := range tips {
 		if (tip.Status != "active" && tip.Status != "valid-fork") || tip.Height <= snap.AnchorHeight() {
 			continue
@@ -11132,7 +11155,7 @@ func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[
 				return errors.NewServiceError("the lane index cannot say whether fork %s mined conflicting tx %s (%s)", tip.Hash, losers[i].String(), p.Unjudged)
 			case p.Mined && p.BlockID == 0 && tip.Status != "active" && !reader.PlaceOnMain(positions[i]).Mined:
 				return errors.NewServiceError("fork %s settled conflicting tx %s below its floor, where no block is named", tip.Hash, losers[i].String())
-			case p.Mined && p.BlockID != 0 && !slices.Contains(blockIdsMap[p.BlockID], losers[i]):
+			case p.Mined && p.BlockID != 0 && isNew(p.BlockID, losers[i]):
 				blockIdsMap[p.BlockID] = append(blockIdsMap[p.BlockID], losers[i])
 			}
 		}
