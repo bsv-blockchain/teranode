@@ -56,13 +56,14 @@ type AncestryGuard struct {
 }
 
 // LaneAncestryJudge answers, at utxostore_laneMigration lanes, whether the chain ending at (and
-// including) the block blockHash mined the lane position pos. The mined write has stopped there, so a
-// record mined since the switch lists no block. An error means the lane index cannot say, and the
-// conflict resolution is retried, as on a failed ancestry lookup.
-type LaneAncestryJudge func(ctx context.Context, pos uint64, blockHash *chainhash.Hash) (bool, error)
+// including) the block blockHash mined each lane position of positions, in one look at that chain.
+// The mined write has stopped there, so a record mined since the switch lists no block, or only a
+// block from before it. An error means the lane index cannot say for some position, and the conflict
+// resolution is retried, as on a failed ancestry lookup.
+type LaneAncestryJudge func(ctx context.Context, positions []uint64, blockHash *chainhash.Hash) ([]bool, error)
 
-// WithLanes makes the guard also judge, at lanes, each loser whose record lists no block by its own
-// lane position on the applying block's chain.
+// WithLanes makes the guard also judge, at lanes, each loser its block list does not refuse by its
+// own lane position on the applying block's chain.
 func (g AncestryGuard) WithLanes(judge LaneAncestryJudge) AncestryGuard {
 	g.lanes = judge
 	return g
@@ -163,8 +164,67 @@ func WithConfirmedLoserHandler(onConfirmedLoser func(loser chainhash.Hash)) Proc
 // orphaned makes the guard return false, so the demotion proceeds. That is the
 // safe direction — the guard can miss, but it cannot invent a refusal and stall
 // a legitimate reorg.
+//
+// At utxostore_laneMigration lanes (AncestryGuard.WithLanes) a loser mined since the switch lists no
+// block, or only one from before it, so each loser its list does not refuse is then judged by its own
+// lane position on the applying block's chain, all in one look at that chain.
 func filterAncestryConfirmedLosers(ctx context.Context, s Store, losers []chainhash.Hash, winners map[chainhash.Hash]struct{},
 	blockHash chainhash.Hash, guard AncestryGuard) (kept []chainhash.Hash, refused []chainhash.Hash, err error) {
+	positions := make(map[chainhash.Hash]uint64)
+
+	if kept, refused, err = filterAncestryByBlockIDs(ctx, s, losers, winners, blockHash, guard, positions); err != nil || guard.lanes == nil || len(positions) == 0 {
+		return kept, refused, err
+	}
+
+	var (
+		asked  []chainhash.Hash
+		packed []uint64
+	)
+
+	for _, h := range kept {
+		if pos, ok := positions[h]; ok {
+			asked = append(asked, h)
+			packed = append(packed, pos)
+		}
+	}
+
+	if len(asked) == 0 {
+		return kept, refused, nil
+	}
+
+	onChain, err := guard.lanes(ctx, packed, &blockHash)
+	if err != nil {
+		return nil, nil, errors.NewProcessingError("[filterAncestryConfirmedLosers] failed to check the lane rows of the block's chain for losing txs", err)
+	}
+
+	byLanes := make(map[chainhash.Hash]bool)
+
+	for i, h := range asked {
+		if onChain[i] {
+			byLanes[h] = true
+			refused = append(refused, h)
+		}
+	}
+
+	if len(byLanes) == 0 {
+		return kept, refused, nil
+	}
+
+	stillKept := make([]chainhash.Hash, 0, len(kept))
+
+	for _, h := range kept {
+		if !byLanes[h] {
+			stillKept = append(stillKept, h)
+		}
+	}
+
+	return stillKept, refused, nil
+}
+
+// filterAncestryByBlockIDs is filterAncestryConfirmedLosers by the losers' block lists alone. It
+// records into positions the lane position of every non-winner loser whose record it read.
+func filterAncestryByBlockIDs(ctx context.Context, s Store, losers []chainhash.Hash, winners map[chainhash.Hash]struct{},
+	blockHash chainhash.Hash, guard AncestryGuard, positions map[chainhash.Hash]uint64) (kept []chainhash.Hash, refused []chainhash.Hash, err error) {
 	if len(losers) == 0 {
 		return losers, nil, nil
 	}
@@ -227,28 +287,12 @@ func filterAncestryConfirmedLosers(ctx context.Context, s Store, losers []chainh
 		// double spend. The trailer outlives the records it names, so refusing
 		// here would make a node reject a block its peers accept purely because
 		// it pruned earlier.
-		if u.Err != nil || u.Data == nil {
-			kept = append(kept, u.Hash)
-			continue
+		if u.Err == nil && u.Data != nil {
+			positions[u.Hash] = u.Data.LanePosition
 		}
 
-		// At lanes a loser mined since the switch lists no block: its own lane position on the
-		// applying block's chain answers.
-		if len(u.Data.BlockIDs) == 0 {
-			onAncestry := false
-
-			if guard.lanes != nil {
-				if onAncestry, err = guard.lanes(ctx, u.Data.LanePosition, &blockHash); err != nil {
-					return nil, nil, errors.NewProcessingError("[filterAncestryConfirmedLosers][%s] failed to check the lane rows of the block's chain for a losing tx", u.Hash.String(), err)
-				}
-			}
-
-			if onAncestry {
-				refused = append(refused, u.Hash)
-			} else {
-				kept = append(kept, u.Hash)
-			}
-
+		if u.Err != nil || u.Data == nil || len(u.Data.BlockIDs) == 0 {
+			kept = append(kept, u.Hash)
 			continue
 		}
 
@@ -266,7 +310,7 @@ func filterAncestryConfirmedLosers(ctx context.Context, s Store, losers []chainh
 	}
 
 	if len(unionBlockIDs) == 0 {
-		return kept, refused, nil
+		return kept, nil, nil
 	}
 
 	// The single question that settles the common case.
@@ -280,7 +324,7 @@ func filterAncestryConfirmedLosers(ctx context.Context, s Store, losers []chainh
 			kept = append(kept, u.Hash)
 		}
 
-		return kept, refused, nil
+		return kept, nil, nil
 	}
 
 	// The block is invalid. Identify which transactions are responsible so the

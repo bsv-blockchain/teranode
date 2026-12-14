@@ -28,6 +28,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -844,6 +845,68 @@ func Test_checkCounterConflictingOnCurrentChainBatch_notFoundDropped(t *testing.
 		err := s.checkCachedSubtreesAgainstCandidateChain(ctx, block, cachedSubtrees)
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 	})
+}
+
+// At utxostore_laneMigration lanes a counter-conflicting member mined since the switch lists no block:
+// its own lane position on the rows of the candidate chain's block IDs answers, and a position the
+// index cannot judge is that member's error, never "not mined".
+func Test_firstMinedOnChain_byLanes(t *testing.T) {
+	ctx := context.Background()
+	lanetest.Install(t, lanetest.Options{})
+
+	store := newSQLUtxoStore(t, ctx, test.CreateBaseTestSettings(t))
+
+	chainIDs := make(map[uint32]bool)
+	for id := uint32(1); id <= lanetest.Tip; id++ {
+		chainIDs[id] = true
+	}
+
+	member := func(seed uint32, pos uint64) chainhash.Hash {
+		tx := buildTx(t, []outpoint{{tx: parentTx1, vout: 0}}, 1, seed)
+		_, _, err := store.SpendAndCreate(ctx, tx, 122, utxo.WithCreateOnly(), utxo.WithLanePosition(pos))
+		require.NoError(t, err)
+
+		return *tx.TxIDChainHash()
+	}
+
+	row, floor, unmined, unloaded := member(8101, lanetest.RowPos), member(8102, lanetest.FloorPos), member(8103, lanetest.UnminedPos), member(8104, lanetest.UnloadedPos)
+
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		members   []chainhash.Hash
+		blockIDs  map[uint32]bool
+		mined     *chainhash.Hash
+		wantErr   bool
+	}{
+		{"lanes, a row took it", settings.LaneMigrationLanes, []chainhash.Hash{row, unmined}, chainIDs, &row, false},
+		{"lanes, the floor took it", settings.LaneMigrationLanes, []chainhash.Hash{floor}, chainIDs, &floor, false},
+		{"lanes, not mined", settings.LaneMigrationLanes, []chainhash.Hash{unmined}, chainIDs, nil, false},
+		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{unloaded}, chainIDs, nil, true},
+		{"lanes, a mined member wins over an unjudged one", settings.LaneMigrationLanes, []chainhash.Hash{row, unloaded}, chainIDs, &row, true},
+		{"lanes, no candidate chain is not mined", settings.LaneMigrationLanes, []chainhash.Hash{row}, map[uint32]bool{}, nil, false},
+		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, []chainhash.Hash{row}, chainIDs, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = tc.migration
+			s := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
+
+			members := make(map[chainhash.Hash]struct{})
+			for _, h := range tc.members {
+				members[h] = struct{}{}
+			}
+
+			mined, err := s.firstMinedOnChain(ctx, members, tc.blockIDs, failOnMissingRecords)
+			require.Equal(t, tc.mined, mined)
+
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 // Decision for records missing further out than a transaction and its parents:

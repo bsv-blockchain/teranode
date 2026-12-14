@@ -67,6 +67,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
@@ -4761,5 +4762,82 @@ func TestEnsureMTPLoaded_ComputesMediansFromTheWalkedChain(t *testing.T) {
 
 	for h := uint32(12); h <= 40; h++ {
 		require.Equal(t, medianBelow(h, timeAt), v.mtpStore[h], "height %d", h)
+	}
+}
+
+// At utxostore_laneMigration lanes a parent's height and a locked record's mined state come from its
+// own lane position on the main chain's rows. A floor answer stands in the anchor height only past
+// Genesis, and a position the index cannot judge is never read as unconfirmed.
+func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{})
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	v := &Validator{settings: tSettings}
+
+	preGenesis := test.CreateBaseTestSettings(t)
+	params := *preGenesis.ChainCfgParams
+	params.GenesisActivationHeight = lanetest.Anchor + 1
+	preGenesis.ChainCfgParams = &params
+	vPreGenesis := &Validator{settings: preGenesis}
+
+	parent := chainhash.Hash{1}
+	mined := func(pos uint64, height uint32) utxostore.ParentOutput {
+		return utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: height, LanePosition: pos}
+	}
+	unmined := func(pos uint64) utxostore.ParentOutput {
+		return utxostore.ParentOutput{Status: utxostore.ParentOutputNotMined, LanePosition: pos}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		v       *Validator
+		answer  utxostore.ParentOutput
+		want    uint32
+		wantErr bool
+	}{
+		{"a row gives its block's height", v, unmined(lanetest.RowPos), lanetest.RowHeight, false},
+		{"a stale record height loses to the row", v, mined(lanetest.RowPos, 7), lanetest.RowHeight, false},
+		{"a floor keeps the record's height", v, mined(lanetest.FloorPos, lanetest.FloorHeight), lanetest.FloorHeight, false},
+		{"a floor with no recorded height stands in the anchor", v, unmined(lanetest.FloorPos), lanetest.Anchor, false},
+		{"a floor with no recorded height before Genesis is an error", vPreGenesis, unmined(lanetest.FloorPos), 0, true},
+		{"not mined is the unconfirmed sentinel", v, mined(lanetest.UnminedPos, 7), unconfirmedParentHeight, false},
+		{"a fork block's position is unconfirmed on main", v, unmined(lanetest.ForkPos), unconfirmedParentHeight, false},
+		{"a position the index cannot judge is an error", v, unmined(lanetest.UnloadedPos), 0, true},
+		{"a coinbase outside the coinbase lane keeps its record", v, utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, 9, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.v.laneParentHeight("tx", parent, tc.answer)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	off := &Validator{settings: test.CreateBaseTestSettings(t)}
+
+	for _, tc := range []struct {
+		name   string
+		v      *Validator
+		record *meta.Data
+		want   bool
+	}{
+		{"off: locked with no block is unmined", off, &meta.Data{Locked: true, LanePosition: lanetest.RowPos}, true},
+		{"off: locked with a block is mined", off, &meta.Data{Locked: true, BlockIDs: []uint32{1}}, false},
+		{"lanes: locked, a row took it", v, &meta.Data{Locked: true, LanePosition: lanetest.RowPos}, false},
+		{"lanes: locked, the floor took it", v, &meta.Data{Locked: true, LanePosition: lanetest.FloorPos}, false},
+		{"lanes: locked, a stale list, not mined", v, &meta.Data{Locked: true, BlockIDs: []uint32{1}, LanePosition: lanetest.UnminedPos}, true},
+		{"lanes: locked, the index cannot judge it, counts unmined", v, &meta.Data{Locked: true, LanePosition: lanetest.UnloadedPos}, true},
+		{"lanes: not locked", v, &meta.Data{LanePosition: lanetest.UnminedPos}, false},
+		{"lanes: conflicting", v, &meta.Data{Locked: true, Conflicting: true, LanePosition: lanetest.UnminedPos}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.v.lockedUnmined(context.Background(), &parent, tc.record))
+		})
 	}
 }

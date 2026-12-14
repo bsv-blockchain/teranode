@@ -33,10 +33,6 @@ func (repo *Repository) GetTxMetaPlaced(ctx context.Context, hash *chainhash.Has
 	p := lanereader.Current().PlaceOnMain(withLane.LanePosition)
 
 	switch {
-	case p.Unjudged == lanereader.KindNoPosition:
-		// A record with no lane position was never given one, so no block took it: not mined, as the
-		// record says.
-		return md, false, nil
 	case p.Unjudged != "":
 		return nil, false, errors.NewServiceUnavailableError("the lane index cannot say whether %s is mined (%s)", hash.String(), p.Unjudged)
 	case !p.Mined:

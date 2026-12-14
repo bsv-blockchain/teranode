@@ -19,16 +19,23 @@ type CurrentChainGuard struct {
 	lanes   LaneChainJudge
 }
 
-// LaneChainJudge answers, at utxostore_laneMigration lanes, whether the current chain mined the lane
-// position pos, and in which block: 0 for a settled block below the lane floor, which names none. The
-// mined write has stopped there, so a record mined since the switch lists no block, and its own lane
-// position is the only record of where it was mined. An error means the lane index cannot say; the
-// guard then fails as on a failed chain lookup.
-type LaneChainJudge func(ctx context.Context, pos uint64) (blockID uint32, mined bool, err error)
+// LaneChainJudge answers, at utxostore_laneMigration lanes, whether the current chain mined each lane
+// position of positions, and in which block (LanePlace), in one look at the chain. The mined write has
+// stopped there, so a record mined since the switch lists no block, or only a block from before the
+// switch, and its own lane position is the only record of where it was mined since. An error means
+// the lane index cannot say for some position; the guard then fails as on a failed chain lookup.
+type LaneChainJudge func(ctx context.Context, positions []uint64) ([]LanePlace, error)
+
+// LanePlace is one position's answer from a LaneChainJudge: Mined when a block of the chain took
+// it, in BlockID, which is 0 for a settled block below the lane floor, which names none.
+type LanePlace struct {
+	BlockID uint32
+	Mined   bool
+}
 
 // WithLanes makes the guard also judge each transaction by its own lane position, at lanes: a
-// transaction is confirmed when its block list names a current-chain block or judge says the current
-// chain mined its position.
+// transaction is confirmed when its block list names a current-chain block or, failing that, judge
+// says the current chain mined its position.
 func (g CurrentChainGuard) WithLanes(judge LaneChainJudge) CurrentChainGuard {
 	g.lanes = judge
 	return g
@@ -59,9 +66,55 @@ func (g CurrentChainGuard) confirmed(ctx context.Context, blockIDs []uint32, pos
 		return false, nil
 	}
 
-	_, mined, err := g.lanes(ctx, pos)
+	places, err := g.lanes(ctx, []uint64{pos})
+	if err != nil {
+		return false, err
+	}
 
-	return mined, err
+	return places[0].Mined, nil
+}
+
+// laneConfirmed returns, at lanes, the records of unresolved, other than those in already and those
+// exempt reports, whose own lane position the current chain mined, in one look at the chain. A
+// record that could not be read is left to the caller. exempt may be nil.
+func (g CurrentChainGuard) laneConfirmed(ctx context.Context, unresolved []*UnresolvedMetaData, already map[chainhash.Hash]bool,
+	exempt func(hash chainhash.Hash, place LanePlace) bool) ([]chainhash.Hash, error) {
+	if g.lanes == nil {
+		return nil, nil
+	}
+
+	var (
+		asked     []chainhash.Hash
+		positions []uint64
+	)
+
+	for _, u := range unresolved {
+		if u.Err != nil || u.Data == nil || already[u.Hash] {
+			continue
+		}
+
+		asked = append(asked, u.Hash)
+		positions = append(positions, u.Data.LanePosition)
+	}
+
+	if len(asked) == 0 {
+		return nil, nil
+	}
+
+	places, err := g.lanes(ctx, positions)
+	if err != nil {
+		return nil, err
+	}
+
+	var confirmed []chainhash.Hash
+
+	for i, place := range places {
+		if place.Mined && (exempt == nil || !exempt(asked[i], place)) {
+			confirmed = append(confirmed, asked[i])
+		}
+	}
+
+	return confirmed, nil
 }
 
 func NewCurrentChainGuard(check func(context.Context, []uint32) (bool, error)) CurrentChainGuard {
@@ -157,25 +210,30 @@ func (g CurrentChainGuard) confirmedLosers(ctx context.Context, s Store, losers 
 		return nil, errors.NewProcessingError("[confirmedLosers] failed to read losing tx block ids", err)
 	}
 
-	// At lanes a loser mined since the switch lists no block: its own lane position answers.
-	var confirmed []chainhash.Hash
-
-	if g.lanes != nil {
-		for _, u := range unresolved {
-			if u.Err != nil || u.Data == nil || len(u.Data.BlockIDs) > 0 {
-				continue
-			}
-
-			_, minedOnChain, err := g.lanes(ctx, u.Data.LanePosition)
-			if err != nil {
-				return nil, errors.NewProcessingError("[confirmedLosers][%s] failed to check the current chain's lane rows for a losing tx", u.Hash.String(), err)
-			}
-
-			if minedOnChain {
-				confirmed = append(confirmed, u.Hash)
-			}
-		}
+	confirmed, err := g.listConfirmedLosers(ctx, unresolved)
+	if err != nil {
+		return nil, err
 	}
+
+	// At lanes a loser mined since the switch lists no block, or only one from before it: its own
+	// lane position answers for every loser its list does not confirm.
+	already := make(map[chainhash.Hash]bool, len(confirmed))
+	for _, h := range confirmed {
+		already[h] = true
+	}
+
+	byLanes, err := g.laneConfirmed(ctx, unresolved, already, nil)
+	if err != nil {
+		return nil, errors.NewProcessingError("[confirmedLosers] failed to check the current chain's lane rows for losing txs", err)
+	}
+
+	return append(confirmed, byLanes...), nil
+}
+
+// listConfirmedLosers is confirmedLosers by the losers' block lists alone. A read error other than a
+// missing record is returned.
+func (g CurrentChainGuard) listConfirmedLosers(ctx context.Context, unresolved []*UnresolvedMetaData) ([]chainhash.Hash, error) {
+	var confirmed []chainhash.Hash
 
 	mined := make([]*UnresolvedMetaData, 0, len(unresolved))
 	seen := make(map[uint32]struct{}, len(unresolved))
@@ -292,28 +350,22 @@ func (s *chainProtectedConflictStore) checkUnconfirmed(ctx context.Context, hash
 	return nil
 }
 
-// checkUnconfirmedByLanes refuses, at lanes, a transaction whose block list is empty and whose own
-// lane position the current chain mined, as checkUnconfirmed refuses one whose list names a
-// current-chain block. A winner mined in the forward operation's own block is exempt there too; a
-// settled block below the lane floor names no block, so it is never that one.
+// checkUnconfirmedByLanes refuses, at lanes, a transaction whose own lane position the current chain
+// mined, as checkUnconfirmed refuses one whose block list names a current-chain block: since the
+// switch the list names no new block. A winner mined in the forward operation's own block is exempt
+// there too; a settled block below the lane floor names no block, so it is never that one.
 func (s *chainProtectedConflictStore) checkUnconfirmedByLanes(ctx context.Context, unresolved []*UnresolvedMetaData) error {
-	if s.guard.lanes == nil {
-		return nil
+	confirmed, err := s.guard.laneConfirmed(ctx, unresolved, nil, func(hash chainhash.Hash, place LanePlace) bool {
+		_, isWinner := s.winners[hash]
+
+		return isWinner && place.BlockID != 0 && place.BlockID == s.ownBlockID
+	})
+	if err != nil {
+		return errors.NewProcessingError("cannot authorize conflict undo: current-chain lane lookup failed", err)
 	}
 
-	for _, item := range unresolved {
-		if item.Err != nil || item.Data == nil || len(item.Data.BlockIDs) > 0 {
-			continue
-		}
-
-		blockID, mined, err := s.guard.lanes(ctx, item.Data.LanePosition)
-		if err != nil {
-			return errors.NewProcessingError("cannot authorize conflict undo: current-chain lane lookup failed for %s", item.Hash.String(), err)
-		}
-
-		if _, isWinner := s.winners[item.Hash]; mined && !(isWinner && blockID != 0 && blockID == s.ownBlockID) {
-			return errors.NewProcessingError("refusing conflict undo: transaction %s is confirmed on the current chain", item.Hash.String())
-		}
+	if len(confirmed) > 0 {
+		return errors.NewProcessingError("refusing conflict undo: transaction %s is confirmed on the current chain", confirmed[0].String())
 	}
 
 	return nil

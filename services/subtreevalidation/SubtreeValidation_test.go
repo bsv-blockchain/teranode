@@ -30,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/legacy/testdata"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -39,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka" //nolint:gci
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	teranodetestutil "github.com/bsv-blockchain/teranode/util/testutil"
 	"github.com/jarcoal/httpmock"
@@ -1857,11 +1859,12 @@ func (l *warnCaptureLogger) warned() []string {
 // minedValidator accepts every transaction and reports it mined in blockIDs.
 type minedValidator struct {
 	validator.Interface
-	blockIDs []uint32
+	blockIDs     []uint32
+	lanePosition uint64
 }
 
 func (v minedValidator) ValidateWithOptions(context.Context, *bt.Tx, uint32, *validator.Options) (*meta.Data, error) {
-	return &meta.Data{BlockIDs: v.blockIDs}, nil
+	return &meta.Data{BlockIDs: v.blockIDs, LanePosition: v.lanePosition}, nil
 }
 
 // TestBlessMissing_AlreadyMinedNamesNoStoreID: a transaction already mined on this
@@ -1884,6 +1887,57 @@ func TestBlessMissing_AlreadyMinedNamesNoStoreID(t *testing.T) {
 	require.NotContains(t, err.Error(), "77123")
 
 	require.Contains(t, fmt.Sprint(logger.warned()), "77123", "the id is still recorded")
+}
+
+// At utxostore_laneMigration lanes the record lists no block it was mined in since the switch: its
+// own lane position on the rows of the chain's block IDs answers, and a position the index cannot
+// judge is retried, never blessed as not mined.
+func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{})
+
+	chainIDs := func(skip uint32) map[uint32]bool {
+		ids := make(map[uint32]bool)
+		for id := uint32(1); id <= lanetest.Tip; id++ {
+			ids[id] = id != skip
+		}
+
+		return ids
+	}
+
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		position  uint64
+		blockIDs  map[uint32]bool
+		want      error
+	}{
+		{"lanes, a row of the chain took it", settings.LaneMigrationLanes, lanetest.RowPos, chainIDs(0), errors.ErrTxInvalid},
+		{"lanes, the floor took it", settings.LaneMigrationLanes, lanetest.FloorPos, chainIDs(0), errors.ErrTxInvalid},
+		{"lanes, its block is not on this chain", settings.LaneMigrationLanes, lanetest.RowPos, chainIDs(lanetest.RowHeight), nil},
+		{"lanes, only a fork block took it", settings.LaneMigrationLanes, lanetest.ForkPos, chainIDs(0), nil},
+		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, chainIDs(0), nil},
+		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, chainIDs(0), errors.ErrProcessing},
+		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, lanetest.RowPos, chainIDs(0), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, txs, _ := newUnlockFailureServer(t, false, alwaysFail)
+			server.settings.UtxoStore.LaneMigration = tc.migration
+			server.validatorClient = minedValidator{Interface: server.validatorClient, lanePosition: tc.position}
+
+			_, _, err := server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, tc.blockIDs, validator.ProcessOptions())
+			if tc.want == nil {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, tc.want)
+
+			if tc.want == errors.ErrProcessing {
+				require.NotErrorIs(t, err, errors.ErrTxInvalid)
+			}
+		})
+	}
 }
 
 // metaRefusingStore fails every .subtreeMeta write and passes everything else through.

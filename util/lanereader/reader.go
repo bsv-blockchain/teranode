@@ -354,28 +354,14 @@ func (r *Reader) PlaceOnIDs(ids map[uint32]bool, pos uint64) Placement {
 // loading that chain first as block validation's checks do (lanesView). It waits for the load, up
 // to prepareTimeout; Rowless is set when a block of that chain is held without rows.
 func (r *Reader) PlaceOnChain(ctx context.Context, hash chainhash.Hash, pos uint64) Placement {
-	if r == nil {
-		return Placement{Unjudged: KindNotReady}
-	}
-
-	v, noView, rowless := r.lanesView(ctx, hash)
-	if v == nil {
-		return Placement{Unjudged: noView}
-	}
-
-	p := r.place(v, pos)
-	p.Rowless = !p.Mined && p.Unjudged == "" && rowless > 0
-
-	return p
+	return r.PlaceAllOnChain(ctx, hash, []uint64{pos})[0]
 }
 
-// place answers pos on v. "Not mined" is given only where nothing the index holds could hide the
-// position: not on a chain the floors do not hold on, nor below everything the index saw of the
-// position's lane. Those, an invalid position and a spilled row not in memory leave it unjudged.
 // BlocksTaking returns every block in the index, on the main chain or off it, whose row takes the
 // packed lane position pos. unjudged names why the index cannot list them all: not ready, no
-// position, a spilled row not read, or a loaded block that has no rows yet. A settled block below a
-// floor keeps no row, so it is never listed.
+// position, or a spilled row not read. A settled block below a floor keeps no row, and a block whose
+// mined step has not inserted its rows yet has none, so neither is listed, as a record's block list
+// does not list a block before its mined write lands.
 func (r *Reader) BlocksTaking(pos uint64) (ids []uint32, unjudged string) {
 	if r == nil {
 		return nil, KindNotReady
@@ -391,17 +377,45 @@ func (r *Reader) BlocksTaking(pos uint64) (ids []uint32, unjudged string) {
 	}
 
 	ids, judged := s.Takers(pos)
-
-	switch {
-	case !judged:
+	if !judged {
 		return nil, KindNotLoaded
-	case s.LoadedWithoutRows() > 0:
-		return nil, KindNoRows
 	}
 
 	return ids, ""
 }
 
+// PlaceAllOnChain is PlaceOnChain for each position of positions, on one load of the chain ending at
+// the stored block hash.
+func (r *Reader) PlaceAllOnChain(ctx context.Context, hash chainhash.Hash, positions []uint64) []Placement {
+	places := make([]Placement, len(positions))
+
+	if r == nil {
+		for i := range places {
+			places[i] = Placement{Unjudged: KindNotReady}
+		}
+
+		return places
+	}
+
+	v, noView, rowless := r.lanesView(ctx, hash)
+
+	for i, pos := range positions {
+		if v == nil {
+			places[i] = Placement{Unjudged: noView}
+
+			continue
+		}
+
+		places[i] = r.place(v, pos)
+		places[i].Rowless = !places[i].Mined && places[i].Unjudged == "" && rowless > 0
+	}
+
+	return places
+}
+
+// place answers pos on v. "Not mined" is given only where nothing the index holds could hide the
+// position: not on a chain the floors do not hold on, nor below everything the index saw of the
+// position's lane. Those, an invalid position and a spilled row not in memory leave it unjudged.
 func (r *Reader) place(v *lane.ChainView, pos uint64) Placement {
 	if r == nil || v == nil {
 		return Placement{Unjudged: KindNotReady}

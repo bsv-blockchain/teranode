@@ -526,7 +526,7 @@ func (u *Server) firstMinedOnChain(ctx context.Context, members map[chainhash.Ha
 
 			minedOnChain := false
 
-			if u.stopsMinedWrites() {
+			if u.stopsMinedWrites() && len(blockIds) > 0 {
 				// At lanes the member's own lane position on the rows of blockIds answers.
 				var err error
 				if _, minedOnChain, err = u.laneMinedIn(ctx, &member, memberMeta, blockIds); err != nil {

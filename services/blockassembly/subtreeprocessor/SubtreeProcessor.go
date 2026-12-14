@@ -11497,57 +11497,67 @@ func (stp *SubtreeProcessor) keepsLanePositions() bool {
 }
 
 // AncestryGuard builds conflict resolution's ancestry guard. At utxostore_laneMigration lanes, where
-// the mined write has stopped, it also judges a loser whose record lists no block by its own lane
-// position on the applying block's chain (laneOnChain).
+// the mined write has stopped, it also judges each loser its block list does not refuse by its own
+// lane position on the applying block's chain (lanesOnChain).
 func AncestryGuard(client blockchain.ClientI, tSettings *settings.Settings) utxostore.AncestryGuard {
 	guard := utxostore.NewAncestryGuard(client.CheckBlockIsAncestorOfBlock)
 	if tSettings == nil || !tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return guard
 	}
 
-	return guard.WithLanes(func(ctx context.Context, pos uint64, blockHash *chainhash.Hash) (bool, error) {
-		_, mined, err := laneOnChain(ctx, *blockHash, pos)
+	return guard.WithLanes(func(ctx context.Context, positions []uint64, blockHash *chainhash.Hash) ([]bool, error) {
+		places, err := lanesOnChain(ctx, *blockHash, positions)
+		if err != nil {
+			return nil, err
+		}
 
-		return mined, err
+		mined := make([]bool, len(places))
+		for i, place := range places {
+			mined[i] = place.Mined
+		}
+
+		return mined, nil
 	})
 }
 
-// laneOnChain answers whether the chain ending at block hash mined lane position pos, and in which
-// block (0 for a settled block below the lane floor), from the process's lane index, loading that
-// chain first. A position the index cannot judge, and a "not mined" while a block of the chain is
-// held without rows, are errors: a guard that read either as unconfirmed could demote a mined
-// transaction.
-func laneOnChain(ctx context.Context, hash chainhash.Hash, pos uint64) (uint32, bool, error) {
-	p := lanereader.Current().PlaceOnChain(ctx, hash, pos)
+// lanesOnChain answers whether the chain ending at block hash mined each lane position of positions,
+// and in which block (0 for a settled block below the lane floor), from the process's lane index,
+// loading that chain once. A position the index cannot judge is an error: a guard that read it as
+// unconfirmed could demote a mined transaction. A block of the chain whose mined step has not
+// inserted its rows yet reads not mined, as a record's block list does not name it before its mined
+// write lands.
+func lanesOnChain(ctx context.Context, hash chainhash.Hash, positions []uint64) ([]utxostore.LanePlace, error) {
+	places := make([]utxostore.LanePlace, len(positions))
 
-	switch {
-	case p.Unjudged != "":
-		return 0, false, errors.NewServiceError("the lane index cannot say whether the chain of block %s mined lane position %d (%s)", hash.String(), pos, p.Unjudged)
-	case p.Rowless:
-		return 0, false, errors.NewServiceError("a block of the chain of block %s has no lane rows yet, and may have mined lane position %d", hash.String(), pos)
+	for i, p := range lanereader.Current().PlaceAllOnChain(ctx, hash, positions) {
+		if p.Unjudged != "" {
+			return nil, errors.NewServiceError("the lane index cannot say whether the chain of block %s mined lane position %d (%s)", hash.String(), positions[i], p.Unjudged)
+		}
+
+		places[i] = utxostore.LanePlace{BlockID: p.BlockID, Mined: p.Mined}
 	}
 
-	return p.BlockID, p.Mined, nil
+	return places, nil
 }
 
 // CurrentChainGuard builds the guard that protects transactions confirmed on the current chain
 // during conflict recovery. It resolves block IDs so a forward rollback accepts the winners' own
 // block. A header without meta resolves to an error, so the rollback takes no exemption from it. At
-// utxostore_laneMigration lanes it also judges a transaction whose record lists no block by its own
-// lane position on the best chain's rows.
+// utxostore_laneMigration lanes it also judges each transaction its block list does not confirm by
+// its own lane position on the best chain's rows.
 func CurrentChainGuard(client blockchain.ClientI, tSettings *settings.Settings) utxostore.CurrentChainGuard {
 	guard := currentChainGuard(client)
 	if tSettings == nil || !tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return guard
 	}
 
-	return guard.WithLanes(func(ctx context.Context, pos uint64) (uint32, bool, error) {
+	return guard.WithLanes(func(ctx context.Context, positions []uint64) ([]utxostore.LanePlace, error) {
 		best, _, err := client.GetBestBlockHeader(ctx)
 		if err != nil {
-			return 0, false, err
+			return nil, err
 		}
 
-		return laneOnChain(ctx, *best.Hash(), pos)
+		return lanesOnChain(ctx, *best.Hash(), positions)
 	})
 }
 

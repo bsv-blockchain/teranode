@@ -2485,12 +2485,16 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 }
 
 // graceOnCurrentChain reports whether the grace's record is mined on the current chain: by its block
-// list, or byLanes by its own lane position on the main chain's rows. A position the lane index
-// cannot judge, or a main-chain block still without rows that may hold it, is an error, so the grace
-// is retried rather than denied.
+// list, or failing that, byLanes, by its own lane position on the main chain's rows. A position the
+// lane index cannot judge is an error, so the grace is retried rather than denied. A main-chain block
+// whose mined step has not inserted its rows yet reads not mined, as its block is not in the list
+// before its mined write lands.
 func (v *Validator) graceOnCurrentChain(ctx context.Context, hash *chainhash.Hash, record *meta.Data, minedBlockIDs []uint32, byLanes bool) (bool, error) {
-	if !byLanes {
-		return v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+	if len(minedBlockIDs) > 0 || !byLanes {
+		onChain, err := v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+		if err != nil || onChain || !byLanes {
+			return onChain, err
+		}
 	}
 
 	p, err := v.lanePlacement(ctx, hash, record)
@@ -2500,8 +2504,6 @@ func (v *Validator) graceOnCurrentChain(ctx context.Context, hash *chainhash.Has
 		return false, err
 	case p.Unjudged != "":
 		return false, errors.NewServiceUnavailableError("the lane index cannot say whether %s is mined (%s)", hash, p.Unjudged)
-	case p.Rowless:
-		return false, errors.NewServiceUnavailableError("a main-chain block whose rows are not in yet may hold %s", hash)
 	}
 
 	return p.Mined, nil

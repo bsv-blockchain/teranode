@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -272,6 +273,60 @@ func TestGetBlockIDsMap(t *testing.T) {
 
 	// Verify mock expectations
 	mockUtxoStore.AssertExpectations(t)
+}
+
+// At utxostore_laneMigration lanes a loser mined since the switch lists no block: the blocks whose rows
+// took its own lane position, on any chain, join those its record lists. A settled block below the
+// floor keeps no row, so it is not listed; at shadow only the record's list counts.
+func TestGetBlockIDsMapByLanes(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{})
+
+	listedAndRow, forkOnly, belowFloor := chainhash.HashH([]byte("listed")), chainhash.HashH([]byte("fork")), chainhash.HashH([]byte("floor"))
+	records := map[chainhash.Hash]*meta.Data{
+		listedAndRow: {BlockIDs: []uint32{100}, LanePosition: lanetest.RowPos},
+		forkOnly:     {LanePosition: lanetest.ForkPos},
+		belowFloor:   {LanePosition: lanetest.FloorPos},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		migration lanesettings.LaneMigration
+		want      map[uint32][]chainhash.Hash
+	}{
+		{"lanes", lanesettings.LaneMigrationLanes, map[uint32][]chainhash.Hash{100: {listedAndRow}, lanetest.RowHeight: {listedAndRow}, lanetest.ForkBlock: {forkOnly}}},
+		{"shadow", lanesettings.LaneMigrationShadow, map[uint32][]chainhash.Hash{100: {listedAndRow}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = tc.migration
+
+			read := []fields.FieldName{fields.BlockIDs}
+			if tc.migration == lanesettings.LaneMigrationLanes {
+				read = append(read, fields.LanePosition)
+			}
+
+			mockUtxoStore := new(utxo.MockUtxostore)
+			losers := txmap.NewSplitSwissMap(3)
+
+			for h, record := range records {
+				_ = losers.Put(h, 1)
+
+				mockUtxoStore.On("Get", mock.Anything, &h, read).Return(record, nil)
+			}
+
+			stp := &SubtreeProcessor{settings: tSettings, utxoStore: mockUtxoStore}
+
+			got, err := stp.getBLockIDsMap(t.Context(), losers)
+			require.NoError(t, err)
+			require.Len(t, got, len(tc.want))
+
+			for id, hashes := range tc.want {
+				require.ElementsMatch(t, hashes, got[id], "block %d", id)
+			}
+
+			mockUtxoStore.AssertExpectations(t)
+		})
+	}
 }
 
 func TestGetSubtreeAndConflictingTransactionsMap(t *testing.T) {

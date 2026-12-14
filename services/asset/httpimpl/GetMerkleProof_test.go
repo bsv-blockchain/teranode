@@ -709,6 +709,16 @@ func TestMerkleProofAdapter(t *testing.T) {
 		// this test focused on the data-conversion logic).
 		adapter := newMerkleProofAdapter(ctx, mockRepo, nil)
 
+		// At utxostore_laneMigration lanes a transaction mined in a settled block below the lane floor
+		// names no block, so there is no merkle proof to build.
+		settledHash := chainhash.Hash{0xee}
+		mockRepo.On("GetTxMetaPlaced", ctx, &settledHash).Return(&meta.Data{}, true, nil)
+
+		lanesAdapter := newMerkleProofAdapter(ctx, mockRepo, nil)
+		lanesAdapter.byLanes = true
+		_, err := lanesAdapter.GetTxMeta(&settledHash)
+		require.ErrorIs(t, err, errors.ErrNotFound)
+
 		// Test GetTxMeta conversion
 		txMetaSimple, err := adapter.GetTxMeta(txHash)
 		assert.NoError(t, err)
