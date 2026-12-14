@@ -319,8 +319,11 @@ func (c *Conn) maxBufferedPayload(cmd string) uint64 {
 	switch cmd {
 	case wire.CmdProtoconf:
 		return legacyMaxPayload
-	case wire.CmdTx, wire.CmdExtendedTx:
+	case wire.CmdTx:
 		return MaxTxPayloadConsensus
+	case wire.CmdExtendedTx:
+		// The protocol does not handle exttx. Keep its unsupported body small.
+		return uint64(wire.DefaultMaxRecvPayloadLength)
 	case wire.CmdGetBlockTxn:
 		return c.MaxBlockPayload()/minRealisticTxBytes*shortTxIDBytes + wire.MessageHeaderSize
 	case wire.CmdCmpctBlock:
@@ -365,7 +368,7 @@ func (c *Conn) readBuffered(hdr wireHeader) (wire.Message, error) {
 	// honest peer (protocol.cpp:72-73), and neither can this node: a
 	// transaction it would never ingest is read off the socket and dropped.
 	// An exttx payload also carries its parent outputs, so its length does not
-	// measure the transaction and only the consensus limit applies to it.
+	// measure the transaction. Unsupported large exttx frames were rejected above.
 	if hdr.command == wire.CmdTx && hdr.length > c.maxTxPayload() {
 		c.debugf("[svp2p] skipping a %d byte %s from %s: above the %d byte transaction limit", hdr.length, hdr.command, c.RemoteAddr(), c.maxTxPayload())
 

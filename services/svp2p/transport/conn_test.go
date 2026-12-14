@@ -142,6 +142,7 @@ func TestReadLoopRefusesAnOversizedBufferedHeader(t *testing.T) {
 		{name: "an unknown command above the advertised receive limit", command: "bogus", length: wire.DefaultMaxRecvPayloadLength + 1},
 		{name: "a protoconf above the legacy limit", command: wire.CmdProtoconf, length: 1<<20 + 1},
 		{name: "a tx above the consensus transaction size", command: wire.CmdTx, length: 1_000_000_001},
+		{name: "an unsupported exttx above the advertised receive limit", command: wire.CmdExtendedTx, length: 1_000_000_000},
 		{name: "a getblocktxn above its share of the block limit", command: wire.CmdGetBlockTxn, length: 1<<20/215*6 + wire.MessageHeaderSize + 1},
 		{name: "a cmpctblock above the block limit", command: wire.CmdCmpctBlock, length: 1<<20 + 1},
 	}
