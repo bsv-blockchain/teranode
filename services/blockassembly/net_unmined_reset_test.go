@@ -31,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -538,6 +539,23 @@ func (p *deferringProcessor) TakeDeferredMarkOffs() []chainhash.Hash {
 	p.deferred = nil
 
 	return d
+}
+
+// A reorg hands block assembly the transactions its subtree processor could not judge against the lane rows.
+func TestHandleReorg_TakesTheDeferredMarkOffs(t *testing.T) {
+	items, b2, mockStp := deepReorgFixture(t)
+	ba := items.blockAssembler
+	ba.settings.GlobalBlockHeightRetention = 1000
+
+	mockStp.On("Reorg", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	txs := hashesNamed("hr0")
+	ba.subtreeProcessor = &deferringProcessor{Interface: mockStp, deferred: txs}
+
+	_ = ba.handleReorg(t.Context(), b2, 2)
+
+	mockStp.AssertCalled(t, "Reorg", mock.Anything, mock.Anything, mock.Anything)
+	require.Contains(t, ba.skippedForkRecheck, txs[0])
 }
 
 // A reorg's transactions the lane index could not judge go onto the recheck, once each.
