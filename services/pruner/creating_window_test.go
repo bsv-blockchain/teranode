@@ -541,10 +541,12 @@ func TestCreatingBandStartReadsAMissingKeyOverGRPC(t *testing.T) {
 	require.False(t, isNoStateEntry(errors.UnwrapGRPC(errors.WrapGRPC(errors.NewServiceError("connection refused")))))
 }
 
-// The band's slice is its range over the cycle, rounded up, and never more than 18 heights.
+// The band's slice is its range over the cycle, rounded up, never more than 18 heights, and never past
+// the cycle's top.
 func TestCreatingBandSlice(t *testing.T) {
 	for _, tc := range []struct {
 		below      uint32
+		next       uint32
 		cycle      uint32
 		maxHeights uint32
 		want       [2]uint32
@@ -555,12 +557,13 @@ func TestCreatingBandSlice(t *testing.T) {
 		{below: 100_000, want: [2]uint32{1_000, 1_018}},
 		{below: 1_100, cycle: math.MaxUint32, want: [2]uint32{1_000, 1_001}},
 		{below: 100_000, maxHeights: 1, want: [2]uint32{1_000, 1_001}},
+		{below: 100_000, next: 99_990, want: [2]uint32{99_990, 100_000}},
 	} {
 		w := newWindowStore(t)
 		s := newWindowServer(t, w)
 		s.settings.Pruner.CreatingTxSweepBandCycleBlocks = tc.cycle
 		s.settings.Pruner.CreatingTxSweepBandMaxHeights = tc.maxHeights
-		s.creatingWin.bandStart, s.creatingWin.bandNext, s.creatingWin.bandEnd, s.creatingWin.bandFloorRead = 1_000, 1_000, tc.below, true
+		s.creatingWin.bandStart, s.creatingWin.bandNext, s.creatingWin.bandEnd, s.creatingWin.bandFloorRead = 1_000, max(tc.next, 1_000), tc.below, true
 
 		s.readCreatingBand(t.Context(), 0, tc.below)
 		require.Equal(t, [][2]uint32{tc.want}, w.ranges, "below %d", tc.below)
