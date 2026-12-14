@@ -66,11 +66,13 @@ type retiredForkSet struct {
 }
 
 // retiredBuildWait is how long a reorg waits for the builders of discarded sets to end. A cancelled
-// builder stops at the next context check: between reads, while sending to an inserter, between queued
-// insert batches, before its freeze, and between the partitions of the freeze. Its remaining work is
-// at most one subtree read, one bucket insert, or one partition's layout. One stuck in a store read
-// that ignores its context is not waited for past this: the reorg declines the fast path and runs the
-// slow path, which costs seconds on a large block, so five seconds is the most a stuck builder adds.
+// builder checks its context in its store reads (on a store that honours it), while sending to an
+// inserter, between queued insert batches, before its freeze, and between the partitions of the freeze.
+// The work between those checks still finishes on each of its concurrent workers: a subtree's decode,
+// a bucket insert, a partition's layout. On a store that ignores the context, a builder already reading
+// subtrees can still read and decode each one it has not reached. A builder still running after this is not waited for past it: the
+// reorg declines the fast path and runs the slow path, which costs seconds on a large block, so five
+// seconds is the most a stuck builder adds.
 // That slow path then runs beside the stuck builder with no memory gate, while the builder still holds
 // its partial set. A variable so a test can shorten it.
 var retiredBuildWait = 5 * time.Second
