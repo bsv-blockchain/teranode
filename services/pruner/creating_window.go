@@ -316,9 +316,9 @@ func (s *Server) readListed(ctx context.Context, blockHeight uint32, chunk []tur
 }
 
 // readCreatingBand reads the band's slice below the window's lower edge below, and moves the band on.
-// Each cycle starts with one pass that reads every height below the band's start instead: that range
-// holds only records from before lanes, those a reorg window found there, and those of blocks validated
-// below the start, so it stays small.
+// When a cycle starts, it first reads the heights below both the band's start and below, if there are
+// any: that range holds only records from before lanes, those a reorg window found there, and those of
+// blocks validated below the start, so it stays small.
 func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32) []utxo.CreatingTx {
 	w := &s.creatingWin
 
