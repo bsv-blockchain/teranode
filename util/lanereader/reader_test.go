@@ -2672,3 +2672,54 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 		})
 	}
 }
+
+// JudgeTaken answers only what the index can tell: a position below what it holds, or a negative
+// lookup while a main-chain block has no rows, is not judged.
+func TestJudgeTaken(t *testing.T) {
+	index := func(t *testing.T, pending bool) *lane.IndexSnapshot {
+		t.Helper()
+
+		idx := lane.NewIndex(lane.DefaultSettleDepth)
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 100, Height: 100, Hash: benchBlockHash(100), Parent: benchBlockHash(99), TxCount: 1}, takes(t, 1, 5, 6)))
+
+		tip := benchBlockHash(100)
+		if pending {
+			tip = benchBlockHash(101)
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 101, Height: 101, Hash: tip, Parent: benchBlockHash(100), TxCount: 5, RowsPending: true}, nil))
+		}
+
+		require.NoError(t, idx.SetTip(tip))
+
+		return idx.Snapshot()
+	}
+
+	for _, tc := range []struct {
+		name          string
+		pending, none bool
+		pos           uint64
+		taken, judged bool
+	}{
+		{"a row takes it", false, false, lane.Pack(1, 5), true, true},
+		{"no row takes it", false, false, lane.Pack(1, 9), false, true},
+		{"below what the index holds", false, false, lane.Pack(1, 3), false, false},
+		{"a main-chain block has no rows yet", true, false, lane.Pack(1, 9), false, false},
+		{"an invalid position", false, false, 0, false, false},
+		{"no snapshot", false, true, lane.Pack(1, 5), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				snap *lane.IndexSnapshot
+				view *lane.ChainView
+			)
+
+			if !tc.none {
+				snap = index(t, tc.pending)
+				view = snap.Main()
+			}
+
+			taken, judged := JudgeTaken(snap, view, tc.pos)
+			require.Equal(t, tc.taken, taken)
+			require.Equal(t, tc.judged, judged)
+		})
+	}
+}

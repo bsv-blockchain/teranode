@@ -349,6 +349,9 @@ func TestCheckMarkNotOnLongestChain_AtLanesJudgesByLaneRows(t *testing.T) {
 	result, err := stp.checkMarkNotOnLongestChain(ctx, invalidBlock, []chainhash.Hash{taken, notTaken, unjudged, noPosition})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []chainhash.Hash{notTaken, noPosition}, result)
+
+	require.Equal(t, []chainhash.Hash{unjudged}, stp.TakeDeferredMarkOffs(), "the one the index cannot judge is kept for block assembly's recheck")
+	require.Empty(t, stp.TakeDeferredMarkOffs())
 }
 
 // TestCheckMarkNotOnLongestChain_TxNotFound verifies the error path when a candidate tx is

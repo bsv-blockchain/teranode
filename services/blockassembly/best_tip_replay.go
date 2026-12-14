@@ -621,12 +621,31 @@ func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) error {
 	// Cleared first, so a hash the check could not judge, which it adds back, stays owed.
 	b.skippedForkRecheck = nil
 
-	if _, err := b.remarkOnBestChain(ctx, hashes); err != nil {
+	// At utxostore_laneMigration lanes a hash may be owed because the lane index could not judge it
+	// before its mark off, so the recheck finishes that mark off once the index judges it off the best
+	// chain, and marks it as on the chain if a row of it took the hash.
+	check := b.remarkOnBestChain
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		check = b.markOffLongestChain
+	}
+
+	if _, err := check(ctx, hashes); err != nil {
 		b.addSkippedForkRecheck(hashes)
 		return errors.NewProcessingError("[recheckSkippedForkMarks] error checking %d transactions written off the longest chain", len(hashes), err)
 	}
 
 	return nil
+}
+
+// takeDeferredMarkOffs moves onto skippedForkRecheck the transactions the subtree processor's reorg
+// left unmarked because the lane index could not judge them, so the recheck marks each off once the
+// index judges it off the best chain.
+func (b *BlockAssembler) takeDeferredMarkOffs() {
+	if d, ok := b.subtreeProcessor.(interface{ TakeDeferredMarkOffs() []chainhash.Hash }); ok {
+		if hashes := d.TakeDeferredMarkOffs(); len(hashes) > 0 {
+			b.addSkippedForkRecheck(hashes)
+		}
+	}
 }
 
 // addSkippedForkRecheck adds transactions to skippedForkRecheck, each once however often a

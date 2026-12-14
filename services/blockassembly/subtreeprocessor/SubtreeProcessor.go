@@ -731,6 +731,11 @@ type SubtreeProcessor struct {
 	// the ordinary startup path, not a fault. Without this the signal reports
 	// every restart as an unbounded-growth incident.
 	consumerStarted atomic.Bool
+
+	// deferredMarkOff holds the transactions a reorg left unmarked because the lane index could not
+	// judge them, until block assembly takes them for its recheck (TakeDeferredMarkOffs).
+	deferredMarkOffMu sync.Mutex
+	deferredMarkOff   []chainhash.Hash
 }
 
 type State uint32
@@ -7145,7 +7150,7 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 	var (
 		laneSnap *lane.IndexSnapshot
 		laneView *lane.ChainView
-		unjudged int
+		unjudged []chainhash.Hash
 	)
 
 	readFields := []fields.FieldName{fields.BlockIDs}
@@ -7202,7 +7207,7 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		if atLanes && lane.Valid(txMeta.LanePosition) {
 			taken, judged := lanereader.JudgeTaken(laneSnap, laneView, txMeta.LanePosition)
 			if !judged {
-				unjudged++
+				unjudged = append(unjudged, hash)
 			}
 
 			if taken || !judged {
@@ -7238,11 +7243,27 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		}
 	}
 
-	if unjudged > 0 {
-		stp.logger.Warnf("[reorgBlocks] the lane index cannot judge %d transactions of invalid block %s against the chain, so they are not marked off it", unjudged, invalidBlock.String())
+	if len(unjudged) > 0 {
+		stp.logger.Warnf("[reorgBlocks] the lane index cannot judge %d transactions of invalid block %s against the chain, so they are left for block assembly's recheck", len(unjudged), invalidBlock.String())
+
+		stp.deferredMarkOffMu.Lock()
+		stp.deferredMarkOff = append(stp.deferredMarkOff, unjudged...)
+		stp.deferredMarkOffMu.Unlock()
 	}
 
 	return checkMarkNotOnLongestChain, nil
+}
+
+// TakeDeferredMarkOffs returns, and forgets, the transactions a reorg did not mark off the longest
+// chain because the lane index could not judge them, for block assembly's recheck.
+func (stp *SubtreeProcessor) TakeDeferredMarkOffs() []chainhash.Hash {
+	stp.deferredMarkOffMu.Lock()
+	defer stp.deferredMarkOffMu.Unlock()
+
+	hashes := stp.deferredMarkOff
+	stp.deferredMarkOff = nil
+
+	return hashes
 }
 
 // setTxCountFromSubtrees recalculates the total transaction count

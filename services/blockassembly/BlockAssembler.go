@@ -3647,6 +3647,8 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		reorgFailed = true
 	}
 
+	b.takeDeferredMarkOffs()
+
 	if reset {
 		// we have an invalid block in the reorg or reorg failed, we need to reset the block assembly and load the unmined transactions again
 		b.logger.Warnf("[BlockAssembler] reorg contains invalid block, resetting block assembly, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocks), len(moveForwardBlocks))

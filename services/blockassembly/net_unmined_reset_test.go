@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobopts "github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -432,6 +433,19 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 
 	require.NoError(t, ba.recheckSkippedForkMarks(t.Context()))
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "a recheck the index still cannot judge keeps it owed")
+
+	// The index now holds lane 1 from position 1, and no row takes 3: the recheck finishes the mark off.
+	rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
+	require.NoError(t, err)
+
+	idx = lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*best.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	require.NoError(t, ba.recheckSkippedForkMarks(t.Context()))
+	require.Equal(t, []chainhash.Hash{txs[0], txs[2]}, store.marked(), "the recheck marks it off once the index judges it off the best chain")
+	require.Empty(t, ba.skippedForkRecheck)
 }
 
 // At utxostore_laneMigration lanes a reset's mark off removes a creating record's markOwed stamp and
@@ -511,6 +525,33 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
 	require.True(t, stuckAfter.Creating)
 	require.Equal(t, stuckBefore.UnminedSince, stuckAfter.UnminedSince, "no unminedSince written on the creating record")
 	require.Zero(t, read(mined).UnminedSince, "no unminedSince written on the mined record")
+}
+
+// deferringProcessor is a subtree processor whose reorg left transactions for the recheck.
+type deferringProcessor struct {
+	subtreeprocessor.Interface
+	deferred []chainhash.Hash
+}
+
+func (p *deferringProcessor) TakeDeferredMarkOffs() []chainhash.Hash {
+	d := p.deferred
+	p.deferred = nil
+
+	return d
+}
+
+// A reorg's transactions the lane index could not judge go onto the recheck, once each.
+func TestTakeDeferredMarkOffs_MovesThemOntoTheRecheck(t *testing.T) {
+	items := setupBlockAssemblyTest(t)
+	ba := items.blockAssembler
+
+	txs := hashesNamed("d0", "d1")
+	ba.subtreeProcessor = &deferringProcessor{Interface: ba.subtreeProcessor, deferred: txs}
+
+	ba.takeDeferredMarkOffs()
+	ba.takeDeferredMarkOffs()
+
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}, txs[1]: {}}, ba.skippedForkRecheck)
 }
 
 func TestMarkNetUnminedMoveBackTxs_AFailedCheckAgainstTheBestChainFailsTheReset(t *testing.T) {
