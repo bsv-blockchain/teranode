@@ -415,6 +415,14 @@ func (r *Reader) BlockRepeats(ctx context.Context, parent chainhash.Hash, rows [
 		return 0, noView, nil
 	}
 
+	return repeatsOn(v, rows, rowless)
+}
+
+// repeatsOn is BlockRepeats on chain v, of which rowless blocks hold no rows. A position below
+// everything the index saw of its lane is not refused, unlike the parent check: a build starts from
+// genesis, or from floors of every lane with a row at or below its anchor, so no block of the chain
+// took it.
+func repeatsOn(v *lane.ChainView, rows []lane.MapRow, rowless int) (taken uint64, unjudged string, err error) {
 	byRow, byFloor, judged, err := v.TakenByRows(rows)
 
 	switch {

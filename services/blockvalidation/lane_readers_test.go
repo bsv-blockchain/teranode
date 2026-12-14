@@ -523,10 +523,8 @@ func TestShadowLaneDuplicatesGivesUpOnItsOwnDeadline(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-// At lanes block validation's parent check answers from the lane rows of the block's chain. A parent
-// an earlier block's row took passes, with no mined write, and a parent no block took is refused as
-// today's unmined parent is. With no lane index the block is not judged: it is retried, neither
-// stored nor marked invalid.
+// At lanes the parent check answers from the lane rows of the block's chain, with no mined write: an
+// unmined parent is refused as today, and a parent the index cannot place is retried, never passed.
 func TestBlockValidationJudgesParentsFromTheLaneRowsAtLanes(t *testing.T) {
 	lanes := settings.LaneMigrationLanes
 

@@ -1447,6 +1447,12 @@ func TestReaderCountsMissesOnADisconnectedForkNotLoaded(t *testing.T) {
 		requireCounted(t, ReaderBlockDuplicate, KindAgree, lane.ViaFloor, func() {
 			r.compareDuplicates(v, KindNotReady, f5.hash, f5.id, true)
 		})
+
+		// The lanes duplicate check gives no "not taken" on the disconnected view.
+		taken, unjudged, err := repeatsOn(s, takes(t, 2, 99), 0)
+		require.NoError(t, err)
+		require.Zero(t, taken)
+		require.Equal(t, KindNotLoaded, unjudged)
 	})
 }
 
@@ -1903,6 +1909,18 @@ func TestReaderStartsFromTheStoredFloors(t *testing.T) {
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: late.id, Height: late.height}, v.Lookup(lane.Pack(7, 600)), "mined late below the floor")
 		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 1_101)))
 		require.False(t, r.Snapshot().BeforeStart(lane.Pack(7, 1)))
+
+		// On the view, the lanes duplicate check finds a repeat below the floor, and judges a position
+		// in a lane with no floor and no row, which no block of the chain took.
+		for _, c := range []struct {
+			rows  []lane.MapRow
+			taken uint64
+		}{{takes(t, 7, 5), 1}, {takes(t, 7, 1_101), 0}, {takes(t, 9, 1), 0}} {
+			taken, unjudged, err := repeatsOn(v, c.rows, 0)
+			require.NoError(t, err)
+			require.Empty(t, unjudged)
+			require.Equal(t, c.taken, taken)
+		}
 
 		full := newReader(ulogger.TestLogger{}, noStoredFloors{store}, 2)
 		follow(t, full)

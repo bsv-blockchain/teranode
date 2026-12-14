@@ -19,7 +19,7 @@ import (
 // creating flags"). Today the mined write clears both flags on every record of every mined
 // transaction, and is the backstop when the path that normally clears one fails: the unlock after
 // block assembly takes a transaction, the end of a multi-record create, quick validation's unlock.
-// The lanes design drops the mined write at utxostore_laneMigration lanes, which this build refuses.
+// At utxostore_laneMigration lanes the mined write stops, and these checks are the repair.
 // teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags, and so does RefusedSpendCheck, which
 // the validator and block validation run on a spend the store refused for a stuck flag.
 //
