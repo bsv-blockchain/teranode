@@ -86,16 +86,16 @@ const (
 //     finalized with its own token.
 //
 // A chained transaction that fails is left tentative, as a create-first attempt that stopped is
-// left: its lease is released unless a spend's outcome is unknown, and create-first's healers end
-// it. The setMined pre-flight completes it when its block is mined, and the pruner's creating sweep
-// rolls it forward or back once it is old enough, parents before children. The third round sends
-// its finalizes together, so a child can be final while its parent's finalize failed. That parent
-// has every spend in place, so its roll-forward is not refused for a lost input, and the sweep never
-// rolls it back for its age while an output of it is spent by a record that is final or cannot be rolled back. No finalize starts
-// after the leases may have gone stale, so a child cannot become final after the sweep found the
-// parent's lease stale and checked the child. A chained create that finds a record
-// already there makes the chained part of the list go level by level through SpendAndCreate, which
-// rolls a tentative record forward.
+// left, and create-first's healers end it. Its lease is released unless a spend, claim or finalize
+// it sent may still land; a finalize that may still land keeps its in-list parents' leases too. The
+// setMined pre-flight completes it when its block is mined, and the pruner's creating sweep rolls
+// it forward or back once it is old enough, parents before children. The third round sends its
+// finalizes together, so a child can be final while its parent's finalize failed. That parent has
+// every spend in place, so its roll-forward is not refused for a lost input. The sweep never rolls
+// it back for its age while an output of it is spent. No finalize starts after the leases may have gone stale, so a child cannot become final
+// after the sweep found the parent's lease stale and checked the child. A chained create that finds
+// a record already there makes the chained part of the list go level by level through
+// SpendAndCreate, which rolls a tentative record forward.
 func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	list *SpendAndCreateMultiList, blockHeight uint32, items *listItems) ([]SpendAndCreateMultiResult, error) {
 	txids, parentsInList := list.TxIDs, list.ParentsInList

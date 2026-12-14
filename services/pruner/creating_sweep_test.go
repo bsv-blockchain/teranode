@@ -853,7 +853,6 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 
 	parentA := chainhash.HashH([]byte("parent a"))
 	parentB := chainhash.HashH([]byte("parent b"))
-	tentativeSpender := chainhash.HashH([]byte("tentative spender"))
 
 	// A stored height that is long ago, to show that it does not count.
 	locked := func() blockedParent { return blockedParent{state: &meta.Data{Locked: true, UnminedSince: 10}} }
@@ -876,19 +875,13 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 		limit        int
 		wantRollback bool
 		noParentRead bool
-		// spendResp and spendReadErr are what a read of the record's own outputs answers, and
-		// spender is what a read of the spender it names answers.
+		// spendResp and spendReadErr are what a read of the record's own outputs answers.
 		spendResp    *utxo.SpendResponse
 		spendReadErr error
-		spender      *meta.Data
 	}{
 		{name: "the rule is off", setting: 0, childSince: 10, passes: []blockedPass{pass(80, locked()), pass(height, locked())}, noParentRead: true},
 		{name: "the sweep has seen the parent locked for exactly the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, wantRollback: true},
 		{name: "an output of the record is spent, so the record is completed and never rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&parentA, 0)}},
-		{name: "an output of the record is spent by a record still creating, which goes with the rollback", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true}, wantRollback: true},
-		{name: "an output of the record is spent by a record finalizing, which cannot be rolled back", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true, Finalizing: true}},
-		{name: "an output of the record is spent by a record owed a mined mark, which cannot be rolled back", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true, MarkOwed: true}},
-		{name: "an output of the record is spent by a record in a block, which cannot be rolled back", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true, BlockIDs: []uint32{7}}},
 		{name: "the record's outputs cannot be read, so it is not rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendReadErr: errors.NewStorageError("read boom")},
 		{name: "the sweep has seen the parent locked for one block less than the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age+1, locked()), pass(height, locked())}},
 		{name: "the sweep sees the parent locked for the first time, although it was stored long ago", setting: age, childSince: 10, passes: []blockedPass{pass(height, locked())}},
@@ -954,9 +947,6 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 				store.getResp = map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: tc.childSince}}
 				store.getErrs = map[chainhash.Hash]error{}
 
-				if tc.spender != nil {
-					store.getResp[tentativeSpender] = tc.spender
-				}
 				store.spendSpends = make([]*utxo.Spend, len(p.parents))
 
 				for j, parent := range p.parents {
@@ -2798,16 +2788,15 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 }
 
 // A netted list finalizes its records together, so a child can be final while its parent's finalize
-// failed. The age rule never rolls such a parent back, which would take the final child's input away;
-// a parent whose child is itself still creating is rolled back as any other.
+// failed. The age rule never rolls back a parent whose output is spent, whatever the child's state,
+// so a final child, or a final descendant of a tentative one, never loses its input.
 func TestSweepCreatingTxsAgeRuleAndARecordAChildSpent(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		childFinal   bool
-		wantRollback bool
+		name       string
+		childFinal bool
 	}{
-		{name: "the child is final, so the parent waits for its locked parent", childFinal: true},
-		{name: "the child is still creating, so the parent is rolled back", wantRollback: true},
+		{name: "the child is final", childFinal: true},
+		{name: "the child is still creating"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -2860,12 +2849,6 @@ func TestSweepCreatingTxsAgeRuleAndARecordAChildSpent(t *testing.T) {
 			}
 
 			require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
-
-			if tc.wantRollback {
-				require.True(t, md.Hold, "the parent is rolled back for its age")
-
-				return
-			}
 
 			require.True(t, md.Creating && !md.Hold && !md.RollingBack, "the parent is not rolled back")
 

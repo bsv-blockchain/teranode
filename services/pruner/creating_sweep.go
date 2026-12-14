@@ -381,10 +381,9 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		return nil
 	}
 
-	// A record is final only after every parent it spends is final, so a record refused for a parent
-	// still creating is tried again in this pass once that parent has been tried again. A chain of
-	// tentative records in the page heals in one pass, parents before children, and a record is
-	// retried only after a parent that refused it.
+	// A record refused for a parent still creating is tried again in this pass once that parent has
+	// been tried again. A chain of tentative records in the page heals in one pass, parents before
+	// children, and a record is retried only after a parent that refused it.
 	waitingOn := make(map[chainhash.Hash][]chainhash.Hash)
 	waits := make(map[chainhash.Hash]bool)
 
@@ -497,12 +496,12 @@ func creatingParents(rfErr error, spends []*utxo.Spend) []chainhash.Hash {
 	return parents
 }
 
-// outputSpent reports whether an output of the creating record of tx is spent by a transaction whose
-// record is final, or cannot be read. A netted list writes a child's spend into a parent that is
-// still creating, and finalizes the two together, so the child can be final while the parent is not.
-// The age rule leaves such a parent to be completed, because its rollback would take the final
-// child's input away. So does a creating child that cannot be rolled back: one finalizing, owed a
-// mined mark, or carrying block IDs. Any other child still creating goes with the parent's rollback.
+// outputSpent reports whether an output of the creating record of tx is spent, or cannot be read. A
+// netted list writes a child's spend into a parent that is still creating, and finalizes them
+// together, so a child, or a descendant of it, can be final while the parent is not. The age rule
+// leaves such a parent to be completed, whatever the spender's state, because its rollback could
+// take a final record's input away. Once the parent's leases are stale no new spend reaches it,
+// since a spend of a creating record is refused, so the answer cannot change under the sweep.
 func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx) bool {
 	for vout, out := range tx.Outputs {
 		hash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // an output index fits uint32
@@ -517,13 +516,8 @@ func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx)
 			return true
 		}
 
-		if resp == nil || resp.SpendingData == nil || resp.SpendingData.TxID == nil {
-			continue
-		}
-
-		spender, err := s.utxoStore.Get(ctx, resp.SpendingData.TxID, fields.Creating, fields.Finalizing, fields.MarkOwed, fields.BlockIDs)
-		if err != nil || !spender.Creating || spender.Finalizing || spender.MarkOwed || len(spender.BlockIDs) > 0 {
-			s.logger.Infof("[pruner][creating-sweep][%d] %s:%d is spent by %s, which is final, cannot be rolled back, or is unreadable (%v), so %s is not rolled back for its age", blockHeight, tx.TxIDChainHash(), vout, resp.SpendingData.TxID, err, tx.TxIDChainHash())
+		if resp != nil && resp.SpendingData != nil {
+			s.logger.Infof("[pruner][creating-sweep][%d] %s:%d is spent by %s, so %s is not rolled back for its age", blockHeight, tx.TxIDChainHash(), vout, resp.SpendingData.TxID, tx.TxIDChainHash())
 
 			return true
 		}
