@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -113,4 +114,85 @@ func (b *BlockParents) ObserveParent(parentHash chainhash.Hash, lanePosition uin
 
 	b.pending = append(b.pending, pendingParent{hash: parentHash, pos: lanePosition, blockIDs: append([]uint32(nil), blockIDs...)})
 	b.mu.Unlock()
+}
+
+// ParentJudge answers block validation's parent check at utxostore_laneMigration lanes
+// (model.LaneParentJudge), for a block whose parent is parent. Unlike the shadow it acts on its
+// answer, so its first parent loads the chain, waiting up to prepareTimeout (lanesView); a block
+// whose parents are all in the block loads nothing. It counts nothing. On a nil Reader every parent
+// is not_ready.
+func (r *Reader) ParentJudge(ctx context.Context, parent chainhash.Hash) *ParentJudge {
+	return &ParentJudge{r: r, ctx: ctx, parent: parent}
+}
+
+// ParentJudge is one block's parent check at lanes. Once loaded it holds the chain ending at the
+// block's parent, or nil and the kind that says why it did not load, and how many of its blocks
+// hold no rows.
+type ParentJudge struct {
+	r      *Reader
+	ctx    context.Context
+	parent chainhash.Hash
+
+	once    sync.Once
+	view    *lane.ChainView
+	noView  string
+	rowless int
+}
+
+func (j *ParentJudge) load() {
+	j.once.Do(func() {
+		if j.r == nil {
+			j.noView = KindNotReady
+
+			return
+		}
+
+		j.view, j.noView, j.rowless = j.r.lanesView(j.ctx, j.parent)
+	})
+}
+
+// JudgeParent answers whether a block of the chain took the parent's lane position. Mined needs a
+// row of the chain or its floor. "Not mined" is given only when nothing the chain holds could hide
+// the position: not on a disconnected chain, nor for a position below everything the index saw of
+// its lane, nor while a block of the chain holds no rows. Any of those, a position not valid, and a
+// spilled row not in memory, leave it unjudged. A coinbase outside the coinbase lane goes back to its
+// record (ByRecord): no mined step lists it.
+func (j *ParentJudge) JudgeParent(_ chainhash.Hash, pos uint64, coinbase bool) model.LaneParentVerdict {
+	if UnjudgedCoinbase(coinbase, pos) {
+		return model.LaneParentVerdict{ByRecord: true}
+	}
+
+	j.load()
+
+	if j.view == nil {
+		return model.LaneParentVerdict{Unjudged: j.noView}
+	}
+
+	if !lane.Valid(pos) {
+		return model.LaneParentVerdict{Unjudged: KindNoPosition}
+	}
+
+	a := j.r.lookup(j.view, pos)
+
+	switch {
+	case a.Via == lane.ViaUnread:
+		return model.LaneParentVerdict{Unjudged: KindNotLoaded}
+	case a.Mined:
+		return model.LaneParentVerdict{Mined: true}
+	case j.view.Disconnected() || j.view.Snapshot().BeforeStart(pos):
+		return model.LaneParentVerdict{Unjudged: KindNotLoaded}
+	case j.rowless > 0:
+		return model.LaneParentVerdict{Unjudged: KindNoRows}
+	}
+
+	id, ok, judged := j.view.OffChainTaker(pos)
+
+	switch {
+	case ok:
+		return model.LaneParentVerdict{OffChain: true, OffChainBlockID: id}
+	case !judged:
+		return model.LaneParentVerdict{Unjudged: KindNotLoaded}
+	default:
+		return model.LaneParentVerdict{}
+	}
 }

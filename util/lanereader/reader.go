@@ -1337,6 +1337,49 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 	return nil, KindNotReady
 }
 
+// lanesView is prepare for a check that acts on its answer, at lanes: it waits for the load up to
+// prepareTimeout, and when blocks of the chain are held without rows it reads the rows of every
+// block waiting for them once (rereadDue) and loads the chain again, so a parent block whose mined
+// step finished after the index loaded it is judged with its rows. rowless is how many blocks of the
+// chain hold no rows after that.
+func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.ChainView, noView string, rowless int) {
+	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	defer cancel()
+
+	if v, noView = r.prepare(ctx, hash); v == nil {
+		return nil, noView, 0
+	}
+
+	if rowless = v.BlocksWithoutRows(); rowless == 0 {
+		return v, "", 0
+	}
+
+	r.rereadDue(ctx)
+
+	if v, noView = r.prepare(ctx, hash); v == nil {
+		return nil, noView, 0
+	}
+
+	return v, "", v.BlocksWithoutRows()
+}
+
+// rereadDue reads the rows of every block of the main and side indexes still waiting for them
+// (rereadInto), whether or not the best block is mined, as a check at lanes needs them now.
+func (r *Reader) rereadDue(ctx context.Context) {
+	if !r.lockLoad(ctx) {
+		return
+	}
+	defer r.unlockLoad()
+
+	if r.rereadInto(ctx, r.idx.Load(), r.rowsDue) {
+		r.publishMetrics()
+	}
+
+	if r.side != nil {
+		r.rereadInto(ctx, r.side.idx, r.side.due)
+	}
+}
+
 // isUnreachable reports whether hash's walk back found no held block at this tip.
 func (r *Reader) isUnreachable(hash chainhash.Hash, tipID uint32) bool {
 	r.unreachableMu.Lock()

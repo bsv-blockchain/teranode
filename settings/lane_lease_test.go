@@ -30,13 +30,22 @@ func TestCheckLaneLeaseRefusesANonPositiveGrantDuration(t *testing.T) {
 	require.NoError(t, s.CheckLaneLease())
 }
 
-func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
+// There is no rows stage: a node goes from shadow straight to lanes, so rows is refused at start.
+func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 	require.NoError(t, CheckLaneMigration(LaneMigrationOff))
 	require.NoError(t, CheckLaneMigration(LaneMigrationShadow))
+	require.NoError(t, CheckLaneMigration(LaneMigrationLanes))
 
-	for _, m := range []LaneMigration{LaneMigrationRows, LaneMigrationLanes, "on", ""} {
+	for _, m := range []LaneMigration{LaneMigrationRows, "on", ""} {
 		require.Error(t, CheckLaneMigration(m), "%q", m)
 	}
+
+	// Only lanes stops the mined write; an unknown value keeps it.
+	for _, m := range []LaneMigration{LaneMigrationOff, LaneMigrationShadow, LaneMigrationRows, "on", ""} {
+		require.False(t, m.StopsMinedWrites(), "%q", m)
+	}
+
+	require.True(t, LaneMigrationLanes.StopsMinedWrites())
 
 	require.False(t, LaneMigrationOff.Stamps())
 	require.True(t, LaneMigrationShadow.Stamps())

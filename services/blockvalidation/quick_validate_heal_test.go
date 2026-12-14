@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -1012,6 +1013,9 @@ func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 		}},
 		{"a record cannot be read", nil, func(*preBindHarness, interruptedBlock) {}, func(h *preBindHarness) {
 			h.bv.utxoStore = &decorateErrStore{Store: h.bv.utxoStore, err: errors.NewStorageError("record unreadable")}
+		}},
+		{"the node runs at lanes, where the mined write it repairs stops", nil, func(*preBindHarness, interruptedBlock) {}, func(h *preBindHarness) {
+			h.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

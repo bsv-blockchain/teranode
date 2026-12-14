@@ -66,6 +66,11 @@ func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash 
 // it was spent, and writing it again would bring back spent outputs. At strict lane input it runs
 // only when evenWithEveryRecord is set and every record its lane bitmaps files do not list exists.
 func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash, evenWithEveryRecord ...bool) (bool, error) {
+	// At lanes the mined write it repairs and the block ids it reads are gone; it never runs there.
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return false, nil
+	}
+
 	if _, done := u.quickValidationHealed.Load(*blockHash); done {
 		return false, nil
 	}

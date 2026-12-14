@@ -397,6 +397,42 @@ func (r *Reader) ShadowDuplicates(ctx context.Context, hash chainhash.Hash, bloc
 	r.compareDuplicates(v, noView, hash, blockID, todayDuplicate)
 }
 
+// BlockRepeats is block validation's duplicate check at utxostore_laneMigration lanes, where the
+// mined write that found a repeat today no longer runs: how many positions of a block's rows, built
+// before they are stored, a block of the chain ending at its parent already took, by a row or below
+// a lane's floor (lane.ChainView.TakenByRows). It loads that chain as the parent check does
+// (lanesView). A count above 0 is a repeat whatever else the chain holds. A count of 0 is given only
+// when nothing could hide one; otherwise unjudged names why: the chain did not load (not_ready,
+// not_loaded), a spilled row was not in memory or the chain is disconnected (not_loaded), or a block
+// of it holds no rows (no_rows). Rows that are not well-formed ranges are an error.
+func (r *Reader) BlockRepeats(ctx context.Context, parent chainhash.Hash, rows []lane.MapRow) (taken uint64, unjudged string, err error) {
+	if r == nil {
+		return 0, KindNotReady, nil
+	}
+
+	v, noView, rowless := r.lanesView(ctx, parent)
+	if v == nil {
+		return 0, noView, nil
+	}
+
+	byRow, byFloor, judged, err := v.TakenByRows(rows)
+
+	switch {
+	case err != nil:
+		return 0, "", err
+	case !judged:
+		return 0, KindNotLoaded, nil
+	case byRow+byFloor > 0:
+		return byRow + byFloor, "", nil
+	case v.Disconnected():
+		return 0, KindNotLoaded, nil
+	case rowless > 0:
+		return 0, KindNoRows, nil
+	}
+
+	return 0, "", nil
+}
+
 // compareDuplicates compares the lanes answer to block validation's duplicate check for block
 // blockID on chain v, which must include it, with today's verdict: whether setMined found a
 // transaction of the block already mined on its chain. With v nil it counts noView.

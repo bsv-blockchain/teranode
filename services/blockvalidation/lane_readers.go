@@ -6,13 +6,15 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
-// The lanes shadow of block validation's two mined-state checks, at utxostore_laneMigration
-// shadow: the parent check and the check that a block re-includes no transaction already mined on
-// its chain. Each is answered from the process's lane index beside today's answer and counted
-// (util/lanereader); neither changes a verdict. Loading the chain's rows and the duplicate
+// Block validation's two mined-state checks from the lane index: the parent check and the check
+// that a block re-includes no transaction already mined on its chain. At utxostore_laneMigration
+// shadow each is answered from the process's lane index beside today's answer and counted
+// (util/lanereader); neither changes a verdict. At lanes, where the mined write stops, the lane
+// index answers both (laneParentsContext, refuseRepeatedLaneRows). Loading the chain's rows and the duplicate
 // comparison run in the background; once the chain is in, each parent's lookup, about 100 ns,
 // runs on the parent check's own goroutine. At off there is no lane index and both do nothing.
 
@@ -20,15 +22,46 @@ import (
 // for another load included. A variable so a test can shorten it.
 var duplicatesTimeout = 10 * time.Second
 
-// laneParentsContext is ctx carrying the shadow of block's parent check, judged on the chain
-// ending at its parent; ctx itself at off.
-func laneParentsContext(ctx context.Context, block *model.Block) context.Context {
+// laneParentsContext is ctx carrying block's parent check from the lane index, judged on the chain
+// ending at its parent: at lanes the judge that answers it, at shadow its shadow, and at off
+// nothing. At lanes a node without a lane index judges no parent, so the block is retried.
+func (u *BlockValidation) laneParentsContext(ctx context.Context, block *model.Block) context.Context {
+	if block == nil || block.Header == nil || block.Header.HashPrevBlock == nil {
+		return ctx
+	}
+
 	r := lanereader.Current()
-	if r == nil || block == nil || block.Header == nil || block.Header.HashPrevBlock == nil {
+
+	if u.settings != nil && u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return model.ContextWithLaneParentJudge(ctx, r.ParentJudge(ctx, *block.Header.HashPrevBlock))
+	}
+
+	if r == nil {
 		return ctx
 	}
 
 	return model.ContextWithLaneParentObserver(ctx, r.BlockParents(ctx, *block.Header.HashPrevBlock))
+}
+
+// refuseRepeatedLaneRows is the duplicate check at lanes, where the mined write that found a repeat
+// no longer runs: block's rows, built and not yet stored, against the rows of the chain ending at
+// its parent (lanereader.Reader.BlockRepeats). A position that chain already took is a transaction
+// already mined on the block's chain, and the block is invalid, as the mined write found it. When
+// the index cannot say, the error is a service error, so mined_set stays false and the block is
+// tried again, as after a failed mined write.
+func refuseRepeatedLaneRows(ctx context.Context, block *model.Block, rows []lane.MapRow) error {
+	taken, unjudged, err := lanereader.Current().BlockRepeats(ctx, *block.Header.HashPrevBlock, rows)
+
+	switch {
+	case err != nil:
+		return errors.NewServiceError("[setTxMined][%s] checking the block's lane rows against its chain", block.Hash().String(), err)
+	case taken > 0:
+		return errors.NewBlockInvalidError("[setTxMined][%s] %d of the block's transactions are already mined on its chain", block.Hash().String(), taken)
+	case unjudged != "":
+		return errors.NewServiceError("[setTxMined][%s] the lane index cannot check the block's transactions against its chain (%s)", block.Hash().String(), unjudged)
+	}
+
+	return nil
 }
 
 // shadowLaneDuplicates compares, in the background, the lane index's answer to the duplicate check

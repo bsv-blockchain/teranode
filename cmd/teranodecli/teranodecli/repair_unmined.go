@@ -169,6 +169,12 @@ func repairUnminedExecute(logger ulogger.Logger, tSettings *settings.Settings, f
 			return err
 		}
 
+		// Marking is the mined write, which stops at lanes: the block's lane rows say where a
+		// transaction was mined, and no reader there decides from a record's block IDs.
+		if *f.apply != "" && tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			return errors.NewConfigurationError("--apply marks records mined, which utxostore_laneMigration=lanes does not do; --list still works")
+		}
+
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 

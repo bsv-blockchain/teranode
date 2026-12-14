@@ -1127,6 +1127,89 @@ func TestBlockParentsAnswersHeldParentsOnceTheChainIsIn(t *testing.T) {
 	})
 }
 
+// At lanes the parent check and the duplicate check act on the index's answer, judged on the
+// chain ending at the block's parent. A block of that chain still without rows is read again
+// once; while it has none, an answer that needs it is not given.
+func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		b1 := c.mined(nil, takes(t, 8, 1))
+
+		r := newReader(ulogger.TestLogger{}, store, 100)
+		follow(t, r)
+
+		b2 := c.mined(b1, takes(t, 8, 9, 10))
+		fork := c.mined(b1, takes(t, 8, 20))
+
+		// A taker off the chain is named only once the index has loaded it, as a check on its chain
+		// loads it.
+		_, ok := prepareView(r, ctx, fork.hash)
+		require.True(t, ok)
+
+		judge := r.ParentJudge(ctx, b2.hash)
+		h := chainhash.Hash{1}
+
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9), false))
+		require.Equal(t, model.LaneParentVerdict{OffChain: true, OffChainBlockID: fork.id}, judge.JudgeParent(h, lane.Pack(8, 20), false))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(8, 30), false), "taken by no block")
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoPosition}, judge.JudgeParent(h, 0, false))
+		require.Equal(t, model.LaneParentVerdict{ByRecord: true}, judge.JudgeParent(h, lane.Pack(8, 30), true), "a coinbase outside the coinbase lane")
+
+		// The duplicate check counts the positions of a block's rows its parent's chain took.
+		taken, unjudged, err := r.BlockRepeats(ctx, b2.hash, takes(t, 8, 10, 11))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Equal(t, uint64(1), taken)
+
+		taken, unjudged, err = r.BlockRepeats(ctx, b2.hash, takes(t, 8, 11))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Zero(t, taken)
+
+		taken, unjudged, err = r.BlockRepeats(ctx, fork.hash, takes(t, 8, 9))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Zero(t, taken, "b2's row is off the fork's chain")
+
+		// A parent the index does not hold judges nothing.
+		_, unjudged, err = r.BlockRepeats(ctx, chainhash.Hash{9}, takes(t, 8, 11))
+		require.NoError(t, err)
+		require.NotEmpty(t, unjudged)
+		require.NotEmpty(t, r.ParentJudge(ctx, chainhash.Hash{9}).JudgeParent(h, lane.Pack(8, 9), false).Unjudged)
+
+		// b3 is loaded before its mined step inserted its rows: an answer that needs them is not
+		// given, a mined one still is.
+		b3 := c.add(b2)
+		follow(t, r)
+
+		judge = r.ParentJudge(ctx, b3.hash)
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoRows}, judge.JudgeParent(h, lane.Pack(8, 40), false))
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9), false))
+
+		_, unjudged, err = r.BlockRepeats(ctx, b3.hash, takes(t, 8, 41))
+		require.NoError(t, err)
+		require.Equal(t, KindNoRows, unjudged)
+
+		taken, _, err = r.BlockRepeats(ctx, b3.hash, takes(t, 8, 9))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), taken, "a repeat seen in the rows held is a repeat")
+
+		// Once its mined step finishes, the next check reads its rows again and judges.
+		require.NoError(t, store.InsertLaneMapRows(ctx, b3.id, takes(t, 8, 40)))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &b3.hash, nil))
+
+		judge = r.ParentJudge(ctx, b3.hash)
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 40), false))
+
+		taken, unjudged, err = r.BlockRepeats(ctx, b3.hash, takes(t, 8, 40, 41))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Equal(t, uint64(1), taken)
+	})
+}
+
 // A reorg past rows already folded into the floors rebuilds the index on the new chain.
 func TestReaderRebuildsOnAReorgPastTheAnchor(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {

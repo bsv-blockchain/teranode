@@ -2321,8 +2321,10 @@ func (b *Block) checkParentsExistOnChain(ctx context.Context, logger ulogger.Log
 	)
 	defer deferFn()
 
-	// At utxostore_laneMigration shadow, the lanes shadow of this check, resolved once per block.
+	// At utxostore_laneMigration shadow, the lanes shadow of this check, and at lanes the judge that
+	// answers it, each resolved once per block.
 	laneParents := laneParentObserverFrom(ctx)
+	laneJudge := laneParentJudgeFrom(ctx)
 
 	// check all the parent transactions in parallel, this allows us to batch read from the txMetaStore
 	parentG := new(errgroup.Group)
@@ -2332,7 +2334,7 @@ func (b *Block) checkParentsExistOnChain(ctx context.Context, logger ulogger.Log
 		parentTxStruct := parentTxStruct
 
 		parentG.Go(func() error {
-			oldParentBlockIDs, err := b.checkParentExistsOnChainObserved(ctx, logger, deps.txMetaStore, parentTxStruct, validationCtx.currentBlockHeaderIDsMap, laneParents)
+			oldParentBlockIDs, err := b.checkParentExistsOnChainObserved(ctx, logger, deps.txMetaStore, parentTxStruct, validationCtx.currentBlockHeaderIDsMap, laneParents, laneJudge)
 
 			// there are old blocks we need to return to the validator
 			if err == nil && len(oldParentBlockIDs) > 0 {
@@ -2392,13 +2394,13 @@ func (b *Block) getValidationConcurrency(validOrderAndBlessedConcurrency int) in
 }
 
 func (b *Block) checkParentExistsOnChain(gCtx context.Context, logger ulogger.Logger, txMetaStore utxo.Store, parentTxStruct missingParentTx, currentBlockHeaderIDsMap map[uint32]struct{}) ([]uint32, error) {
-	return b.checkParentExistsOnChainObserved(gCtx, logger, txMetaStore, parentTxStruct, currentBlockHeaderIDsMap, laneParentObserverFrom(gCtx))
+	return b.checkParentExistsOnChainObserved(gCtx, logger, txMetaStore, parentTxStruct, currentBlockHeaderIDsMap, laneParentObserverFrom(gCtx), laneParentJudgeFrom(gCtx))
 }
 
 // checkParentExistsOnChainObserved is checkParentExistsOnChain with the lanes shadow, nil at off,
-// told of the parent record it reads.
+// told of the parent record it reads, and at lanes the judge that answers it (getParentTxMetaBlockIDs).
 func (b *Block) checkParentExistsOnChainObserved(gCtx context.Context, logger ulogger.Logger, txMetaStore utxo.Store, parentTxStruct missingParentTx,
-	currentBlockHeaderIDsMap map[uint32]struct{}, laneParents LaneParentObserver) ([]uint32, error) {
+	currentBlockHeaderIDsMap map[uint32]struct{}, laneParents LaneParentObserver, laneJudge LaneParentJudge) ([]uint32, error) {
 	var oldBlockIDs []uint32
 
 	// check whether the parent transaction has already been mined in a block on our chain
@@ -2406,7 +2408,7 @@ func (b *Block) checkParentExistsOnChainObserved(gCtx context.Context, logger ul
 	// two options: 1- parent is currently under validation, 2- parent is from forked chain.
 	// for the first situation we don't start validating the current block until the parent is validated.
 	// parent tx meta was not found, must be old, ignore | it is a coinbase, which obviously is mined in a block
-	parentTxMeta, err := getParentTxMetaBlockIDs(gCtx, txMetaStore, parentTxStruct, laneParents)
+	parentTxMeta, err := getParentTxMetaBlockIDs(gCtx, txMetaStore, parentTxStruct, laneParents, laneJudge)
 	if err != nil {
 		return oldBlockIDs, err
 	}
@@ -2712,11 +2714,14 @@ func MissingParentFrom(err error) (*MissingParentError, bool) {
 	return nil, false
 }
 
-func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, parentTxStruct missingParentTx, observer LaneParentObserver) (*meta.Data, error) {
+// getParentTxMetaBlockIDs reads the parent's record and returns it for the caller to place its block
+// IDs on the chain, or nil when the parent is known to be on the chain. At lanes judge answers in
+// place of the block IDs (judgeParentAtLanes).
+func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, parentTxStruct missingParentTx, observer LaneParentObserver, judge LaneParentJudge) (*meta.Data, error) {
 	readFields := []fields.FieldName{fields.BlockIDs}
-	if observer != nil {
-		// The lanes shadow of this check takes the parent's lane position, and whether it is a
-		// coinbase, from this same read.
+	if observer != nil || judge != nil {
+		// The lanes shadow of this check, and at lanes its judge, take the parent's lane position,
+		// and whether it is a coinbase, from this same read.
 		readFields = append(readFields, fields.LanePosition, fields.IsCoinbase)
 	}
 
@@ -2737,6 +2742,10 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 		return nil, errors.NewStorageError("error getting parent transaction %s from txMetaStore", parentTxStruct.parentTxHash.String(), err)
 	}
 
+	if judge != nil {
+		return judgeParentAtLanes(judge, parentTxStruct, parentTxMeta)
+	}
+
 	if len(parentTxMeta.BlockIDs) == 0 {
 		// Parent tx exists but is not yet mined into a block we know about — also a
 		// catchup-ordering state, not a consensus violation. See issue #1031.
@@ -2744,6 +2753,41 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 	}
 
 	return parentTxMeta, nil
+}
+
+// judgeParentAtLanes is the parent check at utxostore_laneMigration lanes, where the mined write has
+// stopped, so a record lists no block it was mined in after the switch. The lane index's verdict on
+// the block's chain decides, mapped onto today's outcomes: mined passes (nil), a taker off the chain
+// comes back as that block's ID for the caller's ancestor check, which refuses it as it refuses a
+// record mined only off the chain today, and mined nowhere is incomplete, as a record with no block
+// IDs is. A parent the index cannot place is a service error, so the block is retried and never
+// passed or marked invalid on it. Two records keep today's answer from their own block IDs, both
+// written at their create and never by the mined write: the seeder's and a restore's, whose stand-in
+// block is genesis, and a coinbase the judge hands back (ByRecord), one created before lanes.
+func judgeParentAtLanes(judge LaneParentJudge, parentTxStruct missingParentTx, parentTxMeta *meta.Data) (*meta.Data, error) {
+	if len(parentTxMeta.BlockIDs) > 0 && parentTxMeta.BlockIDs[0] == GenesisBlockID {
+		return parentTxMeta, nil
+	}
+
+	verdict := judge.JudgeParent(parentTxStruct.parentTxHash, parentTxMeta.LanePosition, parentTxMeta.IsCoinbase)
+
+	switch {
+	case verdict.ByRecord:
+		if len(parentTxMeta.BlockIDs) == 0 {
+			return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, true)
+		}
+
+		return parentTxMeta, nil
+	case verdict.Unjudged != "":
+		return nil, errors.NewServiceError("parent transaction %s of tx %s: the lane index cannot place it on the block's chain (%s)",
+			parentTxStruct.parentTxHash.String(), parentTxStruct.txHash.String(), verdict.Unjudged)
+	case verdict.Mined:
+		return nil, nil
+	case verdict.OffChain:
+		return &meta.Data{BlockIDs: []uint32{verdict.OffChainBlockID}}, nil
+	default:
+		return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, true)
+	}
 }
 
 func (b *Block) GetSubtrees(ctx context.Context, logger ulogger.Logger, subtreeStore SubtreeStore, getAndValidateSubtreesConcurrency int) ([]*subtreepkg.Subtree, error) {
