@@ -91,7 +91,7 @@ const (
 // rolls it forward or back once it is old enough, parents before children. The third round sends
 // its finalizes together, so a child can be final while its parent's finalize failed. That parent
 // has every spend in place, so its roll-forward is not refused for a lost input, and the sweep never
-// rolls it back for its age while an output of it is spent by a final record. No finalize starts
+// rolls it back for its age while an output of it is spent by a record that is final or cannot be rolled back. No finalize starts
 // after the leases may have gone stale, so a child cannot become final after the sweep found the
 // parent's lease stale and checked the child. A chained create that finds a record
 // already there makes the chained part of the list go level by level through SpendAndCreate, which

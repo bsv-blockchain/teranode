@@ -877,15 +877,18 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 		wantRollback bool
 		noParentRead bool
 		// spendResp and spendReadErr are what a read of the record's own outputs answers, and
-		// spenderCreating makes the spender it names a record still creating.
-		spendResp       *utxo.SpendResponse
-		spendReadErr    error
-		spenderCreating bool
+		// spender is what a read of the spender it names answers.
+		spendResp    *utxo.SpendResponse
+		spendReadErr error
+		spender      *meta.Data
 	}{
 		{name: "the rule is off", setting: 0, childSince: 10, passes: []blockedPass{pass(80, locked()), pass(height, locked())}, noParentRead: true},
 		{name: "the sweep has seen the parent locked for exactly the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, wantRollback: true},
 		{name: "an output of the record is spent, so the record is completed and never rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&parentA, 0)}},
-		{name: "an output of the record is spent by a record still creating, which goes with the rollback", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spenderCreating: true, wantRollback: true},
+		{name: "an output of the record is spent by a record still creating, which goes with the rollback", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true}, wantRollback: true},
+		{name: "an output of the record is spent by a record finalizing, which cannot be rolled back", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true, Finalizing: true}},
+		{name: "an output of the record is spent by a record owed a mined mark, which cannot be rolled back", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true, MarkOwed: true}},
+		{name: "an output of the record is spent by a record in a block, which cannot be rolled back", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&tentativeSpender, 0)}, spender: &meta.Data{Creating: true, BlockIDs: []uint32{7}}},
 		{name: "the record's outputs cannot be read, so it is not rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendReadErr: errors.NewStorageError("read boom")},
 		{name: "the sweep has seen the parent locked for one block less than the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age+1, locked()), pass(height, locked())}},
 		{name: "the sweep sees the parent locked for the first time, although it was stored long ago", setting: age, childSince: 10, passes: []blockedPass{pass(height, locked())}},
@@ -951,8 +954,8 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 				store.getResp = map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: tc.childSince}}
 				store.getErrs = map[chainhash.Hash]error{}
 
-				if tc.spenderCreating {
-					store.getResp[tentativeSpender] = &meta.Data{Creating: true}
+				if tc.spender != nil {
+					store.getResp[tentativeSpender] = tc.spender
 				}
 				store.spendSpends = make([]*utxo.Spend, len(p.parents))
 

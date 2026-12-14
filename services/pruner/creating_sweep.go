@@ -501,7 +501,8 @@ func creatingParents(rfErr error, spends []*utxo.Spend) []chainhash.Hash {
 // record is final, or cannot be read. A netted list writes a child's spend into a parent that is
 // still creating, and finalizes the two together, so the child can be final while the parent is not.
 // The age rule leaves such a parent to be completed, because its rollback would take the final
-// child's input away. A child that is itself still creating goes with the parent's rollback.
+// child's input away. So does a creating child that cannot be rolled back: one finalizing, owed a
+// mined mark, or carrying block IDs. Any other child still creating goes with the parent's rollback.
 func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx) bool {
 	for vout, out := range tx.Outputs {
 		hash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // an output index fits uint32
@@ -520,9 +521,9 @@ func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx)
 			continue
 		}
 
-		spender, err := s.utxoStore.Get(ctx, resp.SpendingData.TxID, fields.Creating)
-		if err != nil || !spender.Creating {
-			s.logger.Infof("[pruner][creating-sweep][%d] %s:%d is spent by %s, which is final or unreadable (%v), so %s is not rolled back for its age", blockHeight, tx.TxIDChainHash(), vout, resp.SpendingData.TxID, err, tx.TxIDChainHash())
+		spender, err := s.utxoStore.Get(ctx, resp.SpendingData.TxID, fields.Creating, fields.Finalizing, fields.MarkOwed, fields.BlockIDs)
+		if err != nil || !spender.Creating || spender.Finalizing || spender.MarkOwed || len(spender.BlockIDs) > 0 {
+			s.logger.Infof("[pruner][creating-sweep][%d] %s:%d is spent by %s, which is final, cannot be rolled back, or is unreadable (%v), so %s is not rolled back for its age", blockHeight, tx.TxIDChainHash(), vout, resp.SpendingData.TxID, err, tx.TxIDChainHash())
 
 			return true
 		}
