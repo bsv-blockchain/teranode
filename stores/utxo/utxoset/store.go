@@ -78,8 +78,8 @@ type Store struct {
 	// touched when it changes.
 	journalLeaf atomic.Uint32
 
-	// aheadJournal, aheadBody and aheadMined are the partitions the pruner last created ahead of
-	// need (createPartitionsAhead), plus one, so each future partition is created once. They are
+	// aheadJournal, aheadBody and aheadMined are the ranges the pruner last created one range ahead
+	// (createPartitionsAhead), plus one, so each range is created once. They are
 	// separate from journalLeaf, bodyWindow and minedWindow so that creating ahead never moves the
 	// cache the write paths check.
 	aheadJournal, aheadBody, aheadMined atomic.Uint32

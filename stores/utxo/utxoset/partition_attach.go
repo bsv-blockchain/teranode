@@ -47,29 +47,26 @@ SELECT c.relispartition,
          ON i.inhrelid = c.oid AND i.inhparent = $1::regclass
  WHERE c.oid = to_regclass($2)`
 
-// PartitionAheadBlocks is how many blocks before a partition boundary the pruner creates the
-// partitions the next range needs: the spend-journal leaf and its conflict-bookkeeping partition,
-// the tx_body partition and the tx_mined partition.
+// createPartitionsAhead keeps one range ahead: while the chain's height is in range N of a
+// height-partitioned table, range N+1 already exists. The tables are the spend journal with its
+// conflict-bookkeeping partitions and tx_mined, in 288-block ranges, and tx_body, in 48-block ranges.
+// It returns how many tables it created or found already there.
 //
-// Without it the first write at a height in a new range creates them, on the write path. That write
-// holds its store's mutex for the DDL while every other write into the range waits behind it, and the
-// other stores wait on the advisory lock for it. MEASURED on developers-env at height 288 with 27
-// stores: the creating store's DDL took 0.26 to 0.51 s. Created ahead, the write path finds the
-// partition attached and only reads the catalog once.
+// Without it the first write at a height in a new range creates the range, on the write path. That
+// write holds its store's mutex for the DDL while every other write into the range waits behind it,
+// and the other stores wait on the advisory lock for it. MEASURED on developers-env at height 288
+// with 27 stores: the creating store's DDL took 0.26 to 0.51 s.
 //
-// Six blocks is an hour on mainnet. The pruner service runs once per block and may skip heights,
-// and it does not run while the node catches up; any partition it misses is still created on demand.
-const PartitionAheadBlocks = 6
-
-// createPartitionsAhead creates, when height is within PartitionAheadBlocks of a partition boundary,
-// the partitions the range past that boundary needs, and returns how many tables it created or found
-// already there. Each is attempted once per process. A partition of the range height is already in
-// is left to the write paths.
+// It runs from the prune pass, the one per-block hook a deployment has a single instance of, so
+// the stores do not each do it. Each range is attempted once per process. The write paths keep
+// their on-demand creation for a jump of more than one range: catch-up, when the pruner service does
+// not run, a fresh start, and a reorg across a boundary. Nothing drops a range above the current
+// one: every drop rule cuts below the height less a retention, and a tx_mined range drops only
+// once the stamp has finished it.
 func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, error) {
-	next := height + PartitionAheadBlocks
 	done := 0
 
-	if leaf := next / SpendJournalPartitionBlocks; leaf != height/SpendJournalPartitionBlocks && s.aheadJournal.Load() != leaf+1 {
+	if leaf := height/SpendJournalPartitionBlocks + 1; s.aheadJournal.Load() != leaf+1 {
 		if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
 			return done, err
 		}
@@ -78,7 +75,7 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 		done += 2
 	}
 
-	if window := next / TxBodyPartitionBlocks; window != height/TxBodyPartitionBlocks && s.aheadBody.Load() != window+1 {
+	if window := height/TxBodyPartitionBlocks + 1; s.aheadBody.Load() != window+1 {
 		if err := s.ensureTxBodyWindowPartition(ctx, window); err != nil {
 			return done, err
 		}
@@ -89,7 +86,7 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 
 	// A window above the current one cannot be below the dropped floor, which only rises past
 	// windows the stamp has finished, so the floor read the write path makes is not needed here.
-	if window := next / TxMinedPartitionBlocks; window != height/TxMinedPartitionBlocks && s.aheadMined.Load() != window+1 {
+	if window := height/TxMinedPartitionBlocks + 1; s.aheadMined.Load() != window+1 {
 		if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
 			return done, err
 		}

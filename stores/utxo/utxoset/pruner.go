@@ -95,7 +95,7 @@ func (journalPruner) Start(_ context.Context) {
 	// goroutine, so there is nothing for this store to start and nothing to stop.
 }
 
-// Prune creates the next range's partitions when a boundary is near (createPartitionsAhead), drops
+// Prune keeps the next range's partitions one range ahead (createPartitionsAhead), drops
 // the bodies, undo partitions and tx_mined partitions that are due at this height, then rebuilds at
 // most one bloated UTXO index.
 //
@@ -149,8 +149,8 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 		}
 	}()
 
-	// FIRST, because it is the one step with a deadline: the partitions of the next range must
-	// exist before the first write reaches it, or that write creates them on the write path.
+	// FIRST, because it is the one step with a deadline: the next range's partitions must exist
+	// before the first write reaches it, or that write creates them on the write path.
 	started := time.Now()
 	_, err := p.store.createPartitionsAhead(ctx, height)
 	timed("ahead", started)

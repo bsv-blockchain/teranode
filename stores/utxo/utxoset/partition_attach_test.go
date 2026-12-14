@@ -451,10 +451,10 @@ func TestIsConcurrentCreate(t *testing.T) {
 	}
 }
 
-// TestPrunerCreatesTheNextRangeAhead pins that the prune pass, a few blocks before a boundary,
-// attaches every partition the next range needs, so the first write there finds them instead of
-// running the DDL on the write path, and that it leaves the next range alone earlier in the range.
-func TestPrunerCreatesTheNextRangeAhead(t *testing.T) {
+// TestPrunerKeepsOneRangeAhead pins that a prune pass at a height in range N attaches every
+// partition of range N+1, and no further, so the first write there finds them, and that the same
+// pass's drops, which do remove an aged-out range, never touch the range ahead.
+func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, ctx := newTestStore(t)
@@ -464,32 +464,45 @@ func TestPrunerCreatesTheNextRangeAhead(t *testing.T) {
 
 	const leaf = 3000
 
-	boundary := uint32(leaf * SpendJournalPartitionBlocks)
-	want := []partitionSpec{
-		{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf)},
-		{parent: "conflict_children", child: fmt.Sprintf("conflict_children_%d", leaf)},
-		{parent: "tx_body", child: fmt.Sprintf("tx_body_w%d", boundary/TxBodyPartitionBlocks)},
-		{parent: "tx_mined", child: fmt.Sprintf("tx_mined_w%d", boundary/TxMinedPartitionBlocks)},
+	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
+	next := func(n uint32) []partitionSpec {
+		return []partitionSpec{
+			{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+n)},
+			{parent: "conflict_children", child: fmt.Sprintf("conflict_children_%d", leaf+n)},
+			{parent: "tx_body", child: fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks+n)},
+			{parent: "tx_mined", child: fmt.Sprintf("tx_mined_w%d", leaf+n)},
+		}
 	}
 
-	_, err = svc.Prune(ctx, boundary-PartitionAheadBlocks-1, "test")
+	// An aged-out journal range, so the pass's own drop has something to remove.
+	old := uint32(leaf - 2)
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+
+	_, err = svc.Prune(ctx, height, "test")
 	require.NoError(t, err)
 
-	for _, p := range want {
-		require.False(t, s.partitionAttached(ctx, p), "%s is created only once the boundary is %d blocks away", p.child, PartitionAheadBlocks)
+	for _, p := range next(1) {
+		require.True(t, s.partitionAttached(ctx, p), "%s must be attached while the height is in the range below it", p.child)
 	}
 
-	_, err = svc.Prune(ctx, boundary-PartitionAheadBlocks, "test")
-	require.NoError(t, err)
-
-	for _, p := range want {
-		require.True(t, s.partitionAttached(ctx, p), "%s must be attached ahead of the boundary", p.child)
+	for _, p := range next(2) {
+		require.False(t, s.partitionAttached(ctx, p), "%s is two ranges ahead and must wait", p.child)
 	}
 
-	again, err := s.createPartitionsAhead(ctx, boundary-1)
-	require.NoError(t, err)
-	require.Zero(t, again, "each partition is created ahead once")
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "the pass still drops what aged out")
 
-	require.NoError(t, s.ensureSpendJournalPartition(ctx, boundary), "the write path finds the leaf created ahead")
-	require.Equal(t, uint32(leaf+1), s.journalLeaf.Load())
+	// A later pass in the same range, and the next one's drops, leave the range ahead attached.
+	_, err = svc.Prune(ctx, height+200, "test")
+	require.NoError(t, err)
+
+	for _, p := range next(1) {
+		require.True(t, s.partitionAttached(ctx, p), "the pruner must never drop the range ahead: %s", p.child)
+	}
+
+	again, err := s.createPartitionsAhead(ctx, height+201)
+	require.NoError(t, err)
+	require.Zero(t, again, "each range is created ahead once")
+
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, (leaf+1)*SpendJournalPartitionBlocks), "the write path finds the leaf created ahead")
+	require.Equal(t, uint32(leaf+2), s.journalLeaf.Load())
 }
