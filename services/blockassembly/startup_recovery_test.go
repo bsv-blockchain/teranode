@@ -331,10 +331,9 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseA_SpentByDifferentTxCascades(
 	mockStp.AssertNumberOfCalls(t, "Remove", 3)
 }
 
-// Case (b): an unmined transaction whose input is spent by ITSELF, but whose
-// parent has a counter-conflicting child confirmed on the current chain, must
-// also be marked conflicting. At utxostore_laneMigration lanes no mined write fills
-// block IDs, so the counter is confirmed when a row of the chain takes its lane position.
+// Case (b): a tx spending its own input, whose parent has a counter-conflicting child confirmed
+// on the current chain, is marked conflicting. At utxostore_laneMigration lanes the counter is
+// confirmed when a lane row of the chain takes its position.
 func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t *testing.T) {
 	ctx := context.Background()
 
