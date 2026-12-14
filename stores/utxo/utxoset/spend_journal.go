@@ -25,6 +25,21 @@ import (
 // per-leaf autovacuum threshold below was sized for 48 blocks and is a soak-set value.
 const SpendJournalPartitionBlocks = 288
 
+// spendJournalHashWays is how many hash sub-partitions, on ukey, each journal leaf is split into.
+//
+// Every spend at the tip inserts into the one leaf covering the current height, so under load
+// thousands of backends queue on that one relation's extension lock, the lock PostgreSQL takes to
+// add pages to a table or index file. MEASURED on the drain ramp at 4,096 concurrent flushes: up to
+// 3,998 backends waiting there, and throughput falling from 95-115K to 32-56K tx/s in the runs where
+// it did. Sub-partitions are separate relations with separate extension locks, so the inserts
+// spread over this many of them, each with its own ukey index.
+//
+// ukey is the key because every journal read probes by it: a reader with one ukey reads one
+// sub-partition, and one joining a batch of keys prunes per key at run time.
+//
+// 1 keeps the unsplit leaf. It is a variable only so the benchmarks can compare widths.
+var spendJournalHashWays = 1
+
 // DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable, unless
 // utxostore_spendJournalRetentionBlocks says otherwise.
 //
@@ -233,8 +248,10 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 		key:    "spent_height",
 		lo:     lo,
 		hi:     hi,
-		with:   "fillfactor = 100, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 50000",
-		after:  []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
+		with:     journalLeafStorage(spendJournalHashWays),
+		after:    []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
+		hashKey:  "ukey",
+		hashWays: spendJournalHashWays,
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create spend-journal partition %d", leaf, err)
 	}
@@ -271,6 +288,13 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 	return nil
 }
 
+// journalLeafStorage is the storage parameters of a journal leaf split ways ways, or of each of its
+// sub-partitions. The autovacuum threshold is the leaf's, 50,000 dead rows, shared out, so a split leaf
+// is vacuumed after as many dead rows as an unsplit one.
+func journalLeafStorage(ways int) string {
+	return fmt.Sprintf("fillfactor = 100, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = %d", 50_000/max(ways, 1))
+}
+
 // partitionLeafSQL lists every leaf of one height-partitioned parent, in whichever state it
 // is in. The parent's name is substituted twice: once as the regclass the state columns are
 // judged against, and once as the name prefix that identifies an orphan.
@@ -288,6 +312,10 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 //     already pending detach", hinting at FINALIZE -- so an unhandled one wedges every
 //     future drop rather than leaking quietly.
 //
+// A leaf split into hash sub-partitions is itself a partitioned table (relkind 'p'), and is listed
+// the same way; its sub-partitions are named <leaf>_h<i>, which the name pattern does not match, so
+// they are never mistaken for leaves. Detaching or dropping the leaf takes them with it.
+//
 // Scoped to the schema that the parent's regclass resolves to, so this agrees with the
 // unqualified DETACH below about which table it means.
 const partitionLeafSQL = `
@@ -298,7 +326,7 @@ SELECT c.relname,
   LEFT JOIN pg_inherits i
          ON i.inhrelid = c.oid AND i.inhparent = '%[1]s'::regclass
  WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = '%[1]s'::regclass)
-   AND c.relkind  = 'r'
+   AND c.relkind IN ('r', 'p')
    AND c.relname ~ '^%[1]s_[0-9]+$'`
 
 // journalLeafParents are the two parents whose leaves retire TOGETHER on the journal's

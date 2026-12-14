@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/usql"
@@ -21,6 +22,15 @@ type partitionSpec struct {
 	lo, hi uint32   // the partition's range, lo inclusive and hi exclusive
 	with   string   // storage parameters for the child, without the WITH keyword; may be empty
 	after  []string // statements run on the standalone child before it is attached
+
+	// hashWays above 1 makes the child itself HASH partitioned on hashKey into that many
+	// sub-partitions, named <child>_h<i>, each with the storage parameters in with. Every
+	// row the child takes then lands in one of hashWays relations instead of one, so that
+	// many backends can grow the child at once: each relation has its own extension lock.
+	// The child is still one range partition of the parent, so DETACH and DROP of it take
+	// its sub-partitions with it in the same statement.
+	hashKey  string
+	hashWays int
 }
 
 // partitionStateSQL reports whether the named table exists and, if so, whether it is an
@@ -71,6 +81,8 @@ SELECT c.relispartition,
 // transaction is rolled back, the state is read again, and an attached partition is success.
 // Anything else, a standalone table of the name included, returns the original error.
 func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec) error {
+	started := time.Now()
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return errors.NewStorageError("[utxoset] begin partition attach of %s", spec.child, err)
@@ -108,10 +120,27 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 
 	rangeConstraint := spec.child + "_range"
 
-	statements := make([]string, 0, len(spec.after)+4)
-	statements = append(statements,
-		fmt.Sprintf(`CREATE TABLE %s (LIKE %s INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES)%s`,
-			spec.child, spec.parent, with))
+	statements := make([]string, 0, len(spec.after)+spec.hashWays+4)
+
+	if spec.hashWays > 1 {
+		// A partitioned table takes no storage parameters, so they go on each sub-partition.
+		// The child is not attached yet, so creating its sub-partitions locks nothing anyone
+		// else is using.
+		statements = append(statements,
+			fmt.Sprintf(`CREATE TABLE %s (LIKE %s INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES) PARTITION BY HASH (%s)`,
+				spec.child, spec.parent, spec.hashKey))
+
+		for i := 0; i < spec.hashWays; i++ {
+			statements = append(statements,
+				fmt.Sprintf(`CREATE TABLE %s_h%d PARTITION OF %s FOR VALUES WITH (MODULUS %d, REMAINDER %d)%s`,
+					spec.child, i, spec.child, spec.hashWays, i, with))
+		}
+	} else {
+		statements = append(statements,
+			fmt.Sprintf(`CREATE TABLE %s (LIKE %s INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES)%s`,
+				spec.child, spec.parent, with))
+	}
+
 	statements = append(statements, spec.after...)
 	statements = append(statements,
 		fmt.Sprintf(`ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s >= %d AND %s < %d)`,
@@ -138,6 +167,9 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 	if err := tx.Commit(ctx); err != nil {
 		return errors.NewStorageError("[utxoset] commit partition attach of %s", spec.child, err)
 	}
+
+	s.logger.Infof("[utxoset] created and attached partition %s of %s (%d hash sub-partitions) in %s",
+		spec.child, spec.parent, max(spec.hashWays, 1), time.Since(started).Round(time.Microsecond))
 
 	return nil
 }

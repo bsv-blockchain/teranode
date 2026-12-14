@@ -337,7 +337,7 @@ func TestPrunePassReportsTheHorizonsWhateverFails(t *testing.T) {
 func partitionNames(t *testing.T, s *Store, ctx context.Context, pattern string) map[string]bool {
 	t.Helper()
 
-	rows, err := s.pool.Query(ctx, `SELECT relname FROM pg_class WHERE relkind = 'r' AND relname ~ $1`, pattern)
+	rows, err := s.pool.Query(ctx, `SELECT relname FROM pg_class WHERE relkind IN ('r', 'p') AND relname ~ $1`, pattern)
 	require.NoError(t, err)
 
 	defer rows.Close()
@@ -375,7 +375,7 @@ func oldestPartition(t *testing.T, s *Store, ctx context.Context, pattern string
 
 	var oldest int32
 	require.NoError(t, s.pool.QueryRow(ctx,
-		`SELECT min(substring(relname from '[0-9]+$')::int) FROM pg_class WHERE relkind = 'r' AND relname ~ $1`,
+		`SELECT min(substring(relname from '[0-9]+$')::int) FROM pg_class WHERE relkind IN ('r', 'p') AND relname ~ $1`,
 		pattern).Scan(&oldest))
 
 	return uint32(oldest) //nolint:gosec // a partition number is never negative

@@ -261,12 +261,14 @@ var laneJournalScanQuery = laneJournalScanSQL
 
 // laneJournalRowsSQL is a retiring partition's live row count by the statistics, for the share of it
 // judged: n_live_tup, which inserts keep current without an ANALYZE, else reltuples; -1 when neither
-// knows. No scan.
+// knows. No scan. A partition split into hash sub-partitions has no statistics of its own, so its
+// sub-partitions' counts are summed.
 const laneJournalRowsSQL = `
-SELECT COALESCE(NULLIF(s.n_live_tup, 0), NULLIF(c.reltuples, -1)::bigint, -1)
+SELECT COALESCE(sum(COALESCE(NULLIF(s.n_live_tup, 0), NULLIF(c.reltuples, -1)::bigint)), -1)::bigint
   FROM pg_class c
   LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
- WHERE c.oid = $1::regclass`
+ WHERE c.relkind = 'r'
+   AND c.oid IN (SELECT $1::regclass UNION ALL SELECT relid FROM pg_partition_tree($1::regclass))`
 
 // judgeLeafRows judges the rows of one retiring journal partition, today's kept rows first, then
 // every other row, and says how far it got.
