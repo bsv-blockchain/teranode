@@ -91,9 +91,10 @@ const (
 // setMined pre-flight completes it when its block is mined, and the pruner's creating sweep rolls
 // it forward or back once it is old enough, parents before children. The third round sends its
 // finalizes together, so a child can be final while its parent's finalize failed. That parent has
-// every spend in place, so its roll-forward is not refused for a lost input, and the sweep never
-// rolls it back for its age while an output of it is spent. No finalize starts after the leases may
-// have gone stale. A chained create that finds a record already there makes the chained part of
+// every spend in place, so its roll-forward is not refused for a lost input, and the age rule
+// leaves it alone when the sweep reads one of its outputs as spent. A claim still being retried can
+// land after that read, but its child cannot then become final. No finalize starts after the
+// leases may have gone stale. A chained create that finds a record already there makes the chained part of
 // the list go level by level through SpendAndCreate, which rolls a tentative record forward.
 func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	list *SpendAndCreateMultiList, blockHeight uint32, items *listItems) ([]SpendAndCreateMultiResult, error) {

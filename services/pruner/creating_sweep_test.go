@@ -881,7 +881,7 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 	}{
 		{name: "the rule is off", setting: 0, childSince: 10, passes: []blockedPass{pass(80, locked()), pass(height, locked())}, noParentRead: true},
 		{name: "the sweep has seen the parent locked for exactly the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, wantRollback: true},
-		{name: "an output of the record is spent, so the record is completed and never rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&parentA, 0)}},
+		{name: "an output of the record is read as spent, so the age rule leaves the record alone", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&parentA, 0)}},
 		{name: "the record's outputs cannot be read, so it is not rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendReadErr: errors.NewStorageError("read boom")},
 		{name: "the sweep has seen the parent locked for one block less than the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age+1, locked()), pass(height, locked())}},
 		{name: "the sweep sees the parent locked for the first time, although it was stored long ago", setting: age, childSince: 10, passes: []blockedPass{pass(height, locked())}},
