@@ -33,12 +33,11 @@ import (
 //     is that range over pruner_creatingTxSweepBandCycleBlocks, rounded up, but never more than
 //     pruner_creatingTxSweepBandMaxHeights heights. Up to 144 x 18 = 2,592 heights at the defaults, a
 //     cycle takes at most 144 slice passes; past that the slice stays at 18 and a cycle takes range/18
-//     slice passes, growing with the range. Each cycle adds one pass that reads below the start, when
-//     there are heights there (none when the start is height 1).
+//     slice passes, growing with the range.
 //     The start is the lowest window lower edge read at lanes, recorded once in the blockchain
 //     service's state store, so it survives a restart. Each cycle, and the first band read after a
-//     start, also reads every height below the start once: records from before lanes, those a reorg
-//     window found there, and those of blocks validated below it.
+//     start, also reads once the heights below both the start and the window: records from before
+//     lanes, those a reorg window found there, and those of blocks validated below it.
 //
 // A start loses the window's top and the list. The first pass then reads
 // pruner_creatingTxSweepStartLookBack heights below the window top of the lowest block the pruner was
