@@ -409,7 +409,13 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			if tc.counter == nil {
 				children = []chainhash.Hash{txHash}
 			} else {
-				mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), mock.Anything).Return(tc.counter, nil)
+				// Only the field the step judges by is answered: block IDs at off, the lane position at lanes.
+				counterField := fields.BlockIDs
+				if tc.step == settings.LaneMigrationLanes {
+					counterField = fields.LanePosition
+				}
+
+				mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), fieldsContain(counterField)).Return(tc.counter, nil)
 			}
 
 			mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
