@@ -1338,10 +1338,9 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 }
 
 // lanesView is prepare for a check that acts on its answer, at lanes: it waits for the load up to
-// prepareTimeout, and when blocks of the chain are held without rows it reads the rows of every
-// block waiting for them once (rereadDue) and loads the chain again, so a parent block whose rows
-// were stored after the index loaded it is judged with them. rowless is how many blocks of the
-// chain hold no rows after that.
+// prepareTimeout, and when blocks of the chain are held without rows it tries once to read the rows
+// of every block waiting for them (rereadDue) and loads the chain again. rowless is how many blocks
+// of the chain still hold no rows, which leaves the check unjudged.
 func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.ChainView, noView string, rowless int) {
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
