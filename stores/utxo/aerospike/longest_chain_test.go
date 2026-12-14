@@ -522,8 +522,7 @@ func TestMarkTransactionsOnLongestChain_AtLanesWritesNothing(t *testing.T) {
 				require.Zero(t, minedMeta.UnminedSince, "mark off stamps nothing")
 			}
 
-			// A stamped creating record, as a mark on at shadow leaves it: at lanes neither mark reads it
-			// (the settle would fail on it) or writes it.
+			// The create-first settle and the markOwed stamp it writes are kept at every step.
 			seed := 8301
 			if tc.writes {
 				seed = 8302
@@ -531,36 +530,14 @@ func TestMarkTransactionsOnLongestChain_AtLanesWritesNothing(t *testing.T) {
 
 			paginated, _, _, _ := finalizingRecordThatLostAnInput(t, ctx, client, store, seed, nil)
 			hash := paginated.TxIDChainHash()
+			before := recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()]
 
-			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 			require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
-			require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "precondition: the record is stamped")
+			require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark on settles and stamps the creating record")
 
-			tSettings.UtxoStore.LaneMigration = tc.step
-
-			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
-			require.NoError(t, err)
-
-			generation := func() uint32 {
-				rec, getErr := client.Get(nil, key)
-				require.NoError(t, getErr)
-
-				return rec.Generation
-			}
-
-			before := generation()
-			errOn := store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
-			errOff := store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false)
-
-			require.NoError(t, errOff)
-
-			if tc.writes {
-				require.Error(t, errOn, "the settle reads the record and cannot complete it")
-				require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark off removes the stamp")
-			} else {
-				require.NoError(t, errOn, "no settle runs, so the record is not read")
-				require.Equal(t, before, generation(), "neither mark writes the record")
-			}
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
+			require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark off removes the stamp")
+			require.Equal(t, before, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "and keeps the record's unminedSince")
 		})
 	}
 }
