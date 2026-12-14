@@ -370,7 +370,7 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 		{"lanes: a row of the chain takes the position", settings.LaneMigrationLanes, rowsIdx, 1010,
 			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1010), true, ""},
 		{"lanes: block IDs alone do not confirm it", settings.LaneMigrationLanes, rowsIdx, 1003,
-			&meta.Data{BlockIDs: []uint32{1003}, LanePosition: lane.Pack(1, 61)}, counterChainIDs(900, 1003), false, ""},
+			&meta.Data{BlockIDs: []uint32{counterBlockID(1003)}, LanePosition: lane.Pack(1, 61)}, counterChainIDs(900, 1003), false, ""},
 		{"lanes: no rival needs no lane index", settings.LaneMigrationLanes, nil, 1010,
 			nil, counterChainIDs(900, 1010), false, ""},
 		{"lanes: no lane index fails closed", settings.LaneMigrationLanes, nil, 1010,
