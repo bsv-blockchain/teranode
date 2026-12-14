@@ -3051,3 +3051,32 @@ func TestSweepCreatingTxsQueuesAChildOnce(t *testing.T) {
 		})
 	}
 }
+
+// The age-rule guard keeps a record whose output is spent or cannot be read, and counts a failed read.
+func TestSweepOutputSpent(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	tx := oneOutputTx(11)
+	spender := chainhash.HashH([]byte("spender"))
+
+	for _, tc := range []struct {
+		name         string
+		resp         *utxo.SpendResponse
+		readErr      error
+		wantSpent    bool
+		wantFailures float64
+	}{
+		{name: "an unspent output", resp: &utxo.SpendResponse{}},
+		{name: "a spent output", resp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&spender, 0)}, wantSpent: true},
+		{name: "an output that cannot be read", readErr: errors.NewStorageError("read boom"), wantSpent: true, wantFailures: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSweepServer(t, &fakeSweepStore{NullStore: ns, spendResp: tc.resp, spendReadErr: tc.readErr})
+			failures := sweepFailures()
+
+			require.Equal(t, tc.wantSpent, s.outputSpent(context.Background(), 100, tx))
+			require.Equal(t, failures+tc.wantFailures, sweepFailures())
+		})
+	}
+}
