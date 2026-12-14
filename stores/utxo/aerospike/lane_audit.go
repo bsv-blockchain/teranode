@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -66,8 +67,11 @@ var laneAuditBins = []string{
 	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.Utxos.String(),
 	fields.LanePosition.String(), fields.ParentLanePositions.String(), fields.SpendingLanePositions.String(),
 	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(),
-	fields.BlockHeights.String(), fields.SubtreeIdxs.String(),
 }
+
+// laneNumberingBins are the bins numbering reads beside laneAuditBins. A scan without numbering
+// leaves them out, so it returns the same records the audit always did.
+var laneNumberingBins = []string{fields.BlockHeights.String(), fields.SubtreeIdxs.String()}
 
 // spentUtxoSize is a spent slot in the utxos bin: the 32-byte utxo hash and 36 bytes of spending
 // data. An unspent slot is the hash alone.
@@ -231,7 +235,12 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *a
 		}()
 	}
 
-	stmt := aerospike.NewStatement(namespace, set, laneAuditBins...)
+	bins := laneAuditBins
+	if number != nil {
+		bins = append(slices.Clone(laneAuditBins), laneNumberingBins...)
+	}
+
+	stmt := aerospike.NewStatement(namespace, set, bins...)
 
 	recordset, aErr := client.QueryPartitions(aerospike.NewQueryPolicy(), stmt, aerospike.NewPartitionFilterByRange(partition, 1))
 	if aErr != nil {
@@ -265,8 +274,8 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *a
 }
 
 // auditLaneRecord tallies one record, and hands a master record to number when it is set. A record
-// without a 32-byte txid bin is not a transaction record; one holding none of laneAuditBins never
-// reaches it, since the scan names its bins. A master record is the one whose key is its txid; any
+// without a 32-byte txid bin is not a transaction record; one holding none of the bins the scan
+// names never reaches it. A master record is the one whose key is its txid; any
 // other with a txid is a page, which numbering leaves to its master.
 func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tally, chain *audit.Chain, number *backfill.IndexWriter) error {
 	bins := rec.Bins

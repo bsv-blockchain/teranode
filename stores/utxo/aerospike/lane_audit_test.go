@@ -292,6 +292,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
 	put([]byte("no txid"), aerospike.BinMap{"other": 1, fields.BlockIDs.String(): []interface{}{11}})
+	// Numbering's bins are read only when numbering: without it this record holds none the scan names.
+	put([]byte("heights only"), aerospike.BinMap{"other": 1, fields.BlockHeights.String(): []interface{}{100}, fields.SubtreeIdxs.String(): []interface{}{0}})
 
 	partitions := make([]int, 4096)
 	for i := range partitions {
