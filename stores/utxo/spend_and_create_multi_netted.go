@@ -91,7 +91,9 @@ const (
 // rolls it forward or back once it is old enough, parents before children. The third round sends
 // its finalizes together, so a child can be final while its parent's finalize failed. That parent
 // has every spend in place, so its roll-forward is not refused for a lost input, and the sweep never
-// rolls it back for its age while an output of it is spent. A chained create that finds a record
+// rolls it back for its age while an output of it is spent by a final record. No finalize starts
+// after the leases may have gone stale, so a child cannot become final after the sweep found the
+// parent's lease stale and checked the child. A chained create that finds a record
 // already there makes the chained part of the list go level by level through SpendAndCreate, which
 // rolls a tentative record forward.
 func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
@@ -414,8 +416,20 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 		}
 
 		// Concurrent finalizes, which the store's batcher sends together. The lease of the call that
-		// creates a record is its attempt token.
-		runDetachedWave(context.WithoutCancel(ctx), bound, widths.Create, finalize, func(callCtx context.Context, i int) {
+		// creates a record is its attempt token. No finalize starts after the leases may have gone
+		// stale: a parent whose lease is stale can be rolled back, and its child must not become final
+		// after the sweep has checked it.
+		runDetachedWave(context.WithoutCancel(ctx), bound, widths.Create, finalize, func(waveCtx context.Context, i int) {
+			callCtx, cancel := context.WithDeadline(waveCtx, spendDeadline)
+			defer cancel()
+
+			if callCtx.Err() != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
+					Err: errors.NewProcessingError("SpendAndCreateMulti: the leases of the list may be stale, %s is left creating for recovery", txids[i], callCtx.Err())}
+
+				return
+			}
+
 			finErr := w.FinalizeTransaction(callCtx, txs[i], attempt[i], attempt[i])
 
 			switch {

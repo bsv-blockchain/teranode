@@ -51,8 +51,9 @@ type nettedRecorder struct {
 	failFinalize bool
 	// failSpendOf fails the spend of that transaction's inputs with no answer, so its outcome is unknown.
 	failSpendOf *chainhash.Hash
-	// onCreate runs after every tentative create.
-	onCreate func()
+	// onCreate runs after every tentative create, and afterSpend after every spend of inputs.
+	onCreate   func()
+	afterSpend func()
 
 	mu    sync.Mutex
 	calls []nettedCall
@@ -114,7 +115,13 @@ func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, l
 		return nil, errors.NewStorageError("injected spend timeout")
 	}
 
-	return r.Store.SpendInputs(ctx, tx, h, lanePos, inputs, flags)
+	spends, err := r.Store.SpendInputs(ctx, tx, h, lanePos, inputs, flags)
+
+	if r.afterSpend != nil {
+		r.afterSpend()
+	}
+
+	return spends, err
 }
 
 func (r *nettedRecorder) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
@@ -418,6 +425,31 @@ func TestNettedListWrite(t *testing.T) {
 		requireTentativeWithoutLease(t, ctx, store, w.Txs[4])
 	})
 
+	t.Run("no finalize starts once the leases may be stale", func(t *testing.T) {
+		_, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.SpendRollbackTimeout = 2 * time.Second })
+		ctx := context.Background()
+
+		const height = 1750
+
+		w := deepWorkload(t, 0x65, 3, 2)
+		w.StoreRoots(t, store, height-1)
+
+		rec := newNettedRecorder(store)
+		rec.afterSpend = func() { time.Sleep(2500 * time.Millisecond) }
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Zero(t, rec.count(callFinalize), "no finalize is sent after the deadline")
+
+		for i := 2; i < len(w.Txs); i++ {
+			require.Equal(t, utxostore.MultiTxFailed, results[i].Status, "tx %d", i)
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, w.Txs[i].TxIDChainHash(), got))
+			require.True(t, got.Creating, "tx %d is left tentative", i)
+		}
+	})
+
 	t.Run("a list cancelled after its creates leaves its records tentative without leases", func(t *testing.T) {
 		_, store := newNettedStore(t)
 
@@ -454,7 +486,8 @@ func TestNettedListWrite(t *testing.T) {
 }
 
 // A claim writes only into a record still creating under the caller's attempt: a wrong token, a
-// record rolling back and a final record each answer ErrTxExists, and a malformed claim writes nothing.
+// record rolling back, a final record and a locked one (unless the list ignores locks) each answer
+// ErrTxExists, and a malformed claim writes nothing.
 func TestWriteClaimsTokenFilter(t *testing.T) {
 	_, store := newNettedStore(t)
 	ctx := context.Background()
@@ -531,6 +564,19 @@ func TestWriteClaimsTokenFilter(t *testing.T) {
 	errs = store.WriteClaims(ctx, []*bt.Tx{twin}, [][]byte{twinMd.Attempt}, [][]utxostore.PrefilledSpend{mismatched}, height, true)
 	require.ErrorIs(t, errs[0], errors.ErrUtxoHashMismatch, "a claim whose input does not match the output is refused")
 	requireUnspent(t, store, twin, 0)
+
+	// A locked parent takes a claim only from a list that ignores locks.
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*twin.TxIDChainHash()}, true))
+
+	matched := [][]utxostore.PrefilledSpend{{{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None, UTXOHash: twinHash}}}
+
+	errs = store.WriteClaims(ctx, []*bt.Tx{twin}, [][]byte{twinMd.Attempt}, matched, height, false)
+	require.ErrorIs(t, errs[0], errors.ErrTxExists, "a locked parent is refused when the list does not ignore locks")
+	requireUnspent(t, store, twin, 0)
+
+	errs = store.WriteClaims(ctx, []*bt.Tx{twin}, [][]byte{twinMd.Attempt}, matched, height, true)
+	require.NoError(t, errs[0])
+	requireSpender(t, store, twin, 0, child, 0)
 }
 
 // refusableList stores a grandparent G and returns a list R, P, C: R spends G:0, P spends R:0 and

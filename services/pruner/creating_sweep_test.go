@@ -111,6 +111,14 @@ type fakeSweepStore struct {
 	// spendResp and spendReadErr are what GetSpend answers for every output.
 	spendResp    *utxo.SpendResponse
 	spendReadErr error
+	// spendScript, when set, is popped once per SpendAndCreate call in place of spendErr and spendSpends.
+	spendScript []scriptedSpend
+}
+
+// scriptedSpend is one SpendAndCreate answer of fakeSweepStore.spendScript.
+type scriptedSpend struct {
+	err    error
+	spends []*utxo.Spend
 }
 
 func (f *fakeSweepStore) GetSpend(context.Context, *utxo.Spend) (*utxo.SpendResponse, error) {
@@ -230,7 +238,14 @@ func (f *fakeSweepStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint32, 
 	f.spendOpts = opts
 	f.trace = append(f.trace, "spend")
 
-	if f.spendErr != nil {
+	if len(f.spendScript) > 0 {
+		next := f.spendScript[0]
+		f.spendScript = f.spendScript[1:]
+
+		if next.err != nil {
+			return nil, next.spends, next.err
+		}
+	} else if f.spendErr != nil {
 		return nil, f.spendSpends, f.spendErr
 	}
 
@@ -2935,4 +2950,36 @@ func TestSweepCreatingTxsRollsBackAListThatLostAnInput(t *testing.T) {
 	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
 	require.True(t, md.Creating, "the child is rolled back, never finalized")
 	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A record refused for a parent still creating is tried again in the same pass once the sweep has
+// tried that parent, here found already finalized by another actor.
+func TestSweepCreatingTxsRetriesAChildOnceItsParentIsFoundFinal(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	parent := oneOutputTx(7)
+	parentHash := *parent.TxIDChainHash()
+	child := txWithParents(1, parentHash)
+	childHash := *child.TxIDChainHash()
+
+	store := &fakeSweepStore{
+		NullStore: ns,
+		stale:     []chainhash.Hash{childHash, parentHash},
+		getResp: map[chainhash.Hash]*meta.Data{
+			childHash:  {Creating: true, Attempt: sweepToken, Tx: child},
+			parentHash: {Tx: parent},
+		},
+		spendScript: []scriptedSpend{{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &parentHash, Err: errors.ErrTxCreating}}}},
+	}
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	s := newSweepServer(t, store)
+	s.blockAssemblyClient = ba
+	s.sweepCreatingTxs(context.Background(), 100)
+
+	require.Equal(t, []chainhash.Hash{childHash, childHash}, store.spends, "the child is tried again after its parent")
+	require.Equal(t, []chainhash.Hash{childHash}, store.finalized)
 }

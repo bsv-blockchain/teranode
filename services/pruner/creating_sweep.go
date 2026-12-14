@@ -89,8 +89,8 @@ type handOff struct {
 //
 // Convergence above the cap. The query has no cursor: every pass asks for one page of at most
 // pruner_creatingTxSweepMaxPerPass records from the whole range. A record whose parent is still
-// creating is tried again in the same pass once that parent has healed, so a chain whose records
-// are all in one page heals in that pass. A record whose parent is outside the page
+// creating is tried again in the same pass once that parent has been tried again, so a chain whose
+// records are all in one page heals in that pass. A record whose parent is outside the page
 // waits for a pass that takes it after its parent has healed. What keeps it from stalling is that the store does not return the
 // same page twice: on a single-node Aerospike, 12 passes of 1000 over 4000 creating records shared
 // about a quarter of their hashes with the first page, which is what a random page would share,
@@ -294,7 +294,8 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			// when the record is that old and every parent that blocked it has been blocked for that
 			// long too: one that is not committing keeps the inputs that did spend, and every output of
 			// the record, unspendable for as long as it lasts.
-			if utxo.IsUnwinnableSpendError(rfErr) || (isTransientSpendError(rfErr) && s.blockedByParentsForLong(ctx, blockHeight, md.UnminedSince, rfSpends, parentBlocked) && !s.outputSpent(ctx, blockHeight, md.Tx)) {
+			unwinnable := utxo.IsUnwinnableSpendError(rfErr)
+			if unwinnable || (isTransientSpendError(rfErr) && s.blockedByParentsForLong(ctx, blockHeight, md.UnminedSince, rfSpends, parentBlocked)) {
 				// A lease that is still live belongs to a spender that returned with an unknown
 				// outcome or crashed. The rollback would wait for it, so the record is left for a
 				// later pass, when the lease is stale.
@@ -302,6 +303,12 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 					s.logger.Warnf("[pruner][creating-sweep][%d] %s cannot be completed but a spender may still hold a lease on it, will retry next block: %v", blockHeight, hash, liveErr)
 					prunerCreatingSweepFailures.Inc()
 
+					return nil
+				}
+
+				// Read only once the leases are stale: no list that wrote this record starts a finalize
+				// after that, so a child read as creating here stays creating.
+				if !unwinnable && s.outputSpent(ctx, blockHeight, md.Tx) {
 					return nil
 				}
 
@@ -375,16 +382,15 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 	}
 
 	// A record is final only after every parent it spends is final, so a record refused for a parent
-	// still creating is tried again in this pass once that parent has healed. A chain of tentative
-	// records in the page heals in one pass, parents before children, and each record is retried
-	// only when a parent that refused it heals.
+	// still creating is tried again in this pass once that parent has been tried again. A chain of
+	// tentative records in the page heals in one pass, parents before children, and a record is
+	// retried only after a parent that refused it.
 	waitingOn := make(map[chainhash.Hash][]chainhash.Hash)
 	waits := make(map[chainhash.Hash]bool)
 
 	var ready []chainhash.Hash
 
 	try := func(hash chainhash.Hash) {
-		before := progressed
 		blockers := heal(hash)
 
 		waits[hash] = len(blockers) > 0
@@ -393,7 +399,9 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			waitingOn[parent] = append(waitingOn[parent], hash)
 		}
 
-		if len(blockers) == 0 && progressed > before {
+		// The record healed, was found healed by another actor, or failed for a reason of its own:
+		// either way the records it refused are tried again once.
+		if len(blockers) == 0 {
 			ready = append(ready, waitingOn[hash]...)
 			delete(waitingOn, hash)
 		}
