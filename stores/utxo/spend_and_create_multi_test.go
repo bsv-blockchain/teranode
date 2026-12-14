@@ -500,16 +500,24 @@ func TestBelowCheckpointListWithoutListLanesNamesNoPositions(t *testing.T) {
 }
 
 // nettingMultiStore is optionRecordingMultiStore for a store that nets lists above the checkpoint.
-// A list of roots reaches no other UnfinishedListWriter method, so the rest are left unset.
+// It counts ClaimableRecord, which only the netted write asks, and answers false, so every chained
+// transaction is written level by level through SpendAndCreate.
 type nettingMultiStore struct {
 	*optionRecordingMultiStore
-	UnfinishedListWriter
+	NettedListWriter
+	claimableAsked int
 }
 
 func (s *nettingMultiStore) NetsAboveCheckpoint() bool { return true }
 
-// A list above the checkpoint on a store that nets lists takes the netted write, whose spends refuse a
-// missing parent output and mark a list spend; a list carrying mined block infos is written level by level.
+func (s *nettingMultiStore) ClaimableRecord(*bt.Tx) bool {
+	s.claimableAsked++
+
+	return false
+}
+
+// A list above the checkpoint on a store that nets lists takes the netted write; a list carrying mined
+// block infos is written level by level.
 func TestListAboveCheckpointNetsWithoutMinedBlockInfos(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -521,17 +529,16 @@ func TestListAboveCheckpointNetsWithoutMinedBlockInfos(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := multiTx(t, 1, 1, outsideOutpoint(1))
+			child := multiTx(t, 2, 1, outOf(root, 0))
 
 			lanes := &laneRecordingMultiStore{positions: map[chainhash.Hash]uint64{}, existing: map[chainhash.Hash]bool{}, spendLane: map[chainhash.Hash]uint64{}}
 			store := &nettingMultiStore{optionRecordingMultiStore: &optionRecordingMultiStore{laneRecordingMultiStore: lanes, created: map[chainhash.Hash]*CreateOptions{}}}
 
-			_, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2), []*bt.Tx{root}, 100, tc.opts...)
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2), []*bt.Tx{root, child}, 100, tc.opts...)
 			require.NoError(t, err)
-
-			created := store.created[*root.TxIDChainHash()]
-			require.NotNil(t, created)
-			require.Equal(t, tc.wantNetted, created.IgnoreFlags.ListSpend)
-			require.Equal(t, tc.wantNetted, created.IgnoreFlags.RequireParentOutputs)
+			require.Len(t, results, 2)
+			require.Equal(t, tc.wantNetted, store.claimableAsked > 0)
+			require.NotNil(t, store.created[*child.TxIDChainHash()])
 		})
 	}
 }

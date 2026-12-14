@@ -387,11 +387,11 @@ func SpendAndCreateMultiSpendFailsPartway(t *testing.T, db utxostore.Store) {
 	}
 
 	// No spend of a failed or parent-failed transaction is left anywhere: its
-	// parents' outputs are either unspent or spent by someone else. An unfinished
-	// record a netted list left keeps its spends for the caller's fallback.
+	// parents' outputs are either unspent or spent by someone else. A tentative
+	// record a netted list left keeps its spends for create-first's healers.
 	labels := w.labels()
 	for i := range w.Txs {
-		if !failed[i] || leftUnfinished(t, db, w.Txs[i]) {
+		if !failed[i] || leftTentative(t, db, w.Txs[i]) {
 			continue
 		}
 

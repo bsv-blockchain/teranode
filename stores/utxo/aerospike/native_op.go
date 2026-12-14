@@ -452,17 +452,11 @@ func (s *Store) executeTeranodeUDF(
 	udfFnName string,
 	args []any,
 ) (any, aerospike.Error) {
-	return s.client.Execute(udfPolicy, key, LuaPackage, udfFnName, udfValues(args)...)
-}
-
-// udfValues converts a teranode op's arguments to the values of its UDF call.
-func udfValues(args []any) []aerospike.Value {
-	values := make([]aerospike.Value, len(args))
+	udfArgs := make([]aerospike.Value, len(args))
 	for i, a := range args {
-		values[i] = aerospike.NewValue(a)
+		udfArgs[i] = aerospike.NewValue(a)
 	}
-
-	return values
+	return s.client.Execute(udfPolicy, key, LuaPackage, udfFnName, udfArgs...)
 }
 
 // detectNativeTeranodeOpSupport probes the cluster to confirm it

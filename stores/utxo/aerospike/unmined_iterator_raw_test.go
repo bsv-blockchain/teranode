@@ -189,66 +189,6 @@ func TestRawUnminedHandler_SkipsConflicting(t *testing.T) {
 	require.Empty(t, collectResults(it))
 }
 
-// A list's unfinished record answers a hashed Skip, so block assembly also leaves out the children
-// whose claims it holds; any other record still holding the creating bin is left out with no answer.
-func TestRawUnminedHandler_SkipsUnfinishedWithoutMissingFileOptIn(t *testing.T) {
-	for _, tc := range []struct {
-		name                string
-		skipMissingExternal bool
-		totalExtraRecs      int64
-		external            bool
-		createFirstBin      string
-		leftOut             bool
-	}{
-		{name: "ordinary iterator"},
-		{name: "missing-file iterator", skipMissingExternal: true},
-		{name: "multi-record create still holding the bin", totalExtraRecs: 2, leftOut: true},
-		{name: "external create still holding the bin", external: true, leftOut: true},
-		{name: "create-first attempt's record", createFirstBin: fields.Attempt.String(), leftOut: true},
-		{name: "rolling back create-first record", createFirstBin: fields.RollingBack.String(), leftOut: true},
-		{name: "hold of a rolled back attempt", createFirstBin: fields.Hold.String(), leftOut: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			it, h := newRawTestHandler(t)
-			it.skipMissingExternal = tc.skipMissingExternal
-
-			base := rawMainRecordBins(1)
-			if tc.external {
-				// Its parents come from a bin of references, so no external store is read.
-				parent := rawParentOf(1)
-				reference := binary.LittleEndian.AppendUint32(parent.CloneBytes(), 0)
-				base = append(rawExternalRecordBins(1), rawBin{fields.Inputs.String(), particle_type.LIST, encInputs(reference)})
-			}
-
-			bins := append(base, rawBin{fields.Creating.String(), particle_type.BOOL, encBool(true)})
-			if tc.totalExtraRecs > 0 {
-				bins = append(bins, rawBin{fields.TotalExtraRecs.String(), particle_type.INTEGER, encInt(tc.totalExtraRecs)})
-			}
-
-			if tc.createFirstBin != "" {
-				bins = append(bins, rawBin{tc.createFirstBin, particle_type.BOOL, encBool(true)})
-			}
-
-			require.NoError(t, feed(t, h, bins))
-			require.NoError(t, h.flush())
-
-			txs := collectResults(it)
-			if tc.leftOut {
-				require.Empty(t, txs)
-
-				return
-			}
-
-			require.Len(t, txs, 1)
-			require.True(t, txs[0].Skip)
-			require.NotNil(t, txs[0].Node)
-			var want chainhash.Hash
-			binary.LittleEndian.PutUint64(want[:], 2)
-			require.Equal(t, want, txs[0].Hash)
-		})
-	}
-}
-
 func TestRawUnminedHandler_CoinbaseYieldsSkip(t *testing.T) {
 	it, h := newRawTestHandler(t)
 

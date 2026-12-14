@@ -214,12 +214,7 @@ func (b *BatchStoreItem) complete(err error) {
 // Returns:
 //   - Transaction metadata
 //   - Any error that occurred
-func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
-	return s.create(ctx, tx, blockHeight, nil, opts...)
-}
-
-// create is Create, writing the record unfinished when unfinished is not nil.
-func (s *Store) create(ctx context.Context, tx *bt.Tx, blockHeight uint32, unfinished *unfinishedCreate, opts ...utxo.CreateOption) (_ *meta.Data, err error) {
+func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (_ *meta.Data, err error) {
 	createOptions := &utxo.CreateOptions{}
 	for _, opt := range opts {
 		opt(createOptions)
@@ -274,7 +269,7 @@ func (s *Store) create(ctx context.Context, tx *bt.Tx, blockHeight uint32, unfin
 	// when creating conflicting transactions, we must set the conflictingChildren in all the parents
 	// we should do this before we store the transaction, so we are sure the parents have been updated properly
 	if txMeta.Conflicting {
-		if err = s.updateParentConflictingChildren(ctx, tx); err != nil {
+		if err = s.updateParentConflictingChildren(tx); err != nil {
 			return nil, errors.NewProcessingError("failed to update parent conflicting children", err)
 		}
 	}
@@ -330,14 +325,6 @@ func (s *Store) create(ctx context.Context, tx *bt.Tx, blockHeight uint32, unfin
 		group:        group,
 	}
 
-	if unfinished != nil {
-		if item.lanes == nil {
-			item.lanes = &batchStoreLanes{}
-		}
-
-		item.lanes.unfinished = unfinished
-	}
-
 	// Guard the enqueue: Store.Close closes the store batcher first, so a Create
 	// racing shutdown would otherwise panic. Complete the item so the shared wait
 	// below returns and the existing item.result read surfaces the error.
@@ -382,13 +369,11 @@ func (s *Store) create(ctx context.Context, tx *bt.Tx, blockHeight uint32, unfin
 }
 
 // batchStoreLanes is a create's lane positions, its own and its parents', and the slot moves it
-// records as owed. It also carries an unfinished create's extra bins (utxo.UnfinishedListWriter),
-// so the item keeps its size.
+// records as owed.
 type batchStoreLanes struct {
-	position   uint64
-	parents    []uint64
-	owed       []uint32
-	unfinished *unfinishedCreate
+	position uint64
+	parents  []uint64
+	owed     []uint32
 }
 
 // newBatchStoreLanes is the lanes a create carries, nil when it has neither its own position nor
@@ -632,21 +617,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
-		// The readers check an unfinished record only on the inline path, so it is never external.
-		if external && bItem.unfinishedCreate() != nil {
-			bItem.complete(errors.NewProcessingError("[sendStoreBatch] an unfinished create of %s would be stored externally", bItem.txHash))
-			resultHandledElsewhere[idx] = true
-			batchRecords[idx] = aerospike.NewBatchRead(nil, placeholderKey, nil)
-
-			continue
-		}
-
 		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
 		if err == nil {
 			binsToStore, err = withParentLanes(binsToStore, bItem)
-		}
-		if err == nil {
-			binsToStore, err = withUnfinished(binsToStore, bItem.unfinishedCreate())
 		}
 		if err != nil {
 			bItem.complete(errors.NewProcessingError("could not get bins to store", err))
@@ -857,12 +830,6 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			if aErr, ok := err.(*aerospike.AerospikeError); ok {
 				if aErr.ResultCode == types.KEY_EXISTS_ERROR {
 					batch[idx].complete(errors.NewTxExistsError("[sendStoreBatch-2] %v already exists in store", batch[idx].txHash))
-					continue
-				}
-
-				if aErr.ResultCode == types.RECORD_TOO_BIG && batch[idx].unfinishedCreate() != nil {
-					// Pages are written finished by their own create, so an unfinished record is one record or none.
-					batch[idx].complete(errors.NewProcessingError("[sendStoreBatch] unfinished create of %s does not fit one record", batch[idx].txHash))
 					continue
 				}
 
@@ -1913,7 +1880,7 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 
 	if err != nil {
 		if isKeyExists(err) {
-			return nil, "", utxo.MarkCreateLockHeld(errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash))
+			return nil, "", errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash)
 		}
 		if isInDoubt(err) {
 			// The lock may have been written before the timeout. The token fence

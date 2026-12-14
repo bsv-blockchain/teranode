@@ -724,16 +724,6 @@ type creatingState struct {
 	hold            bool
 	busy            bool
 	hasUnminedSince bool
-	// external says the transaction is stored externally; it tells a list's unfinished record apart
-	// (listUnfinished).
-	external bool
-}
-
-// listUnfinished reports whether the record is one a netted list write left unfinished
-// (utxo.UnfinishedListWriter, unfinishedShape): creating on a single inline record, with no attempt
-// token and no rollback.
-func (c creatingState) listUnfinished() bool {
-	return c.creating && len(c.attempt) == 0 && !c.rollingBack && !c.hold && c.childCount == 0 && !c.external
 }
 
 // creatingStateBins are the bins readCreatingState reads.
@@ -748,7 +738,6 @@ var creatingStateBins = []string{
 	fields.Busy.String(),
 	fields.TotalExtraRecs.String(),
 	fields.UnminedSince.String(),
-	fields.External.String(),
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
@@ -777,7 +766,6 @@ func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 	state.hold, _ = rec.Bins[fields.Hold.String()].(bool)
 	state.busy, _ = rec.Bins[fields.Busy.String()].(bool)
 	state.attempt, _ = rec.Bins[fields.Attempt.String()].([]byte)
-	state.external, _ = rec.Bins[fields.External.String()].(bool)
 
 	if v, ok := rec.Bins[fields.HoldUntil.String()].(int); ok {
 		state.holdUntil = int64(v)

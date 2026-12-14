@@ -216,16 +216,11 @@ type SpendAndCreateMultiStore interface {
 // With WithBelowCheckpoint it writes in two waves instead; see
 // writeCreateThenSpend.
 //
-// On a store that writes unfinished records (an UnfinishedListWriter whose
-// NetsAboveCheckpoint is on), a list with no mined block information goes to
-// writeNetted instead, in about three rounds whatever its depth: unfinished
-// records, then their spends, then the finish. There a record that exists may not
-// have made its spends yet. Readers take an unfinished record as missing, and a
-// later combined SpendAndCreate of its transaction finishes it once that call's
-// own spends have landed. A record whose spend met a double spend is settled as
-// conflicting by the fallback. One refused for every writer (RefusedForEveryWriter:
-// a frozen or mismatched input, or an immature coinbase in a block) is released by
-// the validator. A record no later write reaches stays unfinished.
+// On a store that nets lists (a NettedListWriter whose NetsAboveCheckpoint is
+// on), a list with no mined block information goes to writeNetted instead, in
+// three rounds whatever its depth: tentative create-first records, then their
+// spends, then their finalize. A record left tentative is ended by create-first's
+// own healers.
 func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	blockHeight uint32, opts ...CreateOption) ([]SpendAndCreateMultiResult, error) {
 	list, err := PrepareSpendAndCreateMulti(txs, opts...)
@@ -243,7 +238,7 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		return writeCreateThenSpend(ctx, s, widths, txs, list, blockHeight, items)
 	}
 
-	if w, ok := asUnfinishedListWriter(s); ok && len(list.Options.MinedBlockInfos) == 0 {
+	if w, ok := asNettedListWriter(s); ok && len(list.Options.MinedBlockInfos) == 0 {
 		return writeNetted(ctx, s, w, widths, txs, list, blockHeight, items)
 	}
 
@@ -254,12 +249,8 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		all[i] = i
 	}
 
-	// Unfinished records outlive the setting and a list with mined-block infos, so a record found
-	// marked is carried on here too (spendAndCreateFound).
-	found, _ := s.(UnfinishedListWriter)
-
 	err = writeLevels(ctx, widths.Level, all, list.ParentsInList, list.TxIDs, results, func(callCtx context.Context, i int) {
-		md, spends, err := spendAndCreateFound(callCtx, s, found, txs[i], list.TxIDs[i], blockHeight, items.option(i))
+		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i))
 		results[i] = levelResult(md, spends, err)
 	})
 

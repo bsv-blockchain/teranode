@@ -106,12 +106,12 @@ func requireNotStored(t testing.TB, db utxostore.Store, txs ...*bt.Tx) {
 	}
 }
 
-// leftUnfinished reports whether tx has an unfinished record (utxostore.UnfinishedListWriter): a netted
-// list leaves a failed transaction's record so, for the caller's fallback to finish or settle.
-func leftUnfinished(t testing.TB, db utxostore.Store, tx *bt.Tx) bool {
+// leftTentative reports whether tx has a tentative create-first record (utxostore.NettedListWriter): a
+// netted list leaves a failed transaction's record so, for create-first's healers to end.
+func leftTentative(t testing.TB, db utxostore.Store, tx *bt.Tx) bool {
 	t.Helper()
 
-	if w, ok := utxostore.As[utxostore.UnfinishedListWriter](db); !ok || !w.NetsAboveCheckpoint() {
+	if w, ok := utxostore.As[utxostore.NettedListWriter](db); !ok || !w.NetsAboveCheckpoint() {
 		return false
 	}
 
@@ -126,12 +126,12 @@ func leftUnfinished(t testing.TB, db utxostore.Store, tx *bt.Tx) bool {
 }
 
 // requireNoFinishedRecord checks that no finished record exists for any of txs: a store that nets
-// lists may leave one unfinished (leftUnfinished).
+// lists may leave one tentative (leftTentative).
 func requireNoFinishedRecord(t testing.TB, db utxostore.Store, txs ...*bt.Tx) {
 	t.Helper()
 
 	for i, tx := range txs {
-		if !leftUnfinished(t, db, tx) {
+		if !leftTentative(t, db, tx) {
 			requireNotStored(t, db, tx)
 			continue
 		}

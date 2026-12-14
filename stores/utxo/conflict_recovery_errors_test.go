@@ -383,45 +383,6 @@ func TestProcessConflicting_FinishedRecordAcceptsAppliedExtraWinner(t *testing.T
 	require.Equal(t, 1, completed)
 }
 
-// An unspent output of an unfinished parent reads as unspent to the conflict checklist; anything else
-// GetSpend reports as not found stays not found, an outpoint past the parent's outputs included.
-func TestConflictGetSpend_UnfinishedParent(t *testing.T) {
-	parent := oneInputTx(t, chainhash.Hash{0x01})
-	parent.Outputs = []*bt.Output{{Satoshis: 1000, LockingScript: bscript.NewFromBytes([]byte{0x51})}}
-	parentID := *parent.TxIDChainHash()
-
-	cases := []struct {
-		name       string
-		vout       uint32
-		status     Status
-		parent     *meta.Data
-		parentErr  error
-		wantStatus Status
-	}{
-		{name: "unspent output of an unfinished parent", status: Status_NOT_FOUND, parent: &meta.Data{Creating: true, Tx: parent}, wantStatus: Status_OK},
-		{name: "outpoint past the parent's outputs", vout: uint32(len(parent.Outputs)), status: Status_NOT_FOUND, parent: &meta.Data{Creating: true, Tx: parent}, wantStatus: Status_NOT_FOUND},
-		{name: "finished parent", status: Status_NOT_FOUND, parent: &meta.Data{Tx: parent}, wantStatus: Status_NOT_FOUND},
-		{name: "unfinished parent read without its body", status: Status_NOT_FOUND, parent: &meta.Data{Creating: true}, wantStatus: Status_NOT_FOUND},
-		{name: "parent read fails", status: Status_NOT_FOUND, parentErr: errInjected, wantStatus: Status_NOT_FOUND},
-		{name: "spent output", status: Status_SPENT, wantStatus: Status_SPENT},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := errStore{
-				getSpend: func(*Spend) (*SpendResponse, error) { return &SpendResponse{Status: int(tc.status)}, nil },
-				get: func(*chainhash.Hash, ...fields.FieldName) (*meta.Data, error) {
-					return tc.parent, tc.parentErr
-				},
-			}
-
-			got, err := conflictGetSpend(context.Background(), s, &Spend{TxID: &parentID, Vout: tc.vout})
-			require.NoError(t, err)
-			require.Equal(t, int(tc.wantStatus), got.Status)
-		})
-	}
-}
-
 // A store that wraps another must hand the context of Unspend on unchanged. A create-first reversal
 // tells the store that reverses its spends which record it undoes and at what height the call ran,
 // through the context, and a wrapper that builds a new one makes the store clear spends it must keep.

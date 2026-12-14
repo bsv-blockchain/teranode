@@ -572,23 +572,6 @@ func (c *Client) Execute(policy *aerospike.WritePolicy, key *aerospike.Key, pack
 	return ret, err
 }
 
-// ExecuteOnce is Execute without the overload retry: an overload answer (DEVICE_OVERLOAD,
-// MAX_ERROR_RATE) is returned at once instead of sent again after a wait. A caller that re-reads a
-// record before each send of a write uses it, so no send lands after a later read.
-func (c *Client) ExecuteOnce(policy *aerospike.WritePolicy, key *aerospike.Key, packageName string, functionName string, args ...aerospike.Value) (any, aerospike.Error) {
-	if err := c.acquirePermit(policy); err != nil {
-		return nil, err
-	}
-	defer c.releasePermit()
-
-	start := gocore.CurrentTime()
-	defer func() {
-		c.stats.stat.NewStat("Execute: " + functionName).AddTime(start)
-	}()
-
-	return c.Client.Execute(policy, key, packageName, functionName, args...)
-}
-
 // BatchOperate is a wrapper around aerospike.Client.BatchOperate that uses semaphore to limit concurrent connections.
 func (c *Client) BatchOperate(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 	c.beginOp()
@@ -739,29 +722,22 @@ func (c *Client) acquirePermit(policy any) aerospike.Error {
 		return nil
 	}
 
-	// The semaphore wait is a fraction of the total timeout, so the wait and the operation together
-	// stay within bounds.
-	timer := time.NewTimer(PermitWait(totalTimeout))
+	// Calculate semaphore timeout as a fraction of total timeout
+	// This ensures total operation time (semaphore wait + actual operation) stays within bounds
+	semaphoreTimeout := time.Duration(float64(totalTimeout) * semaphoreTimeoutFraction)
+	if semaphoreTimeout < minSemaphoreTimeout {
+		semaphoreTimeout = minSemaphoreTimeout
+	}
+
+	timer := time.NewTimer(semaphoreTimeout)
 	defer timer.Stop()
 
 	select {
 	case c.connSemaphore <- struct{}{}:
 		return nil
 	case <-timer.C:
-		return NewPermitTimeoutError()
+		return newPermitTimeoutError()
 	}
-}
-
-// PermitWait is how long a call whose policy has a TotalTimeout of totalTimeout waits for a
-// connection permit before it is refused with a PermitTimeoutError: semaphoreTimeoutFraction of it,
-// and at least minSemaphoreTimeout. A totalTimeout of 0 or less waits until a permit frees, and
-// PermitWait answers 0 for it.
-func PermitWait(totalTimeout time.Duration) time.Duration {
-	if totalTimeout <= 0 {
-		return 0
-	}
-
-	return max(time.Duration(float64(totalTimeout)*semaphoreTimeoutFraction), minSemaphoreTimeout)
 }
 
 // PermitTimeoutError is the error a wrapper method returns when it waited too
@@ -774,8 +750,7 @@ type PermitTimeoutError struct {
 	*aerospike.AerospikeError
 }
 
-// NewPermitTimeoutError is the error a wrapper method returns when no connection permit came in time.
-func NewPermitTimeoutError() *PermitTimeoutError {
+func newPermitTimeoutError() *PermitTimeoutError {
 	return &PermitTimeoutError{AerospikeError: &aerospike.AerospikeError{ResultCode: types.TIMEOUT}}
 }
 

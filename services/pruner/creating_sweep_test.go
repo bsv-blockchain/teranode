@@ -16,13 +16,16 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
@@ -105,6 +108,13 @@ type fakeSweepStore struct {
 	// trace records every call of the roll-forward and rollback protocol in order, the spend and
 	// the finalize included. events keeps the calls that write the rollback state.
 	trace []string
+	// spendResp and spendReadErr are what GetSpend answers for every output.
+	spendResp    *utxo.SpendResponse
+	spendReadErr error
+}
+
+func (f *fakeSweepStore) GetSpend(context.Context, *utxo.Spend) (*utxo.SpendResponse, error) {
+	return f.spendResp, f.spendReadErr
 }
 
 // fakeLease is the lease the fake grants.
@@ -850,9 +860,14 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 		limit        int
 		wantRollback bool
 		noParentRead bool
+		// spendResp and spendReadErr are what a read of the record's own outputs answers.
+		spendResp    *utxo.SpendResponse
+		spendReadErr error
 	}{
 		{name: "the rule is off", setting: 0, childSince: 10, passes: []blockedPass{pass(80, locked()), pass(height, locked())}, noParentRead: true},
 		{name: "the sweep has seen the parent locked for exactly the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, wantRollback: true},
+		{name: "an output of the record is spent, so the record is completed and never rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendResp: &utxo.SpendResponse{SpendingData: spend.NewSpendingData(&parentA, 0)}},
+		{name: "the record's outputs cannot be read, so it is not rolled back for its age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, spendReadErr: errors.NewStorageError("read boom")},
 		{name: "the sweep has seen the parent locked for one block less than the age", setting: age, childSince: 10, passes: []blockedPass{pass(height-age+1, locked()), pass(height, locked())}},
 		{name: "the sweep sees the parent locked for the first time, although it was stored long ago", setting: age, childSince: 10, passes: []blockedPass{pass(height, locked())}},
 		{name: "a restart loses what the sweep saw, so the parent is seen for the first time again", setting: age, childSince: 10, passes: []blockedPass{pass(height-age, locked()), pass(height, locked())}, restart: true},
@@ -890,9 +905,11 @@ func TestSweepCreatingTxsRollsBackARecordOnlyWhenItsParentsHaveBlockedItForLong(
 			hashA := *txA.TxIDChainHash()
 
 			store := &fakeSweepStore{
-				NullStore: ns,
-				stale:     []chainhash.Hash{hashA},
-				spendErr:  errors.ErrTxLocked,
+				NullStore:    ns,
+				stale:        []chainhash.Hash{hashA},
+				spendErr:     errors.ErrTxLocked,
+				spendResp:    tc.spendResp,
+				spendReadErr: tc.spendReadErr,
 			}
 
 			newServer := func() *Server {
@@ -2287,8 +2304,8 @@ func TestSweepCreatingTxsRetryHonoursTheContext(t *testing.T) {
 }
 
 // newSweepAerospikeStore starts an Aerospike container and returns a store on it that keeps four
-// outputs to a record, at height 1000.
-func newSweepAerospikeStore(t *testing.T) *teranode_aerospike.Store {
+// outputs to a record, at height 1000, each configure applied to its settings.
+func newSweepAerospikeStore(t *testing.T, configure ...func(*settings.Settings)) *teranode_aerospike.Store {
 	t.Helper()
 
 	ctx := t.Context()
@@ -2311,6 +2328,10 @@ func newSweepAerospikeStore(t *testing.T) *teranode_aerospike.Store {
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	for _, c := range configure {
+		c(tSettings)
+	}
 
 	store, err := teranode_aerospike.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
 	require.NoError(t, err)
@@ -2646,4 +2667,232 @@ func TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting(t *testing.T) {
 			})
 		}
 	}
+}
+
+// finalizeFailingStore is a store whose finalize fails for only, or for every transaction when only
+// is nil, so a netted list stops after its spends.
+type finalizeFailingStore struct {
+	*teranode_aerospike.Store
+	only *chainhash.Hash
+}
+
+func (f *finalizeFailingStore) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	if f.only != nil && !tx.TxIDChainHash().IsEqual(f.only) {
+		return f.Store.FinalizeTransaction(ctx, tx, attempt, lease)
+	}
+
+	return errors.NewStorageError("injected finalize failure")
+}
+
+// pagedStore answers the sweep's query with a page in the given order.
+type pagedStore struct {
+	*teranode_aerospike.Store
+	page []chainhash.Hash
+}
+
+func (p *pagedStore) QueryStaleCreatingTxs(context.Context, uint32, int) ([]chainhash.Hash, error) {
+	return p.page, nil
+}
+
+// chainSpending returns a transaction with one output that spends output 0 of parent.
+func chainSpending(t *testing.T, parent *bt.Tx) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", parent.Outputs[0].Satoshis-100))
+
+	return tx
+}
+
+// A netted list that stopped after its spends leaves a chain of four tentative records, each spending
+// the one before. The sweep heals the chain in one pass even when its page lists children first.
+func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t, func(s *settings.Settings) { s.UtxoStore.NettedListWrite = true })
+
+	grand := bt.NewTx()
+	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9101), 0, "51", 5_000_000))
+	require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
+
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	list := []*bt.Tx{chainSpending(t, grand)}
+	for len(list) < 5 {
+		list = append(list, chainSpending(t, list[len(list)-1]))
+	}
+
+	results, err := utxo.DefaultSpendAndCreateMulti(ctx, &finalizeFailingStore{Store: store}, utxo.UniformSpendAndCreateMultiWidths(8), list, 990)
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+
+	tentative := list[1:]
+	page := make([]chainhash.Hash, 0, len(tentative))
+
+	for i := len(tentative) - 1; i >= 0; i-- {
+		require.Equal(t, utxo.MultiTxFailed, results[i+1].Status)
+
+		md := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, tentative[i].TxIDChainHash(), md))
+		require.True(t, md.Creating, "precondition: tx %d is tentative", i+1)
+
+		page = append(page, *tentative[i].TxIDChainHash())
+	}
+
+	stale, err := store.QueryStaleCreatingTxs(ctx, 998, 0)
+	require.NoError(t, err)
+	require.ElementsMatch(t, page, stale, "precondition: the sweep's query selects the four records")
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	s := newSweepServer(t, &pagedStore{Store: store, page: page})
+	s.blockAssemblyClient = ba
+	s.sweepCreatingTxs(ctx, 1000)
+
+	for i, tx := range tentative {
+		md := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
+		require.False(t, md.Creating, "tx %d is final after one pass", i+1)
+	}
+
+	ba.AssertNumberOfCalls(t, "Store", len(tentative))
+}
+
+// A netted list finalizes its records together, so a child can be final while its parent's finalize
+// failed. The sweep's age rule then never rolls the parent back, which would take the child's input
+// away, and the parent is completed once its locked parent is unlocked.
+func TestSweepCreatingTxsNeverRollsBackForItsAgeARecordAChildSpent(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t, func(s *settings.Settings) { s.UtxoStore.NettedListWrite = true })
+
+	grand := bt.NewTx()
+	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9102), 0, "51", 5_000_000))
+	require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
+
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	root := chainSpending(t, grand)
+	parent := chainSpending(t, root)
+	child := chainSpending(t, parent)
+
+	results, err := utxo.DefaultSpendAndCreateMulti(ctx, &finalizeFailingStore{Store: store, only: parent.TxIDChainHash()}, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{root, parent, child}, 990)
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+	require.Equal(t, utxo.MultiTxFailed, results[1].Status)
+	require.Equal(t, utxo.MultiTxCreated, results[2].Status, "%v", results[2].Err)
+
+	md := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
+	require.False(t, md.Creating, "precondition: the child is final")
+	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
+	require.True(t, md.Creating, "precondition: the parent is tentative")
+
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*root.TxIDChainHash()}, true))
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	s := newSweepServer(t, store)
+	s.settings.Pruner.CreatingTxSweepBlockedAgeBlocks = 3
+	s.blockAssemblyClient = ba
+
+	for height := uint32(1000); height <= 1012; height += 4 {
+		s.sweepCreatingTxs(ctx, height)
+	}
+
+	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
+	require.True(t, md.Creating && !md.Hold && !md.RollingBack, "the parent is not rolled back")
+
+	utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+	require.NoError(t, err)
+
+	spent, err := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+	require.NoError(t, err)
+	require.NotNil(t, spent.SpendingData)
+	require.Equal(t, *child.TxIDChainHash(), *spent.SpendingData.TxID, "the child's spend stays")
+
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*root.TxIDChainHash()}, false))
+	s.sweepCreatingTxs(ctx, 1016)
+
+	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
+	require.False(t, md.Creating, "the parent is completed once its parent is unlocked")
+}
+
+// A netted list whose chained transaction lost an input to a double spend leaves it and its child
+// tentative. The sweep rolls the transaction back, waits while its hold is live, since the child's
+// spend of it is refused as creating, and rolls the child back once the hold is gone.
+func TestSweepCreatingTxsRollsBackAListThatLostAnInput(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+		s.UtxoStore.NettedListWrite = true
+		s.UtxoStore.SpendRollbackTimeout = time.Second
+	})
+
+	grand := bt.NewTx()
+	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9103), 0, "51", 5_000_000))
+
+	for range 2 {
+		require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2_000_000))
+	}
+
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	winner := bt.NewTx()
+	require.NoError(t, winner.From(grand.TxID(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
+	winner.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	require.NoError(t, winner.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+	_, err = store.Spend(ctx, winner, 100)
+	require.NoError(t, err)
+
+	root := chainSpending(t, grand)
+	parent := chainSpending(t, root)
+	require.NoError(t, parent.From(grand.TxID(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
+	parent.Inputs[1].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	child := chainSpending(t, parent)
+
+	results, err := utxo.DefaultSpendAndCreateMulti(ctx, store, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{root, parent, child}, 990)
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+	require.ErrorIs(t, results[1].Err, errors.ErrSpent)
+	require.Equal(t, utxo.MultiTxParentFailed, results[2].Status)
+
+	ba := blockassembly.NewMock()
+	s := newSweepServer(t, store)
+	s.blockAssemblyClient = ba
+
+	s.sweepCreatingTxs(ctx, 1000)
+
+	md := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
+	require.True(t, md.Hold, "the transaction that lost an input is rolled back")
+	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
+	require.True(t, md.Creating && !md.RollingBack, "the child waits while its parent's hold is live")
+
+	rootHash, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+	require.NoError(t, err)
+
+	rootSpend, err := store.GetSpend(ctx, &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: rootHash})
+	require.NoError(t, err)
+	require.Nil(t, rootSpend.SpendingData, "the rollback gave the root's output back")
+
+	require.Eventually(t, func() bool {
+		s.sweepCreatingTxs(ctx, 1001)
+
+		got := &meta.Data{}
+		if err := store.GetMeta(ctx, child.TxIDChainHash(), got); err != nil {
+			return errors.Is(err, errors.ErrTxNotFound)
+		}
+
+		return got.Hold || !got.Creating
+	}, 30*time.Second, 500*time.Millisecond, "the child is ended once its parent's hold is gone")
+
+	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
+	require.True(t, md.Creating, "the child is rolled back, never finalized")
+	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }

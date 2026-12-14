@@ -435,11 +435,6 @@ func TestSpenderOwnsSpend(t *testing.T) {
 		{name: "a stamped hold owns nothing", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true, Hold: true}, recorded: 1000, hasRec: true, want: false},
 		{name: "a stamped rollback owns nothing", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true, RollingBack: true}, recorded: 1000, hasRec: true, want: false},
 		{name: "a stamped absent record owns nothing", state: teranode_aerospike.SpenderState{Absent: true, MarkOwed: true}, recorded: 1000, hasRec: true, want: false},
-		// A list's unfinished record has no attempt token. A list writes it and its spends at one
-		// height, so it owns a spend that is not historical against its own height, even one before it.
-		{name: "a list's unfinished record owns a spend recorded shortly before it", state: teranode_aerospike.SpenderState{Creating: true, ListUnfinished: true, HasUnminedSince: true, UnminedSince: 2000, Retention: 288}, recorded: 1900, hasRec: true, want: true},
-		{name: "a list's unfinished record does not own a spend historical against it", state: teranode_aerospike.SpenderState{Creating: true, ListUnfinished: true, HasUnminedSince: true, UnminedSince: 2000, Retention: 288}, recorded: 1000, hasRec: true, want: false},
-		{name: "a list's unfinished record that carries no height owns none", state: teranode_aerospike.SpenderState{Creating: true, ListUnfinished: true, Retention: 288}, recorded: 1999, hasRec: true, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, teranode_aerospike.SpenderOwnsSpend(tc.state, tc.recorded, tc.hasRec))

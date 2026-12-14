@@ -514,61 +514,23 @@ func TestUnspendAfterAHistoricalMatchReleasesTheOutput_Aerospike(t *testing.T) {
 	require.NoError(t, err, "a different spender can take the released output")
 }
 
-// TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike: a finished record lets its historical
-// match pass. An unfinished record (the netted write's) does only for a spend made at its own height,
-// so a stranded list write is accepted later and a pruned replay written unfinished is still refused.
+// TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike pins an open decision. The existence
+// read asks whether the call's own transaction has a record. A create-first caller (the second wave
+// of SpendAndCreateMulti, RequireParentOutputs, which creates every record before spending) has
+// written that record already, so a replay of a pruned transaction arriving that way finds it and
+// its historical match passes. Such a call carries a transaction of a block being applied, not a
+// mempool submission.
 func TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name string
-		// unfinished: CreateUnfinished wrote the record; writtenWithSpends: the unfinished record is
-		// written at the spends' height, as a list that stopped before its finish leaves it.
-		unfinished, writtenWithSpends bool
-	}{
-		{name: "finished"},
-		{name: "unfinished", unfinished: true},
-		{name: "unfinished at its spends' height", unfinished: true, writtenWithSpends: true},
-	} {
-		unfinished, writtenWithSpends := tc.unfinished, tc.writtenWithSpends
+	f := newReplayFixture(t, replayConfig{})
+	f.prune(replayPruneBlock)
 
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	_, err := f.store.Create(f.ctx, f.child, replayBlock)
+	require.NoError(t, err)
 
-			f := newReplayFixture(t, replayConfig{})
-			f.prune(replayPruneBlock)
-
-			var err error
-			switch {
-			case writtenWithSpends:
-				_, err = f.store.CreateUnfinished(f.ctx, f.child, replaySpendBlock)
-			case unfinished:
-				_, err = f.store.CreateUnfinished(f.ctx, f.child, replayBlock)
-			default:
-				_, err = f.store.Create(f.ctx, f.child, replayBlock)
-			}
-
-			require.NoError(t, err)
-
-			_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
-			if unfinished && !writtenWithSpends {
-				require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "an unfinished record is no live spender")
-
-				return
-			}
-
-			require.NoError(t, err, "the record exists, so the historical match is an ordinary one")
-
-			if writtenWithSpends {
-				_, _, err = f.store.SpendAndCreate(f.ctx, f.child, replayBlock)
-				require.ErrorIs(t, err, errors.ErrTxExists, "the later block's write meets the stranded record")
-
-				rec, getErr := f.client.Get(nil, f.childKey, fields.Creating.String())
-				require.NoError(t, getErr)
-				require.NotContains(t, rec.Bins, fields.Creating.String(), "and the record ends finished")
-			}
-		})
-	}
+	_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
+	require.NoError(t, err, "the record exists, so the historical match is an ordinary one")
 }
 
 // TestHistoricalMatchDependsOnWhatTheSpenderRecordOwns_Aerospike: a historical match is an ordinary

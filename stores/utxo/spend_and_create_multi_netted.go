@@ -2,7 +2,7 @@ package utxo
 
 import (
 	"context"
-	"slices"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -13,7 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// PrefilledSpend is one claim WriteClaims writes into an unfinished parent: output Vout spent by the
+// PrefilledSpend is one claim WriteClaims writes into a tentative parent: output Vout spent by the
 // input SpendingData names, with SpenderLanePosition in the output's slot (lane.None for none), at
 // the list's block height, exactly as that input's spend would have written it.
 type PrefilledSpend struct {
@@ -25,65 +25,35 @@ type PrefilledSpend struct {
 	UTXOHash *chainhash.Hash
 }
 
-// UnfinishedListWriter is a store that writes an above-checkpoint SpendAndCreateMulti list in about
-// three rounds whatever its depth (Aerospike). It creates a record that no spend may use until it
-// is finished: an unfinished record. Every spend refuses one, whatever the caller's flags, and
-// every reader that decides whether a transaction is already validated reads it as missing.
-type UnfinishedListWriter interface {
+// NettedListWriter is a store that writes an above-checkpoint SpendAndCreateMulti list in three
+// rounds whatever its depth (Aerospike). It creates the chained transactions as create-first
+// tentative records (WithCreating), writes each child's spend of a parent in the list into the
+// parent while the parent is still tentative (a claim), and finalizes the records.
+type NettedListWriter interface {
 	// NetsAboveCheckpoint reports whether lists above the checkpoint are written this way.
 	NetsAboveCheckpoint() bool
-	// UnfinishedRecordFits reports whether the store can write tx's record unfinished. An
-	// unfinished create writes only a single record with the body inline.
-	UnfinishedRecordFits(tx *bt.Tx) bool
-	// CreateUnfinished creates tx's record unfinished. It spends nothing. ErrTxExists means a
-	// record was already there.
-	CreateUnfinished(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...CreateOption) (*meta.Data, error)
-	// WriteClaims writes, into each parent's unfinished record, its claims: the outputs its
-	// children in the list spend, written spent by them. A spend refuses an unfinished record, so
-	// this is how a child spends a parent before the parent is finished. It writes nothing into a
-	// record that is no longer unfinished, is conflicting, is locked while ignoreLocked is false (as
-	// a spend refuses it), or has a claimed output that is no longer bare, and answers ErrTxExists
-	// for it. One error per parent.
-	WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]PrefilledSpend, blockHeight uint32, ignoreLocked bool) []error
+	// ClaimableRecord reports whether tx's record is one record with its body inline, which a claim
+	// write can reach.
+	ClaimableRecord(tx *bt.Tx) bool
+	// Create creates tx's record; with WithCreating it is tentative and carries an attempt token.
+	Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...CreateOption) (*meta.Data, error)
+	// WriteClaims writes, into each parent's tentative record, the outputs its children in the list
+	// spend, written spent by them. It writes only while the record is creating under attempts[k],
+	// is not rolling back, conflicting, or locked while ignoreLocked is false, and every claimed
+	// output is still unspent; otherwise it answers ErrTxExists for that parent. One error per parent.
+	WriteClaims(ctx context.Context, parents []*bt.Tx, attempts [][]byte, claims [][]PrefilledSpend, blockHeight uint32, ignoreLocked bool) []error
 	// SpendInputs spends the inputs of tx that inputs marks, as a spend-only SpendAndCreate with
 	// lanePos as the spender's position spends all of them, and returns their spends in input order.
 	SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, flags IgnoreFlags) ([]*Spend, error)
-	// FinishUnfinished finishes the records of txids that are unfinished and leaves finished ones
-	// as they are. It returns one error per txid, nil for done.
-	FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []error
-	// ReverseMissing gives back every spend tx owns when tx has no record, as the rollback of a failed
-	// spend does, and leaves a spend recorded long ago (IsHistoricalSpend). A list calls it for a
-	// transaction a release deleted after the list wrote its claims and spends. reversed is false when
-	// a record exists.
-	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (reversed bool, err error)
-	// ReportUncheckedReleases logs and counts txids, which a list could not check or clear for a
-	// release (its bound ran out before the probe, the probe or give-back failed, or its own release
-	// failed), as a rollback that skips its probe is logged and counted: a write the list made for one
-	// a release deleted may be left naming no record, and a record whose release failed keeps its spends.
-	ReportUncheckedReleases(txids []chainhash.Hash)
-	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
-	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
-	// One a settle or a release marked conflicting and left unfinished answers ErrTxConflicting.
-	FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error
-	// SettleUnfinished settles tx's unfinished record as conflicting, as main creates a block's
-	// double spend: it marks the record conflicting while it is still unfinished, reverses every
-	// spend tx owns, and clears the creating bin. A finish refuses a conflicting record. settled is
-	// false when the record is finished and not conflicting: another writer finished it first. A
-	// record another kind of create holds answers ErrTxCreating.
-	SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (settled bool, err error)
-	// ReleaseUnfinished deletes tx's unfinished record after reversing every spend it owns, except one
-	// recorded long ago, as main leaves a transaction refused at an immature, frozen or hash-mismatched
-	// input: with no record. It marks the
-	// record conflicting first, so no finish lands, and releases each unfinished record that spends
-	// one of its outputs. released is false when the record is finished, or when a record that spends
-	// one of its outputs is finished: the release then takes its marks off and leaves the record for a
-	// later write. A record another kind of create holds answers ErrTxCreating.
-	ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (released bool, err error)
+	// FinalizeTransaction clears the creating state of the attempt; see Store.FinalizeTransaction.
+	FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error
+	// ReleaseSpendLease removes the lease from the attempt's record.
+	ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error
 }
 
-// asUnfinishedListWriter returns s as an UnfinishedListWriter that nets lists above the checkpoint.
-func asUnfinishedListWriter(s SpendAndCreateMultiStore) (UnfinishedListWriter, bool) {
-	w, ok := s.(UnfinishedListWriter)
+// asNettedListWriter returns s as a NettedListWriter that nets lists above the checkpoint.
+func asNettedListWriter(s SpendAndCreateMultiStore) (NettedListWriter, bool) {
+	w, ok := s.(NettedListWriter)
 	if !ok || !w.NetsAboveCheckpoint() {
 		return nil, false
 	}
@@ -93,44 +63,38 @@ func asUnfinishedListWriter(s SpendAndCreateMultiStore) (UnfinishedListWriter, b
 
 // The roles a transaction takes in a netted list.
 const (
-	// nettedRoot has no parent in the list: one combined spend and create in the first wave.
+	// nettedRoot has no parent in the list: one combined spend and create in the first round.
 	nettedRoot uint8 = iota
-	// nettedChained has a parent in the list and a record the store can write unfinished
-	// (UnfinishedRecordFits): created unfinished in the first wave, its other inputs spent in the
-	// second, finished in the third.
+	// nettedChained has a parent in the list and a claimable record (ClaimableRecord): created
+	// tentative in the first round, spent in the second, finalized in the third.
 	nettedChained
-	// nettedTail has a parent in the list but a record the store cannot write unfinished
-	// (UnfinishedRecordFits), or descends from one: written level by level after the third wave, as
-	// the default order writes it.
+	// nettedTail has a parent in the list but a record a claim cannot reach, or descends from one:
+	// written level by level after the third round, as the default order writes it.
 	nettedTail
 )
 
-// writeNetted writes an above-checkpoint list for an UnfinishedListWriter in three rounds of store
-// calls, however deep its chains go.
+// writeNetted writes an above-checkpoint list for a NettedListWriter in three rounds of store calls,
+// however deep its chains go.
 //
-//  1. Every transaction with no parent in the list (a root) spends and creates in one call, as on
-//     the default path. Every chained transaction is created unfinished: no spend can use it.
-//  2. Each chained parent gets its claims, the outputs its chained children spend, written spent
-//     by them, and each chained transaction spends its other inputs: outside coins and roots'
-//     outputs. A claim is written only once its spender's record exists, so every claim a writer
-//     meets has a record behind it.
+//  1. Every root spends and creates in one call, as on the default path. Every chained transaction
+//     is created tentative, as a create-first attempt is: it carries an attempt token and a spend
+//     lease, and no spend can use it.
+//  2. Each chained parent gets its claims, the outputs its chained children spend, written spent by
+//     them under the parent's token, and each chained transaction spends its other inputs. No spend
+//     starts after the leases the creates wrote may have gone stale.
 //  3. Every chained transaction whose spends landed, and whose parents in the list are good, is
-//     finished.
+//     finalized with its own token.
 //
-// A chained transaction that fails, and its chained descendants, keep their records unfinished, as a
-// crash leaves them, with the spends that landed. The caller's fallback spends the same inputs again,
-// which finishes a record whose spends all land. One refused by a double spend is settled as
-// conflicting (SettleRefusedUnfinished), and one refused at an immature, frozen or hash-mismatched
-// input is released (ReleaseRefusedUnfinished); both give its spends back. A chained transaction a
-// release deleted while this call wrote for it has those writes given back (ReverseMissing), and on
-// the level path one whose ancestor in the list was refused at such an input is released; after
-// any other failure of its parent it stays unfinished for the fallback. A
-// chained create that finds a record already there (a repeat of a list that stopped part-way, or a
-// record another path wrote) makes the chained part of the list go level by level instead, with
-// every input spent: a parent is finished at its level before its children spend it. A transaction
-// whose record cannot be written unfinished (UnfinishedRecordFits), and its descendants, are written
-// level by level after the third wave.
-func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
+// A chained transaction that fails is left tentative, as a create-first attempt that stopped is
+// left: its lease is released unless a spend's outcome is unknown, and create-first's healers end
+// it. The setMined pre-flight completes it when its block is mined, and the pruner's creating sweep
+// rolls it forward or back once it is old enough, parents before children. The third round sends
+// its finalizes together, so a child can be final while its parent's finalize failed. That parent
+// has every spend in place, so its roll-forward is not refused for a lost input, and the sweep never
+// rolls it back for its age while an output of it is spent. A chained create that finds a record
+// already there makes the chained part of the list go level by level through SpendAndCreate, which
+// rolls a tentative record forward.
+func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	list *SpendAndCreateMultiList, blockHeight uint32, items *listItems) ([]SpendAndCreateMultiResult, error) {
 	txids, parentsInList := list.TxIDs, list.ParentsInList
 	results := make([]SpendAndCreateMultiResult, len(txs))
@@ -147,196 +111,121 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		return results, err
 	}
 
-	// Every spend of the three rounds refuses a missing parent output: an unfinished record of the
-	// spender may already exist, and must not be read as proof of an earlier spend. Each is marked a
-	// list spend, so a failed call reverses its spends only when the spender has no record.
-	// The tail written level by level afterwards (nettedTail) is spent without either.
-	requireParentOutputs := withListSpend()
+	// Read before the creates, so each lease the creates write, in whole seconds, is at most a
+	// second older. A lease is live for the rollback bound, and no spend starts after it.
+	spendDeadline := time.Now().Add(rollbackBound(w))
+
 	spendFlags := list.Options.IgnoreFlags
 	spendFlags.RequireParentOutputs = true
-	spendFlags.ListSpend = true
 
 	first := make([]int, 0, len(txs))
+	chained := make([]int, 0, len(txs))
+
 	for i := range txs {
-		if role[i] != nettedTail {
+		switch role[i] {
+		case nettedRoot:
 			first = append(first, i)
+		case nettedChained:
+			first = append(first, i)
+			chained = append(chained, i)
 		}
 	}
 
-	// createdUnfinished[i]: this call created chained transaction i's record unfinished.
-	// foundExisting[i]: chained transaction i's record was already there, possibly unfinished.
-	createdUnfinished := make([]bool, len(txs))
+	// attempt[i]: the token of the tentative record this call created for chained transaction i.
+	attempt := make([][]byte, len(txs))
 	foundExisting := make([]bool, len(txs))
-
-	// finished[i]: chained transaction i's record holds its spends and is finished.
 	finished := make([]bool, len(txs))
 
-	// probed[i]: the level path already checked chained transaction i for a release, so the check
-	// before the call returns (giveBackReleased) does not repeat it or report it twice.
-	probed := make([]bool, len(txs))
+	// inDoubt[i]: a write for chained transaction i may still land after it returned (a spend or a
+	// claim with no verdict), so its lease stays until it goes stale.
+	inDoubt := make([]bool, len(txs))
 
-	// gone[i]: chained transaction i's record was deleted by a release after this call wrote for it, and
-	// what this call wrote for it was given back. A child of a gone parent is released with it: its claim
-	// on the parent may never have landed, so the parent's release could not find it.
-	gone := make([]bool, len(txs))
-
-	// giveBackReleased probes each chained transaction this call created and did not finish. One whose
-	// record a release deleted after this call wrote claims or spends for it has those given back
-	// (reverseMissing). It runs on every return after the first wave, a stopped one included, under a
-	// bound detached from the caller's context.
-	giveBackReleased := func() {
-		reverseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	// release lets go of the lease of each tentative record this call created and did not finalize,
+	// unless a spend of it may still land, so a healer can end the record without waiting for it.
+	release := func() {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
 		defer cancel()
 
-		var unchecked []chainhash.Hash
-
-		defer func() {
-			if len(unchecked) > 0 {
-				w.ReportUncheckedReleases(unchecked)
-			}
-		}()
-
-		for i := range txs {
-			if role[i] != nettedChained || !createdUnfinished[i] || finished[i] || probed[i] {
+		for _, i := range chained {
+			if attempt[i] == nil || finished[i] || inDoubt[i] {
 				continue
 			}
 
-			// Past the bound no probe starts; the transaction fails with the reason, as a stop does.
-			if ctxErr := reverseCtx.Err(); ctxErr != nil {
-				unchecked = append(unchecked, txids[i])
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
-					Err: errors.NewProcessingError("SpendAndCreateMulti: no time left to check whether a release deleted %s", txids[i], ctxErr)}
-
-				continue
-			}
-
-			missing, err := reverseMissing(reverseCtx, w, txs[i], txids[i], blockHeight)
-			if err != nil {
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
-
-				continue
-			}
-
-			gone[i] = missing
-
-			if missing || !slices.ContainsFunc(parentsInList[i], func(p int) bool { return gone[p] }) {
-				continue
-			}
-
-			// The parent's record is gone, so this child can never be finished: it is released, and the
-			// spends it made of outputs outside the list are given back.
-			released, releaseErr := w.ReleaseUnfinished(reverseCtx, txs[i], txids[i], blockHeight)
-			if releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
-				unchecked = append(unchecked, txids[i])
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
-					Err: errors.NewProcessingError("SpendAndCreateMulti: releasing %s, whose parent a release deleted, failed", txids[i], releaseErr)}
-
-				continue
-			}
-
-			// Not released when a spender of it is finished: its record stays, so it is not gone.
-			gone[i] = released
+			_ = w.ReleaseSpendLease(relCtx, &txids[i], attempt[i], attempt[i])
 		}
 	}
 
 	stopped := func() ([]SpendAndCreateMultiResult, error) {
-		giveBackReleased()
+		release()
 
 		return nettedStopped(ctx, lanes, role, results, finished)
 	}
 
 	notStarted := runDetachedWave(ctx, bound, widths.Create, first, func(callCtx context.Context, i int) {
 		if role[i] == nettedRoot {
-			md, spends, err := spendAndCreateFound(callCtx, s, w, txs[i], txids[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
+			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
 			lanes.created(i, err == nil)
 			results[i] = levelResult(md, spends, err)
 
 			return
 		}
 
-		md, err := w.CreateUnfinished(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
+		md, err := w.Create(callCtx, txs[i], blockHeight, append(lanes.options(i, items.option(i)), WithCreating(true))...)
 		lanes.created(i, err == nil)
 
 		switch {
 		case err == nil:
-			createdUnfinished[i] = true
+			attempt[i] = md.Attempt
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: md}
 		case errors.Is(err, errors.ErrTxExists):
 			foundExisting[i] = true
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted}
 		default:
+			// A create that failed part way leaves what it wrote to the sweep.
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Err: err}
 		}
 	})
 
-	if notStarted {
+	// A list cancelled during its creates writes no spend.
+	if notStarted || ctx.Err() != nil {
 		return stopped()
 	}
 
 	levelMode := false
 
-	for i := range txs {
-		if role[i] == nettedChained && foundExisting[i] {
+	for _, i := range chained {
+		if foundExisting[i] {
 			levelMode = true
 			break
 		}
 	}
 
 	if levelMode {
-		members := make([]int, 0, len(txs))
+		// A repeat of a list that stopped, or a record another path wrote. Each chained transaction
+		// is written level by level: SpendAndCreate rolls a tentative record forward, this call's
+		// own included, once its parents in the list are final.
+		release()
 
-		for i := range txs {
-			if role[i] == nettedChained && results[i].Status != MultiTxFailed {
+		members := make([]int, 0, len(chained))
+
+		for _, i := range chained {
+			if results[i].Status != MultiTxFailed {
 				members = append(members, i)
 			}
 		}
 
 		err = writeLevels(ctx, widths.Level, members, parentsInList, txids, results, func(callCtx context.Context, i int) {
-			// Every input: a parent in the list was finished at its own level, so its outputs are
-			// spent like any other. A record found existing once the spends land, unfinished or not,
-			// is finished by SpendAndCreate itself. A record this call created that a settle marked is
-			// answered below, not released.
-			found := w
-			if createdUnfinished[i] {
-				found = nil
-			}
-
-			md, spends, err := spendAndCreateFound(callCtx, s, found, txs[i], txids[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
-			// A record released since the first wave is created again here, with the list's position.
+			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
 			lanes.created(i, err == nil)
 
 			switch {
-			case err == nil:
-				finished[i] = true
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: md, Spends: spends}
-			case errors.Is(err, errors.ErrTxExists) && createdUnfinished[i]:
-				// SpendAndCreate finished the record this call created, unless a settle marked it
-				// conflicting first. A finish of a finished record answers which, as in the third wave.
-				if finishErr := w.FinishUnfinished(callCtx, []chainhash.Hash{txids[i]})[0]; finishErr != nil {
-					err := errors.NewProcessingError("SpendAndCreateMulti: finishing %s failed", txids[i], finishErr)
-					if errors.Is(finishErr, errors.ErrTxNotFound) {
-						probed[i] = true
-
-						missing, reverseErr := reverseMissing(callCtx, w, txs[i], txids[i], blockHeight)
-						if reverseErr != nil {
-							err = reverseErr
-						}
-
-						gone[i] = missing
-					}
-
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
-
-					break
-				}
-
+			case attempt[i] != nil && IsRolledForward(err):
+				// This call's own record, rolled forward.
 				finished[i] = true
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: results[i].Meta, Spends: spends}
-			case errors.Is(err, errors.ErrTxExists):
-				finished[i] = true
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
 			default:
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
+				results[i] = levelResult(md, spends, err)
+				finished[i] = err == nil || errors.Is(err, errors.ErrTxExists)
 			}
 		})
 		if err != nil {
@@ -347,10 +236,15 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 		claimParents, claims, claimants, inputs := nettedClaims(txs, txids, role, results, lanes)
 
-		toSpend := make([]int, 0, len(txs))
+		// Every spend of this round runs under the leases: none starts after spendDeadline, and a
+		// failed one is left for the healers rather than reversed by the store.
+		spendCtx, cancelSpend := context.WithDeadline(WithLeaseBound(context.WithoutCancel(ctx)), spendDeadline)
+		defer cancelSpend()
 
-		for i := range txs {
-			if role[i] == nettedChained && results[i].Status == MultiTxCreated && anyInput(inputs[i]) {
+		toSpend := make([]int, 0, len(chained))
+
+		for _, i := range chained {
+			if results[i].Status == MultiTxCreated && anyInput(inputs[i]) {
 				toSpend = append(toSpend, i)
 			}
 		}
@@ -367,17 +261,23 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			parentTxs := make([]*bt.Tx, len(claimParents))
+			parentAttempts := make([][]byte, len(claimParents))
+
 			for k, p := range claimParents {
 				parentTxs[k] = txs[p]
+				parentAttempts[k] = attempt[p]
 			}
 
-			claimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
-			claimErrs = w.WriteClaims(claimCtx, parentTxs, claims, blockHeight, spendFlags.IgnoreLocked)
+			claimCtx, cancel := context.WithTimeout(spendCtx, bound)
+			claimErrs = w.WriteClaims(claimCtx, parentTxs, parentAttempts, claims, blockHeight, spendFlags.IgnoreLocked)
 
 			cancel()
 		}()
 
-		notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
+		notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(_ context.Context, i int) {
+			callCtx, cancel := context.WithTimeout(spendCtx, bound)
+			defer cancel()
+
 			position := lane.None
 			if md := results[i].Meta; md != nil {
 				position = md.LanePosition
@@ -387,6 +287,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			spends := alignedSpends(txs[i], txids[i], inputs[i], got, lanes, txids, parentsInList[i])
 
 			if err != nil {
+				inDoubt[i] = spendOutcomeUnknown(got, err)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
 
 				return
@@ -401,11 +302,11 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 		<-claimsDone
 
-		// A claim answered ErrTxExists (the parent finished by another writer, conflicting, locked
-		// while the list does not ignore locks, or holding an output that is no longer bare) becomes an ordinary spend of that output (late). A parent
-		// that is still unfinished refuses it as creating, so the child stays unfinished, with its
-		// spends, for the caller's fallback. Any other claim not written fails its
-		// spender: its parent's output is not spent by it.
+		// A claim answered ErrTxExists (the parent is no longer this call's tentative record, it is
+		// conflicting, locked while the list does not ignore locks, or holds an output that is no
+		// longer bare) becomes an ordinary spend of that output (late). A parent that is still
+		// creating refuses it as creating, and the child is left for the healers. Any other claim not
+		// written fails its spender.
 		late := make([][]bool, len(txs))
 
 		for k := range claimParents {
@@ -433,6 +334,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			for _, i := range claimants[k] {
+				inDoubt[i] = true
+
 				if results[i].Status == MultiTxCreated {
 					results[i] = SpendAndCreateMultiResult{
 						Status: MultiTxFailed,
@@ -443,8 +346,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 		}
 
-		for i := range txs {
-			if role[i] == nettedChained && results[i].Status == MultiTxCreated && !anyInput(inputs[i]) {
+		for _, i := range chained {
+			if results[i].Status == MultiTxCreated && !anyInput(inputs[i]) {
 				results[i].Spends = alignedSpends(txs[i], txids[i], inputs[i], nil, lanes, txids, parentsInList[i])
 			}
 		}
@@ -455,13 +358,16 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 		lateSpend := make([]int, 0)
 
-		for i := range txs {
+		for _, i := range chained {
 			if late[i] != nil && results[i].Status == MultiTxCreated {
 				lateSpend = append(lateSpend, i)
 			}
 		}
 
-		notStarted = runDetachedWave(ctx, bound, widths.Spend, lateSpend, func(callCtx context.Context, i int) {
+		notStarted = runDetachedWave(ctx, bound, widths.Spend, lateSpend, func(_ context.Context, i int) {
+			callCtx, cancel := context.WithTimeout(spendCtx, bound)
+			defer cancel()
+
 			position := lane.None
 			if md := results[i].Meta; md != nil {
 				position = md.LanePosition
@@ -484,6 +390,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			if err != nil {
+				inDoubt[i] = spendOutcomeUnknown(got, err)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
 
 				return
@@ -497,46 +404,35 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		}
 
 		markChainedParentFailed(role, parentsInList, txids, results)
-	}
 
-	if !levelMode {
-		var finish []int
+		finalize := make([]int, 0, len(chained))
 
-		for i := range txs {
-			if role[i] == nettedChained && results[i].Status == MultiTxCreated {
-				finish = append(finish, i)
+		for _, i := range chained {
+			if results[i].Status == MultiTxCreated {
+				finalize = append(finalize, i)
 			}
 		}
 
-		if len(finish) > 0 {
-			ids := make([]chainhash.Hash, len(finish))
-			for k, i := range finish {
-				ids[k] = txids[i]
+		// Concurrent finalizes, which the store's batcher sends together. The lease of the call that
+		// creates a record is its attempt token.
+		runDetachedWave(context.WithoutCancel(ctx), bound, widths.Create, finalize, func(callCtx context.Context, i int) {
+			finErr := w.FinalizeTransaction(callCtx, txs[i], attempt[i], attempt[i])
+
+			switch {
+			case finErr == nil:
+				finished[i] = true
+			case IsAlreadyFinal(finErr):
+				// A roll-forward of this attempt completed the record; this call's lease is still on it.
+				finished[i] = true
+				_ = w.ReleaseSpendLease(callCtx, &txids[i], attempt[i], attempt[i])
+			default:
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
+					Err: errors.NewProcessingError("SpendAndCreateMulti: finalizing %s failed, left creating for recovery", txids[i], finErr)}
 			}
-
-			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
-			errs := w.FinishUnfinished(finishCtx, ids)
-
-			for k, i := range finish {
-				if k < len(errs) && errs[k] == nil {
-					finished[i] = true
-					continue
-				}
-
-				// The record holds its spends but is still unfinished. The caller's fallback spends the
-				// same inputs again, which finishes it.
-				err := errors.NewProcessingError("SpendAndCreateMulti: finishing %s failed", txids[i])
-				if k < len(errs) {
-					err = errors.NewProcessingError("SpendAndCreateMulti: finishing %s failed", txids[i], errs[k])
-				}
-
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
-			}
-
-			cancel()
-		}
-
+		})
 	}
+
+	release()
 
 	tail := make([]int, 0)
 
@@ -547,63 +443,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	}
 
 	err = writeLevels(ctx, widths.Level, tail, parentsInList, txids, results, func(callCtx context.Context, i int) {
-		md, spends, err := spendAndCreateFound(callCtx, s, w, txs[i], txids[i], blockHeight, lanes.options(i, items.option(i))...)
+		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
 		lanes.created(i, err == nil)
 		results[i] = levelResult(md, spends, err)
 	})
-
-	// Read before giveBackReleased, which may rewrite a child whose parent failed as failed itself and
-	// so hide the refusal its descendants inherit. orphaned: the parent failed with a refusal for every
-	// writer.
-	doomed, orphaned := make([]bool, len(txs)), make([]bool, len(txs))
-
-	if levelMode {
-		for i := range txs {
-			switch results[i].Status {
-			case MultiTxFailed:
-				doomed[i] = RefusedForEveryWriter(results[i].Spends, true)
-			case MultiTxParentFailed:
-				doomed[i] = slices.ContainsFunc(parentsInList[i], func(p int) bool { return doomed[p] })
-				orphaned[i] = doomed[i]
-			}
-		}
-	}
-
-	giveBackReleased()
-
-	// On the level path a chained transaction whose parent in the list failed is never written, as on
-	// main, but this call created its record unfinished. Nothing claims an output of the failed parent
-	// for it, so that parent's release would not find it. When an ancestor in the list was refused at an
-	// immature, frozen or hash-mismatched input (RefusedForEveryWriter), it is released here, with
-	// anything an earlier stopped run left it holding. A writer that no longer meets the refusal (a
-	// coinbase matured at its height, a freeze lifted or a reassignment hold expired) can race the
-	// release, as a writer can race main's rollback of a refused transaction.
-	// After any other failure another list may still finish it, so it is left unfinished. Readers treat
-	// it as missing, and the fallback or the next writer of the transaction finishes it. If the fallback
-	// stops before it gets there and no block carries the transaction again, nothing removes it.
-	if levelMode {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
-
-		var unreleased []chainhash.Hash
-
-		for i := range txs {
-			if role[i] != nettedChained || !createdUnfinished[i] || !orphaned[i] {
-				continue
-			}
-
-			if _, releaseErr := w.ReleaseUnfinished(releaseCtx, txs[i], txids[i], blockHeight); releaseErr != nil &&
-				!errors.Is(releaseErr, errors.ErrTxNotFound) && !errors.Is(releaseErr, errors.ErrTxCreating) {
-				unreleased = append(unreleased, txids[i])
-				results[i].Err = errors.NewProcessingError("SpendAndCreateMulti: releasing %s, whose parent failed, failed", txids[i], releaseErr)
-			}
-		}
-
-		cancel()
-
-		if len(unreleased) > 0 {
-			w.ReportUncheckedReleases(unreleased)
-		}
-	}
 
 	lanes.settle(ctx, results)
 
@@ -611,7 +454,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 }
 
 // nettedRoles gives each transaction of the list its role.
-func nettedRoles(w UnfinishedListWriter, txs []*bt.Tx, parentsInList [][]int) []uint8 {
+func nettedRoles(w NettedListWriter, txs []*bt.Tx, parentsInList [][]int) []uint8 {
 	role := make([]uint8, len(txs))
 
 	for i := range txs {
@@ -621,7 +464,7 @@ func nettedRoles(w UnfinishedListWriter, txs []*bt.Tx, parentsInList [][]int) []
 
 		role[i] = nettedChained
 
-		if !w.UnfinishedRecordFits(txs[i]) {
+		if !w.ClaimableRecord(txs[i]) {
 			role[i] = nettedTail
 			continue
 		}
@@ -780,9 +623,9 @@ func markChainedParentFailed(role []uint8, parentsInList [][]int, txids []chainh
 	}
 }
 
-// nettedStopped ends a netted list whose context was cancelled between waves. Every chained
-// transaction this call wrote and did not finish stays unfinished, as after a crash: readers take it
-// as missing, and a repeat of the list finds it and finishes it level by level.
+// nettedStopped ends a netted list whose context was cancelled between rounds. Every chained
+// transaction this call created and did not finalize is left tentative, as a create-first attempt
+// that stopped is left, for the healers or a repeat of the list.
 func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results []SpendAndCreateMultiResult, finished []bool) ([]SpendAndCreateMultiResult, error) {
 	for i := range results {
 		if role[i] == nettedChained && !finished[i] && results[i].Status == MultiTxCreated {
@@ -799,30 +642,6 @@ func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results 
 	return results, errors.NewProcessingError("SpendAndCreateMulti: the list stopped before it was written")
 }
 
-// SettleRefusedUnfinished settles tx's unfinished record as conflicting after a spend of it was
-// refused by a double spend, as the validator creates any block transaction whose spend is refused
-// that way. A half-written spender counts as a spender, as on main. A store that writes no
-// unfinished records answers ErrTxCreating, as for a record another kind of create holds.
-func SettleRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, blockHeight uint32) (bool, error) {
-	w, ok := As[UnfinishedListWriter](s)
-	if !ok {
-		return false, errors.NewTxCreatingError("%s holds a creating bin of a store that writes no unfinished record", tx.TxIDChainHash())
-	}
-
-	return w.SettleUnfinished(ctx, tx, *tx.TxIDChainHash(), blockHeight)
-}
-
-// ReleaseRefusedUnfinished releases tx's unfinished record (UnfinishedListWriter.ReleaseUnfinished).
-// A store that writes no unfinished record has none to release.
-func ReleaseRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, blockHeight uint32) (bool, error) {
-	w, ok := As[UnfinishedListWriter](s)
-	if !ok {
-		return true, nil
-	}
-
-	return w.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), blockHeight)
-}
-
 func anyInput(inputs []bool) bool {
 	for _, b := range inputs {
 		if b {
@@ -832,72 +651,6 @@ func anyInput(inputs []bool) bool {
 
 	return false
 }
-
-// spendAndCreateFound is a list's combined SpendAndCreate of a transaction whose record the list did
-// not create. When the create finds a record a settle or a release marked and has not finished (an
-// ErrTxExists carrying ErrTxConflicting), it carries the release on and writes tx again, as the
-// validator does (releaseFencedRecord): a release that deletes the record after this call's spends
-// landed would otherwise leave them naming no record. A record another kind of create holds
-// (ErrTxCreating) keeps the first answer. A nil w makes it a plain SpendAndCreate.
-func spendAndCreateFound(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash,
-	blockHeight uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
-	// Each write can find the record marked again, by the release of one another list created after
-	// the last release here, so every answer is checked.
-	for writes := 1; ; writes++ {
-		md, spends, err := s.SpendAndCreate(ctx, tx, blockHeight, opts...)
-		if w == nil || !errors.Is(err, errors.ErrTxExists) || !errors.Is(err, errors.ErrTxConflicting) {
-			return md, spends, err
-		}
-
-		// Released or not, tx is written again: a record another writer finished is met finished, and
-		// one left unfinished and unmarked, because a spender of it is finished, is finished by the write.
-		_, releaseErr := w.ReleaseUnfinished(ctx, tx, txid, blockHeight)
-
-		switch {
-		case errors.Is(releaseErr, errors.ErrTxCreating):
-			return md, spends, err
-		case releaseErr != nil:
-			w.ReportUncheckedReleases([]chainhash.Hash{txid})
-
-			return nil, spends, errors.NewProcessingError("SpendAndCreateMulti: carrying on the release of %s, which a settle or a release marked, failed", txid, releaseErr)
-		case writes == MaxMarkedWrites:
-			// Failing here, after the release, leaves no spend of this call naming a missing record,
-			// where reporting the marked record as existing could.
-			probed, failErr := FailMarkedWrites(ctx, w, tx, txid, blockHeight)
-			if !probed {
-				return nil, spends, failErr
-			}
-
-			return nil, nil, failErr
-		}
-	}
-}
-
-// FailMarkedWrites fails a call that found tx's record marked by a settle or a release on each of
-// MaxMarkedWrites writes, after its last release. That release gave none of this call's spends back when
-// another release had deleted the record first, so they are given back here while tx has no record
-// (ReverseMissing), under the store's rollback bound detached from ctx. probed is false when that probe
-// or give-back failed, which is reported as a list reports it. A nil w, a store with no unfinished
-// records, only builds the error.
-func FailMarkedWrites(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (probed bool, err error) {
-	if w == nil {
-		return true, errors.NewProcessingError("%s was found marked by a settle or a release on each of %d writes", txid, MaxMarkedWrites)
-	}
-
-	reverseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(w))
-	defer cancel()
-
-	if _, reverseErr := reverseMissing(reverseCtx, w, tx, txid, blockHeight); reverseErr != nil {
-		return false, errors.NewProcessingError("%s was found marked by a settle or a release on each of %d writes, and giving back its spends failed", txid, MaxMarkedWrites, reverseErr)
-	}
-
-	return true, errors.NewProcessingError("%s was found marked by a settle or a release on each of %d writes", txid, MaxMarkedWrites)
-}
-
-// MaxMarkedWrites is how many times one call writes a transaction whose record it keeps finding marked
-// by a settle or a release, carrying that release on before each new write (spendAndCreateFound, and
-// the validator's releaseFencedRecord).
-const MaxMarkedWrites = 3
 
 // levelResult is one combined SpendAndCreate's answer as a list result.
 func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiResult {
@@ -911,51 +664,4 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 	default:
 		return SpendAndCreateMultiResult{Status: MultiTxFailed, Spends: spends, Err: err}
 	}
-}
-
-// RefusedForEveryWriter reports whether one of spends was refused at an immature coinbase output, a
-// frozen output or a hash mismatch. None depends on which writer spends, for writers that take each
-// input's previous output from the store, though an immature refusal depends on the height and a
-// frozen one on a later unfreeze or the end of a reassignment hold. A double spend is left out, because the spender it met may be provisional.
-//
-// immatureHolds says whether an immature refusal counts: only where the height is the block's own, so
-// the verdict is the block's. Outside a block the coinbase may mature before the transaction is mined.
-func RefusedForEveryWriter(spends []*Spend, immatureHolds bool) bool {
-	for _, spend := range spends {
-		if spend == nil || spend.Err == nil {
-			continue
-		}
-
-		var spendErr *errors.Error
-		if !errors.As(spend.Err, &spendErr) {
-			continue
-		}
-
-		switch spendErr.Code() {
-		case errors.ERR_TX_COINBASE_IMMATURE:
-			if immatureHolds {
-				return true
-			}
-		case errors.ERR_UTXO_FROZEN, errors.ERR_UTXO_MISMATCH:
-			return true
-		}
-	}
-
-	return false
-}
-
-// reverseMissing gives back the claims and spends this list made for tx when a release deleted its
-// record (ReverseMissing): a fallback validation of tx may stop at a missing parent before it spends,
-// and then nothing else would reach them. missing is true when tx had no record and the give-back is
-// done; a nil error with missing false means a record exists.
-func reverseMissing(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (missing bool, _ *errors.Error) {
-	missing, err := w.ReverseMissing(ctx, tx, txid, blockHeight)
-	if err != nil {
-		// A probe or give-back that did not complete may leave a late write naming no record.
-		w.ReportUncheckedReleases([]chainhash.Hash{txid})
-
-		return false, errors.NewProcessingError("SpendAndCreateMulti: checking %s for a release, or giving back its spends, failed", txid, err)
-	}
-
-	return missing, nil
 }

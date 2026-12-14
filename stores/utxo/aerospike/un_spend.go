@@ -211,19 +211,7 @@ loop:
 // keepBelow is the optional keepBelowHeight argument of the Lua function: a spend recorded at a
 // lower height stays, and the call still succeeds (see keepBelowHeight). 0 sends no argument.
 func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uint32) error {
-	return s.unspendLuaWith(ctx, spend, keepBelow, util.GetAerospikeWritePolicy(s.settings, 0), s.sendUnspend)
-}
-
-// unspendSender sends the unspend call for unspendLuaWith.
-type unspendSender func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error)
-
-// sendUnspend is the unspend's usual send, through executeTeranodeOp.
-func (s *Store) sendUnspend(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
-	return s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
-}
-
-// unspendLuaWith is unspendLua under the caller's write policy and send.
-func (s *Store) unspendLuaWith(ctx context.Context, spend *utxo.Spend, keepBelow uint32, policy *aerospike.WritePolicy, send unspendSender) error {
+	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 
 	keySource := uaerospike.CalculateKeySource(spend.TxID, spend.Vout, s.utxoBatchSize)
 
@@ -272,7 +260,7 @@ func (s *Store) unspendLuaWith(ctx context.Context, spend *utxo.Spend, keepBelow
 		args = append(args, int(keepBelow))
 	}
 
-	ret, aErr := send(policy, key, args)
+	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
 	if aErr != nil {
 		if e, ok := aErr.(*aerospike.AerospikeError); ok {
 			prometheusUtxoMapErrors.WithLabelValues("Reset", e.ResultCode.String()).Inc()
