@@ -390,9 +390,9 @@ func TestMarkNetUnminedMoveBackTxs_RemarksWhatTheBestChainMinedMeanwhile(t *test
 	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one mined on the best chain is marked as on it again")
 }
 
-// At utxostore_laneMigration lanes no mined write fills block IDs, so a moveBack transaction is on the
-// best chain when a lane row of it takes its position. One the lane index cannot judge goes to the
-// recheck, neither marked again nor failing the reset.
+// At utxostore_laneMigration lanes a moveBack transaction is judged against the best chain's lane rows
+// before the mark off: one a row took is marked as on it instead, and one the lane index cannot judge
+// goes to the recheck unmarked, without failing the reset.
 func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testing.T) {
 	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
@@ -426,8 +426,8 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 
 	require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
 
-	require.ElementsMatch(t, txs, store.marked())
-	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one a row of the best chain took is marked as on it again")
+	require.Equal(t, []chainhash.Hash{txs[0]}, store.marked(), "only the one no row took is marked off")
+	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one a row of the best chain took is marked as on it instead")
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "the one the index cannot judge is left for the recheck")
 
 	require.NoError(t, ba.recheckSkippedForkMarks(t.Context()))

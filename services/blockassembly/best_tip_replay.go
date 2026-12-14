@@ -521,10 +521,26 @@ func (b *BlockAssembler) skippedForkWorkOwed() bool {
 // reads would show it. That includes a failed write, which the stores do in chunks and may have
 // done in part. A restart's load of the unmined transactions marks such a transaction mined as
 // well.
+//
+// At utxostore_laneMigration lanes the mark off only removes create-first's markOwed stamp, and a
+// stamp removed from a transaction that is mined lets the creating sweep roll its record back. So
+// the hashes are judged against the best chain first (branchOnlyMeta): those on it are marked as on
+// it instead, and those the lane index cannot judge are left for the recheck, unmarked.
 func (b *BlockAssembler) markOffLongestChain(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
-	if err := b.utxoStore.MarkTransactionsOnLongestChain(ctx, hashes, false); err != nil {
-		b.addSkippedForkRecheck(hashes)
-		return nil, err
+	var judgedOnBest []chainhash.Hash
+
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		var err error
+		if hashes, judgedOnBest, err = b.judgeBeforeMarkOff(ctx, hashes); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(hashes) > 0 {
+		if err := b.utxoStore.MarkTransactionsOnLongestChain(ctx, hashes, false); err != nil {
+			b.addSkippedForkRecheck(hashes)
+			return nil, err
+		}
 	}
 
 	onBest, err := b.remarkOnBestChain(ctx, hashes)
@@ -533,7 +549,39 @@ func (b *BlockAssembler) markOffLongestChain(ctx context.Context, hashes []chain
 		return nil, err
 	}
 
-	return onBest, nil
+	return append(onBest, judgedOnBest...), nil
+}
+
+// judgeBeforeMarkOff splits hashes, at utxostore_laneMigration lanes, into those no block of the best
+// chain holds, which it returns to be marked off, and those one does, which it marks as on the
+// longest chain and returns second. One the lane index cannot judge is in neither: branchOnlyMeta
+// leaves it for the recheck.
+func (b *BlockAssembler) judgeBeforeMarkOff(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	best, _, err := b.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		b.addSkippedForkRecheck(hashes)
+		return nil, nil, errors.NewProcessingError("[markOffLongestChain] error getting the best block header", err)
+	}
+
+	kept, onBest, err := b.branchOnlyMeta(ctx, hashes, nil, best)
+	if err != nil {
+		b.addSkippedForkRecheck(hashes)
+		return nil, nil, err
+	}
+
+	if len(onBest) > 0 {
+		if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, onBest, true); err != nil {
+			b.addSkippedForkRecheck(hashes)
+			return nil, nil, errors.NewProcessingError("[markOffLongestChain] error marking %d transactions of the best chain as mined", len(onBest), err)
+		}
+	}
+
+	offBest := make([]chainhash.Hash, len(kept))
+	for i, u := range kept {
+		offBest[i] = u.Hash
+	}
+
+	return offBest, onBest, nil
 }
 
 // remarkOnBestChain marks as on the longest chain each of the transactions a block of the best

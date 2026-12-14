@@ -7155,7 +7155,12 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		readFields = append(readFields, fields.LanePosition)
 
 		if laneSnap = lanereader.Current().Snapshot(); laneSnap != nil {
-			laneView, _ = laneSnap.ViewFrom(*invalidBlock.Header.HashPrevBlock)
+			var loaded bool
+			if laneView, loaded = laneSnap.ViewFrom(*invalidBlock.Header.HashPrevBlock); !loaded {
+				stp.logger.Warnf("[reorgBlocks] the lane index has not loaded block %s, the parent of invalid block %s", invalidBlock.Header.HashPrevBlock, invalidBlock.String())
+			}
+		} else {
+			stp.logger.Warnf("[reorgBlocks] the lane index is not ready to judge the transactions of invalid block %s", invalidBlock.String())
 		}
 	}
 
