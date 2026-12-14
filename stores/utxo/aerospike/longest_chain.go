@@ -82,7 +82,15 @@ import (
 // so the record is stamped (markOwed) before it is rolled forward: no rollback claims it from then
 // on, and the sweep does not announce it to block assembly. A mark off the longest chain removes
 // the stamp again on the expression write path.
+//
+// At utxostore_laneMigration lanes it reads and writes nothing, in either direction: the lane rows
+// say whether a transaction is on the longest chain, the pruner keeps a parent by the lane rule, and
+// a creating record is left to the pruner's creating sweep, which completes it at every step.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
+	if s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		return nil
+	}
+
 	if len(txHashes) == 0 || !onLongestChain {
 		return s.markTransactionsOnLongestChain(ctx, txHashes, onLongestChain)
 	}
@@ -133,14 +141,8 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 }
 
 // markTransactionsOnLongestChain is the mark itself, for records that need no settling.
-//
-// At utxostore_laneMigration lanes it writes neither unminedSince nor the delete height: the lane
-// rows say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane
-// rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
-// stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
 func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
-	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
-	if len(txHashes) == 0 || (atLanes && onLongestChain) {
+	if len(txHashes) == 0 {
 		return nil
 	}
 
@@ -214,10 +216,6 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				aerospike.ExpWriteFlagEvalNoFail,
 			),
 			aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil)),
-		}
-
-		if atLanes {
-			exprOps = []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil))}
 		}
 	}
 
