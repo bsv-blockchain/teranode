@@ -527,6 +527,7 @@ func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx)
 		resp, err := s.utxoStore.GetSpend(ctx, &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: uint32(vout), UTXOHash: hash}) //nolint:gosec // an output index fits uint32
 		if err != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] reading the spend of %s:%d failed, the record is not rolled back for its age: %v", blockHeight, tx.TxIDChainHash(), vout, err)
+			prunerCreatingSweepFailures.Inc()
 
 			return true
 		}
