@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The index Install builds: a main chain of heights 1 to Tip, block ID = height (Options.ID), settle depth 100,
+// The index Install builds: a main chain of heights 1 to Tip, block ID = height + Options.IDBase, settle depth 100,
 // so blocks up to Anchor have folded into the floors. Main block h takes position h of Lane and its
 // coinbase position. ForkBlock, off the main chain at ForkHeight, takes ForkPos.
 const (
