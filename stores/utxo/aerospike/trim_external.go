@@ -28,7 +28,7 @@ import (
 // passes), and every block the create carries is at or below the highest hardcoded checkpoint.
 func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || !bItem.proven || len(bItem.blockIDs) == 0 ||
-		bItem.conflicting || catchupCheckpointConfigured(s.settings) {
+		bItem.conflicting || bItem.creating || catchupCheckpointConfigured(s.settings) {
 		return false
 	}
 

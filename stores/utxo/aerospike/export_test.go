@@ -47,6 +47,12 @@ func SetChildDAHBeforeWrite(f func()) {
 	childDAHBeforeWrite = f
 }
 
+// SetAfterChildAdoptionFailure installs the hook that runs after a create fails to give the surviving
+// pagination children its attempt token, and clears it when given nil.
+func SetAfterChildAdoptionFailure(f func()) {
+	afterChildAdoptionFailure = f
+}
+
 // UsesNativeOps reports whether the store engaged the native operate-path at start-up and still has it.
 func (s *Store) UsesNativeOps() bool {
 	return s.useNativeTeranodeOps.Load()
@@ -113,6 +119,41 @@ func SetMaxParentLanePositions(n int) (restore func()) {
 // ConflictWALFallbackScans is the number of this store's WAL reads that scanned the set.
 func (s *Store) ConflictWALFallbackScans() int64 {
 	return s.conflictWALScans.Load()
+}
+
+// FailChildAdoption makes the batch that gives surviving pagination children the attempt token
+// fail, and delegates every other batch to the real client. With batchLevel the batch call itself
+// returns the error, otherwise each record carries it. RestoreBatchOperate undoes it.
+func (s *Store) FailChildAdoption(batchLevel bool) {
+	failure := aerospike.ErrTimeout
+
+	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		if len(records) > 0 {
+			if bw, ok := records[0].(*aerospike.BatchWrite); ok && bw.Policy != nil && bw.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
+				if batchLevel {
+					return failure
+				}
+
+				for _, record := range records {
+					record.BatchRec().Err = failure
+				}
+
+				return nil
+			}
+		}
+
+		return s.client.BatchOperate(policy, records)
+	}
+}
+
+// RestoreBatchOperate removes the override that FailChildAdoption installed.
+func (s *Store) RestoreBatchOperate() {
+	s.batchOperateFn = nil
+}
+
+// SetBatcherWait sets how long a submitter waits for a batcher to deliver.
+func (s *Store) SetBatcherWait(d time.Duration) {
+	s.batcherWait = d
 }
 
 // RollbackIdempotentMatchesForTest runs the abort path's rollback for a failed
@@ -209,6 +250,36 @@ func (s *Store) ResolveSpendCompletionsForTest(ctx context.Context, tx *bt.Tx, s
 	return res.spentSpends, res.succeeded
 }
 
+// SpenderState is the creating state of the record of a spender, as spenderOwnsSpend reads it.
+type SpenderState struct {
+	Absent          bool
+	Creating        bool
+	RollingBack     bool
+	Hold            bool
+	HasUnminedSince bool
+	UnminedSince    int
+	MarkOwed        bool
+	// ListUnfinished makes a creating record one a netted list write left unfinished: no attempt
+	// token. Any other creating record carries a create-first attempt's token.
+	ListUnfinished bool
+	// Retention is the block height retention the age rule of an unfinished record uses.
+	Retention uint32
+}
+
+// SpenderOwnsSpend runs spenderOwnsSpend for a match recorded at recordedHeight.
+func SpenderOwnsSpend(st SpenderState, recordedHeight uint32, hasRecordedHeight bool) bool {
+	var attempt []byte
+	if st.Creating && !st.ListUnfinished {
+		attempt = []byte{1}
+	}
+
+	return spenderOwnsSpend(
+		creatingState{absent: st.Absent, creating: st.Creating, rollingBack: st.RollingBack, hold: st.Hold, hasUnminedSince: st.HasUnminedSince, unminedSince: st.UnminedSince, markOwed: st.MarkOwed, attempt: attempt},
+		&batchSpend{recordedHeight: recordedHeight, hasRecordedHeight: hasRecordedHeight},
+		st.Retention,
+	)
+}
+
 // LeaveSharedClientOpenOnClose makes Close and CloseClient leave the process-wide client cache
 // alone. GetAerospikeClient hands every store on one host the same client, so a test store on a
 // server other tests share must not close that client for all of them; TestMain closes it.
@@ -274,6 +345,12 @@ const (
 // BoundedBatchPolicy exposes boundedBatchPolicy to the external test package.
 func BoundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
 	return boundedBatchPolicy(ctx, policy)
+}
+
+// MarkFinalizingForTest runs the write that marks the master of a paginated create-first attempt
+// finalizing, which a finalize sends before it clears the first pagination child.
+func (s *Store) MarkFinalizingForTest(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) (bool, error) {
+	return s.markFinalizing(ctx, hash, attempt, lease)
 }
 
 // ExternalParentOutputsForTest returns what the outpoint lookups read of the external parent hash

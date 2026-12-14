@@ -275,6 +275,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.SizeInBytes.String(),
 			fields.CreatedAt.String(),
 			fields.Conflicting.String(),
+			fields.Creating.String(),
 			fields.Locked.String(),
 			fields.BlockIDs.String(),
 			fields.UnminedSince.String(),
@@ -284,8 +285,11 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.External.String(),
 			fields.Inputs.String(),
 			binBodySkipped,
-			fields.Creating.String(),
 			fields.TotalExtraRecs.String(),
+			// tell a list's unfinished record from a create-first attempt's (unfinishedShape)
+			fields.Attempt.String(),
+			fields.RollingBack.String(),
+			fields.Hold.String(),
 		}
 
 		// At utxostore_laneMigration shadow block assembly keeps each tx's own lane position in
@@ -535,6 +539,17 @@ func (it *unminedTxIterator) processRecordset(ctx context.Context, results <-cha
 			// Quick inline filtering checks
 			if conflictingVal := rec.Record.Bins[conflictingField]; conflictingVal != nil {
 				if conflicting, ok := conflictingVal.(bool); ok && conflicting {
+					continue
+				}
+			}
+
+			// A record still carrying the creating bin is mid create-first flight: its
+			// input spends are not confirmed done, so it must not be restored into block
+			// assembly. Recovery (validator roll-forward or the pruner sweeper) will
+			// finalize it; it becomes visible on the next restore. The PRUNER-mode path
+			// deliberately still sees creating records so permanently-failed ones are evicted.
+			if creatingVal := rec.Record.Bins[fields.Creating.String()]; creatingVal != nil {
+				if creating, ok := creatingVal.(bool); ok && creating {
 					continue
 				}
 			}

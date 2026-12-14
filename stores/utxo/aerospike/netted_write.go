@@ -26,7 +26,9 @@ import (
 // spend refuse any spend of a record with it, whatever the caller's flags, the subtree pre-check
 // reads such a record as missing, and setMined clears it. An external create also holds the bin
 // until it finishes, even on one record, so an unfinished record is a single inline record that
-// holds it and is not external (unfinishedFilter, unfinishedShape).
+// holds it and is not external (unfinishedFilter, unfinishedShape). A create-first record (a token in
+// the attempt bin) and a rollback's record or hold (the rollingBack or hold bin) hold it too, inline,
+// and are never one: an unfinished record carries none of those bins.
 
 var _ utxo.UnfinishedListWriter = (*Store)(nil)
 
@@ -101,8 +103,9 @@ func withUnfinished(bins [][]*aerospike.Bin, unfinished *unfinishedCreate) ([][]
 }
 
 // unfinishedFilter matches a record CreateUnfinished leaves: the creating bin on a single inline
-// record. A multi-record or external create also holds the bin until its own create clears it, and
-// is never matched, whatever the settings are when the record is found.
+// record with no attempt token and no rollback. A multi-record or external create also holds the bin
+// until its own create clears it, and a create-first attempt and its rollback hold it on an inline
+// record; none is matched, whatever the settings are when the record is found.
 func unfinishedFilter() *aerospike.Expression {
 	extra, external := fields.TotalExtraRecs.String(), fields.External.String()
 
@@ -110,8 +113,15 @@ func unfinishedFilter() *aerospike.Expression {
 		aerospike.ExpBinExists(fields.Creating.String()),
 		aerospike.ExpOr(aerospike.ExpNot(aerospike.ExpBinExists(extra)), aerospike.ExpEq(aerospike.ExpIntBin(extra), aerospike.ExpIntVal(0))),
 		aerospike.ExpOr(aerospike.ExpNot(aerospike.ExpBinExists(external)), aerospike.ExpEq(aerospike.ExpBoolBin(external), aerospike.ExpBoolVal(false))),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Attempt.String())),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.RollingBack.String())),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Hold.String())),
 	)
 }
+
+// unfinishedShapeBins are the bins unfinishedShape reads.
+var unfinishedShapeBins = []string{fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String(),
+	fields.Attempt.String(), fields.RollingBack.String(), fields.Hold.String()}
 
 // WriteClaims implements utxo.UnfinishedListWriter. One write per parent sets each claimed output
 // spent as the Lua spend writes it (the utxos entry with the spending data appended, spentUtxos, the
@@ -405,7 +415,7 @@ func (s *Store) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, 
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
 
-	call, err := s.prepareSpendCallInputs(tx, blockHeight, lanePos, inputs, flags)
+	call, err := s.prepareSpendCallInputs(ctx, tx, blockHeight, lanePos, inputs, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -490,42 +500,17 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 	return errs
 }
 
-// unfinishedShape reports whether bins, a record's creating, extra-record and external bins, are those
-// of a record CreateUnfinished leaves, as unfinishedFilter matches it.
+// unfinishedShape reports whether bins, a record's unfinishedShapeBins, are those of a record
+// CreateUnfinished leaves, as unfinishedFilter matches it.
 func unfinishedShape(bins aerospike.BinMap) bool {
 	creating, _ := bins[fields.Creating.String()].(bool)
 	extra, _ := bins[fields.TotalExtraRecs.String()].(int)
 	external, _ := bins[fields.External.String()].(bool)
+	_, attempt := bins[fields.Attempt.String()]
+	_, rollingBack := bins[fields.RollingBack.String()]
+	_, hold := bins[fields.Hold.String()]
 
-	return creating && extra == 0 && !external
-}
-
-// readSpenderRecord reads, for the replay probe, whether txid's master record exists, whether it is
-// unfinished (unfinishedShape) and the height it was written at.
-func (s *Store) readSpenderRecord(ctx context.Context, txid *chainhash.Hash) (spenderRecord, error) {
-	if err := ctx.Err(); err != nil {
-		return spenderRecord{}, err
-	}
-
-	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txid, 0, s.utxoBatchSize))
-	if err != nil {
-		return spenderRecord{}, err
-	}
-
-	policy := util.GetAerospikeReadPolicy(s.settings)
-	boundTimeouts(ctx, policy)
-
-	rec, aErr := s.client.Get(policy, key, fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String(),
-		fields.UnminedSince.String(), fields.BlockHeights.String())
-	if aErr != nil {
-		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return spenderRecord{}, nil
-		}
-
-		return spenderRecord{}, aErr
-	}
-
-	return spenderRecord{exists: true, unfinished: unfinishedShape(rec.Bins), writtenAt: writtenAt(rec.Bins)}, nil
+	return creating && extra == 0 && !external && !attempt && !rollingBack && !hold
 }
 
 // FinishFoundUnfinished implements utxo.UnfinishedListWriter. A spend refuses an unfinished record,
@@ -1136,8 +1121,8 @@ func (s *Store) readSettleState(ctx context.Context, txid chainhash.Hash) (settl
 		policy := *util.GetAerospikeReadPolicy(s.settings)
 		boundTimeouts(ctx, &policy)
 
-		rec, getErr = s.client.Get(&policy, key, fields.Creating.String(), fields.Conflicting.String(),
-			fields.TotalExtraRecs.String(), fields.External.String(), fields.UnminedSince.String(), fields.BlockHeights.String())
+		rec, getErr = s.client.Get(&policy, key, append(slices.Clip(unfinishedShapeBins), fields.Conflicting.String(),
+			fields.UnminedSince.String(), fields.BlockHeights.String())...)
 
 		return getErr
 	})
@@ -1346,7 +1331,7 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
 	var refusal *uaerospike.PermitTimeoutError
 
-	err := s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
+	err := s.unspendLuaWith(ctx, sp, 0, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
 		if s.refusedForTest(permitCallUnspend) {
 			refusal = uaerospike.NewPermitTimeoutError()
 

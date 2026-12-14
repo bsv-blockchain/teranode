@@ -189,18 +189,24 @@ func TestRawUnminedHandler_SkipsConflicting(t *testing.T) {
 	require.Empty(t, collectResults(it))
 }
 
+// A list's unfinished record answers a hashed Skip, so block assembly also leaves out the children
+// whose claims it holds; any other record still holding the creating bin is left out with no answer.
 func TestRawUnminedHandler_SkipsUnfinishedWithoutMissingFileOptIn(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		skipMissingExternal bool
 		totalExtraRecs      int64
 		external            bool
-		wantSkip            bool
+		createFirstBin      string
+		leftOut             bool
 	}{
-		{"ordinary iterator", false, 0, false, true},
-		{"missing-file iterator", true, 0, false, true},
-		{"multi-record create still holding the bin loads", false, 2, false, false},
-		{"external create still holding the bin loads", false, 0, true, false},
+		{name: "ordinary iterator"},
+		{name: "missing-file iterator", skipMissingExternal: true},
+		{name: "multi-record create still holding the bin", totalExtraRecs: 2, leftOut: true},
+		{name: "external create still holding the bin", external: true, leftOut: true},
+		{name: "create-first attempt's record", createFirstBin: fields.Attempt.String(), leftOut: true},
+		{name: "rolling back create-first record", createFirstBin: fields.RollingBack.String(), leftOut: true},
+		{name: "hold of a rolled back attempt", createFirstBin: fields.Hold.String(), leftOut: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it, h := newRawTestHandler(t)
@@ -219,12 +225,22 @@ func TestRawUnminedHandler_SkipsUnfinishedWithoutMissingFileOptIn(t *testing.T) 
 				bins = append(bins, rawBin{fields.TotalExtraRecs.String(), particle_type.INTEGER, encInt(tc.totalExtraRecs)})
 			}
 
+			if tc.createFirstBin != "" {
+				bins = append(bins, rawBin{tc.createFirstBin, particle_type.BOOL, encBool(true)})
+			}
+
 			require.NoError(t, feed(t, h, bins))
 			require.NoError(t, h.flush())
 
 			txs := collectResults(it)
+			if tc.leftOut {
+				require.Empty(t, txs)
+
+				return
+			}
+
 			require.Len(t, txs, 1)
-			require.Equal(t, tc.wantSkip, txs[0].Skip)
+			require.True(t, txs[0].Skip)
 			require.NotNil(t, txs[0].Node)
 			var want chainhash.Hash
 			binary.LittleEndian.PutUint64(want[:], 2)

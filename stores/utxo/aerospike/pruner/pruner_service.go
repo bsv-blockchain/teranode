@@ -178,6 +178,7 @@ type Service struct {
 	fieldTxID, fieldUtxos, fieldInputs, fieldExternal                              string
 	fieldDeleteAtHeight, fieldTotalExtraRecs, fieldUnminedSince, fieldBlockHeights string
 	fieldConflicting, fieldCreating                                                string
+	fieldAttempt, fieldRollingBack, fieldHold                                      string
 
 	// batchOperateFn overrides the batch calls of the unmined guard; tests only.
 	batchOperateFn func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error
@@ -333,6 +334,9 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		fieldBlockHeights:              fields.BlockHeights.String(),
 		fieldConflicting:               fields.Conflicting.String(),
 		fieldCreating:                  fields.Creating.String(),
+		fieldAttempt:                   fields.Attempt.String(),
+		fieldRollingBack:               fields.RollingBack.String(),
+		fieldHold:                      fields.Hold.String(),
 	}
 
 	service.partitionWorkerFn = service.partitionWorker
@@ -645,7 +649,8 @@ func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCou
 func (s *Service) queryBinNames() []string {
 	laneShadow := lanereader.Current() != nil
 
-	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting, s.fieldCreating}
+	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting, s.fieldCreating,
+		s.fieldAttempt, s.fieldRollingBack, s.fieldHold}
 	if s.defensiveEnabled {
 		binNames = append(binNames, s.fieldUtxos)
 	}
@@ -1230,13 +1235,20 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 
 	// An unfinished record is still being written, or its settle or release has not finished, and it
 	// may own spends whatever its delete height. It is kept, and its delete height left for the call
-	// that finishes it. The shape is the store's own (unfinishedShape in the aerospike package). Only a
-	// master is judged by it: a multi-record create sets the creating bin on its pages too, and a page
-	// is judged by its master.
+	// that finishes it. The shape is the store's own (unfinishedShape in the aerospike package): a
+	// create-first attempt's record carries an attempt token, and a rollback's record or hold its own
+	// bins, and each of those is judged as on main. Only a master is judged by it: a multi-record create
+	// sets the creating bin on its pages too, and a page is judged by its master.
 	unfinishedRecord := func(bins aerospike.BinMap) bool {
 		creating, _ := bins[s.fieldCreating].(bool)
 		extra, _ := bins[s.fieldTotalExtraRecs].(int)
 		external, _ := bins[s.fieldExternal].(bool)
+
+		for _, bin := range []string{s.fieldAttempt, s.fieldRollingBack, s.fieldHold} {
+			if v, ok := bins[bin]; ok && v != nil {
+				return false
+			}
+		}
 
 		return creating && extra == 0 && !external
 	}

@@ -86,6 +86,9 @@ func newTestService(t *testing.T) *Service {
 		fieldUnminedSince:   fields.UnminedSince.String(),
 		fieldBlockHeights:   fields.BlockHeights.String(),
 		fieldCreating:       fields.Creating.String(),
+		fieldAttempt:        fields.Attempt.String(),
+		fieldRollingBack:    fields.RollingBack.String(),
+		fieldHold:           fields.Hold.String(),
 	}
 }
 

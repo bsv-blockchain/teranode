@@ -509,11 +509,13 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
 
-	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating},
+	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating,
+		svc.fieldAttempt, svc.fieldRollingBack, svc.fieldHold},
 		svc.queryBinNames(), "today's bins exactly")
 
 	svc.defensiveEnabled = true
-	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating, svc.fieldUtxos},
+	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating,
+		svc.fieldAttempt, svc.fieldRollingBack, svc.fieldHold, svc.fieldUtxos},
 		svc.queryBinNames())
 	svc.defensiveEnabled = false
 
@@ -550,11 +552,13 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	svc.laneRetention = 288
 
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating,
+		svc.fieldAttempt, svc.fieldRollingBack, svc.fieldHold,
 		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
 		"no utxos bin outside defensive mode")
 
 	svc.defensiveEnabled = true
-	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating, svc.fieldUtxos,
+	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldCreating,
+		svc.fieldAttempt, svc.fieldRollingBack, svc.fieldHold, svc.fieldUtxos,
 		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
 		"defensive mode reads utxos for today's child check")
 	svc.defensiveEnabled = false

@@ -796,12 +796,14 @@ func TestNettedListWrite(t *testing.T) {
 			cancel()
 		}}
 
-		_, spends, err := utxostore.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, rec, tx, height, utxostore.WithIgnoreLocked(true))
+		_, spends, err := utxostore.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, rec, tx, height, false, utxostore.WithIgnoreLocked(true))
 		require.True(t, errors.Is(err, errors.ErrProcessing), "got %v", err)
 		require.Nil(t, spends, "spends given back are not returned as live")
 		requireUnspent(t, store, x, 0)
 	})
 
+	// The pruner's creating sweep clears a record with no attempt token by a finalize with none, and the
+	// mark on the longest chain settles such records first. Neither opens a list's unfinished record.
 	t.Run("a failed outside spend leaves the transaction and its descendants unfinished for the fallback", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -1401,8 +1403,11 @@ func TestNettedListWriteRaces(t *testing.T) {
 		})
 		require.NoError(t, store.FinishFoundUnfinished(ctx, other.Txs[1], *other.Txs[1].TxIDChainHash()))
 
+		// A duplicate's combined write reads the record first (the create-first roll-forward), and an
+		// external record with no file cannot be read, so the write does not report it stored.
 		_, _, err = store.SpendAndCreate(ctx, other.Txs[1], height)
-		require.True(t, errors.Is(err, errors.ErrTxExists), "%v", err)
+		require.True(t, errors.Is(err, errors.ErrStorageError), "%v", err)
+		require.False(t, errors.Is(err, errors.ErrTxExists), "%v", err)
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Creating)
 
 		// A spend lookup answers that record's unspent output as it is, not as not found.
@@ -3836,7 +3841,8 @@ func TestNettedListWritePermitRefusals(t *testing.T) {
 			wantErr  string
 		}{
 			{name: "a finish refused for a permit a few times finishes the found record", refusals: 3},
-			{name: "a finish refused past the budget fails as before", refusals: -1, wantErr: "could not be finished, and checking for its release"},
+			// The read that tells a list's record from a create-first one runs first, under the same budget.
+			{name: "a found record's read refused past the budget fails within it", refusals: -1, wantErr: "whether a list wrote it could not be read"},
 		}
 
 		for n, tc := range cases {

@@ -813,6 +813,9 @@ func TestStore_Constants(t *testing.T) {
 			fields.Creating,
 			fields.TotalExtraRecs,
 			fields.External,
+			fields.Attempt,
+			fields.RollingBack,
+			fields.Hold,
 		}
 
 		assert.Len(t, binNames, len(expectedFields))

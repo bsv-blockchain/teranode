@@ -47,6 +47,11 @@ func TestDropUnminedRecords(t *testing.T) {
 
 		return record(0, bins)
 	}
+	withBin := func(bins aerospike.BinMap, name string, value any) aerospike.BinMap {
+		bins[name] = value
+
+		return bins
+	}
 	externalFenced := func() aerospike.BinMap {
 		bins := fenced()
 		bins[svc.fieldExternal] = true
@@ -73,6 +78,10 @@ func TestDropUnminedRecords(t *testing.T) {
 		{name: "unfinished record without totalExtraRecs", rec: record(0, fenced()), wantCreating: true},
 		{name: "multi-record master a failed create left holding the creating bin", rec: master(fenced()), wantDeletable: true},
 		{name: "external record a failed create left holding the creating bin", rec: record(0, externalFenced()), wantDeletable: true},
+		// A create-first attempt's record, a rollback and its hold are judged as on main: conflicting, so deletable.
+		{name: "create-first record holding the creating bin", rec: record(0, withBin(fenced(), svc.fieldAttempt, []byte{1})), wantDeletable: true},
+		{name: "rolling back create-first record", rec: record(0, withBin(fenced(), svc.fieldRollingBack, true)), wantDeletable: true},
+		{name: "hold of a rolled back attempt", rec: record(0, withBin(fenced(), svc.fieldHold, true)), wantDeletable: true},
 		{name: "page of a multi-record master holding the creating bin", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: fenced()}}}, wantDeletable: true, wantReads: true, wantFollows: true},
 		{name: "page holding the creating bin itself, of a mined master", rec: record(1, aerospike.BinMap{svc.fieldCreating: true}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{}}}}, wantDeletable: true, wantReads: true, wantFollows: true},
 		{name: "orphan page holding the creating bin", rec: record(1, aerospike.BinMap{svc.fieldCreating: true}), reads: []masterRead{{err: notFound}}, wantDeletable: true, wantReads: true},
