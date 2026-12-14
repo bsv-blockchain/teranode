@@ -91,6 +91,16 @@ type capLockStore struct {
 	// hangUnlock SetLocked(false), until the call's context ends
 	hangLock, hangUnlock atomic.Bool
 	hangFrom             int
+	// hangOver holds LockUnmined and SetLocked(false) calls of more than hangOver hashes, while set,
+	// as a store too slow to finish a large set within one deadline
+	hangOver atomic.Int32
+}
+
+// heldFor reports whether a call of n hashes is too large for hangOver.
+func (s *capLockStore) heldFor(n int) bool {
+	over := s.hangOver.Load()
+
+	return over != 0 && n > int(over)
 }
 
 func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
@@ -125,7 +135,7 @@ func (s *capLockStore) failing() bool {
 func (s *capLockStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	s.mu.Lock()
 	s.calls++
-	hang := s.hangLock.Load() && s.calls >= s.hangFrom
+	hang := (s.hangLock.Load() && s.calls >= s.hangFrom) || s.heldFor(len(hashes))
 	s.mu.Unlock()
 
 	if hang {
@@ -182,7 +192,7 @@ func (s *capLockStore) clearMined() {
 }
 
 func (s *capLockStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, value bool) error {
-	if !value && s.hangUnlock.Load() {
+	if !value && (s.hangUnlock.Load() || s.heldFor(len(hashes))) {
 		<-ctx.Done()
 
 		return ctx.Err()
@@ -627,6 +637,32 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 			require.True(t, f.store.isLocked(child))
 		})
 	}
+}
+
+// A set larger than the store can lock or unlock within one deadline goes chunk by chunk, each chunk
+// with its own deadline, so it still gets through.
+func TestRunningCapLocksAndUnlocksALargeSetInChunks(t *testing.T) {
+	shortCapStoreTimeout(t)
+
+	oldChunk := capLockChunk
+	capLockChunk = 1
+
+	t.Cleanup(func() { capLockChunk = oldChunk })
+
+	f := newCapFixture(t, true)
+	f.store.hangOver.Store(1)
+
+	first, second := capTxHash("stuck-1"), capTxHash("stuck-2")
+	f.pool(t, capTx{first, capTxHash("stuck-1-parent"), capOverPosition}, capTx{second, capTxHash("stuck-2-parent"), capOverPosition})
+
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
+	f.requireInPool(t, false, first, second)
+	require.True(t, f.store.isLocked(first))
+	require.True(t, f.store.isLocked(second))
+
+	require.NoError(t, f.stp.capUnlock(t.Context(), []chainhash.Hash{first, second}))
+	require.False(t, f.store.isLocked(first))
+	require.False(t, f.store.isLocked(second))
 }
 
 // A descendant the store skips, mined on the longest chain with its root, leaves the pool with the root

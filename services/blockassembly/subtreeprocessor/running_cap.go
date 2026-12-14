@@ -69,21 +69,59 @@ func (stp *SubtreeProcessor) runningCapMode() capMode {
 	}
 }
 
-// capStoreTimeout bounds each lock and unlock the running cap makes on the UTXO store from the
+// capStoreTimeout bounds each store call of a lock or unlock the running cap makes from the
 // processor goroutine, where a row another open transaction holds on utxoset would otherwise hold
 // block assembly until that transaction ends. A call cut short fails as a refused one does.
 var capStoreTimeout = 10 * time.Second
 
-// capLockUnmined is the store's LockUnmined, bounded by capStoreTimeout.
-func (stp *SubtreeProcessor) capLockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
-	ctx, cancel := context.WithTimeout(ctx, capStoreTimeout)
-	defer cancel()
+// capLockChunk is the most hashes one of those store calls sends. On utxoset each call is one
+// database transaction, so a set too large to lock within one deadline still locks chunk by chunk.
+var capLockChunk = 4096
 
-	return stp.utxoStore.LockUnmined(ctx, hashes)
+// LockUnminedInChunks calls store's LockUnmined on hashes, chunk at a time, each call bounded by
+// timeout. A chunk that fails or outlives its deadline ends it with that chunk's error, and the
+// chunks before it stay locked.
+func LockUnminedInChunks(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash, chunk int, timeout time.Duration) ([]chainhash.Hash, []chainhash.Hash, error) {
+	var locked, forkMined []chainhash.Hash
+
+	for start := 0; start < len(hashes); start += chunk {
+		chunkLocked, chunkForkMined, err := lockUnminedWithin(ctx, store, hashes[start:min(start+chunk, len(hashes))], timeout)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		locked = append(locked, chunkLocked...)
+		forkMined = append(forkMined, chunkForkMined...)
+	}
+
+	return locked, forkMined, nil
 }
 
-// capUnlock is the store's SetLocked(false), bounded by capStoreTimeout.
+func lockUnminedWithin(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash, timeout time.Duration) ([]chainhash.Hash, []chainhash.Hash, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	return store.LockUnmined(ctx, hashes)
+}
+
+// capLockUnmined is LockUnminedInChunks with the cap's chunk and deadline.
+func (stp *SubtreeProcessor) capLockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return LockUnminedInChunks(ctx, stp.utxoStore, hashes, capLockChunk, capStoreTimeout)
+}
+
+// capUnlock is the store's SetLocked(false), capLockChunk hashes at a time, each call bounded by
+// capStoreTimeout. A chunk that fails ends it, and the chunks before it stay unlocked.
 func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.Hash) error {
+	for start := 0; start < len(hashes); start += capLockChunk {
+		if err := stp.unlockWithin(ctx, hashes[start:min(start+capLockChunk, len(hashes))]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (stp *SubtreeProcessor) unlockWithin(ctx context.Context, hashes []chainhash.Hash) error {
 	ctx, cancel := context.WithTimeout(ctx, capStoreTimeout)
 	defer cancel()
 

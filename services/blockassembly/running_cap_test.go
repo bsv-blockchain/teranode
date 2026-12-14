@@ -47,13 +47,15 @@ type capPositionStore struct {
 	// mined are mined on the longest chain, so LockUnmined skips them; lockFail fails it
 	mined    map[chainhash.Hash]bool
 	lockFail error
-	// lockHang holds LockUnmined until the call's context ends
-	lockHang bool
+	// lockHang holds LockUnmined until the call's context ends, and so does lockHangOver for a call of
+	// more hashes than it, while set
+	lockHang     bool
+	lockHangOver int
 }
 
 // LockUnmined locks through the SQL store's SetLocked, which has no conditional lock.
 func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
-	if s.lockHang {
+	if s.lockHang || (s.lockHangOver != 0 && len(hashes) > s.lockHangOver) {
 		<-ctx.Done()
 
 		return nil, nil, ctx.Err()
@@ -283,6 +285,27 @@ func TestRunningCapReloadLock(t *testing.T) {
 			require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
 		})
 	}
+}
+
+// A set larger than the store can lock within one deadline locks chunk by chunk, each chunk with its
+// own deadline, so the reload still gets through.
+func TestRunningCapReloadLocksALargeSetInChunks(t *testing.T) {
+	oldTimeout, oldChunk := reloadCapLockTimeout, reloadCapLockChunk
+	reloadCapLockTimeout, reloadCapLockChunk = 50*time.Millisecond, 1
+
+	t.Cleanup(func() { reloadCapLockTimeout, reloadCapLockChunk = oldTimeout, oldChunk })
+
+	ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+	utxoStore.lockHangOver = 1
+
+	first := createCapRecord(t, utxoStore, chainhash.HashH([]byte("first-parent")), 1, lane.Pack(3, 5), false)
+	second := createCapRecord(t, utxoStore, chainhash.HashH([]byte("second-parent")), 2, lane.Pack(3, 6), false)
+
+	require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+	require.True(t, capRecordLocked(t, utxoStore, first))
+	require.True(t, capRecordLocked(t, utxoStore, second))
+	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(first))
+	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(second))
 }
 
 // The disk-sorted reload's drain reuses each record for the next batch, so a descendant it skips is
