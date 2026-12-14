@@ -5670,8 +5670,10 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 	minedField := fields.BlockIDs
 
 	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
-		if rows = lanereader.Current().ViewOfIDs(bestBlockIDsMap); rows == nil {
-			return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index is not ready to judge the contest on parent %s", txHash.String(), parentHash.String())
+		var err error
+
+		if rows, err = b.laneViewOfBestChain(txHash, parentHash, bestBlockIDsMap); err != nil {
+			return false, err
 		}
 
 		minedField = fields.LanePosition
@@ -5711,6 +5713,12 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 					txHash.String(), parentHash.String(), vout, counterChild.String(), answer.BlockID)
 
 				return true, nil
+			case rows.Snapshot().BeforeStart(counterMeta.LanePosition):
+				// As the pruner's lane judge: a position below what the index saw of its lane may be mined.
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] counter-conflicting tx %s has a lane position below what the lane index holds", txHash.String(), counterChild.String())
+			case rows.Snapshot().MainBlocksWithoutRows() > 0:
+				// A main-chain block with no rows may be the one that took the position.
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index holds a main-chain block with no rows, so it cannot call counter-conflicting tx %s unmined", txHash.String(), counterChild.String())
 			}
 
 			continue
@@ -5836,6 +5844,24 @@ func (b *BlockAssembler) applyDeferredConflictMarks(ctx context.Context, roots [
 	}
 
 	return marked
+}
+
+// laneViewOfBestChain is the lane index's view of the chain in bestBlockIDsMap, or an error while the
+// index cannot judge that chain: it has no tip yet, or it has not loaded block assembly's best block
+// on that chain, as while it follows a tip block assembly has already moved to.
+func (b *BlockAssembler) laneViewOfBestChain(txHash chainhash.Hash, parentHash *chainhash.Hash, bestBlockIDsMap map[uint32]bool) (*lane.ChainView, error) {
+	snap := lanereader.Current().Snapshot()
+	if snap == nil {
+		return nil, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index is not ready to judge the contest on parent %s", txHash.String(), parentHash.String())
+	}
+
+	_, bestHeight := b.CurrentBlock()
+
+	if id, loaded := snap.MainBlockAt(bestHeight); !loaded || !bestBlockIDsMap[id] {
+		return nil, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index has not loaded the best block at height %d to judge the contest on parent %s", txHash.String(), bestHeight, parentHash.String())
+	}
+
+	return snap.ViewOfIDs(bestBlockIDsMap), nil
 }
 
 // CheckInputValidation iterates all unmined transactions and checks whether their inputs

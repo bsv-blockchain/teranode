@@ -18,7 +18,9 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	bt "github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -341,31 +343,52 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	counterHash := chainhash.HashH([]byte("case-b-counter"))
 	const confirmedBlockID = uint32(42)
 
-	// laneTestIndex: block 1003 takes lane 1 position 20, block 1004 takes 61.
+	takes := map[uint32][]uint64{905: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1003: {20}, 1004: {61}}
+	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, nil, takes, 0) }
+	// Block 1009 took 40 and 42; its row's hole at 41 spills and cannot be read back.
+	unreadIdx := func(t *testing.T) *lane.Index {
+		return counterLaneIndex(t, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+			return nil, context.DeadlineExceeded
+		}, time.Second), map[uint32][]uint64{1009: {40, 42}}, 0)
+	}
+	// Block 1006's rows have not come.
+	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, nil, takes, 1006) }
+
 	for _, tc := range []struct {
 		name        string
 		step        settings.LaneMigration
-		index       bool
+		index       func(t *testing.T) *lane.Index
+		best        uint32
 		counter     *meta.Data
 		chain       map[uint32]bool
 		wantInvalid bool
-		wantErr     bool
+		wantErr     string
 	}{
-		{"off: block IDs on the chain", settings.LaneMigrationOff, false,
-			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, map[uint32]bool{confirmedBlockID: true}, true, false},
-		{"lanes: a row of the chain takes the position", settings.LaneMigrationLanes, true,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), true, false},
-		{"lanes: block IDs alone do not confirm it", settings.LaneMigrationLanes, true,
-			&meta.Data{BlockIDs: []uint32{1003}, LanePosition: lane.Pack(1, 61)}, laneTestIDs(900, 1003), false, false},
-		{"lanes: no lane index fails closed", settings.LaneMigrationLanes, false,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), false, true},
+		{"off: block IDs on the chain", settings.LaneMigrationOff, nil, 0,
+			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, map[uint32]bool{confirmedBlockID: true}, true, ""},
+		{"lanes: a row of the chain takes the position", settings.LaneMigrationLanes, rowsIdx, 1010,
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), true, ""},
+		{"lanes: block IDs alone do not confirm it", settings.LaneMigrationLanes, rowsIdx, 1003,
+			&meta.Data{BlockIDs: []uint32{1003}, LanePosition: lane.Pack(1, 61)}, laneTestIDs(900, 1003), false, ""},
+		{"lanes: no lane index fails closed", settings.LaneMigrationLanes, nil, 1010,
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), false, "not ready"},
+		{"lanes: an index behind the best block fails closed", settings.LaneMigrationLanes, rowsIdx, 1011,
+			&meta.Data{LanePosition: lane.Pack(1, 70)}, laneTestIDs(900, 1011), false, "has not loaded the best block"},
+		{"lanes: a counter with no lane position fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
+			&meta.Data{}, laneTestIDs(900, 1010), false, "has no lane position"},
+		{"lanes: an unread spilled row fails closed", settings.LaneMigrationLanes, unreadIdx, 1010,
+			&meta.Data{LanePosition: lane.Pack(1, 41)}, laneTestIDs(900, 1010), false, "is not loaded"},
+		{"lanes: a position below what the index saw fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
+			&meta.Data{LanePosition: lane.Pack(5, 20)}, laneTestIDs(900, 1010), false, "below what the lane index holds"},
+		{"lanes: a main-chain block with no rows fails closed", settings.LaneMigrationLanes, pendingIdx, 1010,
+			&meta.Data{LanePosition: lane.Pack(1, 70)}, laneTestIDs(900, 1010), false, "main-chain block with no rows"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
-			if tc.index {
-				lanereader.InstallIndex(ulogger.TestLogger{}, laneTestIndex(t), lane.DefaultSettleDepth)
+			if tc.index != nil {
+				lanereader.InstallIndex(ulogger.TestLogger{}, tc.index(t), lane.DefaultSettleDepth)
 			}
 
 			mockStore := new(utxostore.MockUtxostore)
@@ -398,10 +421,11 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 				utxoStore:        mockStore,
 				subtreeProcessor: mockStp,
 			}
+			ba.bestBlock.Store(&BestBlockInfo{Header: &model.BlockHeader{}, Height: tc.best})
 
 			ok, err := ba.validateUnminedTxInputs(ctx, txHash, tc.chain, false)
-			if tc.wantErr {
-				require.Error(t, err)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
 
 				return
 			}
@@ -413,6 +437,40 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			mockStp.AssertExpectations(t)
 		})
 	}
+}
+
+// counterLaneIndex holds blocks 900 to 1010 on one chain, each with a coinbase, and takes lane 1
+// positions as takes says. over, when set, is the index's spill budget; pending, when set, is a block
+// whose rows have not come.
+func counterLaneIndex(t *testing.T, over *lane.Overflow, takes map[uint32][]uint64, pending uint32) *lane.Index {
+	t.Helper()
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	if over != nil {
+		idx = lane.NewIndexWithOverflow(lane.DefaultSettleDepth, over)
+	}
+
+	for h := uint32(900); h <= 1010; h++ {
+		var rows []lane.MapRow
+
+		if ps, ok := takes[h]; ok {
+			var err error
+
+			rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(ps...))
+			require.NoError(t, err)
+		}
+
+		block := lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), TxCount: 1}
+		if h == pending {
+			block.TxCount, block.RowsPending = 5, true
+		}
+
+		require.NoError(t, idx.AddBlock(block, rows))
+	}
+
+	require.NoError(t, idx.SetTip(laneTestHash(1010)))
+
+	return idx
 }
 
 // A tx spending several outputs of one parent reads the parent's spends and its
