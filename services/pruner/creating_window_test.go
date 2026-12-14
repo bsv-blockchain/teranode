@@ -459,6 +459,26 @@ func TestCreatingBandReadsBelowItsStartEachCycle(t *testing.T) {
 	require.NotZero(t, found, "the band read below its start within one cycle")
 }
 
+// A cycle ends at the window's edge as it stood when the cycle began, so the band finishes it and reads
+// below its start again though the window moves up faster than the band's 18 heights a pass.
+func TestCreatingBandFinishesItsCycleBehindAFastWindow(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	pass(t, s, w, 1_000)
+
+	late := w.file(900, 1)
+
+	found := false
+
+	for height := uint32(1_030); height < 1_030+30*defaultCreatingBandCycle && !found; height += 30 {
+		_, taken := pass(t, s, w, height)
+		found = slices.Contains(taken, late)
+	}
+
+	require.True(t, found, "the band read below its start again")
+}
+
 // A band start that could not be recorded is recorded later at the lowest window edge read, so a
 // record the first window found stays above it.
 func TestCreatingBandStartIsTheFirstWindowEdge(t *testing.T) {
@@ -521,8 +541,7 @@ func TestCreatingBandStartReadsAMissingKeyOverGRPC(t *testing.T) {
 	require.False(t, isNoStateEntry(errors.UnwrapGRPC(errors.WrapGRPC(errors.NewServiceError("connection refused")))))
 }
 
-// The band's slice is its range over the cycle, rounded up, plus a height for the range's growth, and
-// never more than 18 heights.
+// The band's slice is its range over the cycle, rounded up, and never more than 18 heights.
 func TestCreatingBandSlice(t *testing.T) {
 	for _, tc := range []struct {
 		below      uint32
@@ -531,17 +550,17 @@ func TestCreatingBandSlice(t *testing.T) {
 		want       [2]uint32
 	}{
 		{below: 1_001, want: [2]uint32{1_000, 1_001}},
-		{below: 1_145, want: [2]uint32{1_000, 1_003}},
-		{below: 1_144, want: [2]uint32{1_000, 1_002}},
+		{below: 1_145, want: [2]uint32{1_000, 1_002}},
+		{below: 1_144, want: [2]uint32{1_000, 1_001}},
 		{below: 100_000, want: [2]uint32{1_000, 1_018}},
-		{below: 1_100, cycle: math.MaxUint32, want: [2]uint32{1_000, 1_002}},
-		{below: 100_000, maxHeights: 1, want: [2]uint32{1_000, 1_002}},
+		{below: 1_100, cycle: math.MaxUint32, want: [2]uint32{1_000, 1_001}},
+		{below: 100_000, maxHeights: 1, want: [2]uint32{1_000, 1_001}},
 	} {
 		w := newWindowStore(t)
 		s := newWindowServer(t, w)
 		s.settings.Pruner.CreatingTxSweepBandCycleBlocks = tc.cycle
 		s.settings.Pruner.CreatingTxSweepBandMaxHeights = tc.maxHeights
-		s.creatingWin.bandStart, s.creatingWin.bandNext, s.creatingWin.bandFloorRead = 1_000, 1_000, true
+		s.creatingWin.bandStart, s.creatingWin.bandNext, s.creatingWin.bandEnd, s.creatingWin.bandFloorRead = 1_000, 1_000, tc.below, true
 
 		s.readCreatingBand(t.Context(), 0, tc.below)
 		require.Equal(t, [][2]uint32{tc.want}, w.ranges, "below %d", tc.below)

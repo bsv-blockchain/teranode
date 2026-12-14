@@ -29,8 +29,8 @@ import (
 //     takes by key, and drops those gone or no longer creating. A hold keeps
 //     the creating state, so it stays listed until it expires and the sweep deletes it.
 //   - The band: a slice of the heights between the band's start and the window, walked upward and
-//     wrapping. Its slice is sized so a cycle takes about pruner_creatingTxSweepBandCycleBlocks passes
-//     (the range over the cycle, plus a height for the range's growth), but never more than
+//     wrapping. A cycle walks up to where the window's lower edge stood when the cycle began. Its slice
+//     is sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, but never more than
 //     pruner_creatingTxSweepBandMaxHeights heights: past 144 x 18 = 2,592 heights at
 //     the defaults, the slice stays at 18 and a cycle takes range/18 passes, growing with the range.
 //     The start is the lowest window lower edge read at lanes, recorded once in the blockchain
@@ -80,6 +80,7 @@ type creatingWindow struct {
 
 	bandStart     uint32 // 0 until read or recorded
 	bandNext      uint32
+	bandEnd       uint32 // the top of this cycle: the window's lower edge when the cycle began
 	bandFloorRead bool   // the heights below bandStart were read this cycle
 	bandAnchor    uint32 // the lowest window lower edge read while bandStart is 0; the start to record
 
@@ -325,9 +326,10 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 		return nil
 	}
 
-	if w.bandNext < start || w.bandNext >= below {
-		w.bandNext = start
-		w.bandFloorRead = false
+	// A cycle walks from the start up to where the window's lower edge stood when the cycle began, so
+	// it ends however fast the window moves; heights the window passed since are in the next cycle.
+	if w.bandNext < start || w.bandNext >= w.bandEnd {
+		w.bandNext, w.bandEnd, w.bandFloorRead = start, below, false
 	}
 
 	if !w.bandFloorRead {
@@ -347,7 +349,7 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 		w.bandFloorRead = true
 	}
 
-	if start >= below {
+	if start >= w.bandEnd {
 		return nil
 	}
 
@@ -361,14 +363,10 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 		maxHeights = defaultCreatingBandMaxHeights
 	}
 
-	// The range grows by about a height a pass as the window moves up, so the slice is one height more
-	// than the range over the cycle, and at least 2, or the band would never reach the window and wrap.
-	maxHeights = max(maxHeights, 2)
+	span := uint64(w.bandEnd - start)
+	slice := uint32(min(max((span+uint64(cycle)-1)/uint64(cycle), 1), uint64(maxHeights))) //nolint:gosec // at most maxHeights
 
-	span := uint64(below - start)
-	slice := uint32(min((span+uint64(cycle)-1)/uint64(cycle)+1, uint64(maxHeights))) //nolint:gosec // at most maxHeights
-
-	end := w.bandNext + min(slice, below-w.bandNext)
+	end := w.bandNext + min(slice, w.bandEnd-w.bandNext)
 
 	band, err := s.utxoStore.QueryCreatingTxsInRange(ctx, w.bandNext, end)
 	if err != nil {
@@ -377,13 +375,7 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 		return nil
 	}
 
-	// A slice that reaches the window ends the cycle: the next pass reads below the start again and
-	// the band restarts from it.
-	if end >= below {
-		w.bandNext, w.bandFloorRead = start, false
-	} else {
-		w.bandNext = end
-	}
+	w.bandNext = end
 
 	return band
 }
