@@ -291,6 +291,9 @@ func TestGetBlockIDsMapByLanes(t *testing.T) {
 	forkTip := &model.ChainTip{Hash: lanetest.Hash(lanetest.ForkBlock).String(), Height: lanetest.ForkHeight, Status: "valid-fork"}
 	// A fork tip the index cannot load fails the listing rather than leave its blocks out.
 	unloadedTip := &model.ChainTip{Hash: lanetest.Hash(9_999).String(), Height: lanetest.Tip, Status: "valid-fork"}
+	activeTip := &model.ChainTip{Hash: lanetest.Hash(lanetest.Tip).String(), Height: lanetest.Tip, Status: "active"}
+	// The best block, when the follower has not reached it, is loaded like a fork.
+	unloadedActive := &model.ChainTip{Hash: lanetest.Hash(9_996).String(), Height: lanetest.Tip + 1, Status: "active"}
 	// Below the newest folded block, and not a validated fork: neither is asked.
 	skipped := []*model.ChainTip{{Hash: lanetest.Hash(9_998).String(), Height: lanetest.Anchor, Status: "valid-fork"}, {Hash: lanetest.Hash(9_997).String(), Height: lanetest.Tip, Status: "invalid"}}
 
@@ -301,9 +304,10 @@ func TestGetBlockIDsMapByLanes(t *testing.T) {
 		want      map[uint32][]chainhash.Hash
 		wantErr   bool
 	}{
-		{name: "lanes", migration: lanesettings.LaneMigrationLanes, tips: append([]*model.ChainTip{forkTip}, skipped...),
+		{name: "lanes", migration: lanesettings.LaneMigrationLanes, tips: append([]*model.ChainTip{activeTip, forkTip}, skipped...),
 			want: map[uint32][]chainhash.Hash{100: {listedAndRow}, lanetest.RowHeight: {listedAndRow}, lanetest.ForkBlock: {forkOnly}}},
 		{name: "lanes, a fork tip the index cannot load", migration: lanesettings.LaneMigrationLanes, tips: []*model.ChainTip{unloadedTip}, wantErr: true},
+		{name: "lanes, a best block the index cannot load", migration: lanesettings.LaneMigrationLanes, tips: []*model.ChainTip{unloadedActive}, wantErr: true},
 		{name: "shadow", migration: lanesettings.LaneMigrationShadow, want: map[uint32][]chainhash.Hash{100: {listedAndRow}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

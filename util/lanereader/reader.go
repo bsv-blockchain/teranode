@@ -32,6 +32,7 @@ package lanereader
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +102,9 @@ type Reader struct {
 	logger      ulogger.Logger
 	source      Source
 	settleDepth uint32
+	// idsChecked is PlaceOnIDs' last check of a block-ID set for blocks above the anchor this index
+	// has not loaded, kept so the many lookups of one validation on one snapshot share it.
+	idsChecked atomic.Pointer[idsCheck]
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
 	// looks for a held block, and buildBatch and buildChunk a build's header batch and row chunk;
 	// the constants outside tests.
@@ -354,19 +358,45 @@ func (r *Reader) PlaceOnIDs(ids map[uint32]bool, pos uint64) Placement {
 		return p
 	}
 
-	// A block of ids this index has not loaded (a fork, or a block ahead of its follower) may have
-	// taken pos unseen. The store holds a block only after its parent, so the ids above the anchor
-	// are the ones numbered past it; the ids below it are the anchor's ancestors, which the floor holds.
-	s := v.Snapshot()
+	if r.unloadedAboveAnchor(v.Snapshot(), ids) {
+		return Placement{Unjudged: KindNotLoaded}
+	}
+
+	return p
+}
+
+// idsCheck is one block-ID set's unloadedAboveAnchor answer on one snapshot. It holds the set, so no
+// other map can take its address while it is kept.
+type idsCheck struct {
+	snap     *lane.IndexSnapshot
+	ids      map[uint32]bool
+	unloaded bool
+}
+
+// unloadedAboveAnchor reports whether ids holds a block above s's anchor that s has not loaded (a
+// fork, or a block ahead of the follower), which may have taken a position unseen. The store holds a
+// block only after its parent, so the ids above the anchor are the ones numbered past it; the ids
+// below it are the anchor's ancestors, which the floor holds. ids must not change once asked about.
+func (r *Reader) unloadedAboveAnchor(s *lane.IndexSnapshot, ids map[uint32]bool) bool {
+	if c := r.idsChecked.Load(); c != nil && c.snap == s && reflect.ValueOf(c.ids).UnsafePointer() == reflect.ValueOf(ids).UnsafePointer() {
+		return c.unloaded
+	}
+
+	unloaded := false
+
 	for id := range ids {
 		if id > s.AnchorID() {
 			if state, _ := s.Block(id); state == lane.BlockNotLoaded {
-				return Placement{Unjudged: KindNotLoaded}
+				unloaded = true
+
+				break
 			}
 		}
 	}
 
-	return p
+	r.idsChecked.Store(&idsCheck{snap: s, ids: ids, unloaded: unloaded})
+
+	return unloaded
 }
 
 // PlaceOnChain answers where the chain ending at the stored block hash mined lane position pos,

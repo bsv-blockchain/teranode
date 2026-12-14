@@ -11098,9 +11098,11 @@ func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesM
 	return blockIdsMap, nil
 }
 
-// addForkTakers adds, at lanes, the block of each recent fork chain whose row took a loser's lane
-// position: a record lists every block whose mined write ran, fork blocks included, and the main
-// index may not hold a fork. A fork whose tip is below the newest folded block is not asked.
+// addForkTakers adds, at lanes, the block of the best chain and of each recent fork whose row took a
+// loser's lane position: a record lists every block whose mined write ran, fork blocks included, and
+// the main index may not hold a fork, nor a best block its follower has not reached. A fork whose tip
+// is below the newest folded block is not asked. A fork's floor that settles a loser the main chain did
+// not mine cannot name its block, so it fails the listing.
 func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[uint32][]chainhash.Hash, losers []chainhash.Hash, positions []uint64) error {
 	reader := lanereader.Current()
 
@@ -11115,7 +11117,7 @@ func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[
 	}
 
 	for _, tip := range tips {
-		if (tip.Status != "valid-fork" && tip.Status != "valid-headers") || tip.Height <= snap.AnchorHeight() {
+		if (tip.Status != "active" && tip.Status != "valid-fork" && tip.Status != "valid-headers") || tip.Height <= snap.AnchorHeight() {
 			continue
 		}
 
@@ -11128,6 +11130,8 @@ func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[
 			switch {
 			case p.Unjudged != "":
 				return errors.NewServiceError("the lane index cannot say whether fork %s mined conflicting tx %s (%s)", tip.Hash, losers[i].String(), p.Unjudged)
+			case p.Mined && p.BlockID == 0 && tip.Status != "active" && !reader.PlaceOnMain(positions[i]).Mined:
+				return errors.NewServiceError("fork %s settled conflicting tx %s below its floor, where no block is named", tip.Hash, losers[i].String())
 			case p.Mined && p.BlockID != 0 && !slices.Contains(blockIdsMap[p.BlockID], losers[i]):
 				blockIdsMap[p.BlockID] = append(blockIdsMap[p.BlockID], losers[i])
 			}
