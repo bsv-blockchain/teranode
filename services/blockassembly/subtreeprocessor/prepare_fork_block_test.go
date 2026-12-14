@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -1826,11 +1827,21 @@ func TestPrepareForkBlock_BuildCancelledInItsTailEnds(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, set)
 
-	// cancelled after the check before the freeze: the freeze itself ends
+	// cancelled after the check before the freeze: the freeze itself ends. A build that is not cancelled
+	// counts the Err calls; the freeze makes one on entry, one per partition and one after its layout.
 	f.stp.subtreeStore = store.Store
-	freezeCtx := &cancelAfterCtx{Context: context.Background(), n: 1}
+	counting := &cancelAfterCtx{Context: context.Background(), n: math.MaxInt32}
+
+	set, _, err = f.stp.createTransactionMap(counting, subtrees, len(subtrees), f.block.TransactionCount, txMapBuild{workers: 1})
+	require.NoError(t, err)
+
+	beforeFreeze := counting.calls.Load() - int32(set.Partitions()+2)
+	require.Positive(t, beforeFreeze)
+
+	freezeCtx := &cancelAfterCtx{Context: context.Background(), n: beforeFreeze}
 
 	set, _, err = f.stp.createTransactionMap(freezeCtx, subtrees, len(subtrees), f.block.TransactionCount, txMapBuild{workers: 1})
 	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "error freezing transaction map")
 	require.Nil(t, set)
 }
