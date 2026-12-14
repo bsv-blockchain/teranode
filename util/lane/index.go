@@ -809,6 +809,25 @@ func (v *ChainView) BlocksWithoutRows() int {
 	return n
 }
 
+// WithoutRows is the blocks BlocksWithoutRows counts, by ID with their hash, for a reader to read
+// their rows again.
+func (v *ChainView) WithoutRows() map[uint32]chainhash.Hash {
+	out := map[uint32]chainhash.Hash{}
+
+	for hash, id := range v.snap.byHash {
+		b, ok := v.snap.blocks[id]
+		if !ok || b.hasRows {
+			continue
+		}
+
+		if _, onChain := v.Height(id); onChain {
+			out[id] = hash
+		}
+	}
+
+	return out
+}
+
 // OffChainTaker is a loaded block off the chain that took the packed lane position pos, if any, as
 // OffMainTaker is for the main chain: a fork's block on the main chain's view, or a main-chain block
 // above the fork point on a fork's view. judged is false when no such block was found and a spilled

@@ -1452,9 +1452,9 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 }
 
 // lanesView is prepare for a check that acts on its answer, at lanes: it waits for the load up to
-// prepareTimeout, and when blocks of the chain are held without rows it tries once to read the rows
-// of every block waiting for them (rereadDue) and loads the chain again. rowless is how many blocks
-// of the chain still hold no rows.
+// prepareTimeout, and when blocks of the chain are held without rows it tries once to read their
+// rows and those of every other block waiting for them (rereadDue), and loads the chain again.
+// rowless is how many blocks of the chain still hold no rows.
 func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.ChainView, noView string, rowless int) {
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
@@ -1463,11 +1463,12 @@ func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.Ch
 		return nil, noView, 0
 	}
 
-	if rowless = v.BlocksWithoutRows(); rowless == 0 {
+	without := v.WithoutRows()
+	if len(without) == 0 {
 		return v, "", 0
 	}
 
-	r.rereadDue(ctx)
+	r.rereadDue(ctx, without)
 
 	if v, noView = r.prepare(ctx, hash); v == nil {
 		return nil, noView, 0
@@ -1477,18 +1478,34 @@ func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.Ch
 }
 
 // rereadDue reads the rows of every block of the main and side indexes still waiting for them
-// (rereadInto), whether or not the best block is mined, as a check at lanes needs them now.
-func (r *Reader) rereadDue(ctx context.Context) {
+// (rereadInto), whether or not the best block is mined, as a check at lanes needs them now. It waits
+// again for the blocks of without too, even those a read found mined with no rows: a block's mined
+// step can run again and insert rows after such a read. rereadInto drops from each index's map the
+// blocks that index does not hold.
+func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Hash) {
 	if !r.lockLoad(ctx) {
 		return
 	}
 	defer r.unlockLoad()
 
-	if r.rereadInto(ctx, r.idx.Load(), r.rowsDue) {
+	main := r.dueFor(r.idx.Load())
+	for id, h := range without {
+		main[id] = h
+	}
+
+	if r.rereadInto(ctx, r.idx.Load(), main) {
 		r.publishMetrics()
 	}
 
 	if r.side != nil {
+		if r.side.due == nil {
+			r.side.due = map[uint32]chainhash.Hash{}
+		}
+
+		for id, h := range without {
+			r.side.due[id] = h
+		}
+
 		r.rereadInto(ctx, r.side.idx, r.side.due)
 	}
 }

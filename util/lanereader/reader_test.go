@@ -1210,6 +1210,36 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 	})
 }
 
+// A block a reread found mined with no rows, as quick validation's at shadow can be, is read again by
+// a check at lanes, so rows its mined step stores later, after its mined_set was cleared, are found.
+func TestReaderAtLanesReadsAgainABlockFoundMinedWithNoRows(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		b1 := c.mined(nil, takes(t, 4, 1))
+		bare := c.mined(b1)
+		tip := c.mined(bare, takes(t, 4, 3))
+
+		r := newReader(ulogger.TestLogger{}, store, 100)
+		follow(t, r)
+		r.rereadRows(ctx)
+		require.NotContains(t, r.rowsDue, bare.id, "the reread found bare mined with no rows")
+
+		taken, unjudged, err := r.BlockRepeats(ctx, tip.hash, takes(t, 4, 2))
+		require.NoError(t, err)
+		require.Zero(t, taken)
+		require.Equal(t, KindNoRows, unjudged)
+
+		require.NoError(t, store.InsertLaneMapRows(ctx, bare.id, takes(t, 4, 2)))
+
+		taken, unjudged, err = r.BlockRepeats(ctx, tip.hash, takes(t, 4, 2))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Equal(t, uint64(1), taken, "bare's late rows are read")
+	})
+}
+
 // The lanes checks for a block whose parent is below the anchor judge on the parent's own chain, so
 // a block run again after it was folded into the floors, b2, does not meet its own positions.
 func TestReaderAtLanesJudgesBelowTheAnchorOnTheParentsChain(t *testing.T) {
