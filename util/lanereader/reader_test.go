@@ -2681,6 +2681,8 @@ func TestJudgeTaken(t *testing.T) {
 		pendingMain
 		disconnectedFork
 		forkWithoutRows
+		forkBesidePendingMain
+		idSet
 	)
 
 	view := func(t *testing.T, chain int) (*lane.IndexSnapshot, *lane.ChainView) {
@@ -2702,11 +2704,20 @@ func TestJudgeTaken(t *testing.T) {
 		case forkWithoutRows:
 			from = benchBlockHash(201)
 			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 201, Height: 101, Hash: from, Parent: benchBlockHash(100), TxCount: 5, RowsPending: true}, nil))
+		case forkBesidePendingMain:
+			// The main tip's rows have not come, but the judged fork leaves the main chain below it.
+			tip, from = benchBlockHash(101), benchBlockHash(201)
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 101, Height: 101, Hash: tip, Parent: benchBlockHash(100), TxCount: 5, RowsPending: true}, nil))
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 201, Height: 101, Hash: from, Parent: benchBlockHash(100), TxCount: 1}, takes(t, 1, 7)))
 		}
 
 		require.NoError(t, idx.SetTip(tip))
 
 		snap := idx.Snapshot()
+		if chain == idSet {
+			return snap, snap.ViewOfIDs(map[uint32]bool{100: true})
+		}
+
 		v, ok := snap.ViewFrom(from)
 		require.True(t, ok)
 
@@ -2726,6 +2737,8 @@ func TestJudgeTaken(t *testing.T) {
 		{"a main-chain block has no rows yet", pendingMain, false, lane.Pack(1, 9), false, false},
 		{"a fork the index holds only part of", disconnectedFork, false, lane.Pack(1, 9), false, false},
 		{"a fork block of the view has no rows yet", forkWithoutRows, false, lane.Pack(1, 9), false, false},
+		{"a main-chain block above the fork's join has no rows yet", forkBesidePendingMain, false, lane.Pack(1, 9), false, true},
+		{"a view given as a set of block IDs", idSet, false, lane.Pack(1, 9), false, false},
 		{"an invalid position", onMain, false, 0, false, false},
 		{"no snapshot", onMain, true, lane.Pack(1, 5), false, false},
 	} {
