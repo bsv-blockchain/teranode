@@ -139,6 +139,22 @@ type ParentJudge struct {
 	rowless int
 }
 
+// Place answers where the chain ending at the parent mined lane position pos, as PlaceOnChain does,
+// on the view the judge loads once: a caller placing many positions on one chain, such as subtree
+// validation's already-mined checks, loads it and counts its blocks without rows once.
+func (j *ParentJudge) Place(pos uint64) Placement {
+	j.load()
+
+	if j.view == nil {
+		return Placement{Unjudged: j.noView}
+	}
+
+	p := j.r.place(j.view, pos)
+	p.Rowless = !p.Mined && p.Unjudged == "" && j.rowless > 0
+
+	return p
+}
+
 func (j *ParentJudge) load() {
 	j.once.Do(func() {
 		if j.r == nil {

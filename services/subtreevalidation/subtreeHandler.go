@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -238,11 +239,12 @@ func (u *Server) validateAdmittedPeerSubtree(ctx context.Context, hash *chainhas
 		return 0, errors.NewProcessingError("[subtreesHandler] failed to get best block header meta during subtree validation")
 	}
 
-	// The chain the already-mined checks judge lane positions on, at lanes: the best block's, stored
-	// just before blockIds by the same update. None makes those checks fail rather than pass.
-	var chainTip *chainhash.Hash
+	// The chain the already-mined checks judge lane positions on, at lanes: the latest stored best
+	// block's. blockIds can lag it by any number of blocks after a failed ID fetch or a reorg; the
+	// lane checks follow the newer chain. No best block makes those checks fail rather than pass.
+	var laneChain *lanereader.ParentJudge
 	if bestBlockHeader := u.bestBlockHeader.Load(); bestBlockHeader != nil {
-		chainTip = bestBlockHeader.Hash()
+		laneChain = lanereader.Current().ParentJudge(ctx, *bestBlockHeader.Hash())
 	}
 
 	// Before the lock: a subtree that failed a moment ago from this URL is not fetched or
@@ -282,7 +284,7 @@ func (u *Server) validateAdmittedPeerSubtree(ctx context.Context, hash *chainhas
 	// A nil subtree with no error means the subtree already existed in the store - another
 	// goroutine completed the write between TryLockIfFileNotExists and the in-store existence
 	// check. Nothing to clean up, and it is stored either way.
-	if _, err = u.ValidateSubtreeInternal(ctx, v, bestBlockHeaderMeta.Height+1, *blockIDsMap, chainTip, validationOptions...); err != nil {
+	if _, err = u.ValidateSubtreeInternal(ctx, v, bestBlockHeaderMeta.Height+1, *blockIDsMap, laneChain, validationOptions...); err != nil {
 		u.recordFailedPeerSubtree(ctx, hash, v.BaseURL, err)
 
 		return 0, err

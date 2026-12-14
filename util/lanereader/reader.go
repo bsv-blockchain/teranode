@@ -380,27 +380,11 @@ func (r *Reader) BlocksTaking(pos uint64) (ids []uint32, unjudged string) {
 // PlaceAllOnChain is PlaceOnChain for each position of positions, on one load of the chain ending at
 // the stored block hash.
 func (r *Reader) PlaceAllOnChain(ctx context.Context, hash chainhash.Hash, positions []uint64) []Placement {
+	judge := r.ParentJudge(ctx, hash)
 	places := make([]Placement, len(positions))
 
-	if r == nil {
-		for i := range places {
-			places[i] = Placement{Unjudged: KindNotReady}
-		}
-
-		return places
-	}
-
-	v, noView, rowless := r.lanesView(ctx, hash)
-
 	for i, pos := range positions {
-		if v == nil {
-			places[i] = Placement{Unjudged: noView}
-
-			continue
-		}
-
-		places[i] = r.place(v, pos)
-		places[i].Rowless = !places[i].Mined && places[i].Unjudged == "" && rowless > 0
+		places[i] = judge.Place(pos)
 	}
 
 	return places

@@ -512,13 +512,13 @@ func (u *Server) stopsMinedWrites() bool {
 	return u.settings != nil && u.settings.UtxoStore.LaneMigration.StopsMinedWrites()
 }
 
-// laneMinedIn answers, at lanes, whether a block of the chain ending at chainTip took the stored
-// record's own lane position, and which (0 for a settled block below the lane floor, which names
-// none). It loads that chain into the lane index when needed, as block validation's checks do, and
-// reads the position into md when md lacks it. A position the lane index cannot judge is a
+// laneMinedIn answers, at lanes, whether a block of laneChain's chain took the stored record's own
+// lane position, and which (0 for a settled block below the lane floor, which names none). The judge
+// loads that chain once, as block validation's parent check does, and every transaction of the
+// validation is placed on that view. It reads the position into md when md lacks it. A position the lane index cannot judge is a
 // processing error, so the check is retried, never passed as not mined.
-func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta.Data, chainTip *chainhash.Hash) (uint32, bool, error) {
-	if chainTip == nil {
+func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta.Data, laneChain *lanereader.ParentJudge) (uint32, bool, error) {
+	if laneChain == nil {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] no chain was given to judge the transaction's lane position on", hash.String())
 	}
 
@@ -526,7 +526,7 @@ func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta
 		return 0, false, err
 	}
 
-	p := lanereader.Current().PlaceOnChain(ctx, *chainTip, md.LanePosition)
+	p := laneChain.Place(md.LanePosition)
 	if p.Unjudged != "" {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] the lane index cannot say whether the transaction is mined on the chain (%s)", hash.String(), p.Unjudged)
 	}
@@ -574,15 +574,15 @@ func (u *Server) strictStorePosition(hash *chainhash.Hash, position uint64) erro
 //   - tx: The transaction to validate
 //   - blockHeight: Height of the block containing the transaction
 //   - blockIds: Map of block IDs to check if transactions in the subtree are already mined
-//   - chainTip: the block whose chain blockIds holds; at utxostore_laneMigration lanes the already-mined checks judge lane positions on its chain
+//   - laneChain: the lane judge of the chain blockIds holds, loaded once; at utxostore_laneMigration lanes the already-mined checks place lane positions on it
 //   - validationOptions: Additional options controlling validation behavior
 //
 // Returns:
 //   - *meta.Data: Transaction metadata structure if validation succeeds, nil otherwise
 //   - error: Detailed error information if validation fails for any reason
 func (u *Server) blessMissingTransaction(ctx context.Context, blockHash chainhash.Hash, subtreeHash chainhash.Hash, tx *bt.Tx, blockHeight uint32,
-	blockIds map[uint32]bool, chainTip *chainhash.Hash, validationOptions *validator.Options) (*meta.Data, error) {
-	txMeta, _, err := u.blessMissing(ctx, blockHash, subtreeHash, tx, blockHeight, blockIds, chainTip, validationOptions)
+	blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, validationOptions *validator.Options) (*meta.Data, error) {
+	txMeta, _, err := u.blessMissing(ctx, blockHash, subtreeHash, tx, blockHeight, blockIds, laneChain, validationOptions)
 
 	return txMeta, err
 }
@@ -600,7 +600,7 @@ func validatorCreatedConflicting(err error) bool {
 // blessMissing implements blessMissingTransaction. unlockFailed is true when the validator accepted
 // the transaction but its two-phase-commit unlock failed, so the record is still locked.
 func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, subtreeHash chainhash.Hash, tx *bt.Tx, blockHeight uint32,
-	blockIds map[uint32]bool, chainTip *chainhash.Hash, validationOptions *validator.Options) (txMeta *meta.Data, unlockFailed bool, err error) {
+	blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, validationOptions *validator.Options) (txMeta *meta.Data, unlockFailed bool, err error) {
 	start := time.Now()
 
 	defer func() {
@@ -725,7 +725,7 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 	// At utxostore_laneMigration lanes the mined write has stopped, so the record lists no block it
 	// was mined in since the switch: its own lane position on the chain of blockIds answers instead.
 	if u.stopsMinedWrites() && len(blockIds) > 0 {
-		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, chainTip)
+		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain)
 		if err != nil {
 			return nil, unlockFailed, err
 		}
@@ -757,7 +757,7 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 	// The same check, and the same verdict rule, as a block's conflicting txs get on the cached and
 	// fresh paths, asked of one tx. A missing record fails it, as on the fresh path.
 	if txMeta.Conflicting {
-		if _, err = u.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, blockIds, chainTip, failOnMissingRecords); err != nil {
+		if _, err = u.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, blockIds, laneChain, failOnMissingRecords); err != nil {
 			return nil, unlockFailed, errors.NewProcessingError("[blessMissingTransaction][%s/%s][%s] failed to check counter conflicting tx on current chain", blockHash.String(), subtreeHash.String(), tx.TxID(), err)
 		}
 	}
@@ -894,7 +894,7 @@ func (u *Server) subtreeAlreadyHandled(ctx context.Context, v ValidateSubtree) (
 //   - v: ValidateSubtree struct containing the subtree hash, base URL, and configuration
 //   - blockHeight: The height of the block containing the subtree
 //   - blockIds: Map of block IDs to check if transactions are already mined
-//   - chainTip: the block whose chain blockIds holds; at utxostore_laneMigration lanes the already-mined checks judge lane positions on its chain
+//   - laneChain: the lane judge of the chain blockIds holds, loaded once; at utxostore_laneMigration lanes the already-mined checks place lane positions on it
 //   - validationOptions: Additional options controlling validation behavior
 //
 // Returns:
@@ -912,7 +912,7 @@ func (u *Server) subtreeAlreadyHandled(ctx context.Context, v ValidateSubtree) (
 // bad-txns-unconfirmed-input-in-block), with the block-validation path as the
 // authoritative backstop.
 func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree, blockHeight uint32,
-	blockIds map[uint32]bool, chainTip *chainhash.Hash, validationOptions ...validator.Option) (subtree *subtreepkg.Subtree, err error) {
+	blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, validationOptions ...validator.Option) (subtree *subtreepkg.Subtree, err error) {
 	stat := gocore.NewStat("ValidateSubtreeInternal")
 	startTotal := time.Now()
 
@@ -1047,7 +1047,7 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 			batched := u.settings.SubtreeValidation.BatchMissingTransactions
 
 			// 2. ...then attempt to load the txMeta from the store (i.e - aerospike in production)
-			missed, err = u.processTxMetaUsingStoreAllowing(ctx, txHashes, txMetaSlice, blockIds, chainTip, batched, failFast, false, int(missAllowance))
+			missed, err = u.processTxMetaUsingStoreAllowing(ctx, txHashes, txMetaSlice, blockIds, laneChain, batched, failFast, false, int(missAllowance))
 			if err != nil {
 				// Only fail fast can exceed the threshold, and fail fast is off on the final attempt, so
 				// retrying here ends in the network fetch below instead of dropping the subtree.
@@ -1100,7 +1100,7 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 				v.PeerID,
 				txMetaSlice,
 				blockHeight,
-				blockIds, chainTip,
+				blockIds, laneChain,
 				!v.FromBlock,
 				validationOptions...,
 			)
@@ -1524,7 +1524,7 @@ func (u *Server) getSubtreeTxHashes(spanCtx context.Context, stat *gocore.Stat, 
 //   - txMetaSlice: Pre-allocated slice to store transaction metadata results
 //   - blockHeight: Height of the block containing the subtree
 //   - blockIds: Map of block IDs to check if transactions are already mined
-//   - chainTip: the block whose chain blockIds holds; at utxostore_laneMigration lanes the already-mined checks judge lane positions on its chain
+//   - laneChain: the lane judge of the chain blockIds holds, loaded once; at utxostore_laneMigration lanes the already-mined checks place lane positions on it
 //   - keepAside: Whether conflicting txs are kept aside, which only a peer subtree does
 //   - validationOptions: Additional options for transaction validation behavior
 //
@@ -1542,7 +1542,7 @@ func (u *Server) getSubtreeTxHashes(spanCtx context.Context, stat *gocore.Stat, 
 // CheckBlockSubtrees is the authoritative backstop.
 func (u *Server) processMissingTransactions(ctx context.Context, subtreeHash chainhash.Hash, subtree *subtreepkg.Subtree,
 	missingTxHashes []utxo.UnresolvedMetaData, allTxs []chainhash.Hash, baseURL, peerID string, txMetaSlice []metaSliceItem, blockHeight uint32,
-	blockIds map[uint32]bool, chainTip *chainhash.Hash, keepAside bool, validationOptions ...validator.Option) (keptAside []missingTx, err error) {
+	blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, keepAside bool, validationOptions ...validator.Option) (keptAside []missingTx, err error) {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "SubtreeValidation:processMissingTransactions",
 		tracing.WithDebugLogMessage(u.logger, "[processMissingTransactions][%s] processing %d missing txs", subtreeHash.String(), len(missingTxHashes)),
 		tracing.WithNewRoot(), // decouple tracing from the parent context, otherwise it will explode with too many spans
@@ -1557,7 +1557,7 @@ func (u *Server) processMissingTransactions(ctx context.Context, subtreeHash cha
 		return nil, err
 	}
 
-	if err = u.blessMissingTransactions(ctx, subtreeHash, missingTxs, baseURL, peerID, txMetaSlice, blockHeight, blockIds, chainTip, keepAside, validationOptions...); err != nil {
+	if err = u.blessMissingTransactions(ctx, subtreeHash, missingTxs, baseURL, peerID, txMetaSlice, blockHeight, blockIds, laneChain, keepAside, validationOptions...); err != nil {
 		return nil, err
 	}
 
@@ -1585,7 +1585,7 @@ func (u *Server) processMissingTransactions(ctx context.Context, subtreeHash cha
 // conflicts with one this node accepted must not be written to the UTXO store, so it is
 // kept aside, with its descendants, until a block references the subtree.
 func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chainhash.Hash, missingTxs []missingTx, baseURL, peerID string,
-	txMetaSlice []metaSliceItem, blockHeight uint32, blockIds map[uint32]bool, chainTip *chainhash.Hash, keepAside bool, validationOptions ...validator.Option) (err error) {
+	txMetaSlice []metaSliceItem, blockHeight uint32, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, keepAside bool, validationOptions ...validator.Option) (err error) {
 	u.logger.Debugf("[validateSubtree][%s] blessing %d missing txs", subtreeHash.String(), len(missingTxs))
 
 	// Reject a nil transaction up front, before anything spawns a goroutine. A
@@ -1688,7 +1688,7 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 						return nil
 					}
 				} else {
-					txMeta, unlockFailed, err = u.blessMissing(gCtx, chainhash.Hash{}, subtreeHash, tx, blockHeight, blockIds, chainTip, processedValidatorOptions)
+					txMeta, unlockFailed, err = u.blessMissing(gCtx, chainhash.Hash{}, subtreeHash, tx, blockHeight, blockIds, laneChain, processedValidatorOptions)
 				}
 
 				// Queue an accepted-but-locked parent for this level's unlock retry BEFORE

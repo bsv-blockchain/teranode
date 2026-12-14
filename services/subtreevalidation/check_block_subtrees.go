@@ -26,6 +26,7 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 )
@@ -641,8 +642,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	}
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
-	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's.
-	chainTip := block.Header.HashPrevBlock
+	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's,
+	// loaded on first use and reused for every transaction of the block.
+	laneChain := lanereader.Current().ParentJudge(ctx, *block.Header.HashPrevBlock)
 
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
@@ -750,9 +752,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			if batchTxCount > 0 {
 				var procErr error
 				if batched {
-					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, chainTip)
+					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, laneChain)
 				} else {
-					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, chainTip, addTXToBlockAssembly)
+					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, laneChain, addTXToBlockAssembly)
 				}
 
 				if procErr != nil {
@@ -825,7 +827,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			validateCtx,
 			v,
 			block.Height,
-			blockIds, chainTip,
+			blockIds, laneChain,
 			subtreeValidatorOptions...,
 		)
 	}
@@ -905,8 +907,9 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	// Anchored on the candidate's parent, so a side-fork candidate is measured
 	// against ITS ancestry rather than the node's current best chain. Same
 	// source as the full-validation path below.
-	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's.
-	chainTip := block.Header.HashPrevBlock
+	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's,
+	// loaded on first use and reused for every transaction of the block.
+	laneChain := lanereader.Current().ParentJudge(ctx, *block.Header.HashPrevBlock)
 
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
@@ -967,7 +970,7 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	// it through the chain. A walk-budget or store failure stays retryable
 	// instead of permanently marking the block invalid, unless another
 	// member read is proven mined on the candidate chain.
-	notFound, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxHashes, blockIds, chainTip, skipMissingRecords)
+	notFound, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxHashes, blockIds, laneChain, skipMissingRecords)
 	if err != nil {
 		return errors.NewProcessingError("[CheckBlockSubtrees][%s] cached subtree conflicts with the candidate chain", block.Hash().String(), err)
 	}
@@ -1635,7 +1638,7 @@ func (u *Server) readTransactionsFromSubtreeDataStream(subtree *subtreepkg.Subtr
 // the candidate block height before BDK/BIP68 consume the heights. See the
 // consensus-safety discussion on the validateSubtree closure in
 // CheckBlockSubtrees — the same three contract conditions apply here.
-func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, chainTip *chainhash.Hash, addTXToBlockAssembly bool) error {
+func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, addTXToBlockAssembly bool) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "processTransactionsInLevels",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[processTransactionsInLevels] Processing %d transactions at block height %d", len(allTransactions), blockHeight),
@@ -1668,7 +1671,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		u.logger.Debugf("[processTransactionsInLevels] Pre-check: %d/%d transactions missed in cache, checking UTXO store", missed, len(txHashes))
 
 		batched := u.settings.SubtreeValidation.BatchMissingTransactions
-		missed, err = u.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, blockIds, chainTip, batched, false, true)
+		missed, err = u.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, blockIds, laneChain, batched, false, true)
 		if err != nil {
 			return errors.NewProcessingError("[processTransactionsInLevels] Failed to check txMeta store", err)
 		}
@@ -1869,7 +1872,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			g.Go(func() error {
 				// Use existing blessMissing logic for validation. The wrapper drops the
 				// accepted-but-unlock-failed signal this path needs, so call blessMissing direct.
-				txMeta, unlockFailed, err := u.blessMissing(gCtx, blockHash, subtreeHash, tx, blockHeight, blockIds, chainTip, &levelValidatorOptions)
+				txMeta, unlockFailed, err := u.blessMissing(gCtx, blockHash, subtreeHash, tx, blockHeight, blockIds, laneChain, &levelValidatorOptions)
 
 				// Queue an accepted-but-locked parent for this level's unlock retry before handling
 				// err: the record is spent, created and delivered either way, and children in the next

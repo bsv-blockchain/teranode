@@ -36,10 +36,14 @@ func TestPlacement(t *testing.T) {
 		{"no position", 0, noPosition, noPosition, nil},
 	}
 
+	// One judge for every row: it loads the fork's chain once and answers each position on it.
+	forkJudge := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.ForkBlock))
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.onMain, r.PlaceOnMain(tt.pos))
 			require.Equal(t, tt.onFork, r.PlaceOnChain(context.Background(), lanetest.Hash(lanetest.ForkBlock), tt.pos))
+			require.Equal(t, tt.onFork, forkJudge.Place(tt.pos))
 
 			taken, unjudged := r.BlocksTaking(tt.pos)
 			if tt.pos == 0 {
@@ -67,6 +71,7 @@ func TestPlacementRowlessAndNotReady(t *testing.T) {
 	r := lanetest.Install(t, lanetest.Options{RowlessTip: true})
 
 	require.Equal(t, lanereader.Placement{Rowless: true}, r.PlaceOnMain(lanetest.UnminedPos))
+	require.Equal(t, lanereader.Placement{Rowless: true}, r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip+1)).Place(lanetest.UnminedPos))
 	require.Equal(t, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, r.PlaceOnMain(lanetest.RowPos))
 
 	taken, unjudged := r.BlocksTaking(lanetest.RowPos)
@@ -77,6 +82,7 @@ func TestPlacementRowlessAndNotReady(t *testing.T) {
 
 	require.Equal(t, lanereader.Placement{Unjudged: lanereader.KindNotReady}, none.PlaceOnMain(lanetest.RowPos))
 	require.Equal(t, lanereader.Placement{Unjudged: lanereader.KindNotReady}, none.PlaceOnChain(context.Background(), lanetest.Hash(1), lanetest.RowPos))
+	require.Equal(t, lanereader.Placement{Unjudged: lanereader.KindNotReady}, none.ParentJudge(context.Background(), lanetest.Hash(1)).Place(lanetest.RowPos))
 
 	_, unjudged = none.BlocksTaking(lanetest.RowPos)
 	require.Equal(t, lanereader.KindNotReady, unjudged)

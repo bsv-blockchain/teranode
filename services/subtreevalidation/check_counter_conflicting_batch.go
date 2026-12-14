@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 )
@@ -142,7 +143,7 @@ const counterConflictingBatchFanOut = 128
 // blessMissingTransaction with a batch of one. The verdict rule is the same
 // whichever path reaches a transaction; only the missing-record policy differs
 // (see MISSING RECORDS).
-func (u *Server) checkCounterConflictingOnCurrentChainBatch(ctx context.Context, txHashes []chainhash.Hash, blockIds map[uint32]bool, chainTip *chainhash.Hash, missingPolicy missingRecordPolicy) (notFound []chainhash.Hash, err error) {
+func (u *Server) checkCounterConflictingOnCurrentChainBatch(ctx context.Context, txHashes []chainhash.Hash, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, missingPolicy missingRecordPolicy) (notFound []chainhash.Hash, err error) {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "checkCounterConflictingOnCurrentChainBatch")
 	defer deferFn()
 
@@ -215,7 +216,7 @@ func (u *Server) checkCounterConflictingOnCurrentChainBatch(ctx context.Context,
 		u.logger.Warnf("[checkCounterConflictingOnCurrentChainBatch] counter-conflicting set of %d transaction(s) is %d transactions", len(txs), len(counterConflicting))
 	}
 
-	minedHash, readErr := u.firstMinedOnChain(ctx, counterConflicting, blockIds, chainTip, missingPolicy)
+	minedHash, readErr := u.firstMinedOnChain(ctx, counterConflicting, blockIds, laneChain, missingPolicy)
 	if readErr != nil {
 		fail(readErr)
 	}
@@ -490,7 +491,7 @@ func (u *Server) getBatch(ctx context.Context, hashes []chainhash.Hash, f ...fie
 // which wins. Each is the one of the lowest member hash, so neither depends on
 // read timing. Cancelling the other reads after a failure would lose a mined
 // member not read yet, and with it a proven conflict.
-func (u *Server) firstMinedOnChain(ctx context.Context, members map[chainhash.Hash]struct{}, blockIds map[uint32]bool, chainTip *chainhash.Hash, missingPolicy missingRecordPolicy) (*chainhash.Hash, error) {
+func (u *Server) firstMinedOnChain(ctx context.Context, members map[chainhash.Hash]struct{}, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, missingPolicy missingRecordPolicy) (*chainhash.Hash, error) {
 	var (
 		mu        sync.Mutex
 		mined     *chainhash.Hash
@@ -529,7 +530,7 @@ func (u *Server) firstMinedOnChain(ctx context.Context, members map[chainhash.Ha
 			if u.stopsMinedWrites() && len(blockIds) > 0 {
 				// At lanes the member's own lane position on the chain of blockIds answers.
 				var err error
-				if _, minedOnChain, err = u.laneMinedIn(ctx, &member, memberMeta, chainTip); err != nil {
+				if _, minedOnChain, err = u.laneMinedIn(ctx, &member, memberMeta, laneChain); err != nil {
 					mu.Lock()
 					if failed == nil || member.String() < failed.String() {
 						failed, failedErr = &member, err
@@ -598,12 +599,12 @@ func (c *conflictingTxCollector) add(hash chainhash.Hash, idx int) {
 //
 // Missing records fail the check (failOnMissingRecords), as the per-transaction
 // check did on this path and as blessMissingTransaction's does.
-func (u *Server) settleCollectedConflictingTxs(ctx context.Context, batchErr error, conflicting *conflictingTxCollector, txMetaSlice []metaSliceItem, blockIds map[uint32]bool, chainTip *chainhash.Hash) error {
+func (u *Server) settleCollectedConflictingTxs(ctx context.Context, batchErr error, conflicting *conflictingTxCollector, txMetaSlice []metaSliceItem, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge) error {
 	if len(conflicting.hashes) == 0 {
 		return batchErr
 	}
 
-	_, checkErr := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflicting.hashes, blockIds, chainTip, failOnMissingRecords)
+	_, checkErr := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflicting.hashes, blockIds, laneChain, failOnMissingRecords)
 	if checkErr == nil {
 		return batchErr
 	}

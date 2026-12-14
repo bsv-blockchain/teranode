@@ -28,6 +28,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
@@ -902,7 +903,12 @@ func Test_firstMinedOnChain_byLanes(t *testing.T) {
 				members[h] = struct{}{}
 			}
 
-			mined, err := s.firstMinedOnChain(ctx, members, tc.blockIDs, tc.tip, failOnMissingRecords)
+			var judge *lanereader.ParentJudge
+			if tc.tip != nil {
+				judge = lanereader.Current().ParentJudge(ctx, *tc.tip)
+			}
+
+			mined, err := s.firstMinedOnChain(ctx, members, tc.blockIDs, judge, failOnMissingRecords)
 			require.Equal(t, tc.mined, mined)
 
 			if tc.wantErr {

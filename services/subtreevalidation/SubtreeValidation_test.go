@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka" //nolint:gci
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	teranodetestutil "github.com/bsv-blockchain/teranode/util/testutil"
@@ -1927,7 +1928,12 @@ func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
 			server.settings.UtxoStore.LaneMigration = tc.migration
 			server.validatorClient = minedValidator{Interface: server.validatorClient, lanePosition: tc.position}
 
-			_, _, err := server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, chainIDs, tc.tip, validator.ProcessOptions())
+			var judge *lanereader.ParentJudge
+			if tc.tip != nil {
+				judge = lanereader.Current().ParentJudge(context.Background(), *tc.tip)
+			}
+
+			_, _, err := server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, chainIDs, judge, validator.ProcessOptions())
 			if tc.want == nil {
 				require.NoError(t, err)
 
