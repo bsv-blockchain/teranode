@@ -265,8 +265,9 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 // under ctx's deadline. The
 // unspend before a restore zeroed each output's slot, so the restore writes the spender's position
 // back, as its first spend did. A spender whose record is missing, or holds no position, is left
-// out, and its spend is restored without one, as before. A read that fails fails the restore, which
-// conflict processing retries or rolls back, rather than leaving a slot empty for good.
+// out, and its spend is restored without one, as before. A read that fails stops the restore at its
+// batch: earlier batches stay restored, and the caller's rollback or retry handles them as it does a
+// failed spend, rather than leaving a slot empty for good.
 func (s *Store) restoredSpenderPositions(ctx context.Context, spends []*utxo.Spend) (map[chainhash.Hash]uint64, error) {
 	if !s.laneShadow() || len(spends) == 0 {
 		return nil, nil
