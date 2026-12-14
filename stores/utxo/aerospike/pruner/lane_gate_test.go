@@ -729,91 +729,70 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 	return dah, version
 }
 
-// A pass at rows over real records: both rules' deletes go, a conflict loser and an orphan page go,
-// and a kept paged parent and its page (in a chunk of its own) move to the pass's height plus
-// retention, the page with the version the query read and the master with the next.
+// A pass at rows, and at lanes where every master keeps its create's unminedSince, over real
+// records: both rules' deletes go, a conflict loser and an orphan page go, and a kept paged parent
+// and its page (in a chunk of its own) move to the pass's height plus retention, the page with the
+// version the query read and the master with the next.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
-	service, client, put := gateOnAerospike(t)
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			service, client, put := gateOnAerospikeAt(t, step)
 
-	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
+			signed := func(p uint64) int { return int(lane.ToSigned(p)) }
 
-	lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
-	totalExtra := fields.TotalExtraRecs.String()
+			lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
+			totalExtra := fields.TotalExtraRecs.String()
 
-	settled := put("settled", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
-	keptMaster := put("kept paged", 0, aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
-	keptPage := put("kept paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)})
-	goneMaster := put("deleted paged", 0, aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
-	gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
-	orphan := put("orphan", 1, aerospike.BinMap{spent: 0})
-	loser := put("loser", 0, aerospike.BinMap{totalExtra: 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
-		lanePos: signed(laneUnminedParent), spent: 0})
+			// master is a master's bins, marked unmined at lanes, where the mined write stops.
+			master := func(bins aerospike.BinMap) aerospike.BinMap {
+				if step == settings.LaneMigrationLanes {
+					bins[fields.UnminedSince.String()] = 3
+				}
 
-	pushed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed)
+				return bins
+			}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+			settled := put("settled", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
+			keptMaster := put("kept paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
+			keptPage := put("kept paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)})
+			goneMaster := put("deleted paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
+			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
+			orphan := put("orphan", 1, aerospike.BinMap{spent: 0})
+			loser := put("loser", 0, aerospike.BinMap{totalExtra: 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
+				lanePos: signed(laneUnminedParent), spent: 0})
 
-	_, err := service.Prune(ctx, 5, "<test-hash>")
-	require.NoError(t, err)
+			pushed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed)
 
-	for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan, "conflict loser": loser} {
-		exists, eerr := client.Exists(nil, key)
-		require.NoError(t, eerr)
-		require.False(t, exists, name)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			_, err := service.Prune(ctx, 5, "<test-hash>")
+			require.NoError(t, err)
+
+			for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan, "conflict loser": loser} {
+				exists, eerr := client.Exists(nil, key)
+				require.NoError(t, eerr)
+				require.False(t, exists, name)
+			}
+
+			// The master's write bumps its version; its page takes the version the query read, none, so 0.
+			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}} {
+				exists, eerr := client.Exists(nil, name)
+				require.NoError(t, eerr)
+				require.True(t, exists)
+
+				dah, version := dahOf(t, client, name)
+				require.Equal(t, want, [2]int{dah, version})
+			}
+
+			require.Equal(t, pushed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed))
+
+			// Nothing is due at 5 any more.
+			n, err := service.Prune(ctx, 5, "<test-hash>")
+			require.NoError(t, err)
+			require.Zero(t, n)
+		})
 	}
-
-	// The master's write bumps its version; its page takes the version the query read, none, so 0.
-	for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}} {
-		exists, eerr := client.Exists(nil, name)
-		require.NoError(t, eerr)
-		require.True(t, exists)
-
-		dah, version := dahOf(t, client, name)
-		require.Equal(t, want, [2]int{dah, version})
-	}
-
-	require.Equal(t, pushed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed))
-
-	// Nothing is due at 5 any more.
-	n, err := service.Prune(ctx, 5, "<test-hash>")
-	require.NoError(t, err)
-	require.Zero(t, n)
-}
-
-// A pass at lanes, where every record keeps its create's unminedSince and no block IDs: a settled
-// record and a settled paged parent with its page go, and an unmined parent stays, pushed back.
-func TestLaneGatePrunesUnmarkedRecordsOnAerospikeAtLanes(t *testing.T) {
-	service, client, put := gateOnAerospikeAt(t, settings.LaneMigrationLanes)
-
-	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
-
-	lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
-	totalExtra, unmined := fields.TotalExtraRecs.String(), fields.UnminedSince.String()
-
-	settled := put("settled", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
-	pagedMaster := put("settled paged", 0, aerospike.BinMap{totalExtra: 1, unmined: 3, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
-	page := put("settled paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
-	kept := put("unmined parent", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	_, err := service.Prune(ctx, 5, "<test-hash>")
-	require.NoError(t, err)
-
-	for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": pagedMaster, "its page": page} {
-		exists, eerr := client.Exists(nil, key)
-		require.NoError(t, eerr)
-		require.False(t, exists, name)
-	}
-
-	exists, err := client.Exists(nil, kept)
-	require.NoError(t, err)
-	require.True(t, exists)
-
-	dah, _ := dahOf(t, client, kept)
-	require.Equal(t, 5+288, dah, "the unmined parent is pushed back, not cleared")
 }
 
 // A push-back applies only while the master's height is due and its version unchanged, so a store
