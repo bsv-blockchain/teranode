@@ -39,10 +39,10 @@ const laneSampleSize = 1000
 // laneSampleQueueSize is how many blocks wait for the sample worker before more are dropped.
 const laneSampleQueueSize = 64
 
-// laneSampleTimeout is the context deadline of one block's sample. The blockchain and subtree file
-// reads follow it; the store read does not, since the Aerospike client ignores its context, and is
-// bounded by the store's own batch policy instead. The worker reads it once, when it starts. A var so a
-// test can shorten it.
+// laneSampleTimeout is the context deadline of one block's sample. The blockchain reads follow it, and
+// so does opening each subtree file. Reading a file's bytes once open does not, nor does the store
+// read, since the Aerospike client ignores its context; the store's own batch policy bounds that
+// instead. The worker reads it once, when it starts. A var so a test can shorten it.
 var laneSampleTimeout = 2 * time.Minute
 
 // A subtree file holds its root hash, fees, size and node count, then 48 bytes per node: the
@@ -194,6 +194,8 @@ func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash
 		return incomplete("reading its lane map rows", err)
 	}
 
+	// The store read can answer after the deadline. Its answer is still checked: the rows above were
+	// read before it, as for an answer in time, so a late answer is as good as one in time.
 	res := laneSampleResult{state: lane.SampleRun, picked: uint64(len(picked))}
 	answers := u.readLaneSample(ctx, picked, &res)
 
