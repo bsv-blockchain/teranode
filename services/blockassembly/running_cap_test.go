@@ -399,16 +399,23 @@ func TestRunningCapReloadLock(t *testing.T) {
 
 	// At lanes a record the lane index cannot judge fails the load, which the retry judges, as does an
 	// index not ready.
-	for _, how := range []string{"not ready", "holds nothing of the lane"} {
+	for _, how := range []string{"not ready", "has not loaded block assembly's block", "holds nothing of the lane"} {
 		t.Run("at lanes, the lane index "+how, func(t *testing.T) {
 			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
 			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
 
-			if how == "not ready" {
+			switch how {
+			case "not ready":
 				lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
-			} else {
+			case "has not loaded block assembly's block":
+				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				other := chainhash.HashH([]byte("another block"))
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: other}, nil))
+				require.NoError(t, idx.SetTip(other))
+				lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+			default:
 				installCapLaneIndexIn(t, ba, 4, 1)
 			}
 

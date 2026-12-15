@@ -297,8 +297,10 @@ type capFixture struct {
 	// its blocks
 	laneIdx *lane.Index
 	laneIDs uint32
-	// indexLags stops block adding the blocks it builds to the lane index, as an index a block behind
+	// indexLags stops block adding the blocks it builds to the lane index, as an index a block behind;
+	// nextRows are the positions the next block block builds takes in the index
 	indexLags bool
+	nextRows  []uint64
 }
 
 // newCapFixtureAt is newCapFixture at a named step: "strict" (shadow after the conversion), "lanes"
@@ -497,8 +499,10 @@ func (f *capFixture) block(t *testing.T, height uint32, coinbase int, txs ...cha
 	f.tip = header
 
 	if f.laneIdx != nil && !f.indexLags {
-		f.indexBlock(t, header)
+		f.indexBlock(t, header, f.nextRows...)
 	}
+
+	f.nextRows = nil
 
 	cb := coinbaseTx2
 	if coinbase == 3 {
@@ -1270,6 +1274,28 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// At lanes the cap judges on block assembly's chain, not the lane index's tip: with block 101, which
+// mines stuck, already in the index while block assembly moves onto block 100, stuck is locked on
+// block 100 and unlocked by the move onto block 101.
+func TestRunningCapAtLanesJudgesOnBlockAssemblysChainNotTheIndexTip(t *testing.T) {
+	f := newCapFixtureAt(t, "lanes")
+
+	stuck := capTxHash("stuck")
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition})
+
+	block100 := f.block(t, capTestTip, 2, capTxHash("mined-1"))
+	f.nextRows = []uint64{capOverPosition}
+	block101 := f.block(t, capTestTip+1, 3, stuck)
+
+	f.moveForward(t, block100)
+	f.requireInPool(t, false, stuck)
+	require.True(t, f.store.isLocked(stuck), "unmined on block 100, though the index's tip mined it")
+
+	f.moveForward(t, block101)
+	require.False(t, f.store.isLocked(stuck))
+	require.NotContains(t, f.stp.capDropped, stuck)
 }
 
 // At lanes a dropped hash is judged by the lane index at expiry and on arrival: one a block of block

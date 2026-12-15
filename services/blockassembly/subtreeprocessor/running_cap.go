@@ -834,6 +834,9 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 
 	var held []bool
 
+	// block assembly may have moved during the wait, so the judge is made again on its chain now
+	judgeReady = false
+
 	view := stp.laneCap.Load()
 	if view != nil {
 		capped := overUnmined(view)

@@ -447,10 +447,8 @@ func (b *BlockAssembler) judgeReloadLocks(ctx context.Context, r *reloadCap) err
 		return errors.NewProcessingError("[loadUnminedTransactions] the lane index is not ready to judge %d records the running cap skips", len(r.toLock))
 	}
 
-	view, loaded := snap.ViewFrom(*header.Hash())
-	if !loaded {
-		return errors.NewProcessingError("[loadUnminedTransactions] the lane index has not loaded block %s to judge %d records the running cap skips", header.Hash(), len(r.toLock))
-	}
+	// a block the index has not loaded gives no view, which judges nothing
+	view, _ := snap.ViewFrom(*header.Hash())
 
 	toLock := r.toLock[:0]
 
