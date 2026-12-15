@@ -45,6 +45,11 @@ func TestClient_ListAlerts(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, paged.Alerts, 1)
 	require.Equal(t, uint32(1), paged.Alerts[0].SequenceNumber)
+
+	seq, ok, err := client.LatestAlertSequence(context.Background())
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, uint32(4), seq)
 }
 
 // TestClient_Errors pins that a missing address and an unreachable alert service
@@ -62,6 +67,16 @@ func TestClient_Errors(t *testing.T) {
 				return err
 			},
 			wantErr: errors.ErrConfiguration,
+		},
+		{
+			name: "LatestAlertSequence without an alert store",
+			call: func(t *testing.T) error {
+				client, _ := newBufconnClient(t, &Server{})
+				_, _, err := client.LatestAlertSequence(context.Background())
+
+				return err
+			},
+			wantErr: errors.ErrServiceUnavailable,
 		},
 		{
 			name: "ListAlerts after the server stops",

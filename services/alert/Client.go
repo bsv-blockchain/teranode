@@ -103,6 +103,18 @@ func alertListFromProto(resp *alert_api.ListAlertsResponse) *AlertList {
 	return list
 }
 
+// LatestAlertSequence returns the newest stored alert's sequence number; ok is false when no alert is stored.
+// It asks for one alert so the reply stays small.
+func (c *Client) LatestAlertSequence(ctx context.Context) (uint32, bool, error) {
+	list, err := c.ListAlerts(ctx, 1, 0)
+	if err != nil {
+		return 0, false, err
+	}
+
+	// The genesis alert is sequence 0, so a zero LatestSequence alone does not mean "none".
+	return list.LatestSequence, list.Total > 0, nil
+}
+
 // protoTime maps an unset timestamp to the zero time.
 func protoTime(ts *timestamppb.Timestamp) time.Time {
 	if ts == nil {
