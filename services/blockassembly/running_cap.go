@@ -18,9 +18,9 @@ import (
 // Today's reload loads every unmined record and unlocks the locked ones. A record the running cap
 // dropped is locked and unmined, so the reload would load and unlock it again. Where the cap acts
 // (settings.UtxoStoreSettings.RunningCapActs) the reload therefore judges each record by its lane
-// position against the cap for its target, block assembly's current block: a record below its lane's cap grant, and a record that
-// spends one the reload skipped, is skipped, left locked, locked when it is not, and kept as
-// dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
+// position against the cap for its target, block assembly's current block: a record below its
+// lane's cap grant, and a record that spends one the reload skipped, is skipped, left locked, locked
+// when it is not, and kept as dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
 // is retried. At utxostore_laneMigration shadow before the historical conversion, and at lanes, the
 // reload loads as today and only counts what it would skip.
 

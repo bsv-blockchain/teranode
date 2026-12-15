@@ -283,18 +283,23 @@ func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	}
 }
 
-// Under strict lane input a reload that cannot read the cap, or reads one with an unknown lane (which
-// caps nothing), fails and is retried; at shadow before the conversion it loads as today.
+// Where the cap acts a reload that cannot read the cap, or reads one with an unknown lane (which caps
+// nothing), fails and is retried; at shadow before the conversion, and at lanes, it loads as today.
 func TestRunningCapReloadCapReadFailure(t *testing.T) {
 	for _, failure := range []capReloadClient{
 		{err: errors.NewServiceError("blockchain unavailable")},
 		{unknown: []uint8{3}},
 	} {
-		for _, strict := range []bool{true, false} {
-			name := map[bool]string{true: "read fails", false: "unknown lane"}[failure.err != nil] + map[bool]string{true: ", strict", false: ", shadow count only"}[strict]
+		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
+			strict := step == "strict"
+			name := map[bool]string{true: "read fails", false: "unknown lane"}[failure.err != nil] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
-				ba, utxoStore := newCapReloadTest(t, strict, false, failure)
+				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", false, failure)
+
+				if step == "lanes count only" {
+					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				}
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
 				fresh := createCapRecord(t, utxoStore, chainhash.HashH([]byte("fresh-parent")), 3, lane.Pack(3, 200), false)

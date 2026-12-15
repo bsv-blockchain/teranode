@@ -165,9 +165,9 @@ the last 30 seconds. A check that panics is counted in
 stack.
 
 At `utxostore_laneMigration` `rows`, or `shadow` once the historical lane
-conversion has finished, block assembly drops
-an unmined transaction whose lane position is older than the running cap
-(`utxostore_unminedTxRetention` blocks, default 144), along with every pooled
+conversion has finished, block assembly drops an unmined transaction whose lane
+position is older than the running cap (`utxostore_unminedTxRetention` blocks,
+default 144), along with every pooled
 transaction that spends it, and locks their records first. At `lanes` it only
 counts them (`action="counted"`) and locks nothing. A spend of a dropped
 transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. On
