@@ -333,6 +333,10 @@ type lookupResult struct {
 	// batch's COMMIT reported failure, outside any get batch.
 	wantLane bool
 	lanes    map[chainhash.Hash]uint64
+
+	// rethin holds, at lanes, the transactions the second tier found settled: a (0,0) coin or
+	// copy with no identity row and no containment row (settleTier2).
+	rethin []chainhash.Hash
 }
 
 func newLookupResult(n int) lookupResult {
@@ -435,8 +439,8 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 		return lookupResult{}, err
 	}
 
-	if s.lookupIdentHook != nil {
-		s.lookupIdentHook()
+	if s.lookupStepHook != nil {
+		s.lookupStepHook(1)
 	}
 
 	// Trigger 2 of the second tier: an identity row with the marker clear and no containment
@@ -472,6 +476,10 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 		rest = without(rest, zero)
 	}
 
+	if s.lookupStepHook != nil {
+		s.lookupStepHook(2)
+	}
+
 	// Step 3: the undo copies, for a fully spent transaction. A copy with a non-zero pair
 	// answers. A copy at (0,0) that nothing else answered for is trigger 4, except at lanes, where
 	// it answers too (readSpentParents).
@@ -481,6 +489,10 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 		}
 
 		rest = stillMissing(rest, &res)
+	}
+
+	if s.lookupStepHook != nil {
+		s.lookupStepHook(3)
 	}
 
 	if len(rest) > 0 && s.stopsMinedWrites() {
@@ -505,6 +517,23 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 	if len(tier2) > 0 {
 		if err := s.readTier2(ctx, tier2, &res); err != nil {
 			return lookupResult{}, err
+		}
+	}
+
+	// At lanes the second tier hands back a (0,0) coin or copy with no identity row, a settled
+	// transaction's, which an Unspend moved from copy to coin between the two thin reads. Those
+	// reads run once more for it.
+	if again := res.rethin; len(again) > 0 {
+		res.rethin = nil
+
+		if _, err := s.readUTXOFacts(ctx, again, &res); err != nil {
+			return lookupResult{}, err
+		}
+
+		if left := stillMissing(again, &res); len(left) > 0 {
+			if err := s.readSpentParents(ctx, left, &res); err != nil {
+				return lookupResult{}, err
+			}
 		}
 	}
 
@@ -1492,7 +1521,8 @@ SELECT k.txid,
 // copy at (0,0) in the same snapshot is corruption: nothing can ever stamp that UTXO, and the
 // drop rule keeps a partition attached for longer than any (0,0) undo copy of its UTXOs can live.
 // That transaction fails with a storage error and the I1 counter climbs; the other
-// transactions of the batch are unaffected. Nothing at all means carry on to the preserved
+// transactions of the batch are unaffected. At utxostore_laneMigration lanes that state is a settled
+// transaction's, and it goes back to the thin reads instead (lookupResult.rethin). Nothing at all means carry on to the preserved
 // parent, which is the Delete race: Delete removes every row of a transaction in one statement,
 // and a delete committing between an earlier step and this one leaves nothing to find.
 func (s *Store) readTier2(ctx context.Context, hashes []chainhash.Hash, res *lookupResult) error {
@@ -1650,6 +1680,12 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 
 				res.found[h] = data
 			}
+
+			return
+		}
+
+		if (first.utxoZero || first.undoZero) && s.stopsMinedWrites() {
+			res.rethin = append(res.rethin, h)
 
 			return
 		}
