@@ -17,8 +17,8 @@ import (
 //
 // Today's reload loads every unmined record and unlocks the locked ones. A record the running cap
 // dropped is locked and unmined, so the reload would load and unlock it again. Where the cap acts
-// (settings.UtxoStoreSettings.RunningCapActs) the reload therefore judges each record by its lane position against the cap for its
-// target, block assembly's current block: a record below its lane's cap grant, and a record that
+// (settings.UtxoStoreSettings.RunningCapActs) the reload therefore judges each record by its lane
+// position against the cap for its target, block assembly's current block: a record below its lane's cap grant, and a record that
 // spends one the reload skipped, is skipped, left locked, locked when it is not, and kept as
 // dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
 // is retried. At utxostore_laneMigration shadow before the historical conversion, and at lanes, the
@@ -315,10 +315,10 @@ func (r *reloadCap) unlockable(locked []chainhash.Hash) []chainhash.Hash {
 	return kept
 }
 
-// lockReloadRoots locks, where the cap acts, the records skipped so far, which are those over
-// the cap, before their descendants are judged. One the store did not lock that a second read finds mined
-// on the longest chain since the first (lockReloadSkipped) is not kept as dropped, so its children load as any record does. A failed lock fails
-// the reload.
+// lockReloadRoots locks, where the cap acts, the records skipped so far, which are those over the
+// cap, before their descendants are judged. One the store did not lock that a second read finds
+// mined on the longest chain since the first (lockReloadSkipped) is not kept as dropped, so its
+// children load as any record does. A failed lock fails the reload.
 func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) error {
 	if r == nil || !r.acts || len(r.toLock) == 0 {
 		return nil
@@ -446,7 +446,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 
 	if !r.acts || len(r.skipped) == 0 {
 		if r.overCap+r.descendants > 0 {
-			b.logger.Infof("[loadUnminedTransactions] %d records are over the running cap at height %d and %d spend one; at shadow before the lane conversion they are only counted", r.overCap, r.height, r.descendants)
+			b.logger.Infof("[loadUnminedTransactions] %d records are over the running cap at height %d and %d spend one; at shadow before the lane conversion, and at lanes, they are only counted", r.overCap, r.height, r.descendants)
 		}
 
 		b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, nil)

@@ -547,7 +547,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockassembly",
 			Name:      "reload_running_cap_total",
-			Help:      "Records an unmined reload judged against the running cap, by kind (over_cap: lane position below its lane's cap grant; descendant: spends one the reload skipped; locked: skipped records the reload locked) and action (counted at shadow before the lane conversion, skipped under strict lane input)",
+			Help:      "Records an unmined reload judged against the running cap, by kind (over_cap: lane position below its lane's cap grant; descendant: spends one the reload skipped; locked: skipped records the reload locked) and action (counted at shadow before the lane conversion and at lanes, skipped at rows and at shadow once converted)",
 		},
 		[]string{"kind", "action"},
 	)

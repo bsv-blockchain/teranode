@@ -35,8 +35,8 @@ import (
 // Under strict lane input other than lanes (settings.UtxoStoreSettings.RunningCapActs) the cap
 // acts. It locks an over-cap transaction and every pooled descendant with the store's lock call, and
 // only once the lock has committed takes them out of the pool and keeps their hashes, with the height
-// they were dropped at, for global_blockHeightRetention blocks. A failed lock leaves them in the pool, and the
-// next block's walk finds them again. An arriving transaction over the cap, or one spending a
+// they were dropped at, for global_blockHeightRetention blocks. A failed lock leaves them in the pool,
+// and the next block's walk finds them again. An arriving transaction over the cap, or one spending a
 // dropped hash, is kept out, kept as dropped, and locked. A block that mines a dropped hash takes it
 // out of the set, and the dropped transactions that descend from it and are not over the cap rejoin
 // the pool and are unlocked (readmitCapDrops). At expiry a dropped hash not over the cap is kept for
