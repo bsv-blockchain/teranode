@@ -4791,7 +4791,7 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-	v := &Validator{settings: tSettings}
+	v := &Validator{settings: tSettings, logger: ulogger.TestLogger{}}
 
 	unloadedTip := lanetest.Hash(9_999)
 
@@ -4933,7 +4933,7 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		{"lanes: locked, the floor took it", v, &meta.Data{Locked: true, LanePosition: lanetest.FloorPos}, false},
 		{"lanes: locked, a stale list, not mined", v, &meta.Data{Locked: true, BlockIDs: []uint32{1}, LanePosition: lanetest.UnminedPos}, true},
 		{"lanes: locked, the index cannot judge it, counts unmined", v, &meta.Data{Locked: true, LanePosition: lanetest.UnloadedPos}, true},
-		{"lanes: locked, the index cannot judge it, its list names a block", v, &meta.Data{Locked: true, BlockIDs: []uint32{1}, LanePosition: lanetest.UnloadedPos}, false},
+		{"lanes: locked, the index cannot judge it, its list names a block, counts unmined", v, &meta.Data{Locked: true, BlockIDs: []uint32{1}, LanePosition: lanetest.UnloadedPos}, true},
 		{"lanes: not locked", v, &meta.Data{LanePosition: lanetest.UnminedPos}, false},
 		{"lanes: conflicting", v, &meta.Data{Locked: true, Conflicting: true, LanePosition: lanetest.UnminedPos}, false},
 	} {
