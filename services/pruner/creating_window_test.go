@@ -372,6 +372,14 @@ func TestCreatingWindowFullListEventuallyHealsLaterRecord(t *testing.T) {
 	}
 
 	require.Contains(t, w.finalized, suffix, "the later record must reach the healing loop")
+
+	// A store may return the same candidates in a different order on each pass.
+	s.creatingWin.hasFreshAfter = false
+	s.creatingWin.passes = 0
+	s.creatingWin.list = map[chainhash.Hash]uint64{listed: 0}
+	first := s.takeListed(t.Context(), 110, []chainhash.Hash{prefix, suffix}, 2)
+	second := s.takeListed(t.Context(), 111, []chainhash.Hash{suffix, prefix}, 2)
+	require.NotEqual(t, first[0], second[0], "both fresh records must get a turn despite a changed query order")
 }
 
 // Listed records are read by key in batches of at most 1,000, below Aerospike's batch limit.

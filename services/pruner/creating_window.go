@@ -1,6 +1,7 @@
 package pruner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -78,8 +79,9 @@ type creatingWindow struct {
 
 	list map[chainhash.Hash]uint64 // hash -> turn; lower turns are taken first
 	turn uint64
-	// freshNext rotates the first fresh record taken when a pass cannot take them all.
-	freshNext int
+	// freshAfter is the last fresh hash taken, so rotation survives a change in query order.
+	freshAfter    chainhash.Hash
+	hasFreshAfter bool
 
 	bandStart     uint32 // 0 until read or recorded
 	bandNext      uint32
@@ -270,12 +272,19 @@ func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []cha
 
 	freshSlots := min(len(fresh), maxPerPass-reserved)
 	out := make([]chainhash.Hash, 0, freshSlots)
-	if len(fresh) > 0 {
-		from := w.freshNext % len(fresh)
+	if freshSlots > 0 {
+		slices.SortFunc(fresh, func(a, b chainhash.Hash) int { return bytes.Compare(a[:], b[:]) })
+		from := 0
+		if w.hasFreshAfter {
+			from = slices.IndexFunc(fresh, func(h chainhash.Hash) bool { return bytes.Compare(h[:], w.freshAfter[:]) > 0 })
+			if from < 0 {
+				from = 0
+			}
+		}
 		for i := 0; i < freshSlots; i++ {
 			out = append(out, fresh[(from+i)%len(fresh)])
 		}
-		w.freshNext = (from + freshSlots) % len(fresh)
+		w.freshAfter, w.hasFreshAfter = out[len(out)-1], true
 	}
 
 	queue = queue[:min(len(queue), maxPerPass-len(out))]
