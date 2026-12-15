@@ -118,7 +118,12 @@ func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.Unresolv
 			continue
 		}
 
-		read.Data.Conflicting = read.Data.Conflicting || s.conflicting[read.Hash]
+		// Aerospike returns only the bins asked for; the SQL store reads conflicting on every read
+		if slices.Contains(fieldNames, fields.Conflicting) {
+			read.Data.Conflicting = read.Data.Conflicting || s.conflicting[read.Hash]
+		} else {
+			read.Data.Conflicting = false
+		}
 
 		if s.mined[read.Hash] {
 			read.Data.UnminedSince = 0
