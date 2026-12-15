@@ -756,6 +756,8 @@ var (
 	retireShallowPos = lane.Pack(7, 402)
 	retireForkPos    = lane.Pack(7, 403)
 	retireUnminedPos = lane.Pack(7, 404)
+	// retireCoinbasePos is a coinbase's position outside the coinbase lane that no block takes.
+	retireCoinbasePos = lane.Pack(7, 405)
 )
 
 // installRetireLaneIndex installs a lane index of a main chain of heights 1 to 300, block ID = height,
@@ -818,6 +820,8 @@ func installRetireLaneIndex(t *testing.T) {
 type retireFixture struct {
 	parent                                     *bt.Tx
 	settled, shallow, forkOnly, unmined, noPos *bt.Tx
+	// coinbase is a waiting coinbase whose position no block takes, which the rule cannot judge.
+	coinbase *bt.Tx
 }
 
 func newRetireFixture(t *testing.T, s *Store, ctx context.Context) retireFixture {
@@ -834,12 +838,16 @@ func newRetireFixture(t *testing.T, s *Store, ctx context.Context) retireFixture
 	f.unmined = spendWith(t, s, ctx, f.parent, 3, 1_010, utxo.WithLanePosition(retireUnminedPos))
 	f.noPos = spendWith(t, s, ctx, f.parent, 4, 1_010)
 
+	f.coinbase = mkTx(t, 1, 5_000)
+	_, err = s.Create(ctx, f.coinbase, 1_000, utxo.WithSetCoinbase(true), utxo.WithLanePosition(retireCoinbasePos))
+	require.NoError(t, err)
+
 	return f
 }
 
 // all is every transaction of the fixture, the parent first.
 func (f retireFixture) all() []*bt.Tx {
-	return []*bt.Tx{f.parent, f.settled, f.shallow, f.forkOnly, f.unmined, f.noPos}
+	return []*bt.Tx{f.parent, f.settled, f.shallow, f.forkOnly, f.unmined, f.noPos, f.coinbase}
 }
 
 // moveToLanes moves an open store to utxostore_laneMigration lanes, which New still refuses.
@@ -910,6 +918,7 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 			offChain := identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentOffChain)
 			unmined := identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentUnmined)
 			noPos := identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonNoPosition)
+			coinbase := identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase)
 			journalRows := journalReads(t, "journal_row")
 
 			dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
@@ -933,6 +942,7 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 				require.Equal(t, offChain+1, identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentOffChain))
 				require.Equal(t, unmined+1, identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentUnmined))
 				require.Equal(t, noPos+1, identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonNoPosition))
+				require.Equal(t, coinbase+1, identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
 			} else {
 				require.Equal(t, retired, retiredTotal(t))
 			}
@@ -1024,4 +1034,23 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", tx), "identity row of transaction %d", i)
 		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx), "carried body of transaction %d", i)
 	}
+
+	// The delete restates what was judged: a row at another position, or no longer waiting, stays.
+	laneRetireQuery = retire
+
+	shallow := hashBytes(f.shallow)
+	gone, err := s.retireLeaf(ctx, LeafFor(shallow), [][]byte{shallow}, []int64{lane.ToSigned(retireSettledPos)})
+	require.NoError(t, err)
+	require.Empty(t, gone, "another position")
+
+	unmined := hashBytes(f.unmined)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET off_chain_since = NULL WHERE txid = $1`, unmined)
+	require.NoError(t, err)
+
+	gone, err = s.retireLeaf(ctx, LeafFor(unmined), [][]byte{unmined}, []int64{lane.ToSigned(retireUnminedPos)})
+	require.NoError(t, err)
+	require.Empty(t, gone, "no longer waiting")
+
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.unmined))
 }
