@@ -3039,12 +3039,6 @@ func TestRunOwedSkippedForkWork_RunsARecheckOffTheTip(t *testing.T) {
 	require.False(t, ba.reconcileDue(time.Now()), "nothing is owed, so the idle wake is not due")
 }
 
-// heldTxReorgSetup builds the case a missing fork subtree leaves to the pool. Block assembly is
-// on A2 and holds Y. F2, a sibling of A2 whose subtree files are gone, was the best tip for a
-// moment and block validation marked Y mined in it; C2 and C3 overtook it before block assembly
-// looked. Following the best header is a reorg from A2 to C3 over a moved-back block, A2, whose
-// transactions do not include Y, so the reorg's mark leaves Y marked mined. F2 is returned with
-// the block assembler's client, which does not serve the best-tip order.
 // stampingStore reads its store and adds markOwed to one record.
 type stampingStore struct {
 	utxo.Store
@@ -3069,6 +3063,12 @@ func (s *stampingStore) BatchDecorate(ctx context.Context, items []*utxo.Unresol
 	return nil
 }
 
+// heldTxReorgSetup builds the case a missing fork subtree leaves to the pool. Block assembly is
+// on A2 and holds Y. F2, a sibling of A2 whose subtree files are gone, was the best tip for a
+// moment and block validation marked Y mined in it; C2 and C3 overtook it before block assembly
+// looked. Following the best header is a reorg from A2 to C3 over a moved-back block, A2, whose
+// transactions do not include Y, so the reorg's mark leaves Y marked mined. F2 is returned with
+// the block assembler's client, which does not serve the best-tip order.
 func heldTxReorgSetup(t *testing.T) (*baTestItems, *noBestTipOrderClient, *model.BlockHeader, *model.BlockHeader, *bt.Tx) {
 	t.Helper()
 	initPrometheusMetrics()
