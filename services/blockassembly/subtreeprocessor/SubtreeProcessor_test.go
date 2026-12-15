@@ -3093,6 +3093,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustment(t *testing.T) {
 		// Create multiple blocks to establish a pattern of fast subtree creation
 		startTime := time.Now()
 
+		// A local header, so the shared blockHeader fixture stays as other tests expect it.
+		header := blockHeader
+
 		for i := 0; i < 3; i++ {
 			// Reset block intervals at start of each block
 			if i == 0 {
@@ -3128,9 +3131,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustment(t *testing.T) {
 			// Each block takes 2 seconds and has 5 subtrees = 2.5 subtrees/sec
 			newHeader := &model.BlockHeader{
 				Version:        1,
-				HashPrevBlock:  blockHeader.Hash(),
+				HashPrevBlock:  header.Hash(),
 				HashMerkleRoot: &chainhash.Hash{},
-				Timestamp:      blockHeader.Timestamp + uint32(i+1)*2, //nolint:gosec
+				Timestamp:      header.Timestamp + uint32(i+1)*2, //nolint:gosec
 				Bits:           model.NBit{},
 				Nonce:          1234,
 			}
@@ -3139,7 +3142,7 @@ func TestSubtreeProcessor_DynamicSizeAdjustment(t *testing.T) {
 			stp.InitCurrentBlockHeader(newHeader)
 			stp.adjustSubtreeSize()
 
-			blockHeader = newHeader
+			header = newHeader
 		}
 
 		// Since we're creating subtrees 2.5x faster than target (2.5/sec vs 1/sec),
@@ -3211,6 +3214,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 		// Create multiple blocks to establish a pattern of fast subtree creation
 		startTime := time.Now()
 
+		// A local header, so the shared blockHeader fixture stays as other tests expect it.
+		header := blockHeader
+
 		for i := 0; i < 3; i++ {
 			// Reset block intervals at start of each block
 			if i == 0 {
@@ -3239,9 +3245,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 			// Each block takes 2 seconds and has 5 subtrees = 2.5 subtrees/sec
 			newHeader := &model.BlockHeader{
 				Version:        1,
-				HashPrevBlock:  blockHeader.Hash(),
+				HashPrevBlock:  header.Hash(),
 				HashMerkleRoot: &chainhash.Hash{},
-				Timestamp:      blockHeader.Timestamp + uint32(i+1)*2, //nolint:gosec
+				Timestamp:      header.Timestamp + uint32(i+1)*2, //nolint:gosec
 				Bits:           model.NBit{},
 				Nonce:          1234,
 			}
@@ -3253,7 +3259,7 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 			stp.InitCurrentBlockHeader(newHeader)
 			stp.adjustSubtreeSize()
 
-			blockHeader = newHeader
+			header = newHeader
 		}
 
 		// Since we're creating subtrees 2.5x faster than target (2.5/sec vs 1/sec),
