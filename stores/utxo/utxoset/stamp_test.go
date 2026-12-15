@@ -521,9 +521,9 @@ func TestWindowDropWaitsForTheUndoPartitionsBelowItsStampedAt(t *testing.T) {
 
 	require.False(t, windowAttached(t, s, ctx, 0))
 
-	// Undo partition 0 went first. The one leaf left is where the spend was carried: its spender
-	// is still unmined, so the copy-forward keeps it (TestJournalDropCarriesForward...).
-	require.Equal(t, 1, journalLeaves(t, s, ctx), "undo partition 0 went first; only the carried copy's leaf remains")
+	// Undo partition 0 went first. Left are the leaf the spend was carried to, its spender still
+	// unmined (TestJournalDropCarriesForward...), and the empty leaf the pass keeps one range ahead.
+	require.Equal(t, 2, journalLeaves(t, s, ctx), "undo partition 0 went first; the carried copy's leaf and the range ahead remain")
 }
 
 // TestWindowDropIsRefusedWhileAnIdentityRowIsJoinedToIt is the design's ST-4: the pre-drop
@@ -590,7 +590,7 @@ func TestRetainIndefinitelySkipsTheDropsAndNotTheStamp(t *testing.T) {
 	require.NoError(t, err)
 
 	require.True(t, windowAttached(t, s, ctx, 0), "the partition is kept")
-	require.Equal(t, 1, journalLeaves(t, s, ctx), "and so is the undo partition")
+	require.Equal(t, 2, journalLeaves(t, s, ctx), "and so is the undo partition, beside the empty range ahead")
 	require.Equal(t, float64(1), testutil.ToFloat64(retainIndefinitelyGauge))
 }
 

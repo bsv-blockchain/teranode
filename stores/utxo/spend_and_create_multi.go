@@ -200,7 +200,7 @@ type SpendAndCreateMultiStore interface {
 //  3. writes level by level, skipping (MultiTxParentFailed) any transaction whose
 //     parent in the list failed.
 //
-// It makes no read of its own. As on the per-transaction path, the caller drops
+// On the level path it makes no read of its own. As on the per-transaction path, the caller drops
 // transactions that already have a record before calling, and a record that
 // appears afterwards (propagation, a sibling block) comes back from
 // SpendAndCreate as ErrTxExists with its spends in place and is reported
@@ -215,6 +215,12 @@ type SpendAndCreateMultiStore interface {
 //
 // With WithBelowCheckpoint it writes in two waves instead; see
 // writeCreateThenSpend.
+//
+// On a store that nets lists (a NettedListWriter whose NetsAboveCheckpoint is
+// on), a list with no mined block information goes to writeNetted instead, in
+// three rounds whatever its depth: tentative create-first records, then their
+// spends, then their finalize. A record left tentative is ended by create-first's
+// own healers.
 func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	blockHeight uint32, opts ...CreateOption) ([]SpendAndCreateMultiResult, error) {
 	list, err := PrepareSpendAndCreateMulti(txs, opts...)
@@ -232,17 +238,49 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		return writeCreateThenSpend(ctx, s, widths, txs, list, blockHeight, items)
 	}
 
-	txids, parentsInList := list.TxIDs, list.ParentsInList
+	if w, ok := asNettedListWriter(s); ok && len(list.Options.MinedBlockInfos) == 0 {
+		return writeNetted(ctx, s, w, widths, txs, list, blockHeight, items)
+	}
 
 	results := make([]SpendAndCreateMultiResult, len(txs))
 
-	// Levels. Parents come before children, so one pass suffices.
-	level := make([]int, len(txs))
+	all := make([]int, len(txs))
+	for i := range all {
+		all[i] = i
+	}
+
+	err = writeLevels(ctx, widths.Level, all, list.ParentsInList, list.TxIDs, results, func(callCtx context.Context, i int) {
+		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i))
+		results[i] = levelResult(md, spends, err)
+	})
+
+	return results, err
+}
+
+// writeLevels writes members, list positions in list order, one dependency level at a time, at
+// most width at once: a member's level is one more than its deepest parent among the members. A
+// member whose parent in the list failed is MultiTxParentFailed and not written. It returns ctx's
+// error, with the members not reached left as they were, when ctx is cancelled between levels.
+func writeLevels(ctx context.Context, width int, members []int, parentsInList [][]int, txids []chainhash.Hash,
+	results []SpendAndCreateMultiResult, write func(ctx context.Context, i int)) error {
+	if len(members) == 0 {
+		return nil
+	}
+
+	isMember := make([]bool, len(results))
+	for _, i := range members {
+		isMember[i] = true
+	}
+
+	// Parents come before children, so one pass suffices.
+	level := make([]int, len(results))
 	maxLevel := 0
 
-	for i := range txs {
+	for _, i := range members {
 		for _, p := range parentsInList[i] {
-			level[i] = max(level[i], level[p]+1)
+			if isMember[p] {
+				level[i] = max(level[i], level[p]+1)
+			}
 		}
 
 		maxLevel = max(maxLevel, level[i])
@@ -250,19 +288,19 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 
 	byLevel := make([][]int, maxLevel+1)
 
-	for i := range txs {
+	for _, i := range members {
 		byLevel[level[i]] = append(byLevel[level[i]], i)
 	}
 
-	for _, members := range byLevel {
+	for _, lvl := range byLevel {
 		if err := ctx.Err(); err != nil {
-			return results, err
+			return err
 		}
 
 		g := errgroup.Group{}
-		g.SetLimit(max(widths.Level, 1))
+		g.SetLimit(max(width, 1))
 
-		for _, i := range members {
+		for _, i := range lvl {
 			if failedParent(results, parentsInList[i]) {
 				results[i] = SpendAndCreateMultiResult{
 					Status: MultiTxParentFailed,
@@ -273,19 +311,7 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 			}
 
 			g.Go(func() error {
-				md, spends, err := s.SpendAndCreate(ctx, txs[i], blockHeight, items.option(i))
-
-				switch {
-				case err == nil:
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: md, Spends: spends}
-				case errors.Is(err, errors.ErrTxExists):
-					// The record already exists (propagation, a sibling block, or
-					// an earlier attempt). SpendAndCreate leaves the spends in place.
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
-				default:
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Spends: spends, Err: err}
-				}
-
+				write(ctx, i)
 				return nil
 			})
 		}
@@ -293,7 +319,7 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		_ = g.Wait()
 	}
 
-	return results, nil
+	return nil
 }
 
 // writeCreateThenSpend writes a WithBelowCheckpoint list in two waves. The
@@ -894,6 +920,15 @@ func (l *listLanes) created(i int, ok bool) {
 	if l != nil && ok {
 		l.wrote[i] = true
 	}
+}
+
+// position is the lane position the list took for transaction i, lane.None without list lanes.
+func (l *listLanes) position(i int) uint64 {
+	if l == nil {
+		return lane.None
+	}
+
+	return l.positions[i]
 }
 
 // settle runs once the list has ended. It records as burned every position no record holds, by

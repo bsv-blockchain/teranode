@@ -28,7 +28,7 @@ import (
 const removeConflictingChildrenSQL = `
 DELETE FROM conflict_children c
  USING unnest($1::bytea[], $2::bytea[]) AS k(parent, child)
- WHERE c.parent_txid = k.parent
+ WHERE c.parent_txid >= k.parent AND c.parent_txid <= k.parent
    AND c.child_txid  = k.child`
 
 // removeMinedBlockIDsSQL deletes the containment rows naming blocks the caller has rewound.
@@ -57,7 +57,7 @@ DELETE FROM conflict_children c
 const removeMinedBlockIDsSQL = `
 DELETE FROM tx_mined m
  USING unnest($1::bytea[], $2::int[]) AS k(txid, block_id)
- WHERE m.txid = k.txid
+ WHERE m.txid >= k.txid AND m.txid <= k.txid
    AND m.block_id = k.block_id`
 
 // RemoveFromConflictingChildren takes transactions off their parents' contested-UTXO lists.

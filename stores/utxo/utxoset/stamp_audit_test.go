@@ -91,9 +91,16 @@ func TestStampDoesNotCompleteAPartitionWithAnIdentityRowLeftOnAWinner(t *testing
 
 	s, ctx, drain, anc, tip := pagedPartitionZero(t)
 
+	// The maximum txid is in leaf 7 and lies at or after every possible sample start.
 	_, err := s.pool.Exec(ctx, `
+		INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height)
+		VALUES (decode(repeat('ff', 32), 'hex'), 100, 7, 0, 99)`)
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, `
 		INSERT INTO tx_ident (leaf, txid, created_height)
-		SELECT (get_byte(txid, 0) & 7)::smallint, txid, 99 FROM tx_mined`)
+		SELECT (get_byte(txid, 0) & 7)::smallint, txid, 99 FROM tx_mined
+		 WHERE (get_byte(txid, 0) & 7) <> 0`)
 	require.NoError(t, err)
 
 	err = drain.CompleteWindow(ctx, 0, anc, tip)

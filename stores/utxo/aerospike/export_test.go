@@ -14,6 +14,9 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 )
 
+// BoundedBatchPolicy is boundedBatchPolicy, the batch policy of a netted write cut to its deadline.
+var BoundedBatchPolicy = boundedBatchPolicy
+
 // ConflictingIndexVerdict reports whether the conflicting index self-test has
 // finished and, if it has, whether it trusted the index.
 func (s *Store) ConflictingIndexVerdict() (done, usable bool) {

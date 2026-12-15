@@ -363,7 +363,7 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 		var held []int64
 
 		txid := parents[i][:]
-		if err := pool.QueryRow(ctx, laneAuditOwnPositionsSQL, txid, LeafFor(txid), Pack(txid, 0), Pack(txid, ^uint32(0))).Scan(&held); err != nil {
+		if err := pool.QueryRow(ctx, inline(laneAuditOwnPositionsSQL, lit{2, int64(LeafFor(txid))}), txid, Pack(txid, 0), Pack(txid, ^uint32(0))).Scan(&held); err != nil {
 			failed := errors.NewStorageError("[utxoset] read the position of parent %s", parents[i], err)
 			if ctx.Err() != nil {
 				return nil, failed
