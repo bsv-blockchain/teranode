@@ -57,6 +57,9 @@ func TestRetentionDerivation(t *testing.T) {
 			cfg: retentionConfig{retention: 2, maturity: 100, allowLow: true}, widths: WidthsFor(2),
 			want:     horizons{retention: 2, bodyRetention: 2, journalRetention: 2, journalCap: 10, stampDepth: 2, claimReach: 14},
 			warnings: 2},
+		{name: "an explicit journal retention of 1 is refused even with the override",
+			cfg: retentionConfig{retention: 8, journalSetting: 1, maturity: 100, allowLow: true}, widths: fresh8,
+			refused: []string{"utxostore_spendJournalRetentionBlocks=1", "lowest"}},
 		{name: "retention 1 is refused even with the override",
 			cfg: retentionConfig{retention: 1, maturity: 100, allowLow: true}, widths: WidthsFor(1),
 			refused: []string{"global_blockHeightRetention=1", "lowest"}},
@@ -234,4 +237,38 @@ func TestExistingDatabaseKeepsItsWidthsAndDropsOnTheRetention(t *testing.T) {
 
 	pruneAt(t, s, ctx, 1_160, 1_160)
 	require.False(t, partitionNames(t, s, ctx, "^spend_journal_[0-9]+$")["spend_journal_3"], "dropped 8 blocks past its end")
+}
+
+// Services opening one new database together create the width record one at a time, and each one
+// reads back the first writer's widths rather than failing on the table's creation.
+func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	_, err := s.pool.Exec(ctx, `DROP TABLE utxoset_widths`)
+	require.NoError(t, err)
+
+	const openers = 8
+
+	got := make([]PartitionWidths, openers)
+	errs := make([]error, openers)
+	done := make(chan struct{})
+
+	for i := 0; i < openers; i++ {
+		go func(i int) {
+			defer func() { done <- struct{}{} }()
+
+			got[i], errs[i] = recordWidths(ctx, s.pool, WidthsFor(uint32(8*(i+1)))) //nolint:gosec // small
+		}(i)
+	}
+
+	for i := 0; i < openers; i++ {
+		<-done
+	}
+
+	for i := 0; i < openers; i++ {
+		require.NoError(t, errs[i], "opener %d", i)
+		require.Equal(t, got[0], got[i], "opener %d", i)
+	}
+
+	require.Equal(t, got[0], recordedWidths(t, s, ctx))
 }

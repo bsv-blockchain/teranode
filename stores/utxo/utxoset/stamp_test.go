@@ -730,3 +730,23 @@ func TestStampPageWithNoIdentityRowReadsNoContainmentRows(t *testing.T) {
 	require.Zero(t, res.UTXOs)
 	require.Zero(t, res.Transactions)
 }
+
+// The statistics refresh after a stamped partition runs once per 288 blocks on a narrow database, as
+// it did at the reference width, and after every partition of a wider one.
+func TestStatisticsRefreshCadence(t *testing.T) {
+	for _, c := range []struct {
+		lo, hi uint32
+		due    bool
+	}{
+		{lo: 0, hi: 288, due: true},
+		{lo: 288, hi: 576, due: true},
+		{lo: 0, hi: 8, due: false},
+		{lo: 280, hi: 288, due: true},
+		{lo: 288, hi: 296, due: false},
+		{lo: 280, hi: 290, due: true},
+		{lo: 290, hi: 300, due: false},
+		{lo: 0, hi: 576, due: true},
+	} {
+		require.Equal(t, c.due, statisticsDue(c.lo, c.hi), "partition %d-%d", c.lo, c.hi-1)
+	}
+}

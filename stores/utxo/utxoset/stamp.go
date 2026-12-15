@@ -980,9 +980,18 @@ func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chaina
 	stampWindows.Inc()
 	s.logger.Infof("[utxoset][stamp] partition %d-%d complete at tip %d, stamped_at %d", wLo, wHi-1, tip, stampedAt)
 
-	s.refreshStatistics(ctx, wLo)
+	if statisticsDue(wLo, wHi) {
+		s.refreshStatistics(ctx, wLo)
+	}
 
 	return nil
+}
+
+// statisticsDue reports whether the stamped partition [wLo, wHi) reaches a multiple of the reference
+// tx_mined width. The refresh then runs once per 288 blocks whatever the database's width, as it did
+// before the widths followed the retention, and once per partition when partitions are wider.
+func statisticsDue(wLo, wHi uint32) bool {
+	return wHi/TxMinedPartitionBlocks > wLo/TxMinedPartitionBlocks
 }
 
 // refreshStatistics analyzes tx_ident and utxo after a stamped partition, and reports whether

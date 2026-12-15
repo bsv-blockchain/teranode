@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/jackc/pgx/v5"
@@ -251,21 +252,42 @@ func databaseWidths(ctx context.Context, pool *pgxpool.Pool, fresh PartitionWidt
 	return fresh, nil
 }
 
+// widthsLockKey is the advisory lock that serialises openers creating and writing the width record.
+const widthsLockKey = int64(0x7574786f77696474) // "utxowidt"
+
+// widthsLockTimeout bounds how long an opener waits for another opener's width record transaction.
+const widthsLockTimeout = 30 * time.Second
+
 // recordWidths writes w as the database's widths unless it already records some, and returns what it
-// records. Several services open one database at once, so the first writer wins and every opener
-// reads back the winner.
+// records. Several services open one database at once: the advisory lock makes them create the table
+// and write the row one at a time, so the first writer wins and every opener reads back the winner.
 func recordWidths(ctx context.Context, pool *pgxpool.Pool, w PartitionWidths) (PartitionWidths, error) {
-	if _, err := pool.Exec(ctx, widthsTableSQL); err != nil {
+	dbTx, err := pool.Begin(ctx)
+	if err != nil {
+		return PartitionWidths{}, errors.NewStorageError("[utxoset] begin the partition width record", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	if _, err := dbTx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, widthsLockTimeout.Milliseconds())); err != nil {
+		return PartitionWidths{}, errors.NewStorageError("[utxoset] bound the partition width record's lock wait", err)
+	}
+
+	if _, err := dbTx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, widthsLockKey); err != nil {
+		return PartitionWidths{}, errors.NewStorageError("[utxoset] wait %s for another opener's partition width record", widthsLockTimeout, err)
+	}
+
+	if _, err := dbTx.Exec(ctx, widthsTableSQL); err != nil {
 		return PartitionWidths{}, errors.NewStorageError("[utxoset] create the partition width record", err)
 	}
 
-	if _, err := pool.Exec(ctx,
+	if _, err := dbTx.Exec(ctx,
 		writeWidthsSQL,
 		int32(w.TxBody), int32(w.SpendJournal), int32(w.TxMined)); err != nil { //nolint:gosec // widths are at most MaxRetentionBlocks
 		return PartitionWidths{}, errors.NewStorageError("[utxoset] write the partition width record", err)
 	}
 
-	got, found, err := readWidths(ctx, pool)
+	got, found, err := readWidths(ctx, dbTx)
 	if err != nil {
 		return PartitionWidths{}, err
 	}
@@ -274,13 +296,17 @@ func recordWidths(ctx context.Context, pool *pgxpool.Pool, w PartitionWidths) (P
 		return PartitionWidths{}, errors.NewStorageError("[utxoset] the partition width record is missing after it was written")
 	}
 
+	if err := dbTx.Commit(ctx); err != nil {
+		return PartitionWidths{}, errors.NewStorageError("[utxoset] commit the partition width record", err)
+	}
+
 	return got, nil
 }
 
-func readWidths(ctx context.Context, pool *pgxpool.Pool) (PartitionWidths, bool, error) {
+func readWidths(ctx context.Context, q rowQuerier) (PartitionWidths, bool, error) {
 	var body, journal, mined int32
 
-	err := pool.QueryRow(ctx, readWidthsSQL).Scan(&body, &journal, &mined)
+	err := q.QueryRow(ctx, readWidthsSQL).Scan(&body, &journal, &mined)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PartitionWidths{}, false, nil
 	}
