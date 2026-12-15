@@ -159,6 +159,9 @@ func laneCapGrants(c *lane.Cap) map[uint8]lane.CapGrant {
 type laneWindowLoad struct {
 	judge  laneWindowJudge
 	window utxo.LaneWindow
+	// repairsUnminedSince: a record the rows call mined that still has unmined_since set goes to the
+	// reload's repair. Not at lanes, where the mined write stops and unmined_since is left set.
+	repairsUnminedSince bool
 
 	batches chan []*utxo.UnminedTransaction
 	cancel  context.CancelFunc
@@ -202,10 +205,11 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	}
 
 	l := &laneWindowLoad{
-		judge:   laneWindowJudge{view: view, caps: laneCapGrants(rc.laneCap)},
-		batches: make(chan []*utxo.UnminedTransaction, 4),
-		done:    make(chan struct{}),
-		counts:  map[string]uint64{},
+		judge:               laneWindowJudge{view: view, caps: laneCapGrants(rc.laneCap)},
+		repairsUnminedSince: !b.settings.UtxoStore.LaneMigration.StopsMinedWrites(),
+		batches:             make(chan []*utxo.UnminedTransaction, 4),
+		done:                make(chan struct{}),
+		counts:              map[string]uint64{},
 	}
 
 	window.Wants = l.judge.wants
@@ -276,8 +280,9 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 		case laneRecNotLoaded:
 			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index cannot read a row that may take the lane window's record %s at position %d", rec.Hash.String(), rec.LanePosition)
 		case laneRecMinedRow, laneRecMinedFloor:
-			// mined on the target's chain: passed on only for the repair of its unmined_since
-			if rec.Tx.UnminedSince > 0 {
+			// mined on the target's chain: passed on only for the repair of its unmined_since, which
+			// lanes leaves set
+			if rec.Tx.UnminedSince > 0 && l.repairsUnminedSince {
 				rec.Tx.Mined = true
 				out = append(out, rec.Tx)
 			}

@@ -226,8 +226,13 @@ func laneWindowUnminedSince(t *testing.T, store utxo.Store, hash chainhash.Hash)
 // At rows the reload loads from the lane window what reads unmined on the target's chain and is
 // inside the cap, unlocked; it leaves out, and locks where capped, everything else.
 func TestLaneWindowReloadLoadsByRows(t *testing.T) {
-	for _, diskSort := range []bool{false, true} {
-		t.Run(map[bool]string{false: "in memory", true: "disk sort"}[diskSort], func(t *testing.T) {
+	for _, tc := range []struct {
+		step     settings.LaneMigration
+		diskSort bool
+	}{{settings.LaneMigrationRows, false}, {settings.LaneMigrationRows, true}, {settings.LaneMigrationLanes, false}, {settings.LaneMigrationLanes, true}} {
+		diskSort := tc.diskSort
+
+		t.Run(string(tc.step)+"/"+map[bool]string{false: "in memory", true: "disk sort"}[diskSort], func(t *testing.T) {
 			// Lane 1: 1 to 10 in block 905, folded into the floor; 20 in 1003; 61 in 1004; 60 in 1008,
 			// above the target. Lane 2: 300 in block 2004, a fork off 1003 the reorg left.
 			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{
@@ -235,6 +240,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			}, lane.IndexBlock{ID: 2004, Height: 1004, Hash: laneTestHash(2004), Parent: laneTestHash(1003)})
 
 			ba, store := setupLaneWindowReload(t, diskSort, idx, 1005, laneWindowIDs(900, 1005))
+			ba.settings.UtxoStore.LaneMigration = tc.step
 			p := chainhash.HashH([]byte("window-parent"))
 
 			// A lost handoff: created locked, never handed to block assembly, inside the cap. Its
@@ -300,7 +306,11 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			require.True(t, laneWindowLocked(t, store, childSkip), "a child of a capped parent is locked when its parents could not be read")
 			require.False(t, laneWindowLocked(t, store, minedParentChild))
 
-			require.Zero(t, laneWindowUnminedSince(t, store, oldParent), "a record rows call mined goes to the repair")
+			if tc.step == settings.LaneMigrationLanes {
+				require.NotZero(t, laneWindowUnminedSince(t, store, oldParent), "lanes leaves unmined_since set: no repair")
+			} else {
+				require.Zero(t, laneWindowUnminedSince(t, store, oldParent), "a record rows call mined goes to the repair")
+			}
 			require.NotZero(t, laneWindowUnminedSince(t, store, lost))
 		})
 	}
