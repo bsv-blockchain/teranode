@@ -525,7 +525,8 @@ func setBusy(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.
 func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+	// Allow a clock-second rollover between writing and checking a live marker.
+	tSettings.UtxoStore.SpendRollbackTimeout = 30 * time.Second
 
 	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
@@ -560,7 +561,7 @@ func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, took, "a hold that has expired once is not yet a crashed holder's")
 
-		setBusy(t, client, store, hash, now-10)
+		setBusy(t, client, store, hash, now-120)
 
 		took, err = store.TakeRollbackHold(ctx, hash, md.Attempt)
 		require.NoError(t, err)
@@ -592,7 +593,7 @@ func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 		setBusy(t, client, store, hash, time.Now().Unix())
 		require.ErrorContains(t, store.EndCreateFirstRollback(ctx, hash, md.Attempt), "holder is reversing spends")
 
-		setBusy(t, client, store, hash, time.Now().Unix()-10)
+		setBusy(t, client, store, hash, time.Now().Unix()-120)
 
 		took, err := store.TakeRollbackHold(ctx, hash, md.Attempt)
 		require.NoError(t, err)
@@ -621,7 +622,7 @@ func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 		require.True(t, began)
 
 		writeRawBins(t, client, store, hash, 0, aerospike.NewBin(fields.Reversed.String(), true))
-		setBusy(t, client, store, hash, time.Now().Unix()-10)
+		setBusy(t, client, store, hash, time.Now().Unix()-120)
 
 		require.NoError(t, store.EndCreateFirstRollback(ctx, hash, md.Attempt), "the stale marker does not strand a reversed record")
 		requireHeld(t, ctx, store, hash)
@@ -655,7 +656,7 @@ func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 		now := time.Now().Unix()
 
 		setBusy(t, client, store, live.TxIDChainHash(), now+1)
-		setBusy(t, client, store, stale.TxIDChainHash(), now-10)
+		setBusy(t, client, store, stale.TxIDChainHash(), now-120)
 
 		cleared, err := store.ClearCreateFirstHold(ctx, live.TxIDChainHash(), true)
 		require.NoError(t, err)
