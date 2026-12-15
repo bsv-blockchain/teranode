@@ -114,8 +114,8 @@ type Interface interface {
 	RestartDroppedTxs() (finish func(reloaded bool))
 
 	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
-	// tip, and keeps as dropped the transactions it skipped for it, all of them locked, each as the
-	// reload read it. See running_cap.go.
+	// tip, and keeps as dropped the transactions it skipped for it, each as the reload read it; one
+	// the store declined to lock is kept unlocked. See running_cap.go.
 	RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction)
 
 	// HoldChildrenOfCappedParents keeps out of the pool, where the cap acts (not at lanes), each arriving

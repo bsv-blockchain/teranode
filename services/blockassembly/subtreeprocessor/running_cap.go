@@ -1057,7 +1057,7 @@ func (stp *SubtreeProcessor) noteCapReadmitLocked(hash chainhash.Hash, mined boo
 // dropped, parents first. Each must still be unmined on the longest chain, not in a conflict and
 // validated under the next block's rules, and each parent outside the dropped set must be in the pool,
 // mined by a block the processor moved onto, or mined on the longest chain in the store; one that is
-// not stays dropped and locked, with its descendants (capReadmittable). One refused for its era is
+// not stays dropped, locked or not as it was, with its descendants (capReadmittable). One refused for its era is
 // tried again at each expiry, and goes back once its record is too old to date, as a reload admits
 // it. The store is read in batches; a failed read keeps the hashes noted for the next block. It runs
 // on the processor goroutine, after the block's move has committed.
@@ -1534,9 +1534,10 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 
 // RecordReloadCap publishes the cap a reload judged its records by, c read for the block at tip (nil
 // caps nothing), so arrivals are tested before the next block. It keeps as dropped, at tip, the
-// transactions the reload skipped for the cap, every one of them locked, by their own lane positions. A reload re-derives the
-// drops from the UTXO store (RestartDroppedTxs), so a child arriving after it is kept out as before
-// the restart.
+// transactions the reload skipped for the cap, by their own lane positions. Those include records
+// the store declined to lock (conflicting or gone) that a second read did not find mined, so not
+// every one is locked. A reload re-derives the drops from the UTXO store (RestartDroppedTxs), so a
+// child arriving after it is kept out as before the restart.
 func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction) {
 	if stp.runningCapMode() != capOff {
 		stp.capMu.Lock()
