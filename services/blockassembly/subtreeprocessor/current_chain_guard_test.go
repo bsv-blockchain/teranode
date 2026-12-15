@@ -6,8 +6,10 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -50,4 +52,12 @@ func TestLanesOnChain(t *testing.T) {
 	places, err = lanesOnChain(ctx, lanetest.Hash(lanetest.Tip+1), []uint64{lanetest.UnminedPos, lanetest.RowPos})
 	require.NoError(t, err)
 	require.Equal(t, []utxostore.LanePlace{{}, {BlockID: lanetest.RowHeight, Mined: true}}, places)
+
+	// Conflict resolution's ancestry guard judges by lane position only where the mined write stopped.
+	for migration, judges := range map[settings.LaneMigration]bool{settings.LaneMigrationShadow: false, settings.LaneMigrationLanes: true} {
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = migration
+
+		require.Equal(t, judges, AncestryGuard(&blockchain.Mock{}, tSettings).JudgesLanes(), string(migration))
+	}
 }

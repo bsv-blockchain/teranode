@@ -69,6 +69,9 @@ func (g AncestryGuard) WithLanes(judge LaneAncestryJudge) AncestryGuard {
 	return g
 }
 
+// JudgesLanes reports whether the guard also judges losers by their lane positions (WithLanes).
+func (g AncestryGuard) JudgesLanes() bool { return g.lanes != nil }
+
 // NewAncestryGuard wraps a chain-ancestry check for ProcessConflicting.
 func NewAncestryGuard(check AncestryCheck) AncestryGuard {
 	return AncestryGuard{check: check}
