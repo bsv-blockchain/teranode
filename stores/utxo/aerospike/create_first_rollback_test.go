@@ -561,7 +561,13 @@ func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, took, "a hold that has expired once is not yet a crashed holder's")
 
-		setBusy(t, client, store, hash, now-120)
+		setBusy(t, client, store, hash, now-20)
+
+		took, err = store.TakeRollbackHold(ctx, hash, md.Attempt)
+		require.NoError(t, err)
+		require.False(t, took, "a marker within the extra timeout is still live")
+
+		setBusy(t, client, store, hash, now-40)
 
 		took, err = store.TakeRollbackHold(ctx, hash, md.Attempt)
 		require.NoError(t, err)
@@ -656,11 +662,17 @@ func TestRollbackHold_CrashedHolderAgesOut(t *testing.T) {
 		now := time.Now().Unix()
 
 		setBusy(t, client, store, live.TxIDChainHash(), now+1)
-		setBusy(t, client, store, stale.TxIDChainHash(), now-120)
+		setBusy(t, client, store, stale.TxIDChainHash(), now-40)
 
 		cleared, err := store.ClearCreateFirstHold(ctx, live.TxIDChainHash(), true)
 		require.NoError(t, err)
 		require.False(t, cleared, "a live holder is waited for")
+		requireHeld(t, ctx, store, live.TxIDChainHash())
+
+		setBusy(t, client, store, live.TxIDChainHash(), now-20)
+		cleared, err = store.ClearCreateFirstHold(ctx, live.TxIDChainHash(), true)
+		require.NoError(t, err)
+		require.False(t, cleared, "a marker within the extra timeout is still live")
 		requireHeld(t, ctx, store, live.TxIDChainHash())
 
 		cleared, err = store.ClearCreateFirstHold(ctx, stale.TxIDChainHash(), true)
