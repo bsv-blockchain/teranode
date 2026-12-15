@@ -152,7 +152,8 @@ WITH hit AS (
 UPDATE tx_mined m
    SET flags = m.flags & ~$2::smallint
   FROM hit
- WHERE m.txid = hit.txid
+ WHERE m.txid >= hit.txid AND m.txid <= hit.txid
+   AND m.mined_height >= $3::int
    AND m.mined_height = hit.mined_height
    AND m.block_id = hit.block_id
 RETURNING m.txid`
@@ -191,7 +192,7 @@ func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor in
 	}
 
 	for _, g := range leafGroups(txids) {
-		hs, err := queryTxids(ctx, q, releaseIdentLockSQL, g.leaf, g.txids, FlagLocked)
+		hs, err := queryTxids(ctx, q, inline(releaseIdentLockSQL, lit{1, int64(g.leaf)}), g.txids, FlagLocked)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] release identity lock", err)
 		}
@@ -199,7 +200,7 @@ func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor in
 		add(hs)
 	}
 
-	hs, err := queryTxids(ctx, q, releaseMinedLockSQL, txids, FlagLocked, floor)
+	hs, err := queryTxids(ctx, q, inline(releaseMinedLockSQL, lit{3, int64(floor)}), txids, FlagLocked)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] release containment lock", err)
 	}
@@ -218,8 +219,8 @@ type clearedRow struct {
 // insertMined runs the insert for one leaf group and returns the txids it wrote a containment
 // row for.
 func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info utxo.MinedBlockInfo, floor int32) ([]chainhash.Hash, error) {
-	rows, err := q.Query(ctx, s.recordMinedForm(), g.leaf, g.txids,
-		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, FlagLocked) //nolint:gosec // heights and ids fit
+	rows, err := q.Query(ctx, inline(s.recordMinedForm(), lit{1, int64(g.leaf)}, lit{6, int64(floor)}), g.txids,
+		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), FlagLocked) //nolint:gosec // heights and ids fit
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
 	}
@@ -247,7 +248,7 @@ func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info ut
 // clearMarker clears one leaf group's unmined markers and returns each row it cleared with
 // whether that row is locked (clearMarkerSQL).
 func clearMarker(ctx context.Context, q querier, g leafBatch) ([]clearedRow, error) {
-	rows, err := q.Query(ctx, clearMarkerSQL, g.leaf, g.txids, FlagLocked)
+	rows, err := q.Query(ctx, inline(clearMarkerSQL, lit{1, int64(g.leaf)}), g.txids, FlagLocked)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
 	}
@@ -301,7 +302,7 @@ func releaseUTXOLocks(ctx context.Context, q querier, txids [][]byte, floor int3
 		his = append(his, Pack(txid, ^uint32(0)))
 	}
 
-	if _, err := q.Exec(ctx, setLockedMinedSQL, txids, false, FlagLocked, floor); err != nil {
+	if _, err := q.Exec(ctx, inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, false, FlagLocked); err != nil {
 		return errors.NewStorageError("[utxoset][SetMinedMulti] release containment lock", err)
 	}
 
@@ -946,7 +947,7 @@ func (s *Store) unMine(ctx context.Context, txids [][]byte, info utxo.MinedBlock
 	reached := make(map[chainhash.Hash]struct{}, len(txids))
 
 	for _, g := range leafGroups(txids) {
-		marked, err := queryTxids(ctx, dbTx, setMarkerSQL, g.leaf, g.txids, height)
+		marked, err := queryTxids(ctx, dbTx, inline(setMarkerSQL, lit{1, int64(g.leaf)}), g.txids, height)
 		if err != nil {
 			return errors.NewStorageError("[utxoset][SetMinedMulti] set marker", err)
 		}
@@ -1177,7 +1178,7 @@ func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, l
 		query = minedIDsByTxidLaneSQL
 	}
 
-	rows, err := s.pool.Query(ctx, query, txids, floor)
+	rows, err := s.pool.Query(ctx, inline(query, lit{2, int64(floor)}), txids)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] read back block ids", err)
 	}

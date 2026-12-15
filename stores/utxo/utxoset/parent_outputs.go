@@ -25,11 +25,11 @@ import (
 const parentCoinSQL = `
 SELECT k.ref, u.satoshis, u.script
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, ref)
-  JOIN utxo u ON u.leaf = k.leaf AND u.ukey = k.ukey AND u.txid = k.txid
+  JOIN utxo u ON u.leaf = k.leaf AND u.ukey >= k.ukey AND u.ukey <= k.ukey AND u.txid = k.txid
 UNION ALL
 SELECT k.ref, j.satoshis, j.script
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, ref)
-  JOIN spend_journal j ON j.ukey = k.ukey AND j.txid = k.txid`
+  JOIN spend_journal j ON j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid`
 
 // ParentOutputsForValidation implements utxo.Store.
 //

@@ -848,6 +848,7 @@ func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
 
 		errs := make([]error, 2)
 		positions := []uint64{pod3, pod9}
+		children := []*bt.Tx{child.Clone(), child.Clone()}
 
 		var wg sync.WaitGroup
 
@@ -857,7 +858,7 @@ func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
 			go func() {
 				defer wg.Done()
 
-				_, _, errs[pod] = s.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(positions[pod]))
+				_, _, errs[pod] = s.SpendAndCreate(ctx, children[pod], 101, utxo.WithLanePosition(positions[pod]))
 			}()
 		}
 

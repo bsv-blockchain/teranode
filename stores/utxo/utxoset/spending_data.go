@@ -134,8 +134,8 @@ func wantsConflictingChildren(fieldNames []fields.FieldName) bool {
 // Bounded by the journal's retention, like every other spender-identity answer in this store.
 // Beyond it a spent output looks the same as one that never existed.
 func (s *Store) decorateSpendingData(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
-	rows, err := s.pool.Query(ctx, spendingDataSQL,
-		LeafFor(hash[:]), Pack(hash[:], 0), Pack(hash[:], ^uint32(0)), hash[:])
+	rows, err := s.pool.Query(ctx, inline(spendingDataSQL, lit{1, int64(LeafFor(hash[:]))}),
+		Pack(hash[:], 0), Pack(hash[:], ^uint32(0)), hash[:])
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Get] spending data %s", hash.String(), err)
 	}
