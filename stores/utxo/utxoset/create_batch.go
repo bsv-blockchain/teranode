@@ -855,7 +855,7 @@ UTXOs AS (
 SELECT c.k FROM claim c`
 
 // createSeedPlanLaneSQL is createSeedPlanSQL writing each coin's lane_position, the position the
-// seeder gave the transaction that created it ($16, one per transaction, 0 for none). The seeding
+// seeder gave the transaction that created it ($16, one per UTXO, 0 for none). The seeding
 // route writes no identity row, so the coin is where a read finds a seeded transaction's position.
 var createSeedPlanLaneSQL = laneStatement(createSeedPlanSQL,
 	"$13::uuid[], $14::bytea[], $15::bytea[])\n        AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags,\n             ukey, txid, script)",

@@ -24,6 +24,8 @@ import (
 type planNode struct {
 	NodeType     string     `json:"Node Type"`
 	RelationName string     `json:"Relation Name"`
+	Alias        string     `json:"Alias"`
+	ActualLoops  int        `json:"Actual Loops"`
 	Filter       string     `json:"Filter"`
 	JoinFilter   string     `json:"Join Filter"`
 	Plans        []planNode `json:"Plans"`

@@ -165,20 +165,22 @@ one AS (
      ORDER BY t.ukey, t.txid, t.mined_height DESC
 ),
 won AS (
-    SELECT t.ukey, t.txid, c.n, c.mined_height, c.block_id,
-           EXISTS (SELECT 1 FROM tx_ident i
+    -- Carry the repair result with each output so the insert and verdicts share one probe,
+    -- without joining two statement-built sets once for every output.
+    SELECT t.*, c.n, c.mined_height AS repair_height, c.block_id AS repair_block_id,
+           CASE WHEN t.mined_height = 0 THEN EXISTS (SELECT 1 FROM tx_ident i
                     WHERE i.leaf = (get_byte(t.txid, 0) & 7)::smallint
-                      AND i.txid = t.txid) AS has_ident
+                      AND i.txid = t.txid) ELSE false END AS has_ident
       FROM one t
      CROSS JOIN LATERAL (
        SELECT count(*) AS n, min(m.mined_height) AS mined_height, min(m.block_id) AS block_id
          FROM tx_mined m
         WHERE m.txid = t.txid
+          AND t.mined_height = 0
           AND m.mined_height >= $5::int
           AND m.mined_height <  $6::int
        OFFSET 0
      ) AS c
-     WHERE t.mined_height = 0
 ),
 restored AS (
     INSERT INTO utxo (leaf, txid, ukey, satoshis, script, created_height,
@@ -193,21 +195,10 @@ restored AS (
            | $4::smallint,
            t.hash_override,
            CASE WHEN t.mined_height > 0 THEN t.mined_height
-                WHEN w.n = 1 THEN w.mined_height ELSE 0 END,
+                WHEN t.n = 1 THEN t.repair_height ELSE 0 END,
            CASE WHEN t.mined_height > 0 THEN t.block_id
-                WHEN w.n = 1 THEN w.block_id ELSE 0 END
-      FROM one t
-      LEFT JOIN LATERAL (
-       -- won's answer for this row, read again per row rather than joined: a join between two
-       -- sets the statement built is a rescan per row with hash joins off (store.go).
-       SELECT count(*) AS n, min(m.mined_height) AS mined_height, min(m.block_id) AS block_id
-         FROM tx_mined m
-        WHERE m.txid = t.txid
-          AND t.mined_height = 0
-          AND m.mined_height >= $5::int
-          AND m.mined_height <  $6::int
-       OFFSET 0
-     ) AS w ON TRUE
+                WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END
+      FROM won t
      CROSS JOIN LATERAL (
        SELECT count(*) > 0 AS known, coalesce(bool_or((x.flags & $7::smallint) <> 0), false) AS conflicting,
               coalesce(bool_or((x.flags & $9::smallint) <> 0 AND x.h >= $8::int), false) AS locked
@@ -291,11 +282,11 @@ SELECT (SELECT count(*) FROM restored),
        (SELECT count(*) FROM items),
        (SELECT count(*) FROM live_before),
        (SELECT count(*) FROM other_owner),
-       (SELECT count(*) FROM won WHERE n = 1),
-       (SELECT count(*) FROM won WHERE n = 0 AND NOT has_ident),
-       (SELECT count(*) FROM won WHERE n > 1),
+       (SELECT count(*) FROM won WHERE mined_height = 0 AND n = 1),
+       (SELECT count(*) FROM won WHERE mined_height = 0 AND n = 0 AND NOT has_ident),
+       (SELECT count(*) FROM won WHERE mined_height = 0 AND n > 1),
        (SELECT string_agg(encode(txid, 'hex'), ',')
-          FROM (SELECT DISTINCT txid FROM won WHERE (n = 0 AND NOT has_ident) OR n > 1 LIMIT 10) AS bad)`
+          FROM (SELECT DISTINCT txid FROM won WHERE mined_height = 0 AND ((n = 0 AND NOT has_ident) OR n > 1) LIMIT 10) AS bad)`
 
 // Unspend restores previously spent UTXOs from the spend journal.
 //
@@ -399,7 +390,7 @@ func (s *Store) unspendOnce(ctx context.Context, req unspendRequest) (unspendRes
 var unspendLaneSQL = laneStatement(unspendSQL,
 	"j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id\n),", "j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id, j.lane_position\n),",
 	"spendable_from, flags, hash_override, mined_height, block_id)\n    SELECT (get_byte", "spendable_from, flags, hash_override, mined_height, block_id, lane_position)\n    SELECT (get_byte",
-	"WHEN w.n = 1 THEN w.block_id ELSE 0 END\n      FROM one t", "WHEN w.n = 1 THEN w.block_id ELSE 0 END,\n           t.lane_position\n      FROM one t",
+	"WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END\n      FROM won t", "WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END,\n           t.lane_position\n      FROM won t",
 )
 
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
