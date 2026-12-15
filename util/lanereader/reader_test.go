@@ -2865,6 +2865,9 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			require.Equal(t, "not_loaded", reason)
 
 			if tc.refuses {
+				taken, judged := r.JudgeTakenWait(t.Context(), r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+				require.Equal(t, []bool{false, false}, []bool{taken, judged}, "a caller that waits still cannot judge a row the store refuses")
+
 				mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
 				require.Equal(t, []any{false, "not_loaded"}, []any{mined, reason}, "a caller that waits still cannot judge a row the store refuses")
 
@@ -2884,7 +2887,13 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			require.Greater(t, p.over.Stats().Dropped, first)
 			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
 
+			taken, judged := JudgeTaken(r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+			require.Equal(t, []bool{false, false}, []bool{taken, judged}, "the spilled row is not read yet")
+
 			time.AfterFunc(10*time.Millisecond, func() { close(release) })
+
+			taken, judged = r.JudgeTakenWait(t.Context(), r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+			require.Equal(t, []bool{true, true}, []bool{taken, judged}, "a caller that waits is judged once the read lands")
 
 			mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
 			require.Equal(t, []any{true, ""}, []any{mined, reason}, "a caller that waits gets the answer once the read lands")

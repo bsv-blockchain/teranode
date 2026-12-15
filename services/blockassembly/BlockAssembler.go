@@ -5900,12 +5900,14 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 
 	// At utxostore_laneMigration lanes no mined write fills block IDs or clears unmined_since, so a
 	// transaction's own mined state comes from the lane rows of the best chain. One the index cannot
-	// judge fails the check: validating it could count a mined transaction's pruned parent as invalid.
+	// judge, after waiting for any spilled row it needs, fails the check: validating it could count a
+	// mined transaction's pruned parent as invalid.
 	var laneSnap *lane.IndexSnapshot
 	var laneView *lane.ChainView
+	laneReader := lanereader.Current()
 	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
-		laneSnap = lanereader.Current().Snapshot()
+		laneSnap = laneReader.Snapshot()
 		if laneSnap != nil {
 			laneView, _ = laneSnap.ViewFrom(*bestBlockHeader.Hash())
 		}
@@ -5941,7 +5943,7 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 				continue
 			}
 			if atLanes {
-				taken, judged := lanereader.JudgeTaken(laneSnap, laneView, tx.LanePosition)
+				taken, judged := laneReader.JudgeTakenWait(ctx, laneSnap, laneView, tx.LanePosition)
 				if !judged {
 					return 0, errors.NewProcessingError("[CheckInputValidation] lane index cannot determine whether transaction %s is mined", tx.Hash.String())
 				}
