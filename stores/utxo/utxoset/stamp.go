@@ -48,26 +48,26 @@ import (
 // and 3x heavier on reads; which wins on the mainnet box depends on whether the identity key and
 // the UTXO index fit its buffer pool, and that is unmeasured, so the slab driver ships first.
 
-// StampDepthFor is the depth, in blocks, at which a partition may be stamped: twice the coinbase
-// maturity, rounded up to a whole partition. Maturity is the depth past which the node already
+// StampDepthFor is the depth, in blocks, at which a partition may be stamped at the reference
+// retention of 288: twice the coinbase maturity, rounded up to a whole partition. Maturity is the depth past which the node already
 // refuses a chain switch, so twice it is room for an operator invalidation or a block on an
 // uncapped path to reach deeper than maturity and be admitted, and a whole partition because the
 // stamp works one partition at a time. On every network with a maturity of 100 that is 288.
 func StampDepthFor(coinbaseMaturity uint32) uint32 {
 	depth := 2 * coinbaseMaturity
 
-	return (depth + TxMinedPartitionBlocks - 1) / TxMinedPartitionBlocks * TxMinedPartitionBlocks
+	return roundUpTo(depth, TxMinedPartitionBlocks)
 }
 
-// stampMarginBlocks is added to the tip at which a partition completes to give stamped_at: one undo
+// stampMargin is added to the tip at which a partition completes to give stamped_at: one undo
 // partition, which is how far above the tip a spend's undo copy can be journalled while the
 // partition is being published. It is defined as the undo width so the two change together.
-const stampMarginBlocks = SpendJournalPartitionBlocks
+func (s *Store) stampMargin() uint32 { return s.widths.SpendJournal }
 
 // undoMaxLife is the longest an undo copy can live with an on-time pruner: retention plus one
 // partition width. A partition drops no earlier than stamped_at plus this.
 func (s *Store) undoMaxLife() uint32 {
-	return s.journalRetention + SpendJournalPartitionBlocks
+	return s.journalRetention + s.widths.SpendJournal
 }
 
 // The fixed advisory-lock keys, all in the two-integer form. The store's per-transaction
@@ -125,14 +125,16 @@ const floorsSQL = `SELECT floor, stamp_fence, stamp_complete_floor FROM tx_mined
 func (s *Store) StampDepth() uint32 { return s.stampDepth }
 
 // WindowBlocks is the tx_mined partition width.
-func (s *Store) WindowBlocks() uint32 { return TxMinedPartitionBlocks }
+func (s *Store) WindowBlocks() uint32 { return s.widths.TxMined }
 
 // Floors is one read of the tx_mined_floor row, as heights.
 func (s *Store) Floors(ctx context.Context) (pruner.StampFloors, error) {
-	return readFloors(ctx, s.pool)
+	return readFloors(ctx, s.pool, s.widths.TxMined)
 }
 
-func readFloors(ctx context.Context, q querier) (pruner.StampFloors, error) {
+// readFloors reads the floors, turning the dropped partition number into a height with width, the
+// database's tx_mined width.
+func readFloors(ctx context.Context, q querier, width uint32) (pruner.StampFloors, error) {
 	var floor, fence, complete int32
 
 	if err := q.QueryRow(ctx, floorsSQL).Scan(&floor, &fence, &complete); err != nil {
@@ -140,9 +142,9 @@ func readFloors(ctx context.Context, q querier) (pruner.StampFloors, error) {
 	}
 
 	return pruner.StampFloors{
-		DroppedFloor:       uint32(floor) * TxMinedPartitionBlocks, //nolint:gosec // a partition number is never negative
-		StampFence:         uint32(fence),                          //nolint:gosec // a height is never negative
-		StampCompleteFloor: uint32(complete),                       //nolint:gosec // a height is never negative
+		DroppedFloor:       uint32(floor) * width, //nolint:gosec // a partition number is never negative
+		StampFence:         uint32(fence),         //nolint:gosec // a height is never negative
+		StampCompleteFloor: uint32(complete),      //nolint:gosec // a height is never negative
 	}, nil
 }
 
@@ -214,12 +216,12 @@ func (s *Store) checkCompletionRecords(ctx context.Context) (pruner.StampFloors,
 			continue
 		}
 
-		hi := (w.window + 1) * TxMinedPartitionBlocks
+		hi := (w.window + 1) * s.widths.TxMined
 		if hi > floors.StampCompleteFloor {
 			continue
 		}
 
-		if _, ok := records[w.window*TxMinedPartitionBlocks]; !ok {
+		if _, ok := records[w.window*s.widths.TxMined]; !ok {
 			stampCompletionMissing.Inc()
 			s.logger.Errorf("[utxoset][stamp] partition %s is below the stamp-complete floor %d and has no completion record; it can never drop", w.name, floors.StampCompleteFloor)
 		}
@@ -315,12 +317,12 @@ type loser struct {
 func (d *stampDrain) BeginWindow(ctx context.Context, wLo uint32, anc *chainancestry.Ancestry) (pruner.StampWindowState, error) {
 	s := d.store
 
-	if wLo%TxMinedPartitionBlocks != 0 {
+	if wLo%s.widths.TxMined != 0 {
 		return 0, errors.NewProcessingError("[utxoset][stamp] %d is not a partition start", wLo)
 	}
 
-	wEnd := wLo + TxMinedPartitionBlocks - 1
-	wHi := wLo + TxMinedPartitionBlocks
+	wEnd := wLo + s.widths.TxMined - 1
+	wHi := wLo + s.widths.TxMined
 
 	floors, err := s.Floors(ctx)
 	if err != nil {
@@ -354,14 +356,14 @@ func (d *stampDrain) BeginWindow(ctx context.Context, wLo uint32, anc *chainance
 	// what a seed leaves, since a seed writes no containment rows, so those partitions are skipped
 	// quietly. A missing partition above an existing one is counted and logged, because it can
 	// also be a partition dropped by mistake.
-	state, err := s.txMinedWindowState(ctx, wLo/TxMinedPartitionBlocks)
+	state, err := s.txMinedWindowState(ctx, wLo/s.widths.TxMined)
 	if err != nil {
 		return 0, err
 	}
 
 	switch {
 	case state == nil:
-		leading, err := s.belowLowestTxMinedWindow(ctx, wLo/TxMinedPartitionBlocks)
+		leading, err := s.belowLowestTxMinedWindow(ctx, wLo/s.widths.TxMined)
 		if err != nil {
 			return 0, err
 		}
@@ -759,7 +761,7 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 		return pruner.StampPageResult{}, errors.NewProcessingError("[utxoset][stamp] page %d out of range", page)
 	}
 
-	wHi := wLo + TxMinedPartitionBlocks
+	wHi := wLo + s.widths.TxMined
 	lo, hi, leaf := slabBounds(page)
 	heights, ids := anc.Pairs(wLo, wHi-1)
 
@@ -886,7 +888,7 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 		}
 	}
 
-	floors, err := readFloors(ctx, dbTx)
+	floors, err := readFloors(ctx, dbTx, s.widths.TxMined)
 	if err != nil {
 		return 0, err
 	}
@@ -924,7 +926,7 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 // and the completion floor in one transaction, or neither.
 func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chainancestry.Ancestry, liveTip uint32) error {
 	s := d.store
-	wHi := wLo + TxMinedPartitionBlocks
+	wHi := wLo + s.widths.TxMined
 
 	if err := s.auditWindow(ctx, wLo, wHi, anc); err != nil {
 		return err
@@ -945,7 +947,7 @@ func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chaina
 		tip = h
 	}
 
-	stampedAt := tip + stampMarginBlocks
+	stampedAt := tip + s.stampMargin()
 
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {

@@ -60,7 +60,8 @@ UPDATE utxo u SET mined_height = hit.h, block_id = hit.b
   FROM hit
  WHERE u.leaf = hit.leaf AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid`
 
-// TxMinedPartitionBlocks is the width of one tx_mined partition.
+// TxMinedPartitionBlocks is the width of one tx_mined partition at the reference retention of 288; a
+// database's own width scales with the retention it was created at (see PartitionWidths).
 //
 // 288, not the journal's 48. A lookup by transaction id with no height probes every live
 // partition, and six probes at 288 cost about 50 microseconds against 31 at 48 costing 260.
@@ -77,7 +78,7 @@ const TxMinedPartitionBlocks = 288
 // Recreating the partition would claim every transaction in that block afresh and double every
 // UTXO that is still live. Failing loudly here is the guard.
 func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error {
-	window := height / TxMinedPartitionBlocks
+	window := height / s.widths.TxMined
 
 	if s.minedWindow.Load() == window+1 {
 		return nil
@@ -119,8 +120,8 @@ func (s *Store) ensureTxMinedWindowAhead(ctx context.Context, window uint32) err
 }
 
 func (s *Store) ensureTxMinedWindow(ctx context.Context, window uint32, checkFloor bool) error {
-	lo := window * TxMinedPartitionBlocks
-	hi := lo + TxMinedPartitionBlocks
+	lo := window * s.widths.TxMined
+	hi := lo + s.widths.TxMined
 
 	// Built standalone and attached, so the block path never takes the parent's strongest
 	// lock at a partition boundary. See ensureAttachedPartition for the measurement behind it.
@@ -307,7 +308,7 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 	dropped := 0
 
 	for _, w := range windows {
-		wLo := w.window * TxMinedPartitionBlocks
+		wLo := w.window * s.widths.TxMined
 
 		if w.attached && !w.detachPending {
 			stampedAt, ok := records[wLo]
@@ -453,7 +454,7 @@ func (s *Store) oldestUndoPartitionStart(ctx context.Context) (undoPartitionFloo
 			continue
 		}
 
-		start := l.leaf * SpendJournalPartitionBlocks
+		start := l.leaf * s.widths.SpendJournal
 		if !out.attached || start < out.start {
 			out = undoPartitionFloor{attached: true, start: start}
 		}

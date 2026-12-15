@@ -31,7 +31,7 @@ func drainAll(t *testing.T, s *Store, ctx context.Context, anc *chainancestry.An
 
 	completed := 0
 
-	for wLo := floors.StampCompleteFloor; ; wLo += TxMinedPartitionBlocks {
+	for wLo := floors.StampCompleteFloor; ; wLo += s.widths.TxMined {
 		state, err := drain.BeginWindow(ctx, wLo, anc)
 		require.NoError(t, err)
 
@@ -61,7 +61,7 @@ func drainAll(t *testing.T, s *Store, ctx context.Context, anc *chainancestry.An
 func stampThrough(t *testing.T, s *Store, ctx context.Context, through uint32, ids map[uint32]uint32) uint32 {
 	t.Helper()
 
-	tip := (through+1)*TxMinedPartitionBlocks - 1 + s.stampDepth
+	tip := (through+1)*s.widths.TxMined - 1 + s.stampDepth
 	require.NoError(t, s.SetBlockHeight(tip))
 
 	floors, err := s.Floors(ctx)
@@ -98,7 +98,7 @@ func retireWindows(t *testing.T, s *Store, ctx context.Context, through uint32, 
 func dropStamped(t *testing.T, s *Store, ctx context.Context, tip uint32) int {
 	t.Helper()
 
-	dropAt := tip + stampMarginBlocks + s.undoMaxLife()
+	dropAt := tip + s.stampMargin() + s.undoMaxLife()
 	require.NoError(t, s.SetBlockHeight(dropAt))
 
 	if dropAt > s.journalRetention {
@@ -149,8 +149,9 @@ func TestStampDepthIsDerivedFromCoinbaseMaturity(t *testing.T) {
 	require.Equal(t, uint32(288), s.stampDepth, "mainnet's maturity of 100")
 
 	require.Equal(t, uint32(576), s.undoMaxLife(), "retention plus one undo partition")
-	require.Equal(t, uint32(SpendJournalPartitionBlocks), uint32(stampMarginBlocks), "the margin is one undo partition")
-	require.Greater(t, uint32(claimReach), uint32(MaxSpendJournalRetentionBlocks+SpendJournalPartitionBlocks),
+	require.Equal(t, uint32(SpendJournalPartitionBlocks), s.stampMargin(), "the margin is one undo partition")
+	require.Equal(t, uint32(referenceClaimReach), s.claimReach, "the default retention keeps the 2,016-block reach")
+	require.Greater(t, s.claimReach, uint32(MaxSpendJournalRetentionBlocks+SpendJournalPartitionBlocks),
 		"the create claim reaches past every undo copy even at the largest retention the setting allows")
 }
 
@@ -354,7 +355,7 @@ func TestStampBelowTheCheckpointHasNoWorkAndStillCompletes(t *testing.T) {
 	_, ok = stampedAtOf(t, s, ctx, 288)
 	require.False(t, ok, "partition 1 was not deep enough at tip %d", tip)
 
-	dropAt := tip + stampMarginBlocks + s.undoMaxLife()
+	dropAt := tip + s.stampMargin() + s.undoMaxLife()
 	require.NoError(t, s.SetBlockHeight(dropAt))
 
 	dropped, err := s.dropStampedTxMinedWindows(ctx, dropAt)

@@ -40,7 +40,7 @@ func TestSchemaAssertionRefusesADatabaseFromThePreviousShape(t *testing.T) {
 	// And the assertion is part of CreateSchema rather than beside it, so no caller can
 	// install the schema and skip the check. Before this, the whole of CreateSchema was a
 	// no-op against this database and it returned success.
-	require.Error(t, CreateSchema(ctx, s.pool),
+	require.Error(t, CreateSchema(ctx, s.pool, s.widths),
 		"CreateSchema refuses the database it cannot repair")
 }
 
@@ -92,7 +92,7 @@ func TestSchemaAssertionRefusesAJournalWithoutTheSpendingInput(t *testing.T) {
 		_, err := s.pool.Exec(ctx, `ALTER TABLE spend_journal DROP COLUMN spending_vin`)
 		require.NoError(t, err)
 
-		err = CreateSchema(ctx, s.pool)
+		err = CreateSchema(ctx, s.pool, s.widths)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errors.ErrConfiguration))
 		require.Contains(t, err.Error(), "predates spend_journal.spending_vin")
@@ -112,7 +112,7 @@ func TestSchemaAssertionRefusesAJournalWithoutTheSpendingInput(t *testing.T) {
 		_, err = s.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE %s DROP COLUMN spending_vin`, leaf))
 		require.NoError(t, err)
 
-		err = CreateSchema(ctx, s.pool)
+		err = CreateSchema(ctx, s.pool, s.widths)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errors.ErrConfiguration))
 		require.Contains(t, err.Error(), leaf)
@@ -148,7 +148,7 @@ func TestSchemaAssertionRefusesADatabaseThatStillHasTheDeletedColumns(t *testing
 			require.Contains(t, err.Error(), tc.table+"."+tc.column+" is still present")
 			require.Contains(t, err.Error(), "fresh database")
 
-			require.Error(t, CreateSchema(ctx, s.pool), "CreateSchema refuses the database it cannot repair")
+			require.Error(t, CreateSchema(ctx, s.pool, s.widths), "CreateSchema refuses the database it cannot repair")
 
 			_, err = s.pool.Exec(ctx, `ALTER TABLE `+tc.table+` DROP COLUMN `+tc.column)
 			require.NoError(t, err)

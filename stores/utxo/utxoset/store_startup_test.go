@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,5 +41,42 @@ func TestStoreRefusesToStartWithThePrunerSkippingCatchup(t *testing.T) {
 
 	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
 	require.NoError(t, err)
+	require.NoError(t, s.Close(ctx))
+}
+
+// Below the reorg depth the node accepts, the store refuses to start, names the setting that lets it,
+// and writes nothing, so the refusal leaves no width record to fix the database's widths. With the
+// setting it starts on widths scaled to the retention.
+func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	ctx := context.Background()
+
+	u, err := url.Parse(testDSN(t))
+	require.NoError(t, err)
+
+	tSettings := settings.NewSettings()
+	tSettings.GlobalBlockHeightRetention = 8
+
+	s, err := New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.Nil(t, s)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrConfiguration), "a configuration refusal, not a storage fault: %v", err)
+	require.Contains(t, err.Error(), "utxostore_allowRetentionBelowReorgDepth")
+
+	pool, err := pgxpool.New(ctx, u.String())
+	require.NoError(t, err)
+
+	var written bool
+
+	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass('utxoset_widths') IS NOT NULL OR to_regclass('tx_mined_floor') IS NOT NULL`).Scan(&written))
+	pool.Close()
+	require.False(t, written, "the refusal wrote nothing")
+
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
+
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+	require.Equal(t, WidthsFor(8), s.widths, "the first start records the widths of its retention")
 	require.NoError(t, s.Close(ctx))
 }
