@@ -43,8 +43,9 @@ import (
 // A start loses the window's top and the list. The first pass's window then reads at most
 // pruner_creatingTxSweepStartLookBack heights below its top. It reaches back that many heights below the
 // window top of the lowest block the pruner was told of since the start, whether or not a pass ran for
-// it; the band's first cycle after the start begins at that reach, so it reads what the window left
-// out first, and anything older by the end of the next cycle.
+// it. When that reach lies above the band's recorded start and below the window, the band's first
+// cycle after the start begins there, so it reads what the window left out first, and anything older
+// by the end of the next cycle; otherwise the first cycle walks up from the start as usual.
 // Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
 // only the unmined pool.
 
@@ -89,7 +90,7 @@ type creatingWindow struct {
 	bandEnd       uint32 // the top of this cycle: the window's lower edge when the cycle began
 	bandFloorRead bool   // the heights below bandStart were read this cycle
 	bandAnchor    uint32 // the lowest window lower edge read while bandStart is 0; the start to record
-	bandResume    uint32 // the first pass's reach: where the band's first cycle in this process begins
+	bandResume    uint32 // the first pass's reach: the first cycle begins there if above bandStart and below the window
 
 	passes uint64 // passes that read listed records, to share an odd cap's last slot
 }
@@ -131,8 +132,8 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 
 		// The first pass reaches back from the lowest block this process was told of, though the
 		// pruner skipped or replaced it, so a record filed while no pass ran is read once. Its window
-		// reads at most lookBack heights below the top; the band starts at the reach and walks the
-		// rest, so a pass after a long catch-up never reads one wide range.
+		// reads at most lookBack heights below the top and the band walks the rest of the reach, so a
+		// pass after a long catch-up never reads one wide range.
 		firstTop := top
 		if low := s.lowestNotified.Load(); low != 0 {
 			firstTop = min(top, saturatingSub(low, blockHeight-top))
@@ -360,8 +361,8 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 	if w.bandNext < start || w.bandNext >= w.bandEnd {
 		w.bandNext, w.bandEnd, w.bandFloorRead = start, below, false
 
-		// The first cycle after a start begins at the first pass's reach, so the heights the capped
-		// first window left out are read first, not at the end of a cycle from a start recorded long ago.
+		// The first cycle after a start begins at the first pass's reach when the capped first window
+		// left heights out above the start, so they are read first, not at the end of a cycle.
 		if w.bandResume > start && w.bandResume < below {
 			w.bandNext = w.bandResume
 		}

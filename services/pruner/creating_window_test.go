@@ -167,11 +167,16 @@ func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T
 		start    uint32
 		late     uint32
 		recorded uint32
+		// firstSlice is where the band's slice on the pass after the first begins; gap is a record
+		// between the recorded start and the reach, read once the first cycle wraps.
+		firstSlice uint32
+		gap        uint32
 	}{
 		{name: "990 replaced in the queue before a pass ran", lookBack: 36, notified: []uint32{990, 995}, want: [2]uint32{962, 998}, start: 952, late: 955},
 		{name: "a long catch-up from 100", lookBack: 36, notified: []uint32{100}, want: [2]uint32{962, 998}, start: 62},
 		{name: "look-back 0", lookBack: 0, want: [2]uint32{962, 998}, start: 962},
-		{name: "900 after a restart with the band start recorded at 500", lookBack: 36, notified: []uint32{900}, want: [2]uint32{962, 998}, start: 500, late: 870, recorded: 500},
+		{name: "900 after a restart with the band start recorded at 500", lookBack: 36, notified: []uint32{900}, want: [2]uint32{962, 998}, start: 500, late: 870, recorded: 500, firstSlice: 862, gap: 600},
+		{name: "an ordinary restart with the band start recorded at 500", lookBack: 36, want: [2]uint32{962, 998}, start: 500, recorded: 500, firstSlice: 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWindowStore(t)
@@ -193,26 +198,52 @@ func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T
 				require.NoError(t, s.blockchainClient.SetState(t.Context(), creatingSweepBandStartKey, []byte{byte(r), byte(r >> 8), byte(r >> 16), byte(r >> 24)}))
 			}
 
-			var late chainhash.Hash
+			var late, gap chainhash.Hash
 			if tc.late != 0 {
 				late = w.file(tc.late, 1)
+			}
+
+			if tc.gap != 0 {
+				gap = w.file(tc.gap, 2)
 			}
 
 			window, taken := pass(t, s, w, 1_000)
 			require.Equal(t, tc.want, window)
 			require.Equal(t, tc.start, s.creatingWin.bandStart, "the band starts at the reach")
 
-			if tc.late == 0 {
-				return
+			var lateAt, gapAt uint32
+			if slices.Contains(taken, late) {
+				lateAt = 1_000
 			}
 
-			found := slices.Contains(taken, late)
-			for height := uint32(1_001); height < 1_020 && !found; height++ {
+			for height := uint32(1_001); height < 1_400; height++ {
+				before := len(w.ranges)
 				_, taken = pass(t, s, w, height)
-				found = slices.Contains(taken, late)
+
+				if height == 1_001 && tc.firstSlice != 0 {
+					require.True(t, slices.ContainsFunc(w.ranges[before:], func(r [2]uint32) bool { return r[0] == tc.firstSlice }), "the first slice reads from %d: %v", tc.firstSlice, w.ranges[before:])
+				}
+
+				if lateAt == 0 && tc.late != 0 && slices.Contains(taken, late) {
+					lateAt = height
+				}
+
+				if gapAt == 0 && tc.gap != 0 && slices.Contains(taken, gap) {
+					gapAt = height
+				}
+
+				if (tc.late == 0 || lateAt != 0) && (tc.gap == 0 || gapAt != 0) && height > 1_001 {
+					break
+				}
 			}
 
-			require.True(t, found, "the band reads the heights the window left out")
+			if tc.late != 0 {
+				require.True(t, lateAt != 0 && lateAt < 1_020, "the band reads the heights the window left out first, read at %d", lateAt)
+			}
+
+			if tc.gap != 0 {
+				require.NotZero(t, gapAt, "the band reads the heights between its start and the reach once the first cycle wraps")
+			}
 		})
 	}
 }
