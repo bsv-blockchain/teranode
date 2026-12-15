@@ -10,9 +10,15 @@ package fields
 // ensuring consistency and preventing typos when accessing UTXO data.
 type FieldName string
 
+// MaxBoundedTxBytes limits one serialized funding body read for an outpoint status check.
+const MaxBoundedTxBytes = 1 << 20
+
 const (
 	// Tx represents the full serialized transaction data
 	Tx FieldName = "tx"
+	// BoundedTx qualifies Tx for funding reads. Stores may omit the body and
+	// return metadata alone when the stored payload exceeds MaxBoundedTxBytes.
+	BoundedTx FieldName = "boundedTx"
 	// TxID represents the transaction ID
 	TxID FieldName = "txID"
 	// Inputs represents the transaction inputs data

@@ -67,6 +67,10 @@ type Data struct {
 	// of the serialized form. It sits in the same padding as Finalizing.
 	MarkOwed bool `json:"markOwed,omitempty"`
 
+	// BodyReadLimited distinguishes a bounded read that skipped the stored
+	// payload from an aged-out body. Transient, in the padding before LockTime.
+	BodyReadLimited bool `json:"-"`
+
 	// LockTime is the block height or timestamp until which this transaction is locked.
 	// This can differ from the transaction's own locktime, especially for coinbase transactions.
 	LockTime uint32 `json:"lockTime"`

@@ -185,6 +185,24 @@ func TestCreateDirectAndDuplicate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, tx.TxID(), got.Tx.TxID())
 	require.Equal(t, uint32(100), got.UnminedSince)
+
+	bounded, err := store.Get(t.Context(), tx.TxIDChainHash(), fields.Tx, fields.BoundedTx)
+	require.NoError(t, err)
+	require.Equal(t, tx.TxID(), bounded.Tx.TxID())
+
+	// The parent script is outside the txid but inside the stored payload.
+	large := newExtendedTx(t, 1, 11_000)
+	large.Inputs[0].PreviousTxScript = bscript.NewFromBytes(make([]byte, fields.MaxBoundedTxBytes))
+	mustCreate(t, store, large, 101)
+	bounded, err = store.Get(t.Context(), large.TxIDChainHash(), fields.Tx, fields.BoundedTx)
+	require.NoError(t, err)
+	require.Nil(t, bounded.Tx)
+	require.True(t, bounded.BodyReadLimited)
+	require.Equal(t, uint32(101), bounded.UnminedSince)
+	full, err := store.Get(t.Context(), large.TxIDChainHash(), fields.Tx)
+	require.NoError(t, err)
+	require.Equal(t, large.TxID(), full.Tx.TxID())
+	require.Len(t, *full.Tx.Inputs[0].PreviousTxScript, fields.MaxBoundedTxBytes)
 }
 
 // TestMultiPageLifecycle exercises the overflow-page paths end to end: create writes page

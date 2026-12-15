@@ -36,17 +36,19 @@ func TestSendGetBatchDecoratesEachFieldSetSeparately(t *testing.T) {
 
 	inpointsOnly := newItem(fields.TxInpoints)
 	txOnly := newItem(fields.Tx)
+	bounded := newItem(fields.Tx, fields.BoundedTx)
 	// The same field set as inpointsOnly written differently, so it has to land
 	// in the same group.
 	inpointsAgain := newItem(fields.TxInpoints, fields.TxInpoints)
 
-	store.sendGetBatch([]*batchGetItem{inpointsOnly, txOnly, inpointsAgain})
+	store.sendGetBatch([]*batchGetItem{inpointsOnly, txOnly, bounded, inpointsAgain})
 
 	inpointsResult := <-inpointsOnly.done
 	txResult := <-txOnly.done
+	boundedResult := <-bounded.done
 	inpointsAgainResult := <-inpointsAgain.done
 
-	for _, r := range []batchGetItemData{inpointsResult, txResult, inpointsAgainResult} {
+	for _, r := range []batchGetItemData{inpointsResult, txResult, boundedResult, inpointsAgainResult} {
 		require.NoError(t, r.Err)
 		require.NotNil(t, r.Data)
 	}
@@ -61,6 +63,10 @@ func TestSendGetBatchDecoratesEachFieldSetSeparately(t *testing.T) {
 	require.NotNil(t, txResult.Data.Tx)
 	require.Equal(t, tx.ExtendedBytes(), txResult.Data.Tx.ExtendedBytes())
 	require.Empty(t, txResult.Data.TxInpoints.ParentTxHashes, "a batch-mate's fields.TxInpoints must not widen a fields.Tx Get")
+
+	require.NotNil(t, boundedResult.Data.Tx)
+	require.Equal(t, tx.Bytes(), boundedResult.Data.Tx.Bytes())
+	require.False(t, boundedResult.Data.Tx.IsExtended(), "a full read must not widen a bounded read in the same batch")
 
 	require.NotSame(t, inpointsResult.Data, txResult.Data)
 }
