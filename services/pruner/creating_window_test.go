@@ -166,10 +166,12 @@ func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T
 		want     [2]uint32
 		start    uint32
 		late     uint32
+		recorded uint32
 	}{
 		{name: "990 replaced in the queue before a pass ran", lookBack: 36, notified: []uint32{990, 995}, want: [2]uint32{962, 998}, start: 952, late: 955},
 		{name: "a long catch-up from 100", lookBack: 36, notified: []uint32{100}, want: [2]uint32{962, 998}, start: 62},
 		{name: "look-back 0", lookBack: 0, want: [2]uint32{962, 998}, start: 962},
+		{name: "900 after a restart with the band start recorded at 500", lookBack: 36, notified: []uint32{900}, want: [2]uint32{962, 998}, start: 500, late: 870, recorded: 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWindowStore(t)
@@ -183,6 +185,12 @@ func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T
 
 			if len(tc.notified) > 0 {
 				require.Equal(t, tc.notified[len(tc.notified)-1], (<-s.pruneNotify).blockHeight, "precondition: the queue kept the latest")
+			}
+
+			if tc.recorded != 0 {
+				s.blockchainClient = newFloorChain(t, 0).client
+				r := tc.recorded
+				require.NoError(t, s.blockchainClient.SetState(t.Context(), creatingSweepBandStartKey, []byte{byte(r), byte(r >> 8), byte(r >> 16), byte(r >> 24)}))
 			}
 
 			var late chainhash.Hash

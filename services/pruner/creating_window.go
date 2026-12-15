@@ -43,7 +43,8 @@ import (
 // A start loses the window's top and the list. The first pass's window then reads at most
 // pruner_creatingTxSweepStartLookBack heights below its top. It reaches back that many heights below the
 // window top of the lowest block the pruner was told of since the start, whether or not a pass ran for
-// it; the band reads what the window leaves out of that reach, and anything older, within one cycle.
+// it; the band's first cycle after the start begins at that reach, so it reads what the window left
+// out first, and anything older within one cycle.
 // Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
 // only the unmined pool.
 
@@ -88,6 +89,7 @@ type creatingWindow struct {
 	bandEnd       uint32 // the top of this cycle: the window's lower edge when the cycle began
 	bandFloorRead bool   // the heights below bandStart were read this cycle
 	bandAnchor    uint32 // the lowest window lower edge read while bandStart is 0; the start to record
+	bandResume    uint32 // the first pass's reach: where the band's first cycle in this process begins
 
 	passes uint64 // passes that read listed records, to share an odd cap's last slot
 }
@@ -138,6 +140,7 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 
 		reach = max(saturatingSub(firstTop, lookBack), 1)
 		from = max(reach, saturatingSub(top, lookBack))
+		w.bandResume = reach
 	}
 
 	if fork, reorged := s.creatingReorgFork(ctx, blockHeight); reorged && fork < from {
@@ -355,6 +358,14 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 	// it ends however fast the window moves; heights the window passed since are in the next cycle.
 	if w.bandNext < start || w.bandNext >= w.bandEnd {
 		w.bandNext, w.bandEnd, w.bandFloorRead = start, below, false
+
+		// The first cycle after a start begins at the first pass's reach, so the heights the capped
+		// first window left out are read first, not at the end of a cycle from a start recorded long ago.
+		if w.bandResume > start && w.bandResume < below {
+			w.bandNext = w.bandResume
+		}
+
+		w.bandResume = 0
 	}
 
 	if !w.bandFloorRead {
