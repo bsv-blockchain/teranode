@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
@@ -50,7 +51,14 @@ type capPositionStore struct {
 	mined       map[chainhash.Hash]bool
 	conflicting map[chainhash.Hash]bool
 	gone        map[chainhash.Hash]bool
-	lockFail    error
+	// cleared is conflicting with its unmined mark cleared too
+	cleared  map[chainhash.Hash]bool
+	lockFail error
+	// decorateFail, decorateItemFail and decorateHang act on a BatchDecorate that reads decorateTarget
+	decorateTarget   chainhash.Hash
+	decorateFail     error
+	decorateItemFail error
+	decorateHang     bool
 	// lockHang holds LockUnmined until the call's context ends, and so does lockHangOver for a call of
 	// more hashes than it, while set
 	lockHang     bool
@@ -82,6 +90,10 @@ func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.H
 			if _, err := s.Store.(*utxosql.Store).RawDB().ExecContext(ctx, "UPDATE transactions SET conflicting = ? WHERE hash = ?", true, hash[:]); err != nil {
 				return nil, nil, err
 			}
+		case s.cleared[hash]:
+			if _, err := s.Store.(*utxosql.Store).RawDB().ExecContext(ctx, "UPDATE transactions SET conflicting = ?, unmined_since = NULL WHERE hash = ?", true, hash[:]); err != nil {
+				return nil, nil, err
+			}
 		case s.gone[hash]:
 			if err := s.Store.Delete(ctx, &hash); err != nil {
 				return nil, nil, err
@@ -96,6 +108,49 @@ func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.H
 	}
 
 	return unmined, nil, nil
+}
+
+// BatchDecorate fails, or hangs until its context ends (else for 2s, then reads), as set, on a read
+// that asks for decorateTarget; decorateFail also hands back a record that looks mined, as a failed
+// call's partial results may.
+func (s *capPositionStore) BatchDecorate(ctx context.Context, unresolved []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	targeted := false
+
+	for _, u := range unresolved {
+		if u.Hash == s.decorateTarget {
+			targeted = true
+		}
+	}
+
+	if targeted && s.decorateHang {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	if targeted && s.decorateFail != nil {
+		for _, u := range unresolved {
+			u.Data = &meta.Data{}
+		}
+
+		return s.decorateFail
+	}
+
+	if err := s.Store.BatchDecorate(ctx, unresolved, fieldNames...); err != nil {
+		return err
+	}
+
+	if targeted && s.decorateItemFail != nil {
+		for _, u := range unresolved {
+			if u.Hash == s.decorateTarget {
+				u.Err = s.decorateItemFail
+			}
+		}
+	}
+
+	return nil
 }
 
 func (s *capPositionStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
@@ -276,17 +331,20 @@ func TestRunningCapReloadLock(t *testing.T) {
 	// The store's lock also skips a record conflicting or deleted since the read; that is no mine, so its
 	// child stays out and is locked.
 	for _, diskSort := range []bool{false, true} {
-		for _, how := range []string{"conflicting", "deleted"} {
+		for _, how := range []string{"conflicting", "deleted", "conflicting with its unmined mark cleared"} {
 			t.Run(fmt.Sprintf("a record the lock skips as %s keeps its child out, disk sort %t", how, diskSort), func(t *testing.T) {
 				ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
 				child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
 
-				if how == "conflicting" {
+				switch how {
+				case "conflicting":
 					utxoStore.conflicting = map[chainhash.Hash]bool{stuck: true}
-				} else {
+				case "deleted":
 					utxoStore.gone = map[chainhash.Hash]bool{stuck: true}
+				default:
+					utxoStore.cleared = map[chainhash.Hash]bool{stuck: true}
 				}
 
 				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
@@ -297,6 +355,37 @@ func TestRunningCapReloadLock(t *testing.T) {
 				require.InDelta(t, 2, capDroppedSet(t), 0, "both are kept as dropped")
 			})
 		}
+	}
+
+	// The second read of a record the lock skipped fails the load when it fails, when one record's read
+	// fails, or when it outlives its deadline; nothing it did not read is taken as mined.
+	for _, failure := range []string{"the read fails", "one record's read fails", "the read outlives its deadline"} {
+		t.Run(failure, func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+
+			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+			child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
+
+			utxoStore.conflicting = map[chainhash.Hash]bool{stuck: true}
+			utxoStore.decorateTarget = stuck
+
+			switch failure {
+			case "the read fails":
+				utxoStore.decorateFail = errors.NewStorageError("read refused")
+			case "one record's read fails":
+				utxoStore.decorateItemFail = errors.NewStorageError("record unreadable")
+			default:
+				old := reloadCapLockTimeout
+				reloadCapLockTimeout = 50 * time.Millisecond
+
+				t.Cleanup(func() { reloadCapLockTimeout = old })
+
+				utxoStore.decorateHang = true
+			}
+
+			require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child))
+		})
 	}
 
 	for _, hang := range []bool{false, true} {

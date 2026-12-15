@@ -331,7 +331,8 @@ func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) erro
 }
 
 // reloadCapLockTimeout bounds each store call of the reload's lock of the records the running cap
-// skips, which runs while the subtree processor is held; on utxoset a row another open transaction
+// skips, and is the context of each call of its second read (reloadSkippedMined). Both run while the
+// subtree processor is held; on utxoset a row another open transaction
 // holds would otherwise hold it until that transaction ends. A call cut short fails the reload, as a
 // refused one does. The lock sends reloadCapLockChunk hashes a call, so a set too large to lock
 // within one deadline makes progress as long as each chunk finishes within its own.
@@ -384,8 +385,10 @@ func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) er
 }
 
 // reloadSkippedMined returns those of hashes whose record is stored, not conflicting and carries no
-// unmined mark: mined on the longest chain. It reads reloadCapLockChunk hashes a call, each bounded by
-// reloadCapLockTimeout; a failed read, or a per-record error other than not found, fails the reload.
+// unmined mark: mined on the longest chain. It reads reloadCapLockChunk hashes a call, each with a
+// context of reloadCapLockTimeout, which the SQL and utxoset stores stop at; Aerospike's BatchDecorate
+// does not read the context and waits up to its batch policy's timeout (aerospike_batchPolicy). A
+// failed read, or a per-record error other than not found, fails the reload.
 func (b *BlockAssembler) reloadSkippedMined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
 	var mined []chainhash.Hash
 
