@@ -295,19 +295,20 @@ type pinnedStatement struct {
 	scanByDesign bool
 }
 
-// notPlannedStatements are the package's statements that build the schema or set the session,
-// with no plan to pin.
+// notPlannedStatements have no keyed plan to pin: DDL, session settings and full-table sweeps.
 var notPlannedStatements = map[string]string{
-	"schemaSQL":       "DDL",
-	"partitionSQL":    "DDL",
-	"txIdentIndexSQL": "DDL",
-	"scanByDesignSQL": "sets the planner switches and reads no table",
+	"expirePreservationsSQL": "full-table expiration sweep",
+	"schemaSQL":              "DDL",
+	"partitionSQL":           "DDL",
+	"txIdentIndexSQL":        "DDL",
+	"scanByDesignSQL":        "sets the planner switches and reads no table",
 }
 
 func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 	parts := struct{ journal, mined string }{journalPart, minedPart}
 
 	return []pinnedStatement{
+		{name: "auditIdentitySQL", sql: inline(auditIdentitySQL, lit{1, pinLeaf}), leaf: true},
 		{name: "auditPairsSQL", sql: auditPairsSQL},
 		{name: "auditSampleSQL", sql: auditSampleSQL},
 		{name: "carriedBodySQL", sql: carriedBodySQL},
@@ -348,7 +349,9 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "forkOnlySQL", sql: inline(forkOnlySQL, lit{2, pinFloor}, lit{3, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "getSpendSQL", sql: inline(getSpendSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "identByTxidLaneSQL", sql: inline(identByTxidLaneSQL, lit{1, pinLeaf}, litBool(3, true)), leaf: true},
+		{name: "identByTxidLaneSQL", sql: inline(identByTxidLaneSQL, lit{1, pinLeaf}, litBool(3, false)), leaf: true},
 		{name: "identByTxidSQL", sql: inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), leaf: true},
+		{name: "identByTxidSQL", sql: inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, false)), leaf: true},
 		{name: "identityHeldSQL", sql: identityHeldSQL},
 		{name: "inconsistentUnminedSQL", sql: inconsistentUnminedSQL},
 		{name: "intentDeleteSQL", sql: intentDeleteSQL},
@@ -368,7 +371,9 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "laneWindowNextSQL", sql: laneWindowNextSQL},
 		{name: "markOnLongestChainSQL", sql: inline(markOnLongestChainSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "minedByTxidLaneSQL", sql: inline(minedByTxidLaneSQL, lit{2, pinFloor}, litBool(3, true)), floor: true},
+		{name: "minedByTxidLaneSQL", sql: inline(minedByTxidLaneSQL, lit{2, pinFloor}, litBool(3, false)), floor: true},
 		{name: "minedByTxidSQL", sql: inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), floor: true},
+		{name: "minedByTxidSQL", sql: inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, false)), floor: true},
 		{name: "minedIDsByTxidLaneSQL", sql: inline(minedIDsByTxidLaneSQL, lit{2, pinFloor}), floor: true},
 		{name: "minedIDsByTxidSQL", sql: inline(minedIDsByTxidSQL, lit{2, pinFloor}), floor: true},
 		{name: "minedPresentSQL", sql: minedPresentSQL},
@@ -397,7 +402,9 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "preserveParentLaneSQL", sql: inline(preserveParentLaneSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "preserveParentSQL", sql: inline(preserveParentSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "preservedByTxidLaneSQL", sql: inline(preservedByTxidLaneSQL, litBool(2, true))},
+		{name: "preservedByTxidLaneSQL", sql: inline(preservedByTxidLaneSQL, litBool(2, false))},
 		{name: "preservedByTxidSQL", sql: inline(preservedByTxidSQL, litBool(2, true))},
+		{name: "preservedByTxidSQL", sql: inline(preservedByTxidSQL, litBool(2, false))},
 		{name: "reassignSQL", sql: inline(reassignSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "recentlyMinedInpointsSQL", sql: recentlyMinedInpointsSQL},
 		{name: "reclaimCarriedBodySQL", sql: reclaimCarriedBodySQL, scanByDesign: true},
@@ -431,7 +438,10 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "spendingDataSQL", sql: inline(spendingDataSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "spendsMadeBySQL", sql: spendsMadeBySQL},
 		{name: "spentParentFactsLaneSQL", sql: inline(spentParentFactsLaneSQL, litBool(4, true))},
+		{name: "spentParentFactsLaneSQL", sql: inline(spentParentFactsLaneSQL, litBool(4, false))},
 		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, true))},
+		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, false))},
+		{name: "stampSuspectMarkerSQL", sql: inline(stampSuspectMarkerSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "stampPageSQL", sql: inline(stampPageSQL, lit{3, pinLeaf}, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true, leaf: true},
 		{name: "stampUTXOsSQL", sql: stampUTXOsSQL},
 		{name: "storedParentLanesSQL", sql: storedParentLanesSQL},
@@ -442,7 +452,9 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "stuckFlagVersionsSQL", sql: inline(stuckFlagVersionsSQL, lit{1, pinLeaf}, lit{3, pinFloor}), floor: true, leaf: true},
 		{name: "suspectsInSlabSQL", sql: inline(suspectsInSlabSQL, lit{3, pinLeaf}, lit{4, pinFloor}), floor: true, leaf: true},
 		{name: "tier2LaneSQL", sql: inline(tier2LaneSQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, true)), floor: true, leaf: true},
+		{name: "tier2LaneSQL", sql: inline(tier2LaneSQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, false)), floor: true, leaf: true},
 		{name: "tier2SQL", sql: inline(tier2SQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, true)), floor: true, leaf: true},
+		{name: "tier2SQL", sql: inline(tier2SQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, false)), floor: true, leaf: true},
 		{name: "txBodyWindowSQL", sql: txBodyWindowSQL},
 		{name: "txMinedWindowSQL", sql: txMinedWindowSQL},
 		{name: "unMineSQL", sql: unMineSQL},
@@ -453,11 +465,15 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "unspendLaneSQL", sql: inline(unspendLaneSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
 		{name: "unspendSQL", sql: inline(unspendSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, true))},
+		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, false))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},
+		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, false))},
 		{name: "utxoIndexStatsSQL", sql: utxoIndexStatsSQL},
 		{name: "zeroUndoProbeSQL", sql: zeroUndoProbeSQL},
 	}
 }
+
+var directPlannedTable = regexp.MustCompile(`(?i)\b(?:tx_ident|utxo|spend_journal|tx_mined|tx_body|tx_body_carry|preserved_parent|conflict_children)\b`)
 
 // requireStatementInventory fails on a statement of the package that pinnedStatements does not
 // list, so a new statement is pinned, or listed as scanning by design, before it ships.
@@ -486,6 +502,34 @@ func requireStatementInventory(t *testing.T, stmts []pinnedStatement) {
 
 		parsed, err := parser.ParseFile(fset, f, nil, 0)
 		require.NoError(t, err)
+
+		// Direct SQL literals that touch planned tables bypass the named-statement inventory.
+		// Put them in a named SQL constant, or explicitly account for an intentional scan.
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 2 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Query" && sel.Sel.Name != "QueryRow" && sel.Sel.Name != "Exec") {
+				return true
+			}
+			ast.Inspect(call.Args[1], func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				text, err := strconv.Unquote(lit.Value)
+				require.NoError(t, err)
+				upper := strings.ToUpper(strings.TrimSpace(text))
+				if strings.HasPrefix(upper, "ALTER TABLE ") || strings.HasPrefix(upper, "ANALYZE ") {
+					return true // DDL and maintenance have no reusable query plan.
+				}
+				require.False(t, directPlannedTable.MatchString(text), "%s contains direct SQL against a planned table; name and inventory it: %s", fset.Position(lit.Pos()), text)
+				return true
+			})
+			return true
+		})
 
 		for _, decl := range parsed.Decls {
 			gen, ok := decl.(*ast.GenDecl)
@@ -842,7 +886,8 @@ func TestStorePinsEveryStatementPlan(t *testing.T) {
 func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newTestStore(t)
+	s, ctx := newLaneStore(t)
+	require.NoError(t, s.PrepareLaneSchema(ctx))
 	pinPartitions(t, s, ctx)
 	minedUpper := minedPartitionUppers(t, s, ctx)
 
@@ -850,6 +895,7 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 	txid[0] = byte(pinLeaf)
 
 	txids := [][]byte{txid}
+	_, ids, los, his := liveUTXOArgs(txids)
 
 	pinUpper := int64(pinFloor) + TxMinedPartitionBlocks
 
@@ -860,8 +906,16 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 		leaf  bool
 		upper int64
 	}{
-		{"identByTxidSQL", inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), []any{txids}, true, 0},
-		{"minedByTxidSQL", inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), []any{txids}, false, 0},
+		{"auditIdentitySQL", inline(auditIdentitySQL, lit{1, pinLeaf}), []any{txids}, true, 0},
+		{"stampSuspectMarkerSQL", inline(stampSuspectMarkerSQL, lit{1, pinLeaf}), []any{txids, int32(pinBase)}, true, 0},
+		{"identByTxidSQL body", inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), []any{txids}, true, 0},
+		{"identByTxidSQL no body", inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, false)), []any{txids}, true, 0},
+		{"minedByTxidSQL body", inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), []any{txids}, false, 0},
+		{"minedByTxidSQL no body", inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, false)), []any{txids}, false, 0},
+		{"identByTxidLaneSQL no body", inline(identByTxidLaneSQL, lit{1, pinLeaf}, litBool(3, false)), []any{txids}, true, 0},
+		{"minedByTxidLaneSQL no body", inline(minedByTxidLaneSQL, lit{2, pinFloor}, litBool(3, false)), []any{txids}, false, 0},
+		{"tier2SQL no body", inline(tier2SQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, false)), []any{ids, los, his, FlagLocked}, true, 0},
+		{"tier2LaneSQL no body", inline(tier2LaneSQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, false)), []any{ids, los, his, FlagLocked}, true, 0},
 		{"setLockedIdentSQL", inline(setLockedIdentSQL, lit{1, pinLeaf}), []any{txids, true, FlagLocked}, true, 0},
 		{"releaseMinedLockSQL", inline(releaseMinedLockSQL, lit{3, pinFloor}), []any{txids, FlagLocked}, false, 0},
 		{"findLosersSQL", inline(findLosersSQL, lit{1, pinFloor}, lit{2, pinUpper}), []any{[]int32{}, []int32{}}, false, pinUpper},
@@ -903,7 +957,7 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 				require.Equal(t, strconv.FormatInt(pinLeaf, 10), m[2], "%s locked %s", c.name, rel)
 			}
 
-			if upper, ok := minedUpper[rel]; ok && !c.leaf {
+			if upper, ok := minedUpper[rel]; ok {
 				require.Greater(t, upper, pinFloor, "%s locked %s, below its floor", c.name, rel)
 
 				if c.upper > 0 {

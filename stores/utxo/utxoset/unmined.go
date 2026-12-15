@@ -272,6 +272,8 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 	return nil
 }
 
+const expirePreservationsSQL = `DELETE FROM preserved_parent WHERE preserve_until < $1::int`
+
 // ProcessExpiredPreservations drops the preservations that have run out.
 //
 // A preservation is a promise with a deadline, and this is the only thing that ends it. Left
@@ -292,8 +294,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
 	height := int32(currentHeight) //nolint:gosec // a height fits an int32
 
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM preserved_parent WHERE preserve_until < $1::int`, height)
+	tag, err := s.pool.Exec(ctx, expirePreservationsSQL, height)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][ProcessExpiredPreservations] expire below %d", currentHeight, err)
 	}

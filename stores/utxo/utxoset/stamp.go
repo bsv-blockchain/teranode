@@ -834,6 +834,10 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 	return res, nil
 }
 
+const stampSuspectMarkerSQL = `
+	UPDATE tx_ident i SET off_chain_since = $3::int
+	 WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[]) AND i.off_chain_since IS NULL`
+
 // judgeSuspects is the second case of a transaction with no winner: an identity row that
 // believes itself mined, was first seen before this partition, and has no containment row the
 // chain confirms anywhere. Left alone it leaks for ever, because the stamp never matches it and
@@ -902,10 +906,8 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 		txids = append(txids, judged[i][:])
 	}
 
-	tag, err := dbTx.Exec(ctx, `
-		UPDATE tx_ident i SET off_chain_since = $3::int
-		 WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[]) AND i.off_chain_since IS NULL`,
-		leaf, txids, int32(anc.Hi())) //nolint:gosec // a height fits int32
+	tag, err := dbTx.Exec(ctx, inline(stampSuspectMarkerSQL, lit{1, int64(leaf)}),
+		txids, int32(anc.Hi())) //nolint:gosec // a height fits int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] mark suspects unmined", err)
 	}
@@ -1023,6 +1025,8 @@ SELECT k.txid, u.mined_height, u.block_id
    OFFSET 0
  ) AS u`
 
+const auditIdentitySQL = `SELECT count(*) FROM tx_ident i WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[])`
+
 // auditWindow is the sampled detector for invariant I1, run after the last page and before the
 // completion record. For each sampled winner it checks that no identity row is left and that
 // every live UTXO carries the winner's pair, or (h, 0) with h above zero, which is the
@@ -1100,8 +1104,7 @@ func (s *Store) auditWindow(ctx context.Context, wLo, wHi uint32, anc *chainance
 	// No identity row may be left for a winner.
 	for _, g := range leafGroups(txids) {
 		var n int
-		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_ident i WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[])`,
-			g.leaf, g.txids).Scan(&n); err != nil {
+		if err := s.pool.QueryRow(ctx, inline(auditIdentitySQL, lit{1, int64(g.leaf)}), g.txids).Scan(&n); err != nil {
 			return errors.NewStorageError("[utxoset][stamp] audit identity", err)
 		}
 
