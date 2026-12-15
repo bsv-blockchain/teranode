@@ -13,6 +13,8 @@ import (
 
 const partitionAheadTimeout = 5 * time.Second
 
+const minedDropTimeout = 2 * time.Second
+
 // dropStandalonePartition reports whether this call removed the table. The optional
 // follow-up runs atomically with a successful drop, and still runs if a peer dropped
 // the table first.
@@ -22,6 +24,9 @@ func (s *Store) dropStandalonePartition(ctx context.Context, name, followUp stri
 		_, err := s.pool.Exec(ctx, ddl)
 		return err == nil, ignoreUndefinedTable(err)
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, minedDropTimeout)
+	defer cancel()
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {

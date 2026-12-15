@@ -48,10 +48,9 @@ SELECT c.relispartition,
          ON i.inhrelid = c.oid AND i.inhparent = $1::regclass
  WHERE c.oid = to_regclass($2)`
 
-// createPartitionsAhead keeps one range ahead: while the chain's height is in range N of a
-// height-partitioned table, range N+1 already exists. The tables are the spend journal with its
-// conflict-bookkeeping partitions and tx_mined, in 288-block ranges, and tx_body, in 48-block ranges.
-// It returns how many tables it created or found already there.
+// createPartitionsAhead attempts to prepare range N+1 while height is in range N. It skips a
+// tx_mined range below the durable floor; previously prepared higher ranges can remain after a
+// rewind. It returns the number of tables prepared or safely skipped.
 //
 // Without it the first write at a height in a new range creates the range, on the write path. That
 // write holds its store's mutex for the DDL while every other write into the range waits behind it,
@@ -61,9 +60,7 @@ SELECT c.relispartition,
 // It runs from the prune pass, so the stores do not each do it. A range is created once per
 // process; an attempt that fails is retried on the next pass. The write paths keep
 // their on-demand creation for a jump of more than one range: catch-up, when the pruner service does
-// not run, a fresh start, and a reorg across a boundary. Nothing drops a range above the current
-// one: every drop rule cuts below the height less a retention, and a tx_mined range drops only
-// once the stamp has finished it.
+// not run, a fresh start, and a reorg across a boundary.
 func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, error) {
 	done := 0
 
@@ -158,7 +155,7 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 
 	if spec.minedWindow != nil {
 		var floor uint32
-		if err := tx.QueryRow(ctx, `SELECT floor FROM tx_mined_floor WHERE id = 0 FOR SHARE`).Scan(&floor); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT floor FROM tx_mined_floor WHERE id = 0`).Scan(&floor); err != nil {
 			return errors.NewStorageError("[utxoset] read tx_mined floor", err)
 		}
 		if *spec.minedWindow < floor {

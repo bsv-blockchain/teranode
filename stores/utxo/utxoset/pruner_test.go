@@ -74,6 +74,28 @@ func TestStandalonePartitionDropReportsOnlyRemoval(t *testing.T) {
 	require.False(t, removed)
 }
 
+func TestMinedDropDoesNotWaitIndefinitelyForFloorRow(t *testing.T) {
+	s, ctx := newTestStore(t)
+	const name = "tx_mined_w999998"
+	_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
+	require.NoError(t, err)
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(ctx) }()
+	_, err = holder.Exec(ctx, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.NoError(t, err)
+	bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	_, err = s.dropStandalonePartition(bounded, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.Error(t, err)
+	require.NoError(t, bounded.Err(), "a blocked floor update must not hold the prune pass indefinitely")
+	require.True(t, tableExists(t, s, ctx, name), "the timed-out transaction must roll back its drop")
+	require.NoError(t, holder.Commit(ctx))
+	removed, err := s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.NoError(t, err)
+	require.True(t, removed)
+}
+
 // TestPrunerServiceContract covers what the pruner service must satisfy for the daemon to
 // boot at all, separately from what it reclaims.
 //
