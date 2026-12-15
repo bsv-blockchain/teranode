@@ -114,6 +114,8 @@ type UTXOStatusRecord struct {
 	Vout   uint32 `json:"vout"`
 	Status string `json:"status"`
 	// Reason is set only when Status is "unknown".
+	// A funding_body_unavailable result means a funding read was limited.
+	// It cannot establish that the output is unspent.
 	Reason string `json:"reason,omitempty"`
 	// Satoshis and LockingScriptSha256 are set when the node still holds the
 	// funding transaction body. Absent means "not known", not zero.

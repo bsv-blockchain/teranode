@@ -3628,7 +3628,7 @@
           "$ref": "#/definitions/UTXOStatusFunding"
         },
         "immature": {
-          "description": "Immature is true when the output is not yet spendable: coinbase maturity,\nor a spend-height hold set by the alert system or a reassignment. A coinbase\noutput whose maturity cannot be checked, and a hold that may hide another\nstate, are reported as unknown instead.",
+          "description": "Immature is true when the output is not spendable at the current tip: coinbase maturity,\nor a spend-height hold set by the alert system or a reassignment. A coinbase\noutput whose maturity cannot be checked, and a hold that may hide another\nstate, are reported as unknown instead.",
           "type": "boolean",
           "x-go-name": "Immature"
         },
@@ -3637,7 +3637,7 @@
           "x-go-name": "LockingScriptSha256"
         },
         "reason": {
-          "description": "Reason is set only when Status is \"unknown\".",
+          "description": "Reason is set only when Status is \"unknown\".\nA funding_body_unavailable result means a funding read was limited.\nIt cannot establish that the output is unspent.",
           "type": "string",
           "x-go-name": "Reason"
         },

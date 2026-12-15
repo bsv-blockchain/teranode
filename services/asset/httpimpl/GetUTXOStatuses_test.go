@@ -123,6 +123,11 @@ func statusChainBlock(t *testing.T, height uint32, prev *chainhash.Hash, bits mo
 
 func newStatusChain(t *testing.T) *statusChain {
 	t.Helper()
+	return statusChainWithSubtrees(t, nil)
+}
+
+func statusChainWithSubtrees(t *testing.T, trees map[uint32]*subtree.Subtree) *statusChain {
+	t.Helper()
 
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
@@ -155,6 +160,12 @@ func newStatusChain(t *testing.T) *statusChain {
 		}
 
 		b := statusChainBlock(t, h, prev, *bits, 0)
+		if tree := trees[h]; tree != nil {
+			b.TransactionCount = uint64(len(tree.Nodes))
+			b.Subtrees = []*chainhash.Hash{tree.RootHash()}
+			b.Header.HashMerkleRoot, err = tree.RootHashWithReplaceRootNode(b.CoinbaseTx.TxIDChainHash(), 0, uint64(b.CoinbaseTx.Size()))
+			require.NoError(t, err)
+		}
 
 		id, _, err := store.StoreBlock(ctx, b, "test")
 		require.NoError(t, err, "block at height %d", h)
@@ -1744,6 +1755,101 @@ func TestPaidUTXOStatusAuthFetch(t *testing.T) {
 	repo.AssertNumberOfCalls(t, "GetUtxo", 1+wantPaid)
 	require.EqualValues(t, wantPaid, accepted.Load())
 	require.EqualValues(t, 1, denied.Load())
+	if os.Getenv("TERANODE_AUTHFETCH_SERVICES") != "" {
+		t.Run("mixed", func(t *testing.T) {
+			checkMixedPaidStatus(t, payee, payee.Name, receipts)
+			require.EqualValues(t, wantPaid+1, accepted.Load())
+		})
+	}
+}
+
+// Serve real transaction and BUMP handlers alongside the authenticated batch.
+// The second input spends vout 1, so assuming input zero cannot pass.
+func checkMixedPaidStatus(t *testing.T, payee wallet.Interface, identity string, receipts paidStatusReceipts) {
+	t.Helper()
+	funding := wideTx(t, 4)
+	for _, index := range []int{1, 3} {
+		funding.Outputs[index].LockingScript = bscript.NewFromBytes([]byte{0x51})
+	}
+	spender := bt.NewTx()
+	for _, index := range []uint32{3, 1} {
+		require.NoError(t, spender.From(funding.TxID(), index, "51", funding.Outputs[index].Satoshis))
+	}
+	spender.AddOutput(&bt.Output{Satoshis: 1900, LockingScript: bscript.NewFromBytes([]byte{0x51})})
+
+	const prior = statusChainTip - 1
+	txs := map[uint32]*bt.Tx{prior: funding, statusChainTip: spender}
+	trees := make(map[uint32]*subtree.Subtree)
+	for height, tx := range txs {
+		tree, err := subtree.NewTreeByLeafCount(2)
+		require.NoError(t, err)
+		require.NoError(t, tree.AddCoinbaseNode())
+		require.NoError(t, tree.AddNode(*tx.TxIDChainHash(), 0, uint64(tx.Size())))
+		trees[height] = tree
+	}
+	chain := statusChainWithSubtrees(t, trees)
+	asset, repo, _, _, _ := statusHTTP(t, chain, nil)
+	headers := make(map[uint32]string)
+	for height, tx := range txs {
+		block, err := chain.client.GetBlockByHeight(t.Context(), height)
+		require.NoError(t, err)
+		headers[height] = hex.EncodeToString(block.Header.Bytes())
+		data := chain.minedAt(tx, height)
+		data.SubtreeIdxs = []int{0}
+		repo.On("GetTransaction", tx.TxIDChainHash()).Return(tx.ExtendedBytes(), nil).Once()
+		repo.On("GetTxMeta", tx.TxIDChainHash()).Return(data, nil).Once()
+		repo.On("GetBlockByID", uint64(chain.ids[height])).Return(block, nil).Once()
+		repo.On("GetSubtree", trees[height].RootHash()).Return(trees[height], nil)
+		repo.On("GetBlockHeader", block.Hash()).Return(block.Header, &model.BlockHeaderMeta{Height: height}, nil).Once()
+		if height == statusChainTip {
+			repo.On("GetBestBlockHeader").Return(block.Header, &model.BlockHeaderMeta{Height: height}, nil).Twice()
+			repo.On("GetTxBlockRefs", tx.TxIDChainHash()).Return(data, nil).Once()
+		} else {
+			repo.On("GetTxFundingRecord", tx.TxIDChainHash()).Return(data, nil).Once()
+		}
+	}
+	match := func(id *chainhash.Hash, vout uint32) any {
+		return mock.MatchedBy(func(s *utxo.Spend) bool { return s.TxID.IsEqual(id) && s.Vout == vout })
+	}
+	ok := &utxo.SpendResponse{Status: int(utxo.Status_OK)}
+	repo.On("GetUtxo", match(funding.TxIDChainHash(), 0)).Return(ok, nil).Once()
+	repo.On("GetUtxo", match(funding.TxIDChainHash(), 1)).Return(&utxo.SpendResponse{
+		Status: int(utxo.Status_SPENT), SpendingData: spendpkg.NewSpendingData(spender.TxIDChainHash(), 1),
+	}, nil).Once()
+	repo.On("GetUtxo", match(funding.TxIDChainHash(), 2)).Return(nil, errors.NewUtxoHashMismatchError("reassigned")).Once()
+	// A missing body and a deliberately skipped body both lack a verified value.
+	for _, height := range []uint32{47, 48} {
+		id := statusHash(byte(height))
+		data := chain.minedAt(nil, height)
+		data.SizeInBytes = 100
+		data.BodyReadLimited = height == 48
+		repo.On("GetTxFundingRecord", &id).Return(data, nil).Once()
+		repo.On("GetUtxo", match(&id, 0)).Return(ok, nil).Once()
+	}
+
+	api := echo.New()
+	const route = "/api/v1/utxos/status"
+	api.POST(route, asset.GetUTXOStatuses())
+	api.GET("/api/v1/tx/:hash", asset.GetTransaction(BINARY_STREAM))
+	api.GET("/api/v1/merkle_proof/:hash", asset.GetMerkleProof(BINARY_STREAM))
+	paid := newPaidUTXOStatusHandler(payee, 7, receipts, api, 5)
+	mux := http.NewServeMux()
+	mux.Handle("/.well-known/auth", paid)
+	mux.Handle(route, paid)
+	mux.Handle("/", api)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	encoded, err := json.Marshal(headers)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, "node", "testdata/paid_utxo_mixed.cjs", server.URL, identity,
+		funding.TxID(), spender.TxID(), statusHash(47).String(), statusHash(48).String(), string(encoded))
+	result, err := command.CombinedOutput()
+	require.NoError(t, err, "%s", result)
+	t.Log(strings.TrimSpace(string(result)))
+	repo.AssertExpectations(t)
 }
 
 type authFetchTestReceipt struct {
