@@ -59,8 +59,8 @@ WANT_MSG='which matches none of its tests' shard_case "split pattern matching on
 # The cases that need a skip pattern to cover a package no shard runs it for move model
 # into the blockvalidation shard first, as every shard that skips holds one package.
 modelbv='s#TEST_PKGS="model #TEST_PKGS="#; s#TEST_PKGS=services/blockvalidation TEST_SKIP=#TEST_PKGS="services/blockvalidation model" TEST_SKIP=#'
-WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a package with no shard running it" 1 "$modelbv; "'s#\^TestQuickValidate_Kill#^TestNewBlock|^TestQuickValidate_Kill#g' "$pr" "$main"
-WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 "$modelbv; "'s#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
+WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a package with no shard running it" 1 "$modelbv; "'s#\^Test\(MinedStep#^TestNewBlock|^Test(MinedStep#g' "$pr" "$main"
+WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 "$modelbv; "'s#\^Test\(MinedStep#^FuzzNewBlockFromBytes|^Test(MinedStep#g' "$pr" "$main"
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Model' EXTRA_TEST=$'model:func /* a comment\nover two lines */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
   shard_case "skip pattern matches a test declared with a comment before its name" 1 "$modelbv" "$pr" "$main"
 tagged=$'model:func TestQuickValidate_KillAtEveryWrite_Tagged(t *testing.T) {}'
@@ -73,9 +73,9 @@ EXTRA_TAG=race EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testi
   shard_case "split pattern matching only a test behind the race tag" 0 '/blockvalidation/s#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
 WANT_MSG='which matches none of its tests' EXTRA_TAG=bvgaps EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
   shard_case "split pattern matching only a test behind a tag the shards never set" 1 '/blockvalidation/s#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
-shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
-shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"
-shard_case "split pattern with a dollar sign make expands" 1 's#InsideAWide\)#InsideAWide)|^TestNewBlock$^#g' "$pr" "$main"
+shard_case "split pattern naming subtests" 1 's#SetTx\)#SetTx)/x#g' "$pr" "$main"
+shard_case "split pattern with an escape grep -E reads differently" 1 's#QuickCommit\|#QuickCommi\\x74|#g' "$pr" "$main"
+shard_case "split pattern with a dollar sign make expands" 1 's#SetTx\)#SetTx)|^TestNewBlock$^#g' "$pr" "$main"
 shard_case "package shard filtered by a pattern of one hyphen" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS=stores/utxo/aerospike TEST_RUN=- #' "$pr" "$main"
 shard_case "unit shard filtered by TEST_RUN" 1 's#run: make test TEST_EXCLUDE=#run: make test TEST_RUN=x TEST_EXCLUDE=#' "$pr" "$main"
 shard_case "shard missing from COVERAGE_SHARDS" 1 's#(COVERAGE_SHARDS: unit) aerospike#\1#' "$pr" "$main"
