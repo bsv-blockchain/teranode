@@ -182,6 +182,17 @@ func startLaneReaderOn(t *testing.T, tSettings *settings.Settings, store lanerea
 	return r, cancel
 }
 
+// withLaneReader starts the process's lane reader on f's blockchain store, as the daemon does at
+// shadow and later steps, so the mined step at lanes can judge the block's chain.
+func withLaneReader(t *testing.T, f quickLaneCommitFixture) {
+	t.Helper()
+
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	_, stop := startLaneReaderOn(t, f.bv.settings, f.blockChainStore)
+	t.Cleanup(stop)
+}
+
 // The real hooks count block validation's two checks: ValidateBlock's parent check under
 // block_parent, and setTxMinedStatus's duplicate check, on the block's own rows, under
 // block_duplicate.
