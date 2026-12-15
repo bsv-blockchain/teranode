@@ -305,8 +305,10 @@ func TestConflictGuards_ByLanes(t *testing.T) {
 	// The ancestry guard asks the applying block's chain, once, for every loser its lists keep.
 	notAncestor := NewAncestryGuard(func(context.Context, []uint32, *chainhash.Hash) (bool, error) { return false, nil })
 	asked := 0
-	ancestry := notAncestor.WithLanes(func(_ context.Context, positions []uint64, _ *chainhash.Hash) ([]bool, error) {
+	var askedChain *chainhash.Hash
+	ancestry := notAncestor.WithLanes(func(_ context.Context, positions []uint64, chain *chainhash.Hash) ([]bool, error) {
 		asked++
+		askedChain = chain
 		onChain := make([]bool, len(positions))
 		for i, pos := range positions {
 			onChain[i] = lanesMined[pos].Mined
@@ -326,6 +328,7 @@ func TestConflictGuards_ByLanes(t *testing.T) {
 	require.ElementsMatch(t, []chainhash.Hash{forkOnly, unmined, own}, kept, "the winner is never asked")
 	require.ElementsMatch(t, []chainhash.Hash{stale, fresh}, refused)
 	require.Equal(t, 1, asked)
+	require.Equal(t, &chainhash.Hash{9}, askedChain, "judged on the applying block's chain")
 
 	_, _, err = filterAncestryConfirmedLosers(ctx, store, losers, nil, chainhash.Hash{9}, notAncestor.WithLanes(func(context.Context, []uint64, *chainhash.Hash) ([]bool, error) {
 		return nil, errInjected

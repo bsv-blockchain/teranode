@@ -382,7 +382,7 @@ type Placement struct {
 	Rowless bool
 	// Unjudged names why the index cannot say, as a reader kind (not_ready, no_position,
 	// not_loaded); empty when it can. Mined is then false. A caller deciding a verdict treats it as an
-	// error; the validator's locked-and-unmined count reads it as unmined.
+	// error; the validator's locked-and-unmined test falls back to the record's block list.
 	Unjudged string
 }
 

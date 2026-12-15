@@ -2745,8 +2745,8 @@ func (v *Validator) lanePlacement(ctx context.Context, hash *chainhash.Hash, rec
 
 // lockedUnmined reports whether the stored record of hash is locked, not conflicting, and not mined:
 // by its block list, or at lanes by its own lane position on the main chain's rows, since the mined
-// write has stopped there. A record the lane index cannot judge, or a read that fails, counts as
-// unmined, the answer that leads its callers to recovery.
+// write has stopped there. A record the lane index cannot judge, or whose position read fails, is
+// judged by its block list, as at off.
 func (v *Validator) lockedUnmined(ctx context.Context, hash *chainhash.Hash, record *meta.Data) bool {
 	if !record.Locked || record.Conflicting {
 		return false
@@ -2757,8 +2757,11 @@ func (v *Validator) lockedUnmined(ctx context.Context, hash *chainhash.Hash, rec
 	}
 
 	p, err := v.lanePlacement(ctx, hash, record)
+	if err != nil || p.Unjudged != "" {
+		return len(record.BlockIDs) == 0
+	}
 
-	return err != nil || !p.Mined
+	return !p.Mined
 }
 
 // recordSpendsTxInputs reports whether the stored record lists exactly the
