@@ -778,6 +778,12 @@ func TestBlockAssemblerGetReorgBlockHeaders(t *testing.T) {
 //
 // Returns:
 //   - *baTestItems: Test fixtures and utilities
+// withLaneMigration sets utxostore_laneMigration before setupBlockAssemblyTest starts the processor
+// goroutine, which reads it on every batch, so a test never writes it while that goroutine runs.
+func withLaneMigration(step settings.LaneMigration) func(*settings.Settings) {
+	return func(s *settings.Settings) { s.UtxoStore.LaneMigration = step }
+}
+
 func setupBlockAssemblyTest(t *testing.T, opts ...func(*settings.Settings)) *baTestItems {
 	items := baTestItems{}
 
@@ -3959,13 +3965,12 @@ func TestLowerProcessedBlockBelow(t *testing.T) {
 func TestSetState_AFailingRecheckRecordHoldsBackOnlyTheRecordedTip(t *testing.T) {
 	initPrometheusMetrics()
 
-	items := setupBlockAssemblyTest(t)
+	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes))
 	ba := items.blockAssembler
 	genesis := genesisHeader(t, items)
 
 	startReplayAt(t, items, genesis, 0)
 	moves := recordMoves(t, items)
-	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 	counting := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
 	ba.blockchainClient = counting
