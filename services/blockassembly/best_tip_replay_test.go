@@ -28,6 +28,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -2086,6 +2089,36 @@ func TestMarkSkippedForkTxs_FailuresKeepItPending(t *testing.T) {
 			require.Equal(t, []byte{0}, record, "a run that finished records that nothing is pending")
 		})
 	}
+
+	t.Run("deferred lane mark cannot be recorded", func(t *testing.T) {
+		items, _, f, y := skippedForkSetup(t, true, true)
+		ba := items.blockAssembler
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+		t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+		ba.utxoStore = &failingMarkStore{
+			Store:         items.utxoStore,
+			lanePositions: map[chainhash.Hash]uint64{*y.TxIDChainHash(): lane.Pack(1, 9)},
+			stamped:       []chainhash.Hash{*y.TxIDChainHash()},
+		}
+		client := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
+		ba.blockchainClient = client
+
+		require.ErrorContains(t, ba.markSkippedForkTxs(t.Context(), false), SkippedForkRecheckStateKey)
+		require.True(t, ba.skippedForkMarkPending)
+		require.Contains(t, ba.skippedForkRecheck, *y.TxIDChainHash())
+		require.NotContains(t, ba.skippedForkBlocksMarked, *f.Hash())
+		record, err := ba.blockchainClient.GetState(t.Context(), SkippedForkMarkStateKey)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1}, record, "the restart must retry the skipped fork")
+		require.Zero(t, client.recheckWrites, "the refused write did not record the deferred hash")
+
+		client.failRecheck = false
+		require.NoError(t, ba.markSkippedForkTxs(t.Context(), false))
+		require.ElementsMatch(t, []chainhash.Hash{*y.TxIDChainHash()}, recordedLaneRecheck(t, ba))
+	})
 }
 
 // TestMarkSkippedForkTxs_WaitsForMinedSet: a fork block block validation has not finished is

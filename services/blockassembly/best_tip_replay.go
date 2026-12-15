@@ -2053,7 +2053,9 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 	if len(undecided) > 0 {
 		b.logger.Warnf("[branchOnlyMeta] the lane index cannot judge %d of %d transactions against the best chain %s, first %s: left for the recheck", len(undecided), len(hashes), best.Hash(), undecided[0])
 		b.addSkippedForkRecheck(undecided)
-		_ = b.saveLaneRecheck(ctx) // SetState writes it again before the tip
+		if err := b.saveLaneRecheck(ctx); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return kept, mined, nil
