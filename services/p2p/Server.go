@@ -1137,6 +1137,13 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	// guarantee that the first node_status a client receives is our own node's:
 	// the asset service (centrifuge) and the dashboard pin the current node's
 	// identity to the first node_status they see.
+	//
+	// The alert poller starts first so its first answer can usually make the
+	// warmed status; until it answers, node_status omits alert_sequence.
+	if s.alertClient != nil {
+		go s.pollAlertSequence(ctx)
+	}
+
 	warmCtx, warmCancel := context.WithTimeout(ctx, initialNodeStatusTimeout)
 	warmStatus := s.getNodeStatusMessage(warmCtx)
 	warmCancel()
@@ -1230,10 +1237,6 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 
 	// Start node status publisher
 	go s.publishNodeStatus(ctx)
-
-	if s.alertClient != nil {
-		go s.pollAlertSequence(ctx)
-	}
 
 	authOptions, err := s.grpcAuthOptions()
 	if err != nil {
