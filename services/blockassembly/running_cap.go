@@ -467,7 +467,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 
 	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped)
 
-	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, %d kept as dropped and locked", r.overCap, r.height, r.descendants, len(r.skipped))
+	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, %d kept as dropped, %d of them locked by this reload", r.overCap, r.height, r.descendants, len(r.skipped), r.locked)
 
 	return nil
 }
