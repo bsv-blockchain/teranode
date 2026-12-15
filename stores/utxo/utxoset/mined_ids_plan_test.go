@@ -474,6 +474,10 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, false))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, false))},
+		{name: "utxoFactsAnyLaneSQL", sql: inline(utxoFactsAnyLaneSQL, litBool(5, true))},
+		{name: "utxoFactsAnyLaneSQL", sql: inline(utxoFactsAnyLaneSQL, litBool(5, false))},
+		{name: "utxoFactsAnySQL", sql: inline(utxoFactsAnySQL, litBool(5, true))},
+		{name: "utxoFactsAnySQL", sql: inline(utxoFactsAnySQL, litBool(5, false))},
 		{name: "utxoIndexStatsSQL", sql: utxoIndexStatsSQL},
 		{name: "zeroUndoProbeSQL", sql: zeroUndoProbeSQL},
 	}

@@ -206,6 +206,10 @@ type Store struct {
 	// Tests only.
 	markReleaseHook func()
 
+	// lookupIdentHook, when set, runs in lookupManyLane after the identity and first containment
+	// reads. Tests only.
+	lookupIdentHook func()
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a

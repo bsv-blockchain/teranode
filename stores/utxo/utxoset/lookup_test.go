@@ -260,7 +260,7 @@ func TestSetMinedMultiAnswersForEveryLeafOfAMultiLeafBatch(t *testing.T) {
 func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newTestStore(t)
+	s, ctx := newLaneCopyStore(t)
 
 	live := mkTx(t, 1, 5_000)
 	spent := mkTx(t, 1, 6_000)
@@ -283,9 +283,12 @@ func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 	atLanes(t, s)
 
 	for _, tx := range []*bt.Tx{live, spent} {
-		got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.BlockHeights)
-		require.NoError(t, err)
-		require.Empty(t, got.BlockIDs)
-		require.Empty(t, got.BlockHeights)
+		// With and without the lane position, which reads through the lane forms of each step.
+		for _, extra := range []fields.FieldName{fields.BlockHeights, fields.LanePosition} {
+			got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, extra)
+			require.NoError(t, err, "with %s", extra)
+			require.Empty(t, got.BlockIDs, "with %s", extra)
+			require.Empty(t, got.BlockHeights, "with %s", extra)
+		}
 	}
 }
