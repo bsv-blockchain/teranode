@@ -310,7 +310,7 @@ func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (tak
 	case a.Via == lane.ViaUnread,
 		view.Disconnected(),
 		view.IDSet(),
-		view.BlocksWithoutRows(),
+		view.HasBlocksWithoutRows(),
 		!view.FloorValid() && snap.AnchorHeight() > 0,
 		snap.BeforeStart(pos):
 		return false, false

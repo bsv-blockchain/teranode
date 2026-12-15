@@ -469,14 +469,14 @@ func TestIndexViewOfIDs(t *testing.T) {
 	require.Equal(t, Answer{}, v.Lookup(Pack(4, 50)))
 
 	require.Equal(t, Answer{}, s.ViewOfIDs(map[uint32]bool{6: true}).Lookup(Pack(4, 200)), "the fork block is not in the set")
-	require.False(t, s.ViewOfIDs(map[uint32]bool{1: true, 106: true}).BlocksWithoutRows())
-	require.True(t, s.ViewOfIDs(map[uint32]bool{5: true, 106: true}).BlocksWithoutRows(), "block 5 was loaded with no rows")
+	require.False(t, s.ViewOfIDs(map[uint32]bool{1: true, 106: true}).HasBlocksWithoutRows())
+	require.True(t, s.ViewOfIDs(map[uint32]bool{5: true, 106: true}).HasBlocksWithoutRows(), "block 5 was loaded with no rows")
 
 	// A block of the set whose rows have not come is one a position no row takes may be in.
 	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 207, Height: 7, Hash: blockHash(207), Parent: blockHash(106), TxCount: 1, RowsPending: true}, nil))
 	c.tip(6)
-	require.True(t, c.idx.Snapshot().ViewOfIDs(map[uint32]bool{106: true, 207: true}).BlocksWithoutRows())
-	require.False(t, c.idx.Snapshot().ViewOfIDs(map[uint32]bool{106: true, 207: false}).BlocksWithoutRows(), "a block the set leaves out")
+	require.True(t, c.idx.Snapshot().ViewOfIDs(map[uint32]bool{106: true, 207: true}).HasBlocksWithoutRows())
+	require.False(t, c.idx.Snapshot().ViewOfIDs(map[uint32]bool{106: true, 207: false}).HasBlocksWithoutRows(), "a block the set leaves out")
 }
 
 // Genesis is block ID 0: an index whose tip is genesis still publishes the blocks added after it.
@@ -972,6 +972,8 @@ func TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 1, s.Main().BlocksWithoutRows())
 	require.Equal(t, 1, fork.BlocksWithoutRows())
+	require.True(t, s.Main().HasBlocksWithoutRows())
+	require.True(t, fork.HasBlocksWithoutRows())
 
 	// A taker off a chain: main block 5 is off the fork, fork block 40 is off the main chain.
 	id, ok, judged := fork.OffChainTaker(Pack(7, 54))

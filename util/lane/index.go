@@ -520,9 +520,10 @@ func (v *ChainView) IDSet() bool { return v.ids != nil }
 // Snapshot is the view's snapshot.
 func (v *ChainView) Snapshot() *IndexSnapshot { return v.snap }
 
-// BlocksWithoutRows reports whether a loaded block of the view has no rows, so a position no row
-// takes may be in it. Main-chain blocks above the view's join with the main chain are not on it.
-func (v *ChainView) BlocksWithoutRows() bool {
+// HasBlocksWithoutRows reports whether a loaded block of the view has no rows, so a position no
+// row takes may be in it: BlocksWithoutRows() > 0 without its walk of every block the index holds.
+// Main-chain blocks above the view's join with the main chain are not on it.
+func (v *ChainView) HasBlocksWithoutRows() bool {
 	if v.ids != nil {
 		for id, on := range v.ids {
 			if b, ok := v.snap.blocks[id]; on && ok && !b.hasRows {
