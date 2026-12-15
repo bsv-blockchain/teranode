@@ -400,7 +400,18 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	unmined := store.add(t, p, 1, lane.Pack(1, 30), false, nil)
 	mined := store.add(t, p, 2, lane.Pack(1, 20), false, nil)
 
+	// The index reaches the target only on the reload's second look, inside the wait.
+	view, looks := laneReloadIndexView, 0
+	laneReloadIndexView = func(h uint32, ids map[uint32]bool) *lane.ChainView {
+		if looks++; looks == 1 {
+			return nil
+		}
+
+		return view(h, ids)
+	}
+
 	require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+	require.Equal(t, 2, looks)
 
 	pool := ba.subtreeProcessor.GetCurrentTxMap()
 	require.True(t, pool.Exists(unmined))
