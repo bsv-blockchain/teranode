@@ -480,5 +480,3 @@ require (
 	modernc.org/sqlite v1.60.1
 	pgregory.net/rapid v1.3.0
 )
-
-replace github.com/bsv-blockchain/aerospike-client-go/v8 => github.com/freemans13/aerospike-client-go/v8 v8.7.1-bsv6.0.20261215153121-7efe0529ddf6

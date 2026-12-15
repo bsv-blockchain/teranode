@@ -1,8 +1,11 @@
 package aerospike_test
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -23,7 +26,7 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
 
 	buildChildTx := func(t *testing.T, parentTx *bt.Tx, vout uint32) *bt.Tx {
@@ -78,6 +81,63 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, childMeta.Conflicting,
 			"child must be cascaded to conflicting when parent is marked conflicting")
+	})
+
+	// A record the server rejects comes back on the record, not as the batch error, for a
+	// one-record batch too. SetConflicting must report it rather than read it as written.
+	t.Run("a parent the server refuses to update fails SetConflicting", func(t *testing.T) {
+		*fx = *newTxFixtures(t)
+
+		grandparent := uniqueTx(tests.ParentTx.Clone())
+		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+
+		_, err := store.Create(ctx, grandparent, 999)
+		require.NoError(t, err)
+
+		_, err = store.Create(ctx, fx.tx, 1000)
+		require.NoError(t, err)
+
+		// A conflictingChildren bin that is not a list makes the server refuse the list append.
+		key, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, grandparent.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.ConflictingChildren.String(), 7)))
+
+		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
+		require.Error(t, err)
+
+		meta, err := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Conflicting)
+		require.NoError(t, err)
+		require.False(t, meta.Conflicting, "the transaction is marked only after its parents record it")
+	})
+
+	t.Run("a conflicting flag the server rejects fails SetConflicting", func(t *testing.T) {
+		*fx = *newTxFixtures(t)
+
+		grandparent := uniqueTx(tests.ParentTx.Clone())
+		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+
+		_, err := store.Create(ctx, grandparent, 999)
+		require.NoError(t, err)
+
+		_, err = store.Create(ctx, fx.tx, 1000)
+		require.NoError(t, err)
+
+		key, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, fx.tx.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+
+		restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			for _, r := range records {
+				// Only the flag write: the read of the record before it must still succeed.
+				if _, read := r.(*aerospike.BatchRead); !read && bytes.Equal(r.BatchRec().Key.Digest(), key.Digest()) {
+					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+				}
+			}
+		})
+		t.Cleanup(restore)
+
+		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
+		restore()
+		require.ErrorContains(t, err, "could not write the conflicting flag")
 	})
 
 	t.Run("three-level chain cascades to all descendants", func(t *testing.T) {

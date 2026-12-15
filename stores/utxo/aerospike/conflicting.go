@@ -171,8 +171,26 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		return nil, nil, errors.NewProcessingError("could not batch write conflicting flag", err)
 	}
 
+	// The client reports a record the server rejected on the record, not in the batch error.
+	// A missing record is skipped, as the Lua path's TX_NOT_FOUND status is below.
+	var recordErr error
+
+	for i, record := range batchRecords {
+		if recErr := record.BatchRec().Err; recErr != nil {
+			s.demoteNativeOnUnsupported(recErr)
+
+			if !isKeyNotFound(recErr) {
+				recordErr = errors.Join(recordErr, errors.NewStorageError("could not write the conflicting flag of %s", batchTxHashes[i].String(), recErr))
+			}
+		}
+	}
+
 	if err := s.propagateConflictingDAHSignals(batchRecords, batchTxHashes, s.GetBlockHeight()); err != nil {
-		return nil, nil, err
+		return nil, nil, errors.Join(recordErr, err)
+	}
+
+	if recordErr != nil {
+		return nil, nil, recordErr
 	}
 
 	return affectedParentSpends, spendingTxHashes, nil
@@ -237,8 +255,16 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
 		return errors.NewStorageError("could not update parent conflicting children", err)
+	}
+
+	// The client reports a record the server rejected on the record, not in the batch error.
+	// A parent that is gone (UPDATE_ONLY) has no list to update.
+	for _, record := range batchRecords {
+		if recErr := record.BatchRec().Err; recErr != nil && !isKeyNotFound(recErr) {
+			return errors.NewStorageError("could not update the conflicting children of parent %s", record.BatchRec().Key.Value(), recErr)
+		}
 	}
 
 	return nil
