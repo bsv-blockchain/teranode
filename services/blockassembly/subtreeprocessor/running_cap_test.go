@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -25,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -85,8 +87,9 @@ type capLockStore struct {
 	readErr     error
 	// reads counts the BatchDecorate calls
 	reads int
-	// unlockErr fails SetLocked(false) while set
+	// unlockErr fails SetLocked(false) while set; unlocked records the hashes SetLocked(false) took
 	unlockErr error
+	unlocked  []chainhash.Hash
 	// hangLock holds LockUnmined from call hangFrom on (counted from 1; 0 holds every call), and
 	// hangUnlock SetLocked(false), until the call's context ends
 	hangLock, hangUnlock atomic.Bool
@@ -216,6 +219,10 @@ func (s *capLockStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, v
 		return s.unlockErr
 	}
 
+	if !value {
+		s.unlocked = append(s.unlocked, hashes...)
+	}
+
 	for _, hash := range hashes {
 		s.locked[hash] = value
 	}
@@ -286,19 +293,76 @@ type capFixture struct {
 	readErr  atomic.Pointer[error]
 	readGate atomic.Pointer[chan struct{}]
 	unknown  atomic.Bool
+	// laneIdx is the process's lane index at lanes (installLaneIndex), nil below it; laneIDs numbers
+	// its blocks
+	laneIdx *lane.Index
+	laneIDs uint32
+	// indexLags stops block adding the blocks it builds to the lane index, as an index a block behind
+	indexLags bool
 }
 
-// newCapFixtureAt is newCapFixture at a named step: "strict" (shadow after the conversion), "lanes, count
-// only" (lanes after the conversion), or a count-only shadow before it.
+// newCapFixtureAt is newCapFixture at a named step: "strict" (shadow after the conversion), "lanes"
+// (lanes after the conversion, with a lane index of the fixture's chain), or a count-only shadow
+// before it.
 func newCapFixtureAt(t testing.TB, step string) *capFixture {
 	t.Helper()
 
 	f := newCapFixture(t, step != "shadow, count only")
-	if step == "lanes, count only" {
+	if step == "lanes" {
 		f.stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		f.installLaneIndex(t)
 	}
 
 	return f
+}
+
+// installLaneIndex makes the process's lane index hold the fixture's current block, whose rows take
+// lane 3's position 1, so the lane is known to the index, and the positions mined. Each block the
+// fixture builds after it joins the index with no rows (block).
+func (f *capFixture) installLaneIndex(t testing.TB, mined ...uint64) {
+	t.Helper()
+
+	f.installLaneIndexWith(t, append([]uint64{lane.Pack(capTestLane, 1)}, mined...)...)
+}
+
+// installLaneIndexWith is installLaneIndex with rows taking only the positions given.
+func (f *capFixture) installLaneIndexWith(t testing.TB, positions ...uint64) {
+	t.Helper()
+
+	f.laneIdx, f.laneIDs = lane.NewIndex(lane.DefaultSettleDepth), 0
+	f.indexBlock(t, f.tip, positions...)
+	lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx, lane.DefaultSettleDepth)
+
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+}
+
+// indexBlock adds header to the fixture's lane index as its tip, its rows taking the positions mined.
+func (f *capFixture) indexBlock(t testing.TB, header *model.BlockHeader, mined ...uint64) {
+	t.Helper()
+
+	byLane := map[uint8]*roaring64.Bitmap{}
+
+	for _, pos := range mined {
+		l, p := lane.Unpack(pos)
+		if byLane[l] == nil {
+			byLane[l] = roaring64.New()
+		}
+
+		byLane[l].Add(p)
+	}
+
+	var rows []lane.MapRow
+
+	for l, taken := range byLane {
+		laneRows, err := lane.BuildMapRows(l, taken)
+		require.NoError(t, err)
+
+		rows = append(rows, laneRows...)
+	}
+
+	f.laneIDs++
+	require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: f.laneIDs, Height: f.laneIDs, Hash: *header.Hash(), Parent: *header.HashPrevBlock}, rows))
+	require.NoError(t, f.laneIdx.SetTip(*header.Hash()))
 }
 
 func newCapFixture(t testing.TB, strict bool) *capFixture {
@@ -432,6 +496,10 @@ func (f *capFixture) block(t *testing.T, height uint32, coinbase int, txs ...cha
 	header := childHeader(f.tip, height)
 	f.tip = header
 
+	if f.laneIdx != nil && !f.indexLags {
+		f.indexBlock(t, header)
+	}
+
 	cb := coinbaseTx2
 	if coinbase == 3 {
 		cb = coinbaseTx3
@@ -540,11 +608,11 @@ func TestRunningCapWalkFindsTheTxsOverTheCap(t *testing.T) {
 }
 
 // After a block, under strict lane input, the pooled tx over the cap and its pooled descendants at
-// any depth are locked and then dropped; the rest stay. At shadow before the conversion, and at lanes,
-// the block only counts what is over and locks nothing.
+// any depth are locked and then dropped; the rest stay. At lanes the lane index finds none of them
+// mined. At shadow before the conversion the block only counts what is over and locks nothing.
 func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
-	for _, step := range []string{"strict", "shadow, count only", "lanes, count only"} {
-		strict := step == "strict"
+	for _, step := range []string{"strict", "shadow, count only", "lanes"} {
+		strict := step != "shadow, count only"
 
 		t.Run(step, func(t *testing.T) {
 			f := newCapFixtureAt(t, step)
@@ -618,22 +686,36 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 	stuck, child := capTxHash("stuck"), capTxHash("child")
 	refused := errors.NewStorageError("lock refused")
 
+	offIndex := func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) }
+
+	// At lanes nothing would unlock a record that stays in the pool, so what a failed lock locked is
+	// unlocked; the lane index judges first, and a root it cannot judge, or finds mined, is not locked.
 	for _, c := range []struct {
 		name     string
 		fail     func(f *capFixture)
 		mend     func(f *capFixture)
 		failures float64
 		locked   []chainhash.Hash
+		atLanes  bool
 	}{
-		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil},
-		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
-		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
-		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil},
-		{"lock outlives its deadline", func(f *capFixture) { f.store.hangLock.Store(true) }, func(f *capFixture) { f.store.hangLock.Store(false) }, 1, nil},
-		{"descendants' lock outlives its deadline", func(f *capFixture) { f.store.hangNextLock(2) }, func(f *capFixture) { f.store.hangLock.Store(false) }, 1, []chainhash.Hash{stuck}},
+		{"at lanes, lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, true},
+		{"at lanes, descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, true},
+		{"at lanes, the lane index cannot judge", func(*capFixture) { offIndex() }, func(f *capFixture) { f.installLaneIndex(t) }, 1, nil, true},
+		{"at lanes, the lane index holds nothing of the lane", func(f *capFixture) { f.installLaneIndexWith(t, capQuietPosition) }, func(f *capFixture) { f.installLaneIndex(t) }, 1, nil, true},
+		{"at lanes, the lane index finds the root mined", func(f *capFixture) { f.installLaneIndex(t, capOverPosition) }, func(f *capFixture) { f.installLaneIndex(t) }, 0, nil, true},
+		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, false},
+		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, false},
+		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, false},
+		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil, false},
+		{"lock outlives its deadline", func(f *capFixture) { f.store.hangLock.Store(true) }, func(f *capFixture) { f.store.hangLock.Store(false) }, 1, nil, false},
+		{"descendants' lock outlives its deadline", func(f *capFixture) { f.store.hangNextLock(2) }, func(f *capFixture) { f.store.hangLock.Store(false) }, 1, []chainhash.Hash{stuck}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
+			if c.atLanes {
+				f = newCapFixtureAt(t, "lanes")
+			}
+
 			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
 
 			failuresBefore := promtestutil.ToFloat64(prometheusRunningCapLockFailures)
@@ -841,7 +923,28 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.False(t, f.store.isLocked(plainChild), "a not-mined arrival's pool is not walked")
 	})
 
-	for _, step := range []string{"shadow, count only", "lanes, count only"} {
+	// At lanes every parent comes in unmined, as nothing clears the mark; one the lane index finds mined
+	// holds nothing, and one it cannot judge holds as the mark says.
+	t.Run("lanes, children of a parent the lane index finds mined", func(t *testing.T) {
+		f := newCapFixtureAt(t, "lanes")
+		f.installLaneIndex(t, capOverPosition)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		nodes := []subtreepkg.Node{{Hash: capTxHash("child-of-mined")}, {Hash: capTxHash("child-of-capped")}}
+		parents := [][]uint64{{capOverPosition}, {lane.Pack(capTestLane, 6)}}
+
+		held, err := holdArrivals(t.Context(), f.stp, time.Second, nodes, parents)
+		require.NoError(t, err)
+		require.Equal(t, []bool{false, true}, held)
+
+		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+
+		held, err = holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("child-unjudged")}}, [][]uint64{{capOverPosition}})
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, held, "a parent the index cannot judge holds")
+	})
+
+	for _, step := range []string{"shadow, count only"} {
 		t.Run(step, func(t *testing.T) {
 			f := newCapFixtureAt(t, step)
 			f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
@@ -1087,8 +1190,8 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 	})
 }
 
-// A block that mines a dropped hash takes it out of the set and unlocks it, so a later child is
-// admitted.
+// A block that mines a dropped hash takes it out of the set, and its mined write unlocks it, so a later
+// child is admitted.
 func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -1098,10 +1201,123 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 	require.Empty(t, f.filter(capTx{capTxHash("early-child"), dropped, capFreshPosition}))
 
 	f.moveForward(t, f.block(t, capTestTip, 2, dropped))
+	require.NotContains(t, f.store.unlocked, dropped, "below lanes the block's mined write unlocks it, not block assembly")
 
 	child := capTxHash("child")
 	require.Equal(t, []chainhash.Hash{child}, f.filter(capTx{child, dropped, capFreshPosition + 1}),
 		"a child of a dropped tx another miner has since mined is admitted")
+}
+
+// At lanes no block writes a record, so block assembly unlocks what the cap dropped once it moves onto
+// the block that mines it: block 101 mines stuck after block assembly, still on block 100, locked it.
+// A dropped child the block leaves rejoins the pool unless the lane index finds it mined.
+func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		minesChild  bool
+		childMined  bool
+		unjudged    bool
+		childInPool bool
+	}{
+		{"the block mines the root and its child", true, false, false, false},
+		{"the block mines the root, and its child rejoins the pool", false, false, false, true},
+		{"the block mines the root, and a child the lane index finds mined stays out", false, true, false, false},
+		{"the block mines the root, and a child the lane index cannot judge waits for the next block", false, false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixtureAt(t, "lanes")
+
+			stuck := capTxHash("stuck")
+			child := createCapRecord(t, f.store.Store, 0x61, capFreshPosition)
+			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
+
+			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+			f.requireInPool(t, false, stuck, child)
+			require.True(t, f.store.isLocked(stuck), "locked while block assembly is on block 100")
+			require.True(t, f.store.isLocked(child))
+
+			if c.childMined {
+				f.installLaneIndex(t, capFreshPosition)
+			}
+
+			if c.unjudged {
+				f.installLaneIndexWith(t, capQuietPosition)
+			}
+
+			// the lane index has not loaded block 101 yet, so it judges on block 100
+			f.indexLags = true
+
+			mines := []chainhash.Hash{stuck}
+			if c.minesChild {
+				mines = append(mines, child)
+			}
+
+			f.moveForward(t, f.block(t, capTestTip+1, 3, mines...))
+
+			require.False(t, f.store.isLocked(stuck), "unlocked by the move onto the block that mined it")
+			require.NotContains(t, f.stp.capDropped, stuck)
+			f.requireInPool(t, false, stuck)
+			f.requireInPool(t, c.childInPool, child)
+			stillDropped := c.childMined || c.unjudged
+			require.Equal(t, stillDropped, f.store.isLocked(child), "the child is unlocked unless it stays dropped")
+			require.Equal(t, stillDropped, f.stp.capDropped[child].locked)
+
+			if c.unjudged {
+				f.installLaneIndex(t)
+				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+				f.requireInPool(t, true, child)
+				require.False(t, f.store.isLocked(child), "the next block puts it back once the index can judge")
+			}
+		})
+	}
+}
+
+// At lanes a dropped hash is judged by the lane index at expiry and on arrival: one a block of block
+// assembly's chain mined is forgotten and unlocked, as the block's mined write unlocks it below lanes,
+// and one the index cannot judge is kept. A queued unlock runs with no cap published too.
+func TestRunningCapAtLanesForgetsAndUnlocksADropTheLaneIndexFindsMined(t *testing.T) {
+	shortCapStoreTimeout(t)
+
+	t.Run("expiry", func(t *testing.T) {
+		f := newCapFixtureAt(t, "lanes")
+
+		mined, unmined := capTxHash("mined"), capTxHash("unmined")
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(mined))
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), capDropsAt(lane.Pack(capTestLane, 7), unmined))
+		require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{mined, unmined}, true))
+
+		view := f.capView(capTestTip + capTestKeep)
+
+		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+		f.stp.expireCapDrops(t.Context(), view)
+		require.Equal(t, int64(2), f.stp.capDroppedCount.Load(), "one the lane index cannot judge is kept")
+
+		f.installLaneIndex(t, capOverPosition)
+		f.stp.expireCapDrops(t.Context(), view)
+		require.Zero(t, f.stp.capDroppedCount.Load())
+
+		f.stp.readmitCapDrops(t.Context(), view)
+		require.False(t, f.store.isLocked(mined), "a block mined it, so it is unlocked")
+		require.True(t, f.store.isLocked(unmined), "one over the cap and unmined stays locked when forgotten")
+	})
+
+	t.Run("arrival", func(t *testing.T) {
+		f := newCapFixtureAt(t, "lanes")
+		f.installLaneIndex(t, capOverPosition)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		late := capTxHash("late")
+		require.Empty(t, f.filter(capTx{late, capTxHash("late-parent"), capOverPosition}), "kept out by its own position")
+
+		// an earlier lock that failed part way left it locked
+		require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{late}, true))
+
+		f.stp.lockPendingCapDrops(t.Context())
+		require.NotContains(t, f.stp.capDropped, late, "a block mined it, so it is forgotten")
+
+		f.stp.readmitCapDrops(t.Context(), nil)
+		require.False(t, f.store.isLocked(late), "and unlocked, with no cap published")
+	})
 }
 
 // createCapRecord creates an unmined record at the lane position, spending a parent that is not stored.
@@ -1491,7 +1707,8 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 }
 
 // The cap is read in the background after each block. A failed read, or where the cap acts one with
-// an unknown lane, leaves the previous cap; at lanes, where it only counts, that read is published. A
+// an unknown lane, leaves the previous cap; at shadow before the conversion, where it only counts,
+// that read is published. A
 // read a reorg or reset overtook, or one for a lower block than the published cap, is discarded.
 func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f := newCapFixture(t, true)
@@ -1538,12 +1755,12 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 6})
 	require.Equal(t, uint32(capTestTip+4), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
 
-	atLanes := newCapFixtureAt(t, "lanes, count only")
+	countOnly := newCapFixtureAt(t, "shadow, count only")
 	failures = promtestutil.ToFloat64(prometheusRunningCapReadFailures)
 
-	atLanes.unknown.Store(true)
-	atLanes.moveForward(t, atLanes.block(t, capTestTip, 2, capTxHash("mined-unknown-at-lanes")))
-	require.Equal(t, uint32(capTestTip), atLanes.stp.laneCap.Load().tip, "at lanes a read with an unknown lane is published")
+	countOnly.unknown.Store(true)
+	countOnly.moveForward(t, countOnly.block(t, capTestTip, 2, capTxHash("mined-unknown-count-only")))
+	require.Equal(t, uint32(capTestTip), countOnly.stp.laneCap.Load().tip, "where the cap only counts a read with an unknown lane is published")
 	require.Zero(t, promtestutil.ToFloat64(prometheusRunningCapReadFailures)-failures)
 }
 

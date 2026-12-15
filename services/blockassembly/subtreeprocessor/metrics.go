@@ -460,7 +460,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "subtreeprocessor",
 			Name:      "running_cap_read_failures_total",
-			Help:      "Blocks whose lane cap could not be read, or, where the cap acts (not at lanes), had unknown lanes; the previous cap stands",
+			Help:      "Blocks whose lane cap could not be read, or, where the cap acts, had unknown lanes; the previous cap stands",
 		},
 	)
 
