@@ -19,7 +19,7 @@
 | HealthAddress | string | "" | alert_healthAddress | Health listener URL (`http://host:port`) of a separately run alert service; the blockchain service polls `/health/alert` there before it starts |
 | StartupTimeout | time.Duration | 5m | alert_startupTimeout | How long the blockchain service waits for `alert_healthAddress` before it fails to start |
 | GRPCListenAddress | string | "localhost:9909" | alert_grpcListenAddress | Server binding address for the alert service's read-only gRPC API (`ListAlerts`) |
-| GRPCAddress | string | "localhost:9909" | alert_grpcAddress | Client address the asset service reads alerts from, for `GET /api/v1/alerts` |
+| GRPCAddress | string | "localhost:9909" | alert_grpcAddress | Client address the asset service reads alerts from, for `GET /api/v1/alerts`, and the P2P service reads the latest alert sequence from, for `node_status` |
 
 ## Startup Requirement
 

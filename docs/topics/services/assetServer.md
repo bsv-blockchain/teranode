@@ -501,6 +501,7 @@ Clients can receive real-time updates on the following channels:
     - FSM state
     - Transaction count in assembly
     - Node uptime and connectivity status
+    - Latest alert sequence stored by the node's alert service (`alert_sequence`, omitted when the alert service is not configured, not reachable, or has stored no alert)
 
 #### Message Format
 
