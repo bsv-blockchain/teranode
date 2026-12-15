@@ -36,9 +36,10 @@ var readSleepBetweenRetries time.Duration
 var readSleepMultiplier float64
 var readExitFastOnExhaustedConnectionPool bool
 
-// readTimeoutDelay, writeTimeoutDelay and batchTimeoutDelay set the client's TimeoutDelay:
-// after a socket read timeout the client drains the connection in the background for this
-// long and returns it to the pool, instead of closing it. 0 (the default) closes it.
+// readTimeoutDelay, writeTimeoutDelay and batchTimeoutDelay set the client's TimeoutDelay.
+// After a socket read timeout, if the length of the reply is already known, the client may
+// drain the rest of it in the background for this long and return the socket to the pool;
+// otherwise it closes the socket. 0 (the default) always closes it.
 var readTimeoutDelay time.Duration
 var writeTimeoutDelay time.Duration
 var batchTimeoutDelay time.Duration

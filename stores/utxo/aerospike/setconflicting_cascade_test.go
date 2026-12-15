@@ -110,35 +110,54 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		require.False(t, meta.Conflicting, "the transaction is marked only after its parents record it")
 	})
 
-	t.Run("a conflicting flag the server rejects fails SetConflicting", func(t *testing.T) {
-		*fx = *newTxFixtures(t)
+	// A rejection stamped on one record, in either batch SetConflicting sends: the parent's
+	// conflictingChildren update, or the transaction's own flag write.
+	for _, tc := range []struct {
+		name    string
+		target  func(grandparent, tx *bt.Tx) *chainhash.Hash
+		wantErr string
+	}{
+		{
+			name:    "a parent update the server rejects fails SetConflicting",
+			target:  func(grandparent, _ *bt.Tx) *chainhash.Hash { return grandparent.TxIDChainHash() },
+			wantErr: "could not update the conflicting children",
+		},
+		{
+			name:    "a conflicting flag the server rejects fails SetConflicting",
+			target:  func(_, tx *bt.Tx) *chainhash.Hash { return tx.TxIDChainHash() },
+			wantErr: "could not write the conflicting flag",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*fx = *newTxFixtures(t)
 
-		grandparent := uniqueTx(tests.ParentTx.Clone())
-		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+			grandparent := uniqueTx(tests.ParentTx.Clone())
+			fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
 
-		_, err := store.Create(ctx, grandparent, 999)
-		require.NoError(t, err)
+			_, err := store.Create(ctx, grandparent, 999)
+			require.NoError(t, err)
 
-		_, err = store.Create(ctx, fx.tx, 1000)
-		require.NoError(t, err)
+			_, err = store.Create(ctx, fx.tx, 1000)
+			require.NoError(t, err)
 
-		key, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, fx.tx.TxIDChainHash().CloneBytes())
-		require.NoError(t, err)
+			key, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, tc.target(grandparent, fx.tx).CloneBytes())
+			require.NoError(t, err)
 
-		restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
-			for _, r := range records {
-				// Only the flag write: the read of the record before it must still succeed.
-				if _, read := r.(*aerospike.BatchRead); !read && bytes.Equal(r.BatchRec().Key.Digest(), key.Digest()) {
-					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+			restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+				for _, r := range records {
+					// Only writes: the reads of the records before them must still succeed.
+					if _, read := r.(*aerospike.BatchRead); !read && bytes.Equal(r.BatchRec().Key.Digest(), key.Digest()) {
+						r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+					}
 				}
-			}
-		})
-		t.Cleanup(restore)
+			})
+			t.Cleanup(restore)
 
-		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
-		restore()
-		require.ErrorContains(t, err, "could not write the conflicting flag")
-	})
+			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
+			restore()
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 
 	t.Run("three-level chain cascades to all descendants", func(t *testing.T) {
 		*fx = *newTxFixtures(t)
