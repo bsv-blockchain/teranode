@@ -294,14 +294,13 @@ SELECT m.txid, m.mined_height, m.block_id
   FROM tx_mined m
  WHERE m.mined_height >= $1::int AND m.mined_height < $2::int
    AND m.block_id <> 0
-   AND NOT EXISTS (SELECT 1 FROM unnest($3::int[], $4::int[]) AS a(h, b)
-                    WHERE a.h = m.mined_height AND a.b = m.block_id)`
+   AND ((m.mined_height, m.block_id) IN (SELECT a.h, a.b FROM unnest($3::int[], $4::int[]) AS a(h, b))) IS NOT TRUE`
 
 // deleteLosersSQL deletes a known list of rows by their full primary key.
 const deleteLosersSQL = `
 DELETE FROM tx_mined m
  USING unnest($1::bytea[], $2::int[], $3::int[]) AS k(txid, h, b)
- WHERE m.txid = k.txid AND m.mined_height = k.h AND m.block_id = k.b`
+ WHERE m.txid >= k.txid AND m.txid <= k.txid AND m.mined_height = k.h AND m.block_id = k.b`
 
 // loser is one losing containment row.
 type loser struct {
@@ -495,12 +494,11 @@ SELECT count(*)
   FROM (SELECT DISTINCT txid FROM unnest($1::bytea[]) AS k(txid)) AS k
  WHERE EXISTS (SELECT 1 FROM tx_ident i
                 WHERE i.leaf = (get_byte(k.txid, 0) & 7)::smallint AND i.txid = k.txid
-                  AND i.off_chain_since IS NOT NULL)
+                  AND (i.off_chain_since + 0) IS NOT NULL OFFSET 0)
    AND NOT EXISTS (SELECT 1 FROM tx_mined m
                     WHERE m.txid = k.txid
                       AND m.mined_height >= $2::int AND m.mined_height < $3::int
-                      AND EXISTS (SELECT 1 FROM unnest($4::int[], $5::int[]) AS a(h, b)
-                                   WHERE a.h = m.mined_height AND a.b = m.block_id)
+                      AND ((m.mined_height, m.block_id) IN (SELECT a.h, a.b FROM unnest($4::int[], $5::int[]) AS a(h, b))) IS TRUE
                    OFFSET 0)`
 
 // countForkOnly gauges the first no-winner case of the design: a transaction only a losing block
@@ -517,7 +515,7 @@ func (s *Store) countForkOnly(ctx context.Context, wLo, wHi uint32, heights, ids
 	}
 
 	var n int64
-	if err := s.pool.QueryRow(ctx, forkOnlySQL, txids, int32(wLo), int32(wHi), heights, ids).Scan(&n); err != nil { //nolint:gosec // heights fit int32
+	if err := s.pool.QueryRow(ctx, inline(forkOnlySQL, lit{2, int64(wLo)}, lit{3, int64(wHi)}), txids, heights, ids).Scan(&n); err != nil { //nolint:gosec // heights fit int32
 		return errors.NewStorageError("[utxoset][stamp] count fork-only transactions", err)
 	}
 
@@ -585,7 +583,7 @@ func (d *stampDrain) tryRaiseFence(ctx context.Context, wLo, wHi uint32, heights
 }
 
 func (s *Store) findLosers(ctx context.Context, q querier, wLo, wHi uint32, heights, ids []int32) ([]loser, error) {
-	rows, err := q.Query(ctx, findLosersSQL, int32(wLo), int32(wHi), heights, ids) //nolint:gosec // heights fit int32
+	rows, err := q.Query(ctx, inline(findLosersSQL, lit{1, int64(wLo)}, lit{2, int64(wHi)}), heights, ids) //nolint:gosec // heights fit int32
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][stamp] find losers in partition %d", wLo, err)
 	}
@@ -657,9 +655,9 @@ WITH win AS MATERIALIZED (
 m AS MATERIALIZED (
     SELECT m.txid, m.mined_height, m.block_id
       FROM tx_mined m
-      JOIN win ON win.h = m.mined_height AND win.b = m.block_id
      WHERE m.mined_height >= $6::int AND m.mined_height < $7::int
        AND m.txid >= $1::bytea AND m.txid <= $2::bytea
+       AND ((m.mined_height, m.block_id) IN (SELECT win.h, win.b FROM win)) IS TRUE
      ORDER BY m.txid
 ),
 del AS (
@@ -669,9 +667,10 @@ del AS (
     RETURNING i.txid, (i.off_chain_since IS NOT NULL) AS marker_set
 ),
 w AS MATERIALIZED (
-    SELECT m.txid, m.mined_height AS h, m.block_id AS b, del.marker_set
-      FROM del
-      JOIN m ON m.txid = del.txid
+    SELECT m.txid, m.mined_height AS h, m.block_id AS b,
+           (m.txid IN (SELECT d.txid FROM del d WHERE d.marker_set)) IS TRUE AS marker_set
+      FROM m
+     WHERE (m.txid IN (SELECT d.txid FROM del d)) IS TRUE
 ),
 hit AS MATERIALIZED (
     SELECT c.ukey, w.txid, w.h, w.b
@@ -690,7 +689,7 @@ hit AS MATERIALIZED (
 upd AS (
     UPDATE utxo u SET mined_height = hit.h, block_id = hit.b
       FROM hit
-     WHERE u.leaf = $3::smallint AND u.ukey = hit.ukey AND u.txid = hit.txid
+     WHERE u.leaf = $3::smallint AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid
        AND u.mined_height = 0
     RETURNING 1
 )
@@ -732,8 +731,7 @@ SELECT k.txid
           AND m.mined_height >= $2::int
           AND (m.mined_height < $3::int
                OR m.mined_height > $6::int
-               OR EXISTS (SELECT 1 FROM unnest($4::int[], $5::int[]) AS a(h, b)
-                           WHERE a.h = m.mined_height AND a.b = m.block_id))
+               OR ((m.mined_height, m.block_id) IN (SELECT a.h, a.b FROM unnest($4::int[], $5::int[]) AS a(h, b))) IS TRUE)
        OFFSET 0)`
 
 // slabBounds is the txid range of one page: every txid whose first byte is the page number.
@@ -779,7 +777,7 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 	// create carries its block and tx_ident is empty: on mainnet near height 875,000 the
 	// statement read about 30 GB of tx_mined for each partition, to change no row.
 	var hasIdentity bool
-	if err := dbTx.QueryRow(ctx, slabHasIdentitySQL, lo, hi, leaf).Scan(&hasIdentity); err != nil {
+	if err := dbTx.QueryRow(ctx, inline(slabHasIdentitySQL, lit{3, int64(leaf)}), lo, hi).Scan(&hasIdentity); err != nil {
 		return pruner.StampPageResult{}, errors.NewStorageError("[utxoset][stamp] identity check for page %d of partition %d", page, wLo, err)
 	}
 
@@ -800,8 +798,8 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 		return res, nil
 	}
 
-	if err := dbTx.QueryRow(ctx, stampPageSQL, lo, hi, leaf, heights, ids, int32(wLo), int32(wHi)). //nolint:gosec // heights fit int32
-													Scan(&res.Rows, &res.Transactions, &res.UTXOs, &res.MarkerSetWinners, &distinct); err != nil {
+	if err := dbTx.QueryRow(ctx, inline(stampPageSQL, lit{3, int64(leaf)}, lit{6, int64(wLo)}, lit{7, int64(wHi)}), lo, hi, heights, ids). //nolint:gosec // heights fit int32
+																		Scan(&res.Rows, &res.Transactions, &res.UTXOs, &res.MarkerSetWinners, &distinct); err != nil {
 		return pruner.StampPageResult{}, errors.NewStorageError("[utxoset][stamp] page %d of partition %d", page, wLo, err)
 	}
 
@@ -836,6 +834,10 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 	return res, nil
 }
 
+const stampSuspectMarkerSQL = `
+	UPDATE tx_ident i SET off_chain_since = $3::int
+	 WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[]) AND i.off_chain_since IS NULL`
+
 // judgeSuspects is the second case of a transaction with no winner: an identity row that
 // believes itself mined, was first seen before this partition, and has no containment row the
 // chain confirms anywhere. Left alone it leaks for ever, because the stamp never matches it and
@@ -846,7 +848,7 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi uint32, anc *chainancestry.Ancestry, lo, hi []byte, leaf int16) (int64, error) {
 	s := d.store
 
-	rows, err := dbTx.Query(ctx, suspectsInSlabSQL, lo, hi, leaf, int32(wLo)) //nolint:gosec // a height fits int32
+	rows, err := dbTx.Query(ctx, inline(suspectsInSlabSQL, lit{3, int64(leaf)}, lit{4, int64(wLo)}), lo, hi)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] list suspects", err)
 	}
@@ -889,8 +891,8 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 
 	heights, ids := anc.Pairs(wHi, anc.Hi())
 
-	judged, err := queryTxids(ctx, dbTx, judgeSuspectsSQL, suspects,
-		int32(floors.DroppedFloor), int32(wHi), heights, ids, int32(anc.Hi())) //nolint:gosec // heights fit int32
+	judged, err := queryTxids(ctx, dbTx, inline(judgeSuspectsSQL, lit{2, int64(floors.DroppedFloor)}, lit{3, int64(wHi)}), suspects,
+		heights, ids, int32(anc.Hi())) //nolint:gosec // heights fit int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] judge suspects", err)
 	}
@@ -904,10 +906,8 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 		txids = append(txids, judged[i][:])
 	}
 
-	tag, err := dbTx.Exec(ctx, `
-		UPDATE tx_ident i SET off_chain_since = $3::int
-		 WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[]) AND i.off_chain_since IS NULL`,
-		leaf, txids, int32(anc.Hi())) //nolint:gosec // a height fits int32
+	tag, err := dbTx.Exec(ctx, inline(stampSuspectMarkerSQL, lit{1, int64(leaf)}),
+		txids, int32(anc.Hi())) //nolint:gosec // a height fits int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] mark suspects unmined", err)
 	}
@@ -1025,6 +1025,8 @@ SELECT k.txid, u.mined_height, u.block_id
    OFFSET 0
  ) AS u`
 
+const auditIdentitySQL = `SELECT count(*) FROM tx_ident i WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[])`
+
 // auditWindow is the sampled detector for invariant I1, run after the last page and before the
 // completion record. For each sampled winner it checks that no identity row is left and that
 // every live UTXO carries the winner's pair, or (h, 0) with h above zero, which is the
@@ -1102,8 +1104,7 @@ func (s *Store) auditWindow(ctx context.Context, wLo, wHi uint32, anc *chainance
 	// No identity row may be left for a winner.
 	for _, g := range leafGroups(txids) {
 		var n int
-		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_ident i WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[])`,
-			g.leaf, g.txids).Scan(&n); err != nil {
+		if err := s.pool.QueryRow(ctx, inline(auditIdentitySQL, lit{1, int64(g.leaf)}), g.txids).Scan(&n); err != nil {
 			return errors.NewStorageError("[utxoset][stamp] audit identity", err)
 		}
 

@@ -132,7 +132,7 @@ func TestConflictingStatementsNeverScanTheirTables(t *testing.T) {
 	})
 }
 
-// TestDeleteStatementNeverScansItsTables pins the plans of deleteTxSQL and deleteLockSQL at 16 keys with nested loops
+// TestDeleteStatementNeverScansItsTables pins the plans of deleteTxSQL and deleteLockSQL at 16 keys of one leaf with nested loops
 // off. Every arm used to join the keys with USING, the shape that on Hetzner mainnet on
 // 2026-10-23 hash-joined on the transaction id over a sequential scan of every UTXO partition.
 // Delete passes one hash today, but deleteIn takes a batch, so the plan is checked at the size a
@@ -151,9 +151,17 @@ func TestDeleteStatementNeverScansItsTables(t *testing.T) {
 	_, _, err = s.SpendAndCreate(ctx, child, 101)
 	require.NoError(t, err)
 
-	keys := []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}
+	leaf := LeafFor(parent.TxIDChainHash()[:])
+
+	keys := []chainhash.Hash{*parent.TxIDChainHash()}
+	if LeafFor(child.TxIDChainHash()[:]) == leaf {
+		keys = append(keys, *child.TxIDChainHash())
+	}
+
 	for i := 0; len(keys) < 16; i++ {
-		keys = append(keys, chainhash.HashH([]byte{byte(i)}))
+		if h := chainhash.HashH([]byte{byte(i), byte(i >> 8)}); LeafFor(h[:]) == leaf {
+			keys = append(keys, h)
+		}
 	}
 
 	leaves := make([]int16, 0, len(keys))
@@ -168,7 +176,7 @@ func TestDeleteStatementNeverScansItsTables(t *testing.T) {
 		his = append(his, Pack(keys[i][:], ^uint32(0)))
 	}
 
-	root := explainUnderNoNestloop(t, s, ctx, deleteTxSQL, leaves, txids, los, his)
+	root := explainUnderNoNestloop(t, s, ctx, inline(deleteTxSQL, lit{5, int64(leaf)}), leaves, txids, los, his)
 
 	walkPlan(root, func(n planNode) {
 		for _, table := range []string{"utxo", "spend_journal", "tx_ident", "tx_mined", "tx_body", "preserved_parent"} {
@@ -181,7 +189,7 @@ func TestDeleteStatementNeverScansItsTables(t *testing.T) {
 		require.NotContains(t, n.NodeType, "Hash Join", "a delete arm joins")
 	})
 
-	lockRoot := explainUnderNoNestloop(t, s, ctx, deleteLockSQL, leaves, txids)
+	lockRoot := explainUnderNoNestloop(t, s, ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), txids)
 
 	walkPlan(lockRoot, func(n planNode) {
 		for _, table := range []string{"tx_ident", "tx_mined"} {

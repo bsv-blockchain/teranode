@@ -58,7 +58,7 @@ WITH hit AS (
 )
 UPDATE utxo u SET mined_height = hit.h, block_id = hit.b
   FROM hit
- WHERE u.leaf = hit.leaf AND u.ukey = hit.ukey AND u.txid = hit.txid`
+ WHERE u.leaf = hit.leaf AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid`
 
 // TxMinedPartitionBlocks is the width of one tx_mined partition.
 //
@@ -388,12 +388,22 @@ UPDATE tx_mined_floor SET floor = GREATEST(floor, %[2]d) WHERE id = 0;`, wLo, w.
 // preDropCheck reports whether any identity row is still joined to a containment row of the
 // named partition.
 func (s *Store) preDropCheck(ctx context.Context, window string) (bool, error) {
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(preDropCheckSQL, window))
+	// It reads every identity row by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
 	if err != nil {
 		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
 	}
 
-	defer rows.Close()
+	defer rollbackScanTx(dbTx)
+
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	rows, err := dbTx.Query(scanCtx, fmt.Sprintf(preDropCheckSQL, window))
+	if err != nil {
+		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
+	}
+
+	defer func() { cancelScan(); rows.Close() }()
 
 	found := rows.Next()
 

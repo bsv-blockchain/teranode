@@ -255,12 +255,21 @@ type tableHorizon struct {
 // in hand, so a failed read leaves all of them as they were. A table with no partition has
 // nothing overdue and no first height to report.
 func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error {
+	const readHorizonsErr = "[utxoset] read reclaim horizons"
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), horizonReadTimeout)
 	defer cancel()
 
-	rows, err := s.pool.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
+	// A read of the catalog, which runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
 	if err != nil {
-		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
+		return errors.NewStorageError(readHorizonsErr, err)
+	}
+
+	defer rollbackScanTx(dbTx)
+
+	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
+	if err != nil {
+		return errors.NewStorageError(readHorizonsErr, err)
 	}
 
 	held := map[string]tableHorizon{}
@@ -288,7 +297,7 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 	rows.Close()
 
 	if err := rows.Err(); err != nil {
-		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
+		return errors.NewStorageError(readHorizonsErr, err)
 	}
 
 	for _, table := range reclaimTables {

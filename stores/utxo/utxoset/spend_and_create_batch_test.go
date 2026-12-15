@@ -515,24 +515,126 @@ CREATE TRIGGER batchtest_one_identity_per_tx BEFORE INSERT ON tx_ident
 	require.Equal(t, 1, utxoCount(t, s, ctx, ps[1]), "the UTXO it lied about is untouched")
 }
 
-// TestStorePlansEveryStatementWithItsParameters pins the pool setting that keeps the wide
-// statements linear. PostgreSQL moves a prepared statement to a generic plan after five
-// executions, and a generic plan cannot see how long the arrays are or how selective the flag
-// masks are. Measured on a 40,000-row UTXO table, the 500-key spend statement went from 8 ms to
-// 1,070 ms at exactly the sixth execution. The setting is what stops that, so its absence is a
-// regression even though every functional test would still pass.
-func TestStorePlansEveryStatementWithItsParameters(t *testing.T) {
+// TestStoreStatementsStayLinearInBatchWidth pins the pool settings that let every connection keep
+// one plan per statement, and times the batch statements on those plans at widths 1 to 2,048:
+// a plan that rescanned one side of a join for each row of the other would be quadratic.
+func TestStoreStatementsStayLinearInBatchWidth(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, ctx := newTestStore(t)
 
-	var mode string
-	require.NoError(t, s.pool.QueryRow(ctx, `SHOW plan_cache_mode`).Scan(&mode))
-	require.Equal(t, "force_custom_plan", mode)
+	for setting, want := range map[string]string{
+		"plan_cache_mode":  "force_generic_plan",
+		"jit":              "off",
+		"enable_seqscan":   "off",
+		"enable_hashjoin":  "off",
+		"enable_mergejoin": "off",
+	} {
+		var got string
+		require.NoError(t, s.pool.QueryRow(ctx, "SHOW "+setting).Scan(&got))
+		require.Equal(t, want, got, setting)
+	}
 
-	var jit string
-	require.NoError(t, s.pool.QueryRow(ctx, `SHOW jit`).Scan(&jit))
-	require.Equal(t, "off", jit)
+	const (
+		runs   = 50
+		height = uint32(700_100)
+	)
+
+	widths := []int{1, 10, 100, 500, 2048}
+	fastest := map[string]map[int]time.Duration{}
+
+	record := func(op string, width int, d time.Duration) {
+		if fastest[op] == nil {
+			fastest[op] = map[int]time.Duration{}
+		}
+
+		if best, ok := fastest[op][width]; !ok || d < best {
+			fastest[op][width] = d
+		}
+	}
+
+	mined := &utxo.CreateOptions{MinedBlockInfos: []utxo.MinedBlockInfo{{BlockID: 7, BlockHeight: height, OnLongestChain: true}}}
+
+	parent := mkTx(t, 2048, 5_000)
+	_, err := s.Create(ctx, parent, height, utxo.WithMinedBlockInfo(mined.MinedBlockInfos[0]))
+	require.NoError(t, err)
+
+	salt := uint64(1)
+
+	for _, width := range widths {
+		for r := 0; r < runs; r++ {
+			for _, route := range []struct {
+				op      string
+				options *utxo.CreateOptions
+			}{{"create, identity route", &utxo.CreateOptions{}}, {"create, block route", mined}} {
+				items := make([]*createItem, width)
+
+				for i := range items {
+					salt++
+					items[i] = &createItem{tx: mkTx(t, 1, salt), blockHeight: height, options: route.options, done: make(chan createResult, 1)}
+				}
+
+				start := time.Now()
+				s.sendCreateBatch(items)
+				record(route.op, width, time.Since(start))
+
+				for _, it := range items {
+					require.NoError(t, (<-it.done).err, route.op)
+				}
+			}
+
+			salt++
+			child := spenderOfOutputs(t, parent, width, salt)
+
+			start := time.Now()
+			_, err := spendOnly(ctx, s, child, height)
+			record("spend", width, time.Since(start))
+			require.NoError(t, err)
+
+			spends, err := utxo.GetSpends(child)
+			require.NoError(t, err)
+
+			start = time.Now()
+			require.NoError(t, s.Unspend(ctx, spends))
+			record("unspend", width, time.Since(start))
+		}
+	}
+
+	// The fastest of 50 runs, per key. A rescan per row costs about 20 times more per key at 2,048
+	// than at 100, and a linear plan about the same, so 4 times leaves room for noise.
+	for op, byWidth := range fastest {
+		perKey := func(w int) float64 { return float64(byWidth[w]) / float64(w) }
+
+		t.Logf("%s: per key %v at 100, %v at 500, %v at 2048", op,
+			time.Duration(perKey(100)), time.Duration(perKey(500)), time.Duration(perKey(2048)))
+
+		require.LessOrEqual(t, perKey(500), 4*perKey(100), "%s at width 500", op)
+		require.LessOrEqual(t, perKey(2048), 4*perKey(100), "%s at width 2048", op)
+	}
+}
+
+// spenderOfOutputs spends the first n outputs of parent in one transaction; salt makes each
+// spender's txid its own.
+func spenderOfOutputs(t *testing.T, parent *bt.Tx, n int, salt uint64) *bt.Tx {
+	t.Helper()
+
+	child := bt.NewTx()
+
+	var total uint64
+
+	for v := 0; v < n; v++ {
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{
+			TxIDHash:      parent.TxIDChainHash(),
+			Vout:          uint32(v), //nolint:gosec // n is at most 2,048
+			LockingScript: parent.Outputs[v].LockingScript,
+			Satoshis:      parent.Outputs[v].Satoshis,
+		}))
+		total += parent.Outputs[v].Satoshis
+	}
+
+	child.AddOutput(&bt.Output{Satoshis: total - 1_000 - salt%1_000, LockingScript: parent.Outputs[0].LockingScript})
+
+	return child
 }
 
 // TestSpendAndCreateBatchDeferredForgeryStaysRejected is the case the claim snapshot exists
