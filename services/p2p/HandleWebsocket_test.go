@@ -1520,6 +1520,11 @@ func TestGetNodeStatusMessage_PopulatesCache(t *testing.T) {
 	msg := s.getNodeStatusMessage(context.Background())
 	require.NotNil(t, msg)
 	require.Same(t, msg, s.latestNodeStatus.Load())
+	require.Nil(t, msg.AlertSequence, "no alert client: alert_sequence is omitted")
+
+	alertSequence := uint32(3)
+	s.alertSequence.Store(&alertSequence)
+	require.Equal(t, &alertSequence, s.getNodeStatusMessage(context.Background()).AlertSequence)
 }
 
 // TestSendInitialNodeStatuses_SlowBlockchainDoesNotBlockCaller is a regression
