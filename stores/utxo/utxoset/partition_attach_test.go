@@ -539,36 +539,45 @@ func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 func TestPrunerReclaimsWhenTheRangeAheadFails(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newTestStore(t)
-
-	svc, err := s.GetPrunerService()
-	require.NoError(t, err)
-
 	const leaf = 3000
 
 	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
-	ahead := partitionSpec{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+1)}
+	for _, tc := range []struct {
+		name  string
+		ahead partitionSpec
+	}{
+		{"spend journal", partitionSpec{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+1)}},
+		{"tx body", partitionSpec{parent: "tx_body", child: fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks+1)}},
+		{"tx mined", partitionSpec{parent: "tx_mined", child: fmt.Sprintf("tx_mined_w%d", leaf+1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
 
-	old := uint32(leaf - 2)
-	require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
 
-	// A standalone table of the name the step would create, which the attach refuses to adopt.
-	_, err = s.pool.Exec(ctx, `CREATE TABLE `+ahead.child+` (x int)`)
-	require.NoError(t, err)
+			old := uint32(leaf - 2)
+			require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
 
-	failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead"))
+			// A standalone table of the name the step would create, which the attach refuses to adopt.
+			_, err = s.pool.Exec(ctx, `CREATE TABLE `+tc.ahead.child+` (x int)`)
+			require.NoError(t, err)
 
-	_, err = svc.Prune(ctx, height, "test")
-	require.Error(t, err, "the pass reports the failed step")
-	require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead")))
-	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "the drops ran regardless")
+			failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead"))
 
-	_, err = s.pool.Exec(ctx, `DROP TABLE `+ahead.child)
-	require.NoError(t, err)
+			_, err = svc.Prune(ctx, height, "test")
+			require.Error(t, err, "the pass reports the failed step")
+			require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead")))
+			require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "the drops ran regardless")
 
-	_, err = svc.Prune(ctx, height+1, "test")
-	require.NoError(t, err)
-	require.True(t, s.partitionAttached(ctx, ahead), "the next pass retries the range it could not create")
+			_, err = s.pool.Exec(ctx, `DROP TABLE `+tc.ahead.child)
+			require.NoError(t, err)
+
+			_, err = svc.Prune(ctx, height+1, "test")
+			require.NoError(t, err)
+			require.True(t, s.partitionAttached(ctx, tc.ahead), "the next pass retries the range it could not create")
+		})
+	}
 }
 
 func TestPrunerReclaimsWhenRangeAheadWaitsForLock(t *testing.T) {
