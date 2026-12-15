@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 )
 
 const laneAuditCommand = "audit-lane-coverage"
@@ -162,8 +163,9 @@ func laneAuditStoreURL(u *url.URL) *url.URL {
 	return &withTimeout
 }
 
-// laneAuditScan reads the UTXO store's records against chain.
-type laneAuditScan func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error)
+// laneAuditScan reads the UTXO store's records against chain. With numbering set, the same scan
+// also writes each transaction that takes a backfill position to it.
+type laneAuditScan func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error)
 
 func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, out io.Writer) func(args []string) error {
 	return func(args []string) error {
@@ -189,9 +191,9 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 		defer release()
 
 		// The progress lines are all out before the report starts.
-		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		scanThenFlush := func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 			defer stopProgress()
-			return scan(ctx, chain)
+			return scan(ctx, chain, numbering)
 		}
 
 		chain, err := openLaneAuditChain(logger, tSettings)
@@ -216,13 +218,15 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 }
 
 // laneAuditAerospikeOptions is how the command runs the Aerospike scan, less its progress lines.
-func laneAuditAerospikeOptions(tSettings *settings.Settings, f *laneAuditFlags, partitions []int, external aerospike.LaneAuditBlobs) aerospike.LaneAuditOptions {
+// A conversion passes its numbering index; the audit passes nil.
+func laneAuditAerospikeOptions(tSettings *settings.Settings, f *laneAuditFlags, partitions []int, external aerospike.LaneAuditBlobs, numbering *backfill.SourceIndex) aerospike.LaneAuditOptions {
 	return aerospike.LaneAuditOptions{
 		Partitions:    partitions,
 		Workers:       *f.workers,
 		External:      external,
 		ParentSamples: *f.parentSamples,
 		ReadPolicy:    util.GetAerospikeReadPolicy(tSettings),
+		Numbering:     numbering,
 	}
 }
 
@@ -277,8 +281,8 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 			util.CloseAerospikeClient(storeURL.Host)
 		}
 
-		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-			opts := laneAuditAerospikeOptions(tSettings, f, partitions, external)
+		return func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+			opts := laneAuditAerospikeOptions(tSettings, f, partitions, external, numbering)
 			opts.Progress = partitionProgress(say, len(partitions))
 
 			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, opts)
@@ -305,10 +309,10 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 			return nil, release, err
 		}
 
-		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		return func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 			started := time.Now()
 
-			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, *f.parentSamples, func(table string, rows int64) {
+			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, *f.parentSamples, numbering, func(table string, rows int64) {
 				say(fmt.Sprintf("read %d rows of %s, %.0f rows a second\n", rows, table, float64(rows)/time.Since(started).Seconds()))
 			})
 			if tally != nil {
@@ -382,7 +386,7 @@ func runLaneAudit(ctx context.Context, chainSrc laneAuditChain, scan laneAuditSc
 
 	_, _ = fmt.Fprintf(out, "best block %s at height %d; %d main-chain blocks from height %d\n", tip.Hash, tip.Height, len(chain.Blocks), fromHeight)
 
-	tally, err := scan(ctx, chain)
+	tally, err := scan(ctx, chain, nil)
 	if err != nil {
 		return err
 	}

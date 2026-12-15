@@ -127,6 +127,9 @@ Usage: teranode-cli <command> [options]
 |                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
 |                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
 |                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
+|                      |                                                | `--count-only` - Write the numbering's manifest, no segment      |
+|                      |                                                | `--work-dir` - Scratch directory (default: the manifest's)      |
+|                      |                                                | `--seen-cache-mib` - Placed-set block cache (default: 64)       |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
@@ -495,6 +498,20 @@ record. A store with gaps is listed and no segment is recorded, but what the sca
 still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.
 
+The same scan also numbers the store: each transaction without a lane position, other than a
+coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
+manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
+main-chain block's mined step is unfinished (`mined_set` false), since it would count that block's
+transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
+(`--help` lists them). A run without it that finds transactions to number lists them as gaps and
+writes no manifest.
+
+A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
+and a run that numbers a manifest from that index also builds a set of placed transactions there.
+A dry run builds only the index. A run that stops before the scan, because the newest segment is
+already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
+every table), so point `--work-dir` at a volume with room for it.
+
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
 they may start; shadow is then not strict until a run without `--reopen` completes a segment again.
@@ -503,7 +520,10 @@ Options:
 
 - `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
 - `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
-- `--reopen`: Record an empty, unfinished segment above a complete one, with no audit
+- `--reopen`: Record an empty, unfinished segment above a complete one, with no audit; refuses `--count-only`
+- `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` to continue it
+- `--work-dir`: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
+- `--seen-cache-mib`: Block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
 - `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
 
 `teranode-cli convert-lane-history --help` has the full rules.
