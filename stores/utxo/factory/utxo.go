@@ -99,6 +99,10 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 		return nil, err
 	}
 
+	if err := tSettings.UtxoStore.CheckNettedListWrite(); err != nil {
+		return nil, err
+	}
+
 	var port int
 
 	var err error

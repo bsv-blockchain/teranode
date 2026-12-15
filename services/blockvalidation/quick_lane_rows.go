@@ -494,7 +494,12 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 	if err != nil {
 		u.logger.Warnf("[%s][%s] the block is stored not yet mined, for the setMined worker: %v", caller, block.Hash().String(), err)
 		u.enqueueSetMined(block.Hash())
+
+		return
 	}
+
+	// At lanes the block's rows rest on its member count alone until its sample reads some members.
+	u.queueLaneSample(block.Hash())
 }
 
 // storeQuickLaneBitmaps writes the lane bitmaps file of each of block's subtrees, bitmaps[i] for
