@@ -672,21 +672,43 @@ func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) {
 		return
 	}
 
-	value := make([]byte, 0, chainhash.HashSize*(len(b.skippedForkRecheck)+len(b.skippedForkRechecking)))
-
+	list := make(map[chainhash.Hash]struct{}, len(b.skippedForkRecheck)+len(b.skippedForkRechecking))
 	for hash := range b.skippedForkRecheck {
-		value = append(value, hash[:]...)
+		list[hash] = struct{}{}
 	}
 
 	for _, hash := range b.skippedForkRechecking {
-		if _, owed := b.skippedForkRecheck[hash]; !owed {
-			value = append(value, hash[:]...)
+		list[hash] = struct{}{}
+	}
+
+	// A list the record already holds is not written again, so a recheck that judges nothing, which
+	// runs on every pass while one is owed, writes nothing.
+	if b.skippedForkRecorded != nil && len(list) == len(b.skippedForkRecorded) {
+		same := true
+
+		for hash := range list {
+			if _, ok := b.skippedForkRecorded[hash]; !ok {
+				same = false
+				break
+			}
+		}
+
+		if same {
+			return
 		}
 	}
 
-	if err := b.blockchainClient.SetState(ctx, SkippedForkRecheckStateKey, value); err != nil {
-		b.logger.Errorf("[BlockAssembler] error recording %d transactions whose mark off waits for the lane index, keeping them in memory only: %v", len(value)/chainhash.HashSize, err)
+	value := make([]byte, 0, chainhash.HashSize*len(list))
+	for hash := range list {
+		value = append(value, hash[:]...)
 	}
+
+	if err := b.blockchainClient.SetState(ctx, SkippedForkRecheckStateKey, value); err != nil {
+		b.logger.Errorf("[BlockAssembler] error recording %d transactions whose mark off waits for the lane index, keeping them in memory only: %v", len(list), err)
+		return
+	}
+
+	b.skippedForkRecorded = list
 }
 
 // loadLaneRecheck puts back on skippedForkRecheck, at utxostore_laneMigration lanes, the
@@ -711,6 +733,11 @@ func (b *BlockAssembler) loadLaneRecheck(ctx context.Context) error {
 	hashes := make([]chainhash.Hash, 0, len(data)/chainhash.HashSize)
 	for i := 0; i < len(data); i += chainhash.HashSize {
 		hashes = append(hashes, chainhash.Hash(data[i:i+chainhash.HashSize]))
+	}
+
+	b.skippedForkRecorded = make(map[chainhash.Hash]struct{}, len(hashes))
+	for _, hash := range hashes {
+		b.skippedForkRecorded[hash] = struct{}{}
 	}
 
 	if len(hashes) > 0 {

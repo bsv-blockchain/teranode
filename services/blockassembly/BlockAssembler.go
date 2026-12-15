@@ -347,6 +347,9 @@ type BlockAssembler struct {
 	// skippedForkRechecking holds the hashes a recheck is checking, which saveLaneRecheck keeps in
 	// the record until the check has finished.
 	skippedForkRechecking []chainhash.Hash
+	// skippedForkRecorded is the list SkippedForkRecheckStateKey last recorded, so saveLaneRecheck
+	// writes only a list that changed; nil before the first write or read.
+	skippedForkRecorded map[chainhash.Hash]struct{}
 
 	// currentRunningState tracks the current operational state
 	currentRunningState atomic.Value

@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobopts "github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -412,6 +413,9 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	ba, store, items := markerWithStore(t)
 	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
+	counting := &countingStateClient{ClientI: ba.blockchainClient}
+	ba.blockchainClient = counting
+
 	best, _, err := ba.blockchainClient.GetBestBlockHeader(t.Context())
 	require.NoError(t, err)
 
@@ -448,10 +452,13 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.NoError(t, ba.finishSkippedForkMarkAtStart(t.Context()))
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck)
 
+	writes := counting.recheckWrites
+
 	judged, err := ba.recheckSkippedForkMarks(t.Context())
 	require.NoError(t, err)
 	require.False(t, judged)
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "a recheck the index still cannot judge keeps it owed")
+	require.Equal(t, writes, counting.recheckWrites, "a recheck that changes nothing, which runs on every pass while one is owed, writes no record")
 
 	// The index now holds lane 1 from position 1, and no row takes 3: the recheck finishes the mark off.
 	rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
@@ -478,6 +485,21 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.Equal(t, map[chainhash.Hash]struct{}{still: {}}, ba.skippedForkRecheck)
 	require.ElementsMatch(t, []chainhash.Hash{txs[2], still}, duringMark, "the record keeps it until its mark off is written")
 	require.Equal(t, []chainhash.Hash{still}, recordedLaneRecheck(t, ba), "and drops it after")
+}
+
+// countingStateClient counts the writes of SkippedForkRecheckStateKey.
+type countingStateClient struct {
+	blockchain.ClientI
+
+	recheckWrites int
+}
+
+func (c *countingStateClient) SetState(ctx context.Context, key string, data []byte) error {
+	if key == SkippedForkRecheckStateKey {
+		c.recheckWrites++
+	}
+
+	return c.ClientI.SetState(ctx, key, data)
 }
 
 // recordedLaneRecheck is the list saveLaneRecheck recorded under SkippedForkRecheckStateKey.
