@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -8,11 +9,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOverlappingPrunerDoesNotCountAPeersPartitionDrop(t *testing.T) {
+	s, ctx := newTestStore(t)
+	require.NoError(t, s.ensureTxMinedPartition(ctx, 100))
+
+	tip := stampThrough(t, s, ctx, 0, nil)
+	before := testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined"))
+
+	s.dropHook = func(window string) {
+		// Someone else removed the table first and left its completion record and the floor behind.
+		_, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE %s`, window))
+		require.NoError(t, err)
+		s.dropHook = nil
+	}
+
+	require.Zero(t, dropStamped(t, s, ctx, tip))
+	require.Equal(t, before, testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined")))
+
+	var records int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined_stamped WHERE window_start = 0`).Scan(&records))
+	require.Zero(t, records, "the completion record goes with the table")
+
+	floors, err := s.Floors(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(TxMinedPartitionBlocks), floors.DroppedFloor)
+}
+
 // TestUTXORowsCarryTheirParentsBlockFacts pins the two columns the read path relies on once
 // a transaction's tx_mined partition has been dropped: the height and block of the
 // transaction that made the UTXO. Both fixed width, placed before the variable-length
 // script so alignment costs nothing.
 func TestUTXORowsCarryTheirParentsBlockFacts(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	var names []string
@@ -47,6 +76,8 @@ func TestUTXORowsCarryTheirParentsBlockFacts(t *testing.T) {
 // height-leading key cannot be probed by transaction id without a skip scan over every
 // height in the partition.
 func TestMembershipTableIsKeyedByTransactionIdFirst(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	require.NoError(t, s.ensureTxMinedPartition(ctx, 700_000))
@@ -67,6 +98,8 @@ func TestMembershipTableIsKeyedByTransactionIdFirst(t *testing.T) {
 // create for a height inside it fails instead of recreating the partition, because a block
 // re-offered after its partition retired would otherwise claim every transaction in it afresh.
 func TestDroppedMembershipWindowsCannotComeBack(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	require.NoError(t, s.ensureTxMinedPartition(ctx, 100))
@@ -88,6 +121,8 @@ func TestDroppedMembershipWindowsCannotComeBack(t *testing.T) {
 // The other two floors are already at or above the partition's upper bound, because the drop's
 // first condition is the completion record the stamp wrote when it advanced them.
 func TestDropWritesOnlyTheDroppedFloor(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	require.NoError(t, s.ensureTxMinedPartition(ctx, 100))
@@ -110,6 +145,8 @@ func TestDropWritesOnlyTheDroppedFloor(t *testing.T) {
 // raised floor alone would be refused by postgres rather than silently leaving the three values
 // out of order.
 func TestFloorRowRefusesAFloorAboveTheFence(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	_, err := s.pool.Exec(ctx, `UPDATE tx_mined_floor SET floor = 3 WHERE id = 0`)
@@ -125,6 +162,8 @@ func TestFloorRowRefusesAFloorAboveTheFence(t *testing.T) {
 // cache, skips the floor read, and the INSERT fails with "no partition of relation" instead of
 // the loud, explained refusal the floor exists to give.
 func TestDroppingAWindowClearsTheEnsureCache(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	require.NoError(t, s.ensureTxMinedPartition(ctx, 100))

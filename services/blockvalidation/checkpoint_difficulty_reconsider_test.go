@@ -73,7 +73,13 @@ func TestReconsider_BelowCheckpoint_RunsExpectedNBitsAndSucceeds(t *testing.T) {
 	defer cancel()
 
 	tSettings := checkpointPrefixSettings(t)
-	bv, client := newNoPersistHarness(ctx, t, tSettings)
+	// The observer is installed at construction: NewBlockValidation starts loops that read the
+	// client field, so swapping it later races them. Only bv goes through it; client is the raw one.
+	var observer *observingNBitsClient
+	bv, client, _ := newHarnessWithSubtreeClient(ctx, t, tSettings, nil, func(c blockchain.ClientI) blockchain.ClientI {
+		observer = &observingNBitsClient{ClientI: c}
+		return observer
+	})
 
 	// Height 1, genuinely mined at the expected difficulty.
 	parent := storeHonestPrefixParent(ctx, t, client, tSettings)
@@ -113,7 +119,10 @@ func TestReconsider_BelowCheckpoint_RunsExpectedNBitsAndSucceeds(t *testing.T) {
 	// Reconsider the ancestor. RevalidateBlock clears mined_set, so re-stamp it the way the
 	// setMined worker would; the descendant's validation waits on the parent's mined state.
 	require.NoError(t, client.RevalidateBlock(ctx, parent.Hash()))
-	require.NoError(t, client.SetBlockMinedSet(ctx, parent.Hash()))
+
+	_, revalidatedMeta, err := client.GetBlockHeader(ctx, parent.Hash())
+	require.NoError(t, err)
+	require.NoError(t, client.SetBlockMinedSet(ctx, parent.Hash(), revalidatedMeta.MinedSetGeneration))
 
 	// The difficulty inputs must still be reachable after the invalidation, which is the whole
 	// claim: the calculator walks parent_id and does not filter invalid rows.
@@ -126,12 +135,9 @@ func TestReconsider_BelowCheckpoint_RunsExpectedNBitsAndSucceeds(t *testing.T) {
 	// grace window.
 	time.Sleep(2 * validationResultGrace)
 
-	// Watch the lookup from here on. Without this the test asserts only that a block it had already
+	// Watch the lookup through bv. Without this the test asserts only that a block it had already
 	// convinced itself was correct is accepted — which stays true if the expected-nBits block is
 	// deleted outright, and is exactly the mutation this test exists to catch.
-	observer := &observingNBitsClient{ClientI: client}
-	bv.blockchainClient = observer
-
 	require.Zero(t, observer.timesAskedAbout(parent.Hash()), "nothing has asked yet")
 
 	// Now the real reconsider pipeline, which since this change evaluates expected nBits for this

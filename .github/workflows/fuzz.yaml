@@ -8,6 +8,13 @@ name: fuzz
 #
 # Keep the matrix below in sync with FUZZ_TARGETS in the Makefile; `make fuzz`
 # runs the same list locally with a smaller budget.
+#
+# On a pull request the 20-target matrix runs only when this file changes. A
+# pull request that changes only the Makefile runs `make fuzz` in one job
+# instead: the same targets at the same 20 s budget, one after another, which
+# also checks the Makefile's list. Pull-request path filters match the whole
+# diff, so every later push to a PR that once touched the Makefile runs this
+# workflow, and 20 instances per push was the cost of that.
 
 on:
   schedule:
@@ -56,9 +63,46 @@ env:
   FUZZMINIMIZETIME: '60s'
 
 jobs:
+  # Picks the 20-job matrix or the single job. Runs on every event, so the
+  # schedule and workflow_dispatch reach the matrix through it.
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      # The pull_request checkout is the merge commit; its first parent is the
+      # base it was merged onto, so HEAD^1..HEAD is the PR's whole change.
+      - name: Checkout code
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Decide matrix or single job
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "matrix=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet HEAD^1 HEAD -- .github/workflows/fuzz.yaml; then
+            echo "matrix=false" >> "$GITHUB_OUTPUT"
+            echo "fuzz.yaml is unchanged: running make fuzz in one job." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "matrix=true" >> "$GITHUB_OUTPUT"
+            echo "fuzz.yaml changed: running the full matrix." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   fuzz:
     name: ${{ matrix.target }}
-    runs-on: teranode-runner-8-core
+    needs: plan
+    if: needs.plan.outputs.matrix == 'true'
+    # arm64: pure Go, no containers. On main (schedule, dispatch) the on-demand
+    # label, which only main's runs of this workflow can use; the PR smoke run
+    # gets the spot label.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     timeout-minutes: ${{ fromJSON(github.event.inputs.timeout_minutes || '45') }}
     strategy:
       # One target finding a crasher must not cancel the others — each is an
@@ -88,6 +132,24 @@ jobs:
             target: FuzzParseRPCRequest
           - pkg: services/rpc/bsvjson
             target: FuzzUnmarshalCmd
+          - pkg: util/lane
+            target: FuzzDecodeDiskPayload
+          - pkg: util/lane
+            target: FuzzDecodeHoleData
+          - pkg: util/lane
+            target: FuzzCheckContainersMatchesValidate
+          - pkg: util/lane
+            target: FuzzDecodeSubtreePositions
+          - pkg: util/lane
+            target: FuzzDecodeProofFile
+          - pkg: util/lane
+            target: FuzzDecodeSubtreeBitmaps
+          - pkg: util/lane/backfill
+            target: FuzzOpenManifest
+          - pkg: stores/utxo/meta
+            target: FuzzNewDataFromLaneMetaBytes
+          - pkg: stores/utxo/meta
+            target: FuzzOwnCacheBytesView
     steps:
       # Nothing otherwise relates timeout_minutes to fuzztime, and a job killed
       # by timeout-minutes is cancelled mid-fuzz - so a deep run with a too-small
@@ -221,5 +283,47 @@ jobs:
           path: |
             ${{ matrix.pkg }}/testdata/fuzz/
             fuzz-${{ matrix.target }}.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # A pull request that changes the Makefile but not this file: every target in
+  # FUZZ_TARGETS at the PR budget, one after another, in one job. make fuzz
+  # stops at the first crasher, so the targets after it do not run on that
+  # push; the job fails either way and the nightly still fuzzes all of them.
+  # No corpus cache here. The log names the crasher's file but not its bytes,
+  # so the file is uploaded as in the matrix job.
+  fuzz-all:
+    name: all targets (make fuzz)
+    needs: plan
+    if: needs.plan.outputs.matrix == 'false'
+    runs-on: bsva-aws-arm64-8
+    # 20 targets at 20 s plus their compiles: ~12-15 min.
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: 'false'
+
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
+        with:
+          build_cache: 'false'
+
+      - name: Fuzz every target in FUZZ_TARGETS
+        run: make fuzz FUZZTIME="$FUZZTIME" FUZZMINIMIZETIME="$FUZZMINIMIZETIME"
+
+      # No seeds are committed under testdata/fuzz/, so this holds only the
+      # crasher. failure() || cancelled(): see "Upload crashers and log" above.
+      - name: Upload crashers
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crashers-all
+          path: '**/testdata/fuzz/'
           if-no-files-found: warn
           retention-days: 30

@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/fork_lost_delta.go b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+index e7d7ee876..e6e47fb3c 100644
+--- a/services/blockassembly/subtreeprocessor/fork_lost_delta.go
++++ b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+@@ -304,7 +304,7 @@ func deriveForkDelta(pre *reorgDelta, mask []atomic.Uint64, union *SortedHashSet
+ 		n += len(chunk)
+ 	}
+ 
+-	delta := &reorgDelta{D1: make([]reorgDeltaNode, 0, n)}
++	delta := &reorgDelta{}
+ 
+ 	// each chunk is let go once copied: the flat delta and the chunks are not held together
+ 	for c := range chunks {

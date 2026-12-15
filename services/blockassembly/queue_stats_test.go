@@ -158,26 +158,26 @@ func TestGetBlockAssemblyQueueStats_ReportsEnforcedQueueMaxItems(t *testing.T) {
 	require.Equal(t, int64(0), resp.QueueMaxItems, "an unbounded queue reports no fill signal")
 }
 
-// TestGetBlockAssemblyState_QueueHeadAge verifies the head-batch age is now
-// surfaced on the full state RPC alongside the existing queue depth.
-func TestGetBlockAssemblyState_QueueHeadAge(t *testing.T) {
+// TestGetBlockAssemblyState_ReadsOnlyAtomics pins that the state call reads nothing through the
+// subtree processor's main loop: the mock registers only atomic reads, so a call such as
+// GetSubtreeHashes panics. Before Start it reports that no processed block is published yet.
+func TestGetBlockAssemblyState_ReadsOnlyAtomics(t *testing.T) {
 	initPrometheusMetrics()
 
 	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
 	mockStp.On("QueueLength").Return(int64(3))
-	mockStp.On("QueueHeadAge").Return(1234 * time.Millisecond)
-	mockStp.On("TxCount").Return(uint64(0))
-	mockStp.On("SubtreeCount").Return(0)
-	mockStp.On("GetCurrentSubtreeSize").Return(0)
-	mockStp.On("GetRemoveMapLength").Return(0)
-	mockStp.On("GetCurrentRunningState").Return(subtreeprocessor.StateRunning)
-	mockStp.On("GetSubtreeHashes", mock.Anything).Return([]chainhash.Hash{})
+	mockStp.On("TxCount").Return(uint64(7))
+	mockStp.On("SubtreeCount").Return(2)
+	t.Cleanup(func() { mockStp.AssertExpectations(t) })
 
 	ba := newQueueStatsTestServer(t, mockStp)
 
 	resp, err := ba.GetBlockAssemblyState(context.Background(), &blockassembly_api.EmptyMessage{})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	require.Equal(t, int64(1234), resp.QueueHeadAgeMillis)
 	require.Equal(t, int64(3), resp.QueueCount)
+	require.Equal(t, uint64(7), resp.TxCount)
+	require.Equal(t, uint32(2), resp.SubtreeCount)
+	require.True(t, resp.ReportsProcessedBlock)
+	require.Nil(t, resp.ProcessedBlock, "no processed block before Start")
 }

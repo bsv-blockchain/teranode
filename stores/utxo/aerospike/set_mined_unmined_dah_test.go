@@ -20,7 +20,7 @@ import (
 func newParent(t *testing.T) *bt.Tx {
 	t.Helper()
 
-	parent := bt.NewTx()
+	parent := uniqueTx(bt.NewTx())
 	require.NoError(t, parent.From(
 		"1111111111111111111111111111111111111111111111111111111111111111",
 		0,
@@ -52,6 +52,8 @@ func readMasterBins(t *testing.T, client *uaerospike.Client, ns, set string, has
 // fork block (onLongestChain=false) keeps its DAH, bumped forward if the fork block is higher.
 // SQL must agree with this behaviour.
 func TestSetMinedNotOnLongestChainReevaluatesDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -84,12 +86,11 @@ func TestSetMinedNotOnLongestChainReevaluatesDAH(t *testing.T) {
 				logger := ulogger.NewErrorTestLogger(t)
 				tSettings := test.CreateBaseTestSettings(t)
 				tSettings.Aerospike.EnableSetMinedFilterExpressions = useExpressions
-				retention := tSettings.GetUtxoStoreBlockHeightRetention()
+				retention := tSettings.GetUtxoStoreSpentDeleteRetention()
 				require.Greater(t, retention, uint32(0))
 
 				client, store, _, cleanup := initAerospike(t, tSettings, logger)
 				defer cleanup()
-				cleanDB(t, client)
 
 				require.NoError(t, store.SetBlockHeight(mainHeight))
 
@@ -133,8 +134,10 @@ func TestSetMinedNotOnLongestChainReevaluatesDAH(t *testing.T) {
 // TestSetMinedNotOnLongestChainDAHMatrixLua checks the Lua setDeleteAtHeight order of checks on a
 // fork block (onLongestChain=false), mirroring the SQL matrix test of the same name: unspent
 // outputs and a non-nil unmined_since clear the DAH, preserveUntil and retention 0 leave it
-// untouched, conflicting sets it when absent and otherwise leaves it unchanged.
+// untouched, conflicting sets it when absent, raises it to the mined floor when below it, and otherwise leaves it unchanged.
 func TestSetMinedNotOnLongestChainDAHMatrixLua(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -178,12 +181,20 @@ func TestSetMinedNotOnLongestChainDAHMatrixLua(t *testing.T) {
 			wantDAH: func(r uint32) interface{} { return int(forkHeight + r) },
 		},
 		{
-			name: "conflicting with a DAH leaves it unchanged", spendAll: true,
+			name: "conflicting with a DAH below the mined floor raises it to the floor", spendAll: true,
 			bins: []*aerospike.Bin{
 				aerospike.NewBin(fields.Conflicting.String(), true),
 				aerospike.NewBin(fields.DeleteAtHeight.String(), 5),
 			},
-			wantDAH: func(uint32) interface{} { return 5 },
+			wantDAH: func(r uint32) interface{} { return int(forkHeight + r) },
+		},
+		{
+			name: "conflicting with a DAH above the mined floor leaves it unchanged", spendAll: true,
+			bins: []*aerospike.Bin{
+				aerospike.NewBin(fields.Conflicting.String(), true),
+				aerospike.NewBin(fields.DeleteAtHeight.String(), 5000000),
+			},
+			wantDAH: func(uint32) interface{} { return 5000000 },
 		},
 	}
 
@@ -198,11 +209,10 @@ func TestSetMinedNotOnLongestChainDAHMatrixLua(t *testing.T) {
 				tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
 			}
 
-			retention := tSettings.GetUtxoStoreBlockHeightRetention()
+			retention := tSettings.GetUtxoStoreSpentDeleteRetention()
 
 			client, store, _, cleanup := initAerospike(t, tSettings, logger)
 			defer cleanup()
-			cleanDB(t, client)
 
 			require.NoError(t, store.SetBlockHeight(mainHeight))
 
@@ -244,6 +254,8 @@ func TestSetMinedNotOnLongestChainDAHMatrixLua(t *testing.T) {
 // TestUnsetMinedLastBlockOfMainChainTx: invalidating the only block of a fully spent main-chain
 // tx stamps a backdated unmined_since and clears the DAH.
 func TestUnsetMinedLastBlockOfMainChainTx(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -257,7 +269,6 @@ func TestUnsetMinedLastBlockOfMainChainTx(t *testing.T) {
 
 	client, store, _, cleanup := initAerospike(t, tSettings, logger)
 	defer cleanup()
-	cleanDB(t, client)
 
 	parent := newParent(t)
 	parentHash := parent.TxIDChainHash()

@@ -554,6 +554,18 @@ func (w *nettedWrite) runChunks(ctx context.Context, plan *chunkPlan, stats *fam
 					firstErr = err
 				}
 
+				// familyAttempt records a reason for every transaction of a chunk that failed, so
+				// this fallback does not fire today. It says outcome_unknown, not rolled_back: a
+				// rolled_back position goes back for reuse, which must never follow an error this
+				// code cannot place before the COMMIT.
+				if err != nil {
+					for _, i := range plan.chunks[idx].pos {
+						if w.burns != nil && w.burns[i] == listBurnNone {
+							w.burns[i] = listBurnOutcomeUnknown
+						}
+					}
+				}
+
 				finish(idx, err != nil)
 			}
 		}()
@@ -569,6 +581,11 @@ func (w *nettedWrite) runChunks(ctx context.Context, plan *chunkPlan, stats *fam
 // transaction rolled back whole, so the rerun starts from nothing.
 func (w *nettedWrite) runFamilyChunk(ctx context.Context, ch *familyChunk, plan *chunkPlan, stats *familyStats) error {
 	if err := ctx.Err(); err != nil {
+		// The chunk never starts, so nothing rolled back: its positions count as list_failed.
+		for _, i := range ch.pos {
+			w.setBurn(i, listBurnListFailed)
+		}
+
 		return err
 	}
 
@@ -614,6 +631,10 @@ type chunkRun struct {
 	// refused spend turned out to be its own earlier spend.
 	forcedExisted []bool
 	parentDead    []bool
+	// commitSent is true once the chunk has sent its COMMIT. From then on a failure may have
+	// landed, so recordFailedBurns counts its written transactions outcome_unknown, never
+	// rolled_back, which would send their positions back.
+	commitSent bool
 	// netted[k][vin] is true when input vin's parent is a live transaction of this same chunk.
 	netted [][]bool
 }
@@ -641,6 +662,8 @@ func (w *nettedWrite) familyAttempt(ctx context.Context, ch *familyChunk, its []
 
 		again, err := w.familyRound(ctx, run, stats)
 		if err != nil {
+			w.recordFailedBurns(run)
+
 			return err
 		}
 
@@ -711,6 +734,10 @@ func (w *nettedWrite) familyRound(ctx context.Context, run *chunkRun, stats *fam
 	// an output of one that exists is a real coin and its child must spend it for real.
 	w.markExisting(run)
 
+	if err = w.checkExistedLanes(ctx, dbTx, run); err != nil {
+		return false, err
+	}
+
 	if err = chunkFault(run.ch.idx, "locked"); err != nil {
 		return false, err
 	}
@@ -771,7 +798,8 @@ func (w *nettedWrite) familyRound(ctx context.Context, run *chunkRun, stats *fam
 
 		// The commit runs on a context the caller cannot cancel; see multiCommitTimeout.
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), multiCommitTimeout)
-		err = dbTx.Commit(commitCtx)
+		run.commitSent = true
+		err = commitCreates(commitCtx, dbTx)
 
 		cancel()
 
@@ -889,6 +917,66 @@ func (w *nettedWrite) markExisting(run *chunkRun) {
 	}
 }
 
+// checkExistedLanes refuses, under strict lane input, a transaction found stored whose input spends
+// an output of another transaction of this chunk. An earlier round netted that input, so no spend
+// checked it, where the transaction's own replay checks the coin's journal row. Its inputs from
+// outside the chunk were spent, and checked, in the round that found it stored. One query checks
+// the whole chunk.
+func (w *nettedWrite) checkExistedLanes(ctx context.Context, dbTx pgx.Tx, run *chunkRun) error {
+	if !w.s.laneStrict() {
+		return nil
+	}
+
+	var (
+		inChunk map[chainhash.Hash]struct{}
+		spends  []*utxo.Spend
+		owners  []int
+	)
+
+	for k, it := range run.its {
+		if run.st[k] != chunkExisted {
+			continue
+		}
+
+		if inChunk == nil {
+			inChunk = make(map[chainhash.Hash]struct{}, len(run.its))
+
+			for _, member := range run.its {
+				inChunk[member.txid] = struct{}{}
+			}
+		}
+
+		for _, in := range it.tx.Inputs {
+			parent := in.PreviousTxIDChainHash()
+			if _, ok := inChunk[*parent]; ok {
+				spends = append(spends, &utxo.Spend{TxID: parent, Vout: in.PreviousTxOutIndex})
+				owners = append(owners, k)
+			}
+		}
+	}
+
+	refused, err := w.s.refusedSpendLanes(ctx, dbTx, spends)
+	if err != nil {
+		return err
+	}
+
+	for _, i := range refused {
+		k := owners[i]
+		if run.st[k] == chunkFailed {
+			continue
+		}
+
+		// It stays refused for the rest of this attempt, as a refused spend does (reprobeRefused).
+		run.forcedExisted[k] = false
+		run.spendFailed[k] = true
+		run.st[k] = chunkFailed
+		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed,
+			Err: utxo.NewLaneParentMissingError(spends[i].TxID, spends[i].Vout)}
+	}
+
+	return nil
+}
+
 // reprobeRefused is the check on a refused spend: a transaction whose spend was refused because
 // it already exists, its coins long since spent by itself, is marked existing and no longer
 // failed, for the next round. It reads only the refused transactions, so a chunk with none pays
@@ -897,7 +985,9 @@ func (w *nettedWrite) reprobeRefused(ctx context.Context, dbTx pgx.Tx, run *chun
 	var refused []int
 
 	for k := range run.its {
-		if run.spendFailed[k] {
+		// A strict lane refusal stays refused even when the transaction is stored, as on the single
+		// and netted routes: it is a fault of this node's data, not a spend the transaction already made.
+		if run.spendFailed[k] && !utxo.IsLaneParentMissing(run.res[k].Err) {
 			refused = append(refused, k)
 		}
 	}
@@ -962,6 +1052,12 @@ func (w *nettedWrite) nettedInChunk(run *chunkRun) {
 			rec := &utxo.Spend{TxID: &parent.txid, Vout: in.PreviousTxOutIndex,
 				SpendingData: &spendpkg.SpendingData{TxID: &it.txid, Vin: vin}}
 			it.spends[vin] = rec
+
+			// A parent created in this chunk answers with the position it is created with, as a
+			// spent coin row answers with its own (runSpendPlan).
+			if w.s.laneShadow && w.positions != nil {
+				rec.ParentLanePosition = w.positions[parent.pos]
+			}
 
 			out := parent.tx.Outputs[in.PreviousTxOutIndex]
 			if out == nil || out.LockingScript == nil || !utxo.ShouldStoreOutputAsUTXO(out, w.blockHeight, genesis) {
@@ -1072,7 +1168,7 @@ func (w *nettedWrite) spendOutsideInChunk(ctx context.Context, dbTx pgx.Tx, run 
 		run.spendFailed[k] = true
 		run.st[k] = chunkFailed
 		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed, Spends: it.spends,
-			Err: errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", failures, len(it.spends), first)}
+			Err: spendsFailed(it.spends, failures, len(it.spends), first)}
 	}
 
 	return failed, nil
@@ -1094,7 +1190,16 @@ func (w *nettedWrite) createInChunk(ctx context.Context, dbTx pgx.Tx, run *chunk
 	items := make([]*createItem, len(planned))
 	for i, k := range planned {
 		it := run.its[k]
-		items[i] = &createItem{tx: it.tx, blockHeight: w.blockHeight, options: w.list.Options.ItemOptions(it.pos)}
+		options := listItemOptions(w.list, w.positions, it.pos)
+
+		// The child's copy of its parents' lane positions, from what its spends answered: the
+		// outside coins spent above and the parents netted in this chunk. A list names no copy of
+		// its own: ItemOptions clears ParentLanePositions.
+		if w.s.laneShadow {
+			options.ParentLanePositions = utxo.SpendLanePositions(it.tx, it.spends)
+		}
+
+		items[i] = &createItem{tx: it.tx, blockHeight: w.blockHeight, options: options}
 	}
 
 	plan := w.s.planCreates(items)
@@ -1163,6 +1268,39 @@ func (w *nettedWrite) createInChunk(ctx context.Context, dbTx pgx.Tx, run *chunk
 	}
 
 	return plan, planned, false, w.writeNettedJournal(ctx, dbTx, journal)
+}
+
+// recordFailedBurns records why each transaction's lane position burned when the chunk failed. A
+// transaction an earlier round settled keeps its known reason, since it was not in the write that
+// failed. One in the final write burned as rolled_back, or as outcome_unknown when the COMMIT
+// itself failed and may have landed. A later attempt that fails overwrites what an earlier one
+// recorded; one that commits leaves it set, so burnList and the list's return read a transaction's
+// result first, which settleChunk gives it.
+func (w *nettedWrite) recordFailedBurns(run *chunkRun) {
+	if w.burns == nil {
+		return
+	}
+
+	for k, it := range run.its {
+		var b listBurn
+
+		// A round marks what an earlier round found stored only after its begin and locks, so a
+		// round that fails before that still knows it from forcedExisted.
+		switch {
+		case run.forcedExisted[k], run.st[k] == chunkExisted:
+			b = listBurnExists
+		case run.st[k] == chunkParentFailed:
+			b = listBurnParentFailed
+		case run.st[k] == chunkFailed:
+			b = listBurnFor(utxo.LaneBurnReason(run.res[k].Err, run.res[k].Spends))
+		case run.commitSent:
+			b = listBurnOutcomeUnknown
+		default:
+			b = listBurnRolledBack
+		}
+
+		w.burns[it.pos] = b
+	}
 }
 
 // settleChunk gives every transaction of a settled chunk its result. It runs after the commit,

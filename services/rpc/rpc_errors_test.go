@@ -19,12 +19,12 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/teranode/compat/bsvutil"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
-	"github.com/bsv-blockchain/teranode/services/legacy/bsvutil"
 	"github.com/bsv-blockchain/teranode/services/rpc/bsvjson"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -314,7 +314,7 @@ func TestHandleFreeze_StoreErrorTextStaysOffTheWire(t *testing.T) {
 	}
 
 	_, handlerErr := handleFreeze(context.Background(), s,
-		&bsvjson.FreezeCmd{TxID: strings.Repeat("ab", 32), Vout: 0}, nil)
+		&bsvjson.FreezeCmd{TxID: strings.Repeat("ab", 32), Vout: 0, UTXOHash: strings.Repeat("cd", 32)}, nil)
 	require.Error(t, handlerErr)
 
 	reply, err := s.createMarshalledReply(1, nil, handlerErr)

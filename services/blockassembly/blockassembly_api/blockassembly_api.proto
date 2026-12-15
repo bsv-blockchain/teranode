@@ -76,15 +76,15 @@ service BlockAssemblyAPI {
   // Returns an error if any unmined transactions have inputs spent by different transactions.
   rpc CheckBlockAssemblyValidateInputs (EmptyMessage) returns (EmptyMessage) {}
 
-  // GetBlockAssemblyState retrieves the current state of block assembly.
-  // Provides detailed information about the assembly process status.
+  // GetBlockAssemblyState retrieves the current state of block assembly. Every
+  // field is an atomic read, so it never waits on the subtree-processor main loop
+  // and a caller is not held behind a block move.
   rpc GetBlockAssemblyState (EmptyMessage) returns (StateMessage) {}
 
   // GetBlockAssemblyQueueStats retrieves a slim view of the ingest queue for
   // high-frequency control reads (e.g. a backpressure controller). It returns
   // only the queue depth and the head-batch age, both backed by atomic loads,
-  // so it never blocks on the subtree-processor main loop the way
-  // GetBlockAssemblyState can (that call may wait up to 1s on GetSubtreeHashes).
+  // so it never blocks on the subtree-processor main loop.
   rpc GetBlockAssemblyQueueStats (EmptyMessage) returns (QueueStatsMessage) {}
 
   // GenerateBlocks creates new blocks (typically for testing purposes).
@@ -142,11 +142,15 @@ message AddTxRequest {
   uint32 locktime = 2; // the earliest time a transaction can be mined into a block
   repeated bytes utxos = 5; // the UTXOs consumed by this transaction
   bytes txInpoints = 6; // a serialized list of input outpoints for this transaction
+  bool inBlock = 7; // the transaction arrived inside a block, so the in-memory transaction limit does not refuse it
+  uint32 validated_height = 8; // the block height the transaction was validated at; 0 = untagged. Block assembly drops a tagged transaction whose height falls under other consensus rules than its next block's. An older sender leaves it 0 and its transactions are admitted as before.
+  fixed64 lane_position = 9; // the transaction's own lane position (util/lane), sent only at utxostore_laneMigration shadow; 0, never sent, means none
 }
 
 // Request for adding a batch of transactions to the mining candidate block.
 message AddTxBatchRequest {
   repeated AddTxRequest txRequests = 1; // a batch of transaction requests
+  bool inBlock = 2; // every transaction in the batch arrived inside a block, so the in-memory transaction limit does not refuse the batch
 }
 
 // Request for adding a batch of transactions using columnar format.
@@ -222,6 +226,21 @@ message AddTxBatchColumnarRequest {
   //
   // Assigned a fresh field number (11) — see note on field 10.
   repeated uint32 vout_idxs_tx_offsets = 11;
+
+  // Every transaction in the batch arrived inside a block, so the in-memory
+  // transaction limit does not refuse the batch. A server that predates this
+  // field ignores it and applies the limit, which is the previous behaviour.
+  bool in_block = 12;
+
+  // Per-transaction validated block height, as AddTxRequest.validated_height. Empty when
+  // the sender tags nothing (an older sender); otherwise one entry per transaction.
+  repeated uint32 validated_heights = 13;
+  // The own lane position (util/lane) of each transaction, in txids_packed order, sent only at
+  // utxostore_laneMigration shadow and only when at least one transaction has one; 0 means that
+  // transaction has none. Absent, the batch carries no positions. A server that predates this
+  // field ignores it, and one that gets a column of the wrong length counts the batch's
+  // transactions as without position and admits the batch as it would without the column.
+  repeated fixed64 lane_positions = 14;
 }
 
 // Request for retrieving a mining candidate block template.
@@ -260,17 +279,26 @@ message OKResponse {
 
 // Message containing the state of the block assembly service.
 message StateMessage {
+  // Fields 2, 4, 8, 9, 10 and 11 were the subtree processor's state, the subtree
+  // size, the current block's hash, the remove-map count, the current subtree
+  // hashes and the queue head age. Nothing read them; the subtree hashes made this
+  // call wait on the subtree-processor main loop. GetBlockAssemblyQueueStats
+  // reports the queue head age.
+  reserved 2, 4, 8, 9, 10, 11;
+  reserved "subtreeProcessorState", "subtreeSize", "currentHash", "removeMapCount", "subtrees", "queueHeadAgeMillis";
+
   string blockAssemblyState = 1; // the state of the block assembly service
-  string subtreeProcessorState = 2; // the state of the block assembly subtree processor
   uint32 subtreeCount = 3; // the number of subtrees
-  uint32 subtreeSize = 4; // the size of each subtree
   uint64 txCount = 5; // the number of transactions
   int64 queueCount = 6; // the size of the queue
-  uint32 currentHeight = 7; // the height of the chaintip
-  string currentHash = 8; // the hash of the chaintip
-  uint32 removeMapCount = 9; // the number of transactions in the remove map
-  repeated string subtrees = 10; // the hashes of the current subtrees
-  int64 queueHeadAgeMillis = 11; // how long the oldest queued batch has been waiting, in milliseconds (0 when empty)
+  uint32 currentHeight = 7; // the height of the current block, set when a move starts
+  // processedBlock is the block block assembly last finished moving to (after a
+  // start, the saved tip it resumed from, once the startup coinbase check has
+  // run), with a generation. Unset until Start has published it.
+  ProcessedBlockMessage processedBlock = 12;
+  // reportsProcessedBlock is true from a block assembly that sets processedBlock,
+  // so an unset processedBlock means "not started yet" rather than "older server".
+  bool reportsProcessedBlock = 13;
 }
 
 // Slim, atomic-only view of the block-assembly ingest queue, intended for
@@ -292,6 +320,21 @@ message QueueStatsMessage {
   // settings for the same reason as doubleSpendWindowMillis: the two settings
   // contexts are independent processes.
   int64 queueMaxItems = 4;
+  // The transactions this producer holds in memory, queued plus already in
+  // subtrees. Reported next to the ingest queue depth because the queue alone
+  // reads near empty while the in-memory limit is the bound that is full.
+  int64 heldCount = 5;
+  // The enforced (normalized) in-memory transaction limit, or <= 0 when there is
+  // none. Reported rather than read from the reader's own settings for the same
+  // reason as queueMaxItems.
+  int64 maxHeld = 6;
+}
+
+// ProcessedBlockMessage is the block block assembly has finished moving to.
+message ProcessedBlockMessage {
+  uint32 height = 1; // height of the block
+  bytes hash = 2; // hash of the block, 32 bytes
+  uint64 generation = 3; // changes whenever blocks leave block assembly's chain, and is random at each start
 }
 
 // Response containing the difficulty required for the next block (not the

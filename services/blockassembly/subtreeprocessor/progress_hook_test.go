@@ -11,9 +11,12 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -180,9 +183,9 @@ func TestProgressHookBeatsThroughAFullReorg(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	// WaitForPendingBlocks attempt, move back block2, move forward block3, mark
-	// block3 processed.
-	require.Equal(t, 4, calls)
+	// WaitForPendingBlocks attempt, read block2's conflicting nodes before the
+	// move back, move back block2, move forward block3, mark block3 processed.
+	require.Equal(t, 5, calls)
 }
 
 // TestProgressHookBeatsWhileWaitingForBlockValidation pins that each poll of
@@ -297,8 +300,9 @@ func resetBlockchainMock() *blockchain.Mock {
 // restart goes straight back into the same reset (issue 1447).
 //
 // The count is exact so removing any one beat fails it: two blocks each through
-// the moveBack loop, the concurrent processed_at clear, the moveForward loop
-// and the processed_at loop.
+// the read of their conflicting nodes before anything changes, the moveBack
+// loop, the concurrent processed_at clear, the moveForward loop and the
+// processed_at loop.
 func TestProgressHookBeatsThroughAReset(t *testing.T) {
 	stp, _ := newProgressTestProcessor(t, resetBlockchainMock())
 
@@ -321,29 +325,39 @@ func TestProgressHookBeatsThroughAReset(t *testing.T) {
 	require.True(t, postProcessed, "the reset must run to its post-process step")
 	require.Equal(t, moveForward[1].Header.Hash(), stp.GetCurrentBlockHeader().Hash(), "reset must land on the last moveForward block")
 
-	require.Equal(t, 4*len(moveBack), counter.count(),
-		"one beat per block in each of: moveBack, processed_at clear, moveForward, processed_at")
+	require.Equal(t, 5*len(moveBack), counter.count(),
+		"one beat per block in each of: conflicting-node read, moveBack, processed_at clear, moveForward, processed_at")
 }
 
-// TestProgressHookBeatsThroughAFastForwardReset covers the checkpoint-trusted
-// branch of Reset, which replaces the per-block moveForward loop with
-// concurrent coinbase processing. Two blocks each through the moveBack loop,
-// the processed_at clear, the coinbase goroutines and the processed_at loop.
+// The checkpoint-trusted branch of Reset processes coinbases concurrently in place of moveForward.
+// It must still beat once per block in each loop, and at shadow give each coinbase its block's ID
+// in the coinbase lane.
 func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
-	stp, _ := newProgressTestProcessor(t, resetBlockchainMock())
+	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
+	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
 	counter := &countingHook{}
 	stp.SetProgressHook(counter.hook)
 
 	moveBack, moveForward := resetFixture()
+	for i, b := range moveForward {
+		b.ID = uint32(70 + i) //nolint:gosec // two blocks
+	}
+
 	stp.InitCurrentBlockHeader(moveBack[0].Header)
 
 	response := stp.Reset(moveBack[0].Header, moveBack, moveForward, true, func() error { return nil })
 	require.NoError(t, response.Err)
 	require.Equal(t, moveForward[1].Header.Hash(), stp.GetCurrentBlockHeader().Hash(), "reset must land on the last moveForward block")
 
-	require.Equal(t, 4*len(moveBack), counter.count(),
-		"one beat per block in each of: moveBack, processed_at clear, coinbase processing, processed_at")
+	require.Equal(t, 5*len(moveBack), counter.count(),
+		"one beat per block in each of: conflicting-node read, moveBack, processed_at clear, coinbase processing, processed_at")
+
+	for _, b := range moveForward {
+		md, err := utxoStore.Get(t.Context(), b.CoinbaseTx.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.Equal(t, lane.CoinbasePosition(b.ID), md.LanePosition, "the coinbase of block %d", b.ID)
+	}
 }
 
 // TestProgressHookSkipsReorgBeatsOnceCancelled pins the shutdown guard on the

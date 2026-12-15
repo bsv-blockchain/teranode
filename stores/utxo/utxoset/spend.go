@@ -48,6 +48,13 @@ SELECT k.vin, j.spending_txid, j.satoshis, j.script, j.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
   JOIN spend_journal j ON j.ukey = k.ukey AND j.txid = k.txid`
 
+// spenderLaneSQL is spenderSQL on a database with lane_position on spend_journal
+// (Store.laneCoinColumn). The last column is the spent output's lane position, which a replay
+// answers as the parent's position, as the first spend did.
+var spenderLaneSQL = laneStatement(spenderSQL,
+	"j.script, j.hash_override\n  FROM", "j.script, j.hash_override, j.lane_position\n  FROM",
+)
+
 // hash_override travels with the flags because the classifier needs it to tell one hold from
 // another. spendable_from carries both coinbase maturity and the alert system's reassignment
 // delay, and the two get different errors; reassignSQL is the only writer of an override on a

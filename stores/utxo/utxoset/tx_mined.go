@@ -144,6 +144,31 @@ SELECT c.relname,
    AND c.relkind  = 'r'
    AND c.relname ~ '^tx_mined_w[0-9]+$'`
 
+// reclaimHorizonSQL reads, in one statement, the oldest partition each of reclaimTables still
+// holds, attached or detached, and the completion record of tx_mined's oldest partition: the
+// drop's own due rule, read for the keeping-up gauges (observeReclaimHorizons). It lives here
+// because only the schema, the stamp and the drop may name the completion table. $1 is
+// the tx_mined partition width, which turns a partition number into its start height.
+const reclaimHorizonSQL = `
+WITH parts AS (
+	SELECT CASE
+	         WHEN c.relname ~ '^tx_body_w[0-9]+$'         THEN 'tx_body'
+	         WHEN c.relname ~ '^spend_journal_[0-9]+$'     THEN 'spend_journal'
+	         WHEN c.relname ~ '^conflict_children_[0-9]+$' THEN 'conflict_children'
+	         WHEN c.relname ~ '^tx_mined_w[0-9]+$'         THEN 'tx_mined'
+	       END AS tbl,
+	       substring(c.relname from '[0-9]+$')::bigint AS n
+	  FROM pg_class c
+	 WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
+	   AND c.relkind = 'r'
+	   AND c.relname ~ '^(tx_body_w|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'
+), oldest AS (
+	SELECT tbl, min(n) AS n FROM parts GROUP BY tbl
+)
+SELECT o.tbl, o.n, s.stamped_at
+  FROM oldest o
+  LEFT JOIN tx_mined_stamped s ON o.tbl = 'tx_mined' AND s.window_start = o.n * $1`
+
 // windowState is one tx_mined partition's table and which crash state it is in.
 type windowState struct {
 	name          string
@@ -328,25 +353,27 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 			s.dropHook(w.name)
 		}
 
-		// The drop, the completion record's delete and the floor advance are ONE statement,
-		// not three Execs. All three run inside postgres's implicit transaction for a
-		// multi-statement Exec, and DROP TABLE is fully transactional, so a crash between them
-		// cannot happen. Two separate calls would let a crash drop the partition for good while
+		// The drop, the completion record's delete and the floor advance are one transaction.
+		// DROP TABLE is fully transactional, so a crash between them
+		// cannot happen. Separate transactions would let a crash drop the partition for good while
 		// the floor stayed pointed below it, and ensureTxMinedPartition would then recreate
 		// the very partition this loop just destroyed, doubling every UTXO still claimed by a
-		// transaction in it. Every statement is idempotent, and the delete tolerates a
-		// completion record that is already gone, which is what lets an interrupted drop be
-		// finished without judging the rule again. The partition name is a regex-filtered catalog name, so
+		// transaction in it. The delete tolerates a completion record that is already gone,
+		// which is what lets an interrupted drop be finished without judging the rule again.
+		// The partition name is a regex-filtered catalog name, so
 		// folding it into the literal carries no injection risk.
-		ddl := fmt.Sprintf(`DROP TABLE IF EXISTS %[1]s;
-DELETE FROM tx_mined_stamped WHERE window_start = %[2]d;
-UPDATE tx_mined_floor SET floor = GREATEST(floor, %[3]d) WHERE id = 0;`, w.name, wLo, w.window+1)
+		followUp := fmt.Sprintf(`DELETE FROM tx_mined_stamped WHERE window_start = %[1]d;
+UPDATE tx_mined_floor SET floor = GREATEST(floor, %[2]d) WHERE id = 0;`, wLo, w.window+1)
 
-		if _, err := s.pool.Exec(ctx, ddl); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, w.name, followUp)
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop tx_mined partition %s and advance its floor", w.name, err)
 		}
 
-		dropped++
+		if removed {
+			dropped++
+			partitionsDropped.WithLabelValues("tx_mined").Inc()
+		}
 
 		// The ensure cache can be holding the partition just destroyed, and would then let a
 		// later create at that height skip the floor read entirely. Clear it so the next

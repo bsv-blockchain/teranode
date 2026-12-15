@@ -57,7 +57,7 @@ func TestBlockDownloadBudgetNeverExceedsItsDerivedMaximum(t *testing.T) {
 
 						for _, peers := range peerCounts {
 							for _, catchingUp := range []bool{false, true} {
-								p := &Peer{settings: tSettings, logger: ulogger.TestLogger{}}
+								p := &Peer{settings: newPeerSettings(tSettings), logger: ulogger.TestLogger{}}
 								p.cfg = Config{
 									ChainParams:             &params,
 									CatchingUp:              func() bool { return catchingUp },
@@ -116,7 +116,7 @@ func TestMaxPeersWithBlockDownloadsFollowsTheConfiguration(t *testing.T) {
 		tSettings.Legacy.BlockDownloadWindow = tt.window
 		tSettings.Legacy.MaxBlocksInTransitPerPeer = tt.depth
 
-		require.Equal(t, tt.want, maxPeersWithBlockDownloads(tSettings),
+		require.Equal(t, tt.want, maxPeersWithBlockDownloads(&tSettings.Legacy),
 			"window %d over depth %d", tt.window, tt.depth)
 	}
 }

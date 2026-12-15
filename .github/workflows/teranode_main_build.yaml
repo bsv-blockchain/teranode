@@ -9,9 +9,7 @@ on:
       - staging
       - release/*
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
   # Tests and code lint
@@ -20,11 +18,32 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      packages: read # the CI image mirror on ghcr.io
     secrets: inherit
+
+  # A stable vX.Y.Z tag builds only when its completed release checklist, with a
+  # Go decision for the tagged commit, is on main. Branches, beta and rc tags pass.
+  # See docs/howto/releaseProcess.md.
+  release-checklist:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      - name: Fetch main
+        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+      - name: Check the release checklist
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: ./scripts/check-release-checklist.sh "$REF_TYPE" "$REF_NAME" origin/main
 
   # Calculate version information
   calculate-version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       git_version: ${{ steps.version.outputs.git_version }}
       git_commit: ${{ steps.version.outputs.git_commit }}
@@ -40,7 +59,7 @@ jobs:
 
   # Run remote build and deploy workflow
   build-and-deploy:
-    needs: calculate-version
+    needs: [calculate-version, release-checklist]
     uses: bsv-blockchain/teranode-shared-workflows/.github/workflows/build_and_deploy.yaml@main
     permissions:
       contents: read
@@ -54,5 +73,5 @@ jobs:
         GIT_COMMIT=${{ needs.calculate-version.outputs.git_commit }}
         GIT_SHA=${{ needs.calculate-version.outputs.git_sha }}
       architectures: '["amd64", "arm64"]'
-      runner_labels: '{"amd64":"teranode-runner-16-core","arm64":"teranode-runner-16-core-arm","manifest":"ubuntu-latest"}'
+      runner_labels: '{"amd64":"bsva-aws-x64-16","arm64":"bsva-aws-arm64-16","manifest":"ubuntu-latest"}'
     secrets: inherit

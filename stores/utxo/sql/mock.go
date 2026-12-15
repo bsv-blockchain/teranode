@@ -255,28 +255,51 @@ func SetupCreatePostgresSchemaSuccessMocks(mockDB *MockDB) {
 		return strings.Contains(query, "DO $$") && strings.Contains(query, "preserve_until") && strings.Contains(query, "ADD COLUMN")
 	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
 
-	// Step 12: Ensure CASCADE FK on block_ids (combined DROP if non-CASCADE + ADD if missing)
+	// Step 12: ADD COLUMN lane_position to transactions (DO $$ block)
+	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
+		return strings.Contains(query, "DO $$") && strings.Contains(query, "lane_position") && strings.Contains(query, "ADD COLUMN")
+	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
+
+	// Step 13: ADD COLUMN spending_height to outputs (DO $$ block)
+	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
+		return strings.Contains(query, "DO $$") && strings.Contains(query, "spending_height") && strings.Contains(query, "ADD COLUMN")
+	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
+
+	// Step 14: ADD COLUMN unspendable to outputs (DO $$ block)
+	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
+		return strings.Contains(query, "DO $$") && strings.Contains(query, "unspendable") && strings.Contains(query, "ADD COLUMN")
+	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
+
+	// Step 15: CREATE INDEX px_transactions_preserve_until
+	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
+		return strings.Contains(query, "CREATE INDEX IF NOT EXISTS px_transactions_preserve_until")
+	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
+
+	// Step 16: Ensure CASCADE FK on block_ids (combined DROP if non-CASCADE + ADD if missing)
 	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
 		return strings.Contains(query, "DO $$") && strings.Contains(query, "block_ids_transaction_id_fkey") && strings.Contains(query, "confdeltype")
 	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
 
-	// Step 13: CREATE TABLE IF NOT EXISTS conflicting_children
+	// Step 17: CREATE TABLE IF NOT EXISTS conflicting_children
 	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
 		return strings.Contains(query, "CREATE TABLE IF NOT EXISTS conflicting_children")
 	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
 
-	// Step 14: CREATE INDEX px_outputs_unspent_by_parent
+	// Step 18: CREATE INDEX px_outputs_unspent_by_parent
 	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
 		return strings.Contains(query, "CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent")
 	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
 
-	// Step 15: CREATE TABLE IF NOT EXISTS conflict_intents
+	// Step 19: CREATE TABLE IF NOT EXISTS conflict_intents
 	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
 		return strings.Contains(query, "CREATE TABLE IF NOT EXISTS conflict_intents")
 	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
-	mockDB.On("Exec", "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS conflict_owner BYTEA", mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
-	mockDB.On("Exec", "ALTER TABLE conflict_intents ADD COLUMN IF NOT EXISTS recovery BYTEA", mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
-
+	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
+		return strings.Contains(query, "DO $$") && strings.Contains(query, "conflict_owner") && strings.Contains(query, "ADD COLUMN")
+	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
+	mockDB.On("Exec", mock.MatchedBy(func(query string) bool {
+		return strings.Contains(query, "DO $$") && strings.Contains(query, "recovery") && strings.Contains(query, "ADD COLUMN")
+	}), mock.Anything).Return(sqlmock.NewResult(0, 0), nil)
 }
 
 // SetupCreatePostgresSchemaErrorMocks configures mock expectations for schema creation error at specific step
@@ -305,6 +328,14 @@ func SetupCreatePostgresSchemaErrorMocks(mockDB *MockDB, errorAtStep int) {
 		func(q string) bool { return strings.Contains(q, "block_height") && strings.Contains(q, "ADD COLUMN") },
 		func(q string) bool { return strings.Contains(q, "unmined_since") && strings.Contains(q, "ADD COLUMN") },
 		func(q string) bool { return strings.Contains(q, "preserve_until") && strings.Contains(q, "ADD COLUMN") },
+		func(q string) bool { return strings.Contains(q, "lane_position") && strings.Contains(q, "ADD COLUMN") },
+		func(q string) bool {
+			return strings.Contains(q, "spending_height") && strings.Contains(q, "ADD COLUMN")
+		},
+		func(q string) bool { return strings.Contains(q, "unspendable") && strings.Contains(q, "ADD COLUMN") },
+		func(q string) bool {
+			return strings.Contains(q, "CREATE INDEX IF NOT EXISTS px_transactions_preserve_until")
+		},
 		func(q string) bool {
 			return strings.Contains(q, "block_ids_transaction_id_fkey") && strings.Contains(q, "confdeltype")
 		},
@@ -313,6 +344,8 @@ func SetupCreatePostgresSchemaErrorMocks(mockDB *MockDB, errorAtStep int) {
 			return strings.Contains(q, "CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent")
 		},
 		func(q string) bool { return strings.Contains(q, "CREATE TABLE IF NOT EXISTS conflict_intents") },
+		func(q string) bool { return strings.Contains(q, "conflict_owner") && strings.Contains(q, "ADD COLUMN") },
+		func(q string) bool { return strings.Contains(q, "recovery") && strings.Contains(q, "ADD COLUMN") },
 	}
 
 	// Setup successful mocks for steps before the error

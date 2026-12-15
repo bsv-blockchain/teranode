@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -16,6 +18,8 @@ import (
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,7 +294,7 @@ func TestSyncManager_AParkedBlockSurvivesAParentThatIsSlowToBeMarkedMined(t *tes
 
 	// setTxMined finishes for the parent, and the next sweep pass resubmits the
 	// kept block.
-	require.NoError(t, h.chain.SetBlockMinedSet(h.sm.ctx, &parent))
+	require.NoError(t, h.chain.SetBlockMinedSet(h.sm.ctx, &parent, 0))
 
 	h.sm.sweepParkedBlocks(time.Now().Add(2*parkStuckThreshold + time.Second))
 
@@ -397,6 +401,13 @@ func TestParkCommitFailure_AMissingSubtreeFileDropsTheRecordWithoutJudgingIt(t *
 			want: parkDispositionRetryLater,
 		},
 		{
+			// Quick validation's wrap of a failed mined-info merge for txs that already existed.
+			name: "a store fault in the mined-info merge under quick validation's wraps",
+			err: parkCommitChain(errors.NewProcessingError("[createAndSpendUTXOsForBatch][hash] failed to update mined info",
+				errors.NewProcessingError("failed to merge blockID into 1 pre-existing txs", errors.NewStorageError("aerospike timeout")))),
+			want: parkDispositionRetryLater,
+		},
+		{
 			name: "a missing parent block carries code 3 inside code 10 and is the parent's row, not this one",
 			err:  errors.NewProcessingError("failed to get block header for previous block", errors.NewBlockNotFoundError("block not found", errors.ErrNotFound)),
 			want: parkDispositionParentGone,
@@ -439,6 +450,56 @@ func TestParkCommitFailure_AMissingParentOutputKeepsTheBlockAndBlamesNobody(t *t
 	require.NotEqual(t, parkDispositionLocalUtxoFault, parkCommitFailure(fileMiss), "a missing file is not a missing output")
 }
 
+// TestParkCommitFailure_AMissingFileOutranksAMissingOutput: one failure can
+// name both a missing subtree file and a missing parent output, as a join of
+// two subtrees' errors does. The files go first. Dropping the record makes the
+// sink rewrite them on the next download, and an output that is still missing
+// then lands on the LocalUtxoFault row. Keeping the record for the UTXO fault
+// instead would retry a block whose files are gone for as long as it stays
+// parked, and never download them again.
+func TestParkCommitFailure_AMissingFileOutranksAMissingOutput(t *testing.T) {
+	both := parkCommitChain(errors.Join(
+		errors.NewNotFoundError("[readSubtree/hash] failed to get subtree data", errors.ErrNotFound),
+		errors.NewTxNotFoundError("output %d of %s not found", 0, "abcd"),
+	))
+
+	require.True(t, errors.Is(both, errors.ErrTxNotFound), "fixture: the failure carries the missing output")
+	require.Equal(t, parkDispositionFilesGone, parkCommitFailure(both))
+
+	withReplay := parkCommitChain(errors.Join(
+		errors.NewNotFoundError("[readSubtree/hash] failed to get subtree data", errors.ErrNotFound),
+		errors.NewUtxoSpendingTxPrunedError("[Spend] invalid spend for %s:%d: spending transaction was pruned", "ef01", 0),
+	))
+	require.Equal(t, parkDispositionFilesGone, parkCommitFailure(withReplay), "and the pruned-replay answer")
+}
+
+// TestParkCommitFailure_APrunedReplayAnswerIsALocalUtxoFault: the marker
+// answer a replay of a pruned transaction gets is the sibling of the code-30
+// miss above, and lands on the same row when it reaches the table unwrapped.
+// Below the checkpoint the block is certified, so the replay says the store is
+// ahead of the chain, not that the peer sent a bad block.
+func TestParkCommitFailure_APrunedReplayAnswerIsALocalUtxoFault(t *testing.T) {
+	replay := parkCommitChain(errors.NewProcessingError("transaction %s could not be applied", "abcd",
+		errors.NewUtxoSpendingTxPrunedError("[Spend] invalid spend for %s:%d: spending transaction was pruned", "ef01", 0)))
+
+	d := parkCommitFailure(replay)
+	require.Equal(t, parkDispositionLocalUtxoFault, d)
+	require.False(t, d.markFailed, "the block is canonical below the checkpoint")
+	require.False(t, d.blamePeer, "the peer sent a good block")
+
+	// The full route wraps the store's answer in a ServiceError. It is still
+	// this node's UTXO fault, so the drain stamps it and waits before the next
+	// try instead of re-dispatching it on every turn. A verdict that happens to
+	// wrap the answer stays a verdict, and so does a corrupt body.
+	pruned := errors.NewUtxoSpendingTxPrunedError("[Spend] invalid spend for %s:%d: spending transaction was pruned", "ef01", 0)
+	require.Equal(t, parkDispositionLocalUtxoFault, parkCommitFailure(parkCommitChain(errors.NewServiceError("[processBlockFound] failed", pruned))),
+		"the full route's ServiceError wrap is this node's UTXO fault, not a transient retry")
+	require.Equal(t, parkDispositionRecordCorrupt, parkCommitFailure(parkCommitChain(errors.NewBlockCorruptError("[processBlockFound] corrupt", pruned))),
+		"a corrupt body that wraps the answer is still corrupt")
+	require.Equal(t, parkDispositionBlockInvalid, parkCommitFailure(parkCommitChain(errors.NewBlockInvalidError("[ValidateBlock] invalid", pruned))),
+		"a verdict that wraps the answer is still a verdict")
+}
+
 // TestParkCommitFailure_TheFullRoutesInvalidTransactionVerdictIsAJudgement pins
 // the shape block validation's full route returns for a legacy block whose fault
 // is a consensus-invalid transaction: ErrBlockInvalid around subtree validation's
@@ -465,6 +526,62 @@ func TestParkCommitFailure_TheFullRoutesInvalidTransactionVerdictIsAJudgement(t 
 			errors.NewTxInvalidError("transaction in subtree is invalid"))))
 	require.Equal(t, parkDispositionRecordCorrupt, parkCommitFailure(p2p),
 		"the p2p route's corrupt-coded shape is the RecordCorrupt row; the producer must not raise it on the legacy route")
+}
+
+// TestParkCommitFailure_ALocalDecodeFaultInTheConflictCheckIsRetried pins the
+// shape the full route returns when this node reads but cannot decode its own
+// UTXO record during the conflict check: subtree validation wraps the store's
+// TX_INVALID in a storage error, so the chain carries ErrTxInvalid AND
+// ErrStorageError with no corrupt or invalid code. It lands on RetryLater, not
+// BlockInvalid: the fault is this node's own, so the hash is not written off and
+// the peer that delivered the block is kept.
+func TestParkCommitFailure_ALocalDecodeFaultInTheConflictCheckIsRetried(t *testing.T) {
+	decodeFault := parkCommitChain(errors.NewStorageError("[checkCounterConflictingOnCurrentChainBatch][hash] failed to get the inpoints of the transaction",
+		errors.NewTxInvalidError("could not process tx inpoints")))
+	require.True(t, errors.Is(decodeFault, errors.ErrTxInvalid), "fixture: the store's code is still in the chain")
+	require.False(t, errors.IsBlockCorrupt(decodeFault), "fixture: no corrupt code")
+	require.False(t, errors.Is(decodeFault, errors.ErrBlockInvalid), "fixture: no invalid verdict")
+
+	d := parkCommitFailure(decodeFault)
+	require.Equal(t, parkDispositionRetryLater, d)
+	require.False(t, d.markFailed, "a local store fault does not write the hash off")
+	require.False(t, d.blamePeer, "and the peer that delivered the block is not blamed for it")
+	require.False(t, d.dropPeer)
+}
+
+// TestParkCommitFailure_AnAerospikeLockFaultKeepsTheBlock: the Aerospike store's own error for a
+// large-transaction create whose lock write failed, wrapped as quick validation's give-up and the
+// gRPC hop wrap it, keeps the block with no blame. A verdict on the block is still a verdict.
+func TestParkCommitFailure_AnAerospikeLockFaultKeepsTheBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lockErr aerospike.Error
+	}{
+		{name: "no connection permit, nothing sent", lockErr: &uaerospike.PermitTimeoutError{AerospikeError: &aerospike.AerospikeError{ResultCode: types.TIMEOUT}}},
+		{name: "sent and timed out, in doubt", lockErr: &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}},
+		{name: "server out of memory", lockErr: &aerospike.AerospikeError{ResultCode: types.SERVER_MEM_ERROR}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storeErr := utxoaerospike.LockWriteFault(tc.lockErr)
+			require.ErrorContains(t, storeErr, "failed to acquire lock", "fixture: the store failed at its lock write")
+
+			d := parkCommitFailure(parkCommitChain(errors.NewProcessingError("[applyList][hash] 1 of 1 transactions failed again with no progress, giving up", storeErr)))
+			require.Equal(t, parkDispositionRetryLater, d, "error: %v", storeErr)
+			require.Equal(t, parkBlobKeep, d.blob)
+			require.False(t, d.markFailed, "a store fault does not write the hash off")
+			require.False(t, d.blamePeer, "and the peer that delivered the block is not blamed for it")
+		})
+	}
+
+	// Once the lock fault is retryable, the give-up can carry a spend the open circuit breaker
+	// refused instead, in the shape the Aerospike store returns it.
+	spendRefused := errors.NewUtxoError("error in aerospike spend (batched mode) - errors",
+		errors.JoinCapped(10, errors.NewServiceUnavailableError("[SPEND] circuit breaker open, rejecting request")))
+	require.Equal(t, parkDispositionRetryLater, parkCommitFailure(parkCommitChain(
+		errors.NewProcessingError("[applyList][hash] 2 of 2 transactions failed again with no progress, giving up", spendRefused))))
+
+	verdict := parkCommitChain(errors.NewBlockInvalidError("[ValidateBlock][hash] block is invalid"))
+	require.Equal(t, parkDispositionBlockInvalid, parkCommitFailure(verdict))
 }
 
 // TestSyncManager_ARejectedParkedBlockDropsItsPeerInEveryState pins the drain's
@@ -566,20 +683,63 @@ func TestSyncManager_ARejectedParkedBlockDropsItsPeerInEveryState(t *testing.T) 
 	})
 }
 
-// TestParkCommitFailure_AMissingParentRefusalKeepsTheBlock pins how the park reads block
-// validation's refusal of a legacy block whose parent is not stored (processBlockFound,
-// bitcoin-sv/teranode#4973). It used to come back nil and be recorded as accepted; it now
-// comes back as a ServiceError, and after the gRPC hop and netsync ProcessBlock's own wrap
-// that must still read as a local fault: the blob is kept, the hash is not written off and
-// the peer is not blamed.
-func TestParkCommitFailure_AMissingParentRefusalKeepsTheBlock(t *testing.T) {
-	server := errors.NewServiceError("[processBlockFound][hash] legacy block has no stored parent parent-hash")
-	err := errors.NewProcessingError("failed to process block", errors.UnwrapGRPC(errors.WrapGRPC(server)))
+// TestParkCommitFailure_ABlockIDOrderRefusalKeepsTheBlock pins how the park reads
+// the blockchain store's two refusals that come from this node's own id reservations:
+// an id that is not above the parent's, and a block quick validation has not finished.
+// Neither says anything about the block, so it is kept and the peer is not blamed.
+func TestParkCommitFailure_ABlockIDOrderRefusalKeepsTheBlock(t *testing.T) {
+	for _, refusal := range []*errors.Error{
+		errors.NewBlockIDOrderError("block id 5 is not above its parent's id 6"),
+		errors.NewBlockQuickValidationUnfinishedError("quick validation holds id 5 for this block and has not finished it"),
+	} {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "plain", err: refusal},
+			{name: "wrapped by netsync", err: errors.NewProcessingError("failed to process block", errors.NewProcessingError("commit failed", refusal))},
+			{name: "through block validation and gRPC", err: parkCommitChain(refusal)},
+		} {
+			t.Run(refusal.Code().String()+"/"+tc.name, func(t *testing.T) {
+				d := parkCommitFailure(tc.err)
 
-	d := parkCommitFailure(err)
+				require.Equal(t, parkDispositionRetryLater, d)
+				require.Equal(t, parkBlobKeep, d.blob, "the downloaded block must stay parked")
+				require.False(t, d.markFailed, "the refusal says nothing about the block")
+				require.False(t, d.blamePeer, "the refusal is this node's own state, not the peer's")
+				require.False(t, d.dropPeer, "the peer sent a good block")
+			})
+		}
+	}
+}
 
-	require.Equal(t, parkDispositionRetryLater, d)
-	require.Equal(t, parkBlobKeep, d.blob, "the block is committed again once its parent lands")
-	require.False(t, d.markFailed, "a missing parent says nothing about the block")
-	require.False(t, d.blamePeer, "a missing parent is this node's fault, not the peer's")
+// TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock pins how the park reads
+// block validation's ServiceError answers for a legacy block after the gRPC hop and netsync
+// ProcessBlock's wrap: local faults, so the blob is kept and nobody is blamed.
+func TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock(t *testing.T) {
+	giveUp := errors.NewProcessingError("block assembly is behind, block height %d, block assembly height %d", 500, 0)
+
+	for _, tc := range []struct {
+		name   string
+		server error
+	}{
+		{name: "a legacy block whose parent is not stored", server: errors.NewServiceError("[processBlockFound][hash] legacy block has no stored parent parent-hash")},
+		{name: "a block-assembly wait that gave up", server: errors.NewServiceError("[processBlockFound][hash] block assembly not ready for height 500", giveUp)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := parkCommitFailure(errors.NewProcessingError("failed to process block", errors.UnwrapGRPC(errors.WrapGRPC(tc.server))))
+
+			require.Equal(t, parkDispositionRetryLater, d)
+			require.Equal(t, parkBlobKeep, d.blob, "the block is committed again on a later try")
+			require.False(t, d.markFailed, "the refusal says nothing about the block")
+			require.False(t, d.blamePeer, "the refusal is this node's fault, not the peer's")
+		})
+	}
+
+	// Block validation's wrap is what keeps the block: the park reads the bare give-up as a rejection.
+	t.Run("the bare block-assembly give-up", func(t *testing.T) {
+		d := parkCommitFailure(errors.NewProcessingError("failed to process block", errors.UnwrapGRPC(errors.WrapGRPC(giveUp))))
+
+		require.Equal(t, parkDispositionBlockRejected, d)
+	})
 }

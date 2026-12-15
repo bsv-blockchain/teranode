@@ -926,6 +926,25 @@ func TestNewExpiringConcurrentCacheWithMaxSize(t *testing.T) {
 		require.LessOrEqual(t, cache.cache.Len(), 4, "the cache must not grow past its cap")
 	})
 
+	t.Run("a weight budget keeps the summed weight under it and serves an oversized value uncached", func(t *testing.T) {
+		cache := NewExpiringConcurrentCacheWithMaxWeight[int, int](120*time.Second, 100, func(v int) int64 { return int64(v) })
+		defer cache.Stop()
+
+		for i := 1; i <= 30; i++ {
+			v, err := cache.GetOrSet(i, func() (int, bool, error) { return i, true, nil })
+			require.NoError(t, err)
+			require.Equal(t, i, v)
+			require.LessOrEqual(t, cache.Weight(), int64(100))
+		}
+
+		v, err := cache.GetOrSet(1000, func() (int, bool, error) { return 101, true, nil })
+		require.NoError(t, err)
+		require.Equal(t, 101, v)
+
+		_, kept := cache.cache.Get(1000)
+		require.False(t, kept, "a value heavier than the budget is not kept")
+	})
+
 	t.Run("zero means unbounded", func(t *testing.T) {
 		cache := NewExpiringConcurrentCacheWithMaxSize[int, int](120*time.Second, 0)
 		defer cache.Stop()

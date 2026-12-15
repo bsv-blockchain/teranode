@@ -2,6 +2,7 @@ package meta
 
 import (
 	"testing"
+	"unsafe"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -112,6 +113,77 @@ func Test_InBlockFlagRoundtrip(t *testing.T) {
 		d, err := NewDataFromBytes(b)
 		require.NoError(t, err)
 		assert.True(t, d.InBlock)
+	})
+
+	t.Run("Bytes/NewDataFromBytes carries Creating", func(t *testing.T) {
+		data := &Data{
+			Fee:         100,
+			SizeInBytes: 200,
+			TxInpoints:  testInpointsHash3Hash4,
+			Tx:          &bt.Tx{},
+			Creating:    true,
+		}
+
+		b, err := data.Bytes()
+		require.NoError(t, err)
+
+		d, err := NewDataFromBytes(b)
+		require.NoError(t, err)
+		require.True(t, d.Creating, "Bytes/NewDataFromBytes must round-trip the Creating flag")
+
+		// NewMetaDataFromBytes (the in-place decoder) must also read the flag.
+		var m Data
+		require.NoError(t, NewMetaDataFromBytes(b, &m))
+		require.True(t, m.Creating)
+
+		// A non-creating tx must not spuriously read Creating=true.
+		data.Creating = false
+		b2, err := data.Bytes()
+		require.NoError(t, err)
+		d2, err := NewDataFromBytes(b2)
+		require.NoError(t, err)
+		require.False(t, d2.Creating)
+	})
+
+	t.Run("RollingBack is flag bit 6 and round-trips through every encoder and decoder", func(t *testing.T) {
+		data := &Data{
+			Fee:         100,
+			SizeInBytes: 200,
+			TxInpoints:  testInpointsHash3Hash4,
+			Tx:          &bt.Tx{},
+			Creating:    true,
+			RollingBack: true,
+		}
+
+		b, err := data.Bytes()
+		require.NoError(t, err)
+		require.Equal(t, byte(0b1100000), b[16], "Creating is bit 5 and RollingBack bit 6")
+
+		d, err := NewDataFromBytes(b)
+		require.NoError(t, err)
+		require.True(t, d.RollingBack)
+		require.True(t, d.Creating)
+
+		var m Data
+		require.NoError(t, NewMetaDataFromBytes(b, &m))
+		require.True(t, m.RollingBack)
+
+		mb, err := data.MetaBytes()
+		require.NoError(t, err)
+		require.Equal(t, byte(0b1100000), mb[16])
+
+		var m2 Data
+		require.NoError(t, NewMetaDataFromBytes(mb, &m2))
+		require.True(t, m2.RollingBack)
+
+		data.RollingBack = false
+		b2, err := data.Bytes()
+		require.NoError(t, err)
+
+		d2, err := NewDataFromBytes(b2)
+		require.NoError(t, err)
+		require.False(t, d2.RollingBack, "a creating record that is not rolling back must not read as rolling back")
+		require.True(t, d2.Creating)
 	})
 }
 
@@ -278,4 +350,11 @@ func Benchmark_MetaBytes(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_, _ = data.MetaBytes()
 	}
+}
+
+// Data is allocated once per record read, so a new field must not move it up a size class.
+// The create-first attempt token (Attempt, 24 bytes) took it from 240 to 264 bytes, which is the
+// 288-byte class. The create-first flags beside it fit in the padding of the other flags.
+func TestDataSize(t *testing.T) {
+	require.Equal(t, uintptr(264), unsafe.Sizeof(Data{}))
 }

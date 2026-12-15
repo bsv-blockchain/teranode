@@ -3,12 +3,15 @@ package validator
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 )
 
 // cooldownDutyDivisor sets how much of the pause that preceded a fail-open
@@ -62,7 +65,8 @@ type pausableConsumer interface {
 // kafkaBackpressureController pauses and resumes the validator's transaction
 // Kafka consumer based on the block-assembly ingest queue-head age, with
 // hysteresis (distinct pause/resume watermarks), a hard per-pause cap, and
-// fail-open resume when the signal is unavailable. It complements — and never
+// fail-open resume when the signal is unavailable. The per-pause cap does not apply to a pause
+// caused only by the held count, which clears when a block connects. It complements — and never
 // replaces — the block-assembly hard shed and queue cap: pausing lets bursts
 // ride on Kafka's durable log so fewer transactions hit the shed path.
 //
@@ -96,11 +100,23 @@ type kafkaBackpressureController struct {
 	queueCount    int64
 	queueMaxItems int64
 
+	// heldCount and maxHeld carry the transactions block assembly holds in memory and its
+	// enforced limit on them, from the same read. They are the terms of a second fill predicate:
+	// the ingest queue reads near empty while that limit is the bound that is full, so the queue
+	// terms alone leave the controller blind to it. Written only by tick and read only by
+	// evaluate.
+	heldCount int64
+	maxHeld   int64
+
 	// lastReportedWindow and windowMismatchLogged bound the mismatch warning to
 	// one line per distinct reported value, so a persistent misconfiguration
 	// cannot spam at the poll cadence.
 	lastReportedWindow   time.Duration
 	windowMismatchLogged bool
+
+	// onStats, when set, receives every successful queue-stats read. The validator's held-limit
+	// gate takes its readings from it, so the stats are read once and not twice.
+	onStats func(blockassembly.QueueStats)
 
 	// now supplies the current time; overridable in tests for deterministic
 	// max-pause behaviour.
@@ -112,6 +128,15 @@ type kafkaBackpressureController struct {
 
 	// pauseStart is when the current pause began; valid only while paused.
 	pauseStart time.Time
+
+	// pauseCause is the label of the predicate that started the current pause: age, fill or held.
+	pauseCause string
+
+	// heldMaxPause is the hard cap on a pause held up by the held count alone, which MaxPause does
+	// not bound. It is the retention of the Kafka topic the consumer reads: past it the broker
+	// has already dropped what the pause is holding back, so waiting longer saves nothing. Zero
+	// means no cap.
+	heldMaxPause time.Duration
 
 	// failOpenResumeAt is when the last fail-open resume happened, and
 	// failOpenCooldown is how long a new pause stays suppressed from that
@@ -254,6 +279,12 @@ func (c *kafkaBackpressureController) tick(ctx context.Context) {
 	c.reportedWindow = c.observeReportedWindow(stats.DoubleSpendWindow)
 	c.queueCount = stats.Count
 	c.queueMaxItems = stats.MaxItems
+	c.heldCount = stats.HeldCount
+	c.maxHeld = stats.MaxHeld
+
+	if c.onStats != nil {
+		c.onStats(stats)
+	}
 
 	c.evaluate(stats.HeadAge)
 }
@@ -392,6 +423,36 @@ func (c *kafkaBackpressureController) fillThresholds() (pause, resume int64) {
 	return pause, pause / 2
 }
 
+// heldThresholds returns the pause and resume counts for the transactions block assembly holds
+// in memory, or 0, 0 when there is no usable signal. It pauses at the same percentage as
+// fillThresholds and is inert in the same cases: no reported limit, or the percentage set to 0.
+// With the default blockassembly_maxTransactionsInMemory=0 the controller behaves exactly as it
+// did before.
+//
+// It resumes at ResumeHeldPercent of the limit, so a block that frees one transaction does not
+// toggle the consumer. The held count steps down only when a block connects and never reaches 0,
+// because the coinbase placeholder stays. The pause threshold is at least 2, and the resume
+// threshold is held between 1 and one below it, so a resume is always reachable and always below
+// the pause.
+func (c *kafkaBackpressureController) heldThresholds() (pause, resume int64) {
+	if c.maxHeld <= 0 || c.cfg.PauseQueueFillPercent <= 0 {
+		return 0, 0
+	}
+
+	pause = max(c.percentOfMaxHeld(c.cfg.PauseQueueFillPercent), 2)
+	resume = min(max(c.percentOfMaxHeld(c.cfg.ResumeHeldPercent), 1), pause-1)
+
+	return pause, resume
+}
+
+// percentOfMaxHeld returns pct percent of the reported held limit, without overflowing for a
+// limit near the top of the int64 range.
+func (c *kafkaBackpressureController) percentOfMaxHeld(pct int) int64 {
+	p := int64(pct)
+
+	return c.maxHeld/100*p + c.maxHeld%100*p/100
+}
+
 // evaluate applies the hysteresis decision to a freshly-read queue-head age and
 // queue fill.
 //
@@ -413,8 +474,13 @@ func (c *kafkaBackpressureController) evaluate(age time.Duration) {
 	}
 
 	fillPause, fillResume := c.fillThresholds()
-	hotByFill := fillPause > 0 && c.queueCount >= fillPause
-	coolByFill := fillPause == 0 || c.queueCount <= fillResume
+	heldPause, heldResume := c.heldThresholds()
+	hotByHeld := heldPause > 0 && c.heldCount >= heldPause
+	hotByQueue := fillPause > 0 && c.queueCount >= fillPause
+	coolByHeld := heldPause == 0 || c.heldCount <= heldResume
+
+	hotByFill := hotByQueue || hotByHeld
+	coolByFill := (fillPause == 0 || c.queueCount <= fillResume) && coolByHeld
 
 	// A genuine drain means BOTH predicates are cool, and it means the same thing
 	// everywhere it is used: it is what resumes a pause, and it is what clears a
@@ -445,11 +511,13 @@ func (c *kafkaBackpressureController) evaluate(age time.Duration) {
 			// Age takes the log line when both fired: the fill wording exists to name
 			// the regime age cannot see, and claiming it while age is also hot would
 			// be false.
-			c.pause(effectiveAge, hotByFill && !hotByAge, fillPause)
+			c.pause(effectiveAge, hotByFill && !hotByAge, hotByHeld && !hotByQueue && !hotByAge, fillPause, heldPause)
 		}
 
 		return
 	}
+
+	prometheusKafkaBackpressurePauseSeconds.WithLabelValues(c.pauseCause).Set(c.now().Sub(c.pauseStart).Seconds())
 
 	// Already paused: resume on a genuine drain (low watermark AND cool fill), or
 	// when the pause has run past its hard cap (fail-open) even if it is still hot.
@@ -459,6 +527,33 @@ func (c *kafkaBackpressureController) evaluate(age time.Duration) {
 	}
 
 	if pausedFor := c.now().Sub(c.pauseStart); pausedFor >= c.cfg.MaxPause {
+		// The held pause is exempt from the cap while the queue and age predicates are cool. The
+		// held count clears only when a block connects, so resuming earlier does not relieve it:
+		// the consumer would pull at line rate and every transaction would be refused, unwound and
+		// dropped until then. Waiting in Kafka is the better outcome. A queue or age pause, or a
+		// stale signal, still fails open. The pause is bounded by heldMaxPause, the topic retention:
+		// past it the broker has dropped the backlog the pause holds back, so it fails open like the
+		// others. Before that, the operator's signal is the gauge
+		// teranode_validator_kafka_backpressure_pause_seconds with cause held.
+		heldOnly := hotByHeld && !hotByQueue && effectiveAge < c.cfg.PauseQueueAge
+		heldCapReached := c.heldMaxPause > 0 && pausedFor >= c.heldMaxPause
+
+		if heldOnly && heldCapReached {
+			c.logger.Errorf("[Validator] kafka backpressure: held pause reached the topic retention %s with %d/%d transactions still held, so the broker is dropping the backlog this pause holds back; resuming", c.heldMaxPause, c.heldCount, c.maxHeld)
+		}
+
+		if heldOnly && !heldCapReached {
+			if c.pauseCause != "held" {
+				prometheusKafkaBackpressurePauseSeconds.WithLabelValues(c.pauseCause).Set(0)
+
+				c.pauseCause = "held"
+			}
+
+			prometheusKafkaBackpressurePauseSeconds.WithLabelValues(c.pauseCause).Set(pausedFor.Seconds())
+
+			return
+		}
+
 		// The queue is still hot, so this resume is a fail-open: arm a bounded,
 		// proportional cooldown rather than suppressing backpressure for a whole
 		// MaxPause window.
@@ -467,19 +562,35 @@ func (c *kafkaBackpressureController) evaluate(age time.Duration) {
 	}
 }
 
-// pause suspends the consumer and records the pause start. byFill says which
-// predicate fired, so the log names the reason an operator has to act on.
-func (c *kafkaBackpressureController) pause(age time.Duration, byFill bool, fillPause int64) {
+// pause suspends the consumer and records the pause start. byFill says a fill predicate fired
+// without the age predicate, and byHeld says that predicate was the held count alone, so the
+// log names the numbers an operator has to act on.
+func (c *kafkaBackpressureController) pause(age time.Duration, byFill, byHeld bool, fillPause, heldPause int64) {
 	c.consumer.PauseAll()
 	c.pauseStart = c.now()
+	c.pauseCause = "age"
+
+	if byHeld {
+		c.pauseCause = "held"
+	} else if byFill {
+		c.pauseCause = "fill"
+	}
+
 	c.paused.Store(true)
 
 	prometheusKafkaBackpressurePaused.Set(1)
 	prometheusKafkaBackpressurePauseTotal.Inc()
 
+	if byHeld {
+		c.logger.Warnf("[Validator] kafka backpressure: paused tx consumer (held %d/%d >= %d transactions, queue fill %d/%d, queue-head age %s still below pause watermark %s)",
+			c.heldCount, c.maxHeld, heldPause, c.queueCount, c.queueMaxItems, age, c.cfg.PauseQueueAge)
+
+		return
+	}
+
 	if byFill {
-		c.logger.Warnf("[Validator] kafka backpressure: paused tx consumer (queue fill %d/%d >= %d items, queue-head age %s still below pause watermark %s)",
-			c.queueCount, c.queueMaxItems, fillPause, age, c.cfg.PauseQueueAge)
+		c.logger.Warnf("[Validator] kafka backpressure: paused tx consumer (queue fill %d/%d >= %d items, held %d/%d, queue-head age %s still below pause watermark %s)",
+			c.queueCount, c.queueMaxItems, fillPause, c.heldCount, c.maxHeld, age, c.cfg.PauseQueueAge)
 
 		return
 	}
@@ -497,10 +608,11 @@ func (c *kafkaBackpressureController) resume(reason string) {
 	c.paused.Store(false)
 
 	prometheusKafkaBackpressurePaused.Set(0)
+	prometheusKafkaBackpressurePauseSeconds.WithLabelValues(c.pauseCause).Set(0)
 	prometheusKafkaBackpressureResumeTotal.Inc()
 	prometheusKafkaBackpressurePausedSecondsTotal.Add(pausedFor.Seconds())
 
-	c.logger.Warnf("[Validator] kafka backpressure: resumed tx consumer after %s (%s)", pausedFor, reason)
+	c.logger.Warnf("[Validator] kafka backpressure: released its pause on the tx consumer after %s (%s); the consumer resumes unless another pause reason still holds", pausedFor, reason)
 }
 
 // resumeOnExit is the shutdown/exit guard: if still paused, resume so a restart
@@ -553,6 +665,213 @@ func (v *Server) startKafkaBackpressure(ctx context.Context) {
 		controllerCtx = ctx
 	}
 
-	controller := newKafkaBackpressureController(v.logger, cfg, v.settings.BlockAssembly.DoubleSpendWindow, v.blockAssemblyClient, v.consumerClient)
+	controller := newKafkaBackpressureController(v.logger, cfg, v.settings.BlockAssembly.DoubleSpendWindow, v.blockAssemblyClient, v.fetchPauseFor(fetchPauseBackpressure))
+	if observer, ok := v.validator.(interface {
+		observeQueueStats(blockassembly.QueueStats)
+	}); ok {
+		controller.onStats = observer.observeQueueStats
+	}
+
+	controller.heldMaxPause = v.kafkaTopicRetention()
+
 	go controller.run(controllerCtx)
+}
+
+// kafkaTopicRetention returns the retention of the validator transaction topic, read from the
+// retention query parameter of the topic URL in milliseconds, with the producer's default of ten
+// minutes when it is absent. It returns zero when the value does not parse as a positive number.
+func (v *Server) kafkaTopicRetention() time.Duration {
+	retentionMs := int64(600000)
+
+	if v.settings == nil {
+		return time.Duration(retentionMs) * time.Millisecond
+	}
+
+	if u := v.settings.Kafka.ValidatorTxsConfig; u != nil {
+		parsed, err := strconv.ParseInt(util.GetQueryParam(u, "retention", "600000"), 10, 64)
+		if err != nil || parsed <= 0 {
+			return 0
+		}
+
+		retentionMs = parsed
+	}
+
+	return time.Duration(retentionMs) * time.Millisecond
+}
+
+// warnBackpressureOffWithLimit logs once per process that Kafka backpressure is off while block
+// assembly enforces an in-memory transaction limit. It runs on the first Kafka transaction
+// refused by that limit, reads the reported limit once to confirm it, and is a no-op when
+// backpressure is enabled, the client is nil or no limit is reported. A failed read releases the
+// latch so a later refusal tries again.
+func (v *Server) warnBackpressureOffWithLimit(ctx context.Context) {
+	if v.settings.Validator.KafkaBackpressure.Enabled || v.blockAssemblyClient == nil {
+		return
+	}
+
+	if !v.backpressureOffWarned.CompareAndSwap(false, true) {
+		return
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, defaultKafkaBackpressureReadTimeout)
+	stats, err := v.blockAssemblyClient.GetBlockAssemblyQueueStats(readCtx)
+
+	cancel()
+
+	if err != nil {
+		v.backpressureOffWarned.Store(false)
+		return
+	}
+
+	if stats.MaxHeld <= 0 {
+		return
+	}
+
+	v.logger.Warnf("[Validator] kafka backpressure is off while block assembly limits transactions in memory (blockassembly_maxTransactionsInMemory=%d): every Kafka transaction refused by that limit, including all of them during an unmined load or reset, is validated, refused, unwound and dropped; set validator_kafkaBackpressureEnabled=true so the backlog waits in Kafka instead", stats.MaxHeld)
+}
+
+// Reasons the validator's transaction consumer can be paused for. Each owner
+// pauses and resumes only its own reason through a fetchPauser.
+const (
+	fetchPauseBackpressure = "backpressure"
+	fetchPauseCheckpoint   = "checkpoint"
+)
+
+// fetchPauser shares one Kafka consumer between owners that pause it for
+// different reasons. Fetching stays paused while any reason holds, so one
+// owner's resume cannot undo another's pause.
+type fetchPauser struct {
+	mu       sync.Mutex
+	consumer pausableConsumer
+	held     map[string]bool
+	caps     map[string]*time.Timer
+}
+
+func newFetchPauser(consumer pausableConsumer) *fetchPauser {
+	return &fetchPauser{consumer: consumer, held: make(map[string]bool), caps: make(map[string]*time.Timer)}
+}
+
+// set holds or releases reason, pausing the consumer when the first reason is
+// held and resuming it when the last is released. Releasing a reason also
+// stops its cap.
+func (p *fetchPauser) set(reason string, paused bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.setLocked(reason, paused)
+}
+
+// holdCapped holds reason, and releases it after maxPause unless it was
+// released first, calling onCap under the pauser's lock just before. A cap
+// from an earlier hold never releases a later one. maxPause <= 0 means no cap.
+func (p *fetchPauser) holdCapped(reason string, maxPause time.Duration, onCap func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.setLocked(reason, true)
+
+	if earlier := p.caps[reason]; earlier != nil {
+		earlier.Stop()
+		delete(p.caps, reason)
+	}
+
+	if maxPause <= 0 {
+		return
+	}
+
+	var capTimer *time.Timer
+
+	capTimer = time.AfterFunc(maxPause, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+
+		if p.caps[reason] != capTimer {
+			return
+		}
+
+		onCap()
+		p.setLocked(reason, false)
+	})
+	p.caps[reason] = capTimer
+}
+
+func (p *fetchPauser) setLocked(reason string, paused bool) {
+	if !paused {
+		if capTimer := p.caps[reason]; capTimer != nil {
+			capTimer.Stop()
+			delete(p.caps, reason)
+		}
+	}
+
+	wasPaused := len(p.held) > 0
+
+	if paused {
+		p.held[reason] = true
+	} else {
+		delete(p.held, reason)
+	}
+
+	switch isPaused := len(p.held) > 0; {
+	case isPaused && !wasPaused:
+		p.consumer.PauseAll()
+	case !isPaused && wasPaused:
+		p.consumer.ResumeAll()
+	}
+}
+
+// fetchPauseReason is the pausableConsumer one owner sees: its PauseAll and
+// ResumeAll hold and release that owner's reason.
+type fetchPauseReason struct {
+	pauser *fetchPauser
+	reason string
+}
+
+func (r fetchPauseReason) PauseAll()  { r.pauser.set(r.reason, true) }
+func (r fetchPauseReason) ResumeAll() { r.pauser.set(r.reason, false) }
+
+// fetchPauseFor returns the consumer lever for one pause reason. NewServer arms
+// the shared pauser before any owner asks; a server built as a struct literal,
+// as tests do, is armed here the same way.
+func (v *Server) fetchPauseFor(reason string) pausableConsumer {
+	if v.fetchPauser == nil {
+		v.armFetchPauser(v.consumerClient)
+	}
+
+	return fetchPauseReason{pauser: v.fetchPauser, reason: reason}
+}
+
+// armFetchPauser shares consumer between the backpressure controller and the
+// unmined transaction gate. The gate pauses fetching while a Kafka message waits
+// for its checkpoint answer and a height read has failed since it began, because
+// the consumer keeps fetching into per-partition queues with no bound while every
+// handler waits. A read that succeeds, however slowly, never pauses.
+//
+// The pause is capped at the topic retention, as the backpressure controller's
+// held pause is: past it the broker would delete records the consumer never
+// fetched, which propagation has already acknowledged. At the cap fetching
+// resumes, and fetched records queue in memory until reads recover.
+func (v *Server) armFetchPauser(consumer pausableConsumer) {
+	v.fetchPauser = newFetchPauser(consumer)
+
+	v.unminedTxGate.SetStallHooks(
+		func() {
+			retention := v.kafkaTopicRetention()
+
+			if retention > 0 {
+				v.logger.Warnf("[Validator] pausing the Kafka transaction consumer for up to %s: the unmined transaction gate cannot read the best height to judge a message", retention)
+			} else {
+				v.logger.Warnf("[Validator] pausing the Kafka transaction consumer with no cap, because the topic retention is not a positive number of milliseconds (-1 means unlimited): the unmined transaction gate cannot read the best height to judge a message")
+			}
+			prometheusKafkaCheckpointPaused.Set(1)
+			v.fetchPauser.holdCapped(fetchPauseCheckpoint, retention, func() {
+				v.logger.Errorf("[Validator] the unmined transaction gate's pause on the Kafka transaction consumer reached the topic retention %s with height reads still failing; resuming so the broker does not delete records not yet fetched, which queue in memory until reads recover", retention)
+				prometheusKafkaCheckpointPaused.Set(0)
+			})
+		},
+		func() {
+			v.logger.Infof("[Validator] the unmined transaction gate is answering again; releasing its pause on the Kafka transaction consumer")
+			prometheusKafkaCheckpointPaused.Set(0)
+			v.fetchPauser.set(fetchPauseCheckpoint, false)
+		},
+	)
 }

@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/store_queue_reorg.go b/services/blockassembly/subtreeprocessor/store_queue_reorg.go
+--- a/services/blockassembly/subtreeprocessor/store_queue_reorg.go
++++ b/services/blockassembly/subtreeprocessor/store_queue_reorg.go
+@@ -260,8 +260,8 @@ func (stp *SubtreeProcessor) reorgAwaitedSubtrees() int {
+ 			fit++
+ 		}
+ 
+ 		n = min(n, max(fit, 1))
+ 	}
+ 
+-	return min(n, k0)
++	return n // mutant: the full wait, whatever the setting
+ }

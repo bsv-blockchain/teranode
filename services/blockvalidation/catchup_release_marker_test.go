@@ -20,8 +20,10 @@ import (
 // local_context_cancelled only by luck of its text, and a plain connection failure to our own
 // blockchain service was labelled network_error and charged to the primary.
 //
-// Each error is built the way its producer in quick_validate.go builds it, with the inner error a
-// flattened gRPC failure (ERR_ERROR, as UnwrapGRPC returns for a status error) or a context error.
+// The marked errors are built the way their producers in quick_validate.go build them, with the
+// inner error a flattened gRPC failure (ERR_ERROR, as UnwrapGRPC returns for a status error) or a
+// context error. A failed unlock comes before the store, so it carries no marker and is labelled by
+// its inner error.
 func TestReleaseCatchupLock_QuickValidationMarkersAreLocal(t *testing.T) {
 	const caller = "quickValidateBlockAsync"
 
@@ -54,9 +56,14 @@ func TestReleaseCatchupLock_QuickValidationMarkersAreLocal(t *testing.T) {
 			wantLabel: "local_block_maybe_committed",
 		},
 		{
-			name:      "block_committed unlock failed after commit",
-			err:       markBlockCommitted(errors.NewServiceError("[%s][%s] block is committed but its UTXOs are still locked", caller, hash, connErr)),
-			wantLabel: "local_block_maybe_committed",
+			name:      "unlock failed before the store, SQL store",
+			err:       errors.NewServiceError("[%s][%s] could not unlock the block's UTXOs before storing it", caller, hash, errors.NewStorageError("unlock failed")),
+			wantLabel: "local_storage_fault",
+		},
+		{
+			name:      "unlock failed before the store, Aerospike store",
+			err:       errors.NewServiceError("[%s][%s] could not unlock the block's UTXOs before storing it", caller, hash, errors.NewProcessingError("unlock failed")),
+			wantLabel: "local_processing_fault",
 		},
 		{
 			name:      "subtree_writes_not_landed context ended",

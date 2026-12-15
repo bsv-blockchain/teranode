@@ -94,7 +94,7 @@ func (s *SQL) GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeigh
 				SELECT b.hash
 				FROM blocks b
 				WHERE b.invalid = false
-				ORDER BY chain_work DESC, peer_id ASC, id ASC
+				ORDER BY chain_work DESC, id ASC
 				LIMIT 1
 			)
 			UNION ALL
@@ -209,6 +209,11 @@ func (s *SQL) GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeigh
 
 		blockHeaders = append(blockHeaders, blockHeader)
 		blockMetas = append(blockMetas, blockHeaderMeta)
+	}
+
+	// A read that stopped part way returns its error, and its partial result is not cached.
+	if err = rows.Err(); err != nil {
+		return nil, nil, errors.NewStorageError("failed to read headers", err)
 	}
 
 	// Cache the result in response cache

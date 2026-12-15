@@ -250,6 +250,31 @@ func Test_processTransactionInpoints(t *testing.T) {
 		_, err := it.processTransactionInpoints(ctx, txData, bins)
 		assert.Error(t, err) // Should error because processInputsToTxInpoints will fail
 	})
+
+	// A trimmed record's .outputs file has no inputs, so its parents come from the record.
+	t.Run("TrimmedExternalTransaction", func(t *testing.T) {
+		parent := chainhash.HashH([]byte("trimmed parent"))
+		bins := map[string]interface{}{
+			fields.External.String(): true,
+			fields.Inputs.String():   []interface{}{append(parent.CloneBytes(), 2, 0, 0, 0)},
+		}
+
+		txInpoints, err := it.processTransactionInpoints(ctx, txData, bins)
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{parent}, txInpoints.GetParentTxHashes())
+		require.Equal(t, uint32(2), txInpoints.GetTxInpoints()[0].Index)
+	})
+
+	// Trimmed with more inputs than it keeps references for: no parents anywhere, so no file is read.
+	t.Run("TrimmedExternalTransactionWithoutReferences", func(t *testing.T) {
+		bins := map[string]interface{}{
+			fields.External.String(): true,
+			binBodySkipped:           true,
+		}
+
+		_, err := it.processTransactionInpoints(ctx, txData, bins)
+		require.ErrorContains(t, err, "the record holds no inputs")
+	})
 }
 
 // Test_GetUnminedTxIterator tests the GetUnminedTxIterator method
@@ -326,7 +351,7 @@ func Test_newUnminedTxIterator(t *testing.T) {
 	t.Run("NilStore", func(t *testing.T) {
 		// This would panic in real usage, but test the behavior
 		assert.Panics(t, func() {
-			_, _ = newUnminedTxIterator(nil)
+			_, _ = newUnminedTxIterator(nil, false)
 		})
 	})
 
@@ -339,7 +364,7 @@ func Test_newUnminedTxIterator(t *testing.T) {
 
 		// This will panic because client.Query is called on nil
 		assert.Panics(t, func() {
-			_, _ = newUnminedTxIterator(store)
+			_, _ = newUnminedTxIterator(store, false)
 		})
 	})
 }
@@ -404,7 +429,7 @@ func Test_processPrunerRecord(t *testing.T) {
 	t.Run("valid record", func(t *testing.T) {
 		validHash := chainhash.HashH([]byte("test"))
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -422,7 +447,7 @@ func Test_processPrunerRecord(t *testing.T) {
 
 	t.Run("missing txid", func(t *testing.T) {
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -436,7 +461,7 @@ func Test_processPrunerRecord(t *testing.T) {
 
 	t.Run("invalid txid type", func(t *testing.T) {
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -451,7 +476,7 @@ func Test_processPrunerRecord(t *testing.T) {
 
 	t.Run("invalid txid length", func(t *testing.T) {
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -466,7 +491,7 @@ func Test_processPrunerRecord(t *testing.T) {
 	t.Run("missing unmined since defaults to zero", func(t *testing.T) {
 		validHash := chainhash.HashH([]byte("test"))
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{

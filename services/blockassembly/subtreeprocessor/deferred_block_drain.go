@@ -34,6 +34,10 @@ type deferredBlockDrain struct {
 	// for it and left a forward intent to acknowledge. It does not depend on how many
 	// transactions the operation demoted, which can be none.
 	ackConflictIntents bool
+	// skipNotification is whether the subtrees the drain completes are stored without being
+	// announced: a fork reorg stores and announces what it built at its end. The drain after a block
+	// leaves it false.
+	skipNotification bool
 }
 
 // runDeferredBlockDrain runs the end of a moveForwardBlock that
@@ -97,10 +101,13 @@ func (stp *SubtreeProcessor) runDeferredBlockDrain(ctx context.Context, block *m
 // inpoints, which addNode treats specially.
 func (stp *SubtreeProcessor) drainQueueAfterBlock(ctx context.Context, drain *deferredBlockDrain) error {
 	if len(drain.conflictingHashes) > 0 {
-		return stp.dequeueDuringBlockMovement(drain.transactionMap, drain.losingTxHashesMap, drain.conflictingHashes, false)
+		return stp.dequeueDuringBlockMovement(drain.transactionMap, drain.losingTxHashesMap, drain.conflictingHashes, drain.skipNotification)
 	}
 
-	return stp.forEachDrainChunk(drainChunkItems, func(batches []*TxBatch) error {
+	stp.drainingBlockSet = drain.transactionMap
+	defer func() { stp.drainingBlockSet = nil }()
+
+	return stp.forEachDrainChunk(drainChunkItems, func(batches []*TxBatch) (int, error) {
 		return stp.addDrainedBatches(ctx, batches, drain)
 	})
 }
@@ -119,8 +126,8 @@ var drainStartHook func()
 var drainChunkItems = 1 << 20 // a var so tests can make the drain cross chunks
 
 // addDrainedBatches adds one chunk of drained batches, in parallel unless a
-// tx in it has no inpoints.
-func (stp *SubtreeProcessor) addDrainedBatches(ctx context.Context, batches []*TxBatch, drain *deferredBlockDrain) error {
+// tx in it has no inpoints. It reports how many it placed in subtrees.
+func (stp *SubtreeProcessor) addDrainedBatches(ctx context.Context, batches []*TxBatch, drain *deferredBlockDrain) (int, error) {
 	total := 0
 	for _, batch := range batches {
 		total += len(batch.nodes)
@@ -128,6 +135,7 @@ func (stp *SubtreeProcessor) addDrainedBatches(ctx context.Context, batches []*T
 
 	nodes := make([]subtreepkg.Node, 0, total)
 	inpoints := make([]*subtreepkg.TxInpoints, 0, total)
+	positions := drainedPositions(batches, total)
 
 	for _, batch := range batches {
 		nodes = append(nodes, batch.nodes...)
@@ -136,33 +144,69 @@ func (stp *SubtreeProcessor) addDrainedBatches(ctx context.Context, batches []*T
 
 	for _, ip := range inpoints {
 		if ip == nil {
-			return stp.addDrainedNodesSequentially(nodes, inpoints, drain.transactionMap, drain.losingTxHashesMap)
+			return stp.addDrainedNodesSequentially(nodes, inpoints, positions, drain.transactionMap, drain.losingTxHashesMap, drain.skipNotification)
 		}
 	}
 
 	keep := filterDrainedNodes(nodes, drain.transactionMap, drain.losingTxHashesMap)
 
-	setIfNotExistsInOrder(stp.currentTxMap, nodes, inpoints, keep)
+	setIfNotExistsInOrder(stp.currentTxMap, nodes, inpoints, positions, keep)
 
 	// Compact in place: nodes is not read again, and each write lands at or
 	// before the position being read.
 	kept := nodes[:0]
+	keptPositions := positions[:0]
 
 	for i := range nodes {
 		if keep[i] {
 			kept = append(kept, nodes[i])
+
+			if positions != nil {
+				keptPositions = append(keptPositions, positions[i])
+			}
 		}
 	}
 
 	prometheusSubtreeProcessorDequeuedTxs.Add(float64(total))
 
-	return stp.parallelBuildRemainderSubtrees(ctx, kept, false)
+	if err := stp.parallelBuildRemainderSubtrees(ctx, kept, keptPositions, drain.skipNotification); err != nil {
+		return 0, err
+	}
+
+	return len(kept), nil
+}
+
+// drainedPositions returns the lane positions of the batches' transactions in batch order, total
+// of them, or nil when no batch carries any, as at utxostore_laneMigration off.
+func drainedPositions(batches []*TxBatch, total int) []uint64 {
+	var positions []uint64
+
+	at := 0
+
+	for _, batch := range batches {
+		if batch.positions != nil {
+			if positions == nil {
+				positions = make([]uint64, total)
+			}
+
+			copy(positions[at:], batch.positions)
+		}
+
+		at += len(batch.nodes)
+	}
+
+	return positions
 }
 
 // addDrainedNodesSequentially is dequeueDuringBlockMovement's per-tx loop
-// for nodes already taken from the queue, without conflicting hashes.
-func (stp *SubtreeProcessor) addDrainedNodesSequentially(nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints,
-	transactionMap *SortedHashSet, losingTxHashesMap txmap.TxMap) error {
+// for nodes already taken from the queue, without conflicting hashes. It
+// reports how many it placed in subtrees: a duplicate that placeNode skipped
+// is not counted, and a node that placeNode put in a subtree is counted even
+// when completing that subtree failed.
+func (stp *SubtreeProcessor) addDrainedNodesSequentially(nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, positions []uint64,
+	transactionMap *SortedHashSet, losingTxHashesMap txmap.TxMap, skipNotification bool) (int, error) {
+	placed := 0
+
 	for i, node := range nodes {
 		if transactionMap != nil && transactionMap.Exists(node.Hash) {
 			continue
@@ -172,14 +216,24 @@ func (stp *SubtreeProcessor) addDrainedNodesSequentially(nodes []subtreepkg.Node
 			continue
 		}
 
-		if err := stp.addNode(node, inpoints[i], false); err != nil {
+		var position uint64
+		if positions != nil {
+			position = positions[i]
+		}
+
+		wasPlaced, err := stp.placeNodeAt(node, inpoints[i], position, skipNotification)
+		if err != nil {
 			stp.logger.Errorf("[SubtreeProcessor] error adding node %s during sequential remainder processing: %v", node.Hash.String(), err)
+		}
+
+		if wasPlaced {
+			placed++
 		}
 	}
 
 	prometheusSubtreeProcessorDequeuedTxs.Add(float64(len(nodes)))
 
-	return nil
+	return placed, nil
 }
 
 // filterDrainedNodes reports, per node, whether it is neither in the block
@@ -204,7 +258,9 @@ func filterDrainedNodes(nodes []subtreepkg.Node, transactionMap *SortedHashSet, 
 // same hash always go to the same worker, which walks its nodes in input
 // order, so the first copy is the one that is inserted and kept, as it is
 // when the nodes are added one by one.
-func setIfNotExistsInOrder(m TxInpointsMap, nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, keep []bool) {
+//
+// positions, when not nil, holds each node's lane position, kept with its inpoints.
+func setIfNotExistsInOrder(m TxInpointsMap, nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, positions []uint64, keep []bool) {
 	workers := runtime.GOMAXPROCS(0)
 
 	owned := make([][]int, workers)
@@ -224,7 +280,12 @@ func setIfNotExistsInOrder(m TxInpointsMap, nodes []subtreepkg.Node, inpoints []
 
 		wg.Go(func() {
 			for _, i := range idxs {
-				if _, wasSet := m.SetIfNotExists(nodes[i].Hash, inpoints[i]); !wasSet {
+				var position uint64
+				if positions != nil {
+					position = positions[i]
+				}
+
+				if _, wasSet := m.SetIfNotExistsAt(nodes[i].Hash, inpoints[i], position); !wasSet {
 					keep[i] = false
 				}
 			}

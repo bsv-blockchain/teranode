@@ -2,9 +2,12 @@ package subtreevalidation
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -22,7 +25,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
@@ -393,6 +395,31 @@ func (u *Server) getSubtreeToCheck(ctx context.Context, request *subtreevalidati
 	return subtreeToCheck, nil
 }
 
+// feedsBlockAssembly reports whether a block's transactions may be added to
+// block assembly. Only when the FSM state allows it (stateFeeds: RUNNING, or a
+// short catchup from RUNNING that keeps the hand-off), and only when the block is
+// not above tip+1: a height locktime final there may not be final at tip+1.
+//
+// A block under other transaction rules than tip+1 (a side block below Genesis or
+// Chronicle) still feeds. Its txs carry the block's height, and block assembly's era
+// filter drops them and records the drop, so a descendant in a later block of the
+// same fork, under tip+1's rules, is dropped with them. Withholding them here would
+// leave block assembly unaware of them, and let such a descendant in without its
+// parent. A block that feeds even when it does not extend the tip keeps the txs of a
+// competitor that loses in the template.
+func (u *Server) feedsBlockAssembly(ctx context.Context, stateFeeds bool, blockHeight uint32) (bool, error) {
+	if !stateFeeds {
+		return false, nil
+	}
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		return false, errors.NewServiceError("failed to get best block header", err)
+	}
+
+	return blockHeight <= tipMeta.Height+1, nil
+}
+
 // CheckBlockSubtrees validates every subtree a block references, fetching any it
 // does not hold, and reports whether the block's transactions are valid.
 //
@@ -550,6 +577,11 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 		}, nil
 	}
 
+	prometheusBlockMissingSubtrees.Add(float64(len(missingSubtrees)))
+	prometheusBlockMissingSubtreesOutstanding.Add(float64(len(missingSubtrees)))
+
+	defer prometheusBlockMissingSubtreesOutstanding.Sub(float64(len(missingSubtrees)))
+
 	u.logger.Infof("[CheckBlockSubtrees] Found %d missing subtrees for block %s, proceeding with validation", len(missingSubtrees), block.Hash().String())
 
 	// Post-CSV candidate-parent MTP for the validator's consensus-path
@@ -576,6 +608,13 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 		}
 	}
 
+	// BIP68 coin times along the candidate's own branch, for a candidate whose parent is off
+	// the current chain (fetchCandidateForkMTPs).
+	candidateFork, forkErr := u.fetchCandidateForkMTPs(ctx, block.Header.HashPrevBlock, block.Height)
+	if forkErr != nil {
+		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] candidate branch coin times", forkErr))
+	}
+
 	// Capture the FSM state ONCE for the whole CheckBlockSubtrees call and reuse
 	// it for both the per-batch processTransactionsInLevels pass and the
 	// validateSubtree closure below. Querying it twice (once per pipeline) could
@@ -592,8 +631,14 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	// short catchup that started from RUNNING: block validation asks to keep the
 	// hand-off on, offering unseen fork transactions to the pool through the
 	// existing RUNNING path (including its block-context queue-shed policy).
-	addTXToBlockAssembly := *currentState == blockchain.FSMStateRUNNING ||
+	// Either way the block must also pass feedsBlockAssembly's height gate.
+	stateFeeds := *currentState == blockchain.FSMStateRUNNING ||
 		(*currentState == blockchain.FSMStateCATCHINGBLOCKS && request.GetKeepBlockAssemblyHandoff())
+
+	addTXToBlockAssembly, err := u.feedsBlockAssembly(ctx, stateFeeds, block.Height)
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] Failed to decide block assembly feed", err))
+	}
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
@@ -702,9 +747,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			if batchTxCount > 0 {
 				var procErr error
 				if batched {
-					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, blockIds)
+					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds)
 				} else {
-					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, blockIds, addTXToBlockAssembly)
+					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, addTXToBlockAssembly)
 				}
 
 				if procErr != nil {
@@ -759,21 +804,10 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	//       addTXToBlockAssembly captured once above. Kept catch-up uses the
 	//       existing RUNNING block-validation options; an unresolved mempool
 	//       floater still reaches block.Valid's membership check described above.
-	subtreeValidatorOptions := []validator.Option{
-		validator.WithSkipPolicyChecks(true),
-		validator.WithInBlock(true),
-		validator.WithCreateConflicting(true),
-		validator.WithIgnoreLocked(true),
-		validator.WithCandidateBlockTime(candidateBlockTime),
-		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-		validator.WithUnconfirmedParentsAtCandidateHeight(true),
-	}
-
 	// Reuse the FSM state captured once at the top of CheckBlockSubtrees so this
-	// closure and processTransactionsInLevels cannot diverge across a transition.
-	if !addTXToBlockAssembly {
-		subtreeValidatorOptions = append(subtreeValidatorOptions, validator.WithAddTXToBlockAssembly(false))
-	}
+	// closure and processTransactionsInLevels cannot diverge across a transition:
+	// both build their options with blockTxValidatorOptions.
+	subtreeValidatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
 
 	validateSubtree := func(validateCtx context.Context, subtreeHash chainhash.Hash) (*subtreepkg.Subtree, error) {
 		v := ValidateSubtree{
@@ -821,19 +855,23 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 //
 // # COST
 //
-// Every transaction of every cached subtree is read from the UTXO store, for the
-// single field fields.Conflicting. On a path that previously did no UTXO round
-// trips at all this is the dominant new cost, and it is paid per block in the
-// steady state, where a node has already validated every subtree before the block
-// arrives.
+// The store is asked once per block for the transactions it currently flags
+// Conflicting, from its conflicting index, and the block's cached subtrees are
+// matched against that set. Normally the set is empty and nothing else is read.
+// No transaction of a cached subtree is read from the UTXO store: on a big block
+// that was a read per transaction, over a billion per block, for an answer that
+// was almost always "none".
 //
-// That is deliberate and is not configurable. The cheaper predecessor read only
-// each subtree's ConflictingNodes trailer, but the trailer records what was true
+// The stored ConflictingNodes trailer is still not used. It records what was true
 // at blessing time and is never rewritten for a loser that was never mined, so it
-// answered a strictly weaker question than the fresh path's and left identical
-// block bytes to be judged by whether a node still held the blob (issue #1742). A
-// setting to skip the read would reintroduce exactly that divergence between
-// nodes, so the cost is taken unconditionally.
+// answers a strictly weaker question than the fresh path's and leaves identical
+// block bytes to be judged by whether a node still held the blob (issue #1742).
+// The conflicting index answers the same question as the per-transaction read
+// did, from the store's current state.
+//
+// Until the store can answer from its index (the index is still building, or
+// the server cannot hold one) the check falls back to reading every transaction's
+// Conflicting flag, which is correct but slow.
 //
 // The ancestry fetch and the counter-spend walk still happen only when a
 // conflicting transaction is actually present — effectively never.
@@ -962,15 +1000,24 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 // and rejected by one that had pruned it. The store holds the current fact, so
 // this asks the store.
 //
-// Fails closed on faults: the caller has just established that each file exists,
-// so a read or parse failure is a transient fault or a corrupt file, never
-// evidence that a subtree has no conflicting transactions. Treating it as "none"
-// would turn a storage hiccup into a bypass of the check above. The one exception
-// is a transaction absent from the store: both backends report that through
-// item.Err, and it is skipped rather than failed — the same fail-open the caller
-// applies to a pruned counter-conflicting record. Failing would reject any block
-// whose subtree blob outlived its transaction records, against peers that cannot
-// supply a record missing from this node's store.
+// It asks once, for the set of transactions the store flags Conflicting, which
+// the store answers from its conflicting index; it never reads the transactions
+// of an already-validated subtree one by one. An empty set, the normal case, ends
+// the check without opening a subtree file. Otherwise each subtree's node hashes
+// are matched against the set. Only a store that cannot answer from its index
+// yet (index still building, server too old) sends the check down the
+// per-transaction fallback, cachedSubtreeConflictingNodesFor.
+//
+// Fails closed on faults: a failed index read, and a subtree file that cannot be
+// read or parsed (the caller has just established that each file exists), are
+// faults, never evidence that a subtree has no conflicting transactions. Treating
+// either as "none" would turn a storage hiccup into a bypass of the check above.
+// The one exception is a transaction absent from the store. It is not in the
+// index, and the fallback skips it rather than failing (both backends report it
+// through item.Err) — the same fail-open the caller applies to a pruned
+// counter-conflicting record. Failing would reject any block whose subtree blob
+// outlived its transaction records, against peers that cannot supply a record
+// missing from this node's store.
 //
 // The skip is NOT proof the transaction was never conflicting. A record that aged
 // out may have been. It is only as safe as the retention ordering: a conflicting
@@ -982,9 +1029,64 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 // subtree DAH to 0 (keep forever). In those cases this path can bless what the
 // fresh path would reject.
 //
-// Only fields.Conflicting is requested: the narrowest question that settles the
-// verdict.
+// The fallback requests only fields.Conflicting: the narrowest question that
+// settles the verdict.
 func (u *Server) cachedSubtreeConflictingNodes(ctx context.Context, cachedSubtrees []chainhash.Hash) ([]chainhash.Hash, error) {
+	store, _ := u.decorateReadPath(true)
+
+	var (
+		conflicting []chainhash.Hash
+		indexed     bool
+	)
+
+	if err := u.withStoreRetry(ctx, "conflicting index read", func() error {
+		var readErr error
+
+		conflicting, indexed, readErr = store.ConflictingTxHashes(ctx)
+
+		return readErr
+	}); err != nil {
+		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes] failed to read the store's conflicting transactions", err)
+	}
+
+	if !indexed {
+		u.logger.Warnf("[cachedSubtreeConflictingNodes] the UTXO store cannot answer from its conflicting index yet, reading every transaction of %d cached subtree(s)", len(cachedSubtrees))
+
+		return u.forEachCachedSubtree(ctx, cachedSubtrees, u.cachedSubtreeConflictingNodesFor)
+	}
+
+	if len(conflicting) == 0 {
+		return nil, nil
+	}
+
+	conflictingSet := make(map[chainhash.Hash]struct{}, len(conflicting))
+	for _, hash := range conflicting {
+		conflictingSet[hash] = struct{}{}
+	}
+
+	return u.forEachCachedSubtree(ctx, cachedSubtrees, func(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error) {
+		nodeBytes, err := u.readCachedSubtreeNodes(ctx, subtreeHash)
+		if err != nil {
+			return nil, err
+		}
+
+		var inSubtree []chainhash.Hash
+
+		for offset := 0; offset+chainhash.HashSize <= len(nodeBytes); offset += chainhash.HashSize {
+			hash := chainhash.Hash(nodeBytes[offset : offset+chainhash.HashSize])
+			if _, ok := conflictingSet[hash]; ok {
+				inSubtree = append(inSubtree, hash)
+			}
+		}
+
+		return inSubtree, nil
+	})
+}
+
+// forEachCachedSubtree runs find on every cached subtree in parallel and returns
+// the hashes it found, in subtree order.
+func (u *Server) forEachCachedSubtree(ctx context.Context, cachedSubtrees []chainhash.Hash,
+	find func(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error)) ([]chainhash.Hash, error) {
 	perSubtree := make([][]chainhash.Hash, len(cachedSubtrees))
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -995,12 +1097,12 @@ func (u *Server) cachedSubtreeConflictingNodes(ctx context.Context, cachedSubtre
 		subtreeHash := cachedSubtrees[idx]
 
 		g.Go(func() error {
-			conflicting, err := u.cachedSubtreeConflictingNodesFor(gCtx, subtreeHash)
+			found, err := find(gCtx, subtreeHash)
 			if err != nil {
 				return err
 			}
 
-			perSubtree[idx] = conflicting
+			perSubtree[idx] = found
 
 			return nil
 		})
@@ -1011,16 +1113,18 @@ func (u *Server) cachedSubtreeConflictingNodes(ctx context.Context, cachedSubtre
 	}
 
 	var all []chainhash.Hash
-	for _, conflictingNodes := range perSubtree {
-		all = append(all, conflictingNodes...)
+	for _, found := range perSubtree {
+		all = append(all, found...)
 	}
 
 	return all, nil
 }
 
-// cachedSubtreeConflictingNodesFor reads one cached subtree's transaction hashes
-// and returns those the store currently flags Conflicting.
-func (u *Server) cachedSubtreeConflictingNodesFor(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error) {
+// readCachedSubtreeNodes reads a cached subtree's node hashes, 32 bytes each.
+// Stopping before the trailer keeps this immune to what the trailer says (or
+// whether it is there at all) and skips building Node structs for leaves that are
+// only ever used as lookup keys.
+func (u *Server) readCachedSubtreeNodes(ctx context.Context, subtreeHash chainhash.Hash) ([]byte, error) {
 	reader, err := u.subtreeStore.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
 	if err != nil {
 		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read cached subtree", subtreeHash.String(), err)
@@ -1030,12 +1134,22 @@ func (u *Server) cachedSubtreeConflictingNodesFor(ctx context.Context, subtreeHa
 		_ = reader.Close()
 	}()
 
-	// Node hashes only. Stopping before the trailer keeps this immune to what the
-	// trailer says (or whether it is there at all) and skips building Node structs
-	// for leaves that are only ever used as lookup keys.
 	nodeBytes, err := subtreepkg.DeserializeNodesFromReader(reader)
 	if err != nil {
 		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read nodes from cached subtree", subtreeHash.String(), err)
+	}
+
+	return nodeBytes, nil
+}
+
+// cachedSubtreeConflictingNodesFor reads one cached subtree's transaction hashes
+// and returns those the store currently flags Conflicting, reading each
+// transaction's record. It is the fallback for a store that cannot answer from
+// its conflicting index.
+func (u *Server) cachedSubtreeConflictingNodesFor(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error) {
+	nodeBytes, err := u.readCachedSubtreeNodes(ctx, subtreeHash)
+	if err != nil {
+		return nil, err
 	}
 
 	numNodes := len(nodeBytes) / chainhash.HashSize
@@ -1515,7 +1629,7 @@ func (u *Server) readTransactionsFromSubtreeDataStream(subtree *subtreepkg.Subtr
 // the candidate block height before BDK/BIP68 consume the heights. See the
 // consensus-safety discussion on the validateSubtree closure in
 // CheckBlockSubtrees — the same three contract conditions apply here.
-func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, blockIds map[uint32]bool, addTXToBlockAssembly bool) error {
+func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, addTXToBlockAssembly bool) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "processTransactionsInLevels",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[processTransactionsInLevels] Processing %d transactions at block height %d", len(allTransactions), blockHeight),
@@ -1612,41 +1726,48 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	// consensus-safety rationale) — both routes validate txs of the same
 	// PoW-checked candidate block, and divergence would make accept/reject
 	// branch-dependent.
-	validatorOptions := []validator.Option{
-		validator.WithSkipPolicyChecks(true),
-		validator.WithInBlock(true),
-		validator.WithCreateConflicting(true),
-		validator.WithIgnoreLocked(true),
-		validator.WithCandidateBlockTime(candidateBlockTime),
-		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-		validator.WithUnconfirmedParentsAtCandidateHeight(true),
-	}
-
 	// addTXToBlockAssembly is captured once by the caller (CheckBlockSubtrees)
 	// from a single FSM read, so this pass and the validateSubtree closure cannot
 	// diverge across an FSM transition. Bulk catch-up disables the hand-off; a
 	// short catch-up from RUNNING can explicitly keep it on.
-	if !addTXToBlockAssembly {
-		validatorOptions = append(validatorOptions, validator.WithAddTXToBlockAssembly(false))
-	}
+	validatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
 
 	// Pre-process validation options
 	processedValidatorOptions := validator.ProcessOptions(validatorOptions...)
 
 	// Pre-warm the MTP store once before spawning per-transaction goroutines, so each goroutine
-	// can read mtpStore[h] without locking and without making gRPC calls.
+	// reads mtpStore[h] under a read lock without gRPC calls, unless the store does not hold
+	// the candidate's base, when the first to see it reloads the store.
 	if err = u.validatorClient.EnsureMTPLoaded(ctx, blockHeight); err != nil {
 		return errors.NewProcessingError("[processTransactionsInLevels] failed to pre-load MTP store: %v", err)
 	}
 
 	// Track validation results. firstErr keeps the first swallowed per-tx error so
 	// the summary error below can chain a cause instead of only reporting counts.
+	// failures tallies every swallowed error by cause, so the summary names each
+	// cause with a count and an example txid instead of one ERROR line per tx.
 	var (
 		errorsFound         atomic.Uint64
 		missingParentErrors atomic.Uint64
+		failures            txFailureTally
 		firstErrMu          sync.Mutex
 		firstErr            error
 	)
+
+	// One summary line per call, however the call ends. This function runs once per
+	// load batch of the block, or on the batch path's fallback transactions, so the
+	// denominator is this call's input, not the block. A store-side cause (circuit
+	// breaker open, context canceled) is this node's problem and still needs to be
+	// seen, so it stays at ERROR, once, with the counts per cause and an example
+	// txid each. The caller's all-missing-parent deferral logs at Info and does not
+	// use this.
+	logFailureSummary := func() {
+		if failures.count() == 0 {
+			return
+		}
+
+		u.logger.Errorf("[processTransactionsInLevels][%s] %d of %d txs in this batch failed (%d missing-parent): %s", blockHash.String(), errorsFound.Load(), totalTxCount, missingParentErrors.Load(), failures.String())
+	}
 
 	// Transactions accepted whose two-phase-commit unlock failed. This path validates with
 	// WithIgnoreLocked(true), so a locked parent never answers a child in the next level
@@ -1697,21 +1818,23 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			}
 		}
 
-		// Bulk-read this level's distinct parent transactions once, so the
-		// validator resolves each input's height/outputs from the prefetch instead
-		// of issuing a per-parent Get for every child (the fan-out dedup win).
-		// Built per level AFTER the previous level's transactions were created, so
-		// an in-block parent from an earlier level is seen exactly as a per-parent
-		// Get would see it (empty BlockHeights → unconfirmed sentinel). Parents the
-		// store does not resolve are omitted, so the validator falls back to a Get
-		// and the existing missing-parent handling is preserved.
-		prefetchedParents, prefetchErr := u.prefetchLevelParents(ctx, levelTxs)
+		// Bulk-read the outputs this level's transactions spend once, so the
+		// validator resolves each input from the prefetch instead of reading the
+		// parent again for every child (the fan-out dedup win). Built per level
+		// AFTER the previous level's transactions were created, so an in-block
+		// parent from an earlier level is answered exactly as the validator's own
+		// read would answer it (not mined: the unconfirmed sentinel). Outpoints whose
+		// parent the store does not hold are omitted, so the validator reads them
+		// itself and the existing missing-parent handling is preserved.
+		prefetchedOutputs, prefetchErr := u.prefetchLevelParents(ctx, levelTxs)
 		if prefetchErr != nil {
+			logFailureSummary()
+
 			return prefetchErr
 		}
 
 		levelValidatorOptions := *processedValidatorOptions
-		levelValidatorOptions.PrefetchedParents = prefetchedParents
+		levelValidatorOptions.PrefetchedOutputs = prefetchedOutputs
 
 		// Process all transactions at this level in parallel
 		g, gCtx := errgroup.WithContext(ctx)
@@ -1720,6 +1843,8 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		for _, mTx := range levelTxs {
 			tx := mTx.tx
 			if tx == nil {
+				logFailureSummary()
+
 				return errors.NewProcessingError("[processTransactionsInLevels] transaction is nil at level %d", level)
 			}
 
@@ -1762,6 +1887,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 
 					// Count all other errors
 					errorsFound.Add(1)
+					failures.add(*tx.TxIDChainHash(), err)
 
 					if errors.Is(err, errors.ErrTxMissingParent) {
 						// missingParentErrors drives the all-missing-parent deferral below;
@@ -1780,8 +1906,8 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 						u.logger.Errorf("[processTransactionsInLevels] Conflicting-walk limit exceeded for transaction %s: %v", tx.TxIDChainHash().String(), err)
 						return err
 					} else {
-						u.logger.Errorf("[processTransactionsInLevels] Processing error for transaction %s: %v", tx.TxIDChainHash().String(), err)
-
+						// Already logged at Debug above; the cause is tallied and reported once
+						// per call below, with counts and an example per cause (issue 2108).
 						firstErrMu.Lock()
 						if firstErr == nil {
 							firstErr = err
@@ -1802,8 +1928,12 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			})
 		}
 
-		// Fail early if we get an actual tx error thrown
+		// Fail early if we get an actual tx error thrown. The failures tallied before
+		// it (a store fault on a sibling, say) had their own ERROR lines before the
+		// tally and still need to be seen.
 		if err = g.Wait(); err != nil {
+			logFailureSummary()
+
 			return errors.NewProcessingError("[processTransactionsInLevels] Failed to process level %d", level+1, err)
 		}
 
@@ -1832,11 +1962,14 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			u.logger.Infof("[processTransactionsInLevels] %d missing-parent errors (deferred to sequential revalidation)", errorsFound.Load())
 			return nil
 		}
+
+		logFailureSummary()
+
 		if firstErr != nil {
-			return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent)", errorsFound.Load(), missingParentErrors.Load(), firstErr)
+			return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent): %s", errorsFound.Load(), missingParentErrors.Load(), failures.String(), firstErr)
 		}
 
-		return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent)", errorsFound.Load(), missingParentErrors.Load())
+		return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent): %s", errorsFound.Load(), missingParentErrors.Load(), failures.String())
 	}
 
 	u.logger.Debugf("[processTransactionsInLevels] Successfully processed all %d transactions", totalTxCount)
@@ -1846,38 +1979,26 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	return nil
 }
 
-// prefetchParentBaseFields are the metadata fields a bulk parent read always
-// fetches to stand in for the validator's per-parent Get: block IDs/heights, for
-// the unconfirmed-parent sentinel + height resolution. The parent outputs
-// (fields.Outputs) are appended unconditionally — see prefetchLevelParents.
-var prefetchParentBaseFields = []fields.FieldName{fields.BlockIDs, fields.BlockHeights}
-
-// prefetchLevelParents bulk-reads the distinct parent transactions referenced by
-// a level's transactions and returns them keyed by parent hash, for
-// validator.Options.PrefetchedParents.
+// prefetchLevelParents reads, through ParentOutputsForValidation, every distinct
+// outpoint a level's transactions spend, and returns the answers keyed by outpoint
+// for validator.Options.PrefetchedOutputs.
 //
-// It deduplicates shared parents — a fan-out level (one funding tx, many
-// children) reads that parent ONCE instead of once per child — and batches the
-// reads. Parents the store reports as not-found (ErrTxNotFound) are omitted: the
-// validator falls back to a per-parent Get for them, which preserves the existing
-// missing-parent → deferred-revalidation handling. Any other per-item read error
-// — or a function-level error from BatchDecorate — aborts: the bulk read is an
-// optimization, never an authority, but a DB failure must halt, not be silently
-// downgraded to a fallback Get that masks it.
-func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx) (map[chainhash.Hash]*meta.Data, error) {
-	distinct := make(map[chainhash.Hash]struct{})
+// It deduplicates shared parents: a fan-out level (one funding tx, many children) asks
+// for each outpoint once, not the parent once per child. The outpoints are sorted, so
+// each parent's outpoints are grouped, and a call holds at most parentOutputsChunkSize
+// outpoints, fewer when blockvalidation_processTxMetaUsingStore_BatchSize is positive and
+// lower (zero or less uses the cap); a call boundary can still split a parent. Like the validator's own
+// read, the level keeps only the answers for the outputs it spends, never a whole parent.
+//
+// An outpoint whose parent the store does not hold (ParentOutputTxNotFound) is
+// omitted: the parent may live in a later batch (cross-subtree), and the validator
+// reads it itself, which preserves the missing-parent and deferred-revalidation
+// handling. Any other per-outpoint fault, or a failed call, aborts the level: the
+// prefetch is an optimisation, never an authority, but a store failure must halt,
+// not be downgraded to a fallback read that masks it.
+func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx) (map[utxostore.Outpoint]utxostore.ParentOutput, error) {
+	distinct := make(map[utxostore.Outpoint]struct{})
 
-	// Parent outputs are always fetched. This used to mirror the validator's
-	// per-tx `extend := !tx.IsExtended()` decision and skip them for a
-	// fully-extended level, but the validator now re-extends every transaction
-	// from the store regardless (GHSA-v76m-6vc7-g7c7). Skipping them would leave
-	// every parent on such a level failing the validator's prefetch guard, which
-	// requires Data.Tx, and falling back to an individual per-parent Get.
-	//
-	// fields.Outputs skips the inputs bin for inline Aerospike parents. An
-	// external parent has no outputs bin, so this still reads its full body.
-	// SQL adds an outputs query. The prefetch retains every distinct parent's
-	// outputs for the level, including outputs no transaction in it references.
 	for _, mTx := range levelTxs {
 		if mTx.tx == nil {
 			continue
@@ -1889,7 +2010,7 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 				continue
 			}
 
-			distinct[parentHash] = struct{}{}
+			distinct[utxostore.Outpoint{TxID: parentHash, Vout: in.PreviousTxOutIndex}] = struct{}{}
 		}
 	}
 
@@ -1897,57 +2018,64 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 		return nil, nil
 	}
 
-	prefetchFields := append(append([]fields.FieldName(nil), prefetchParentBaseFields...), fields.Outputs)
-
-	items := make([]*utxostore.UnresolvedMetaData, 0, len(distinct))
-	for parentHash := range distinct {
-		parentHash := parentHash
-		items = append(items, &utxostore.UnresolvedMetaData{Hash: parentHash})
+	outpoints := make([]utxostore.Outpoint, 0, len(distinct))
+	for outpoint := range distinct {
+		outpoints = append(outpoints, outpoint)
 	}
 
-	batchSize := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize
-	if batchSize <= 0 {
-		batchSize = 1024
-	}
+	slices.SortFunc(outpoints, func(a, b utxostore.Outpoint) int {
+		if c := bytes.Compare(a.TxID[:], b.TxID[:]); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a.Vout, b.Vout)
+	})
+
+	answers := make([]utxostore.ParentOutput, len(outpoints))
 
 	g, gCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, g, u.settings.BlockValidation.ProcessTxMetaUsingStoreConcurrency)
 
-	for i := 0; i < len(items); i += batchSize {
-		i := i
+	chunkSize := parentOutputsChunkSize
+	if configured := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize; configured > 0 && configured < chunkSize {
+		chunkSize = configured
+	}
+
+	for chunkStart := 0; chunkStart < len(outpoints); chunkStart += chunkSize {
+		chunkEnd := min(chunkStart+chunkSize, len(outpoints))
 
 		g.Go(func() error {
-			end := subtreepkg.Min(i+batchSize, len(items))
-			return u.utxoStore.BatchDecorate(gCtx, items[i:end], prefetchFields...)
+			chunk, err := u.utxoStore.ParentOutputsForValidation(gCtx, outpoints[chunkStart:chunkEnd])
+			if err != nil {
+				return err
+			}
+
+			if len(chunk) != chunkEnd-chunkStart {
+				return errors.NewProcessingError("store returned %d parent outputs for %d outpoints", len(chunk), chunkEnd-chunkStart)
+			}
+
+			copy(answers[chunkStart:chunkEnd], chunk)
+
+			return nil
 		})
 	}
 
 	if err := g.Wait(); err != nil {
-		return nil, errors.NewStorageError("[prefetchLevelParents] failed to bulk-read level parents", err)
+		return nil, errors.NewStorageError("[prefetchLevelParents] failed to bulk-read level parent outputs", err)
 	}
 
-	result := make(map[chainhash.Hash]*meta.Data, len(items))
+	result := make(map[utxostore.Outpoint]utxostore.ParentOutput, len(outpoints))
 
-	for _, item := range items {
-		if item.Err != nil {
-			// BatchDecorate reports per-record failures on item.Err while returning
-			// a nil function error (the Aerospike contract). A genuine not-found is
-			// expected — the parent lives in a later batch (cross-subtree) — so we
-			// omit it and let the validator fall back to a per-parent Get, preserving
-			// the missing-parent / deferred-revalidation path. Any OTHER per-item
-			// error (store timeout, external-store read failure, decode error) is a
-			// real DB failure: it must halt the level, never be silently downgraded
-			// to a fallback Get that would mask the failure and amplify reads.
-			if errors.Is(item.Err, errors.ErrTxNotFound) {
-				continue
-			}
-
-			return nil, errors.NewStorageError("[prefetchLevelParents] failed to read parent %s", item.Hash, item.Err)
+	for i, answer := range answers {
+		if answer.Err != nil {
+			return nil, errors.NewStorageError("[prefetchLevelParents] failed to read parent %s output %d", outpoints[i].TxID, outpoints[i].Vout, answer.Err)
 		}
 
-		if item.Data != nil {
-			result[item.Hash] = item.Data
+		if answer.Status == utxostore.ParentOutputTxNotFound {
+			continue
 		}
+
+		result[outpoints[i]] = answer
 	}
 
 	return result, nil
@@ -2073,6 +2201,244 @@ func (u *Server) fetchCandidateParentMedianTime(ctx context.Context, parentHash 
 	return mtp, nil
 }
 
+// candidateForkMTPs is what fetchCandidateForkMTPs returns, carried to the validator as
+// Options.CandidateForkStartHeight, Options.CandidateForkMTPs and Options.CandidateBaseID. The
+// branch times are empty for a candidate whose parent is on the current chain; the base is then
+// the parent. Outside the BIP68 range it is all empty.
+type candidateForkMTPs struct {
+	start   uint32
+	mtps    []uint32
+	baseID  uint32
+	baseSet bool
+}
+
+// options returns the validator options that carry c.
+func (c candidateForkMTPs) options() []validator.Option {
+	opts := []validator.Option{validator.WithCandidateForkMTPs(c.start, c.mtps)}
+	if c.baseSet {
+		opts = append(opts, validator.WithCandidateBase(c.baseID))
+	}
+
+	return opts
+}
+
+// blockTxValidatorOptions are the options CheckBlockSubtrees validates a candidate block's
+// transactions with, on the level path (processTransactionsInLevels) and in its validateSubtree
+// closure, so the two cannot drift apart.
+func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, addTXToBlockAssembly bool) []validator.Option {
+	opts := []validator.Option{
+		validator.WithSkipPolicyChecks(true),
+		validator.WithInBlock(true),
+		validator.WithCreateConflicting(true),
+		validator.WithIgnoreLocked(true),
+		validator.WithCandidateBlockTime(candidateBlockTime),
+		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
+		validator.WithUnconfirmedParentsAtCandidateHeight(true),
+	}
+
+	opts = append(opts, candidateFork.options()...)
+
+	if !addTXToBlockAssembly {
+		opts = append(opts, validator.WithAddTXToBlockAssembly(false))
+	}
+
+	return opts
+}
+
+// candidateForkWalkDepth is how many headers fetchCandidateForkMTPs asks for in one page when
+// the candidate's parent is off the current chain, unless blockchain_maxBlockHeadersPerRequest
+// is lower.
+const candidateForkWalkDepth = 64
+
+// fetchCandidateForkMTPs returns the BIP68 coin times of the candidate's own branch, for a
+// candidate at blockHeight whose parent is parentHash: one entry for each block from the first
+// one above the point where the branch leaves the current chain up to the parent, starting at
+// the returned height. Entry i is the median of the 11 timestamps before the branch block at
+// start+i, the value bitcoin-sv reads as GetAncestor(nCoinHeight-1)->GetMedianTimePast() for a
+// coin created in that block. The validator's MTP store holds the current chain's value at
+// that height instead, so the validator reads these heights from here (Options.CandidateForkMTPs).
+//
+// It also names the base block, the fork point, or the parent when the parent is on the current
+// chain, whose chain the validator's MTP store must hold for the remaining coins. It returns no
+// branch times when the parent is on the current chain, and nothing at all outside the heights
+// where BIP68 is enforced (CSVHeight up to GenesisActivationHeight), where no coin times are read.
+func (u *Server) fetchCandidateForkMTPs(ctx context.Context, parentHash *chainhash.Hash, blockHeight uint32) (candidateForkMTPs, error) {
+	params := u.settings.ChainCfgParams
+	if blockHeight < params.CSVHeight || blockHeight >= params.GenesisActivationHeight {
+		return candidateForkMTPs{}, nil
+	}
+
+	if parentHash == nil {
+		return candidateForkMTPs{}, errors.NewProcessingError("nil parent hash")
+	}
+
+	_, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, parentHash)
+	if err != nil {
+		return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: failed to fetch parent header", parentHash.String(), err)
+	}
+
+	if parentMeta == nil || parentMeta.Height+1 != blockHeight {
+		return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: parent header is not at height %d", parentHash.String(), blockHeight-1)
+	}
+
+	onChain, err := u.blockchainClient.CheckBlockIsInCurrentChain(ctx, []uint32{parentMeta.ID})
+	if err != nil {
+		return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: failed to check whether the parent is on the current chain", parentHash.String(), err)
+	}
+
+	if onChain {
+		return candidateForkMTPs{baseID: parentMeta.ID, baseSet: true}, nil
+	}
+
+	// Find the fork point: the newest ancestor on the current chain. Index i of the run is the
+	// block at height blockHeight-1-i, and index 0, the parent, is already known to be off it.
+	// The run is read in pages no larger than the blockchain service accepts, each starting
+	// where the last one ended.
+	pageSize := uint64(candidateForkWalkDepth)
+	if limit := u.settings.BlockChain.MaxBlockHeadersPerRequest; limit > 0 && uint64(limit) < pageSize {
+		pageSize = uint64(limit)
+	}
+
+	var (
+		headers []*model.BlockHeader
+		metas   []*model.BlockHeaderMeta
+	)
+
+	forkIdx := -1
+	cursor, cursorHeight := parentHash, blockHeight-1
+
+	for {
+		pageHeaders, pageMetas, err := u.candidateBranchRun(ctx, cursor, cursorHeight, pageSize)
+		if err != nil {
+			return candidateForkMTPs{}, err
+		}
+
+		headers = append(headers, pageHeaders...)
+		metas = append(metas, pageMetas...)
+
+		if forkIdx < 0 {
+			// index 0, the parent, is already known to be off the current chain
+			if forkIdx, err = u.firstOnCurrentChain(ctx, metas, max(len(metas)-len(pageMetas), 1)); err != nil {
+				return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: failed to find where the candidate branch leaves the current chain", parentHash.String(), err)
+			}
+		}
+
+		last := headers[len(headers)-1]
+		atGenesis := metas[len(metas)-1].Height == 0
+
+		// Each branch block's coin time needs the 11 headers below it, so the run must reach
+		// 10 below the fork point, or end at genesis.
+		if forkIdx >= 0 && (atGenesis || uint64(len(headers)) >= uint64(forkIdx)+blockchain.MedianTimeBlocks) {
+			break
+		}
+
+		if atGenesis {
+			return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: no ancestor of the candidate is on the current chain", parentHash.String())
+		}
+
+		if uint64(len(pageHeaders)) < pageSize {
+			return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: the candidate branch run ends early at height %d", parentHash.String(), metas[len(metas)-1].Height)
+		}
+
+		cursor, cursorHeight = last.HashPrevBlock, metas[len(metas)-1].Height-1
+	}
+
+	// The branch blocks sit at indexes forkIdx-1 (the first above the fork point) down to 0
+	// (the parent). The coin time of the block at height h is the median below it, anchored
+	// at the block at h-1, which is index blockHeight-h.
+	start := blockHeight - uint32(forkIdx)
+	mtps := make([]uint32, forkIdx)
+
+	for k := range mtps {
+		anchor := forkIdx - k
+		end := min(anchor+int(blockchain.MedianTimeBlocks), len(headers))
+
+		if mtps[k], err = candidateParentMedianTimeFromHeaders(headers[anchor].Hash(), headers[anchor:end]); err != nil {
+			return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: coin time at height %d", parentHash.String(), start+uint32(k), err)
+		}
+	}
+
+	return candidateForkMTPs{start: start, mtps: mtps, baseID: metas[forkIdx].ID, baseSet: true}, nil
+}
+
+// firstOnCurrentChain returns the first index from 'from' on whose block is on the current chain,
+// or -1 if none is. Every ancestor of a block on the current chain is on it too, so the blocks of
+// a run that are on it form a suffix. One any-of check tells whether the suffix starts in
+// metas[from:], and a binary search with any-of checks over prefixes finds where.
+func (u *Server) firstOnCurrentChain(ctx context.Context, metas []*model.BlockHeaderMeta, from int) (int, error) {
+	if from >= len(metas) {
+		return -1, nil
+	}
+
+	anyOnChain := func(lo, hi int) (bool, error) {
+		ids := make([]uint32, 0, hi-lo+1)
+		for _, m := range metas[lo : hi+1] {
+			ids = append(ids, m.ID)
+		}
+
+		return u.blockchainClient.CheckBlockIsInCurrentChain(ctx, ids)
+	}
+
+	found, err := anyOnChain(from, len(metas)-1)
+	if err != nil || !found {
+		return -1, err
+	}
+
+	lo, hi := from, len(metas)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+
+		if found, err = anyOnChain(lo, mid); err != nil {
+			return -1, err
+		}
+
+		if found {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+
+	return lo, nil
+}
+
+// candidateBranchRun fetches up to depth headers starting at startHash, newest first, and checks
+// that they form one linked run from that block at startHeight downwards, with metas whose
+// heights match their place in the run.
+func (u *Server) candidateBranchRun(ctx context.Context, startHash *chainhash.Hash, startHeight uint32, depth uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	// By parent links, never by the main-chain flag or through a cache: below the fork point the
+	// run is on the main chain, where a reorg racing GetBlockHeaders' flag probe could return,
+	// and cache, another chain's headers.
+	headers, metas, err := u.blockchainClient.GetBlockHeadersByParentLinks(ctx, startHash, depth)
+	if err != nil {
+		return nil, nil, errors.NewProcessingError("parent hash %s: failed to fetch the candidate branch headers", startHash.String(), err)
+	}
+
+	if len(headers) == 0 || len(headers) != len(metas) {
+		return nil, nil, errors.NewProcessingError("parent hash %s: got %d headers and %d metas for the candidate branch", startHash.String(), len(headers), len(metas))
+	}
+
+	for i := range headers {
+		if headers[i] == nil || metas[i] == nil || uint64(metas[i].Height)+uint64(i) != uint64(startHeight) {
+			return nil, nil, errors.NewProcessingError("parent hash %s: candidate branch header %d is missing or at the wrong height", startHash.String(), i)
+		}
+
+		if i == 0 {
+			if !headers[0].Hash().IsEqual(startHash) {
+				return nil, nil, errors.NewProcessingError("parent hash %s: candidate branch run does not start at the requested block", startHash.String())
+			}
+
+			continue
+		}
+
+		if prev := headers[i-1].HashPrevBlock; prev == nil || !prev.IsEqual(headers[i].Hash()) {
+			return nil, nil, errors.NewProcessingError("parent hash %s: candidate branch link broken at depth %d", startHash.String(), i)
+		}
+	}
+
+	return headers, metas, nil
+}
+
 // walkParentChain fetches exactly depth block headers starting at startHash and
 // walking backwards via HashPrevBlock. See the equivalent helper in
 // services/legacy/netsync for the rationale — duplicated by design (small,
@@ -2167,8 +2533,9 @@ func candidateParentMedianTimeFromHeaders(parentHash *chainhash.Hash, headers []
 	// A run LONGER than the window is as wrong as one shorter than it, and just as invisible to
 	// the anchor and linkage checks: an over-long run is still anchored at the parent and still
 	// correctly linked, but its median covers blocks the consensus rule excludes. Unreachable
-	// while the only caller requests exactly MedianTimeBlocks, which the store cannot exceed;
-	// enforced so that all three copies of this helper — here, netsync, and block assembly's
+	// while its callers pass at most MedianTimeBlocks headers: fetchCandidateParentMedianTime
+	// requests exactly that many, and fetchCandidateForkMTPs slices windows no longer; enforced
+	// so that all three copies of this helper — here, netsync, and block assembly's
 	// verifyParentChainRun — agree, and a later change to the request size fails loudly rather
 	// than silently widening the window in some of them.
 	if uint64(len(headers)) > blockchain.MedianTimeBlocks {

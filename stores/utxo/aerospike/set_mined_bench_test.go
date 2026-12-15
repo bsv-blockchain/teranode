@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -37,7 +38,7 @@ func initAerospikeBench(b *testing.B, settings *settings.Settings, logger ulogge
 				err = errors.NewError("container startup panic: %v", r)
 			}
 		}()
-		c, e := aeroTest.RunContainer(ctx)
+		c, e := aeroTest.RunContainer(ctx, aeroTest.WithImage(aerospikeContainerImage))
 		if e != nil {
 			err = e
 			return
@@ -72,6 +73,10 @@ func initAerospikeBench(b *testing.B, settings *settings.Settings, logger ulogge
 		host, port, aerospikeNamespace, aerospikeSet, aerospikeBlockRetention)
 	aeroURL, err := url.Parse(aerospikeContainerURL)
 	require.NoError(b, err)
+
+	if os.Getenv("TERANODE_TEST_AEROSPIKE_NATIVE_OPS") == "true" {
+		settings.Aerospike.UseNativeTeranodeOps = true
+	}
 
 	db, err := teranode_aerospike.New(ctx, logger, settings, aeroURL)
 	require.NoError(b, err)
@@ -119,7 +124,7 @@ func benchmarkSetMinedMultiWithMode(b *testing.B, tSettings *settings.Settings, 
 	// Create transactions - use coinbase tx to avoid fee validation issues
 	txHashes := make([]*chainhash.Hash, batchSize)
 	for i := 0; i < batchSize; i++ {
-		txLocal, err := bt.NewTxFromString(coinbaseTx.String())
+		txLocal, err := bt.NewTxFromString(fixtureCoinbaseTxHex)
 		require.NoError(b, err)
 		// Modify output to make each transaction unique
 		txLocal.Outputs[0].Satoshis = txLocal.Outputs[0].Satoshis + uint64(i)
@@ -178,7 +183,7 @@ func benchmarkSetMinedMultiAlreadyMinedWithMode(b *testing.B, tSettings *setting
 
 	txHashes := make([]*chainhash.Hash, batchSize)
 	for i := 0; i < batchSize; i++ {
-		txLocal, err := bt.NewTxFromString(coinbaseTx.String())
+		txLocal, err := bt.NewTxFromString(fixtureCoinbaseTxHex)
 		require.NoError(b, err)
 		txLocal.Outputs[0].Satoshis = txLocal.Outputs[0].Satoshis + uint64(i)
 

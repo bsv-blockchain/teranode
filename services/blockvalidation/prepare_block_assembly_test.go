@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -25,6 +26,12 @@ import (
 // store, so a validation that gets past subtree validation fails loading them.
 func newPrepareHarness(ctx context.Context, t *testing.T, ba blockassembly.ClientI, subtreeErr error) (*BlockValidation, blockchain.ClientI) {
 	t.Helper()
+
+	// Validation reads block assembly before the subtree pass, for the floater verdict; not
+	// what these tests pin.
+	if mockBlockAssembly, ok := ba.(*blockassembly.Mock); ok {
+		mockBlockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{}, nil).Maybe()
+	}
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockValidation.OptimisticMining = false
@@ -85,7 +92,9 @@ func requireNotPrepared(t *testing.T, ba *blockassembly.Mock) {
 }
 
 // A block from a peer is handed to block assembly once its header checks and subtree validation
-// passed, while the block itself is still being validated.
+// passed, whatever its own validation then decides. This test checks that the hint is sent, not when.
+// TestValidateBlock_OptimisticPeerBlocks_NonFinalCoinbaseWithSubtreesNotAddedEarly pins that the hint
+// is launched before the full validation records its verdict; production does not wait for it.
 func TestValidateBlock_PreparesBlockAssemblyAfterSubtreeValidation(t *testing.T) {
 	initPrometheusMetrics()
 

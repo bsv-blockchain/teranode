@@ -2,7 +2,9 @@
 package blockassembly
 
 import (
+	"cmp"
 	"context"
+	cryptorand "crypto/rand"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
@@ -31,6 +33,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/health"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -106,6 +109,19 @@ type BlockAssembler struct {
 	// logger provides logging functionality for the assembler
 	logger ulogger.Logger
 
+	// laneRestart runs the lanes restart dry run after each reload, at utxostore_laneMigration
+	// shadow (lane_restart.go).
+	laneRestart laneRestartRunner
+
+	// templateTxEra is the transaction rules the template was last loaded from the UTXO
+	// store under; nil before the first load. A block that moves the subtree processor to
+	// other rules makes the template stale until a reload succeeds. See
+	// templateTxEraIsStale.
+	templateTxEra atomic.Pointer[txEraRange]
+
+	// settleRetryScheduled is set while a retry of a failed settleTemplate is scheduled.
+	settleRetryScheduled atomic.Bool
+
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than
 	// undecidedExcludeAfter is left out of a load instead of failing it (see undecidedLoad).
@@ -122,6 +138,7 @@ type BlockAssembler struct {
 	// the failure or the last retry, until a reload succeeds (see retryFailedUnminedReload). Atomics, because the reload runs on the subtree
 	// processor's goroutine and the tick on the assembler's.
 	unminedReloadPending  atomic.Bool
+	pendingReloadHeld     atomic.Bool
 	unminedReloadValidate atomic.Bool
 	unminedReloadFailedAt atomic.Int64
 
@@ -159,6 +176,15 @@ type BlockAssembler struct {
 	// bestBlock atomically stores the current best block header and height together
 	bestBlock atomic.Pointer[BestBlockInfo]
 
+	// processedBlock is the block block assembly last finished moving to, or after a start
+	// the saved tip it resumed from, with its generation. Block validation reads it without
+	// queueing on the subtree processor. Only a successful move, catch-up, reorg or reset
+	// raises it, and Start publishes it after the startup coinbase check. A reorg or reset
+	// that takes blocks off the chain changes the generation and, if the block is above their
+	// common ancestor, lowers it to that ancestor, in the same store, before it removes their
+	// coinbases. It is nil until Start publishes it.
+	processedBlock atomic.Pointer[processedTip]
+
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
 	// poll costs no blockchain round-trip once the tip's floor is known. Two
 	// slots because the busy and main candidate paths key on different parents
@@ -177,6 +203,10 @@ type BlockAssembler struct {
 	// occupies a slot exactly once (see mtpFloor)
 	mtpFloorFlight singleflight.Group
 
+	// heldParents remembers the last parents whose emergency-difficulty hold was logged, so the hold
+	// is logged once per parent whether or not the median-time-past floor was readable
+	heldParents heldParentLatch
+
 	// stateChangeCh notifies listeners of state changes
 	// Protected by stateChangeMu to prevent race conditions
 	stateChangeMu sync.RWMutex
@@ -193,15 +223,6 @@ type BlockAssembler struct {
 	// a test that shrinks it cannot race another test's running loop.
 	// Set by NewBlockAssembler; read once when the loop starts.
 	heartbeatInterval time.Duration
-
-	// currentChainMap maps block hashes to their heights
-	currentChainMap map[chainhash.Hash]uint32
-
-	// currentChainMapIDs tracks block IDs in the current chain
-	currentChainMapIDs map[uint32]struct{}
-
-	// currentChainMapMu protects access to chain maps
-	currentChainMapMu sync.RWMutex
 
 	// blockchainSubscriptionCh receives blockchain notifications
 	blockchainSubscriptionCh chan *blockchain.Notification
@@ -228,6 +249,16 @@ type BlockAssembler struct {
 	// loop goroutine.
 	diskTxMapResetPending bool
 
+	// resetOwed holds the options of a reset that is not storage-triggered (after a failed
+	// queue drain, a ResetBlockAssembly call, or an invalid block block assembly built itself)
+	// that handleResetRequests refused because the mark of skipped fork transactions it would
+	// owe could not be recorded. The heartbeat queues it again once resetOwedRetryAt is past
+	// (requeueRefusedReset); resetOwedWait is the back-off, doubled on each refusal in a row.
+	// Touched only by the main loop goroutine.
+	resetOwed        *resetRequest
+	resetOwedWait    time.Duration
+	resetOwedRetryAt time.Time
+
 	// storageResetMinInterval is the least time between the end of one
 	// storage-triggered reset and the start of the next (zero means
 	// defaultStorageResetMinInterval), so a fault that each reset cures but
@@ -250,7 +281,14 @@ type BlockAssembler struct {
 	bestTipPos                atomic.Pointer[model.BestTipKey]
 	bestTipPosKnown           atomic.Bool
 	bestTipResetReplayPending atomic.Bool // candidates stay empty until reset's pending history succeeds or is given up
-	bestTipResetIncomplete    atomic.Bool // reset moved its target but has not finished reloading/persisting
+
+	// deepReorgHalt is set while block assembly is halted on a reorg that moves back at least the
+	// UTXO retention (haltForDeepReorg), and nil otherwise. Only an operator reset lifts it.
+	deepReorgHalt atomic.Pointer[deepReorgHalt]
+	// operatorResetRunning is set while handleResetRequests runs a reset an operator asked for,
+	// the one reset that may run while halted.
+	operatorResetRunning   atomic.Bool
+	bestTipResetIncomplete atomic.Bool // reset moved its target but has not finished reloading/persisting
 
 	// bestTipPosSaved is the position last persisted under BestTipPositionStateKey, and
 	// lastBestTipPosSave when a save was last tried, in Unix nanoseconds.
@@ -267,6 +305,12 @@ type BlockAssembler struct {
 	// The idle tick wakes a replay once it is older than blockassembly_reconcileInterval.
 	lastBestTipReplay atomic.Int64
 
+	// tipSeenAt is when the running processNewBlockAnnouncement pass started. followBestTipChanges
+	// can move several times in one pass, and every handleReorg in it gets this same time, so a fork
+	// reorg after an earlier catch-up or reset in the pass also counts that earlier work. handleReorg
+	// hands it to the processor for tip_to_start_ms. Zero outside a pass. Only the main loop touches it.
+	tipSeenAt time.Time
+
 	// bestTipReplayFailures counts consecutive failed replay passes.
 	bestTipReplayFailures atomic.Int32
 
@@ -276,6 +320,29 @@ type BlockAssembler struct {
 
 	// bestTipUnsupportedLogged is set once that finding has been logged as a warning.
 	bestTipUnsupportedLogged atomic.Bool
+
+	// skippedForkBlocksMarked holds the fork blocks, by hash with their height, whose
+	// transactions markSkippedForkTxs has already marked or given up. skippedForkMarkPending is
+	// set while a run of it is unfinished, and skippedForkReloadPending while the pool reload a
+	// run needs has not run (skippedForkWorkOwed reads both). skippedForkMarkWait is the back-off
+	// after the last run that did not finish, and the next one is not due before
+	// skippedForkMarkRetryAt. skippedForkMarkRan is set once a run started in the current pass
+	// (runOwedSkippedForkWork). skippedForkRecheck holds transactions a mark wrote off the
+	// longest chain without finishing its check against the best chain (markOffLongestChain).
+	// skippedForkHeldRepair holds the transactions block assembly held that a fork block whose
+	// subtree is gone mined, while their mark off the longest chain is unfinished; the record
+	// under SkippedForkMarkStateKey carries them, so a start repairs them although its pool is
+	// empty. skippedForkAtStart is set while Start runs the mark, before the pool is loaded. All
+	// are owned by the block-processing loop, and by Start before it.
+	skippedForkBlocksMarked  map[chainhash.Hash]uint32
+	skippedForkHeldRepair    []chainhash.Hash
+	skippedForkAtStart       bool
+	skippedForkMarkPending   bool
+	skippedForkReloadPending bool
+	skippedForkMarkWait      time.Duration
+	skippedForkMarkRetryAt   time.Time
+	skippedForkMarkRan       bool
+	skippedForkRecheck       map[chainhash.Hash]struct{}
 
 	// currentRunningState tracks the current operational state
 	currentRunningState atomic.Value
@@ -292,13 +359,26 @@ type BlockAssembler struct {
 	// unminedTransactionsLoading indicates if unmined transactions are currently being loaded
 	unminedTransactionsLoading atomic.Bool
 
+	// startupLoadHeld is set from construction until Start's load phase ends. It holds the
+	// subtree processor in its loading state, so the held count reads full while gRPC ingest is
+	// already up and the unmined load has not yet run or finished.
+	startupLoadHeld atomic.Bool
+
 	// unminedDropHashes accumulates hashes that should be dropped from the
-	// input queue at the end of loadUnminedTransactions. Populated by
-	// markAsConflicting via the cascade returned from MarkConflictingRecursively.
-	// Read once by Start / postProcessFn after loadUnminedTransactions returns,
-	// then handed to subtreeProcessor.DrainQueue. Serialized by
+	// input queue at the end of loadUnminedTransactions. Populated during the
+	// load by markAsConflicting and applyDeferredConflictMarks (cascades of
+	// conflicting txs), by the hashes of records the scan skipped because their
+	// external file is missing, and by validateParentChain with the descendants
+	// of those skipped records it rejects. On the startup path,
+	// prepareRecoveredConflictUpdates then adds recovered conflict losers, so the
+	// set is final only when Start drains it. Read once by Start / postProcessFn
+	// and handed to subtreeProcessor.DrainQueue. Serialized by
 	// unminedTransactionsLoading; must not be touched concurrently.
 	unminedDropHashes map[chainhash.Hash]struct{}
+
+	// conflictWALRead paces the retries of a failed startup read of the conflict WAL. The zero
+	// value uses the defaults; tests shorten it.
+	conflictWALRead conflictWALReadBackoff
 
 	// wg tracks background goroutines for clean shutdown
 	wg sync.WaitGroup
@@ -315,6 +395,14 @@ type blockHeaderWithMeta struct {
 	meta   *model.BlockHeaderMeta
 }
 
+// processedTip is the processed block (see processedBlock). generation changes whenever
+// blocks leave the chain, and starts at a random value on each start.
+type processedTip struct {
+	hash       chainhash.Hash
+	height     uint32
+	generation uint64
+}
+
 type blockWithMeta struct {
 	block *model.Block
 	meta  *model.BlockHeaderMeta
@@ -324,7 +412,34 @@ type blockWithMeta struct {
 type BlockAssemblerOption func(*blockAssemblerOptions)
 
 type blockAssemblerOptions struct {
-	txMetaEvictor *subtreeprocessor.TxMetaEvictor
+	txMetaEvictor    *subtreeprocessor.TxMetaEvictor
+	laneBitmapsKeep  subtreeprocessor.LaneBitmapsKeeper
+	storedSet        *subtreeprocessor.StoredSet
+	storeQueue       *subtreeprocessor.StoreQueue
+	retainedSubtrees func() []*subtree.Subtree
+}
+
+// WithStoreQueue gives the assembler's subtree processor the queue that takes its store requests
+// without waiting for space (blockassembly_storedPrefixTemplate). The processor still waits
+// for the snapshot stores it sends itself (the periodic announcement and an on-demand mining
+// candidate), so storage workers all stuck in writes can hold it. Nil, the default, keeps the
+// blocking send on newSubtreeChan.
+func WithStoreQueue(q *subtreeprocessor.StoreQueue) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.storeQueue = q }
+}
+
+// WithStoredSet gives the assembler's subtree processor the set of stored subtree roots it cuts
+// mining templates at (blockassembly_storedPrefixTemplate). Nil, the default, builds templates from
+// every completed subtree.
+func WithStoredSet(set *subtreeprocessor.StoredSet) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.storedSet = set }
+}
+
+// WithRetainedSubtrees keeps the subtrees fn returns mapped when the subtree processor
+// retires subtrees, because something outside it, such as a cached mining job, still
+// reads them.
+func WithRetainedSubtrees(fn func() []*subtree.Subtree) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.retainedSubtrees = fn }
 }
 
 // WithTxMetaEvictor makes the assembler (and its subtree processor) publish txmeta
@@ -332,6 +447,12 @@ type blockAssemblerOptions struct {
 // disables publishing.
 func WithTxMetaEvictor(e *subtreeprocessor.TxMetaEvictor) BlockAssemblerOption {
 	return func(o *blockAssemblerOptions) { o.txMetaEvictor = e }
+}
+
+// WithLaneBitmapsKeeper makes the subtree processor keep the lane bitmaps of each subtree it
+// chains with k, at utxostore_laneMigration shadow (subtreeprocessor.WithLaneBitmapsKeeper).
+func WithLaneBitmapsKeeper(k subtreeprocessor.LaneBitmapsKeeper) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.laneBitmapsKeep = k }
 }
 
 // NewBlockAssembler creates and initializes a new BlockAssembler instance.
@@ -385,6 +506,21 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 		stpOpts = append(stpOpts, subtreeprocessor.WithTxMetaEvictor(options.txMetaEvictor))
 	}
 
+	if options.storedSet != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithStoredSet(options.storedSet))
+	}
+
+	if options.retainedSubtrees != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithRetainedSubtrees(options.retainedSubtrees))
+	}
+	if options.laneBitmapsKeep != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithLaneBitmapsKeeper(options.laneBitmapsKeep))
+	}
+
+	if options.storeQueue != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithStoreQueue(options.storeQueue))
+	}
+
 	subtreeProcessor, err := subtreeprocessor.NewSubtreeProcessor(ctx, logger, tSettings, subtreeStore, blockchainClient, utxoStore, newSubtreeChan, stpOpts...)
 	if err != nil {
 		return nil, err
@@ -399,8 +535,6 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 		blockchainClient:    blockchainClient,
 		subtreeProcessor:    subtreeProcessor,
 		txMetaEvictor:       options.txMetaEvictor,
-		currentChainMap:     make(map[chainhash.Hash]uint32, tSettings.BlockAssembly.MaxBlockReorgCatchup),
-		currentChainMapIDs:  make(map[uint32]struct{}, tSettings.BlockAssembly.MaxBlockReorgCatchup),
 		defaultMiningNBits:  defaultMiningBits,
 		resetCh:             make(chan resetRequest, 2),
 		reconcileCh:         make(chan struct{}, 1),
@@ -410,6 +544,9 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 
 	b.setCurrentRunningState(StateStarting)
 
+	b.startupLoadHeld.Store(true)
+	subtreeProcessor.SetUnminedLoading(true)
+
 	// MoveForwardBlock and Reorg block the main loop for the whole call, so the
 	// processor beats on the loop's behalf at each step that proves the work is
 	// advancing. BeatIfStarted, not Beat: WaitForPendingBlocks also runs from
@@ -417,6 +554,20 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 	subtreeProcessor.SetProgressHook(b.heartbeat.BeatIfStarted)
 
 	return b, nil
+}
+
+// endStartupLoad ends the loading state NewBlockAssembler set, once. Start calls it when its load
+// phase ends and again on return, so the state clears on success and on every error path.
+func (b *BlockAssembler) endStartupLoad() {
+	if b.startupLoadHeld.CompareAndSwap(true, false) {
+		b.subtreeProcessor.SetUnminedLoading(false)
+	}
+}
+
+// HeldByUnminedLoad reports whether the held count reads full because the assembler is loading its
+// unmined transactions, at startup, inside a reset, or while a failed reload waits for its retry.
+func (b *BlockAssembler) HeldByUnminedLoad() bool {
+	return b.subtreeProcessor.UnminedLoading()
 }
 
 // TxCount returns the total number of transactions in the assembler.
@@ -474,6 +625,15 @@ func (b *BlockAssembler) ConsumerExited() bool {
 //   - int64: The enforced item cap (<= 0 when unbounded)
 func (b *BlockAssembler) QueueMaxItems() int64 {
 	return b.subtreeProcessor.QueueMaxItems()
+}
+
+// MaxTransactionsInMemory returns the enforced limit on transactions held in
+// memory, or a value <= 0 when there is no limit.
+//
+// Returns:
+//   - int64: The enforced limit (<= 0 when unlimited)
+func (b *BlockAssembler) MaxTransactionsInMemory() int64 {
+	return b.subtreeProcessor.MaxTransactionsInMemory()
 }
 
 // QueueHeadAge returns how long the oldest queued batch has been waiting.
@@ -647,6 +807,8 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 					b.resetAfterDrainFailure()
 				}
 
+				b.requeueRefusedReset()
+
 				requested := b.subtreeProcessor.TakeResetRequested()
 				if b.diskTxMapResetPending {
 					b.diskTxMapResetPending = false
@@ -675,9 +837,7 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 				// runs outside StateReconciling, so a mining candidate asked
 				// for meanwhile is not an empty one, and a replay starts only
 				// when the tip moved.
-				if b.reconcileDue(time.Now()) && b.idleReconcileNeeded(ctx) {
-					b.triggerReconcile()
-				}
+				b.wakeIdleReconcile(ctx)
 
 			case resetReq := <-b.resetCh:
 				b.setCurrentRunningState(StateResetting)
@@ -734,13 +894,135 @@ drain:
 		}
 	}
 
-	var fullReset, validateInputs, storageTriggered bool
+	var fullReset, validateInputs, storageTriggered, operator bool
 
 	for _, req := range batch {
 		fullReset = fullReset || req.FullReset
 		validateInputs = validateInputs || req.ValidateInputs
 		storageTriggered = storageTriggered || req.StorageTriggered
+		operator = operator || req.Operator
 	}
+
+	// While halted on a deep reorg only an operator's reset runs; the others are answered with
+	// the halt and not owed, since the operator's reset does what they asked for.
+	if b.DeepReorgHalted() && !operator {
+		haltErr := b.deepReorgHaltedError()
+
+		for _, req := range batch {
+			if req.ErrCh != nil {
+				req.ErrCh <- haltErr
+			}
+		}
+
+		return
+	}
+
+	b.operatorResetRunning.Store(operator)
+	defer b.operatorResetRunning.Store(false)
+
+	// A reset refused earlier (resetOwed) runs with this one, so it does not run again. If this
+	// one then fails before the rotation, the owed options go with it, as a failed reset's own
+	// options always did; nothing asks for them again.
+	owed := b.resetOwed
+	b.resetOwed = nil
+
+	if owed != nil {
+		fullReset = fullReset || owed.FullReset
+		validateInputs = validateInputs || owed.ValidateInputs
+	}
+
+	answer := func(err error) {
+		for _, req := range batch {
+			if req.ErrCh != nil {
+				req.ErrCh <- err
+			}
+		}
+	}
+
+	b.skippedForkMarkRan = false
+
+	// A reset traverses only its endpoint lineages. Keep the replay position so any
+	// briefly winning branch outside those lineages is still replayed afterwards. Without a
+	// replay position nothing replays them, so the reset owes the mark of skipped fork
+	// transactions a move to the best header owes. As for that move, it is recorded first,
+	// since the reset persists its new tip, and without the record the reset does not run.
+	//
+	// Owed work runs before the reset, whose reload takes in what it unmarks, so the pass
+	// needs no second reload. Without a replay position the record is then written again
+	// and the work owed again: the reset reads the best tip anew, and a block that became the
+	// best tip in between is marked by the run that ends the pass. A run that does not finish
+	// is not run a second time in the pass (runOwedSkippedForkWork).
+	// A refused reset stays owed, since nothing else asks for it again: a storage-triggered one
+	// as a reset that failed before the rotation (onResetDone), any other in resetOwed, which
+	// the heartbeat queues again after its own back-off.
+	refuse := func(err error) {
+		b.skippedForkMarkPending = true
+		b.noteSkippedForkMarkFailure(time.Now())
+		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_mark_record").Inc()
+
+		refused := errors.NewProcessingError("[BlockAssembler] reset refused: the mark of skipped fork transactions it would owe cannot be recorded", err)
+		b.logger.Errorf("%v", refused)
+
+		b.onResetDone(storageTriggered, subtreeprocessor.ResetResponse{}, refused)
+
+		b.resetOwed = owed
+
+		for _, req := range batch {
+			if req.StorageTriggered {
+				continue
+			}
+
+			if b.resetOwed == nil {
+				b.resetOwed = &resetRequest{}
+			}
+
+			b.resetOwed.FullReset = b.resetOwed.FullReset || req.FullReset
+			b.resetOwed.ValidateInputs = b.resetOwed.ValidateInputs || req.ValidateInputs
+			b.resetOwed.Operator = b.resetOwed.Operator || req.Operator
+		}
+
+		// Its own back-off, so a mark that keeps failing for another reason, which pushes
+		// skippedForkMarkRetryAt out on every pass, does not hold it back. It doubles while
+		// refusals follow one another, the heartbeat's retry among them, which arrives as a new
+		// request with resetOwed already cleared (requeueRefusedReset).
+		if b.resetOwed != nil {
+			if b.resetOwedWait == 0 {
+				b.resetOwedWait = skippedForkMarkRetryBase
+			} else {
+				b.resetOwedWait = retry.CappedExponentialBackoff(b.resetOwedWait, 2, skippedForkMarkRetryMax)
+			}
+
+			b.resetOwedRetryAt = time.Now().Add(b.resetOwedWait)
+		}
+
+		b.drainPendingInvalidations(ctx)
+		answer(refused)
+	}
+
+	wasPending := b.bestTipResetReplayPending.Load()
+	if !b.bestTipPosKnown.Load() {
+		if err := b.saveSkippedForkMark(ctx, true); err != nil {
+			refuse(err)
+			return
+		}
+
+		b.skippedForkMarkPending = true
+	}
+
+	if b.skippedForkWorkOwed() {
+		if err := b.markSkippedForkTxs(ctx, true); err == nil && !b.bestTipPosKnown.Load() {
+			if err = b.saveSkippedForkMark(ctx, true); err != nil {
+				refuse(err)
+				return
+			}
+
+			b.skippedForkMarkPending = true
+			b.skippedForkMarkRan = false
+		}
+	}
+
+	// Past the last refusal: the next refused reset starts its back-off over.
+	b.resetOwedWait = 0
 
 	// If FullReset requested, run lightweight consistency scan first
 	if fullReset {
@@ -749,17 +1031,33 @@ drain:
 		}
 	}
 
-	// A reset traverses only its endpoint lineages. Keep the replay position so any
-	// briefly winning branch outside those lineages is still replayed afterwards.
-	wasPending := b.bestTipResetReplayPending.Load()
 	if b.bestTipPosKnown.Load() {
 		b.bestTipResetReplayPending.Store(true)
 	}
 	resp, err := b.resetWithResponse(ctx, validateInputs)
+	// The exemption covers the reset the operator asked for, not the replay and owed work that
+	// follow it: those may move back past the retention again and must halt like any other.
+	b.operatorResetRunning.Store(false)
+
+	if err == nil && operator {
+		err = b.clearDeepReorgHalt(ctx)
+	}
+
 	if err != nil && !resp.Rotated {
 		// Nothing was discarded: block assembly is still on its old tip with its old pool,
 		// and the ordinary replay from the unchanged position carries it forward.
 		b.bestTipResetReplayPending.Store(wasPending)
+	}
+
+	if err != nil {
+		// The failed reset is the pass's one attempt: the owed work, which may need a reload
+		// that is a reset too, waits for the next pass or for the idle wake after a back-off,
+		// counted once in the pass.
+		if b.skippedForkWorkOwed() && !time.Now().Before(b.skippedForkMarkRetryAt) {
+			b.noteSkippedForkMarkFailure(time.Now())
+		}
+
+		b.skippedForkMarkRan = true
 	}
 	// Judge the storage outcome of this reset before replay can return an
 	// unrelated history error. A clean rotation still cured its disk fault.
@@ -776,17 +1074,17 @@ drain:
 		}
 	}
 
+	// The pass ends with the work a mark of skipped fork transactions owes, whether or not
+	// there is a replay position, unless it ran the mark before the reset.
+	b.runOwedSkippedForkWork(ctx)
+
 	// The Reset path replays moveForward blocks through the same
 	// conflict resolution, so it can queue refusals too. Unlike the
 	// reorg path this does not run inside processNewBlockAnnouncement,
 	// so nothing else would drain them until the next block arrives.
 	b.drainPendingInvalidations(ctx)
 
-	for _, req := range batch {
-		if req.ErrCh != nil {
-			req.ErrCh <- err
-		}
-	}
+	answer(err)
 }
 
 // triggerReconcile asks the channel listener to run processNewBlockAnnouncement.
@@ -883,12 +1181,13 @@ const resetExistenceChunkSize = 10_000
 
 // dropPrunedTxs returns hashes without the ones the UTXO store reports as not
 // found (pruned), in order. Any other per-tx error is no evidence the record is
-// gone, so that hash is kept: dropping a live tx would leave it flagged mined while
-// its block is off the chain, and nothing repairs that later. A failing lookup
-// call, or a cancelled ctx, returns an error.
+// gone, and no answer either: it is returned, as a failing lookup call or a
+// cancelled ctx is. Keeping such a hash would mark a transaction the check
+// against the best chain cannot read back, and dropping it would leave a live tx
+// flagged mined while its block is off the chain.
 func (b *BlockAssembler) dropPrunedTxs(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
 	kept := make([]chainhash.Hash, 0, len(hashes))
-	pruned, unverified := 0, 0
+	pruned := 0
 
 	for start := 0; start < len(hashes); start += resetExistenceChunkSize {
 		if err := ctx.Err(); err != nil {
@@ -915,15 +1214,13 @@ func (b *BlockAssembler) dropPrunedTxs(ctx context.Context, hashes []chainhash.H
 			case errors.Is(u.Err, errors.ErrTxNotFound):
 				pruned++
 			default:
-				unverified++
-
-				kept = append(kept, chunk[i])
+				return nil, errors.NewProcessingError("[Reset] error looking up moveBack transaction %s", chunk[i], u.Err)
 			}
 		}
 	}
 
-	if pruned > 0 || unverified > 0 {
-		b.logger.Warnf("[BlockAssembler][Reset] moveBack transactions before the unmined mark: %d pruned (no record) left out, %d with a lookup error kept", pruned, unverified)
+	if pruned > 0 {
+		b.logger.Warnf("[BlockAssembler][Reset] moveBack transactions before the unmined mark: %d pruned (no record) left out", pruned)
 	}
 
 	return kept, nil
@@ -948,6 +1245,11 @@ func (b *BlockAssembler) resetWithResponse(ctx context.Context, validateInputs .
 func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlockchainBlockHeader *model.BlockHeader, targetHeight uint32, validateInputs ...bool) (subtreeprocessor.ResetResponse, error) {
 	var resp subtreeprocessor.ResetResponse
 
+	operator := b.operatorResetRunning.Load()
+	if b.DeepReorgHalted() && !operator {
+		return resp, b.deepReorgHaltedError()
+	}
+
 	// reset the block assembly
 	hash, h := b.CurrentBlock()
 	b.logger.Warnf("[BlockAssembler][Reset] resetting: %d: %s -> %d: %s", h, hash.Hash(), targetHeight, bestBlockchainBlockHeader.String())
@@ -956,6 +1258,15 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 	if err != nil {
 		return resp, errors.NewProcessingError("[Reset] error getting reorg blocks", err)
 	}
+
+	// Every reset reloads the mempool from the store, so one that moves back at least the UTXO
+	// retention would quietly drop what the pruner deleted. It halts instead, unless an operator
+	// asked for it. Every path to a reset, a deep reorg in handleReorg included, comes here.
+	if movedBack := movedBackCount(moveBackBlocksWithMeta, moveForwardBlocksWithMeta); !operator && deepReorgNeedsHalt(movedBack, b.settings.GetUtxoStoreBlockHeightRetention()) {
+		return resp, b.haltForDeepReorg(ctx, bestBlockchainBlockHeader, targetHeight, movedBack, len(moveForwardBlocksWithMeta))
+	}
+
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
 
 	// Fast-forward reset is safe when the whole forward range is at/below the
 	// highest checkpoint: these are the genuine historical blocks, whose
@@ -1039,120 +1350,14 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 	// - unmined_since is automatically cleared
 	// - No action needed from reset()
 	if len(moveBackBlocksWithMeta) > 0 {
-		// First, build a map of transactions in moveForward blocks
-		// These are transactions that are ALSO in the new main chain (don't need unmined_since set)
-		// Even though BlockValidation handles moveForward, we need this map to avoid marking
-		// transactions that appear in BOTH moveBack and moveForward as unmined
-		moveForwardTxMap := make(map[chainhash.Hash]struct{})
-		moveForwardMapComplete := true
-
-		// This loop and the moveBack one below run one GetSubtrees per block
-		// inside a single pass of the main select, so each iteration beats at the
-		// top, proving the previous block's read returned (issue 1447). A reset
-		// can move hundreds of blocks and persists state only at the end, so a
-		// probe kill part-way through would restart straight into the same reset.
-		for _, blockWithMeta := range moveForwardBlocksWithMeta {
-			b.heartbeat.BeatIfStarted()
-
-			if blockWithMeta.meta.Invalid {
-				continue
-			}
-
-			block := blockWithMeta.block
-			blockSubtrees, err := block.GetSubtrees(ctx, b.logger, b.subtreeStore, b.settings.Block.GetAndValidateSubtreesConcurrency)
-			if err != nil {
-				// Without this block's txs in moveForwardTxMap, the moveBack filter
-				// below will treat its txs as net-unmined and write unmined_since
-				// on entries that ARE in the new main chain. BlockValidation's
-				// background job (which clears unmined_since for moveForward txs)
-				// races with that write, so the corruption can persist for a full
-				// reconcile cycle. Mark the map untrusted and skip the moveBack
-				// marker entirely - on next reconcile, GetSubtrees usually
-				// succeeds and the marker runs correctly.
-				b.logger.Warnf("[BlockAssembler][Reset] error getting subtrees for moveForward block %s: %v (skipping moveBack unmined_since marker for this reset cycle; next reconcile will retry)", block.Hash().String(), err)
-				moveForwardMapComplete = false
-				continue
-			}
-
-			for _, st := range blockSubtrees {
-				for _, node := range st.Nodes {
-					if !node.Hash.IsEqual(subtree.CoinbasePlaceholderHash) {
-						moveForwardTxMap[node.Hash] = struct{}{}
-					}
-				}
-			}
-		}
-
-		// Only write unmined_since markers when we trust the moveForward map.
-		// If any moveForward block's GetSubtrees failed above, moveForwardTxMap
-		// is incomplete: the moveBack filter would treat its txs as net-unmined
-		// and write unmined_since on entries that ARE in the new main chain.
-		// loadUnminedTransactions still runs after subtreeProcessor.Reset and
-		// recovers what is already flagged unmined; the next reconcile cycle
-		// retries and usually succeeds.
-		if moveForwardMapComplete {
-			// Now collect moveBack transactions, excluding those in moveForward
-			// Net unmined = transactions ONLY in moveBack (not also in moveForward)
-			moveBackTxs := make([]chainhash.Hash, 0, len(moveBackBlocksWithMeta)*100)
-
-			for _, blockWithMeta := range moveBackBlocksWithMeta {
-				b.heartbeat.BeatIfStarted()
-
-				if blockWithMeta.meta.Invalid {
-					// Skip invalid blocks — BlockValidation has already handled them via
-					// setTxMinedStatus(unsetMined=true) which we waited for above.
-					continue
-				}
-
-				block := blockWithMeta.block
-				blockSubtrees, err := block.GetSubtrees(ctx, b.logger, b.subtreeStore, b.settings.Block.GetAndValidateSubtreesConcurrency)
-				if err != nil {
-					b.logger.Warnf("[BlockAssembler][Reset] error getting subtrees for moveBack block %s: %v (will skip)", block.Hash().String(), err)
-					continue
-				}
-
-				for _, st := range blockSubtrees {
-					for _, node := range st.Nodes {
-						if !node.Hash.IsEqual(subtree.CoinbasePlaceholderHash) {
-							// Only add if NOT in moveForward (these are net unmined)
-							if _, inForward := moveForwardTxMap[node.Hash]; !inForward {
-								moveBackTxs = append(moveBackTxs, node.Hash)
-							}
-						}
-					}
-				}
-			}
-
-			// Leave out moveBack txs the UTXO store has already pruned. A moveBack block can
-			// sit deeper than the retention window, so its fully spent txs may be gone, and
-			// the store treats marking a missing record as fatal. A pruned tx was mined
-			// deeper than the retention window and has no record left to re-add to assembly;
-			// its live children stay protected by the pruner's parent preservation.
-			kept, existsErr := b.dropPrunedTxs(ctx, moveBackTxs)
-
-			switch {
-			case existsErr == nil:
-				moveBackTxs = kept
-			case ctx.Err() != nil:
-				return resp, existsErr
-			default:
-				// Cannot tell pruned from live: mark them all, as before the lookup existed.
-				// Leaving them out would strand live txs flagged mined with their block off
-				// the chain; a pruned tx among them still hits the store's fatal, as before.
-				b.logger.Errorf("[BlockAssembler][Reset] error checking moveBack transactions exist, marking all %d: %v", len(moveBackTxs), existsErr)
-			}
-
-			// Mark net unmined transactions as NOT on longest chain (set unmined_since)
-			if len(moveBackTxs) > 0 {
-				// Proves the last moveBack read returned; the mark is one store call.
-				b.heartbeat.BeatIfStarted()
-
-				if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, moveBackTxs, false); err != nil {
-					b.logger.Errorf("[BlockAssembler][Reset] error marking moveBack transactions as unmined: %v", err)
-				} else {
-					b.logger.Infof("[BlockAssembler][Reset] marked %d net unmined transactions (moveBack minus moveForward)", len(moveBackTxs))
-				}
-			}
+		// Net unmined = the transactions of the moveBack blocks that no moveForward
+		// block has. They are ALSO in the new main chain when a moveForward block has
+		// them, and BlockValidation handles those. The set is computed in bounded
+		// memory, on disk when the moveForward blocks are too large to hold: a reset
+		// can span billions of transactions. A failed mark fails the reset here,
+		// before the tx map rotation.
+		if err = b.markNetUnminedMoveBackTxs(ctx, moveBackBlocksWithMeta, moveForwardBlocksWithMeta); err != nil {
+			return resp, err
 		}
 	}
 
@@ -1161,8 +1366,17 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 	// define a post process function to be called after the reset is complete, but before we release the lock
 	// in the for/select in the subtreeprocessor
 	postProcessFn := func() error {
+		// The reload rebuilds the template under the target's rules and keeps out every
+		// transaction validated under other ones, re-deriving which from the UTXO store.
+		b.subtreeProcessor.SetTxEra(currentHeight + 1)
+
+		finishDropped := b.subtreeProcessor.RestartDroppedTxs()
+
 		// reload the unmined transactions
-		if err = b.loadUnminedTransactions(ctx, true, shouldValidateInputs); err != nil {
+		err = b.loadUnminedTransactions(ctx, true, shouldValidateInputs)
+		finishDropped(err == nil)
+
+		if err != nil {
 			// The reset has already cleared the subtrees, so the mempool is out of every
 			// template until a load succeeds. The callers only log this error, so the retry
 			// is queued here rather than left to an operator.
@@ -1284,6 +1498,7 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 	}
 
 	b.setBestBlockHeader(bestBlockchainBlockHeader, currentHeight)
+	b.setProcessedBlock(bestBlockchainBlockHeader, currentHeight)
 
 	if err = b.SetState(ctx); err != nil {
 		return resp, errors.NewProcessingError("[Reset] error setting state", err)
@@ -1435,15 +1650,33 @@ func (b *BlockAssembler) processNewBlockAnnouncement(ctx context.Context) {
 		deferFn()
 	}()
 
+	// Halted on a deep reorg: block assembly stays on its tip until an operator resets it, and
+	// the halt was logged once when it began.
+	if b.DeepReorgHalted() {
+		return
+	}
+
 	// Drain on every exit path, including the error returns below: a refusal is
 	// recorded during block movement, and the block still needs invalidating
 	// even if a later step of this round failed. Cheap when empty (one mutex
 	// acquisition), and it must run AFTER movement, never during it.
 	defer b.drainPendingInvalidations(ctx)
 
+	// Whatever path this pass takes, it ends with the work a mark of skipped fork transactions
+	// owes (deferred after the drain, so it runs before it).
+	b.skippedForkMarkRan = false
+	defer b.runOwedSkippedForkWork(ctx)
+
 	b.lastBestTipReplay.Store(time.Now().UnixNano())
 
+	b.tipSeenAt = time.Now()
+	defer func() { b.tipSeenAt = time.Time{} }()
+
 	if !b.followBestTipChanges(ctx) {
+		// Nothing left to move to. A settle that failed after the last block move is retried
+		// here, on the tip block assembly is on: no new block would otherwise retry it.
+		b.retryUnsettledTemplate(ctx)
+
 		return
 	}
 
@@ -1456,7 +1689,39 @@ func (b *BlockAssembler) processNewBlockAnnouncement(ctx context.Context) {
 		return
 	}
 
-	_ = b.moveToBlock(ctx, bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta)
+	before, _ := b.CurrentBlock()
+
+	// Following the best header owes a mark of the fork blocks it skips when it moves the tip.
+	// The move persists block assembly's new tip, so the mark is recorded first: a crash right
+	// after the move still finishes it at the next start. Without that record block assembly
+	// does not move, and the pending run wakes the next pass after a back-off. With no move the
+	// mark a replay give-up owes is recorded already (followBestTipChanges), and the pass ends
+	// with it (runOwedSkippedForkWork), unless a failed reset was the pass's one attempt; the
+	// idle wake then runs it after the back-off.
+	if before == nil || !bestBlockchainBlockHeader.Hash().IsEqual(before.Hash()) {
+		if err = b.saveSkippedForkMark(ctx, true); err != nil {
+			b.skippedForkMarkPending = true
+			b.noteSkippedForkMarkFailure(time.Now())
+			prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_mark_record").Inc()
+			b.logger.Errorf("[BlockAssembler] not following the best header to %s, the mark of skipped fork transactions it would owe cannot be recorded, retrying at %s: %v", bestBlockchainBlockHeader.Hash(), b.skippedForkMarkRetryAt.Format(time.RFC3339), err)
+
+			// The failure is this pass's one attempt (runOwedSkippedForkWork).
+			b.skippedForkMarkRan = true
+
+			return
+		}
+
+		b.skippedForkMarkPending = true
+	}
+
+	// A move that ran a reset ends on the best tip as well (errBestTipReset is the replay's
+	// version of the same outcome).
+	if err = b.moveToBlock(ctx, bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta); err != nil && !errors.Is(err, errors.ErrBlockAssemblyReset) {
+		// The pending mark keeps the idle wake retrying the move, after a back-off. The
+		// failure is this pass's one attempt (runOwedSkippedForkWork).
+		b.noteSkippedForkMarkFailure(time.Now())
+		b.skippedForkMarkRan = true
+	}
 }
 
 // moveToBlock moves block assembly from its tip to the given block by the shortest path
@@ -1497,6 +1762,10 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 	switch {
 	case bestBlockAccordingToBlockchain.Hash().IsEqual(bestBlockAccordingToBlockAssembly.Hash()):
 		ctxLogger.Infof("[BlockAssembler][%s] best block header is the same as the current best block header: %s", bestBlockchainBlockHeader.Hash(), bestBlockAccordingToBlockAssembly.Hash())
+
+		// A settle that failed after the last block move is retried here, on the same tip.
+		b.retryUnsettledTemplate(ctx)
+
 		return nil
 
 	case !bestBlockchainBlockHeader.HashPrevBlock.IsEqual(bestBlockAccordingToBlockAssembly.Hash()):
@@ -1513,6 +1782,10 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 			b.setCurrentRunningState(StateMovingUp)
 
 			if err = b.handleCatchUp(ctx, moveForwardBlocksWithMeta); err != nil {
+				if subtreeprocessor.IsResetRequired(err) {
+					return b.resetAfterRefusedMove(ctx, bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height, "catchup", err)
+				}
+
 				ctxLogger.Errorf("[BlockAssembler][%s] error catching up: %v", bestBlockchainBlockHeader.Hash(), err)
 				prometheusBlockAssemblyProcessingStuck.WithLabelValues("catchup").Inc()
 				return err
@@ -1547,6 +1820,10 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 		b.setCurrentRunningState(StateMovingUp)
 
 		if err = b.subtreeProcessor.MoveForwardBlock(block); err != nil {
+			if subtreeprocessor.IsResetRequired(err) {
+				return b.resetAfterRefusedMove(ctx, bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height, "moveforward", err)
+			}
+
 			ctxLogger.Errorf("[BlockAssembler][%s] error moveForwardBlock in subtree processor: %v", bestBlockchainBlockHeader.Hash(), err)
 			prometheusBlockAssemblyProcessingStuck.WithLabelValues("moveforward").Inc()
 			return err
@@ -1554,6 +1831,11 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 	}
 
 	b.setBestBlockHeader(bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
+	b.setProcessedBlock(bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
+
+	// The move itself succeeded, so a failed settle does not fail it: settleTemplate logs and
+	// counts its own failure, keeps candidates empty and queues the retry.
+	b.settleTemplate(ctx, bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
 
 	// Block assembly advanced to the chain tip we observed this round: it is no longer
 	// behind, so clear the lag gauge (issue #980, Bug B).
@@ -1567,6 +1849,33 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 	}
 
 	return nil
+}
+
+// resetAfterRefusedMove resets block assembly onto the block that moveToBlock was
+// moving to, after the subtree processor refused the move with a ResetRequiredError.
+// The processor refuses every reorg and move-forward after a failed fork reorg until a
+// reset has rotated its state. handleReorg resets on any failure, but the catch-up and
+// the single move-forward return theirs, so without this a chain that went back to the
+// losing side of that reorg would be refused on every pass.
+//
+// It returns ErrBlockAssemblyReset when the reset succeeded, as handleReorg does, so the
+// caller does not overwrite the tip the reset set. A reset that fails before the
+// processor's tx map rotation, for example in getReorgBlocks or in the sweep before the
+// rotation, leaves the processor refusing, so the next pass resets again. A reset that
+// fails after the rotation has already cleared the refusal.
+func (b *BlockAssembler) resetAfterRefusedMove(ctx context.Context, header *model.BlockHeader, height uint32, stuckLabel string, refusal error) error {
+	b.logger.Warnf("[BlockAssembler][%s] the subtree processor needs a reset after a failed fork reorg, resetting instead of moving: %v", header.Hash(), refusal)
+
+	// validateInputs=true for the same reason as a reset after a failed reorg in
+	// handleReorg: the refusal stands for that failed reorg.
+	if err := b.resetToBlockAndRecord(ctx, header, height, true); err != nil {
+		b.logger.Errorf("[BlockAssembler][%s] error resetting after the subtree processor refused to move: %v", header.Hash(), err)
+		prometheusBlockAssemblyProcessingStuck.WithLabelValues(stuckLabel).Inc()
+
+		return errors.NewProcessingError("error resetting after the subtree processor refused to move", err)
+	}
+
+	return errors.NewBlockAssemblyResetError("reset instead of moving, the last fork reorg failed and left the subtree processor needing a reset")
 }
 
 // setBestBlockHeader updates the internal best block header and height atomically.
@@ -1584,6 +1893,9 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 // Parameters:
 //   - bestBlockchainBlockHeader: The new best block header to set
 //   - Height: The height of the new best block
+//
+// It also moves the subtree processor to the transaction rules of the next block (see
+// subtreeprocessor.SetTxEra).
 func (b *BlockAssembler) setBestBlockHeader(bestBlockchainBlockHeader *model.BlockHeader, height uint32) {
 	b.logger.Infof("[BlockAssembler][%s] setting best block header to height %d", bestBlockchainBlockHeader.Hash(), height)
 
@@ -1591,6 +1903,10 @@ func (b *BlockAssembler) setBestBlockHeader(bestBlockchainBlockHeader *model.Blo
 		Header: bestBlockchainBlockHeader,
 		Height: height,
 	})
+
+	if b.subtreeProcessor != nil {
+		b.subtreeProcessor.SetTxEra(height + 1)
+	}
 
 	// Send state change notification if a listener is registered
 	b.stateChangeMu.RLock()
@@ -1611,6 +1927,171 @@ func (b *BlockAssembler) setBestBlockHeader(bestBlockchainBlockHeader *model.Blo
 			}
 		}()
 	}
+}
+
+// txEraRange is a subtree processor's transaction rules: the range of validated heights it
+// admits, or ok false when it admits every height.
+type txEraRange struct {
+	lo, hi uint32
+	ok     bool
+}
+
+func (b *BlockAssembler) currentTxEra() txEraRange {
+	if b.subtreeProcessor == nil {
+		return txEraRange{}
+	}
+
+	lo, hi, ok := b.subtreeProcessor.TxEra()
+	return txEraRange{lo: lo, hi: hi, ok: ok}
+}
+
+// filterReloadByTxEra keeps out of a reload the transactions validated under other rules
+// than the next block's, and their descendants (subtreeprocessor.FilterUnminedTxEra).
+// blockHeights caches block id to height across the calls of one reload.
+func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]*utxo.UnminedTransaction, error) {
+	// Without an era the heights are not needed, but the recorded drops still apply.
+	if _, _, ok := b.subtreeProcessor.TxEra(); !ok {
+		return b.subtreeProcessor.FilterUnminedTxEra(txs, nil), nil
+	}
+
+	heights, err := b.reloadValidatedHeights(ctx, txs, blockHeights)
+	if err != nil {
+		return nil, err
+	}
+
+	return b.subtreeProcessor.FilterUnminedTxEra(txs, heights), nil
+}
+
+// reloadValidatedHeights returns the height each reloaded transaction was validated at, 0
+// when unknown. One mined in blocks that are not on the main chain (a side block, or moved
+// back by a reorg) was validated at those blocks' heights, and takes the highest. Otherwise
+// a transaction was created, and validated, at its unmined_since, unless a reorg or an
+// invalidation moved it back: then unmined_since is backdated to the tip less the unmined
+// retention, or 1 (utxo.BackdatedUnminedSince), and says nothing about the rules it was
+// validated under. Such a value, 1 or at least the retention below the tip, is unknown; a
+// transaction created that long ago is due for pruning anyway.
+func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]uint32, error) {
+	heights := make([]uint32, len(txs))
+
+	_, tip := b.CurrentBlock()
+
+	for i, tx := range txs {
+		height, err := b.reloadValidatedHeight(ctx, tx, tip, blockHeights)
+		if err != nil {
+			return nil, err
+		}
+
+		heights[i] = height
+	}
+
+	return heights, nil
+}
+
+// reloadValidatedHeight is reloadValidatedHeights for one transaction, with the tip read once
+// by the caller.
+func (b *BlockAssembler) reloadValidatedHeight(ctx context.Context, tx *utxo.UnminedTransaction, tip uint32, blockHeights map[uint32]uint32) (uint32, error) {
+	if len(tx.BlockIDs) == 0 {
+		unminedSince := uint32(max(tx.UnminedSince, 0)) //nolint:gosec // a block height
+
+		return utxo.UnminedValidatedHeight(unminedSince, tip, b.settings.UtxoStore.UnminedTxRetention), nil
+	}
+
+	var validatedHeight uint32
+
+	for _, id := range tx.BlockIDs {
+		height, ok := blockHeights[id]
+		if !ok {
+			block, err := b.blockchainClient.GetBlockByID(ctx, uint64(id))
+			if err != nil {
+				return 0, errors.NewProcessingError("[loadUnminedTransactions] error getting block %d for the transaction rules of %s", id, tx.Hash, err)
+			}
+
+			height = block.Height
+			blockHeights[id] = height
+		}
+
+		validatedHeight = max(validatedHeight, height)
+	}
+
+	return validatedHeight, nil
+}
+
+// templateTxEraIsStale reports whether the subtree processor admits other transaction
+// rules than the ones the template was last loaded under. The template then still holds
+// transactions validated under the old rules, and must be reloaded. Comparing with the
+// last successful load, rather than reacting to a change, keeps a failed reload stale, so
+// the next block retries it.
+func (b *BlockAssembler) templateTxEraIsStale() bool {
+	built := b.templateTxEra.Load()
+
+	return built != nil && *built != b.currentTxEra()
+}
+
+// retryUnsettledTemplate runs settleTemplate again on block assembly's tip when the template is
+// under other rules than the next block's: the last rebuild failed.
+func (b *BlockAssembler) retryUnsettledTemplate(ctx context.Context) {
+	if !b.templateTxEraIsStale() {
+		return
+	}
+
+	header, height := b.CurrentBlock()
+	if header == nil {
+		return
+	}
+
+	if b.settleTemplate(ctx, header, height) {
+		if err := b.SetState(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			b.logger.Errorf("[BlockAssembler][%s] error setting state: %v", header.Hash(), err)
+		}
+	}
+}
+
+// settleTemplate brings the template under the transaction rules of the block it is now mined
+// on, after a block move. The template holds transactions validated for an earlier next
+// height. When the next height falls under other transaction rules (an activation height), it
+// is rebuilt from the UTXO store, whose reload keeps out the ones validated under the old rules.
+// It reports whether the template is under the next block's rules. Until it is, mining
+// candidates are empty (templateTxEraIsStale), and a failed rebuild is retried on the same tip
+// after main's unmined reload interval (defaultUnminedReloadRetryInterval).
+func (b *BlockAssembler) settleTemplate(ctx context.Context, header *model.BlockHeader, _ uint32) bool {
+	ctxLogger := b.logger.WithTraceContext(ctx)
+
+	// An empty template with no transaction kept out has nothing to rebuild: the queue is
+	// decided under the new rules. That is the first block on a fresh regtest chain, whose next
+	// height enables P2SH. A transaction kept out under the old rules is recovered by the
+	// reload, so a template that recorded one still reloads.
+	if b.templateTxEraIsStale() && b.subtreeProcessor != nil && b.subtreeProcessor.NothingToReload() {
+		era := b.currentTxEra()
+		b.templateTxEra.Store(&era)
+	}
+
+	if !b.templateTxEraIsStale() {
+		return true
+	}
+
+	ctxLogger.Warnf("[BlockAssembler][%s] the next block falls under other transaction rules; rebuilding the template", header.Hash())
+
+	if err := b.reset(ctx); err != nil {
+		ctxLogger.Errorf("[BlockAssembler][%s] error rebuilding the template for new transaction rules: %v", header.Hash(), err)
+		prometheusBlockAssemblyProcessingStuck.WithLabelValues("tx_rules_reset").Inc()
+
+		// One retry is scheduled at a time, however often the rebuild fails.
+		if b.settleRetryScheduled.CompareAndSwap(false, true) {
+			delay := b.unminedReloadRetryInterval
+			if delay <= 0 {
+				delay = defaultUnminedReloadRetryInterval
+			}
+
+			time.AfterFunc(delay, func() {
+				b.settleRetryScheduled.Store(false)
+				b.triggerReconcile()
+			})
+		}
+
+		return false
+	}
+
+	return true
 }
 
 // setCurrentRunningState sets the current operational state.
@@ -1658,8 +2139,16 @@ func (b *BlockAssembler) GetCurrentRunningState() State {
 // Returns:
 //   - error: Any error encountered during startup
 func (b *BlockAssembler) Start(ctx context.Context) (err error) {
+	defer b.endStartupLoad()
+
 	if err = b.initState(ctx); err != nil {
 		return errors.NewProcessingError("[BlockAssembler] failed to initialize state: %v", err)
+	}
+
+	// A halt on a deep reorg outlives the restart. Block assembly still starts on its own tip and
+	// pool, which the reorg never touched, and answers the operator's reset.
+	if err = b.loadDeepReorgHalt(ctx); err != nil {
+		return err
 	}
 
 	// Read the replay position before the first wake-up, so the best tips made while block
@@ -1673,6 +2162,12 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 			// we cannot start block assembly if we have not processed all pending blocks
 			return errors.NewProcessingError("[BlockAssembler] failed to wait for pending blocks: %v", err)
 		}
+	}
+
+	// A mark of skipped fork transactions a restart cut short makes them unmined, so it runs
+	// before they are loaded.
+	if err = b.finishSkippedForkMarkAtStart(ctx); err != nil {
+		return err
 	}
 
 	// Replay any conflict-resolution WAL intents left behind by a crash mid-
@@ -1689,6 +2184,9 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 		// we cannot start block assembly if we have not loaded unmined transactions successfully
 		return errors.NewStorageError("[BlockAssembler] failed to load un-mined transactions: %v", err)
 	}
+
+	// That load is the pool reload a mark of skipped fork transactions at start-up may owe.
+	b.skippedForkReloadPending = false
 
 	recoveredIDs, recoveryErr := b.prepareRecoveredConflictUpdates(ctx)
 	if recoveryErr != nil {
@@ -1719,6 +2217,8 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 		}
 	}
 
+	b.endStartupLoad()
+
 	// Start SubtreeProcessor goroutine after loading unmined transactions to avoid race conditions
 	b.subtreeProcessor.Start(ctx)
 
@@ -1732,6 +2232,13 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	// Start, since crash-looping the process would not help an operator.
 	b.checkCoinbaseDivergenceOnStart(ctx)
 
+	// The readiness wait reads the tip only from here, after the check above has looked
+	// for coinbases an unclean shutdown left missing below it. As before, startup goes on
+	// when that check cannot repair one or skips the scan.
+	if header, height := b.CurrentBlock(); header != nil {
+		b.setProcessedBlock(header, height)
+	}
+
 	if err = b.startChannelListeners(ctx); err != nil {
 		return errors.NewProcessingError("[BlockAssembler] failed to start channel listeners: %v", err)
 	}
@@ -1740,6 +2247,60 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	prometheusBlockAssemblyCurrentBlockHeight.Set(float64(height))
 
 	return nil
+}
+
+// Defaults of conflictWALReadBackoff. The read is retried for conflictWALReadBudget: long enough to
+// ride out a storage cluster that is slow while every service starts at once, short enough that a
+// store that keeps failing still stops Block Assembly with the store's error.
+const (
+	conflictWALReadInitialBackoff = time.Second
+	conflictWALReadMaxBackoff     = 30 * time.Second
+	conflictWALReadBudget         = 10 * time.Minute
+)
+
+// conflictWALReadBackoff paces the retries of a startup read of the conflict WAL. A zero field
+// takes its default.
+type conflictWALReadBackoff struct {
+	initial time.Duration
+	max     time.Duration
+	budget  time.Duration
+}
+
+// pendingConflictIntents reads the conflict WAL for startup. A failed read is retried with
+// exponential backoff until the budget runs out or ctx ends, so a transient storage error delays
+// Block Assembly startup instead of failing it. Every error is retried: a permanent one, such as a
+// corrupt record, still fails startup, once the budget is spent. No new attempt starts after the
+// budget, but one already running is bounded only by the store's own timeouts and ctx.
+func (b *BlockAssembler) pendingConflictIntents(ctx context.Context) ([]utxo.ConflictIntent, error) {
+	backoff := cmp.Or(b.conflictWALRead.initial, conflictWALReadInitialBackoff)
+	maxBackoff := cmp.Or(b.conflictWALRead.max, conflictWALReadMaxBackoff)
+	budget := cmp.Or(b.conflictWALRead.budget, conflictWALReadBudget)
+	deadline := time.Now().Add(budget)
+
+	for attempt := 1; ; attempt++ {
+		intents, err := b.utxoStore.PendingConflictIntents(ctx)
+		if err == nil {
+			return intents, nil
+		}
+
+		if ctx.Err() != nil {
+			return nil, err
+		}
+
+		if time.Now().Add(backoff).After(deadline) {
+			return nil, errors.NewStorageError("[BlockAssembler] could not read the conflict WAL in %d attempt(s) over %s", attempt, budget, err)
+		}
+
+		b.logger.Warnf("[BlockAssembler] reading the conflict WAL failed (attempt %d), retrying in %s: %v", attempt, backoff, err)
+
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(backoff):
+		}
+
+		backoff = retry.CappedExponentialBackoff(backoff, 2, maxBackoff)
+	}
 }
 
 // replayPendingConflictIntents drives crash recovery for the conflict-resolution
@@ -1764,7 +2325,7 @@ func (b *BlockAssembler) replayPendingConflictIntents(ctx context.Context) (fail
 		return failed
 	}
 
-	intents, err := b.utxoStore.PendingConflictIntents(ctx)
+	intents, err := b.pendingConflictIntents(ctx)
 	if err != nil {
 		// Distinct from per-intent "failure": this is a failure to read the WAL at
 		// all, not a replay attempt — keep the two apart on dashboards/alerts.
@@ -1797,7 +2358,7 @@ func (b *BlockAssembler) replayPendingConflictIntents(ctx context.Context) (fail
 	}
 
 	if len(forwards) > 0 && len(forwards) < len(intents) {
-		pending, err := b.utxoStore.PendingConflictIntents(ctx)
+		pending, err := b.pendingConflictIntents(ctx)
 		if err != nil {
 			prometheusBlockAssemblerConflictIntentReplay.WithLabelValues("load_error").Inc()
 			b.logger.Errorf("[BlockAssembler][replayPendingConflictIntents] failed to re-read pending conflict intents after the reverse intents: %v", err)
@@ -1992,6 +2553,18 @@ func (b *BlockAssembler) conflictIntentRefusalHandler(blockHash chainhash.Hash) 
 	)
 }
 
+// conflictIntentConfirmedLoserHandler logs a losing transaction that WAL replay did not demote
+// because it is mined on the current chain. #2071 was this shape: a replay demoted the winner's own
+// mined descendants and the pruner deleted them. The block is not queued for invalidation.
+func (b *BlockAssembler) conflictIntentConfirmedLoserHandler(blockHash chainhash.Hash) utxo.ProcessConflictingOption {
+	return utxo.WithConfirmedLoserHandler(
+		func(loser chainhash.Hash) {
+			b.logger.Errorf("[replayPendingConflictIntents][%s] REFUSED to demote transaction %s during WAL replay: it is mined on the current chain, so it cannot lose to that block",
+				blockHash.String(), loser.String())
+		},
+	)
+}
+
 // drainPendingInvalidations invalidates any block whose conflict resolution was
 // refused because it would have reversed a confirmed spend. Called after block
 // movement has completed, never during it: InvalidateBlock re-enters the
@@ -2066,6 +2639,7 @@ func (b *BlockAssembler) replayConflictIntent(ctx context.Context, intent utxo.C
 func (b *BlockAssembler) processConflictingAndEvict(ctx context.Context, intent utxo.ConflictIntent, winners []chainhash.Hash) error {
 	_, allMarkedConflicting, err := utxo.ProcessConflicting(ctx, b.utxoStore, intent.BlockHeight, intent.BlockHash, winners, nil,
 		utxo.NewAncestryGuard(b.blockchainClient.CheckBlockIsAncestorOfBlock), b.conflictIntentRefusalHandler(intent.BlockHash), utxo.WithDeferredConflictCompletion(), utxo.WithRecoveryChainGuard(b.currentChainGuard()),
+		b.conflictIntentConfirmedLoserHandler(intent.BlockHash),
 		utxo.WithConflictEvictor(b.txMetaEvictor.Evict))
 
 	b.txMetaEvictor.Evict(allMarkedConflicting)
@@ -2328,20 +2902,116 @@ func (b *BlockAssembler) CurrentBlock() (*model.BlockHeader, uint32) {
 	return info.Header, info.Height
 }
 
-// AddTxBatchIfRoom adds a batch of transactions to the block assembler only if
-// the configured queue bound would not be exceeded, reporting whether it did.
-// When no bound is configured it never refuses, so it is the only batch entry
-// point this type offers: an unbounded variant alongside it is a cap bypass
-// waiting for the next caller to reach for the shorter name.
+// ProcessedBlock returns the processed block (see the processedBlock field), and false
+// before Start has published it.
+func (b *BlockAssembler) ProcessedBlock() (ProcessedBlock, bool) {
+	tip := b.processedBlock.Load()
+	if tip == nil {
+		return ProcessedBlock{}, false
+	}
+
+	return ProcessedBlock{Hash: tip.hash, Height: tip.height, Generation: tip.generation}, true
+}
+
+// setProcessedBlock raises the processed block to a block whose move has succeeded and keeps
+// its generation. The first one after a start draws a random generation, so a reader holding
+// one from before a restart sees it change.
+func (b *BlockAssembler) setProcessedBlock(header *model.BlockHeader, height uint32) {
+	for {
+		current := b.processedBlock.Load()
+
+		next := &processedTip{hash: *header.Hash(), height: height}
+		if current == nil {
+			next.generation = randomGeneration()
+		} else {
+			next.generation = current.generation
+		}
+
+		if b.processedBlock.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// randomGeneration draws the first generation of a block assembly process.
+func randomGeneration() uint64 {
+	var seed [8]byte
+
+	_, _ = cryptorand.Read(seed[:])
+
+	return binary.LittleEndian.Uint64(seed[:])
+}
+
+// lowerProcessedBlockBelow changes the processed block's generation before the subtree
+// processor removes the coinbases of moveBack, the blocks a reorg or reset is about to take
+// off the chain. If the block is above their common ancestor it also lowers it to that
+// ancestor; a block already at or below it, after an earlier failed move, stays. Only a
+// success raises it again. Before Start has published it, it stays unset.
+func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
+	if len(moveBack) == 0 {
+		return
+	}
+
+	lowest := moveBack[0]
+	for _, candidate := range moveBack[1:] {
+		if candidate.meta.Height < lowest.meta.Height {
+			lowest = candidate
+		}
+	}
+
+	for {
+		current := b.processedBlock.Load()
+		if current == nil {
+			return
+		}
+
+		// The generation changes even when the block is already at or below the ancestor:
+		// coinbases are about to be removed either way.
+		next := &processedTip{hash: current.hash, height: current.height, generation: current.generation + 1}
+		if lowest.meta.Height > 0 && current.height >= lowest.meta.Height {
+			next.hash, next.height = *lowest.block.Header.HashPrevBlock, lowest.meta.Height-1
+		}
+
+		if b.processedBlock.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// AddTxBatchBounded offers a batch under the configured bounds and reports which bound refused
+// it, if one did. inBlock marks transactions that arrived inside a block, which the in-memory
+// transaction limit does not refuse.
 //
 // Parameters:
 //   - nodes: Transaction nodes to add
 //   - txInpoints: Parent transaction references for each node
+//   - inBlock: Whether the transactions arrived inside a block
+//   - validatedHeights: Height each node was validated at, or nil when untagged
 //
 // Returns:
-//   - bool: true if the batch was enqueued, false if it was refused for room
-func (b *BlockAssembler) AddTxBatchIfRoom(nodes []subtree.Node, txInpoints []*subtree.TxInpoints) bool {
-	return b.subtreeProcessor.AddBatchIfRoom(nodes, txInpoints)
+//   - subtreeprocessor.Admission: Admitted, or the bound that refused the batch
+func (b *BlockAssembler) AddTxBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, validatedHeights []uint32) subtreeprocessor.Admission {
+	return b.subtreeProcessor.AddBatchBounded(nodes, txInpoints, inBlock, validatedHeights)
+}
+
+// AddPositionedTxBatchBounded is AddTxBatchBounded for a batch that carries each transaction's own
+// lane position (util/lane), positions[i] for nodes[i] and 0 for none, at utxostore_laneMigration
+// shadow. A nil positions takes AddTxBatchBounded's path unchanged.
+func (b *BlockAssembler) AddPositionedTxBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) subtreeprocessor.Admission {
+	if positions == nil {
+		return b.subtreeProcessor.AddBatchBounded(nodes, txInpoints, inBlock, validatedHeights)
+	}
+
+	return b.subtreeProcessor.AddPositionedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions)
+}
+
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
+// already in subtrees.
+//
+// Returns:
+//   - int64: Transactions held in memory
+func (b *BlockAssembler) HeldCount() int64 {
+	return b.subtreeProcessor.HeldCount()
 }
 
 // RemoveTx removes a transaction from the block assembler.
@@ -2366,6 +3036,10 @@ type resetRequest struct {
 	// SubtreeProcessor.TakeResetRequested). Only such a reset can leave block
 	// assembly degraded (onResetDone); a clean reset of any kind clears it.
 	StorageTriggered bool
+
+	// Operator marks a reset an operator asked for (OperatorReset), the only reset that runs
+	// while block assembly is halted on a deep reorg, and that lifts the halt once it completes.
+	Operator bool
 }
 
 // Reset triggers a reset of the block assembler state.
@@ -2383,16 +3057,45 @@ func (b *BlockAssembler) ResetWithInputValidation() {
 	b.resetWithOptions(false, true)
 }
 
+// OperatorReset is a reset an operator asked for through the resetblockassembly commands. It is
+// the one reset that runs while block assembly is halted on a deep reorg, and it lifts the halt
+// once it completes, accepting that the mempool it reloads drops what the pruner deleted.
+func (b *BlockAssembler) OperatorReset(fullReset bool, validateInputs bool) {
+	b.queueReset(resetRequest{FullReset: fullReset, ValidateInputs: validateInputs, Operator: true})
+}
+
+// OperatorResetAndWait reports whether the operator's reset and durable halt clear completed.
+func (b *BlockAssembler) OperatorResetAndWait(ctx context.Context, fullReset, validateInputs bool) error {
+	return b.resetAndWait(ctx, resetRequest{FullReset: fullReset, ValidateInputs: validateInputs, Operator: true})
+}
+
+func (b *BlockAssembler) resetAndWait(ctx context.Context, req resetRequest) error {
+	req.ErrCh = make(chan error, 1)
+	select {
+	case b.resetCh <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-req.ErrCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (b *BlockAssembler) resetWithOptions(fullReset bool, validateInputs bool) {
+	b.queueReset(resetRequest{FullReset: fullReset, ValidateInputs: validateInputs})
+}
+
+func (b *BlockAssembler) queueReset(req resetRequest) {
 	// run in a go routine to prevent blocking
 	go func() {
 		errCh := make(chan error, 1)
+		req.ErrCh = errCh
 
-		b.resetCh <- resetRequest{
-			FullReset:      fullReset,
-			ValidateInputs: validateInputs,
-			ErrCh:          errCh,
-		}
+		b.resetCh <- req
 
 		if err := <-errCh; err != nil {
 			b.logger.Errorf("[BlockAssembler] error resetting: %v", err)
@@ -2429,6 +3132,36 @@ func (b *BlockAssembler) resetAfterDrainFailure() {
 
 		if err := <-errCh; err != nil {
 			b.logger.Errorf("[BlockAssembler] error resetting after a failed queue drain: %v", err)
+		}
+	}()
+}
+
+// requeueRefusedReset queues again, with its options, a reset handleResetRequests refused
+// (resetOwed), once its back-off is over (resetOwedRetryAt), so a record that keeps failing
+// does not refuse one reset after another. While halted on a deep reorg it waits: the halt
+// would refuse the retry and drop it, and the operator's reset takes in what is owed.
+func (b *BlockAssembler) requeueRefusedReset() {
+	if b.resetOwed == nil || time.Now().Before(b.resetOwedRetryAt) {
+		return
+	}
+
+	if b.DeepReorgHalted() && !b.resetOwed.Operator {
+		return
+	}
+
+	owed := *b.resetOwed
+	b.resetOwed = nil
+
+	b.logger.Warnf("[BlockAssembler] retrying a reset refused because the mark of skipped fork transactions it would owe could not be recorded")
+
+	go func() {
+		errCh := make(chan error, 1)
+		owed.ErrCh = errCh
+
+		b.resetCh <- owed
+
+		if err := <-errCh; err != nil {
+			b.logger.Errorf("[BlockAssembler] error retrying a refused reset: %v", err)
 		}
 	}()
 }
@@ -2483,6 +3216,12 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 		b.diskTxMapResetPending = false
 	}
 
+	// A reset that finished reloaded every unmined transaction, which is the pool reload a
+	// mark of skipped fork transactions may still owe.
+	if resetErr == nil {
+		b.skippedForkReloadPending = false
+	}
+
 	switch {
 	case resetErr == nil && !resp.StorageFailed:
 		if b.diskTxMapDegraded {
@@ -2508,12 +3247,24 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 //
 // Parameters:
 //   - ctx: Context for cancellation
+//   - hold: optional; when given, the returned subtrees stay mapped from before they are
+//     read here until the caller releases the hold, so a block or reset that retires them
+//     in between cannot unmap them (mmap mode); Stop closes them regardless of a hold
 //
 // Returns:
 //   - *model.MiningCandidate: Mining candidate block
 //   - []*util.Subtree: Associated subtrees
 //   - error: Any error encountered during retrieval
-func (b *BlockAssembler) GetMiningCandidate(ctx context.Context) (*model.MiningCandidate, []*subtree.Subtree, error) {
+func (b *BlockAssembler) GetMiningCandidate(ctx context.Context, hold ...*subtreeprocessor.SubtreeHold) (*model.MiningCandidate, []*subtree.Subtree, error) {
+	candidate, subtrees, err := b.getMiningCandidate(ctx, hold...)
+	if err == nil {
+		prometheusBlockAssemblerLastMiningCandidateTime.SetToCurrentTime()
+	}
+
+	return candidate, subtrees, err
+}
+
+func (b *BlockAssembler) getMiningCandidate(ctx context.Context, hold ...*subtreeprocessor.SubtreeHold) (*model.MiningCandidate, []*subtree.Subtree, error) {
 	ctx, _, deferFn := tracing.Tracer("blockassembly").Start(ctx, "GetMiningCandidate",
 		tracing.WithParentStat(b.stats),
 		tracing.WithHistogram(prometheusBlockAssemblyGetMiningCandidateDuration),
@@ -2522,6 +3273,10 @@ func (b *BlockAssembler) GetMiningCandidate(ctx context.Context) (*model.MiningC
 	defer deferFn()
 
 	prometheusBlockAssemblerGetMiningCandidate.Inc()
+
+	if b.DeepReorgHalted() {
+		return nil, nil, b.deepReorgHaltedError()
+	}
 
 	// Handle block-processing-in-progress state. A reorg, reconcile or reset is
 	// still moving block assembly to the chain tip, so a candidate built on the
@@ -2567,8 +3322,19 @@ func (b *BlockAssembler) GetMiningCandidate(ctx context.Context) (*model.MiningC
 		return b.generateEmptyBlockCandidate(ctx, chainTipHeader, chainTipMeta.Height)
 	}
 
+	// The template may hold transactions validated under other rules until settleTemplate
+	// succeeds on this tip, which retries on its own. Hand out an empty block meanwhile.
+	if b.templateTxEraIsStale() {
+		b.logger.Warnf("[GetMiningCandidate] the template is not yet settled on %s, returning empty block template", baBestBlockHeader.Hash())
+
+		return b.generateEmptyBlockCandidate(ctx, baBestBlockHeader, baBestBlockHeight)
+	}
+
 	// Get pre-computed data (atomic read, no locks, no channel sync)
 	data := b.subtreeProcessor.GetPrecomputedMiningData()
+	if len(hold) > 0 {
+		data = hold[0].PinCurrent(b.subtreeProcessor.GetPrecomputedMiningData)
+	}
 
 	// Check if we have valid precomputed data with subtrees
 	var subtrees []*subtree.Subtree
@@ -2747,14 +3513,22 @@ func (b *BlockAssembler) generateEmptyBlockCandidate(ctx context.Context, bestBl
 
 	blockSubsidy := util.GetBlockSubsidyForHeight(nextBlockHeight, b.settings.ChainCfgParams)
 
-	id := &chainhash.Hash{}
-	copy(id[:], bestBlockHeader.Hash()[:])
-	id[0] ^= 0xFF
+	// The id covers the time as well as the parent, as the main candidate's does. A job keeps the
+	// time it was issued with, and a solution that omits its time is mined with the job's. With an id
+	// from the parent alone every poll at one tip shared a job, each poll overwrote its time, and a
+	// miner still hashing an earlier poll's time submitted a header the node rebuilt with a later one,
+	// which failed the proof-of-work check. A poll with a different candidate time now gets a job of
+	// its own. Polls that share a time, in the same second or while the median-time-past floor holds
+	// the time fixed, share a job and that time.
+	timeBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(timeBytes, timeNowUint32)
+	previousHash := bestBlockHeader.Hash()
+	id := chainhash.HashB(append(previousHash.CloneBytes(), timeBytes...))
 
 	// Version uses miningCandidateVersion (same as the main candidate) rather than the tip's version.
 	miningCandidate := &model.MiningCandidate{
-		Id:                  id[:],
-		PreviousHash:        bestBlockHeader.Hash()[:],
+		Id:                  id,
+		PreviousHash:        previousHash[:],
 		CoinbaseValue:       blockSubsidy,
 		Version:             miningCandidateVersion,
 		NBits:               nBits[:],
@@ -2843,6 +3617,8 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		return errors.NewBlockAssemblyResetError("large reorg, moveBackBlocks: %d, moveForwardBlocks: %d, resetting block assembly", len(moveBackBlocksWithMeta), len(moveForwardBlocksWithMeta))
 	}
 
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
+
 	hasInvalidBlock := false
 
 	moveBackBlocks := make([]*model.Block, len(moveBackBlocksWithMeta))
@@ -2863,7 +3639,7 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 	reorgFailed := false
 
 	// now do the reorg in the subtree processor
-	if err = b.subtreeProcessor.Reorg(moveBackBlocks, moveForwardBlocks); err != nil {
+	if err = b.subtreeProcessor.Reorg(moveBackBlocks, moveForwardBlocks, subtreeprocessor.WithTipSeenAt(b.tipSeenAt)); err != nil {
 		b.logger.Warnf("[BlockAssembler] error doing reorg, will reset instead: %v", err)
 		// fallback to full reset
 		reset = true
@@ -3133,7 +3909,10 @@ func (b *BlockAssembler) getNextNbits(baBestBlockHeader *model.BlockHeader, next
 //   - bestBlockHeaderIDsMap: Map of block IDs on the best chain
 //
 // Returns:
-//   - []*utxo.UnminedTransaction: List of transactions (filtered if OnRestartRemoveInvalidParentChainTxs is enabled)
+//   - []*utxo.UnminedTransaction: List of transactions. Invalid parent chains are filtered only if
+//     OnRestartRemoveInvalidParentChainTxs is enabled. A tx that sorts before its unmined parent,
+//     and its descendants, are dropped when this function runs. With filtering
+//     off, a failing parent listed before the unmined parent skips the direct ordering check.
 //   - error: Context cancellation error if cancelled, nil otherwise
 func (b *BlockAssembler) validateParentChain(
 	ctx context.Context,
@@ -3151,14 +3930,23 @@ func (b *BlockAssembler) validateParentChain(
 
 	// Cascade tracking: when a parent is conflicting (or descended from a conflicting
 	// tx via this run), we must reject the child AND propagate the conflicting flag.
-	// The sort order (createdAt) processes parents before children, so by the time we
-	// reach a child, any rejected ancestor in our list is already in these maps.
+	// The sort order (createdAt) normally processes parents before children, so by the
+	// time we reach a child, any rejected ancestor in our list is already in these maps.
+	// It does not always: a child created before its parent sorts first, and is dropped
+	// for ordering (orderingDropped below).
 	//   - conflictingDescendants: cascade triggered by a conflicting ancestor; gets
 	//     propagated to the UTXO store via MarkConflictingRecursively at end of run
-	//   - rejectedHashes: superset — any tx filtered for any reason; used purely
-	//     in-memory to cascade-filter descendants
+	//   - rejectedHashes: every tx filtered for an invalid parent chain, and only when
+	//     filtering is enabled (not txs dropped for ordering, see orderingDropped); used
+	//     purely in-memory to cascade-filter descendants
 	conflictingDescendants := make(map[chainhash.Hash]struct{})
 	rejectedHashes := make(map[chainhash.Hash]struct{})
+
+	// orderingDropped holds every tx dropped because a parent sorts after it, or because one
+	// of its parents was. Unlike rejectedHashes it applies whether or not filtering is
+	// enabled: the drop is unconditional, so a descendant would have a parent that is not
+	// in block assembly.
+	orderingDropped := make(map[chainhash.Hash]struct{})
 
 	// OPTIMIZATION: Two-pass approach to minimize memory usage
 	// Pass 1: Collect only the parent hashes that are actually referenced
@@ -3237,7 +4025,7 @@ func (b *BlockAssembler) validateParentChain(
 			// Batch fetch all parent metadata at once
 			// Request only the fields we need for validation
 			err := b.utxoStore.BatchDecorate(ctx, unresolvedParents,
-				fields.BlockIDs, fields.UnminedSince, fields.Locked, fields.Conflicting)
+				fields.BlockIDs, fields.UnminedSince, fields.Locked, fields.Conflicting, fields.Creating)
 			if err != nil {
 				// Log the batch error but continue - individual errors are in UnresolvedMetaData
 				b.logger.Warnf("[BlockAssembler][validateParentChain] BatchDecorate error (will check individual results): %v", err)
@@ -3292,6 +4080,22 @@ func (b *BlockAssembler) validateParentChain(
 			parentHashes := tx.TxInpoints.GetParentTxHashes()
 			unminedParents := make([]chainhash.Hash, 0) // Track which parents are unmined
 
+			// A parent dropped for ordering earlier in this run drops this tx too. Look at every
+			// parent for it, before the checks below stop at the first bad one, so the verdict
+			// does not depend on the order of the parents. The checks below still run in full,
+			// so what they record (conflicting marks, the drop set) is as if there were no
+			// ordering drop.
+			parentOrderingDropped := false
+
+			for _, parentTxID := range parentHashes {
+				if _, dropped := orderingDropped[parentTxID]; dropped {
+					parentOrderingDropped = true
+					b.logger.Warnf("[BlockAssembler][validateParentChain] Skipping tx %s: parent tx %s was dropped for ordering (cascade)", tx.Hash.String(), parentTxID.String())
+
+					break
+				}
+			}
+
 			for _, parentTxID := range parentHashes {
 				// Cascade: parent was filtered earlier in this run as conflicting (or
 				// descendant of conflicting). Reject this child too AND propagate the
@@ -3334,6 +4138,17 @@ func (b *BlockAssembler) validateParentChain(
 					if filteringEnabled {
 						conflictingDescendants[tx.Hash] = struct{}{}
 					}
+					break
+				}
+
+				if parentMeta.Creating {
+					// Parent is mid create-first flight: its own input spends are
+					// unconfirmed, so this child cannot be restored yet. Reject without
+					// marking conflicting; recovery finalizes the parent and the next
+					// restore picks the child up.
+					allParentsValid = false
+					invalidReason = fmt.Sprintf("parent tx %s is still being created", parentTxID.String())
+					b.logger.Warnf("[BlockAssembler][validateParentChain] Transaction %s has invalid parent: %s", tx.Hash.String(), invalidReason)
 					break
 				}
 
@@ -3392,6 +4207,19 @@ func (b *BlockAssembler) validateParentChain(
 				}
 			}
 
+			if parentOrderingDropped {
+				orderingDropped[tx.Hash] = struct{}{}
+				skippedCount++
+
+				// Same drop-set bookkeeping as the invalid-parent branch below, so a queued
+				// copy of a child of a skipped parent is dropped whatever the order of the parents.
+				if filteringEnabled && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+					b.unminedDropHashes[tx.Hash] = struct{}{}
+				}
+
+				continue
+			}
+
 			// Handle transactions with unmined parents that ARE in our list
 			// Check if unmined parents appear BEFORE this transaction in the sorted list
 			if len(unminedParents) > 0 {
@@ -3422,7 +4250,15 @@ func (b *BlockAssembler) validateParentChain(
 				}
 
 				if hasInvalidOrdering {
+					orderingDropped[tx.Hash] = struct{}{}
 					skippedCount++
+
+					// As in the cascade branch: a skipped parent listed after the unmined one
+					// still puts a queued copy of this tx in the drop set.
+					if filteringEnabled && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+						b.unminedDropHashes[tx.Hash] = struct{}{}
+					}
+
 					continue
 				}
 
@@ -3438,8 +4274,17 @@ func (b *BlockAssembler) validateParentChain(
 					// Filtering enabled - skip and track for cascade filtering of descendants
 					rejectedHashes[tx.Hash] = struct{}{}
 					skippedCount++
+
+					// A descendant of a record the scan skipped can also be queued
+					// through AddTx; drop its queued copy too. Other rejections stay
+					// out of the drop set: a child whose parent arrived while the
+					// scan ran must still be placed from the queue after its parent.
+					if descendsFromDropped(b.unminedDropHashes, parentHashes) {
+						b.unminedDropHashes[tx.Hash] = struct{}{}
+					}
 				} else {
-					// Filtering disabled (default) - keep transaction despite invalid parents
+					// Filtering disabled (blockassembly_onRestartRemoveInvalidParentChainTxs = false;
+					// the default is true) - keep transaction despite invalid parents
 					validTxs = append(validTxs, tx)
 				}
 			}
@@ -3507,6 +4352,13 @@ func stableSortUnminedByCreatedAt(txs []*utxo.UnminedTransaction) bool {
 // children. Only same-timestamp transactions can be misordered, so unrelated
 // timestamps are left untouched.
 func orderEqualCreatedAtRunsParentsFirst(txs []*utxo.UnminedTransaction) {
+	orderEqualCreatedAtRunsParentsFirstWithHeights(txs, nil)
+}
+
+// orderEqualCreatedAtRunsParentsFirstWithHeights is orderEqualCreatedAtRunsParentsFirst for a
+// batch whose validated heights sit in a parallel slice, nil when there are none: each height
+// moves with its transaction.
+func orderEqualCreatedAtRunsParentsFirstWithHeights(txs []*utxo.UnminedTransaction, heights []uint32) {
 	var scratch runOrderScratch
 
 	for start := 0; start < len(txs); {
@@ -3516,7 +4368,12 @@ func orderEqualCreatedAtRunsParentsFirst(txs []*utxo.UnminedTransaction) {
 		}
 
 		if end-start > 1 {
-			orderRunParentsFirst(txs[start:end], &scratch)
+			var runHeights []uint32
+			if heights != nil {
+				runHeights = heights[start:end]
+			}
+
+			orderRunParentsFirst(txs[start:end], runHeights, &scratch)
 		}
 
 		start = end
@@ -3536,6 +4393,7 @@ type runOrderScratch struct {
 	stack     []int
 	count     []int
 	reordered []*utxo.UnminedTransaction
+	heights   []uint32
 }
 
 // hashPrefix is the first 8 bytes of a tx hash, the slot table's key.
@@ -3548,7 +4406,9 @@ func hashPrefix(h *chainhash.Hash) uint64 {
 // appears before its children. Transactions with no parent/child relationship
 // inside the run keep their incoming relative order (the sort is stable), which
 // preserves the iterator's ordering for unrelated transactions.
-func orderRunParentsFirst(run []*utxo.UnminedTransaction, s *runOrderScratch) {
+//
+// heights, when not nil, holds a value per transaction of run, and is reordered with it.
+func orderRunParentsFirst(run []*utxo.UnminedTransaction, heights []uint32, s *runOrderScratch) {
 	n := len(run)
 
 	// Map each hash in the run to its slot so intra-run parent edges can be found:
@@ -3702,13 +4562,33 @@ func orderRunParentsFirst(run []*utxo.UnminedTransaction, s *runOrderScratch) {
 
 	reordered := s.reordered[:n]
 
+	var reorderedHeights []uint32
+
+	if heights != nil {
+		if cap(s.heights) < n {
+			s.heights = make([]uint32, n)
+		}
+
+		reorderedHeights = s.heights[:n]
+	}
+
 	for i, tx := range run {
-		reordered[s.count[depth[i]]] = tx
+		pos := s.count[depth[i]]
+		reordered[pos] = tx
+
+		if heights != nil {
+			reorderedHeights[pos] = heights[i]
+		}
+
 		s.count[depth[i]]++
 	}
 
 	copy(run, reordered)
 	clear(reordered)
+
+	if heights != nil {
+		copy(heights, reorderedHeights)
+	}
 }
 
 // resizeInts returns buf with length n, reallocating only when it is too small.
@@ -3871,7 +4751,7 @@ func (b *BlockAssembler) fixUnminedSinceInconsistencies(ctx context.Context) err
 // pending map error (AddDirectly/AddNodesDirectly): the map may be partially
 // populated, and a restart reloads it.
 // drainUnminedDropHashes drains the input queue with b.unminedDropHashes (set
-// by markAsConflicting during the load just completed) as the drop filter,
+// by markAsConflicting and by the skipped-parent scan during the load) as the drop filter,
 // then flushes and checks the disk tx map for DrainQueue's own writes: they
 // land after loadUnminedTransactions' own end-of-load FlushDiskTxMapForLoad
 // call, so a trailing unflushed failure there needs the same check, or it
@@ -3893,6 +4773,50 @@ func (b *BlockAssembler) drainUnminedDropHashes(where string, isReload bool) err
 	return b.subtreeProcessor.FlushDiskTxMapForLoad(where, isReload)
 }
 
+// descendsFromDropped reports whether any parent is in the load's drop set. The
+// parent chain check runs parents before children, so a rejected descendant
+// added here carries the drop down to its own children.
+func descendsFromDropped(drop map[chainhash.Hash]struct{}, parents []chainhash.Hash) bool {
+	if drop == nil {
+		return false
+	}
+
+	for _, parent := range parents {
+		if _, ok := drop[parent]; ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// unminedTxIteratorForLoad opens the unmined scan block assembly loads from.
+// A store that can leave out an external record whose file is missing (the
+// Aerospike store) is asked to: the file never comes back, so failing the scan
+// would stop block assembly on every restart. Other callers keep the scan that
+// fails.
+//
+// The skip is taken only when the load drops the children of a transaction it
+// did not load, which is when blockassembly_onRestartValidateParentChain and
+// blockassembly_onRestartRemoveInvalidParentChainTxs are both on. Otherwise a
+// skipped transaction's children would reach a block template without their
+// parent, so the load keeps the scan that fails. The disk-sorted load runs only
+// with the parent check off, so it always keeps the failing scan. A child queued
+// through AddTx during the load is dropped by the queue drain that follows it
+// (drainUnminedDropHashes), with one gap: on a reset, with
+// double_spend_window_millis above 0 (it is 0 by default), a child queued inside
+// the window is left for the normal dequeue and placed without the filter.
+func (b *BlockAssembler) unminedTxIteratorForLoad() (utxo.UnminedTxIterator, error) {
+	dropsOrphanedChildren := b.settings.BlockAssembly.OnRestartValidateParentChain &&
+		b.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs
+
+	if skipper, ok := utxo.As[utxo.MissingExternalSkipper](b.utxoStore); ok && dropsOrphanedChildren {
+		return skipper.GetUnminedTxIteratorSkippingMissingExternal()
+	}
+
+	return b.utxoStore.GetUnminedTxIterator()
+}
+
 func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload bool, validateInputs ...bool) (err error) {
 	shouldValidateInputs := len(validateInputs) > 0 && validateInputs[0]
 
@@ -3902,9 +4826,21 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	)
 	defer deferFn()
 
+	// The reload filters under these rules; record them once it has succeeded.
+	loadTxEra := b.currentTxEra()
+
+	defer func() {
+		if err == nil {
+			b.templateTxEra.Store(&loadTxEra)
+		}
+	}()
+
 	// Set flag to indicate unmined transactions are being loaded
 	b.unminedTransactionsLoading.Store(true)
+	b.subtreeProcessor.SetUnminedLoading(true)
 	defer func() {
+		b.subtreeProcessor.SetUnminedLoading(false)
+
 		// Clear flag when loading is complete
 		b.unminedTransactionsLoading.Store(false)
 		b.logger.Infof("[loadUnminedTransactions] unmined transaction loading completed")
@@ -3968,9 +4904,13 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		bestBlockHeaderIDsMap[id] = true
 	}
 
+	// At utxostore_laneMigration shadow, what this reload reads and keeps is gathered for the lanes
+	// restart dry run, which starts once the reload has succeeded; nil at off.
+	laneToday := b.newLaneRestartToday(bestBlockHeaderIDsMap, time.Now())
+
 	b.logger.Infof("[loadUnminedTransactions] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
-	it, err := b.utxoStore.GetUnminedTxIterator()
+	it, err := b.unminedTxIteratorForLoad()
 	duration := time.Since(start).Seconds()
 	if err != nil {
 		prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "error").Observe(duration)
@@ -4018,6 +4958,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		unminedTxs              []*utxo.UnminedTransaction
 		lockedTxs               []chainhash.Hash
 		markAsMinedOnLongestTxs []chainhash.Hash
+		skippedHashes           []chainhash.Hash
 	}
 	workerResults := make([]workerResult, numWorkers)
 
@@ -4037,11 +4978,17 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 			for batch := range workChan {
 				for _, unminedTransaction := range batch {
-					if unminedTransaction.Skip {
+					// A Skip record with no Node (an unmined coinbase) carries
+					// nothing else to check.
+					if unminedTransaction.Skip && unminedTransaction.Node == nil {
 						skippedCount.Add(1)
 						continue
 					}
 
+					// A hashed Skip record (an external record whose file is
+					// missing) carries its block IDs, so it goes through the
+					// already-mined check first: one mined on the best chain is
+					// repaired, not dropped with its children.
 					if len(unminedTransaction.BlockIDs) > 0 {
 						// If the transaction is already included in a block that is in the best chain, skip it
 						skipAlreadyMined := false
@@ -4064,9 +5011,11 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 						}
 					}
 
-					if !b.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta {
-						// clear the TxInpoints to save memory if we are not using subtree meta
-						clearUnminedTxInpoints(unminedTransaction)
+					if unminedTransaction.Skip {
+						skippedCount.Add(1)
+						localResult.skippedHashes = append(localResult.skippedHashes, unminedTransaction.Hash)
+
+						continue
 					}
 
 					localResult.unminedTxs = append(localResult.unminedTxs, unminedTransaction)
@@ -4125,6 +5074,9 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// Merge per-worker results into final slices
 	for idx := range workerResults {
+		for _, hash := range workerResults[idx].skippedHashes {
+			b.unminedDropHashes[hash] = struct{}{}
+		}
 		unminedTransactions = append(unminedTransactions, workerResults[idx].unminedTxs...)
 		workerResults[idx].unminedTxs = nil // Clear slice to release memory
 
@@ -4136,6 +5088,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	}
 
 	workerResults = nil // release memory
+
+	laneToday.noteRead(uint64(totalProcessed.Load())) //nolint:gosec // a count
 
 	// Validation can mark conflicts and their descendants. Drain and close the
 	// iterator before those writes: SQLite's open read cursor otherwise blocks
@@ -4238,6 +5192,19 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	addStart := time.Now()
 	addTxs := float64(0)
 
+	if unminedTransactions, err = b.filterReloadByTxEra(ctx, unminedTransactions, map[uint32]uint32{}); err != nil {
+		return err
+	}
+
+	for _, unminedTransaction := range unminedTransactions {
+		if err = b.refuseUnpositionedReload(unminedTransaction); err != nil {
+			return err
+		}
+	}
+
+	laneToday.expect(len(unminedTransactions))
+	laneToday.keep(unminedTransactions)
+
 	// Use batch insertion if UnminedLoadingBatchSize is set (> 0)
 	batchSize := b.settings.BlockAssembly.UnminedLoadingBatchSize // default 10 million
 	if batchSize > 0 {
@@ -4279,9 +5246,13 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	} else {
 		// Sequential mode: use AddDirectly for each transaction
 		for idx, unminedTransaction := range unminedTransactions {
-			if isReload {
+			switch {
+			case unminedTransaction.LanePosition != 0:
+				// at utxostore_laneMigration shadow the tx's lane position goes into the pool with it
+				err = b.subtreeProcessor.AddDirectlyAt(unminedTransaction.Node, unminedTransaction.TxInpoints, unminedTransaction.LanePosition, true, isReload)
+			case isReload:
 				err = b.subtreeProcessor.AddDirectlyReportOnly(unminedTransaction.Node, unminedTransaction.TxInpoints, true)
-			} else {
+			default:
 				err = b.subtreeProcessor.AddDirectly(unminedTransaction.Node, unminedTransaction.TxInpoints, true)
 			}
 			if err != nil {
@@ -4325,19 +5296,9 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		}
 	}
 
+	b.startLaneRestartDryRun(ctx, laneToday)
+
 	return nil
-}
-
-// clearUnminedTxInpoints empties a reloaded transaction's inpoints in place.
-// Every store iterator allocates inpoints per transaction, so resetting the
-// existing value is safe and avoids retaining a second object per transaction.
-func clearUnminedTxInpoints(tx *utxo.UnminedTransaction) {
-	if tx.TxInpoints == nil {
-		tx.TxInpoints = &subtree.TxInpoints{}
-		return
-	}
-
-	*tx.TxInpoints = subtree.TxInpoints{}
 }
 
 // validateLoadedUnminedTxs checks the inputs of every loaded transaction, with workers
@@ -4903,6 +5864,21 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	return invalidCount, nil
 }
 
+// refuseUnpositionedReload fails the unmined reload, naming the record, when lane input is strict
+// (settings.UtxoStoreSettings.LaneStrict) and tx has no valid lane position. Every live record has
+// one once the historical conversion has finished, so a record without one is a fault: added to the
+// pool, it would leave the lane bitmaps of its subtree short, and the mined step would refuse our
+// block. Below strict it refuses nothing.
+func (b *BlockAssembler) refuseUnpositionedReload(tx *utxo.UnminedTransaction) error {
+	if b.settings == nil || !b.settings.UtxoStore.LaneStrict() || lane.Valid(tx.LanePosition) {
+		return nil
+	}
+
+	lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("[loadUnminedTransactions] strict lane input: unmined transaction %s has no valid lane position", tx.Node.Hash.String())
+}
+
 // loadUnminedTransactionsWithDiskSort loads unmined transactions with memory
 // bounded by blockassembly_unminedTxSortBufferRecords instead of by the size of
 // the unmined set. Transactions are buffered as compact records, sorted runs are
@@ -4954,7 +5930,7 @@ func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context
 
 	b.logger.Infof("[loadUnminedTransactionsWithDiskSort] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
-	it, err := b.utxoStore.GetUnminedTxIterator()
+	it, err := b.unminedTxIteratorForLoad()
 	duration := time.Since(start).Seconds()
 	if err != nil {
 		prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "error").Observe(duration)
@@ -4989,12 +5965,15 @@ func unminedSortDirs(paths []string) []string {
 // to the subtree processor in batches. isReload is as in
 // loadUnminedTransactionsWithDiskSort.
 func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool) error {
-	storeTxInpoints := b.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
-
+	// the inpoints go through the sort in every mode: block assembly keeps each tx's parent links
+	// whatever blockassembly_storeTxInpointsForSubtreeMeta says
 	sorter, err := unminedsort.New(unminedsort.Options{
 		Dirs:          unminedSortDirs(b.settings.BlockAssembly.UnminedTxDiskSortPaths),
 		BufferRecords: b.settings.BlockAssembly.UnminedTxSortBufferRecords,
-		WithInpoints:  storeTxInpoints,
+		WithInpoints:  true,
+		// At utxostore_laneMigration shadow each tx's lane position goes through the sort into
+		// the pool.
+		WithPositions: b.settings.UtxoStore.LaneMigration.Stamps(),
 	})
 	if err != nil {
 		return errors.NewProcessingError("error creating unmined transaction sorter", err)
@@ -5006,11 +5985,20 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		}
 	}()
 
+	// What the era filter needs, read once: whether an era is set, the tip that dates
+	// unmined_since, and the heights of the blocks a transaction is mined in.
+	_, _, eraOn := b.subtreeProcessor.TxEra()
+	_, tip := b.CurrentBlock()
+	blockHeights := map[uint32]uint32{}
+
 	lockedTransactions := make([]chainhash.Hash, 0, 1024)
 	markAsMinedOnLongestChain := make([]chainhash.Hash, 0, 1024)
 
 	iteratorStart := time.Now()
 	lastLogTime := iteratorStart
+
+	// At utxostore_laneMigration shadow, gathered for the lanes restart dry run; nil at off.
+	laneToday := b.newLaneRestartToday(bestBlockHeaderIDsMap, iteratorStart)
 
 	var totalProcessed, skippedCount, alreadyMinedCount int64
 
@@ -5057,7 +6045,16 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 				}
 			}
 
-			if err = sorter.Add(int64(unminedTx.CreatedAt), *unminedTx.Node, unminedTx.TxInpoints); err != nil {
+			// The sort keeps only what block assembly needs, so the height the era filter
+			// reads off unmined_since and the block ids is worked out here and sorted with it.
+			var validatedHeight uint32
+			if eraOn {
+				if validatedHeight, err = b.reloadValidatedHeight(ctx, unminedTx, tip, blockHeights); err != nil {
+					return err
+				}
+			}
+
+			if err = sorter.AddAt(int64(unminedTx.CreatedAt), *unminedTx.Node, unminedTx.TxInpoints, validatedHeight, unminedTx.LanePosition); err != nil {
 				return errors.NewProcessingError("error buffering unmined transaction %s for sorting", unminedTx.Node.Hash, err)
 			}
 
@@ -5081,6 +6078,9 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	prometheusBlockAssemblerIteratorTransactionsStats.WithLabelValues("false", "locked").Add(float64(len(lockedTransactions)))
 	prometheusBlockAssemblerIteratorTransactionsStats.WithLabelValues("false", "added").Add(float64(sorter.Len()))
 
+	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
+	laneToday.expect(0)
+
 	// Fix data inconsistencies
 	if len(markAsMinedOnLongestChain) > 0 {
 		markStart := time.Now()
@@ -5103,16 +6103,26 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 
 	addStart := time.Now()
 
-	err = sorter.Drain(ctx, batchSize, func(batch []*utxo.UnminedTransaction) error {
+	err = sorter.Drain(ctx, batchSize, func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error {
 		// One beat per drained batch (issue 1447): a 10M batch adds in about a
 		// second (BenchmarkAddNodesDirectly), well inside any stall timeout.
 		b.heartbeat.BeatIfStarted()
 
 		// Drain never splits an equal-CreatedAt group across batches, so the
 		// parents-first tiebreak sees every member of a group.
-		if storeTxInpoints {
-			orderEqualCreatedAtRunsParentsFirst(batch)
+		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
+
+		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+
+		// Checked after the era filter, as the in-memory path is, so a record the template keeps
+		// out cannot fail the reload. A failed reload is retried from an empty pool.
+		for _, unminedTx := range batch {
+			if err := b.refuseUnpositionedReload(unminedTx); err != nil {
+				return err
+			}
 		}
+
+		laneToday.keepSorted(batch)
 
 		var addErr error
 		if isReload {
@@ -5149,6 +6159,8 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		b.logger.Infof("[BlockAssembler] unlocked %d previously locked unmined transactions", len(lockedTransactions))
 	}
 
+	b.startLaneRestartDryRun(ctx, laneToday)
+
 	return nil
 }
 
@@ -5167,7 +6179,7 @@ func (b *BlockAssembler) checkConflictRecoveryReady(ctx context.Context, replayF
 		return nil
 	}
 
-	intents, err := b.utxoStore.PendingConflictIntents(ctx)
+	intents, err := b.pendingConflictIntents(ctx)
 	if err != nil {
 		return err
 	}
@@ -5200,7 +6212,7 @@ func (b *BlockAssembler) prepareRecoveredConflictUpdates(ctx context.Context) ([
 		return nil, nil
 	}
 
-	intents, err := b.utxoStore.PendingConflictIntents(ctx)
+	intents, err := b.pendingConflictIntents(ctx)
 	if err != nil {
 		return nil, err
 	}

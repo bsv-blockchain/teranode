@@ -1,9 +1,7 @@
-// //go:build aerospike
-
 // Package utxo provides UTXO (Unspent Transaction Output) management for the BSV Blockchain Teranode implementation.
 //
 // This file implements conflicting transaction processing functionality for handling double-spend scenarios
-// and transaction conflicts in the UTXO store. It requires the aerospike build tag.
+// and transaction conflicts in the UTXO store.
 package utxo
 
 import (
@@ -72,6 +70,19 @@ var (
 		},
 	)
 
+	// prometheusUtxoLockWalkMissingDescendants counts the descendants GetAndLockChildrenSkippingMissing
+	// skipped because the spending data of a parent names a record that is not in the store. These
+	// free functions have no logger, so the counter is how an operator sees it here; the caller logs
+	// the hashes.
+	prometheusUtxoLockWalkMissingDescendants = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "utxo",
+			Name:      "lock_walk_missing_descendants_total",
+			Help:      "Descendants skipped by GetAndLockChildrenSkippingMissing because their record is not in the store",
+		},
+	)
+
 	// prometheusUtxoReverseSkippedNoCounterBody counts the demotions ReverseProcessConflicting
 	// did not make because a counter it would promote has no stored body. These free functions
 	// have no logger, so the counter is how an operator sees it.
@@ -131,6 +142,12 @@ const compensationTimeout = 2 * time.Minute
 // When a reverse of the block has since made a winner Conflicting again, the retry rolls the checklist
 // back and plans again under the same record. A winner that is not Conflicting and owns every input
 // is already applied, and the plan skips it.
+//
+// Two chain checks keep confirmed transactions from being demoted. A loser mined on the block's own
+// ancestry means the block is invalid: nothing is changed and the WithRefusalHandler callback is called. A
+// loser mined elsewhere on the current chain (WithRecoveryChainGuard) is left out of the plan, the
+// rest is resolved, and the WithConfirmedLoserHandler callback is called; if it owns a winning input
+// the run fails instead.
 //
 // ProcessConflicting returns:
 //   - losers: the transactions displaced by the winners, with their descendants. It never contains
@@ -319,6 +336,34 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 			return finishConflictRecoveryWithCarried(ctx, s, intent, allWinners, carried, options.deferCompletion)
 		}
 	}
+	// A transaction confirmed on the current chain cannot lose to a block on that chain. Leave it out
+	// of the plan and resolve the rest. Refusing the whole operation, as the ancestry guard does, would
+	// leave the winners Conflicting without invalidating their block, and a Conflicting record gets a
+	// deleteAtHeight, so the pruner would delete a winner mined on the current chain. When a confirmed
+	// loser owns a winning input, the winners cannot be applied without unspending it: that is an error.
+	confirmed, e := options.currentChainGuard.confirmedLosers(ctx, s, affected.order, winnerSet)
+	if e != nil {
+		return nil, nil, e
+	}
+	if len(confirmed) > 0 {
+		for _, h := range confirmed {
+			prometheusUtxoConflictingCurrentChainDemotionRefused.Inc()
+			if options.onConfirmedLoser != nil {
+				options.onConfirmedLoser(h)
+			}
+		}
+		if e = refuseConfirmedWinningInputOwner(ctx, s, winningSpends, confirmed); e != nil {
+			return nil, nil, e
+		}
+		// A confirmed loser that turns out to be a child of a loser being demoted is not in the plan,
+		// so the descendant check below aborts and rolls back rather than erase its edge.
+		affected = affected.without(confirmed)
+	}
+	// Under strict lane input a winner spending a parent without a lane position is refused here,
+	// before the forward step below unspends the original owners.
+	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
+		return nil, nil, err
+	}
 	recovery, err = prepareConflictRecovery(ctx, s, affected.order, winningSpends)
 	if err != nil {
 		return nil, nil, err
@@ -476,6 +521,10 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 //     moveForwardBlock pass skips ProcessConflicting on these hashes —
 //     re-running it would double-apply the UTXO swap and fail.
 func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockHash chainhash.Hash, demotedTxHashes []chainhash.Hash, guards ...CurrentChainGuard) (cascadedToConflicting []chainhash.Hash, allTouched []chainhash.Hash, err error) {
+	// The strict lane check only reads, so it takes the store as given: the chain guard's wrapper
+	// does not pass on whether lane input is strict.
+	unguarded := s
+
 	for _, guard := range guards {
 		s = guard.protect(s)
 	}
@@ -627,6 +676,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			continue
 		}
 
+		// Under strict lane input a counter spending a parent without a lane position is refused
+		// here, before D is marked or unspent: refused after the unspend, the output would have no owner.
+		if laneErr := checkConflictLanes(ctx, unguarded, counterInputSpends(counterTxs)); laneErr != nil {
+			return nil, nil, laneErr
+		}
+
 		// Step 2: re-mark D + descendants Conflicting=true.
 		_, markedOrder, markErr := MarkConflictingRecursively(ctx, s, []chainhash.Hash{demotedHash})
 
@@ -655,7 +710,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting][%s] error building unspend records", demotedHash.String(), buildErr)
 		}
 
-		if unspendErr := s.Unspend(ctx, demotedSpends, false); unspendErr != nil {
+		// No lock flag: this move takes no lock on D's parents, so it has none to release. A
+		// parent can be locked by another holder, such as block validation waiting for its
+		// block to be mined, and passing false would clear that holder's lock on the SQL and
+		// Pebble stores. ProcessConflicting releases its own parent locks through
+		// SetConflictLocks.
+		if unspendErr := s.Unspend(ctx, demotedSpends); unspendErr != nil {
 			return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting][%s] error unspending demoted tx inputs", demotedHash.String(), unspendErr)
 		}
 
@@ -692,6 +752,20 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	}
 
 	return cascadedToConflicting, allTouched, nil
+}
+
+// counterInputSpends names the outputs the counters spend, for the strict lane check
+// (checkConflictLanes), which reads only each spend's parent and output index.
+func counterInputSpends(counterTxs []*bt.Tx) []*Spend {
+	var spends []*Spend
+
+	for _, tx := range counterTxs {
+		for _, in := range tx.Inputs {
+			spends = append(spends, &Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+		}
+	}
+
+	return spends
 }
 
 // isReverseFullyApplied returns true iff every input of the demoted tx D has
@@ -1136,6 +1210,52 @@ func appendNewHashes(dst, src []chainhash.Hash) []chainhash.Hash {
 	return dst
 }
 
+// without returns the members of h that drop does not hold, in order.
+func (h *hashSet) without(drop []chainhash.Hash) hashSet {
+	var dropped, out hashSet
+
+	dropped.add(drop...)
+
+	for _, hash := range h.order {
+		if !dropped.has(hash) {
+			out.add(hash)
+		}
+	}
+
+	return out
+}
+
+// refuseConfirmedWinningInputOwner returns an error when a transaction in confirmed is the recorded
+// spender of a winning input. The winners cannot take that input without unspending a transaction
+// confirmed on the current chain. Planning would also reject the outside owner, but as a spend that
+// changed during preparation, which is not what happened.
+func refuseConfirmedWinningInputOwner(ctx context.Context, s Store, winningSpends []*Spend, confirmed []chainhash.Hash) error {
+	var refused hashSet
+
+	refused.add(confirmed...)
+
+	for _, sp := range winningSpends {
+		// Only the recorded spender matters here; an outpoint-only spend carries a zero hash marker.
+		query := *sp
+		query.UTXOHash = nil
+		response, err := s.GetSpend(ctx, &query)
+		if err != nil {
+			return errors.NewProcessingError("[ProcessConflicting] cannot read the spender of winning input %s:%d", sp.TxID.String(), sp.Vout, err)
+		}
+
+		if response == nil || response.SpendingData == nil || response.SpendingData.TxID == nil {
+			continue
+		}
+
+		if refused.has(*response.SpendingData.TxID) {
+			return errors.NewProcessingError("[ProcessConflicting] refusing conflict resolution: winning input %s:%d is spent by %s, which is confirmed on the current chain",
+				sp.TxID.String(), sp.Vout, response.SpendingData.TxID.String())
+		}
+	}
+
+	return nil
+}
+
 func (h *hashSet) add(hashes ...chainhash.Hash) {
 	if h.seen == nil {
 		h.seen = make(map[chainhash.Hash]struct{}, len(hashes))
@@ -1429,6 +1549,11 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 	return winnerInputsOwned(ctx, s, h, m.Tx, absent)
 }
 
+// ConflictMarker is the store subset MarkConflictingRecursively needs.
+type ConflictMarker interface {
+	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
+}
+
 // MarkConflictingRecursively marks the given transactions as conflicting, and iteratively marks all their spending
 // children as conflicting too using breadth-first traversal.
 //
@@ -1448,7 +1573,7 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 //     Those stay conflicting in the store, so callers evict them from the txmeta
 //     cache on error too; a retry may never re-flip them.
 //   - An error if any issues occur during the process.
-func MarkConflictingRecursively(ctx context.Context, s Store, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
+func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "MarkConflictingRecursively")
 
 	defer deferFn()
@@ -1488,36 +1613,99 @@ func MarkConflictingRecursively(ctx context.Context, s Store, hashes []chainhash
 	return allAffectedSpends, markedOrder, nil
 }
 
+// GetAndLockChildren locks the transaction and every spending descendant of it, and returns the
+// descendants (not the root). It is strict: any record it cannot find, the root or a descendant,
+// fails the walk with ErrTxNotFound. See GetAndLockChildrenSkippingMissing for the variant that
+// survives a descendant whose record is gone.
+//
+// It has no production caller: the reorg move-back uses GetAndLockChildrenSkippingMissing. It stays
+// because tests use it as a fail-closed oracle, where a walk that silently left out a descendant
+// would hide the very state they check.
 func GetAndLockChildren(ctx context.Context, s Store, hash chainhash.Hash) ([]chainhash.Hash, error) {
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "GetAndLockChildren")
 
 	defer deferFn()
 
+	children, _, err := getAndLockChildren(ctx, s, hash, false)
+
+	return children, err
+}
+
+// GetAndLockChildrenSkippingMissing locks the transaction and every spending descendant of it, like
+// GetAndLockChildren, but a descendant whose record is absent from the store does not fail the walk.
+//
+// A parent's spending data can keep naming a child whose record was deleted since (pruned, or removed
+// by another path), so the record a spending data points at is not guaranteed to exist. There is
+// nothing to lock, save or delete for such a record, and the walk cannot continue through it, so it
+// is left out of the returned children and its hash is returned in missing instead, for the caller to
+// report.
+//
+// A spending data can also name a child whose create has not committed yet: a store that runs
+// SpendAndCreate as a spend followed by a create (Aerospike does) records the spender on the parent
+// first. So a descendant is not settled as missing on its first not-found. Once the walk has locked
+// every record it reached, it reads each missing hash once more; one that exists by then is locked
+// and walked like any other child. This narrows the window to a create that is still in flight after
+// the whole walk, it does not close it. The locks stop a spend made without IgnoreLocked from adding
+// a spender to a record the walk has read, but block and subtree validation spend with IgnoreLocked,
+// so they can still add a spender, and with it a descendant, that this walk does not see. Only hashes
+// still absent on that second read are returned in missing, and each one increments
+// teranode_utxo_lock_walk_missing_descendants_total.
+//
+// The walk reaches a missing record's descendants only through another parent that exists. A
+// descendant reachable only through a missing record cannot be found from the store, so it is not
+// locked or returned, and the caller cannot clean it up through this walk.
+//
+// The root is different: if the root itself is absent the walk fails with ErrTxNotFound, as there is
+// nothing to walk from. Any other error fails the walk.
+func GetAndLockChildrenSkippingMissing(ctx context.Context, s Store, hash chainhash.Hash) (children, missing []chainhash.Hash, err error) {
+	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "GetAndLockChildrenSkippingMissing")
+
+	defer deferFn()
+
+	return getAndLockChildren(ctx, s, hash, true)
+}
+
+func getAndLockChildren(ctx context.Context, s Store, hash chainhash.Hash, skipMissing bool) ([]chainhash.Hash, []chainhash.Hash, error) {
 	if hash.Equal(subtree.CoinbasePlaceholderHashValue) {
 		// skip the coinbase placeholder hash
-		return nil, errors.NewProcessingError("[GetAndLockChildren][%s] tx is frozen", hash.String())
+		return nil, nil, errors.NewProcessingError("[GetAndLockChildren][%s] tx is frozen", hash.String())
 	}
 
 	visited := make(map[chainhash.Hash]struct{})
 	visited[hash] = struct{}{}
 	currentLevel := []chainhash.Hash{hash}
 
+	// missingSet holds the hashes not found on their latest read, missingOrder the order they were
+	// first found missing in, and rechecked the ones already given their second read
+	missingSet := make(map[chainhash.Hash]struct{})
+	rechecked := make(map[chainhash.Hash]struct{})
+
+	var missingOrder []chainhash.Hash
+
+	isRootLevel := true
+
 	for len(currentLevel) > 0 {
 		results := make([]*meta.Data, len(currentLevel))
+		notFound := make([]bool, len(currentLevel))
 		g, gCtx := errgroup.WithContext(ctx)
 		// Same per-level ceiling as GetConflictingChildren, same rationale — see
 		// conflictingWalkFanOut.
 		g.SetLimit(conflictingWalkFanOut)
 
+		// only descendants may be skipped, never the root
+		tolerateMissing := skipMissing && !isRootLevel
+
 		for i, current := range currentLevel {
 			i := i
 			current := current
 			g.Go(func() error {
-				if err := s.SetLocked(gCtx, []chainhash.Hash{current}, true); err != nil {
-					return err
-				}
-				txMeta, err := s.Get(gCtx, &current, fields.Utxos)
+				txMeta, err := lockAndGetUtxos(gCtx, s, current)
 				if err != nil {
+					if tolerateMissing && errors.Is(err, errors.ErrTxNotFound) {
+						notFound[i] = true
+						return nil
+					}
+
 					return err
 				}
 				results[i] = txMeta
@@ -1526,7 +1714,19 @@ func GetAndLockChildren(ctx context.Context, s Store, hash chainhash.Hash) ([]ch
 		}
 
 		if err := g.Wait(); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+
+		isRootLevel = false
+
+		for i, gone := range notFound {
+			if gone {
+				if _, seen := rechecked[currentLevel[i]]; !seen {
+					missingOrder = append(missingOrder, currentLevel[i])
+				}
+
+				missingSet[currentLevel[i]] = struct{}{}
+			}
 		}
 
 		var nextLevel []chainhash.Hash
@@ -1545,7 +1745,7 @@ func GetAndLockChildren(ctx context.Context, s Store, hash chainhash.Hash) ([]ch
 						}
 
 						if child.Equal(subtree.CoinbasePlaceholderHashValue) {
-							return nil, errors.NewProcessingError("[GetAndLockChildren][%s] tx is frozen", child.String())
+							return nil, nil, errors.NewProcessingError("[GetAndLockChildren][%s] tx is frozen", child.String())
 						}
 
 						visited[child] = struct{}{}
@@ -1554,18 +1754,63 @@ func GetAndLockChildren(ctx context.Context, s Store, hash chainhash.Hash) ([]ch
 				}
 			}
 		}
+
+		if len(nextLevel) == 0 {
+			// every reachable record is locked, so a spend made without IgnoreLocked cannot land on
+			// one (block and subtree validation spend with IgnoreLocked and can still add a spender
+			// this walk will not see): give each missing hash its one second read, in case its create
+			// was still in flight on the first
+			for _, missingHash := range missingOrder {
+				if _, gone := missingSet[missingHash]; !gone {
+					continue
+				}
+
+				if _, done := rechecked[missingHash]; done {
+					continue
+				}
+
+				rechecked[missingHash] = struct{}{}
+
+				delete(missingSet, missingHash)
+
+				nextLevel = append(nextLevel, missingHash)
+			}
+		}
+
 		currentLevel = nextLevel
 	}
 
-	// exclude the root hash from the result
+	// exclude the root hash and every record that was not found from the result
 	delete(visited, hash)
 
 	children := make([]chainhash.Hash, 0, len(visited))
 	for child := range visited {
+		if _, gone := missingSet[child]; gone {
+			continue
+		}
+
 		children = append(children, child)
 	}
 
-	return children, nil
+	var missing []chainhash.Hash
+
+	for _, missingHash := range missingOrder {
+		if _, gone := missingSet[missingHash]; gone {
+			missing = append(missing, missingHash)
+			prometheusUtxoLockWalkMissingDescendants.Inc()
+		}
+	}
+
+	return children, missing, nil
+}
+
+// lockAndGetUtxos locks one record and reads its outputs and their spenders.
+func lockAndGetUtxos(ctx context.Context, s Store, hash chainhash.Hash) (*meta.Data, error) {
+	if err := s.SetLocked(ctx, []chainhash.Hash{hash}, true); err != nil {
+		return nil, err
+	}
+
+	return s.Get(ctx, &hash, fields.Utxos)
 }
 
 // GetConflictingChildren walks the descendant graph of the given transaction —

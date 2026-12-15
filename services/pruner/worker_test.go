@@ -571,15 +571,18 @@ func TestProcessExpiredPreservationsPhaseSkipped(t *testing.T) {
 // of a mocked GetPrunableUnminedTxIterator call that fails.
 type failingIterator struct{ utxo.UnminedTxIterator }
 
-// recordingPruner records Prune calls so tests can assert whether Phase 2 ran.
+// recordingPruner records Prune calls so tests can assert whether Phase 2 ran, and returns
+// deleted and err from each call.
 type recordingPruner struct {
 	prunerstore.Service
-	calls chan uint32
+	calls   chan uint32
+	deleted int64
+	err     error
 }
 
 func (r *recordingPruner) Prune(_ context.Context, height uint32, _ string) (int64, error) {
 	r.calls <- height
-	return 0, nil
+	return r.deleted, r.err
 }
 
 // TestPhase1FailureSkipsPhase2 verifies that when Phase 1 (parent preservation) fails, Phase 2
@@ -762,4 +765,29 @@ func TestSkipPreserveParentsStillPrunes(t *testing.T) {
 	}
 
 	mockStore.AssertNotCalled(t, "GetPrunableUnminedTxIterator", mock.Anything)
+}
+
+// A prune that fails after deleting records still counts them: each chunk commits on its own,
+// so the deletion counter would otherwise fall behind what was actually removed.
+func TestFailedPruneStillCountsDeletedRecords(t *testing.T) {
+	initPrometheusMetrics()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockStore := &utxo.MockUtxostore{}
+	mockStore.On("ProcessExpiredPreservations", mock.Anything, mock.Anything).Return(nil)
+
+	pruneSvc := &recordingPruner{calls: make(chan uint32, 2), deleted: 5, err: errors.NewStorageError("chunk 2 failed")}
+	server := newPhase1TestServer(ctx, mockStore, pruneSvc, true)
+
+	deletedBefore := testutil.ToFloat64(prunerDeletingChildren)
+	errsBefore := getCounterValue(t, prunerErrors, "dah_pruner")
+
+	go server.prunerProcessor(ctx)
+	server.pruneNotify <- pruneSignal{blockHeight: 101, blockHash: chainhash.Hash{}}
+
+	require.Eventually(t, func() bool { return getCounterValue(t, prunerErrors, "dah_pruner") == errsBefore+1 },
+		2*time.Second, 10*time.Millisecond, "the failed prune is counted as an error")
+	require.Equal(t, deletedBefore+5, testutil.ToFloat64(prunerDeletingChildren), "the records deleted before the error are counted")
 }

@@ -73,9 +73,6 @@ var (
 	prometheusForkCreated           *prometheus.CounterVec
 	prometheusForkLifetime          prometheus.Histogram
 	prometheusForkDepth             prometheus.Histogram
-	prometheusForkResolved          *prometheus.CounterVec
-	prometheusForkResolutionDepth   prometheus.Histogram
-	prometheusOrphanedForks         prometheus.Counter
 	prometheusProcessingBlocksStuck prometheus.Gauge
 	prometheusForkAverageDepth      prometheus.Gauge
 	prometheusForkLongestDepth      prometheus.Gauge
@@ -93,10 +90,20 @@ var (
 	prometheusBlockValidationSetMinedDrops           prometheus.Counter
 	prometheusBlockValidationSetMinedEnqueueOverflow prometheus.Counter
 
+	// unusable-subtree counter: incremented when the invalid-block revert skips a
+	// subtree because every stored copy is corrupt. That subtree's transactions keep
+	// the invalid block's tag, so a non-zero value needs manual repair.
+	prometheusBlockValidationRevertSubtreeCorrupt prometheus.Counter
+
 	// outpoint-only fast-path counter: incremented once per block when the
 	// below-checkpoint outpoint-only path is active (setting on, height ≤ highest
 	// checkpoint). A rising rate indicates the fast path is in use during IBD.
 	prometheusBlockValidationOutpointOnlyBlocks prometheus.Counter
+
+	// quick-validation lane read-backs, at utxostore_laneMigration shadow: records whose lane
+	// position a batch read back, and transactions skipped as unspendable that it took as having
+	// no record without reading their positions.
+	prometheusBlockValidationQuickLaneRecords *prometheus.CounterVec
 
 	// quick-validation commit tail: per-step timings for commitBlock, the shared
 	// final commit for the quick-validation path.
@@ -258,6 +265,25 @@ func _initPrometheusMetrics() {
 			Name:      "setmined_drops_total",
 			Help:      "Total number of blocks dropped from the setTxMined retry loop after exceeding the retry ceiling. Non-zero values are page-worthy and require manual intervention; the specific block hash is recorded in the logs.",
 		},
+	)
+
+	prometheusBlockValidationRevertSubtreeCorrupt = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "revert_subtree_corrupt_total",
+			Help:      "Number of times the invalid-block revert skipped a subtree because no stored copy was usable and at least one was corrupt. A subtree is counted again on each revert attempt that reaches it. Its transactions keep the invalid block's tag; non-zero values require manual intervention, and the block and subtree hashes are in the manual_intervention_required ERROR log line.",
+		},
+	)
+
+	prometheusBlockValidationQuickLaneRecords = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "quick_lane_records_total",
+			Help:      "At utxostore_laneMigration shadow, quick validation's records by what it did for their lane positions after a batch: read_back counts the records of each read of lane positions that quick validation took before its deadline and that the UTXO store answered with no error, for the read or any of its records, a record not found included; these are records the batch found already written, by an earlier attempt or another route; without_record counts transactions skipped as unspendable that it counted as stored without a record, with no read of their positions. A batch that finds no record already written reads nothing back.",
+		},
+		[]string{"outcome"},
 	)
 
 	prometheusBlockValidationOutpointOnlyBlocks = promauto.NewCounter(
@@ -498,35 +524,6 @@ func _initPrometheusMetrics() {
 			Name:      "fork_depth_blocks",
 			Help:      "Depth of forks in blocks",
 			Buckets:   prometheus.LinearBuckets(1, 1, 20),
-		},
-	)
-
-	prometheusForkResolved = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "teranode",
-			Subsystem: "blockvalidation",
-			Name:      "fork_resolved_total",
-			Help:      "Total number of forks resolved",
-		},
-		[]string{"result"},
-	)
-
-	prometheusForkResolutionDepth = promauto.NewHistogram(
-		prometheus.HistogramOpts{
-			Namespace: "teranode",
-			Subsystem: "blockvalidation",
-			Name:      "fork_resolution_depth_blocks",
-			Help:      "Depth of forks when resolved",
-			Buckets:   prometheus.LinearBuckets(1, 1, 20),
-		},
-	)
-
-	prometheusOrphanedForks = promauto.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "teranode",
-			Subsystem: "blockvalidation",
-			Name:      "fork_orphaned_total",
-			Help:      "Total number of forks marked as orphaned",
 		},
 	)
 

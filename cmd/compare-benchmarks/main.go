@@ -45,9 +45,22 @@ func main() {
 		currentSHA   = flag.String("current-sha", "", "Current commit SHA")
 		baselineRef  = flag.String("baseline-ref", "main", "Baseline branch/ref name")
 		currentRef   = flag.String("current-ref", "PR", "Current branch/ref name")
+		flaggedFile  = flag.String("flagged", "", "If set, write each flagged sec/op row to this file, one a line: its name, a -test.bench pattern that selects it and any rows nested below it, and regressed or improved, tab-separated")
+		firstFlags   = flag.String("first-flags", "", "A file -flagged wrote from a first measurement; a row listed there keeps a flag only in the direction it lists")
+		replaceRow   = flag.String("replace-row", "", "Replace this row's samples in -baseline and -current with those in -baseline-again and -current-again, then exit")
+		baseAgain    = flag.String("baseline-again", "", "Second measurement of the -replace-row row on the baseline side")
+		currAgain    = flag.String("current-again", "", "Second measurement of the -replace-row row on the current side")
 	)
 
 	flag.Parse()
+
+	if *replaceRow != "" {
+		if err := replaceRowFiles(*replaceRow, [][2]string{{*baselineFile, *baseAgain}, {*currentFile, *currAgain}}); err != nil {
+			log.Fatalf("Failed to replace %s: %v", *replaceRow, err)
+		}
+
+		return
+	}
 
 	if *baselineFile == "" || *currentFile == "" {
 		fmt.Println("Usage: compare-benchmarks -baseline <file> -current <file> [-output <file>]")
@@ -64,6 +77,21 @@ func main() {
 	comparisons := parseBenchstat(benchstatOut, *threshold, *alpha)
 
 	fmt.Printf("Parsed %d comparisons from benchstat\n", len(comparisons))
+
+	if *firstFlags != "" {
+		data, err := os.ReadFile(*firstFlags)
+		if err != nil {
+			log.Fatalf("Failed to read first flags: %v", err)
+		}
+
+		comparisons = keepAgreeingFlags(comparisons, parseFlaggedRows(string(data)))
+	}
+
+	if *flaggedFile != "" {
+		if err := os.WriteFile(*flaggedFile, []byte(flaggedRows(comparisons)), 0o600); err != nil {
+			log.Fatalf("Failed to write flagged rows: %v", err)
+		}
+	}
 
 	// Generate report
 	report := generateReport(comparisons, *threshold, *alpha, *baselineRef, *baselineSHA, *currentRef, *currentSHA)
@@ -130,17 +158,11 @@ func parseBenchstat(output string, threshold, alpha float64) []comparison {
 	for scanner.Scan() {
 		line := scanner.Text()
 
-		// Detect metric headers (sec/op, B/op, allocs/op)
-		if strings.Contains(line, secOpUnit) && strings.Contains(line, vsBaseLabel) {
-			currentMetric = secOpUnit
-			continue
-		}
-		if strings.Contains(line, "B/op") && strings.Contains(line, vsBaseLabel) {
-			currentMetric = "B/op"
-			continue
-		}
-		if strings.Contains(line, "allocs/op") && strings.Contains(line, vsBaseLabel) {
-			currentMetric = "allocs/op"
+		// Each table's unit header (sec/op, B/op, allocs/op or a custom unit such as Mtx/s)
+		// names the metric of the rows below it, so a custom-unit table is never read as
+		// the table before it.
+		if strings.Contains(line, vsBaseLabel) {
+			currentMetric = headerMetric(line)
 			continue
 		}
 
@@ -233,7 +255,13 @@ func parseBenchstat(output string, threshold, alpha float64) []comparison {
 		comparisons = append(comparisons, comp)
 	}
 
-	// Sort: regressions first (worst first), then improvements, then unchanged
+	sortComparisons(comparisons)
+
+	return comparisons
+}
+
+// sortComparisons puts regressions first (worst first), then improvements, then unchanged.
+func sortComparisons(comparisons []comparison) {
 	sort.Slice(comparisons, func(i, j int) bool {
 		if comparisons[i].Degraded != comparisons[j].Degraded {
 			return comparisons[i].Degraded
@@ -243,8 +271,6 @@ func parseBenchstat(output string, threshold, alpha float64) []comparison {
 		}
 		return comparisons[i].PercentChange > comparisons[j].PercentChange
 	})
-
-	return comparisons
 }
 
 func generateReport(comparisons []comparison, threshold, alpha float64, baselineRef, baselineSHA, currentRef, currentSHA string) string {
@@ -351,6 +377,163 @@ func generateReport(comparisons []comparison, threshold, alpha float64, baseline
 		threshold, alpha, time.Now().UTC().Format("2006-01-02 15:04 UTC")))
 
 	return sb.String()
+}
+
+// headerMetric returns the unit a benchstat table header names, such as
+// "│  sec/op  │  sec/op  vs base  │".
+func headerMetric(line string) string {
+	fields := strings.Fields(strings.ReplaceAll(line, "│", " "))
+	if len(fields) == 0 {
+		return ""
+	}
+
+	return fields[0]
+}
+
+// procsSuffixRe matches the -GOMAXPROCS suffix go test adds to every benchmark name.
+var procsSuffixRe = regexp.MustCompile(`-\d+$`)
+
+const (
+	regressed = "regressed"
+	improved  = "improved"
+)
+
+// flaggedRows lists the sec/op rows the report flags, one a line: the name as benchstat
+// prints it, the row's benchPattern, and regressed or improved, tab-separated.
+func flaggedRows(comparisons []comparison) string {
+	var sb strings.Builder
+
+	for _, c := range comparisons {
+		switch {
+		case c.Metric != secOpUnit:
+		case c.Degraded:
+			sb.WriteString(c.Name + "\t" + benchPattern(c.Name) + "\t" + regressed + "\n")
+		case c.Improved:
+			sb.WriteString(c.Name + "\t" + benchPattern(c.Name) + "\t" + improved + "\n")
+		}
+	}
+
+	return sb.String()
+}
+
+// parseFlaggedRows reads flaggedRows output into a map from row name to direction.
+func parseFlaggedRows(text string) map[string]string {
+	directions := map[string]string{}
+
+	for _, line := range strings.Split(text, "\n") {
+		if fields := strings.Split(line, "\t"); len(fields) == 3 {
+			directions[fields[0]] = fields[2]
+		}
+	}
+
+	return directions
+}
+
+// keepAgreeingFlags clears the flag of a row the first measurement flagged the other
+// way, so a row is flagged only when both measurements flag it in the same direction.
+func keepAgreeingFlags(comparisons []comparison, first map[string]string) []comparison {
+	for i := range comparisons {
+		c := &comparisons[i]
+
+		direction, listed := first[c.Name]
+		if !listed || c.Metric != secOpUnit {
+			continue
+		}
+
+		c.Degraded = c.Degraded && direction == regressed
+		c.Improved = c.Improved && direction == improved
+	}
+
+	sortComparisons(comparisons)
+
+	return comparisons
+}
+
+// replaceRowFiles replaces row's samples in each pair's first file with those in its
+// second, and writes nothing unless every second file has the row.
+func replaceRowFiles(row string, pairs [][2]string) error {
+	replaced := make([]string, len(pairs))
+
+	for i, pair := range pairs {
+		first, err := os.ReadFile(pair[0])
+		if err != nil {
+			return err
+		}
+
+		again, err := os.ReadFile(pair[1])
+		if err != nil {
+			return err
+		}
+
+		if replaced[i], err = replaceRowLines(string(first), string(again), row); err != nil {
+			return err
+		}
+	}
+
+	for i, pair := range pairs {
+		if err := os.WriteFile(pair[0], []byte(replaced[i]), 0o600); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// replaceRowLines drops row's result lines from first and appends again's other lines
+// except results of other rows: a -test.bench pattern also runs rows nested below the
+// named one, and their extra samples must not reach benchstat.
+func replaceRowLines(first, again, row string) (string, error) {
+	name := "Benchmark" + row
+	isRow := func(line string) bool {
+		fields := strings.Fields(line)
+		return len(fields) > 0 && fields[0] == name
+	}
+
+	var sb strings.Builder
+
+	for _, line := range strings.SplitAfter(first, "\n") {
+		if !isRow(line) {
+			sb.WriteString(line)
+		}
+	}
+
+	if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+		sb.WriteString("\n")
+	}
+
+	found := false
+
+	for _, line := range strings.SplitAfter(again, "\n") {
+		switch {
+		case isRow(line):
+			found = true
+		case strings.HasPrefix(line, "Benchmark"):
+			continue
+		}
+
+		sb.WriteString(line)
+	}
+
+	if !found {
+		return "", errors.NewProcessingError("the second measurement has no %s line", name)
+	}
+
+	return sb.String(), nil
+}
+
+// benchPattern turns a benchstat row name such as "Foo/size=1.5-4" into the -test.bench
+// pattern "^BenchmarkFoo$/^size=1\.5$". go test matches each level of a name on its own,
+// so each level is quoted and anchored by itself. Levels below the last are not constrained,
+// so the pattern also runs any rows nested below the named one.
+func benchPattern(name string) string {
+	levels := strings.Split(procsSuffixRe.ReplaceAllString(name, ""), "/")
+	levels[0] = "Benchmark" + levels[0]
+
+	for i, level := range levels {
+		levels[i] = "^" + regexp.QuoteMeta(level) + "$"
+	}
+
+	return strings.Join(levels, "/")
 }
 
 func formatName(name string) string {

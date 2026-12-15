@@ -2,14 +2,14 @@ package sql
 
 import (
 	"context"
-	"time"
+	"database/sql"
 
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 )
 
@@ -111,7 +111,7 @@ const parentOutputsReadRetries = 3
 func (s *Store) parentOutputsChunkWithRetry(ctx context.Context, chunk []outpointPair) (map[utxo.Outpoint]utxo.ParentOutput, error) {
 	var found map[utxo.Outpoint]utxo.ParentOutput
 
-	err := retryReadOnLockError(ctx, s.logger, len(chunk), func() error {
+	err := retryOnLockError(ctx, s.logger, parentOutputsReadRetries, linearLockBackoff, "[ParentOutputsForValidation] outpoints chunk", func() error {
 		var err error
 
 		found, err = s.parentOutputsChunk(ctx, chunk)
@@ -122,36 +122,26 @@ func (s *Store) parentOutputsChunkWithRetry(ctx context.Context, chunk []outpoin
 	return found, err
 }
 
-// retryReadOnLockError runs read up to parentOutputsReadRetries times while it
-// fails with an error isDeadlock recognises, and returns its last error.
-func retryReadOnLockError(ctx context.Context, logger ulogger.Logger, outpoints int, read func() error) error {
-	for attempt := 1; ; attempt++ {
-		err := read()
-		if err == nil || !isDeadlock(err) || attempt >= parentOutputsReadRetries {
-			return err
-		}
-
-		logger.Warnf("[ParentOutputsForValidation] lock error (attempt %d/%d), retrying chunk of %d outpoints: %v", attempt, parentOutputsReadRetries, outpoints, err)
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt) * 10 * time.Millisecond):
-		}
-	}
-}
-
 // parentOutputsChunk runs one statement for chunk and returns an answer for
 // every outpoint whose transaction exists. Outpoints with no transaction row are
 // absent from the map.
 func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (map[utxo.Outpoint]utxo.ParentOutput, error) {
+	if s.parentOutputsReadHook != nil {
+		if err := s.parentOutputsReadHook(); err != nil {
+			return nil, err
+		}
+	}
+
 	valuesClause, args := buildCompositeValuesPairs(chunk, 1, s.engine)
 
 	// The CTE form works on both Postgres and SQLite (see PreviousOutputsDecorate).
 	// The height subquery is served by block_ids' (transaction_id, block_id) key.
+	// lane_position is the parent's own lane position, NULL for a record created without one;
+	// coinbase marks a coinbase parent for the lanes shadow (utxo.ParentOutput.IsCoinbase).
 	q := `WITH v(h, i) AS (` + valuesClause + `)
 		SELECT t.hash, v.i, o.transaction_id IS NOT NULL, o.satoshis, o.locking_script,
-		       (SELECT MIN(b.block_height) FROM block_ids b WHERE b.transaction_id = t.id)
+		       (SELECT MIN(b.block_height) FROM block_ids b WHERE b.transaction_id = t.id),
+		       t.lane_position, t.coinbase
 		FROM v
 		JOIN transactions t ON t.hash = v.h
 		LEFT JOIN outputs o ON o.transaction_id = t.id AND o.idx = v.i`
@@ -172,9 +162,11 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (m
 			satoshis      *uint64
 			lockingScript []byte
 			height        *uint32
+			lanePosition  sql.NullInt64
+			isCoinbase    bool
 		)
 
-		if err := rows.Scan(&hashBytes, &idx, &hasOutput, &satoshis, &lockingScript, &height); err != nil {
+		if err := rows.Scan(&hashBytes, &idx, &hasOutput, &satoshis, &lockingScript, &height, &lanePosition, &isCoinbase); err != nil {
 			return nil, err
 		}
 
@@ -190,6 +182,7 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (m
 		answer := utxo.ParentOutput{
 			Status:        utxo.ParentOutputNotMined,
 			LockingScript: bscript.NewFromBytes(lockingScript),
+			IsCoinbase:    isCoinbase,
 		}
 
 		if satoshis != nil {
@@ -199,6 +192,10 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (m
 		if height != nil {
 			answer.Status = utxo.ParentOutputMined
 			answer.Height = *height
+		}
+
+		if lanePosition.Valid {
+			answer.LanePosition = lane.FromSigned(lanePosition.Int64)
 		}
 
 		found[op] = answer

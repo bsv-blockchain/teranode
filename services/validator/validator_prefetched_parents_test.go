@@ -17,8 +17,8 @@ import (
 
 // Test_getUtxoBlockHeightsAndExtendTx_Prefetched is the Phase-1 parity test:
 // when the per-level bulk reader has already fetched a tx's parents, supplying
-// them via PrefetchedParents must yield IDENTICAL block heights to the per-parent
-// store path AND perform ZERO `Get` calls against the store. This is the core
+// their answers via PrefetchedOutputs must yield IDENTICAL block heights to the
+// store path AND perform ZERO reads against the store. This is the core
 // correctness contract — the bulk read is a pure read-source swap, not a change
 // in what the validator computes (bitcoin-expert invariants #2/#4: the data and
 // the unconfirmed-parent sentinel logic are unchanged; only the source differs).
@@ -39,9 +39,6 @@ func Test_getUtxoBlockHeightsAndExtendTx_Prefetched(t *testing.T) {
 	// Identical data to the "mined parent txs" subtest of Test_getUtxoBlockHeights:
 	// parent1 has empty BlockHeights (unconfirmed → sentinel).
 	//
-	// Every parent carries outputs: the validator re-extends unconditionally
-	// (GHSA-v76m-6vc7-g7c7), so a prefetched entry without them fails the
-	// prefetch guard and falls back to a per-parent store Get.
 	prefetched := map[chainhash.Hash]*meta.Data{
 		*parent0: {BlockHeights: []uint32{125, 126}, Tx: prefetchParentTx(1000000)},
 		*parent1: {BlockHeights: []uint32{}, Tx: prefetchParentTx(2000000)},
@@ -51,7 +48,7 @@ func Test_getUtxoBlockHeightsAndExtendTx_Prefetched(t *testing.T) {
 	mockUtxoStore := &utxostore.MockUtxostore{}
 	v := &Validator{settings: settings.NewSettings(), utxoStore: mockUtxoStore}
 
-	utxoHeights, err := v.getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetched)
+	utxoHeights, err := v.getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetchedOutputs(tx, prefetched))
 	require.NoError(t, err)
 
 	require.Equal(t, []uint32{125, unconfirmedParentHeight, 768}, utxoHeights,
@@ -60,10 +57,9 @@ func Test_getUtxoBlockHeightsAndExtendTx_Prefetched(t *testing.T) {
 	mockUtxoStore.AssertNotCalled(t, "ParentOutputsForValidation", mock.Anything, mock.Anything)
 }
 
-// Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore proves the
-// safety invariant: a parent absent from PrefetchedParents falls back to a store
-// Get, so a partial prefetch never reduces correctness — the heights are identical
-// to the all-store path, and only the missing parent is read.
+// An outpoint absent from PrefetchedOutputs is read from the store, so a partial prefetch
+// never reduces correctness: the heights match the all-store path, and only the missing
+// parent is read.
 func Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore(t *testing.T) {
 	ctx := context.Background()
 
@@ -91,7 +87,7 @@ func Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore(t *test
 		return len(ops) == 1 && ops[0].TxID.IsEqual(parent1)
 	})).Return([]utxostore.ParentOutput{{Status: utxostore.ParentOutputNotMined, Satoshis: 2000000, LockingScript: bscript.NewFromBytes([]byte{0x51})}}, nil).Once()
 
-	utxoHeights, err := v.getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetched)
+	utxoHeights, err := v.getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetchedOutputs(tx, prefetched))
 	require.NoError(t, err)
 
 	require.Equal(t, []uint32{125, unconfirmedParentHeight, 768}, utxoHeights)
@@ -99,30 +95,49 @@ func Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore(t *test
 	mockUtxoStore.AssertNumberOfCalls(t, "ParentOutputsForValidation", 1)
 }
 
-// Test_getUtxoBlockHeightsAndExtendTx_PrefetchedVoutOutOfRange guards the extend
-// path against an out-of-range PreviousTxOutIndex. The vout comes from the
-// (untrusted) child transaction; a raw tx that references a real parent but a
-// vout beyond that parent's output count must be rejected as invalid, the
-// verdict the store path gives for NoSuchIndex, rather than panicking on the
-// parent's Outputs[vout] or being reported as a processing error to retry.
+// A child spending a vout past the prefetched parent's outputs, or a nil output slot, is
+// prefetched as NoSuchIndex and must get TX_INVALID, not a panic or a retried processing error.
 func Test_getUtxoBlockHeightsAndExtendTx_PrefetchedVoutOutOfRange(t *testing.T) {
 	ctx := context.Background()
 
 	parentHash := chainhash.Hash{}
-	childTx := &bt.Tx{Inputs: []*bt.Input{{PreviousTxOutIndex: 99}}}
-	require.NoError(t, childTx.Inputs[0].PreviousTxIDAdd(&parentHash))
+	spendable := bscript.NewFromBytes([]byte{0x51})
 
-	// Parent exists and is confirmed, but has only 2 outputs (vouts 0 and 1).
-	prefetched := map[chainhash.Hash]*meta.Data{
-		parentHash: {BlockHeights: []uint32{100}, Tx: &bt.Tx{Outputs: []*bt.Output{{}, {}}}},
+	// Parent exists and is confirmed, with 2 output slots. Slot 0 is nil, as the
+	// external outputs read leaves an output it classes as unspendable.
+	for _, tc := range []struct {
+		name    string
+		vout    uint32
+		invalid string
+	}{
+		{"vout past the parent's outputs", 99, "has no output 99"},
+		{"vout at a nil output slot", 0, "has no output 0"},
+		{"vout at a spendable output", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			childTx := &bt.Tx{Inputs: []*bt.Input{{PreviousTxOutIndex: tc.vout}}}
+			require.NoError(t, childTx.Inputs[0].PreviousTxIDAdd(&parentHash))
+
+			prefetched := map[chainhash.Hash]*meta.Data{
+				parentHash: {BlockHeights: []uint32{100}, Tx: &bt.Tx{Outputs: []*bt.Output{nil, {Satoshis: 7, LockingScript: spendable}}}},
+			}
+
+			v := &Validator{}
+
+			_, err := v.getUtxoBlockHeightsAndExtendTx(ctx, childTx, "child", prefetchedOutputs(childTx, prefetched))
+			if tc.invalid == "" {
+				require.NoError(t, err)
+				require.Equal(t, uint64(7), childTx.Inputs[0].PreviousTxSatoshis)
+				require.Equal(t, spendable, childTx.Inputs[0].PreviousTxScript)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrTxInvalid)
+			require.NotErrorIs(t, err, errors.ErrProcessing)
+			require.Contains(t, err.Error(), tc.invalid)
+		})
 	}
-
-	v := &Validator{}
-
-	_, err := v.getUtxoBlockHeightsAndExtendTx(ctx, childTx, "child", prefetched)
-	require.ErrorIs(t, err, errors.ErrTxInvalid)
-	require.NotErrorIs(t, err, errors.ErrProcessing)
-	require.Contains(t, err.Error(), "has no output 99")
 }
 
 // prefetchParentTx builds the minimal parent metadata the unconditional
@@ -131,4 +146,43 @@ func prefetchParentTx(satoshis uint64) *bt.Tx {
 	return &bt.Tx{
 		Outputs: []*bt.Output{{Satoshis: satoshis, LockingScript: bscript.NewFromBytes([]byte{0x51})}},
 	}
+}
+
+// prefetchedOutputs is what subtree validation's prefetch hands the validator for tx when
+// the store holds parents: each input's ParentOutputsForValidation answer, the lowest
+// recorded height for a mined parent, and NoSuchIndex for an output the parent lacks.
+func prefetchedOutputs(tx *bt.Tx, parents map[chainhash.Hash]*meta.Data) map[utxostore.Outpoint]utxostore.ParentOutput {
+	if parents == nil {
+		return nil
+	}
+
+	answers := make(map[utxostore.Outpoint]utxostore.ParentOutput, len(tx.Inputs))
+
+	for _, in := range tx.Inputs {
+		parent, ok := parents[*in.PreviousTxIDChainHash()]
+		if !ok {
+			continue
+		}
+
+		vout := in.PreviousTxOutIndex
+		answer := utxostore.ParentOutput{Status: utxostore.ParentOutputNoSuchIndex, LanePosition: parent.LanePosition, IsCoinbase: parent.IsCoinbase}
+
+		if parent.Tx != nil && int(vout) < len(parent.Tx.Outputs) && parent.Tx.Outputs[vout] != nil {
+			answer.Status = utxostore.ParentOutputNotMined
+			answer.Satoshis = parent.Tx.Outputs[vout].Satoshis
+			answer.LockingScript = parent.Tx.Outputs[vout].LockingScript
+
+			for i, height := range parent.BlockHeights {
+				if i == 0 || height < answer.Height {
+					answer.Height = height
+				}
+
+				answer.Status = utxostore.ParentOutputMined
+			}
+		}
+
+		answers[utxostore.Outpoint{TxID: *in.PreviousTxIDChainHash(), Vout: vout}] = answer
+	}
+
+	return answers
 }

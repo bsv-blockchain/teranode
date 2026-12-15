@@ -23,10 +23,12 @@ import (
 // publish, so the pre-write check is where the store refuses it.
 
 // cancellingScheduler records which file types had their deletion cancelled, which is what a
-// SetDAH to zero does on the file store.
+// SetDAH to zero does on the file store, and, when exists is set, whether the file was on disk then.
 type cancellingScheduler struct {
-	mu        sync.Mutex
-	cancelled []string
+	mu              sync.Mutex
+	cancelled       []string
+	exists          func(fileType string) bool
+	existedOnCancel []bool
 }
 
 func (s *cancellingScheduler) ScheduleBlobDeletion(context.Context, []byte, string, storetypes.BlobStoreType, uint32) (int64, bool, error) {
@@ -38,6 +40,10 @@ func (s *cancellingScheduler) CancelBlobDeletion(_ context.Context, _ []byte, fi
 	defer s.mu.Unlock()
 
 	s.cancelled = append(s.cancelled, fileType)
+
+	if s.exists != nil {
+		s.existedOnCancel = append(s.existedOnCancel, s.exists(fileType))
+	}
 
 	return true, nil
 }
@@ -113,8 +119,8 @@ func TestCreateSubtreeDataFileStreaming_ALostPublishRaceIsJudgedLikeAFileFoundFi
 		scheduler.mu.Lock()
 		defer scheduler.mu.Unlock()
 
-		require.ElementsMatch(t, []string{string(fileformat.FileTypeSubtreeData), string(fileformat.FileTypeSubtree)}, scheduler.cancelled,
-			"both files are made permanent, as they are when the data file was already there")
+		require.Equal(t, []string{string(fileformat.FileTypeSubtreeData), string(fileformat.FileTypeSubtreeData), string(fileformat.FileTypeSubtree)}, scheduler.cancelled,
+			"the data file's queued deletion is cancelled before the write, then both files are made permanent, as they are when the data file was already there")
 	})
 
 	t.Run("a file that does not hold them is removed and the block retried", func(t *testing.T) {
@@ -129,6 +135,7 @@ func TestCreateSubtreeDataFileStreaming_ALostPublishRaceIsJudgedLikeAFileFoundFi
 		scheduler.mu.Lock()
 		defer scheduler.mu.Unlock()
 
-		require.Empty(t, scheduler.cancelled, "nothing is made permanent")
+		require.Equal(t, []string{string(fileformat.FileTypeSubtreeData)}, scheduler.cancelled,
+			"only the cancel before the write: nothing is made permanent")
 	})
 }

@@ -3,7 +3,6 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
-	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/jarcoal/httpmock"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/mock"
@@ -55,8 +55,8 @@ func TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted(t *tes
 	tSettings.BlockValidation.OptimisticMining = true
 	tSettings.BlockValidation.OptimisticMiningPeerBlocks = true
 
-	// Build a corrupt-body block: a real coinbase + subtree, but a zeroed merkle root, so the
-	// background block.Valid fails CheckMerkleRoot -> ERR_BLOCK_CORRUPT.
+	// Build a corrupt-body block: a real coinbase and a bound subtree that repeats a transaction, so
+	// the integrity floor lets it be added and the background block.Valid returns ERR_BLOCK_CORRUPT.
 	privateKey, _ := bec.NewPrivateKey()
 	address, _ := bscript.NewAddressFromPublicKey(privateKey.PubKey(), true)
 	coinbaseTx := bt.NewTx()
@@ -64,9 +64,7 @@ func TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted(t *tes
 	coinbaseTx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, 0x64, 0x00, 0x00, 0x00, '/', 'T', 'e', 's', 't'})
 	_ = coinbaseTx.AddP2PKHOutputFromAddress(address.AddressString, 50*100000000)
 
-	subtree, err := subtreepkg.NewTreeByLeafCount(2)
-	require.NoError(t, err)
-	require.NoError(t, subtree.AddCoinbaseNode())
+	subtree, merkleRoot := boundDuplicateTxSubtree(t, coinbaseTx)
 	nodeBytes, err := subtree.SerializeNodes()
 	require.NoError(t, err)
 	httpmock.RegisterResponder("GET", `=~^/subtree/[a-z0-9]+\z`, httpmock.NewBytesResponder(200, nodeBytes))
@@ -80,7 +78,7 @@ func TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted(t *tes
 	blockHeader := &model.BlockHeader{
 		Version:        1,
 		HashPrevBlock:  tSettings.ChainCfgParams.GenesisHash,
-		HashMerkleRoot: &chainhash.Hash{},         // zeroed -> corrupt in the background
+		HashMerkleRoot: merkleRoot,
 		Timestamp:      uint32(time.Now().Unix()), //nolint:gosec
 		Bits:           *nBits,
 		Nonce:          0,
@@ -114,7 +112,7 @@ func TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted(t *tes
 	})
 
 	// The block carries a subtree, so validateBlockSubtrees runs before the optimistic AddBlock;
-	// let it pass so the corrupt verdict comes from the background block.Valid (zeroed merkle).
+	// let it pass so the corrupt verdict comes from the background block.Valid (repeated tx).
 	subtreeValidationClient := &subtreevalidation.MockSubtreeValidation{}
 	subtreeValidationClient.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
@@ -122,6 +120,7 @@ func TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted(t *tes
 	require.NoError(t, err)
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 	// Buffered so the escalation's ReValidateBlock enqueue never blocks and can be observed here.
 	revalidateChan := make(chan revalidateBlockData, 2)
@@ -167,38 +166,17 @@ func TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted(t *tes
 	}
 }
 
-// invalidateFailsFirstNClient wraps a real blockchain client and makes the first N InvalidateBlock
-// calls fail, delegating every later call (and every other method) to the real client. This is the
-// fault injection the convergence test needs: the optimistic path's InvalidateBlock must fail so the
-// block is re-queued, and the retry's InvalidateBlock must then genuinely land in the store so the
-// end state can be asserted against real persisted metadata rather than against a mock's own return.
-type invalidateFailsFirstNClient struct {
-	blockchain.ClientI
+// invalidateFailsFirstN wraps a real blockchain client so that its first n InvalidateBlock calls
+// fail and every later call (and every other method) reaches the real client. This is the fault
+// the convergence test needs: the optimistic path's InvalidateBlock must fail so the block is
+// re-queued, and the retry's InvalidateBlock must then genuinely land in the store so the end
+// state can be asserted against real persisted metadata rather than against a mock's own return.
+// The returned plan logs the attempts.
+func invalidateFailsFirstN(client blockchain.ClientI, n int) (blockchain.ClientI, *fault.Plan) {
+	plan := fault.NewPlan()
+	plan.On("InvalidateBlock").FirstN(n).Fail(errors.NewError("invalidate store unavailable"))
 
-	failFirst int
-
-	mu    sync.Mutex
-	calls int
-}
-
-func (c *invalidateFailsFirstNClient) InvalidateBlock(ctx context.Context, blockHash *chainhash.Hash) ([]chainhash.Hash, error) {
-	c.mu.Lock()
-	c.calls++
-	attempt := c.calls
-	c.mu.Unlock()
-
-	if attempt <= c.failFirst {
-		return nil, errors.NewError("invalidate store unavailable")
-	}
-
-	return c.ClientI.InvalidateBlock(ctx, blockHash)
-}
-
-func (c *invalidateFailsFirstNClient) attempts() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.calls
+	return fault.NewBlockchainClient(client, plan), plan
 }
 
 // coinbaseAtHeight builds a coinbase whose BIP34 scriptSig encodes the given height, using
@@ -231,6 +209,27 @@ func coinbaseAtHeight(t *testing.T, height uint32) *bt.Tx {
 	return coinbaseTx
 }
 
+// boundDuplicateTxSubtree builds the corrupt body the optimistic invalidate route is tested with: a
+// subtree holding the coinbase placeholder and then one transaction twice, and the header merkle
+// root that commits to it with coinbaseTx in the placeholder's slot. The body is bound to its header
+// and its coinbase is sound, so the integrity floor passes it and the block is added early. The
+// background block.Valid then finds the repeated transaction (CVE-2012-2459) and returns corrupt,
+// which is the verdict only the background run can reach.
+func boundDuplicateTxSubtree(t *testing.T, coinbaseTx *bt.Tx) (*subtreepkg.Subtree, *chainhash.Hash) {
+	t.Helper()
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+	require.NoError(t, subtree.AddNode(chainhash.Hash{0xD0}, 1, 100))
+	require.NoError(t, subtree.AddNode(chainhash.Hash{0xD0}, 1, 100))
+
+	merkleRoot, err := subtree.RootHashWithReplaceRootNode(coinbaseTx.TxIDChainHash(), 0, uint64(coinbaseTx.Size())) //nolint:gosec
+	require.NoError(t, err)
+
+	return subtree, merkleRoot
+}
+
 // TestOptimisticCorrupt_ReValidationConvergesOnInvalidation is the end-to-end half of bitcoin-sv/teranode#4692. TestOptimisticCorrupt_InvalidateFailure_EscalatesNotSilentlyAccepted
 // proves the optimistic path RE-QUEUES when InvalidateBlock fails; this proves the re-queue actually
 // CONVERGES, which is what the promise in that path's comment claims and what the old reValidateBlock
@@ -261,9 +260,9 @@ func TestOptimisticCorrupt_ReValidationConvergesOnInvalidation(t *testing.T) {
 
 	// waitForPreviousBlocksToBeProcessed gates on the parent being mined, and the store writes
 	// genesis unmined; without this the optimistic AddBlock is never reached.
-	require.NoError(t, realClient.SetBlockMinedSet(ctx, tSettings.ChainCfgParams.GenesisHash))
+	require.NoError(t, realClient.SetBlockMinedSet(ctx, tSettings.ChainCfgParams.GenesisHash, 0))
 
-	blockchainClient := &invalidateFailsFirstNClient{ClientI: realClient, failFirst: 1}
+	blockchainClient, faults := invalidateFailsFirstN(realClient, 1)
 
 	// The whole test hinges on the FIRST AddBlock succeeding: the corrupt tip has to reach the store
 	// before background block.Valid condemns it, otherwise there is no on-chain block for the retry to
@@ -271,17 +270,15 @@ func TestOptimisticCorrupt_ReValidationConvergesOnInvalidation(t *testing.T) {
 	// coinbase-height guard to that (non-invalid) write. Encode height 1 in the coinbase and carry the
 	// same height on the model block, so the model height, the store-derived height and the
 	// coinbase-encoded height all agree and the fixture does not depend on where BIP34 activates.
-	// The coinbase does NOT need to be bad: the corrupt verdict comes from the zeroed merkle root,
-	// which fails at the binding, well before the BIP34 and fee checks.
+	// The coinbase does NOT need to be bad: the corrupt verdict comes from the repeated
+	// transaction, which the duplicate check finds well before the BIP34 and fee checks.
 	const blockHeight = uint32(1)
 
 	coinbaseTx := coinbaseAtHeight(t, blockHeight)
 
-	// A real subtree, stored, but a ZEROED header merkle root: the body loads and binds far enough to
-	// reach CheckMerkleRoot, which then fails -> ERR_BLOCK_CORRUPT in the background block.Valid.
-	subtree, err := subtreepkg.NewTreeByLeafCount(2)
-	require.NoError(t, err)
-	require.NoError(t, subtree.AddCoinbaseNode())
+	// A bound subtree, stored, that repeats a transaction: the integrity floor passes it, so it is
+	// added, and the duplicate check returns ERR_BLOCK_CORRUPT in the background block.Valid.
+	subtree, merkleRoot := boundDuplicateTxSubtree(t, coinbaseTx)
 
 	subtreeStore := blobmemory.New()
 	subtreeBytes, err := subtree.Serialize()
@@ -289,7 +286,7 @@ func TestOptimisticCorrupt_ReValidationConvergesOnInvalidation(t *testing.T) {
 	require.NoError(t, subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
 
 	// Mined to the regtest 207fffff target so the real GetNextWorkRequired/difficulty gate accepts it.
-	hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, &chainhash.Hash{})
+	hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, merkleRoot)
 
 	block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{subtree.RootHash()},
 		uint64(subtree.Length()), uint64(coinbaseTx.Size()), blockHeight, 0) //nolint:gosec
@@ -302,6 +299,7 @@ func TestOptimisticCorrupt_ReValidationConvergesOnInvalidation(t *testing.T) {
 	require.NoError(t, err)
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 	// Buffered, and with no background revalidate worker, so the re-queue can be observed and then
 	// driven deterministically from the test rather than raced against a worker.
@@ -338,7 +336,7 @@ func TestOptimisticCorrupt_ReValidationConvergesOnInvalidation(t *testing.T) {
 		t.Fatal("the corrupt body was not re-queued after InvalidateBlock failed")
 	}
 
-	require.Equal(t, 1, blockchainClient.attempts(), "the optimistic path must have attempted the invalidate exactly once")
+	require.Equal(t, 1, faults.Count("InvalidateBlock"), "the optimistic path must have attempted the invalidate exactly once")
 	require.Equal(t, block.Hash(), requeued.block.Hash())
 
 	// The premise of the whole branch: the body really is on-chain, because it was added before
@@ -358,7 +356,7 @@ func TestOptimisticCorrupt_ReValidationConvergesOnInvalidation(t *testing.T) {
 	require.Error(t, revalidateErr)
 	require.True(t, errors.IsBlockCorrupt(revalidateErr), "the body is still corrupt on the retry, got: %v", revalidateErr)
 
-	require.Equal(t, 2, blockchainClient.attempts(), "the retry must attempt the invalidate again rather than return silently")
+	require.Equal(t, 2, faults.Count("InvalidateBlock"), "the retry must attempt the invalidate again rather than return silently")
 
 	_, metaAfter, err := realClient.GetBlockHeader(ctx, block.Header.Hash())
 	require.NoError(t, err)
@@ -444,6 +442,7 @@ func newCorruptRevalidationHarness(ctx context.Context, t *testing.T, blockIsSto
 	require.NoError(t, err)
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 	bv := &BlockValidation{
 		logger:                        logger,
@@ -711,6 +710,7 @@ func TestValidateBlock_SubtreeCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 		require.NoError(t, err)
 		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 		mockBlockchain := &blockchain.Mock{}
 		mockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
@@ -852,7 +852,7 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 	const announcingPeer = "announcing-peer"
 
 	// run drives ValidateBlockWithOptions down the OPTIMISTIC path (OptimisticMining on,
-	// DisableOptimisticMining off) with a body that fails the block-level merkle check in the
+	// DisableOptimisticMining off) with a body that fails the duplicate-transaction check in the
 	// background, and returns the strikes recorded plus whether the invalidate route ran.
 	run := func(isRevalidation bool) ([]corruptBanScoreCall, bool) {
 		tSettings := test.CreateBaseTestSettings(t)
@@ -868,7 +868,7 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 
 		// waitForPreviousBlocksToBeProcessed gates on the parent being mined, and the store writes
 		// genesis unmined; without this the optimistic AddBlock is never reached.
-		require.NoError(t, realClient.SetBlockMinedSet(ctx, tSettings.ChainCfgParams.GenesisHash))
+		require.NoError(t, realClient.SetBlockMinedSet(ctx, tSettings.ChainCfgParams.GenesisHash, 0))
 
 		// Height 1, so the model height, the store-derived height and the BIP34 coinbase-encoded
 		// height all agree (StoreBlock re-derives the height from the parent chain).
@@ -876,18 +876,16 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 
 		coinbaseTx := coinbaseAtHeight(t, blockHeight)
 
-		// A real, stored subtree but a ZEROED header merkle root: the body loads and binds far enough
-		// to reach CheckMerkleRoot, which then fails -> ERR_BLOCK_CORRUPT in the background.
-		subtree, err := subtreepkg.NewTreeByLeafCount(2)
-		require.NoError(t, err)
-		require.NoError(t, subtree.AddCoinbaseNode())
+		// A bound, stored subtree that repeats a transaction: the integrity floor passes it, so it is
+		// added, and the duplicate check returns ERR_BLOCK_CORRUPT in the background.
+		subtree, merkleRoot := boundDuplicateTxSubtree(t, coinbaseTx)
 
 		subtreeStore := blobmemory.New()
 		subtreeBytes, err := subtree.Serialize()
 		require.NoError(t, err)
 		require.NoError(t, subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
 
-		hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, &chainhash.Hash{})
+		hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, merkleRoot)
 
 		block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{subtree.RootHash()},
 			uint64(subtree.Length()), uint64(coinbaseTx.Size()), blockHeight, 0) //nolint:gosec
@@ -919,6 +917,7 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 		require.NoError(t, err)
 		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 		fake := &corruptStrikeP2PClient{}
 
@@ -997,4 +996,170 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 		"the invalidate route stays ungated: an on-chain corrupt body must be taken down whatever triggered the revalidation")
 	require.Empty(t, revalidation,
 		"revalidation must NOT strike the stale announcing peer on the optimistic-background branch (bitcoin-sv/teranode#4692)")
+}
+
+// TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute: a block queued before any route stored
+// it is left alone once one has, and every other combination still runs the subtree check.
+func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
+	tests := []struct {
+		name                string
+		queuedUnstored      bool
+		stored              bool
+		storedCheckFails    bool
+		optimisticallyAdded bool
+		wantSubtreeCheck    bool
+		wantErr             bool
+	}{
+		{name: "queued unstored and now stored is left alone", queuedUnstored: true, stored: true, wantSubtreeCheck: false},
+		{name: "queued unstored and still unstored is revalidated", queuedUnstored: true, stored: false, wantSubtreeCheck: true},
+		{name: "optimistic requeue of a stored block is revalidated", queuedUnstored: false, stored: true, optimisticallyAdded: true, wantSubtreeCheck: true},
+		{name: "queued unstored and the stored check fails stops without a subtree check", queuedUnstored: true, storedCheckFails: true, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			initPrometheusMetrics()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			bv, block, _ := newCorruptRevalidationHarness(ctx, t, tt.stored)
+			defer bv.StopCaches()
+
+			if tt.storedCheckFails {
+				chain, isMock := bv.blockchainClient.(*blockchain.Mock)
+				require.True(t, isMock)
+
+				chain.ExpectedCalls = filterMockCalls(chain.ExpectedCalls, "GetBlockExists")
+				chain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, errors.NewServiceError("injected stored check failure"))
+			}
+
+			err := bv.reValidateBlock(ctx, revalidateBlockData{
+				block:               block,
+				baseURL:             "test",
+				queuedUnstored:      tt.queuedUnstored,
+				optimisticallyAdded: tt.optimisticallyAdded,
+			})
+
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once reValidateBlock returns")
+
+			subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
+			require.True(t, ok)
+
+			if tt.wantSubtreeCheck {
+				subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+				return
+			}
+
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker: while another validation holds the
+// block's write gate or owns its validation, the worker writes nothing and returns at once, and the
+// block is queued again with its flags and no retry spent, only once that validation is done.
+func TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker(t *testing.T) {
+	initPrometheusMetrics()
+
+	queuedBlock := func(block *model.Block) revalidateBlockData {
+		return revalidateBlockData{block: block, baseURL: "test", optimisticallyAdded: true, queuedUnstored: true}
+	}
+	retryBlock := func(block *model.Block) revalidateBlockData {
+		return revalidateBlockData{block: block, baseURL: "test", useFullValidation: true}
+	}
+
+	tests := []struct {
+		name     string
+		item     func(block *model.Block) revalidateBlockData
+		inFlight bool
+	}{
+		{name: "revalidation of a queued block", item: queuedBlock},
+		{name: "full validation retry of a block never stored", item: retryBlock},
+		{name: "full validation retry while another attempt validates the block", item: retryBlock, inFlight: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			bv, block, _ := newCorruptRevalidationHarness(ctx, t, false)
+			defer bv.StopCaches()
+
+			waiting := make(chan struct{}, 1)
+			bv.writeGate.onWait = func(chainhash.Hash) { waiting <- struct{}{} }
+
+			var finish func()
+
+			if tt.inFlight {
+				attempt := &validationResult{done: make(chan struct{})}
+				bv.blocksCurrentlyValidating.Set(*block.Hash(), attempt)
+				finish = func() {
+					close(attempt.done)
+					bv.blocksCurrentlyValidating.Delete(*block.Hash())
+				}
+			} else {
+				holder, err := bv.writeGate.acquire(ctx, *block.Hash())
+				require.NoError(t, err)
+
+				finish = holder
+			}
+
+			item := tt.item(block)
+			bv.processRevalidation(ctx, item)
+
+			subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
+			require.True(t, ok)
+			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+			if !tt.inFlight {
+				gateAwait(t, waiting, "the re-queue to wait for the gate off the worker")
+			}
+
+			require.Empty(t, bv.revalidateBlockChan, "the block was queued again before the other validation was done")
+
+			if tt.inFlight {
+				// The gate is free, so only the in-flight attempt holds the re-queue back.
+				select {
+				case early := <-bv.revalidateBlockChan:
+					t.Fatalf("the block was queued again while another attempt still validated it (retries=%d)", early.retries)
+				case <-time.After(2 * revalidateFromScratchDelay):
+				}
+			}
+
+			finish()
+
+			var requeued revalidateBlockData
+			select {
+			case requeued = <-bv.revalidateBlockChan:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the block was never queued again after the other validation was done")
+			}
+
+			require.Zero(t, requeued.retries, "a busy block must not spend the retry budget")
+			require.Equal(t, item, requeued, "the re-queue must keep the block's flags")
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once the re-queue has run")
+
+			if item.useFullValidation {
+				// The re-queued retry validates for real: its own busy result has expired.
+				err := bv.ValidateBlockWithOptions(ctx, requeued.block, requeued.baseURL, requeued.retryOptions())
+				var gateBusy *blockWriteGateBusyError
+				require.False(t, errors.As(err, &gateBusy), "the re-queued retry read a busy result: %v", err)
+
+				return
+			}
+
+			_ = bv.reValidateBlock(ctx, requeued)
+			subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once reValidateBlock returns")
+		})
+	}
 }

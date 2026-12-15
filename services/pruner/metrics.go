@@ -11,6 +11,8 @@ var (
 	prunerDuration *prometheus.HistogramVec
 	prunerSkipped  *prometheus.CounterVec
 	prunerErrors   *prometheus.CounterVec
+	// prunerLaneFloors counts lanes by what the lane floor writer did with their floor
+	prunerLaneFloors *prometheus.CounterVec
 
 	// Pruner operation metrics
 	prunerUpdatingParents  prometheus.Counter
@@ -20,6 +22,13 @@ var (
 	// prunerPreserveParentsFailing counts consecutive cycles whose Phase 1 failed; Phase 2
 	// deletes nothing while it is above zero, so alert when it stays up
 	prunerPreserveParentsFailing prometheus.Gauge
+
+	// Create-first sweep metrics
+	prunerCreatingBacklog       prometheus.Gauge
+	prunerCreatingSweepFailures prometheus.Counter
+
+	prunerCreatingSweepHandOffPending prometheus.Gauge
+	prunerCreatingSweepHandOffDropped prometheus.Counter
 
 	// Blob deletion metrics
 	blobDeletionScheduledTotal  *prometheus.CounterVec
@@ -39,6 +48,7 @@ var (
 	stampTimerDrains      prometheus.Counter
 	stampResidualLag      prometheus.Gauge
 	stampDrainStarted     prometheus.Gauge
+	stampCompleteFloor    prometheus.Gauge
 	stampWindowsPerDrain  prometheus.Histogram
 	stampPagesPerDrain    prometheus.Histogram
 	stampDrainDuration    prometheus.Histogram
@@ -91,6 +101,16 @@ func _initPrometheusMetrics() {
 		[]string{"operation"}, // "preserve_parents", "expire_preservations", "dah_pruner"
 	)
 
+	prunerLaneFloors = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "lane_floors_total",
+			Help:      "Lanes the lane floor writer computed a floor for, by outcome: moved, unchanged (stored again at the new anchor), or refused (no floor could be made)",
+		},
+		[]string{"outcome"},
+	)
+
 	prunerUpdatingParents = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -136,6 +156,42 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prunerCreatingBacklog = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "creating_backlog",
+			Help:      "Number of stale create-first 'creating' transactions found by the most recent sweep pass (an approximation of the outstanding-creating backlog; capped at the per-pass limit)",
+		},
+	)
+
+	prunerCreatingSweepFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "creating_sweep_failures_total",
+			Help:      "Total create-first records the sweep could not roll forward (left creating for a later pass); a sustained non-zero rate means records are stuck (e.g. a permanently locked parent)",
+		},
+	)
+
+	prunerCreatingSweepHandOffPending = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "creating_sweep_handoff_pending",
+			Help:      "Records the creating sweep rolled forward whose announce to block assembly or unlock is still owed; they stay locked until a later pass or a block assembly reload completes them",
+		},
+	)
+
+	prunerCreatingSweepHandOffDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "creating_sweep_handoff_dropped_total",
+			Help:      "Records dropped from the full retry list of the creating sweep; block assembly's reload at start or reset still announces and unlocks them",
+		},
+	)
+
 	// Blob deletion metrics
 	blobDeletionScheduledTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
@@ -170,8 +226,8 @@ func _initPrometheusMetrics() {
 		prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "pruner",
-			Name:      "blob_deletion_not_found_total",
-			Help:      "Total blob deletions where the file was already absent from disk (idempotent success). A sustained high rate may indicate a volume mount misconfiguration.",
+			Name:      "blob_deletion_not_found_best_effort_total",
+			Help:      "Best-effort count of missing-file deletions whose batch completion response reached the pruner. A committed deletion may be missed if its response is lost. A sustained high rate may indicate a volume mount misconfiguration.",
 		},
 		[]string{"store_id"},
 	)
@@ -265,6 +321,13 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	stampCompleteFloor = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "pruner_stamp_complete_floor_height",
+			Help: "First height the stamp has not completed, from the last successful read as a drain exited (0 until the first); the tip less this is how far the stamp trails",
+		},
+	)
+
 	stampWindowsPerDrain = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "pruner_stamp_windows_per_drain",
@@ -280,6 +343,16 @@ func _initPrometheusMetrics() {
 			Buckets: prometheus.ExponentialBuckets(1, 4, 8), // 1 to 16384
 		},
 	)
+
+	// Every outcome and skip reason is exported at zero from the start, so the first one after a
+	// restart shows in increase() rather than being born at one, provided a scrape saw the zero.
+	for _, outcome := range []string{"completed", "nothing_stampable", "abandoned", "ancestry_rejected", "error"} {
+		stampDrains.WithLabelValues(outcome)
+	}
+
+	for _, reason := range []string{"no_chain_client", "lock_held", "below_min_height", "catchup_mode", "fsm_error", "block_assembly_timeout"} {
+		stampWakesSkipped.WithLabelValues(reason)
+	}
 
 	stampDrainDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{

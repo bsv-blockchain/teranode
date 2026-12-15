@@ -369,6 +369,8 @@ func TestGetSpendsOutpointOnly_NoDecorateDependency(t *testing.T) {
 	require.NotNil(t, spends[0].UTXOHash, "must be a non-nil pointer so spend.UTXOHash[:] never panics")
 	require.Equal(t, chainhash.Hash{}, *spends[0].UTXOHash, "outpoint-only spends carry the zero hash")
 	require.NotNil(t, spends[0].SpendingData)
+	require.True(t, spends[0].OutpointOnly, "the store sends such a spend without a hash comparison")
+	require.True(t, spends[0].Clone().OutpointOnly, "a retried copy keeps the mark")
 }
 
 func BenchmarkGetUtxoHashes_ManyOutputs(b *testing.B) {

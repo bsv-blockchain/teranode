@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"context"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,7 +14,10 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	lanesettings "github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	blobOptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -341,94 +345,157 @@ func TestGetSubtreeAndConflictingTransactionsMap(t *testing.T) {
 }
 
 func TestMarkConflictingTxsInSubtrees(t *testing.T) {
-	// This test requires extensive setup and mocking
-	// We'll create a simplified version that tests the core functionality
+	retention := test.CreateBaseTestSettings(t).GlobalBlockHeightRetention
 
-	// Setup
-	mockBlockchainClient := new(blockchain.Mock)
-	mockUtxoStore := new(utxo.MockUtxostore)
-	mockUtxoStore.On("GetBlockHeight").Return(uint32(100))
+	for _, c := range []struct {
+		name        string
+		lanes       lanesettings.LaneMigration
+		bitmapsDAHs []laneBitmapsDAH
+	}{
+		{"lanes off", lanesettings.LaneMigrationOff, nil},
+		{"lanes at shadow", lanesettings.LaneMigrationShadow, []laneBitmapsDAH{
+			{fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: 100 + retention, extendOnly: true},
+			{fileType: fileformat.FileTypeLaneProof, dah: 100 + retention, extendOnly: true},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// This test requires extensive setup and mocking
+			// We'll create a simplified version that tests the core functionality
 
-	blobStore := blob_memory.New()
-	settings := test.CreateBaseTestSettings(t)
+			// Setup
+			mockBlockchainClient := new(blockchain.Mock)
+			mockUtxoStore := new(utxo.MockUtxostore)
+			mockUtxoStore.On("GetBlockHeight").Return(uint32(100))
 
-	newSubtreeChan := make(chan NewSubtreeRequest, 10)
+			blobStore := &laneBitmapsDAHStore{Store: blob_memory.New()}
+			settings := test.CreateBaseTestSettings(t)
+			settings.UtxoStore.LaneMigration = c.lanes
 
-	// Create a subtree processor with mocked dependencies
-	ctx := context.Background()
-	stp, err := NewSubtreeProcessor(
-		ctx,
-		ulogger.TestLogger{},
-		settings,
-		blobStore,
-		mockBlockchainClient,
-		mockUtxoStore,
-		newSubtreeChan,
-	)
-	require.NoError(t, err)
-	stp.Start(ctx)
+			newSubtreeChan := make(chan NewSubtreeRequest, 10)
 
-	// Create test data
-	tx1Hash := chainhash.HashH([]byte("tx1"))
-	tx2Hash := chainhash.HashH([]byte("tx2"))
+			// Create a subtree processor with mocked dependencies
+			ctx := context.Background()
+			stp, err := NewSubtreeProcessor(
+				ctx,
+				ulogger.TestLogger{},
+				settings,
+				blobStore,
+				mockBlockchainClient,
+				mockUtxoStore,
+				newSubtreeChan,
+			)
+			require.NoError(t, err)
+			stp.Start(ctx)
 
-	// Create a subtree with the transactions
-	subtree, err := subtreepkg.NewTreeByLeafCount(4)
-	require.NoError(t, err)
+			// Create test data
+			tx1Hash := chainhash.HashH([]byte("tx1"))
+			tx2Hash := chainhash.HashH([]byte("tx2"))
 
-	err = subtree.AddNode(tx1Hash, 1, 100)
-	require.NoError(t, err)
+			// Create a subtree with the transactions
+			subtree, err := subtreepkg.NewTreeByLeafCount(4)
+			require.NoError(t, err)
 
-	err = subtree.AddNode(tx2Hash, 2, 200)
-	require.NoError(t, err)
+			err = subtree.AddNode(tx1Hash, 1, 100)
+			require.NoError(t, err)
 
-	// Store the subtree in the blob store
-	subtreeBytes, err := subtree.Serialize()
-	require.NoError(t, err)
+			err = subtree.AddNode(tx2Hash, 2, 200)
+			require.NoError(t, err)
 
-	subtreeHash := subtree.RootHash()
-	err = blobStore.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes)
-	require.NoError(t, err)
+			// Store the subtree in the blob store
+			subtreeBytes, err := subtree.Serialize()
+			require.NoError(t, err)
 
-	// Create a block that includes this subtree
-	block := &model.Block{
-		Height:   123,
-		Subtrees: []*chainhash.Hash{subtreeHash},
+			subtreeHash := subtree.RootHash()
+			err = blobStore.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes)
+			require.NoError(t, err)
+			require.NoError(t, blobStore.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, []byte("bitmaps")))
+			blobStore.subtreeWrites = nil
+
+			// Create a block that includes this subtree
+			block := &model.Block{
+				Header:   &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}},
+				Height:   123,
+				Subtrees: []*chainhash.Hash{subtreeHash},
+			}
+			require.NoError(t, blobStore.Set(context.Background(), block.Hash()[:], fileformat.FileTypeLaneProof, []byte("proof")))
+
+			// Create a mock TxMap for the losing transactions
+			losingTxMap := txmap.NewSplitSwissMap(1)
+			// Fix the Put call to match the interface
+			_ = losingTxMap.Put(tx1Hash, 1)
+
+			// Setup mock expectations
+			tx1Meta := &meta.Data{
+				BlockIDs: []uint32{123},
+			}
+
+			mockUtxoStore.On("Get", mock.Anything, &tx1Hash, []fields.FieldName{fields.BlockIDs}).Return(tx1Meta, nil)
+			mockBlockchainClient.On("GetBlockByID", mock.Anything, uint64(123)).Return(block, nil)
+
+			// Call the method under test
+			err = stp.markConflictingTxsInSubtrees(context.Background(), losingTxMap)
+
+			// Verify results
+			require.NoError(t, err)
+
+			// Verify that the subtree was updated with tx1 marked as conflicting
+			updatedSubtreeBytes, err := blobStore.Get(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree)
+			require.NoError(t, err)
+
+			updatedSubtree, err := subtreepkg.NewSubtreeFromBytes(updatedSubtreeBytes)
+			require.NoError(t, err)
+
+			_ = updatedSubtree
+
+			// Check that tx1 is marked as conflicting
+			// Note: IsConflicting is not a field or method on subtree.Subtree, so we need to check another way
+			// For example, we could check if the node is still in the subtree or if its status has changed
+
+			// The lane bitmaps and proof files keep the rewritten subtree file's delete-at height, never
+			// shortened, and are extended before the subtree file is written, so a stop between keeps them longer.
+			require.Equal(t, c.bitmapsDAHs, blobStore.dahs)
+			require.Equal(t, []int{len(c.bitmapsDAHs)}, blobStore.subtreeWrites)
+
+			// Verify mock expectations
+			mockBlockchainClient.AssertExpectations(t)
+			mockUtxoStore.AssertExpectations(t)
+		})
+	}
+}
+
+// laneBitmapsDAH is one delete-at height given to a lane bitmaps or proof file.
+type laneBitmapsDAH struct {
+	fileType   fileformat.FileType
+	dah        uint32
+	extendOnly bool
+}
+
+// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps or proof file, and for
+// each subtree file write how many of those came before it.
+type laneBitmapsDAHStore struct {
+	blob.Store
+
+	mu            sync.Mutex
+	dahs          []laneBitmapsDAH
+	subtreeWrites []int
+}
+
+func (s *laneBitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...blobOptions.FileOption) error {
+	if fileType == fileformat.FileTypeSubtree {
+		s.mu.Lock()
+		s.subtreeWrites = append(s.subtreeWrites, len(s.dahs))
+		s.mu.Unlock()
 	}
 
-	// Create a mock TxMap for the losing transactions
-	losingTxMap := txmap.NewSplitSwissMap(1)
-	// Fix the Put call to match the interface
-	_ = losingTxMap.Put(tx1Hash, 1)
+	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
 
-	// Setup mock expectations
-	tx1Meta := &meta.Data{
-		BlockIDs: []uint32{123},
+func (s *laneBitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...blobOptions.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps || fileType == fileformat.FileTypeLaneProof {
+		s.mu.Lock()
+		s.dahs = append(s.dahs, laneBitmapsDAH{fileType: fileType, dah: dah, extendOnly: blobOptions.MergeOptions(nil, opts).ExtendOnly})
+		s.mu.Unlock()
 	}
 
-	mockUtxoStore.On("Get", mock.Anything, &tx1Hash, []fields.FieldName{fields.BlockIDs}).Return(tx1Meta, nil)
-	mockBlockchainClient.On("GetBlockByID", mock.Anything, uint64(123)).Return(block, nil)
-
-	// Call the method under test
-	err = stp.markConflictingTxsInSubtrees(context.Background(), losingTxMap)
-
-	// Verify results
-	require.NoError(t, err)
-
-	// Verify that the subtree was updated with tx1 marked as conflicting
-	updatedSubtreeBytes, err := blobStore.Get(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree)
-	require.NoError(t, err)
-
-	updatedSubtree, err := subtreepkg.NewSubtreeFromBytes(updatedSubtreeBytes)
-	require.NoError(t, err)
-
-	_ = updatedSubtree
-
-	// Check that tx1 is marked as conflicting
-	// Note: IsConflicting is not a field or method on subtree.Subtree, so we need to check another way
-	// For example, we could check if the node is still in the subtree or if its status has changed
-
-	// Verify mock expectations
-	mockBlockchainClient.AssertExpectations(t)
-	mockUtxoStore.AssertExpectations(t)
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
 }

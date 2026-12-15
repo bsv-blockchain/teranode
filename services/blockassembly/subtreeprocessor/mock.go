@@ -46,6 +46,20 @@ type MockSubtreeProcessor struct {
 
 	// DrainResetRequested backs TakeDrainResetRequested the same way.
 	DrainResetRequested atomic.Bool
+
+	// reorgTipSeenAt is the WithTipSeenAt time the last Reorg call carried, nil before any call.
+	reorgTipSeenAt atomic.Pointer[time.Time]
+}
+
+// ReorgTipSeenAt returns the WithTipSeenAt time the last Reorg call carried: ok is false before any
+// Reorg call, and the time is zero when the call carried none.
+func (m *MockSubtreeProcessor) ReorgTipSeenAt() (t time.Time, ok bool) {
+	p := m.reorgTipSeenAt.Load()
+	if p == nil {
+		return time.Time{}, false
+	}
+
+	return *p, true
 }
 
 func (m *MockSubtreeProcessor) GetCurrentTxMap() TxInpointsMap {
@@ -184,6 +198,13 @@ func (m *MockSubtreeProcessor) QueueMaxItems() int64 {
 	return args.Get(0).(int64)
 }
 
+// MaxTransactionsInMemory implements Interface.MaxTransactionsInMemory. It reports no
+// limit without consulting the mock expectations, so tests that stub only the queue
+// values keep working.
+func (m *MockSubtreeProcessor) MaxTransactionsInMemory() int64 {
+	return 0
+}
+
 // QueueHeadAge implements Interface.QueueHeadAge
 func (m *MockSubtreeProcessor) QueueHeadAge() time.Duration {
 	args := m.Called()
@@ -229,14 +250,64 @@ func (m *MockSubtreeProcessor) AddBatch(nodes []subtree.Node, txInpoints []*subt
 	m.Called(nodes, txInpoints)
 }
 
-// AddBatchIfRoom implements Interface.AddBatchIfRoom
-func (m *MockSubtreeProcessor) AddBatchIfRoom(nodes []subtree.Node, txInpoints []*subtree.TxInpoints) bool {
-	args := m.Called(nodes, txInpoints)
-	return args.Bool(0)
+// SetTxEra implements Interface.SetTxEra. A no-op, so tests need no expectation for it.
+func (m *MockSubtreeProcessor) SetTxEra(uint32) {}
+
+// TxEra implements Interface.TxEra: no era, so nothing is ever reset for one.
+func (m *MockSubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
+	return 0, 0, false
 }
+
+// NothingToReload implements Interface.NothingToReload: never, so a rules change reloads.
+func (m *MockSubtreeProcessor) NothingToReload() bool { return false }
+
+// RestartDroppedTxs implements Interface.RestartDroppedTxs. A no-op.
+func (m *MockSubtreeProcessor) RestartDroppedTxs() func(bool) {
+	return func(bool) {}
+}
+
+// FilterUnminedTxEra implements Interface.FilterUnminedTxEra: admits everything.
+func (m *MockSubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransaction, _ []uint32) []*utxostore.UnminedTransaction {
+	return txs
+}
+
+// AddBatchBounded implements Interface.AddBatchBounded
+func (m *MockSubtreeProcessor) AddBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, _ []uint32) Admission {
+	args := m.Called(nodes, txInpoints, inBlock)
+	return args.Get(0).(Admission)
+}
+
+// AddPositionedBatchBounded implements Interface.AddPositionedBatchBounded
+func (m *MockSubtreeProcessor) AddPositionedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, _ []uint32, positions []uint64) Admission {
+	args := m.Called(nodes, txInpoints, positions, inBlock)
+	return args.Get(0).(Admission)
+}
+
+// HeldCount implements Interface.HeldCount. It reports nothing held without consulting the
+// mock expectations, like MaxTransactionsInMemory.
+func (m *MockSubtreeProcessor) HeldCount() int64 {
+	return 0
+}
+
+// SetUnminedLoading implements Interface.SetUnminedLoading. It records nothing, like HeldCount.
+func (m *MockSubtreeProcessor) SetUnminedLoading(_ bool) {}
+
+// UnminedLoading implements Interface.UnminedLoading. It reports no hold, like HeldCount.
+func (m *MockSubtreeProcessor) UnminedLoading() bool { return false }
 
 func (m *MockSubtreeProcessor) AddDirectly(node *subtree.Node, txInpoints *subtree.TxInpoints, skipNotification bool) error {
 	args := m.Called(node, txInpoints, skipNotification)
+
+	if args.Get(0) == nil {
+		return nil
+	}
+
+	return args.Error(0)
+}
+
+// AddDirectlyAt implements Interface.AddDirectlyAt
+func (m *MockSubtreeProcessor) AddDirectlyAt(node *subtree.Node, txInpoints *subtree.TxInpoints, position uint64, skipNotification, reportOnly bool) error {
+	args := m.Called(node, txInpoints, position, skipNotification, reportOnly)
 
 	if args.Get(0) == nil {
 		return nil
@@ -326,7 +397,14 @@ func (m *MockSubtreeProcessor) DrainPendingInvalidations() []chainhash.Hash {
 func (m *MockSubtreeProcessor) QueueInvalidation(_ chainhash.Hash) {}
 
 // Reorg implements Interface.Reorg
-func (m *MockSubtreeProcessor) Reorg(moveBackBlocks []*model.Block, modeUpBlocks []*model.Block) error {
+func (m *MockSubtreeProcessor) Reorg(moveBackBlocks []*model.Block, modeUpBlocks []*model.Block, opts ...ReorgOption) error {
+	var req reorgBlocksRequest
+	for _, opt := range opts {
+		opt(&req)
+	}
+
+	m.reorgTipSeenAt.Store(&req.tipSeenAt)
+
 	args := m.Called(moveBackBlocks, modeUpBlocks)
 	return args.Error(0)
 }

@@ -45,6 +45,16 @@ type QueueStats struct {
 	// capacity.
 	MaxItems int64
 
+	// HeldCount is the transactions the reporting process holds in memory, queued plus already
+	// in subtrees. The ingest queue alone reads near empty while the in-memory limit is the
+	// bound that is full, so the fill predicate reads this next to Count.
+	HeldCount int64
+
+	// MaxHeld is the enforced in-memory transaction limit the reporting process applies, or
+	// <= 0 when there is none. It is the denominator for HeldCount, reported for the same
+	// reason as MaxItems.
+	MaxHeld int64
+
 	// HeadAge is how long the oldest queued batch has waited (0 when empty).
 	// It is the raw age, hold-back included.
 	HeadAge time.Duration
@@ -55,6 +65,25 @@ type QueueStats struct {
 	// this reported value rather than its own setting: the two live in
 	// independent settings contexts and cannot be assumed equal.
 	DoubleSpendWindow time.Duration
+}
+
+// ProcessedBlock is the block block assembly last finished moving to, read from
+// GetBlockAssemblyState by ReadProcessedBlock. With GenerationKnown false it is block
+// assembly's current block instead, from a block assembly that does not report one.
+type ProcessedBlock struct {
+	// Hash is the hash of the block. It is zero when GenerationKnown is false.
+	Hash chainhash.Hash
+
+	// Height is the height of the block.
+	Height uint32
+
+	// Generation changes whenever a reorg or reset takes blocks off block assembly's
+	// chain, and starts at a random value each time block assembly starts.
+	Generation uint64
+
+	// GenerationKnown is false when the answer came from a block assembly that does not
+	// report a processed block, which has no generation.
+	GenerationKnown bool
 }
 
 // ClientI defines the interface for block assembly client operations.
@@ -83,11 +112,15 @@ type ClientI interface {
 	//   - hash: Transaction hash
 	//   - fee: Transaction fee in satoshis
 	//   - size: Transaction size in bytes
+	//   - validatedHeight: Block height the transaction was validated at, or 0 when unknown;
+	//     block assembly drops a transaction validated under other rules than its next block's
+	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
+	//     only at utxostore_laneMigration shadow
 	//
 	// Returns:
 	//   - bool: True if storage was successful
 	//   - error: Any error encountered during storage
-	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints) (bool, error)
+	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error)
 
 	// RemoveTx removes a transaction from block assembly.
 	//
@@ -178,8 +211,8 @@ type ClientI interface {
 	// GetBlockAssemblyQueueStats retrieves a slim, atomic-only view of the ingest
 	// queue (depth, head-batch age, and the drain floor the age is measured
 	// against) for high-frequency control reads. It never blocks on the
-	// subtree-processor main loop the way GetBlockAssemblyState can. Native Go
-	// return types keep the protobuf inside the client.
+	// subtree-processor main loop. Native Go return types keep the protobuf
+	// inside the client.
 	//
 	// Parameters:
 	//   - ctx: Context for cancellation
@@ -242,11 +275,15 @@ type Store interface {
 	//   - hash: Transaction hash
 	//   - fee: Transaction fee in satoshis
 	//   - size: Transaction size in bytes
+	//   - validatedHeight: Block height the transaction was validated at, or 0 when unknown;
+	//     block assembly drops a transaction validated under other rules than its next block's
+	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
+	//     only at utxostore_laneMigration shadow
 	//
 	// Returns:
 	//   - bool: True if storage was successful
 	//   - error: Any error encountered during storage
-	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints) (bool, error)
+	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error)
 
 	// RemoveTx removes a transaction from storage.
 	//

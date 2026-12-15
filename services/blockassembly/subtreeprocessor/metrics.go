@@ -28,7 +28,29 @@ var (
 	prometheusSubtreeProcessorCreateTransactionMapDuration prometheus.Histogram
 	prometheusSubtreeProcessorRemoveTx                     prometheus.Histogram
 	prometheusSubtreeProcessorReset                        prometheus.Histogram
-	prometheusSubtreeProcessorDynamicSubtreeSize           prometheus.Gauge
+
+	// prometheusSubtreeProcessorReorgPhase is the wall time of each phase of a fork reorg
+	// (op="reorgBlocks"), of a reset (op="reset") and, with the fast path on, of the drain that runs
+	// after the reorg has answered (op="reorgDrain", phase fast_drain); see phaseTimer.
+	prometheusSubtreeProcessorReorgPhase *prometheus.HistogramVec
+
+	// prometheusSubtreeProcessorReorgTipToStart is the time from the start of the block-announcement
+	// pass behind a fork reorg to the processor starting it, the processor's queue wait included. It is not a phase of reorg_phase_seconds: those add up to the reorg's total, and
+	// this wait comes before it.
+	prometheusSubtreeProcessorReorgTipToStart prometheus.Histogram
+
+	// prometheusSubtreeProcessorReorgFastPathDeclined counts the fork reorgs the in-place fast path
+	// (blockassembly_reorgFastPath) declined before it changed anything, by the first check that failed.
+	// prometheusSubtreeProcessorReorgFastPathApplied counts the ones it applied.
+	prometheusSubtreeProcessorReorgFastPathDeclined *prometheus.CounterVec
+	prometheusSubtreeProcessorReorgFastPathApplied  prometheus.Counter
+
+	prometheusSubtreeProcessorDynamicSubtreeSize prometheus.Gauge
+
+	// prometheusSubtreeProcessorStoredPrefixOldestUnstored is the age in seconds of the oldest
+	// chained subtree that is not in the stored set, 0 when every chained subtree is stored. It
+	// grows while a template stays cut short: the alert on a stored prefix that does not advance.
+	prometheusSubtreeProcessorStoredPrefixOldestUnstored prometheus.Gauge
 
 	// prometheusSubtreeProcessorBlockMaxSizeResizes counts re-chunks of the queue because
 	// the first subtree exceeded blockmaxsize. A resize lasts for one block, so a steadily
@@ -48,6 +70,16 @@ var (
 	// non-zero value means a client's batch size is above this pod's normalized cap.
 	prometheusSubtreeProcessorOversizeBatchAdmitted prometheus.Counter
 
+	// prometheusSubtreeProcessorTxEraDropped counts transactions kept out of the template
+	// because they were validated under other consensus rules than the next block's, or
+	// descend from one that was.
+	prometheusSubtreeProcessorTxEraDropped prometheus.Counter
+
+	// prometheusSubtreeProcessorLateMinedDropped counts handed-off transactions dropped, on arrival
+	// or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any
+	// double-spend window, already mined them.
+	prometheusSubtreeProcessorLateMinedDropped prometheus.Counter
+
 	// prometheusSubtreeProcessorDiskTxMapErrors counts disk tx map storage errors
 	// that surface after an operation's commit point, where the underlying state
 	// change has already been applied and cannot be rolled back. These are logged
@@ -60,6 +92,11 @@ var (
 	// publish. Each one leaves subtree validation caching a demoted tx as
 	// non-conflicting until the cache rotates it out.
 	prometheusTxMetaDeleteDropped prometheus.Counter
+
+	// prometheusReorgDeletedTxsVanished counts txs a move-back locked and meant to save for
+	// restoration that were gone from the store by the time they were read back, with no copy in
+	// an earlier saved file. They are missing from the restoration file.
+	prometheusReorgDeletedTxsVanished prometheus.Counter
 )
 
 var (
@@ -203,12 +240,61 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusSubtreeProcessorReorgPhase = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_phase_seconds",
+			Help:      "Wall time of each phase of a fork reorg (op=reorgBlocks), reset (op=reset) or the fast path's drain after a reorg (op=reorgDrain)",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 25),
+		},
+		[]string{"op", "phase"},
+	)
+
+	prometheusSubtreeProcessorReorgTipToStart = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_tip_to_start_seconds",
+			Help:      "Time from the start of the block-announcement pass that leads to a fork reorg (a tip change or a best-tip replay) to the processor starting that reorg",
+			Buckets:   prometheus.ExponentialBuckets(0.01, 2, 19),
+		},
+	)
+
+	prometheusSubtreeProcessorReorgFastPathDeclined = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_fast_path_declined_total",
+			Help:      "Fork reorgs the in-place fast path declined before changing anything, by reason",
+		},
+		[]string{"reason"},
+	)
+
+	prometheusSubtreeProcessorReorgFastPathApplied = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_fast_path_applied_total",
+			Help:      "Fork reorgs applied in place by the fast path",
+		},
+	)
+
 	prometheusSubtreeProcessorDynamicSubtreeSize = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: "teranode",
 			Subsystem: "subtreeprocessor",
 			Name:      "dynamic_subtree_size",
 			Help:      "Dynamic subtree size in number of transactions",
+		},
+	)
+
+	prometheusSubtreeProcessorStoredPrefixOldestUnstored = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "stored_prefix_oldest_unstored_seconds",
+			Help:      "Age of the oldest chained subtree not yet in the stored set, with blockassembly_storedPrefixTemplate on",
 		},
 	)
 
@@ -285,6 +371,24 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusSubtreeProcessorLateMinedDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "late_mined_dropped_total",
+			Help:      "Number of handed-off transactions dropped, on arrival or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any double-spend window, already mined them",
+		},
+	)
+
+	prometheusSubtreeProcessorTxEraDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "tx_era_dropped_total",
+			Help:      "Number of transactions kept out of the template because they were validated under other consensus rules than the next block's, or because they descend from one that was",
+		},
+	)
+
 	prometheusSubtreeProcessorDiskTxMapErrors = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -301,6 +405,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "subtreeprocessor",
 			Name:      "txmeta_delete_dropped_total",
 			Help:      "Txmeta cache DELETEs for txs demoted to conflicting that were dropped because the txmeta producer buffer was full or stopped",
+		},
+	)
+
+	prometheusReorgDeletedTxsVanished = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_deleted_txs_vanished_total",
+			Help:      "Txs locked by a move-back that vanished before they were saved for restoration, so they are missing from the restoration file",
 		},
 	)
 }

@@ -10,7 +10,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,6 +160,73 @@ func TestLoadUnminedSorted_ParentsFirstOnTies(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{early.Hash, parent.Hash, child.Hash, grandchild.Hash}, loadedHashes(t, ba))
 }
 
+// Each tx keeps its own validated height when an equal-CreatedAt run goes parents first: the
+// parent, validated under other rules, goes and its child with it. Under strict lane input those
+// two have no lane position, and since the era filter drops them they do not fail the reload.
+func TestLoadUnminedSorted_HeightsFollowTheParentsFirstReorder(t *testing.T) {
+	initPrometheusMetrics()
+
+	for _, strict := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "strict"}[strict], func(t *testing.T) {
+			ba, _, cleanup := setupDiskSortTest(t)
+			defer cleanup()
+
+			ba.settings.BlockAssembly.UnminedTxDiskSortPaths = []string{t.TempDir()}
+			ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
+			ba.subtreeProcessor.SetTxEra(150)
+
+			parent := unminedAt(1, 5000)
+			parent.UnminedSince = 99
+			child := unminedAt(2, 5000, parent.Hash)
+			child.UnminedSince = 150
+			unrelated := unminedAt(3, 4000)
+			unrelated.UnminedSince = 150
+
+			if strict {
+				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				ba.settings.UtxoStore.SetLaneConversionFinished(true)
+				unrelated.LanePosition = lane.Pack(4, 1)
+			}
+
+			iter := &sliceUnminedIterator{batches: [][]*utxo.UnminedTransaction{{child, parent, unrelated}}}
+
+			require.NoError(t, ba.loadUnminedSorted(context.Background(), iter, map[uint32]bool{}, false))
+
+			require.Equal(t, []chainhash.Hash{unrelated.Hash}, loadedHashes(t, ba))
+		})
+	}
+}
+
+func TestLoadUnminedSorted_SamplesTheEraFilteredPool(t *testing.T) {
+	initPrometheusMetrics()
+
+	ba, _, cleanup := setupDiskSortTest(t)
+	defer cleanup()
+
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ba.settings.BlockAssembly.UnminedTxDiskSortPaths = []string{t.TempDir()}
+	ba.settings.BlockAssembly.UnminedTxSortBufferRecords = 1000
+	ba.subtreeProcessor.SetTxEra(150)
+
+	txs := make([]*utxo.UnminedTransaction, laneRestartSampleTarget+1)
+	for i := range txs {
+		txs[i] = unminedAt(i, 5000+i)
+		txs[i].UnminedSince = 99
+	}
+	txs[len(txs)-1].UnminedSince = 150
+
+	require.NoError(t, ba.loadUnminedSorted(context.Background(), &sliceUnminedIterator{batches: inBatches(txs, 1000)}, map[uint32]bool{}, false))
+	ba.stopLaneRestartDryRun()
+
+	ba.laneRestart.mu.Lock()
+	last := ba.laneRestart.last
+	ba.laneRestart.mu.Unlock()
+
+	require.NotNil(t, last)
+	require.Equal(t, uint64(1), last.todayKept)
+	require.Equal(t, uint64(1), last.sampleRate, "only kept transactions should set the sample rate")
+}
+
 func TestLoadUnminedSorted_FiltersLikeTheInMemoryPath(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -172,7 +241,9 @@ func TestLoadUnminedSorted_FiltersLikeTheInMemoryPath(t *testing.T) {
 	mined := unminedAt(2, 900)
 	mined.BlockIDs = []uint32{7}
 	onSideChain := unminedAt(3, 800)
-	onSideChain.BlockIDs = []uint32{99}
+	// A block the store holds (genesis) that is not on the best chain given below: the
+	// reload reads its height for the era filter, as the in-memory path does.
+	onSideChain.BlockIDs = []uint32{0}
 
 	iter := &sliceUnminedIterator{batches: [][]*utxo.UnminedTransaction{{keep, coinbase, mined, onSideChain}}}
 
