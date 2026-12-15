@@ -78,6 +78,8 @@ type creatingWindow struct {
 
 	list map[chainhash.Hash]uint64 // hash -> turn; lower turns are taken first
 	turn uint64
+	// freshNext rotates the first fresh record taken when a pass cannot take them all.
+	freshNext int
 
 	bandStart     uint32 // 0 until read or recorded
 	bandNext      uint32
@@ -238,7 +240,7 @@ type turnOf struct {
 	turn uint64
 }
 
-// takeListed returns what the pass heals, up to maxPerPass: the fresh records first, then listed records
+// takeListed returns what the pass heals, up to maxPerPass: fresh records in turn, then listed records
 // in turn order. While records wait on the list, the fresh ones take at most half the pass, so the list
 // keeps moving when the window finds more than the pass heals. It reads each listed record it takes by
 // key and drops it from the list when it is gone or no longer creating; a record whose read failed is
@@ -266,7 +268,15 @@ func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []cha
 	w.passes++
 	reserved := min(len(queue), (maxPerPass+int(w.passes%2))/2) //nolint:gosec // passes%2 is 0 or 1
 
-	out := slices.Clone(fresh[:min(len(fresh), maxPerPass-reserved)])
+	freshSlots := min(len(fresh), maxPerPass-reserved)
+	out := make([]chainhash.Hash, 0, freshSlots)
+	if len(fresh) > 0 {
+		from := w.freshNext % len(fresh)
+		for i := 0; i < freshSlots; i++ {
+			out = append(out, fresh[(from+i)%len(fresh)])
+		}
+		w.freshNext = (from + freshSlots) % len(fresh)
+	}
 
 	queue = queue[:min(len(queue), maxPerPass-len(out))]
 

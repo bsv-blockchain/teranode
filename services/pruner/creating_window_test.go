@@ -349,6 +349,30 @@ func TestCreatingWindowKeepsHalfThePassForListedRecords(t *testing.T) {
 	require.NotContains(t, s.creatingWin.list, listed)
 }
 
+// A full list and a stuck window prefix must not keep a later healable record out of every pass.
+func TestCreatingWindowFullListEventuallyHealsLaterRecord(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.settings.Pruner.CreatingTxSweepListLimit = 1
+	s.settings.Pruner.CreatingTxSweepMaxPerPass = 2
+
+	listed := w.file(97, 1)
+	w.getResp[listed].Tx = nil
+	s.sweepCreatingTxs(t.Context(), 100)
+	require.Contains(t, s.creatingWin.list, listed)
+
+	prefix := w.file(105, 2)
+	w.getResp[prefix].Tx = nil
+	suffix := w.file(106, 3)
+	w.getResp[suffix].Attempt = nil // It can be healed by clearing its creating state.
+
+	for height := uint32(110); height < 114 && !slices.Contains(w.finalized, suffix); height++ {
+		s.sweepCreatingTxs(t.Context(), height)
+	}
+
+	require.Contains(t, w.finalized, suffix, "the later record must reach the healing loop")
+}
+
 // Listed records are read by key in batches of at most 1,000, below Aerospike's batch limit.
 func TestCreatingWindowReadsListedRecordsInBatches(t *testing.T) {
 	w := newWindowStore(t)
