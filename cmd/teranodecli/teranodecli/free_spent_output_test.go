@@ -9,8 +9,10 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
@@ -38,8 +40,8 @@ type freeSpentOutputFixture struct {
 }
 
 // newFreeSpentOutputFixture writes P and C's spend of P:0 into store. seed makes P distinct, so
-// several fixtures can share one store.
-func newFreeSpentOutputFixture(t *testing.T, store freeSpentOutputStore, seed uint32) *freeSpentOutputFixture {
+// several fixtures can share one store. P is created at height with opts.
+func newFreeSpentOutputFixture(t *testing.T, store freeSpentOutputStore, seed uint32, height uint32, opts ...utxostore.CreateOption) *freeSpentOutputFixture {
 	t.Helper()
 
 	ctx := context.Background()
@@ -54,7 +56,7 @@ func newFreeSpentOutputFixture(t *testing.T, store freeSpentOutputStore, seed ui
 	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 8_000))
 	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{})
 
-	_, err := store.Create(ctx, parent, 0)
+	_, err := store.Create(ctx, parent, height, opts...)
 	require.NoError(t, err)
 
 	// The spend is written and C is never created: what a failed attempt leaves behind.
@@ -154,7 +156,7 @@ func TestFreeSpentOutput_SQL(t *testing.T) {
 			store, err := utxosql.New(context.Background(), ulogger.TestLogger{}, test.CreateBaseTestSettings(t), u)
 			require.NoError(t, err)
 
-			tc.run(t, newFreeSpentOutputFixture(t, store, uint32(i))) //nolint:gosec // small index
+			tc.run(t, newFreeSpentOutputFixture(t, store, uint32(i), 0)) //nolint:gosec // small index
 		})
 	}
 }
@@ -182,7 +184,28 @@ func TestFreeSpentOutput_Aerospike(t *testing.T) {
 
 	for i, tc := range freeSpentOutputCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.run(t, newFreeSpentOutputFixture(t, store, uint32(100+i))) //nolint:gosec // small index
+			tc.run(t, newFreeSpentOutputFixture(t, store, uint32(100+i), 0)) //nolint:gosec // small index
 		})
 	}
+
+	// A parent stored without its body (utxostore_skipTxBodyBelowCheckpoint, below the checkpoint)
+	// still has its output read, from the parent outputs a spend reads.
+	t.Run("frees a spend on a parent stored without its body", func(t *testing.T) {
+		tSettings := test.CreateBaseTestSettings(t)
+		params := *tSettings.ChainCfgParams
+		params.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{}}}
+		tSettings.ChainCfgParams = &params
+		tSettings.UtxoStore.SkipTxBodyBelowCheckpoint = true
+
+		bodyless, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+		require.NoError(t, err)
+
+		f := newFreeSpentOutputFixture(t, bodyless, 200, 500, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 500, BlockHeight: 500, OnLongestChain: true}), utxostore.WithCheckpointProven())
+
+		parentMeta, err := bodyless.Get(context.Background(), f.parent.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Nil(t, parentMeta.Tx, "precondition: the store holds no body for P")
+
+		freeSpentOutputCases[0].run(t, f)
+	})
 }

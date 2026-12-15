@@ -15,6 +15,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: write
+  packages: read # the CI image mirror on ghcr.io
 
 env:
   REPO: teranode
@@ -30,7 +31,7 @@ jobs:
   golangci-lint:
     name: golangci-lint
     # arm64-safe: pure Go analysis, no containers (golangci-lint ships arm64).
-    runs-on: teranode-runner-8-core-arm
+    runs-on: bsva-aws-arm64-8
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
@@ -52,6 +53,17 @@ jobs:
         with:
           build_cache: 'false'
 
+      # Both build .github/scripts/test-names.go, so they run after setup-go.
+      # The test matrix's package and shard lists are kept by hand in this file
+      # and teranode_main_tests.yaml. A package left in the unit shard's
+      # TEST_EXCLUDE but in no other shard's TEST_PKGS would run nowhere.
+      - name: Check the test shard lists agree
+        run: .github/scripts/check-test-shards.sh
+
+      # Proves the shard check and merge-coverage.sh fail on the drift they target.
+      - name: Self-test the test shard and coverage merge scripts
+        run: .github/scripts/test-ci-scripts.sh
+
       # The Block Validation gap-proof tests sit behind the bvgaps build tag, which nothing else
       # compiles; vet them so a rename in the code they exercise fails the PR.
       - name: Vet gap-proof tests (bvgaps)
@@ -72,58 +84,59 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  consensus-vectors:
-    name: consensus-vectors
-    # bitcoin-sv's script, transaction and signature hash vectors (test/consensus),
-    # which make test skips with the rest of test/. Seconds, no -race.
-    # arm64-safe: gobdk ships arm64 libraries.
-    runs-on: teranode-runner-8-core-arm
-    steps:
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
-
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-
-      # Plain go test (no -race): module cache only.
-      - name: Restore Go caches
-        uses: ./.github/actions/go-cache
-        with:
-          build_cache: 'false'
-
+      # bitcoin-sv's script, transaction and signature hash vectors (test/consensus),
+      # which make test skips with the rest of test/. ~50 s, no -race, module cache
+      # only, so they share this job's runner instead of booting their own. After
+      # the report upload, so Sonar gets the lint report whatever the vectors do;
+      # !cancelled() so a lint failure still shows the vector result on the same push.
+      # arm64-safe: gobdk ships arm64 libraries.
       - name: Run consensus vectors
+        if: ${{ !cancelled() }}
         run: make consensustest
 
   test-shard:
     name: test ${{ matrix.shard }}
-    # make test is split so its slowest package, stores/utxo/aerospike (~15 min
-    # under -race and coverage), runs beside the rest instead of setting the
-    # whole job's wall time, and so the two biggest test binaries don't share a
-    # runner's memory. The `test` job below is the required check.
-    runs-on: teranode-runner-16-core-arm
+    # make test is split across runners. The slowest packages (200-340 s each under
+    # -race and coverage) take about as long alone as beside the rest, so they are
+    # bound by the clock, not by cores, and all run together in the slow shard. That
+    # shard starts them at once instead of behind the rest of the build, and the unit
+    # shard no longer waits for them. stores/utxo/aerospike keeps its own shard for
+    # its testcontainer suite and memory. services/blockvalidation's kill-at-every-write
+    # matrices run in the blockvalidation-kill shard (TEST_RUN), and the slow shard skips
+    # them (TEST_SKIP) with the same pattern. Every path in a shard's TEST_PKGS must also be
+    # in the unit shard's TEST_EXCLUDE (and the reverse), or its tests run twice or
+    # not at all; COVERAGE_SHARDS in the `test` job lists every shard.
+    # .github/scripts/check-test-shards.sh checks both in the golangci-lint job.
+    # The `test` job below is the required check.
+    runs-on: bsva-aws-arm64-16
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: unit
-            run: make test TEST_EXCLUDE=stores/utxo/aerospike TEST_COVERPROFILE=coverage-unit.out
+            run: make test TEST_EXCLUDE="stores/utxo/aerospike services/blockvalidation model services/blockassembly/subtreeprocessor stores/utxo/utxoset services/blockassembly services/legacy/netsync services/blockchain stores/blockchain/sql util/lane" TEST_COVERPROFILE=coverage-unit.out
             profile: coverage-unit.out
           - shard: aerospike
             run: make test-pkgs TEST_PKGS=stores/utxo/aerospike TEST_COVERPROFILE=coverage-aerospike.out
             profile: coverage-aerospike.out
+          - shard: slow
+            run: make test-pkgs TEST_PKGS="services/blockvalidation model services/blockassembly/subtreeprocessor stores/utxo/utxoset services/blockassembly services/legacy/netsync services/blockchain stores/blockchain/sql" TEST_SKIP="^Test(MinedStep|QuickCommit)KilledAtEveryWrite|^TestSetMined_KillAtEveryWriteOfTheHeal|^TestQuickValidate_Kill(AtEveryWrite|InsideAWide)" TEST_COVERPROFILE=coverage-slow.out
+            profile: coverage-slow.out
+          - shard: blockvalidation-kill
+            run: make test-pkgs TEST_PKGS=services/blockvalidation TEST_RUN="^Test(MinedStep|QuickCommit)KilledAtEveryWrite|^TestSetMined_KillAtEveryWriteOfTheHeal|^TestQuickValidate_Kill(AtEveryWrite|InsideAWide)" TEST_COVERPROFILE=coverage-blockvalidation-kill.out
+            profile: coverage-blockvalidation-kill.out
+          # util/lane runs alone. Under -race and coverage it takes about 200 s, which ended
+          # the unit shard about 80 s after its other packages.
+          - shard: lane
+            run: make test-pkgs TEST_PKGS=util/lane TEST_COVERPROFILE=coverage-lane.out
+            profile: coverage-lane.out
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
-      # Only login to Docker Hub for internal PRs to avoid rate limits.
-      # Fork PRs won't have access to secrets and will skip this step.
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         with:
@@ -142,6 +155,10 @@ jobs:
         # seconds without.
         if: matrix.shard == 'unit'
         run: make test-heavy
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload coverage profile
         if: always()
@@ -175,14 +192,10 @@ jobs:
         # Every profile comes from -race (mode: atomic) with -coverpkg=./..., so a
         # block can appear in several; the coverage gate and Sonar count a block
         # covered when any copy of it is.
-        run: |
-          set -euo pipefail
-          for f in coverage-unit.out coverage-aerospike.out; do
-            [ -f "coverage-profiles/$f" ] || { echo "::error::Missing coverage profile $f"; exit 1; }
-          done
-          mode="$(head -n 1 coverage-profiles/coverage-unit.out)"
-          [ "$(head -n 1 coverage-profiles/coverage-aerospike.out)" = "$mode" ] || { echo "::error::Coverage profiles have different modes"; exit 1; }
-          { cat coverage-profiles/coverage-unit.out; tail -n +2 coverage-profiles/coverage-aerospike.out; } > coverage.out
+        # COVERAGE_SHARDS must name every test-shard matrix entry.
+        env:
+          COVERAGE_SHARDS: unit aerospike slow blockvalidation-kill lane
+        run: .github/scripts/merge-coverage.sh coverage-profiles coverage.out $COVERAGE_SHARDS
 
       - name: Upload coverage report
         if: always()
@@ -228,7 +241,7 @@ jobs:
     # Gated on the AEROSPIKE_NATIVE_OPS_IMAGE repository variable so the job
     # is inert until the fork image is published to a registry CI can reach.
     if: vars.AEROSPIKE_NATIVE_OPS_IMAGE != ''
-    runs-on: teranode-runner-8-core-arm
+    runs-on: bsva-aws-arm64-8
     permissions:
       contents: read
       packages: read

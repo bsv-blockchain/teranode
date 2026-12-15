@@ -18,7 +18,7 @@ func budgetPeer(t *testing.T, interval time.Duration, catchingUp bool, peersDown
 	params := *tSettings.ChainCfgParams
 	params.TargetTimePerBlock = interval
 
-	p := &Peer{settings: tSettings, logger: ulogger.TestLogger{}}
+	p := &Peer{settings: newPeerSettings(tSettings), logger: ulogger.TestLogger{}}
 	p.cfg = Config{
 		ChainParams:             &params,
 		CatchingUp:              func() bool { return catchingUp },
@@ -124,7 +124,7 @@ func TestBlockDownloadBudgetUnwiredIsSafe(t *testing.T) {
 	params := *tSettings.ChainCfgParams
 	params.TargetTimePerBlock = 10 * time.Minute
 
-	p := &Peer{settings: tSettings, logger: ulogger.TestLogger{}}
+	p := &Peer{settings: newPeerSettings(tSettings), logger: ulogger.TestLogger{}}
 	p.cfg = Config{ChainParams: &params}
 
 	require.Equal(t, MaxBlockDownloadTime, p.blockDownloadBudget())

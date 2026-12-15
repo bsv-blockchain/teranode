@@ -551,6 +551,10 @@ func TestHTTPStore_GetMissIsNotFound(t *testing.T) {
 
 			return err
 		},
+		// A miss on an extension is a file already gone, which the caller passes over.
+		"SetDAH": func(s *HTTPStore) error {
+			return s.SetDAH(context.Background(), key, fileformat.FileTypeTx, 10, options.WithExtendOnly())
+		},
 	}
 
 	for name, tc := range map[string]struct {

@@ -9,6 +9,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/ulogger"
 )
 
 // recentMinedSet is the transaction set of a block that block assembly moved forward onto. It is
@@ -39,6 +41,9 @@ type recentMinedSet struct {
 	seq uint64
 	// expires is when the set is dropped.
 	expires time.Time
+	// pendingThrough is set when the last batch queued before a reorg has been
+	// checked. Keeping a separate flag avoids retaining the queue's linked chain.
+	pendingThrough *atomic.Bool
 }
 
 // recentMinedSets holds the kept sets. Readers load the slice without a lock; writers replace
@@ -72,8 +77,14 @@ func (r *recentMinedSets) storeLocked(sets []recentMinedSet) {
 // sets of the blocks it moved in the last retention plus the newest. A nil or empty set, or a
 // retention of 0, keeps nothing, but still drops the expired sets: a catch-up of empty blocks
 // must not hold an earlier block's set past its retention.
+//
+// The retention is blockassembly_minedTxSetRetention plus the double-spend window. The block's
+// drain leaves a batch younger than the window queued, and the dequeue loop places it when the
+// window has passed, so the set must outlive the window or a tx the block mined goes back into
+// block assembly. A fast-path reorg's winners' set is also kept until the batches queued at the
+// reorg have been checked (protectQueuedReorgWinners), so a slow drain keeps it longer.
 func (stp *SubtreeProcessor) keepMinedSet(block *model.Block, txs *SortedHashSet) {
-	retention := stp.settings.BlockAssembly.MinedTxSetRetention
+	retention := stp.minedSetRetention()
 	if retention <= 0 || block == nil || txs == nil || txs.Length() == 0 {
 		stp.pruneMinedSets()
 		return
@@ -101,8 +112,56 @@ func (stp *SubtreeProcessor) keepMinedSet(block *model.Block, txs *SortedHashSet
 	r.storeLocked(append(sets, entry))
 }
 
+// minedSetRetention is how long keepMinedSet keeps a block's set: blockassembly_minedTxSetRetention
+// plus the double-spend window. A retention of 0 keeps nothing even with a window: the window
+// alone leaves no margin, since a batch stamped as the block moves is let out as the set expires.
+func (stp *SubtreeProcessor) minedSetRetention() time.Duration {
+	retention := stp.settings.BlockAssembly.MinedTxSetRetention
+	if retention <= 0 {
+		return 0
+	}
+
+	return retention + max(stp.settings.BlockAssembly.DoubleSpendWindow, 0)
+}
+
+// warnMinedSetRetentionOff warns when blockassembly_minedTxSetRetention is 0 or less while the
+// double-spend window is above 0: no set is kept, so a transaction a block mined that the window
+// held back in the queue can go back into block assembly when the window lets it out.
+func warnMinedSetRetentionOff(logger ulogger.Logger, tSettings *settings.Settings) {
+	if tSettings.BlockAssembly.MinedTxSetRetention > 0 || tSettings.BlockAssembly.DoubleSpendWindow <= 0 {
+		return
+	}
+
+	logger.Warnf("BlockAssembly.MinedTxSetRetention=%s keeps no mined transaction set while DoubleSpendWindow=%s; a transaction a block mined, held back by the window, can re-enter block assembly", tSettings.BlockAssembly.MinedTxSetRetention, tSettings.BlockAssembly.DoubleSpendWindow)
+}
+
 func (s *recentMinedSet) expired(now time.Time) bool {
-	return !now.Before(s.expires)
+	return !now.Before(s.expires) && (s.pendingThrough == nil || s.pendingThrough.Load())
+}
+
+// protectQueuedReorgWinners keeps the winners' set until every batch already queued
+// when the reorg committed has been checked against it. Later arrivals are checked
+// at hand-off against the kept set.
+func (stp *SubtreeProcessor) protectQueuedReorgWinners(txs *SortedHashSet) {
+	last := stp.queue.tail.Load()
+	if last == nil || last == stp.queue.head {
+		return
+	}
+	r := &stp.recentMined
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sets := append([]recentMinedSet(nil), r.load()...)
+	for i := range sets {
+		if sets[i].txs == txs {
+			if last.minedChecked == nil {
+				last.minedChecked = &atomic.Bool{}
+			}
+			sets[i].pendingThrough = last.minedChecked
+			r.storeLocked(sets)
+			return
+		}
+	}
 }
 
 // forgetMinedSets drops the sets of blocks that are moved back: their transactions are no longer
@@ -196,6 +255,14 @@ func (stp *SubtreeProcessor) keptMinedSetCount() int {
 // A set past its retention but not yet pruned still filters, which only keeps out a transaction
 // that block mined. With no set kept it returns at once.
 func (stp *SubtreeProcessor) filterRecentlyMined(batches []*TxBatch, skip *SortedHashSet) {
+	defer func() {
+		for _, batch := range batches {
+			if batch.minedChecked != nil {
+				batch.minedChecked.Store(true)
+			}
+		}
+	}()
+
 	mined, offsets := stp.lookupRecentlyMined(batches, skip)
 	if mined == nil {
 		return

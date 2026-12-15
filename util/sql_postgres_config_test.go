@@ -29,6 +29,7 @@ func TestPostgresConnConfig_ValuesSurviveParsing(t *testing.T) {
 		database string
 		host     string
 		port     uint16
+		lockWait string
 	}{
 		{
 			name:     "user without password",
@@ -56,6 +57,16 @@ func TestPostgresConnConfig_ValuesSurviveParsing(t *testing.T) {
 			database: "my_database",
 			host:     "db.example",
 			port:     6543,
+		},
+		{
+			name:     "lock_timeout",
+			url:      "postgres://someuser:secret@db.example:6543/my_database?lock_timeout=10s",
+			user:     "someuser",
+			password: "secret",
+			database: "my_database",
+			host:     "db.example",
+			port:     6543,
+			lockWait: "10s",
 		},
 		{
 			name:     "password with space, quote, backslash and equals",
@@ -90,6 +101,7 @@ func TestPostgresConnConfig_ValuesSurviveParsing(t *testing.T) {
 			require.Equal(t, tt.database, cfg.Database)
 			require.Equal(t, tt.host, cfg.Host)
 			require.Equal(t, tt.port, cfg.Port)
+			require.Equal(t, tt.lockWait, cfg.RuntimeParams["lock_timeout"])
 		})
 	}
 }
@@ -124,7 +136,7 @@ func TestInitPostgresDB_URLWithoutPasswordUsesNamedDatabase(t *testing.T) {
 	port, err := pgContainer.MappedPort(ctx, "5432/tcp")
 	require.NoError(t, err)
 
-	storeURL, err := url.Parse("postgres://postgres@" + host + ":" + port.Port() + "/my_database")
+	storeURL, err := url.Parse("postgres://postgres@" + host + ":" + port.Port() + "/my_database?lock_timeout=10s")
 	require.NoError(t, err)
 
 	db, err := InitPostgresDB(ulogger.TestLogger{}, storeURL, &settings.Settings{}, nil)
@@ -134,4 +146,8 @@ func TestInitPostgresDB_URLWithoutPasswordUsesNamedDatabase(t *testing.T) {
 	var current string
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT current_database()").Scan(&current))
 	require.Equal(t, "my_database", current)
+
+	var lockTimeout string
+	require.NoError(t, db.QueryRowContext(ctx, "SHOW lock_timeout").Scan(&lockTimeout))
+	require.Equal(t, "10s", lockTimeout, "a lock_timeout in the URL is set on the session")
 }

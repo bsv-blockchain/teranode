@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/legacy"
 	"github.com/bsv-blockchain/teranode/services/legacy/peer"
 	"github.com/bsv-blockchain/teranode/services/p2p"
+	"github.com/bsv-blockchain/teranode/services/probe"
 	"github.com/bsv-blockchain/teranode/services/propagation"
 	"github.com/bsv-blockchain/teranode/services/pruner"
 	"github.com/bsv-blockchain/teranode/services/rpc"
@@ -60,6 +61,9 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	// Check all the command line arguments to determine which services to start
 	help := d.shouldStart(serviceHelp, args)
 	startBlockchain := d.shouldStart(serviceBlockchainFormal, args)
+
+	// Before any service opens the UTXO store, whose lane lease source depends on it.
+	d.daemonStores.blockchainInProcess = startBlockchain
 	startBlockAssembly := d.shouldStart(serviceBlockAssemblyFormal, args)
 	startSubtreeValidation := d.shouldStart(serviceSubtreeValidationFormal, args)
 	startBlockValidation := d.shouldStart(serviceBlockValidationFormal, args)
@@ -73,6 +77,14 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	startRPC := d.shouldStart(serviceRPCFormal, args)
 	startAlert := d.shouldStart(serviceAlertFormal, args)
 	startPruner := d.shouldStart(servicePrunerFormal, args)
+	startProbe := d.shouldStart(serviceProbeFormal, args)
+
+	// Only a process that creates records takes a lane lease when it opens the UTXO store.
+	d.daemonStores.skipLaneLease = !laneLeaseWanted(args, appSettings.Validator.UseLocalValidator)
+
+	// Only a process that reads lane input decides at start whether it is strict, so asset, alert,
+	// the block persister and the pruner do not wait on the blockchain service to open the store.
+	d.daemonStores.skipLaneStrict = !laneStrictWanted(args, appSettings.Validator.UseLocalValidator)
 
 	// Create the application count based on the services that are going to be started
 	d.appCount += len(d.externalServices)
@@ -84,6 +96,16 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	if help || d.appCount == 0 {
 		printUsage()
 		return nil
+	}
+
+	// Check alert config before any starter can wait for blockchain: a separate blockchain
+	// process waits on alertHealthPath, which answers 200 only after this passes.
+	if startAlert {
+		if err := alert.CheckConfig(ctx, createLogger(serviceAlert), appSettings); err != nil {
+			return err
+		}
+
+		d.alertConfigChecked.Store(true)
 	}
 
 	// start the profiler if enabled
@@ -109,7 +131,7 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 
 	// Create a slice of service starters
 	starters := []serviceStarter{
-		{startBlockchain, func() error { return d.startBlockchainService(ctx, appSettings, args, createLogger) }},
+		{startBlockchain, func() error { return d.startBlockchainService(ctx, appSettings, args, startAlert, createLogger) }},
 		{startP2P, func() error { return d.startP2PService(ctx, appSettings, createLogger) }},
 		{startAsset, func() error { return d.startAssetService(ctx, appSettings, createLogger) }},
 		{startRPC, func() error { return d.startRPCService(ctx, appSettings, createLogger) }},
@@ -123,13 +145,13 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		{startPropagation, func() error { return d.startPropagationService(ctx, appSettings, createLogger) }},
 		{startLegacy, func() error { return d.startLegacyService(ctx, appSettings, createLogger) }},
 		{startPruner, func() error { return d.startPrunerService(ctx, appSettings, createLogger) }},
+		{startProbe, func() error { return d.startProbeService(ctx, appSettings, createLogger, startBlockPersister) }},
 	}
 
 	// At utxostore_laneMigration shadow, a process running a service that checks whether a parent
-	// is mined keeps an index of the lane map and answers those checks from it too
-	// (util/lanereader).
-	if needsLaneReader(startSubtreeValidation, startBlockValidation, startValidator,
-		startPropagation || startLegacy || startRPC, appSettings.Validator.UseLocalValidator) {
+	// is mined, block assembly, or the pruner, which judges each delete by the lane rule, keeps an
+	// index of the lane map and answers those checks from it too (util/lanereader).
+	if laneReaderWanted(args, appSettings.Validator.UseLocalValidator) {
 		d.startLaneReader(ctx, appSettings, createLogger)
 	}
 
@@ -276,8 +298,13 @@ func newProfilerMux(logger ulogger.Logger, appSettings *settings.Settings, prome
 }
 
 // startBlockchainService initializes and starts the Blockchain service.
+// alertInProcess reports whether this process also runs the alert service; without it the
+// blockchain service starts only once the alert system answers on alert_healthAddress.
 func (d *Daemon) startBlockchainService(ctx context.Context, appSettings *settings.Settings,
-	args []string, createLogger func(string) ulogger.Logger) error {
+	args []string, alertInProcess bool, createLogger func(string) ulogger.Logger) error {
+	if err := checkAlertSystem(ctx, createLogger(loggerBlockchain), appSettings, alertInProcess); err != nil {
+		return err
+	}
 
 	blockchainStore, err := d.daemonStores.GetBlockchainStore(ctx, createLogger(loggerBlockchainSQL), appSettings)
 	if err != nil {
@@ -771,6 +798,16 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		return err
 	}
 
+	// The peer registry gives the heights connected peers report, so block assembly stops
+	// announcing subtrees while it is far behind them.
+	peerRegistryClient, err := d.daemonStores.GetPeerRegistryClient(ctx, createLogger(loggerBlockchainClient), appSettings, serviceBlockAssembly)
+	if err != nil {
+		// Non-fatal: without the registry subtrees are announced however far behind the node is.
+		createLogger(serviceBlockAssembly).Warnf("[BlockAssembly] peer registry client unavailable, subtree announcements will not stop while the node lags its peers: %v", err)
+
+		peerRegistryClient = nil
+	}
+
 	// Add the BlockAssembly service to the ServiceManager
 	return d.ServiceManager.AddService(serviceBlockAssemblyFormal, blockassembly.New(
 		createLogger(serviceBlockAssembly),
@@ -780,16 +817,60 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		subtreeStore,
 		blockchainClient,
 		blockassembly.WithTxMetaProducer(txMetaProducer),
+		blockassembly.WithPeerRegistry(peerRegistryClient),
 	))
 }
 
 // needsLaneReader reports whether a process keeps a lane index: one running subtree validation,
-// block validation or the validator, which check parents themselves, or a service that sends its
+// block validation or the validator, which check parents themselves, block assembly, whose restart
+// dry run judges records against it (services/blockassembly/lane_restart.go), a service that sends its
 // transactions to a validator (propagation, legacy, RPC) when that validator runs in-process
-// (useLocalValidator). With a remote validator, such a service's parent checks are made, and
-// counted, in the validator's process, so its own index would answer nothing.
-func needsLaneReader(subtreeValidation, blockValidation, validator, validatorClient, localValidator bool) bool {
-	return subtreeValidation || blockValidation || validator || (validatorClient && localValidator)
+// (useLocalValidator), or the pruner, which judges its deletes by the lane rule. With a remote
+// validator, such a service's parent checks are made, and counted, in the validator's process, so its
+// own index would answer nothing.
+func needsLaneReader(subtreeValidation, blockValidation, validator, blockAssembly, validatorClient, localValidator, pruner bool) bool {
+	return subtreeValidation || blockValidation || validator || blockAssembly || (validatorClient && localValidator) || pruner
+}
+
+// laneReaderWanted is needsLaneReader for the services args and the config switch on, as Start
+// reads them.
+func laneReaderWanted(args []string, localValidator bool) bool {
+	return needsLaneReader(
+		serviceEnabled(serviceSubtreeValidationFormal, args),
+		serviceEnabled(serviceBlockValidationFormal, args),
+		serviceEnabled(serviceValidatorFormal, args),
+		serviceEnabled(serviceBlockAssemblyFormal, args),
+		serviceEnabled(servicePropagationFormal, args) || serviceEnabled(serviceLegacyFormal, args) || serviceEnabled(serviceRPCFormal, args),
+		localValidator,
+		serviceEnabled(servicePrunerFormal, args),
+	)
+}
+
+// createsRecords reports whether a process creates transaction records, and so takes its lane lease
+// and first grant at start: one running the validator, block validation, subtree validation or block
+// assembly, or a service that sends its transactions to a validator running in-process (propagation,
+// legacy, RPC). Any other process, such as asset or the pruner, takes no lease.
+func createsRecords(validator, blockValidation, subtreeValidation, blockAssembly, validatorClient, localValidator bool) bool {
+	return validator || blockValidation || subtreeValidation || blockAssembly || (validatorClient && localValidator)
+}
+
+// laneLeaseWanted is createsRecords for the services args and the config switch on, as Start reads
+// them.
+func laneLeaseWanted(args []string, localValidator bool) bool {
+	return createsRecords(
+		serviceEnabled(serviceValidatorFormal, args),
+		serviceEnabled(serviceBlockValidationFormal, args),
+		serviceEnabled(serviceSubtreeValidationFormal, args),
+		serviceEnabled(serviceBlockAssemblyFormal, args),
+		serviceEnabled(servicePropagationFormal, args) || serviceEnabled(serviceLegacyFormal, args) || serviceEnabled(serviceRPCFormal, args),
+		localValidator,
+	)
+}
+
+// laneStrictWanted is whether the process reads lane input: it creates records, or it runs legacy,
+// whose txmeta consumer reads lane input with or without a local validator.
+func laneStrictWanted(args []string, localValidator bool) bool {
+	return laneLeaseWanted(args, localValidator) || serviceEnabled(serviceLegacyFormal, args)
 }
 
 // laneReaderConnectRetry is how long the lane index waits before connecting to the blockchain
@@ -1305,6 +1386,34 @@ func (d *Daemon) startPrunerService(ctx context.Context, appSettings *settings.S
 		blockchainClient,
 		blockAssemblyClient,
 	))
+}
+
+func (d *Daemon) startProbeService(ctx context.Context, appSettings *settings.Settings,
+	createLogger func(string) ulogger.Logger, blockPersisterRuns bool) error {
+	blockchainClient, err := d.daemonStores.GetBlockchainClient(
+		ctx, createLogger(loggerBlockchainClient), appSettings, serviceProbe,
+	)
+	if err != nil {
+		return err
+	}
+
+	p2pClient, err := d.daemonStores.GetP2PClient(ctx, createLogger(loggerP2P), appSettings)
+	if err != nil {
+		return err
+	}
+
+	probeServer := probe.New(
+		createLogger(loggerProbe),
+		appSettings,
+		blockchainClient,
+		p2pClient,
+	)
+
+	if !blockPersisterRuns {
+		probeServer.WithoutBlockPersister()
+	}
+
+	return d.ServiceManager.AddService(serviceProbeFormal, probeServer)
 }
 
 // createBanList creates, initializes, and starts periodic reload for a ban list.

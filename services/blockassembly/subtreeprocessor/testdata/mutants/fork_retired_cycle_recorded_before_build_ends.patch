@@ -1,0 +1,18 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -161,12 +161,8 @@
+ 		// forkReserved charges a build until its reservation ends, and this set's count from then until
+ 		// done closes; its sample cycle is recorded only after done, so a GC during the build does not
+ 		// release the set the build finishes after that GC
+-		select {
+-		case <-retired.charge.done:
+-			if !retired.recorded {
+-				retired.gcCycle, retired.recorded = reorgGCCycles(), true
+-			}
+-		default:
++		if !retired.recorded { // mutant: the cycle is recorded while the build may still run
++			retired.gcCycle, retired.recorded = reorgGCCycles(), true
+ 		}
+ 		if !retired.recorded || gcCycle <= retired.gcCycle {
+ 			charged += retired.charge.txCount*fastPathSetBytesPerHash + retired.charge.maskBytes + retired.lostBytes

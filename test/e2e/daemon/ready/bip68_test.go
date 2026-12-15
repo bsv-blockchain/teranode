@@ -86,6 +86,7 @@ func setupBIP68Test(t *testing.T, csvHeight uint32, initialHeight int) (*daemon.
 				s.ChainCfgParams.GenesisActivationHeight = bip68GenesisHeight
 				s.ChainCfgParams.ChronicleActivationHeight = bip68ChronicleHeight
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.P2P.StaticPeers = []string{}
 			},
 		),

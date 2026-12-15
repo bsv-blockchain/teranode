@@ -351,6 +351,10 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 							continue
 						}
 
+						if err = u.strictStorePosition(&data.Hash, data.Data.LanePosition); err != nil {
+							return err
+						}
+
 						txMetaSlice[data.Idx] = metaSliceItem{
 							fee:          data.Data.Fee,
 							sizeInBytes:  data.Data.SizeInBytes,
@@ -446,6 +450,10 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 							// Auto-recovery: only use txMeta if it's not in the "creating" state
 							// If Creating is true, treat as missing to trigger re-processing
 							if !txMeta.Creating {
+								if err = u.strictStorePosition(&txHash, txMeta.LanePosition); err != nil {
+									return err
+								}
+
 								txMetaSlice[i+j] = metaSliceItem{
 									fee:          txMeta.Fee,
 									sizeInBytes:  txMeta.SizeInBytes,

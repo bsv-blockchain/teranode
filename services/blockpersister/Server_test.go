@@ -829,6 +829,40 @@ func (m *MockBlockchainClient) ReleaseLaneLease(ctx context.Context, r lane.Rele
 func (m *MockBlockchainClient) LaneMapRows(context.Context, uint32) ([]lane.MapRow, error) {
 	return nil, nil
 }
+func (m *MockBlockchainClient) InsertLaneMapRows(context.Context, *chainhash.Hash, []lane.MapRow) error {
+	return nil
+}
+func (m *MockBlockchainClient) LaneConversionFinished(context.Context) (bool, error) {
+	return false, nil
+}
+
+func (m *MockBlockchainClient) LaneCap(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	return false, nil
+}
+func (m *MockBlockchainClient) InsertLaneFloors(context.Context, *chainhash.Hash, uint64, []lane.Floor) error {
+	return nil
+}
+func (m *MockBlockchainClient) LaneLateRows(context.Context) (uint64, error) {
+	return 0, nil
+}
+func (m *MockBlockchainClient) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) LaneMapRowsEndingAboveFloors(context.Context, []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
 func (m *MockBlockchainClient) IsFullyReady(ctx context.Context) (bool, error) { return true, nil }
 func (m *MockBlockchainClient) Run(ctx context.Context, source string) error   { return nil }
 func (m *MockBlockchainClient) CatchUpBlocks(ctx context.Context) error        { return nil }
@@ -873,6 +907,10 @@ func (m *MockBlockchainClient) ScheduleBlobDeletion(ctx context.Context, blobKey
 }
 
 func (m *MockBlockchainClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+	return false, nil
+}
+
+func (m *MockBlockchainClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
 	return false, nil
 }
 
@@ -992,6 +1030,13 @@ func (m *MockUTXOStore) Close(context.Context) error { return nil }
 
 // Required interface methods for utxo.Store
 func (m *MockUTXOStore) SupportsOutpointOnlySpend() bool { return false }
+func (m *MockUTXOStore) SupportsCreateFirst() bool       { return false }
+func (m *MockUTXOStore) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return nil
+}
+func (m *MockUTXOStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
 
 func (m *MockUTXOStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
 	return nil, nil
@@ -1001,6 +1046,33 @@ func (m *MockUTXOStore) Get(ctx context.Context, hash *chainhash.Hash, fields ..
 }
 func (m *MockUTXOStore) Delete(ctx context.Context, hash *chainhash.Hash) error         { return nil }
 func (m *MockUTXOStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error { return nil }
+func (m *MockUTXOStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+func (m *MockUTXOStore) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+func (m *MockUTXOStore) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+func (m *MockUTXOStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	return false, nil
+}
+func (m *MockUTXOStore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+func (m *MockUTXOStore) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (m *MockUTXOStore) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	return nil
+}
+
+func (m *MockUTXOStore) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
 func (m *MockUTXOStore) GetSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendResponse, error) {
 	return nil, nil
 }

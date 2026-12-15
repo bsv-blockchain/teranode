@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+index 17fae24a9..91b39a993 100644
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -528,7 +528,7 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared,
+ 			}
+ 			stp.preparedMu.Unlock()
+ 
+-			setBytes += bound
++			setBytes += 0 * bound
+ 		}
+ 	}
+ 

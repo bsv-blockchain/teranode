@@ -2,6 +2,8 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,8 +12,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -21,10 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSpendDAHParity covers the spend path (Lua and expressions) for a record that already
-// carries a deleteAtHeight when the spend makes it fully spent. Lua's setDeleteAtHeight raises
-// but never lowers an existing DAH, and clears a stale DAH when the record is not eligible.
+// TestSpendDAHParity covers the spend path (Lua and expressions) when the spend makes a record fully
+// spent: an existing DAH is raised, never lowered, and a stale one cleared when the record is not
+// eligible. At lanes an unmined record is eligible too, since the mined write is to stop there.
 func TestSpendDAHParity(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -35,7 +42,9 @@ func TestSpendDAHParity(t *testing.T) {
 		// noBlockIDs deletes the blockIDs bin outright (Lua: nil, i.e. no blocks, so not eligible)
 		noBlockIDs bool
 		dah        *int
-		wantDAH    func(retention int) *int
+		// step is the lane migration step the spend runs at, off when empty.
+		step    settings.LaneMigration
+		wantDAH func(retention int) *int
 	}
 
 	cases := []spendCase{
@@ -47,6 +56,12 @@ func TestSpendDAHParity(t *testing.T) {
 			wantDAH: func(int) *int { return nil }},
 		{name: "unmined, fully spent, stale DAH -> cleared", mined: false, dah: dahParityInt(5),
 			wantDAH: func(int) *int { return nil }},
+		{name: "unmined, fully spent at shadow -> none", step: settings.LaneMigrationShadow,
+			wantDAH: func(int) *int { return nil }},
+		{name: "unmined, fully spent at lanes -> spend height + retention", step: settings.LaneMigrationLanes,
+			wantDAH: func(r int) *int { return dahParityInt(dahParitySpendHeight + r) }},
+		{name: "unmined, fully spent at lanes, stale DAH -> raised", step: settings.LaneMigrationLanes, dah: dahParityInt(5),
+			wantDAH: func(r int) *int { return dahParityInt(dahParitySpendHeight + r) }},
 	}
 
 	for _, useExpressions := range []bool{false, true} {
@@ -61,16 +76,15 @@ func TestSpendDAHParity(t *testing.T) {
 			tSettings.Aerospike.EnableSpendFilterExpressions = useExpressions
 			tSettings.UtxoStore.UtxoBatchSize = 1 // required for the expression spend path
 
-			retention := int(tSettings.GetUtxoStoreBlockHeightRetention())
+			retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
 			require.Greater(t, retention, 0)
 
 			client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
 			defer cleanup()
-			cleanDB(t, client)
 
 			for i, c := range cases {
 				t.Run(c.name, func(t *testing.T) {
-					parent := bt.NewTx()
+					parent := uniqueTx(bt.NewTx())
 					require.NoError(t, parent.From(
 						"1111111111111111111111111111111111111111111111111111111111111111", uint32(i), //nolint:gosec
 						"76a914000000000000000000000000000000000000000088ac", 100000))
@@ -100,6 +114,8 @@ func TestSpendDAHParity(t *testing.T) {
 
 					require.NoError(t, client.PutBins(nil, key, dahParityDedupeBins(bins)...))
 
+					atLaneStep(t, tSettings, c.step)
+
 					child := bt.NewTx()
 					require.NoError(t, child.From(parentHash.String(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
 					require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
@@ -120,6 +136,10 @@ func TestSpendDAHParity(t *testing.T) {
 // an eligible record keeps a higher existing DAH (never lowered), an ineligible one has a stale
 // DAH cleared.
 func TestExpiredPreservationDAHParity(t *testing.T) {
+	t.Parallel()
+
+	fx := newTxFixtures(t)
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -128,19 +148,21 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	defer cleanup()
 
 	const currentHeight = uint32(200)
 
-	txKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash().CloneBytes())
+	txKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), fx.tx.TxIDChainHash().CloneBytes())
 	require.NoError(t, err)
 
-	run := func(t *testing.T, eligible bool, dah *int, want *int) {
+	// unminedSpent writes a fully spent record that no block mined, which only lanes stamps.
+	run := func(t *testing.T, eligible bool, dah *int, want *int, unminedSpent ...settings.LaneMigration) {
 		cleanDB(t, client)
 
-		_, err := store.Create(ctx, tx, 0)
+		_, err := store.Create(ctx, fx.tx, 0)
 		require.NoError(t, err)
 
 		wp := util.GetAerospikeWritePolicy(tSettings, 0)
@@ -157,6 +179,11 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 				aerospike.NewBin(fields.BlockIDs.String(), []int{7}),
 				aerospike.NewBin(fields.UnminedSince.String(), nil),
 			)
+		}
+
+		for _, step := range unminedSpent {
+			bins = append(bins, aerospike.NewBin(fields.SpentUtxos.String(), 5), aerospike.NewBin(fields.RecordUtxos.String(), 5))
+			atLaneStep(t, tSettings, step)
 		}
 
 		require.NoError(t, client.PutBins(wp, txKey, bins...))
@@ -183,11 +210,34 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 	t.Run("synthetic: eligible, existing higher DAH -> kept", func(t *testing.T) { run(t, true, dahParityInt(dahParityHighDAH), dahParityInt(dahParityHighDAH)) })
 	t.Run("synthetic: eligible, existing lower DAH -> bumped", func(t *testing.T) { run(t, true, dahParityInt(5), dahParityInt(int(currentHeight)+100)) })
 	t.Run("synthetic: ineligible, stale DAH -> cleared", func(t *testing.T) { run(t, false, dahParityInt(5), nil) })
+	t.Run("unmined, fully spent at shadow -> stays absent", func(t *testing.T) {
+		run(t, false, nil, nil, settings.LaneMigrationShadow)
+	})
+	t.Run("unmined, fully spent at lanes -> set", func(t *testing.T) {
+		run(t, false, nil, dahParityInt(int(currentHeight)+100), settings.LaneMigrationLanes)
+	})
+}
+
+// atLaneStep runs the rest of the test at the lane migration step, off when empty, and restores
+// the settings' step when it ends.
+func atLaneStep(t *testing.T, tSettings *settings.Settings, step settings.LaneMigration) {
+	t.Helper()
+
+	if step == "" {
+		step = settings.LaneMigrationOff
+	}
+
+	before := tSettings.UtxoStore.LaneMigration
+	tSettings.UtxoStore.LaneMigration = step
+
+	t.Cleanup(func() { tSettings.UtxoStore.LaneMigration = before })
 }
 
 // TestExpiredPreservationChildDAH covers the pagination-record follow-up of the expiry path for
 // an external master: a stamped master stamps its child, a cleared master clears its child.
 func TestExpiredPreservationChildDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -196,9 +246,10 @@ func TestExpiredPreservationChildDAH(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 	tSettings.UtxoStore.UtxoBatchSize = 4
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	defer cleanup()
 
 	const currentHeight = uint32(200)
@@ -264,6 +315,8 @@ func TestExpiredPreservationChildDAH(t *testing.T) {
 // expressions) for an external master: a master that gets a DAH sets its child, a master whose
 // stale DAH is cleared clears its child.
 func TestSpendChildDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -280,15 +333,14 @@ func TestSpendChildDAH(t *testing.T) {
 			tSettings.Aerospike.EnableSpendFilterExpressions = useExpressions
 			tSettings.UtxoStore.UtxoBatchSize = 1 // master holds output 0, child record holds output 1
 
-			retention := int(tSettings.GetUtxoStoreBlockHeightRetention())
+			retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
 
 			client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
 			defer cleanup()
 
 			run := func(t *testing.T, idx int, mined bool, dah *int, wantMaster, wantChild *int) {
-				cleanDB(t, client)
 
-				parent := bt.NewTx()
+				parent := uniqueTx(bt.NewTx())
 				require.NoError(t, parent.From(
 					"1111111111111111111111111111111111111111111111111111111111111111", uint32(idx), //nolint:gosec
 					"76a914000000000000000000000000000000000000000088ac", 100000))
@@ -344,7 +396,92 @@ func TestSpendChildDAH(t *testing.T) {
 			t.Run("unmined, fully spent, stale DAH -> master cleared, child cleared", func(t *testing.T) {
 				run(t, 1, false, dahParityInt(5), nil, nil)
 			})
+			t.Run("unmined, fully spent at lanes -> master set, child set", func(t *testing.T) {
+				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+				run(t, 2, false, nil, dahParityInt(dahParitySpendHeight+retention), dahParityInt(dahParitySpendHeight+retention))
+			})
 		})
+	}
+}
+
+// TestLanesDAHOtherWriters covers the other writers that re-judge a record's delete height, a
+// setConflicting(false) and an unspend by another spender, on a fully spent record no block mined:
+// they clear its delete height at off, and keep it at lanes, where the last spend set it.
+func TestLanesDAHOtherWriters(t *testing.T) {
+	t.Parallel()
+
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
+
+	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	defer cleanup()
+
+	require.NoError(t, store.SetBlockHeight(dahParitySpendHeight))
+
+	writers := map[string]func(t *testing.T, parent *bt.Tx){
+		"setConflicting false": func(t *testing.T, parent *bt.Tx) {
+			_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, false)
+			require.NoError(t, err)
+		},
+		"unspend by another spender": func(t *testing.T, parent *bt.Tx) {
+			utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+			require.NoError(t, err)
+
+			other := chainhash.HashH([]byte("another spender"))
+			require.NoError(t, store.Unspend(ctx, []*utxo.Spend{{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash,
+				SpendingData: spendpkg.NewSpendingData(&other, 0)}}))
+		},
+	}
+
+	idx := 0
+
+	for name, write := range writers {
+		for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+			idx++
+
+			t.Run(fmt.Sprintf("%s at %s", name, step), func(t *testing.T) {
+				parent := uniqueTx(bt.NewTx())
+				require.NoError(t, parent.From(
+					"1111111111111111111111111111111111111111111111111111111111111111", uint32(idx), //nolint:gosec
+					"76a914000000000000000000000000000000000000000088ac", 100000))
+				parent.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x6a})
+				require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+
+				_, err := store.Create(ctx, parent, dahParitySpendHeight)
+				require.NoError(t, err)
+
+				atLaneStep(t, tSettings, step)
+
+				child := bt.NewTx()
+				require.NoError(t, child.From(parent.TxIDChainHash().String(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+				require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+				_, err = store.Spend(ctx, child, dahParitySpendHeight)
+				require.NoError(t, err)
+
+				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash()[:])
+				require.NoError(t, err)
+
+				// A stale height at off, so the writer has one to clear.
+				require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.DeleteAtHeight.String(), 5)))
+
+				write(t, parent)
+
+				var want *int
+				if step == settings.LaneMigrationLanes {
+					want = dahParityInt(dahParitySpendHeight + retention)
+				}
+
+				rec, err := client.Get(nil, key)
+				require.NoError(t, err)
+				require.Equal(t, dahParityShow(want), dahParityShow(dahParityBinInt(rec, fields.DeleteAtHeight)))
+			})
+		}
 	}
 }
 
@@ -367,9 +504,11 @@ func newExpiredFailureHarness(t *testing.T) *expiredFailureHarness {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 	tSettings.UtxoStore.UtxoBatchSize = 4
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	// Its run calls ProcessExpiredPreservations, which sweeps the whole set.
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	t.Cleanup(cleanup)
 
 	return &expiredFailureHarness{client: client, store: store, ctx: ctx}
@@ -488,6 +627,8 @@ func (h *expiredFailureHarness) bins(t *testing.T) (master, child aerospike.BinM
 // pruner can delete. The path must retry the unset once, and if it still fails restore the
 // master (preserveUntil and DAH) so the next run redoes the whole transition.
 func TestExpiredPreservationChildUnsetFailure(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -575,6 +716,8 @@ func restoreFailedMetric(t *testing.T) float64 {
 // another writer changes the master. The restore must only apply to the known post-write state
 // (preserveUntil absent and DAH as the expiry left it); otherwise someone else owns the record.
 func TestExpiredPreservationRestoreLeavesConcurrentWriter(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -615,6 +758,8 @@ func TestExpiredPreservationRestoreLeavesConcurrentWriter(t *testing.T) {
 // fails leaves the children at the lower X, so they could be pruned before the master. The
 // expiry path must treat it like a failed unset: retry, then restore the master.
 func TestExpiredPreservationChildRaiseFailure(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -644,6 +789,8 @@ func TestExpiredPreservationChildRaiseFailure(t *testing.T) {
 // master is protected. Preserving must clear the pages' DAH, and re-preserving (the pruner re-runs
 // it every cycle) must heal pages that still carry one.
 func TestPreserveChildDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -664,7 +811,6 @@ func TestPreserveChildDAH(t *testing.T) {
 			defer cleanup()
 
 			setup := func(t *testing.T, idx int, external bool, masterDAH, pageDAH int) (k0, k1 *aerospike.Key, hash *chainhash.Hash) {
-				cleanDB(t, client)
 
 				hash = dahParityCreatePaginatedTx(ctx, t, store, idx)
 
@@ -750,6 +896,55 @@ func TestPreserveChildDAH(t *testing.T) {
 				require.NotNil(t, rec1.Bins[fields.DeleteAtHeight.String()], "the injected failure must have left the page DAH in place")
 			})
 
+			// The page follow-up runs inside each chunk, so its read and writes are bounded by the chunk
+			// like the preserve itself: with one master per chunk, no call may touch two masters' records.
+			t.Run("each chunk clears its own masters' pages", func(t *testing.T) {
+				prevChunkSize := tSettings.Pruner.UTXOChunkSize
+				tSettings.Pruner.UTXOChunkSize = 1
+				defer func() { tSettings.Pruner.UTXOChunkSize = prevChunkSize }()
+
+				k0a, k1a, hashA := setup(t, 5, true, 300, 300)
+				k0b, k1b, hashB := setup(t, 6, true, 300, 300)
+
+				owner := map[string]int{
+					k0a.String(): 0, k1a.String(): 0,
+					k0b.String(): 1, k1b.String(): 1,
+				}
+
+				var (
+					mu    sync.Mutex
+					mixed []string
+				)
+
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					masters := map[int]bool{}
+
+					for _, r := range records {
+						if m, ok := owner[r.BatchRec().Key.String()]; ok {
+							masters[m] = true
+						}
+					}
+
+					if len(masters) > 1 {
+						mu.Lock()
+						mixed = append(mixed, fmt.Sprintf("%T of %d records", records[0], len(records)))
+						mu.Unlock()
+					}
+
+					return client.BatchOperate(policy, records)
+				})
+				defer store.SetBatchOperateFn(nil)
+
+				require.NoError(t, store.PreserveTransactions(ctx, []chainhash.Hash{*hashA, *hashB}, 999))
+				require.Empty(t, mixed, "a batch touched both masters' records")
+
+				for _, k := range []*aerospike.Key{k1a, k1b} {
+					rec, err := client.Get(nil, k)
+					require.NoError(t, err)
+					require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "every chunk's pages must lose their DAH")
+				}
+			})
+
 			t.Run("a missing page is skipped and not recreated", func(t *testing.T) {
 				_, k1, hash := setup(t, 3, true, 300, 300)
 				existed, err := client.Delete(nil, k1)
@@ -771,6 +966,8 @@ func TestPreserveChildDAH(t *testing.T) {
 // deleteAtHeight when the preservation expires, because the pruner skips records without a txid
 // and would never remove it.
 func TestExpiredPreservationDoesNotRecreateDeletedPages(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -779,9 +976,10 @@ func TestExpiredPreservationDoesNotRecreateDeletedPages(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 	tSettings.UtxoStore.UtxoBatchSize = 4
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	defer cleanup()
 
 	const currentHeight = uint32(200)

@@ -17,9 +17,15 @@ import (
 // ParentOutputsForValidation implements utxo.Store. Every outpoint goes through
 // the shared outpoint batcher, which reads each distinct parent's master record
 // once, fetching only the outputs, external and blockHeights bins and, with lane
-// positions on, the parent's lanePos bin in that same read. External
-// parents are reconstructed through GetOutpointsFromExternalStore, which re-hashes
-// the blob against its key and caches the outputs.
+// positions on, the parent's lanePos and isCoinbase bins in that same read, the
+// second for the lanes shadow only. An external parent the whole-parent cache
+// holds is answered from it. One whose file is a 2.0 file this store can read
+// by position gives only the requested outputs, checked against the parent's
+// record (checkIndexedOutputs), and is not cached whole. Any other external
+// parent, and a 2.0 parent that check cannot settle, is read whole through
+// externalParentOutputs: a full-transaction blob is re-hashed against its key,
+// an outputs-only blob is checked against the txid it declares, and a result
+// with at least two live outputs is cached when the cache is configured.
 //
 // An index past the end of the parent's output list is NoSuchIndex, and so is a
 // nil entry inside it: an output the seeder left out when it rebuilt the parent
@@ -46,7 +52,7 @@ func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo
 	for i := range outpoints {
 		op := outpoints[i]
 		if _, seen := slotsByOutpoint[op]; !seen {
-			items = append(items, &batchOutpoint{parent: &op})
+			items = append(items, &batchOutpoint{parent: &op, ctx: ctx})
 		}
 
 		slotsByOutpoint[op] = append(slotsByOutpoint[op], i)
@@ -98,17 +104,7 @@ func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo
 // any; heightsErr is the error from parsing its blockHeights bin.
 func parentOutputAnswer(vout uint32, parent *bt.Tx, readErr error, external bool, heights []uint32, heightsErr error) utxo.ParentOutput {
 	if parent == nil {
-		if readErr == nil {
-			return utxo.ParentOutput{Status: utxo.ParentOutputTxNotFound}
-		}
-
-		if errors.Is(readErr, errors.ErrTxNotFound) && !external {
-			// Only a missing master record is a definite "not found". A missing
-			// external blob is a fault in this node's own storage.
-			return utxo.ParentOutput{Status: utxo.ParentOutputTxNotFound}
-		}
-
-		return utxo.ParentOutput{Err: readErr}
+		return missingParentAnswer(readErr, external)
 	}
 
 	if heightsErr != nil {
@@ -123,12 +119,46 @@ func parentOutputAnswer(vout uint32, parent *bt.Tx, readErr error, external bool
 		return utxo.ParentOutput{Status: utxo.ParentOutputNoSuchIndex}
 	}
 
-	// A nil entry is an output the store never held: the seeder leaves spent
-	// positions nil when it rebuilds a parent from a UTXO snapshot, and an
-	// external reconstruction drops them the same way. Reporting it as a fault
-	// made the validator retry a block that spends such an output for ever,
-	// where the legacy path and the SQL store both reject it as invalid.
-	out := parent.Outputs[vout]
+	return outputAnswer(parent.Outputs[vout], heights)
+}
+
+// externalParentOutputAnswer is parentOutputAnswer for an external parent, read as its outputs
+// only (externalParentOutputs). parent is nil when the read failed.
+func externalParentOutputAnswer(vout uint32, parent externalOutputSource, readErr error, heights []uint32, heightsErr error) utxo.ParentOutput {
+	if parent == nil {
+		return missingParentAnswer(readErr, true)
+	}
+
+	if heightsErr != nil {
+		return utxo.ParentOutput{Err: heightsErr}
+	}
+
+	return outputAnswer(parent.output(vout), heights)
+}
+
+// missingParentAnswer is the answer when a parent could not be read.
+func missingParentAnswer(readErr error, external bool) utxo.ParentOutput {
+	if readErr == nil {
+		return utxo.ParentOutput{Status: utxo.ParentOutputTxNotFound}
+	}
+
+	if errors.Is(readErr, errors.ErrTxNotFound) && !external {
+		// Only a missing master record is a definite "not found". A missing
+		// external blob is a fault in this node's own storage.
+		return utxo.ParentOutput{Status: utxo.ParentOutputTxNotFound}
+	}
+
+	return utxo.ParentOutput{Err: readErr}
+}
+
+// outputAnswer is the answer for an output the parent has, or NoSuchIndex for nil.
+//
+// A nil entry is an output the store never held: the seeder leaves spent
+// positions nil when it rebuilds a parent from a UTXO snapshot, and an
+// external reconstruction drops them the same way. Reporting it as a fault
+// made the validator retry a block that spends such an output for ever,
+// where the legacy path and the SQL store both reject it as invalid.
+func outputAnswer(out *bt.Output, heights []uint32) utxo.ParentOutput {
 	if out == nil {
 		return utxo.ParentOutput{Status: utxo.ParentOutputNoSuchIndex}
 	}

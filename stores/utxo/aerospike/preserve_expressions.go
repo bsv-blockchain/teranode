@@ -7,7 +7,9 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 )
 
@@ -41,42 +43,78 @@ func (s *Store) PreserveTransactionsWithExpressions(ctx context.Context, txIDs [
 		aerospike.GetBinOp(fields.TotalExtraRecs.String()),
 	}
 
+	var (
+		tally    expressionPreserveTally
+		pagesErr error
+	)
+
+	err := forEachPreserveChunk(ctx, txIDs, utxo.PreserveChunkSize(s.settings), func(chunk []chainhash.Hash) error {
+		chunkPagesErr, chunkErr := s.preserveChunkExpressions(ctx, chunk, batchPolicy, batchWritePolicy, ops, &tally)
+		pagesErr = errors.JoinCapped(10, pagesErr, chunkPagesErr)
+
+		return chunkErr
+	})
+
+	tally.log(s.logger, len(txIDs))
+
+	if err != nil {
+		return err
+	}
+
+	if pagesErr != nil {
+		return errors.NewStorageError("[PreserveTransactions] failed to clear the deleteAtHeight of the pagination records of preserved txs", pagesErr)
+	}
+
+	return nil
+}
+
+// expressionPreserveTally adds up the expressions path's per-record outcomes across chunks, so the
+// summary lines describe the whole call.
+type expressionPreserveTally struct {
+	preserved, keyErrors, otherErrors int
+}
+
+func (t *expressionPreserveTally) log(logger ulogger.Logger, total int) {
+	if t.keyErrors > 0 {
+		logger.Errorf("[PreserveTransactions] Failed to create keys for %d/%d transactions", t.keyErrors, total)
+	}
+
+	if t.otherErrors > 0 {
+		logger.Errorf("[PreserveTransactions] %d errors processing %d transactions", t.otherErrors, total)
+	}
+
+	logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions", t.preserved, total)
+}
+
+// preserveChunkExpressions preserves one chunk on the expressions path. err is the chunk's
+// BatchOperate failure; pagesErr is a failed page follow-up for masters the chunk did preserve.
+func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.Hash, batchPolicy *aerospike.BatchPolicy,
+	batchWritePolicy *aerospike.BatchWritePolicy, ops []*aerospike.Operation, tally *expressionPreserveTally) (pagesErr, err error) {
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
 	validIndexes := make([]int, 0, len(txIDs))
 
-	var keyErrors int
 	for i, txID := range txIDs {
-		key, err := aerospike.NewKey(s.namespace, s.setName, txID[:])
-		if err != nil {
-			keyErrors++
+		key, keyErr := aerospike.NewKey(s.namespace, s.setName, txID[:])
+		if keyErr != nil {
+			tally.keyErrors++
 			continue
 		}
+
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, ops...))
 		validIndexes = append(validIndexes, i)
 	}
 
-	if keyErrors > 0 {
-		s.logger.Errorf("[PreserveTransactions] Failed to create keys for %d/%d transactions", keyErrors, len(txIDs))
-	}
-
 	if len(batchRecords) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	if err := s.client.BatchOperate(batchPolicy, batchRecords); err != nil {
-		return errors.NewStorageError("failed to preserve transactions", err)
+	if batchErr := s.batchOperate(batchPolicy, batchRecords); batchErr != nil {
+		return nil, errors.NewStorageError("failed to preserve %d transactions", len(txIDs), batchErr)
 	}
 
 	var (
-		otherErrors int
-		aErr        *aerospike.AerospikeError
-	)
-
-	preservedCount := 0
-
-	var (
+		aErr     *aerospike.AerospikeError
 		childDAH childDAHFollowUps
-		pagesErr error
 	)
 
 	for j, record := range batchRecords {
@@ -90,12 +128,12 @@ func (s *Store) PreserveTransactionsWithExpressions(ctx context.Context, txIDs [
 			}
 
 			s.logger.Warnf("[PreserveTransactions] Failed to preserve tx %s: %v", txIDs[validIndexes[j]].String(), batchRec.Err)
-			otherErrors++
+			tally.otherErrors++
 
 			continue
 		}
 
-		preservedCount++
+		tally.preserved++
 
 		state, parseErr := s.parseSetMinedState(batchRec.Record.Bins)
 		if parseErr != nil {
@@ -110,17 +148,6 @@ func (s *Store) PreserveTransactionsWithExpressions(ctx context.Context, txIDs [
 	// fails and selects pages by their own DAH, so a page left with its DAH would otherwise be
 	// deleted in the same cycle. The follow-up is versioned and each preserve bumps the master's version, so the next run still heals it.
 	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
-	pagesErr = errors.JoinCapped(10, pagesErr, applied.unsetErr)
 
-	if otherErrors > 0 {
-		s.logger.Errorf("[PreserveTransactions] %d errors processing %d transactions", otherErrors, len(txIDs))
-	}
-
-	s.logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions", preservedCount, len(txIDs))
-
-	if pagesErr != nil {
-		return errors.NewStorageError("[PreserveTransactions] failed to clear the deleteAtHeight of the pagination records of preserved txs", pagesErr)
-	}
-
-	return nil
+	return errors.JoinCapped(10, pagesErr, applied.unsetErr), nil
 }

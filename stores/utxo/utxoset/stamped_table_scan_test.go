@@ -17,7 +17,8 @@ import (
 // every chain switch had to keep consistent would be the rejected design under a new name.
 //
 // The schema declares it, stamp.go writes it and reads it back for the completion check, and
-// tx_mined.go's drop reads and deletes it. Nothing else may.
+// tx_mined.go's drop reads and deletes it, and reads it for the prune pass's overdue gauge.
+// Nothing else may.
 func TestOnlyTheSchemaAndTheStampNameTheStampedTable(t *testing.T) {
 	allowed := map[string]bool{
 		"schema.go":   true,

@@ -575,11 +575,12 @@ During catch-up, `tryQuickValidation()` in `services/blockvalidation/catchup.go`
 - **Incomplete Block** (`ERR_BLOCK_INCOMPLETE`, e.g. no coinbase): Catch-up from this peer aborts. Fetched subtree files are kept for reuse
 - **Corrupt Body** (`ERR_BLOCK_CORRUPT`): The catch-up peer is penalised, every subtree file this attempt wrote (fetched and built) is removed, and catch-up aborts so the block is re-downloaded. Normal validation is not run on the same body
 - **Local Blob That Does Not Match Its Key and Could Not Be Deleted**: Catch-up aborts without falling back to normal validation and without a ban score. This attempt's own `.subtree` files are removed
-- **Any Other Failure**, including a mismatching local blob that was deleted: This attempt's own `.subtree` files are removed, and the block falls back to normal validation, which reuses the fetched `.subtreeToCheck` and `.subtreeData`
+- **Local Panic, or a Block That Is or May Be Committed, or Whose Subtree Writes Did Not Land**: Catch-up returns the error without falling back to normal validation. A block that is or may be committed keeps this attempt's `.subtree` files. The unlock runs before the store, so a panic there leaves the block unstored, and the local-panic branch removes this attempt's `.subtree` files. A block whose subtree writes did not land is left unstored and keeps them
+- **Any Other Failure**, including a mismatching local blob that was deleted: This attempt's own `.subtree` files are removed. On a netting UTXO store below the checkpoint, and for any block that already holds the id quick validation reserved, catch-up returns a local error and quick validation retries the block, because the failed run may have written part of its records. Otherwise the block falls back to normal validation, which reuses the fetched `.subtreeToCheck` and `.subtreeData`
 
 The removal is attempted only once this block's queued subtree writes have settled, and it is skipped if the catch-up context is cancelled first. In the corrupt and could-not-be-deleted cases a failed removal is logged and the verdict stands. In the last case a failed removal is returned instead, so catch-up aborts rather than falling back to normal validation.
 
-Nothing is rolled back. A failure after the pipeline has started leaves the UTXOs it created in the store, locked unless `blockvalidation_quick_validate_skip_utxo_lock` applies. Recovery is by retry convergence: on retry, creation returns `ErrTxExists` and the mined info is updated to the correct block ID. On Aerospike, a transaction stored as several records can instead return a retryable storage error, when an earlier attempt's creation lock is still held or the `creating` flag could not be cleared. A later retry, once the lock is free, finds the records and runs the clear again, returning `ErrTxExists` if it succeeds and a retryable storage error if it fails; if no records were written, it creates them.
+Nothing is rolled back. A failure after the pipeline has started leaves the UTXOs it created in the store. They stay locked until the unlock, which runs just before the block is stored, unless `blockvalidation_quick_validate_skip_utxo_lock` applies. A failure after the unlock leaves them unlocked, and while the block's id reservation remains, a store of the block without an id is refused. Recovery is by retry convergence: on retry, creation returns `ErrTxExists` and the mined info is updated to the correct block ID. On Aerospike, a transaction stored as several records can instead return a retryable storage error, when an earlier attempt's creation lock is still held or the `creating` flag could not be cleared. A later retry, once the lock is free, finds the records and runs the clear again, returning `ErrTxExists` if it succeeds and a retryable storage error if it fails; if no records were written, it creates them.
 
 For implementation details, see `quick_validate.go` and `quick_validate_bind.go` in `services/blockvalidation/`.
 
@@ -788,6 +789,15 @@ The `GetAlternativeSource()` method:
 - Searches for alternative peers that may have the same block
 - Fetches block data from alternative source if available
 - Updates peer quality metrics via circuit breaker
+
+##### Keeping a Queued Block's Subtree Files
+
+A subtree's files get a delete-at height when they arrive: the node's tip plus retention. A node further behind than that, plus the pruner's safety window, would delete them before it validates the block that holds them. So when a block is first queued, the service checks its header and moves the deletion of the block's subtree files to the block's height plus retention (`keepQueuedBlockSubtrees`).
+
+- The header must carry the difficulty its position requires, meet its own target, be at most two hours ahead and have more chain work than the best block. Its parent must be stored or a queued block that passed the same check. A block whose parent is neither yet is held, up to 1,024 blocks listing up to 1,048,576 subtree hashes in all (a block pushed out is counted `dropped`), and its keep runs again, in one background drain, when the parent passes its check or is validated.
+- The block's subtree list must match the header's merkle root, checked from the first and last subtree files. If either file is not in the store yet, or the list does not match, none of the block's subtree files are kept.
+- One keep runs at a time. The binding check runs before the keep slot is taken, at most two at once. The header check, each wait for a slot and the keep itself stop after 5 seconds. The binding's 5-second deadline bounds opening the first and last subtree files, not reading or hashing them.
+- A block that is not kept keeps its arrival height, and a warning is logged. So does a middle subtree with neither its subtree nor its to-check file in the store yet when the keep runs: files that arrive later keep their arrival height. `teranode_blockvalidation_queued_subtree_keeps_total` counts keeps by result.
 
 ##### Coordination with Fork Manager
 

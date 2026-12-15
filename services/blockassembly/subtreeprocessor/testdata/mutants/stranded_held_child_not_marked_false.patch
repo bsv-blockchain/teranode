@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index d37cf6b60..2cbd10032 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -6417,13 +6417,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 	var movedBackAssemblyHashes []chainhash.Hash
+ 
+ 	// A held-back transaction the move-back dropped is out of the tx map, but no less a moved-back
+ 	// transaction the winners may not mine: its record is still marked mined.
+ 	if slowMarks != nil {
+ 		movedBackAssemblyHashes = slowMarks.stillIn(stp.currentTxMap, markWorkers)
+-		movedBackAssemblyHashes = append(movedBackAssemblyHashes, slowMarks.notMined(stp.strandedHeldHashes())...)
++		_ = stp.strandedHeldHashes // mutant: a dropped held-back child is not marked off the longest chain
+ 	} else {
+ 		movedBackAssemblyHashes = movedBackStillInAssembly(movedBackBlockTxMap, stp.currentTxMap)
+ 		movedBackAssemblyHashes = append(movedBackAssemblyHashes, stp.strandedHeldNotMined(movedBackBlockTxMap)...)
+ 	}
+ 
+ 	movedBackBlockTxMap, slowMarks = nil, nil //nolint:ineffassign,wastedassign // free up memory

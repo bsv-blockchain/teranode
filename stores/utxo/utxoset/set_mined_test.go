@@ -1,8 +1,11 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -15,6 +18,8 @@ import (
 // row STAYS. Nothing moves between tables any more: containment has one home, and the identity
 // row lives until the deep stamp of build step 5 writes the block onto the UTXOs and deletes it.
 func TestSetMinedRecordsTheBlockAndStopsWaiting(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 1_000)
@@ -45,12 +50,23 @@ func TestSetMinedRecordsTheBlockAndStopsWaiting(t *testing.T) {
 	h2, b2 := utxoFacts(t, s, ctx, tx)
 	require.Equal(t, int32(0), h2, "recording mined touches no UTXO; the stamp writes the pair later")
 	require.Equal(t, int32(0), b2)
+
+	// The answer comes from the block-id read-back alone, so a payload that will not decode
+	// still reports the block on a replay.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\xff'::bytea WHERE txid = $1`, hashBytes(tx))
+	require.NoError(t, err)
+
+	got, err = s.SetMinedMulti(ctx, []*chainhash.Hash{h}, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, SubtreeIdx: 2, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{77}, got[*h])
 }
 
 // TestSetMinedOnAReplayedBlockStillAnswers: the insert does nothing on conflict, and the answer
 // is read back from the rows, so a replayed block reports every transaction in it with the
 // block recorded exactly once.
 func TestSetMinedOnAReplayedBlockStillAnswers(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 1_000)
@@ -77,6 +93,8 @@ func TestSetMinedOnAReplayedBlockStillAnswers(t *testing.T) {
 // transaction with neither an identity row nor a containment row has no payload to copy, so
 // the insert writes nothing for it and the read-back misses it.
 func TestSetMinedReportsATransactionItDoesNotHold(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	known := mkTx(t, 1, 1_000)
@@ -91,6 +109,21 @@ func TestSetMinedReportsATransactionItDoesNotHold(t *testing.T) {
 
 	require.True(t, errors.Is(err, errors.ErrTxNotFound),
 		"a hash the store does not hold must fail loudly, not come back as a silent gap in the map: got %v", err)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the missing hash is the only failure: %v", err)
+
+	got, err := s.Get(ctx, known.TxIDChainHash(), fields.BlockIDs)
+	require.NoError(t, err)
+	require.Contains(t, got.BlockIDs, uint32(77), "the held transaction is marked beside the missing one")
+
+	// A record the store holds with no block id is not a missing record, so the error is not marked.
+	unmarked := mkTx(t, 1, 2_000)
+	_, err = s.Create(ctx, unmarked, 700_000)
+	require.NoError(t, err)
+
+	err = s.answerMinedLongAgo(ctx, []chainhash.Hash{*unmarked.TxIDChainHash(), *missing.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 700_006, OnLongestChain: true}, map[chainhash.Hash][]uint32{})
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+	require.False(t, utxo.SetMinedOnlyMissing(err), "got %v", err)
 }
 
 // TestUnsetMinedGivesTheTransactionAFreshClock covers the reorg path, and pins the fact that
@@ -101,6 +134,8 @@ func TestSetMinedReportsATransactionItDoesNotHold(t *testing.T) {
 // the identity row, which was there all along. On a store with no checkpoints, because an
 // un-mine at or below the checkpoint is refused.
 func TestUnsetMinedGivesTheTransactionAFreshClock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newUncheckpointedStore(t)
 
 	tx := mkTx(t, 1, 1_000)
@@ -131,6 +166,8 @@ func TestUnsetMinedGivesTheTransactionAFreshClock(t *testing.T) {
 
 // TestUnsetMinedToleratesATransactionItDoesNotHold, which the interface states explicitly.
 func TestUnsetMinedToleratesATransactionItDoesNotHold(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newUncheckpointedStore(t)
 
 	gone := mkTx(t, 1, 1_000)
@@ -144,6 +181,8 @@ func TestUnsetMinedToleratesATransactionItDoesNotHold(t *testing.T) {
 // transaction the block path already created; the postcondition must be satisfied from
 // tx_mined and the returned ids must include the recorded block.
 func TestSetMinedMultiFindsABlockPathTransactionInTheMembershipTable(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -161,6 +200,8 @@ func TestSetMinedMultiFindsABlockPathTransactionInTheMembershipTable(t *testing.
 // records the same transaction; containment holds both, and the answer lists them in
 // (mined_height, block_id) order.
 func TestSetMinedMultiAppendsASecondBlockAtTheSameHeight(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -176,6 +217,8 @@ func TestSetMinedMultiAppendsASecondBlockAtTheSameHeight(t *testing.T) {
 
 // TestSetMinedMultiStillFailsForAnUnknownTransaction keeps the postcondition honest.
 func TestSetMinedMultiStillFailsForAnUnknownTransaction(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -187,6 +230,8 @@ func TestSetMinedMultiStillFailsForAnUnknownTransaction(t *testing.T) {
 // everything a lookup needs once the identity row is gone, copied from the identity row at the
 // moment of recording, and Get answers with both the payload and the block while both exist.
 func TestLongestChainRecordCopiesThePayloadOntoTheContainmentRow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -230,6 +275,8 @@ func TestLongestChainRecordCopiesThePayloadOntoTheContainmentRow(t *testing.T) {
 // itself as containment exactly as a main-chain block does, and leaves the transaction in the
 // unmined set. There is no second code path for a fork block.
 func TestForkRecordInsertsContainmentAndKeepsTheMarker(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -252,6 +299,8 @@ func TestForkRecordInsertsContainmentAndKeepsTheMarker(t *testing.T) {
 // on the longest chain. Both are recorded, the marker clears, and nobody has to decide which
 // block is right; the callers filter against the chain.
 func TestLongestChainRecordAfterAForkRecordClearsTheMarker(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -275,6 +324,8 @@ func TestLongestChainRecordAfterAForkRecordClearsTheMarker(t *testing.T) {
 // TestForkRecordTwiceRecordsTheBlockOnce: the insert does nothing on conflict, so a replayed
 // fork block leaves one row and one entry in the answer.
 func TestForkRecordTwiceRecordsTheBlockOnce(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -305,6 +356,8 @@ func TestForkRecordTwiceRecordsTheBlockOnce(t *testing.T) {
 // goes, the identity row that was there all along gets the unmined marker at the CURRENT tip,
 // and the UTXOs, which were at the sentinel from birth, are still there.
 func TestUnMineDeletesTheOneRowAndSetsTheMarker(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newUncheckpointedStore(t)
 	require.NoError(t, s.SetBlockHeight(700_150))
 
@@ -347,6 +400,8 @@ func TestUnMineDeletesTheOneRowAndSetsTheMarker(t *testing.T) {
 // identity row, a containment row for block 42 and UTXOs at (0,0), which is what every
 // transaction at the tip looks like.
 func TestUnMineIsAPointDeleteOnTheFullKey(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(1_000_150))
 
@@ -383,6 +438,8 @@ func TestUnMineIsAPointDeleteOnTheFullKey(t *testing.T) {
 // true if nothing un-mines a checkpoint-certified block. So the store refuses, and every row is
 // unchanged. An invalidation there is a resync, not an un-mine.
 func TestUnMineRefusesABlockAtOrBelowTheCheckpoint(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(700_150))
 
@@ -431,6 +488,8 @@ func TestUnMineRefusesABlockAtOrBelowTheCheckpoint(t *testing.T) {
 // lose the transaction from block assembly for good while setting it wrongly costs a mined
 // transaction reloaded as unmined, which the consistency scan repairs.
 func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(1_000_150))
 
@@ -449,4 +508,119 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	got, err := s.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err)
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
+}
+
+// twoLeafTxs returns two transactions whose txids route to different leaves.
+func twoLeafTxs(t *testing.T) (*bt.Tx, *bt.Tx) {
+	t.Helper()
+
+	first := mkTx(t, 1, 1_000)
+
+	for sats := uint64(1_001); ; sats++ {
+		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(first)) {
+			return first, tx
+		}
+	}
+}
+
+// TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers pins that a call writes each leaf in its own
+// transaction, side by side: a lock on one leaf's identity row holds back only that leaf, a call whose
+// held leaf fails keeps the other leaf's write, and the caller's retry records each transaction once.
+func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	held, other := twoLeafTxs(t)
+
+	// Leaves are written in ascending order, so the held leaf goes first: run one at a time, the
+	// other leaf would wait behind it and never commit.
+	if LeafFor(hashBytes(held)) > LeafFor(hashBytes(other)) {
+		held, other = other, held
+	}
+
+	for _, tx := range []*bt.Tx{held, other} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	blocker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = blocker.Rollback(ctx) }()
+
+	_, err = blocker.Exec(ctx, `SELECT 1 FROM tx_ident WHERE leaf = $1 AND txid = $2 FOR UPDATE`,
+		LeafFor(hashBytes(held)), hashBytes(held))
+	require.NoError(t, err)
+
+	hashes := []*chainhash.Hash{held.TxIDChainHash(), other.TxIDChainHash()}
+	info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true}
+
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := s.SetMinedMulti(callCtx, hashes, info)
+		done <- err
+	}()
+
+	committed := func(tx *bt.Tx) int {
+		var n int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1`, hashBytes(tx)).Scan(&n); err != nil {
+			return -1
+		}
+
+		return n
+	}
+
+	require.Eventually(t, func() bool { return committed(other) == 1 }, 10*time.Second, 20*time.Millisecond,
+		"the other leaf's containment row commits while the held leaf waits")
+	require.Zero(t, committed(held), "the held leaf has not committed")
+
+	select {
+	case err := <-done:
+		t.Fatalf("the call returned while one leaf was held: %v", err)
+	default:
+	}
+
+	cancelCall()
+	require.Error(t, <-done, "the held leaf fails the call")
+	require.Equal(t, 1, committed(other), "the other leaf's write stays")
+	require.Zero(t, committed(held))
+	require.NotNil(t, markerOf(t, s, ctx, held), "the held leaf's marker is untouched")
+
+	require.NoError(t, blocker.Rollback(ctx))
+
+	_, err = s.SetMinedMulti(ctx, hashes, info)
+	require.NoError(t, err, "the caller's retry of the whole call")
+	require.Equal(t, 1, committed(held))
+	require.Equal(t, 1, committed(other), "the retry adds no second containment row")
+	require.Nil(t, markerOf(t, s, ctx, held))
+	require.Nil(t, markerOf(t, s, ctx, other))
+}
+
+// TestSetMinedOnAOneConnectionPoolFinishes pins that a pool of one connection still marks a call
+// of several leaves, one leaf at a time.
+func TestSetMinedOnAOneConnectionPoolFinishes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newSmallPoolStore(t, 1)
+
+	first, second := twoLeafTxs(t)
+
+	for _, tx := range []*bt.Tx{first, second} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	got, err := s.SetMinedMulti(callCtx, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{77}, got[*first.TxIDChainHash()])
+	require.Equal(t, []uint32{77}, got[*second.TxIDChainHash()])
 }

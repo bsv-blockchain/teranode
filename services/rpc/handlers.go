@@ -44,14 +44,14 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	"github.com/bsv-blockchain/go-wire"
+	"github.com/bsv-blockchain/teranode/compat/bsvutil"
+	"github.com/bsv-blockchain/teranode/compat/txscript"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
-	"github.com/bsv-blockchain/teranode/services/legacy/bsvutil"
 	"github.com/bsv-blockchain/teranode/services/legacy/peer_api"
-	"github.com/bsv-blockchain/teranode/services/legacy/txscript"
 	"github.com/bsv-blockchain/teranode/services/p2p"
 	"github.com/bsv-blockchain/teranode/services/rpc/bsvjson"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -940,7 +940,7 @@ func handleSendRawTransaction(ctx context.Context, s *RPCServer, cmd interface{}
 	if s.unminedTxGate.Refuses(ctx, tx.TxIDChainHash()) {
 		return nil, &bsvjson.RPCError{
 			Code:    bsvjson.ErrRPCClientInInitialDownload,
-			Message: "node is syncing and accepts no unmined transactions until it reaches the chain tip",
+			Message: "node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is",
 		}
 	}
 
@@ -965,8 +965,8 @@ func handleSendRawTransaction(ctx context.Context, s *RPCServer, cmd interface{}
 		// fields first; removing the IsExtended gate alone would still trust them.
 		// The validator re-reads the parents for consensus validation. This read
 		// must happen before submission so an excessive fee can reject the call.
-		// PreviousOutputsDecorate does not return the parent metadata needed to
-		// reuse this lookup through Options.PrefetchedParents.
+		// PreviousOutputsDecorate does not return the parent-output answers needed
+		// to reuse this lookup through Options.PrefetchedOutputs.
 		for _, input := range tx.Inputs {
 			if input == nil {
 				continue

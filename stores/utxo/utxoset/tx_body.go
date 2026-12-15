@@ -50,6 +50,21 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 		return nil
 	}
 
+	if err := s.ensureTxBodyWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	// Only cache once the DDL has actually succeeded, or a transient failure becomes
+	// permanent: every later write would see a hit, skip the retry, and fail on a partition
+	// that was never created.
+	s.bodyWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxBodyWindowPartition creates and attaches the tx_body partition for window, if absent. It
+// touches no cache: the create path's ensure and the pruner's early creation both call it.
+func (s *Store) ensureTxBodyWindowPartition(ctx context.Context, window uint32) error {
 	lo := window * TxBodyPartitionBlocks
 	hi := lo + TxBodyPartitionBlocks
 
@@ -72,11 +87,6 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_body partition %d", window, err)
 	}
-
-	// Only cache once the DDL has actually succeeded, or a transient failure becomes
-	// permanent: every later write would see a hit, skip the retry, and fail on a partition
-	// that was never created.
-	s.bodyWindow.Store(window + 1)
 
 	return nil
 }
@@ -231,11 +241,17 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 			// DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, w.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, w.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop tx_body partition %s", w.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues("tx_body").Inc()
 	}
 
 	if err := s.reclaimCarriedBodies(ctx, height); err != nil {
@@ -309,7 +325,7 @@ SELECT i.txid, b.raw_tx
  WHERE i.off_chain_since IS NOT NULL
    AND i.created_height < $1::int
    AND b.raw_tx IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid)
+   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
@@ -319,6 +335,8 @@ func (s *Store) carryUnminedBodies(ctx context.Context, bound uint32) (int64, er
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] carry bodies of unmined transactions below height %d", bound, err)
 	}
+
+	bodiesCarried.WithLabelValues("unmined").Add(float64(tag.RowsAffected()))
 
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d unmined transactions created below height %d past their partition", n, bound)
@@ -380,7 +398,7 @@ SELECT b.txid, b.raw_tx
  WHERE b.created_height < $1::int
    AND b.created_height > $3::int
    AND b.raw_tx IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = b.txid)
+   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = b.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
 // carryRecentlyMinedBodies carries the body of every transaction created below bound and
@@ -392,6 +410,8 @@ func (s *Store) carryRecentlyMinedBodies(ctx context.Context, bound, floor uint3
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] carry bodies of transactions created below height %d and mined above height %d", bound, floor, err)
 	}
+
+	bodiesCarried.WithLabelValues("recently_mined").Add(float64(tag.RowsAffected()))
 
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d transactions created below height %d and mined above height %d past their partition", n, bound, floor)
@@ -437,15 +457,30 @@ const carryFloorSQL = `SELECT reclaimed_below FROM tx_body_carry_floor WHERE id 
 
 // reclaimCarriedBodies applies reclaimCarriedBodySQL at the pruner height.
 func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
+	const reclaimBodiesErr = "[utxoset] reclaim carried bodies at height %d"
 	if height <= s.bodyRetention {
 		return nil
 	}
 
 	var n int64
 
-	if err := s.pool.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
-		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+	// The reclaim reads all of tx_body_carry by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
 	}
+
+	defer rollbackScanTx(dbTx)
+
+	if err := dbTx.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
+	}
+
+	carriedBodiesReclaimed.Add(float64(n))
 
 	if n > 0 {
 		s.logger.Infof("[utxoset] dropped %d carried bodies of transactions mined %d or more blocks ago", n, s.bodyRetention)

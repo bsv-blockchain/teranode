@@ -56,9 +56,34 @@ func NewExpiringConcurrentCacheWithMaxSize[K comparable, V any](expiration time.
 	}
 }
 
+// NewExpiringConcurrentCacheWithMaxWeight is NewExpiringConcurrentCache bounded to a summed
+// weight of maxWeight, weigh giving each cached value's weight (see
+// expiringmap.ExpiringMap.WithMaxWeight). Use it where the values vary in size by orders of
+// magnitude, so a cap on the entry count bounds nothing. A value heavier than maxWeight is
+// returned to its caller and its waiters but not kept. A maxWeight of 0 disables the bound.
+func NewExpiringConcurrentCacheWithMaxWeight[K comparable, V any](expiration time.Duration, maxWeight int64, weigh func(V) int64) *ExpiringConcurrentCache[K, V] {
+	return &ExpiringConcurrentCache[K, V]{
+		cache: expiringmap.New[K, V](expiration).WithMaxWeight(maxWeight, weigh),
+		wg:    make(map[K]*expiringConcurrentCacheWait[V]),
+	}
+}
+
+// Weight returns the summed weight of the cached values (see NewExpiringConcurrentCacheWithMaxWeight).
+func (c *ExpiringConcurrentCache[K, V]) Weight() int64 {
+	return c.cache.Weight()
+}
+
 // Stop stops the background cleanup goroutine of the underlying ExpiringMap.
 func (c *ExpiringConcurrentCache[K, V]) Stop() {
 	c.cache.Stop()
+}
+
+// Get returns the value cached for key, without fetching it or waiting for a fetch in flight.
+func (c *ExpiringConcurrentCache[K, V]) Get(key K) (V, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.cache.Get(key)
 }
 
 // GetOrSet retrieves a value from the cache or fetches it using the provided function.
@@ -71,6 +96,12 @@ func (c *ExpiringConcurrentCache[K, V]) Stop() {
 // deadlock. This is unsupported by design and is not detected at runtime. Re-entrancy for DIFFERENT
 // keys is fully supported (see TestGetOrSetReentrantFetchDoesNotDeadlock).
 func (c *ExpiringConcurrentCache[K, V]) GetOrSet(key K, fetchFunc func() (V, bool, error)) (V, error) {
+	return c.GetOrSetBeforeWait(key, fetchFunc, nil)
+}
+
+// GetOrSetBeforeWait is GetOrSet, calling beforeWait, when it is set, before this call waits for
+// another goroutine's fetch of key. A caller holding something that fetch may need releases it there.
+func (c *ExpiringConcurrentCache[K, V]) GetOrSetBeforeWait(key K, fetchFunc func() (V, bool, error), beforeWait func()) (V, error) {
 	var (
 		val        V
 		found      bool
@@ -102,6 +133,10 @@ func (c *ExpiringConcurrentCache[K, V]) GetOrSet(key K, fetchFunc func() (V, boo
 	// If not, check if there is an ongoing request
 	if wgw, found = c.wg[key]; found {
 		c.mu.Unlock()
+
+		if beforeWait != nil {
+			beforeWait()
+		}
 
 		if testHookWaiterAboutToWait != nil {
 			testHookWaiterAboutToWait()

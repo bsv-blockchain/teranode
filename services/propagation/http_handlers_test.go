@@ -250,6 +250,8 @@ func TestHandleSingleTx(t *testing.T) {
 		expectedResponse    string
 		mockValidationError error
 		storeError          error
+		// expectedRejection is the reason the verdict is counted under; "" for none.
+		expectedRejection string
 	}{
 		{
 			name:               "Valid transaction",
@@ -269,6 +271,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusBadRequest,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxInvalidError("test validation error"),
+			expectedRejection:   rejectionReasonInvalid,
 		},
 		{
 			name:                "Tx policy rejection",
@@ -276,6 +279,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusBadRequest,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxPolicyError("test policy error"),
+			expectedRejection:   rejectionReasonInvalid,
 		},
 		{
 			name:                "Double-spend conflict",
@@ -283,6 +287,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusConflict,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxInvalidDoubleSpendError("test double spend"),
+			expectedRejection:   rejectionReasonConflict,
 		},
 		{
 			name:                "Conflicting tx",
@@ -290,6 +295,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusConflict,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxConflictingError("test conflicting"),
+			expectedRejection:   rejectionReasonConflict,
 		},
 		{
 			// Parent still finishing its own two-phase commit (normal path,
@@ -301,6 +307,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusConflict,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxLockedError("test tx locked"),
+			expectedRejection:   rejectionReasonConflict,
 		},
 		{
 			// Large, multi-record parent still being written (Aerospike
@@ -312,6 +319,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusConflict,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxCreatingError("test tx creating"),
+			expectedRejection:   rejectionReasonConflict,
 		},
 		{
 			name:                "Frozen utxo",
@@ -319,6 +327,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusForbidden,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewUtxoFrozenError("test frozen"),
+			expectedRejection:   rejectionReasonFrozen,
 		},
 		{
 			name:                "Wrapped tx-invalid through processing error",
@@ -326,6 +335,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusBadRequest,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewProcessingError("validator wrap", errors.NewTxInvalidError("inner reason")),
+			expectedRejection:   rejectionReasonInvalid,
 		},
 		{
 			name:                "Missing parent tx",
@@ -333,6 +343,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusUnprocessableEntity,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxMissingParentError("parent not in utxo store"),
+			expectedRejection:   rejectionReasonMissingParent,
 		},
 		{
 			name:                "Wrapped missing parent through processing error",
@@ -340,6 +351,7 @@ func TestHandleSingleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusUnprocessableEntity,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewProcessingError("validator wrap", errors.NewTxMissingParentError("inner missing parent")),
+			expectedRejection:   rejectionReasonMissingParent,
 		},
 		{
 			name:                "Tx already exists",
@@ -373,6 +385,7 @@ func TestHandleSingleTx(t *testing.T) {
 
 			// Get the ACTUAL handler function - this is what you wanted us to test
 			handler := ps.handleSingleTx(context.Background())
+			rejectionsBefore := rejectionCounts(t)
 
 			// Setup Echo server
 			e := echo.New()
@@ -389,6 +402,14 @@ func TestHandleSingleTx(t *testing.T) {
 			// Verify response
 			assert.Equal(t, tc.expectedStatusCode, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.expectedResponse)
+
+			// A store error or a bad body never reaches the validator, and a
+			// duplicate is not a rejection: none of them is counted.
+			if tc.expectedRejection != "" {
+				requireRejectionDelta(t, rejectionsBefore, tc.expectedRejection, 1)
+			} else {
+				requireRejectionDelta(t, rejectionsBefore, rejectionReasonInvalid, 0)
+			}
 
 			// Verify validation and storage behaviors for valid cases only
 			if tc.name == "Valid transaction" {
@@ -424,6 +445,10 @@ func TestHandleMultipleTx(t *testing.T) {
 		expectedResponse    string
 		mockValidationError error
 		storeError          error
+		// expectedRejection is the reason the batch's rejections are counted
+		// under, expectedRejections how many; "" for none.
+		expectedRejection  string
+		expectedRejections float64
 	}{
 		{
 			name: "Multiple valid transactions",
@@ -445,6 +470,22 @@ func TestHandleMultipleTx(t *testing.T) {
 			expectedStatusCode:  http.StatusBadRequest,
 			expectedResponse:    "Failed to process transaction",
 			mockValidationError: errors.NewTxInvalidError("test validation error"),
+			expectedRejection:   rejectionReasonInvalid,
+			expectedRejections:  1,
+		},
+		{
+			name: "Missing parent",
+			setupRequestBody: func() *bytes.Buffer {
+				var buf bytes.Buffer
+				buf.Write(tx1.ExtendedBytes())
+				buf.Write(tx2.ExtendedBytes())
+				return &buf
+			},
+			expectedStatusCode:  http.StatusUnprocessableEntity,
+			expectedResponse:    "Failed to process transaction",
+			mockValidationError: errors.NewTxMissingParentError("parent not in utxo store"),
+			expectedRejection:   rejectionReasonMissingParent,
+			expectedRejections:  2,
 		},
 		{
 			name: "Store error",
@@ -469,6 +510,7 @@ func TestHandleMultipleTx(t *testing.T) {
 
 			// Get the ACTUAL handler function from handleMultipleTx
 			handler := ps.handleMultipleTx(context.Background())
+			rejectionsBefore := rejectionCounts(t)
 
 			// Setup Echo server with the prepared request body
 			e := echo.New()
@@ -484,6 +526,12 @@ func TestHandleMultipleTx(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectedStatusCode, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.expectedResponse)
+
+			if tc.expectedRejection != "" {
+				requireRejectionDelta(t, rejectionsBefore, tc.expectedRejection, tc.expectedRejections)
+			} else {
+				requireRejectionDelta(t, rejectionsBefore, rejectionReasonInvalid, 0)
+			}
 
 			// The batch must surface the per-tx public reason, not collapse to a
 			// generic PROCESSING message — and must name the transaction the

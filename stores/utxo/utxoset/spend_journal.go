@@ -25,6 +25,24 @@ import (
 // per-leaf autovacuum threshold below was sized for 48 blocks and is a soak-set value.
 const SpendJournalPartitionBlocks = 288
 
+// spendJournalHashWays is how many hash sub-partitions, on txid, each journal leaf is split into.
+//
+// Every spend at the tip inserts into the one leaf covering the current height, so under load
+// thousands of backends queue on that one relation's extension lock, the lock PostgreSQL takes to
+// add pages to a table or index file. MEASURED on the drain ramp at 4,096 concurrent flushes: up to
+// 3,998 backends waiting there, and throughput falling from 95-115K to 32-56K tx/s in the runs where
+// it did. Sub-partitions are separate relations with separate extension locks, so the inserts
+// spread over this many of them, each with its own ukey index.
+//
+// txid, the parent's, is the key and not ukey, because every journal read matches txid by equality
+// while the spent-parent lookup (spentParentFactsSQL) matches ukey only as a range, "any output of
+// this transaction". Hashed on txid, all outputs of one transaction share a sub-partition, so each
+// key of a batch reads one sub-partition, pruned at run time. Hashed on ukey, that lookup read all
+// of them for every key.
+//
+// 1 keeps the unsplit leaf. It is a variable only so the benchmarks can compare widths.
+var spendJournalHashWays = 1
+
 // DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable, unless
 // utxostore_spendJournalRetentionBlocks says otherwise.
 //
@@ -123,7 +141,7 @@ WITH k AS (
 del AS (
     DELETE FROM utxo u USING k
      WHERE u.leaf           = k.leaf
-       AND u.ukey           = k.ukey
+       AND u.ukey           >= k.ukey AND u.ukey <= k.ukey
        AND u.txid           = k.txid
        AND (u.flags & k.mask) < 1
        AND u.spendable_from <= k.spent_height
@@ -146,12 +164,13 @@ SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d`
 // spend_journal (Store.laneCoinColumn). The journal row copies the deleted UTXO's lane_position,
 // the position of the transaction that created the output, so Unspend can put it back; utxoset has
 // no slot for the spender's own position, which a reader finds by following spending_txid to the
-// spender's record. The last column says whether the row carried one, for the coverage counter.
+// spender's record. The last column is that position, NULL for an output written without one: the
+// spend's answer of its parent's position (utxo.Spend.ParentLanePosition), and the coverage counter.
 var spendJournalLaneSQL = laneStatement(spendJournalSQL,
 	"u.script, u.hash_override\n),", "u.script, u.hash_override, u.lane_position\n),",
 	"script, hash_override)\n    SELECT d.spent_height", "script, hash_override, lane_position)\n    SELECT d.spent_height",
 	"d.hash_override\n      FROM del d\n)", "d.hash_override, d.lane_position\n      FROM del d\n)",
-	"SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d", "SELECT d.vin, d.satoshis, d.script, d.hash_override, d.lane_position IS NOT NULL FROM del d",
+	"SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d", "SELECT d.vin, d.satoshis, d.script, d.hash_override, d.lane_position FROM del d",
 )
 
 // ensureSpendJournalPartition creates the spend-journal leaf covering height, if absent.
@@ -192,9 +211,6 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 		return nil
 	}
 
-	lo := leaf * SpendJournalPartitionBlocks
-	hi := lo + SpendJournalPartitionBlocks
-
 	// The conflict-bookkeeping partition is created in the SAME statement, over the SAME range,
 	// and that is the invariant it rests on: a note lands at the store's current height, which
 	// is the height whose journal leaf the spend path has already ensured, so the partition a
@@ -217,8 +233,7 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 	// table written on every double-spend is write amplification for nothing.
 	// Both partitions are built standalone and attached, so the spend path never takes either
 	// parent's strongest lock at a leaf boundary. See ensureAttachedPartition.
-	journal := fmt.Sprintf("spend_journal_%d", leaf)
-
+	//
 	// A leaf created below the oldest known, or on an empty table, becomes the oldest. Leaves
 	// are created in ascending height order, so on the block path this fires once, for the
 	// first leaf of a fresh store; the drop is what normally moves it. See oldestUndoLeaf.
@@ -226,28 +241,8 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 		defer s.oldestUndoLeaf.CompareAndSwap(oldest, leaf+1)
 	}
 
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
-		parent: "spend_journal",
-		child:  journal,
-		key:    "spent_height",
-		lo:     lo,
-		hi:     hi,
-		with:   "fillfactor = 100, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 50000",
-		after:  []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
-	}); err != nil {
-		return errors.NewStorageError("[utxoset] create spend-journal partition %d", leaf, err)
-	}
-
-	notes := fmt.Sprintf("conflict_children_%d", leaf)
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
-		parent: "conflict_children",
-		child:  notes,
-		key:    "noted_height",
-		lo:     lo,
-		hi:     hi,
-		after:  []string{fmt.Sprintf(`CREATE UNIQUE INDEX %s_pair ON %s (parent_txid, child_txid)`, notes, notes)},
-	}); err != nil {
-		return errors.NewStorageError("[utxoset] create conflict-children partition %d", leaf, err)
+	if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
+		return err
 	}
 
 	// Only record the leaf once the DDL has actually succeeded. Marking it up front would
@@ -270,6 +265,50 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 	return nil
 }
 
+// ensureJournalLeafPartitions creates and attaches the spend-journal leaf and the conflict-bookkeeping
+// partition for leaf, each only if absent. It touches no cache: the spend path's ensure and the
+// pruner's early creation (createPartitionsAhead) both call it.
+func (s *Store) ensureJournalLeafPartitions(ctx context.Context, leaf uint32) error {
+	lo := leaf * SpendJournalPartitionBlocks
+	hi := lo + SpendJournalPartitionBlocks
+	journal := fmt.Sprintf("spend_journal_%d", leaf)
+
+	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+		parent:   "spend_journal",
+		child:    journal,
+		key:      "spent_height",
+		lo:       lo,
+		hi:       hi,
+		with:     journalLeafStorage(spendJournalHashWays),
+		after:    []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
+		hashKey:  "txid",
+		hashWays: spendJournalHashWays,
+	}); err != nil {
+		return errors.NewStorageError("[utxoset] create spend-journal partition %d", leaf, err)
+	}
+
+	notes := fmt.Sprintf("conflict_children_%d", leaf)
+	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+		parent: "conflict_children",
+		child:  notes,
+		key:    "noted_height",
+		lo:     lo,
+		hi:     hi,
+		after:  []string{fmt.Sprintf(`CREATE UNIQUE INDEX %s_pair ON %s (parent_txid, child_txid)`, notes, notes)},
+	}); err != nil {
+		return errors.NewStorageError("[utxoset] create conflict-children partition %d", leaf, err)
+	}
+
+	return nil
+}
+
+// journalLeafStorage is the storage parameters of a journal leaf split ways ways, or of each of its
+// sub-partitions. The autovacuum threshold is the leaf's, 50,000 dead rows, shared out, so a split leaf
+// is vacuumed after as many dead rows as an unsplit one.
+func journalLeafStorage(ways int) string {
+	return fmt.Sprintf("fillfactor = 100, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = %d", 50_000/max(ways, 1))
+}
+
 // partitionLeafSQL lists every leaf of one height-partitioned parent, in whichever state it
 // is in. The parent's name is substituted twice: once as the regclass the state columns are
 // judged against, and once as the name prefix that identifies an orphan.
@@ -287,6 +326,10 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 //     already pending detach", hinting at FINALIZE -- so an unhandled one wedges every
 //     future drop rather than leaking quietly.
 //
+// A leaf split into hash sub-partitions is itself a partitioned table (relkind 'p'), and is listed
+// the same way; its sub-partitions are named <leaf>_h<i>, which the name pattern does not match, so
+// they are never mistaken for leaves. Detaching or dropping the leaf takes them with it.
+//
 // Scoped to the schema that the parent's regclass resolves to, so this agrees with the
 // unqualified DETACH below about which table it means.
 const partitionLeafSQL = `
@@ -297,7 +340,7 @@ SELECT c.relname,
   LEFT JOIN pg_inherits i
          ON i.inhrelid = c.oid AND i.inhparent = '%[1]s'::regclass
  WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = '%[1]s'::regclass)
-   AND c.relkind  = 'r'
+   AND c.relkind IN ('r', 'p')
    AND c.relname ~ '^%[1]s_[0-9]+$'`
 
 // journalLeafParents are the two parents whose leaves retire TOGETHER on the journal's
@@ -426,6 +469,11 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 	// spend made after the read is journaled at its own height, above every retiring leaf.
 	var carry *copyForwardSet
 
+	// At utxostore_laneMigration shadow the lane rule judges every row of each retiring leaf beside
+	// today's carry (lane_prune.go); nil at off.
+	var lanes *laneJournalJudge
+	defer func() { lanes.done() }()
+
 	for _, l := range leaves {
 		if l.leaf >= cutoff {
 			continue
@@ -443,7 +491,11 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 				}
 
 				carry = c
+				lanes = s.newLaneJournalJudge(carry, retiringJournalLeaves(leaves, cutoff))
 			}
+
+			// Before the copy-forward moves the kept rows out of the leaf.
+			lanes.judgeLeaf(ctx, l.leaf)
 
 			if _, err := s.copyForwardFrom(ctx, l.leaf, keepFrom, carry); err != nil {
 				return dropped, err
@@ -475,11 +527,17 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 			// and its DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, l.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, l.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop leaf %s", l.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues(l.parent).Inc()
 	}
 
 	// The oldest surviving journal leaf, for the create claims' floor. Recomputed from the
@@ -606,7 +664,7 @@ const copyForwardSQL = `
 WITH moved AS (
     DELETE FROM %s j
      USING unnest($1::uuid[], $2::bytea[], $3::bytea[]) AS k(ukey, txid, spender)
-     WHERE j.ukey = k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender
+     WHERE j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender
     RETURNING j.spending_vin, j.satoshis, j.created_height, j.spendable_from, j.flags,
               j.mined_height, j.block_id, j.ukey, j.txid, j.spending_txid, j.script, j.hash_override
 )
@@ -628,7 +686,8 @@ SELECT $4::int, j.spending_vin, j.satoshis, j.created_height, j.spendable_from, 
  WHERE NOT EXISTS (
        SELECT 1 FROM spend_journal x
         WHERE x.spent_height >= $5::int
-          AND x.ukey = j.ukey AND x.txid = j.txid AND x.spending_txid = j.spending_txid)`
+          AND x.ukey = j.ukey AND x.txid = j.txid AND x.spending_txid = j.spending_txid
+        OFFSET 0)`
 
 // copyForwardLaneSQL is copyForwardSQL carrying the journal row's lane_position, for a leaf that has
 // the column on a database where spend_journal does (Store.laneCoinColumn).
@@ -646,6 +705,9 @@ const copyForwardBatch = 10_000
 type copyForwardSet struct {
 	ukeys, parents, spenders [][]byte
 	seen                     map[string]struct{}
+	// unmined is how many leading entries are spends of waiting transactions; the rest are spends
+	// of recently mined ones, carried for a reorg.
+	unmined int
 }
 
 // collectSpenders runs stmt, whose rows are a spender's txid and its packed inputs, and adds
@@ -722,6 +784,8 @@ func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyF
 		return nil, err
 	}
 
+	c.unmined = len(c.ukeys)
+
 	// A block at or below the highest checkpoint is never un-mined (unMine refuses it), so the
 	// read starts above it. During a sync below the checkpoint it reads no partition at all.
 	minedFrom := max(keepFrom, model.HighestCheckpointHeight(s.checkpoints)+1)
@@ -778,7 +842,9 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 			return copied, errors.NewStorageError("[utxoset] copy forward unmined spends from journal leaf %d", leaf, err)
 		}
 
+		// Each statement commits on its own, so rows moved before a later failure are counted.
 		copied += tag.RowsAffected()
+		spendsCarriedForward.Add(float64(tag.RowsAffected()))
 	}
 
 	if copied > 0 {

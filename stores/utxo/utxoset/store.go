@@ -55,6 +55,10 @@ type Store struct {
 	// count lane position coverage.
 	laneShadow bool
 
+	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
+	// retries a failed drop does not count them twice (lane_prune.go).
+	laneJudgedLeaves sync.Map
+
 	logger   ulogger.Logger
 	settings *settings.Settings
 	pool     *pgxpool.Pool
@@ -73,6 +77,12 @@ type Store struct {
 	// journalLeaf is the spend-journal leaf the last spend landed in, so the catalog is only
 	// touched when it changes.
 	journalLeaf atomic.Uint32
+
+	// aheadJournal, aheadBody and aheadMined are the ranges the pruner last created one range ahead
+	// (createPartitionsAhead), plus one, so each range is created once. They are
+	// separate from journalLeaf, bodyWindow and minedWindow so that creating ahead never moves the
+	// cache the write paths check.
+	aheadJournal, aheadBody, aheadMined atomic.Uint32
 
 	// journalDDL serialises spend-journal partition creation within this process.
 	// CREATE TABLE IF NOT EXISTS is not concurrency-safe in PostgreSQL.
@@ -184,6 +194,10 @@ type Store struct {
 	// detach and its drop, so a test can record the order of drops or stand in for a crash.
 	dropHook func(window string)
 
+	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
+	// Tests only.
+	stuckFlagReadHook func()
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
@@ -259,23 +273,17 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		if err := settings.CheckLaneMigration(tSettings.UtxoStore.LaneMigration); err != nil {
 			return nil, err
 		}
+
+		// utxoset's tx_mined stamp, its lookups and its copy-forward still need the mined write,
+		// which lanes stops, so utxoset has no lanes stage yet.
+		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes is not supported on the utxoset store yet; run it at off or shadow")
+		}
 	}
 
-	dsn := *storeURL
-	if dsn.Scheme == "utxoset" {
-		dsn.Scheme = "postgres"
-	}
-
-	// seeding is this store's own argument, not the driver's: left on the URL, the driver would
-	// send it to the server as a runtime parameter, which the server refuses.
-	q := dsn.Query()
-	seeding := q.Get("seeding") == "true"
-	q.Del("seeding")
-	dsn.RawQuery = q.Encode()
-
-	cfg, err := pgxpool.ParseConfig(dsn.String())
+	cfg, seeding, err := poolConfig(storeURL)
 	if err != nil {
-		return nil, errors.NewStorageError("[utxoset] parse dsn", err)
+		return nil, err
 	}
 
 	// Postgres must not JIT-compile this store's queries, and the reason is the row estimates
@@ -303,29 +311,49 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// USERSET setting, which is what makes that legal.
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
 
-	// Every statement is planned with its actual parameter values, every time. Never from a
-	// generic plan.
+	// Every statement is planned once per connection and the plan reused: planning every
+	// execution was 11% of the server's CPU on the mixed load. A reused (generic) plan cannot see
+	// the batch width or the table sizes of the moment, so the plan's shape is pinned here
+	// instead of left to estimates.
 	//
-	// pgx prepares each statement once per connection and PostgreSQL, after the fifth
-	// execution, switches a prepared statement to a generic plan if that plan's estimated cost
-	// is no worse than the custom plans were. For this store's statements the estimate is
-	// wrong in both places that matter. The batch arrives as arrays and is unpacked with
-	// unnest, so a generic plan has no idea whether it is joining one key or five hundred. And
-	// the eligibility tests on the UTXO row are bit masks on flags, which the planner cannot
-	// estimate at all and costs as if almost no row survives them. Put together, the generic
-	// plan can decide the UTXO table is a handful of rows worth rescanning per key.
+	// The estimates fail in two ways. unnest of an array parameter is always estimated at 10
+	// rows, so a join of the keys against a partition is costed as if the batch were tiny; and a
+	// plan made while a partition was empty, or analysed empty, stays cached as the partition
+	// grows, until an ANALYZE or DDL invalidates it. Measured with an analysed empty UTXO
+	// partition: the cached plan of a fenced 500-key read scanned the whole partition per key
+	// once 200,000 rows had been loaded, 3,689 ms against 0.65 ms; the spend hash-joined a
+	// sequential scan of all eight partitions. That is the 2026-10-23 mainnet shape, a hash join
+	// over a sequential scan of 4.56 billion UTXO rows.
 	//
-	// Measured on a 40,000-row UTXO table with the 500-key spend statement: executions one to
-	// five took 8 ms each and the sixth took 1,070 ms, as did every one after it. That is the
-	// generic plan taking over, and it turns a batch that should be linear in its width into
-	// one that is quadratic. The single-key statement never showed it because with one key a
-	// rescan is one scan.
+	// With sequential scans, hash joins and merge joins switched off, a keyed statement is left
+	// with nested loops and index reads. Three shapes keep those reads keyed when a partition was
+	// analysed empty and reading it whole looks free: a join on the leading index column is
+	// written as a range (u.ukey >= k.ukey AND u.ukey <= k.ukey), which is not mergeable and so
+	// gives a whole-index read no sort order worth having; a per-row read of another table goes in
+	// a LATERAL subquery or an EXISTS fenced with OFFSET 0, so it is planned per outer row; and a
+	// join between two sets the statement built itself goes through a hashed subquery
+	// (x IN (SELECT ...)) IS TRUE, which these switches do not touch, so it stays linear. A
+	// whole-table scan runs inside scanByDesign, which turns the switches back on for its own
+	// transaction. The small preserved_parent expiry sweep runs on the pool: it has no index
+	// on the expiry height, so a sequential scan is its only path even with the switch off.
+	// TestStorePinsEveryStatementPlan checks the inventoried keyed statements.
 	//
-	// The custom plan costs about 0.2 ms of planning per execution, which a batch of hundreds
-	// does not notice. This rides on the pool for the same reason jit does: the setting is
-	// USERSET, travels in the startup packet, and does not touch the blockchain store sharing
-	// the instance.
-	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
+	// A value that decides which partitions a statement touches -- a leaf, a height floor, the
+	// body flag -- is written into the text (inline), so the reused plan is pruned and locked at
+	// plan time as the custom plan was. These ride on the pool for the same reason jit does: the
+	// settings are USERSET, travel in the startup packet, and do not touch the blockchain store
+	// sharing the instance.
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
+	cfg.ConnConfig.RuntimeParams["enable_seqscan"] = "off"
+	cfg.ConnConfig.RuntimeParams["enable_hashjoin"] = "off"
+	cfg.ConnConfig.RuntimeParams["enable_mergejoin"] = "off"
+
+	// Each distinct statement text is prepared once per connection and kept with its plan, about
+	// 140 KB each on Postgres 16 and 19. The written-in leaf and body flag make up to 386 live
+	// texts, and each 288-block floor step brings up to 112 new ones, which take the place of the
+	// old floor's texts as those go unused: pgx evicts the least recently used. A larger cache
+	// would hold the dead floors' plans on every connection instead.
+	cfg.ConnConfig.StatementCacheCapacity = statementCacheCapacity
 
 	// A test seam: a benchmark counts the statements and commits a write issues. nil in production.
 	if poolTracer != nil {
@@ -582,4 +610,27 @@ func spendJournalRetention(logger ulogger.Logger, configured uint32) uint32 {
 	default:
 		return configured
 	}
+}
+
+// poolConfig is the driver configuration a store URL names, with the utxoset scheme read as
+// postgres. seeding is this store's own argument, not the driver's: left on the URL, the driver
+// would send it to the server as a runtime parameter, which the server refuses. So it is taken off
+// and returned.
+func poolConfig(storeURL *url.URL) (*pgxpool.Config, bool, error) {
+	dsn := *storeURL
+	if dsn.Scheme == utxo.NettingStoreScheme {
+		dsn.Scheme = "postgres"
+	}
+
+	q := dsn.Query()
+	seeding := q.Get("seeding") == "true"
+	q.Del("seeding")
+	dsn.RawQuery = q.Encode()
+
+	cfg, err := pgxpool.ParseConfig(dsn.String())
+	if err != nil {
+		return nil, false, errors.NewStorageError("[utxoset] parse dsn", err)
+	}
+
+	return cfg, seeding, nil
 }

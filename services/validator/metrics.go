@@ -154,6 +154,10 @@ var (
 	// has the tx Kafka consumer paused, 0 otherwise.
 	prometheusKafkaBackpressurePaused prometheus.Gauge
 
+	// prometheusKafkaCheckpointPaused is 1 while the unmined transaction gate
+	// has the tx Kafka consumer paused because height reads fail, 0 otherwise.
+	prometheusKafkaCheckpointPaused prometheus.Gauge
+
 	// prometheusKafkaBackpressurePauseTotal counts pause transitions.
 	prometheusKafkaBackpressurePauseTotal prometheus.Counter
 
@@ -176,6 +180,11 @@ var (
 	// prometheusValidatorShedUnwindTotal counts attempted unwinds of a queue-full
 	// shed's store work (delete the record, then unspend the inputs).
 	prometheusValidatorShedUnwindTotal prometheus.Counter
+
+	// prometheusValidatorShedRolledForwardKept counts queue-full sheds of a record this
+	// attempt only rolled forward. The record is not this attempt's work, so it is not
+	// unwound: it stays finalized and locked for the unmined reload.
+	prometheusValidatorShedRolledForwardKept prometheus.Counter
 
 	// prometheusValidatorShedUnwindFailures counts unwinds whose delete or unspend
 	// returned an error, whatever the outcome then was. It is the "something in the
@@ -269,6 +278,10 @@ var (
 	// rising value is not by itself a fault; compare it with
 	// shed_inblock_dropped_total.
 	prometheusValidatorExistingTxLockedUnmined prometheus.Counter
+
+	// prometheusValidatorExistingTx counts transactions skipped because the UTXO
+	// store already holds them.
+	prometheusValidatorExistingTx prometheus.Counter
 )
 
 // Synchronization primitives
@@ -528,6 +541,15 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusKafkaCheckpointPaused = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "kafka_checkpoint_paused",
+			Help:      "1 while the unmined transaction gate has the tx Kafka consumer paused because the best height cannot be read, 0 otherwise",
+		},
+	)
+
 	prometheusKafkaBackpressurePaused = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: "teranode",
@@ -589,6 +611,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "validator",
 			Name:      "shed_unwind_total",
 			Help:      "Number of times a queue-full shed's store work was unwound (record deleted, then inputs unspent)",
+		},
+	)
+
+	prometheusValidatorShedRolledForwardKept = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "shed_rolled_forward_kept_total",
+			Help:      "Number of queue-full sheds of a record this attempt only rolled forward; the record is left finalized and locked for the unmined reload instead of being unwound",
 		},
 	)
 
@@ -688,6 +719,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "validator",
 			Name:      "existing_tx_locked_unmined_total",
 			Help:      "Number of resubmits that found an existing transaction record locked, unmined and not conflicting. Causes include a conflict resolution in flight, an interrupted submission and a block-context transaction left outside the template by a queue shed",
+		},
+	)
+
+	prometheusValidatorExistingTx = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "existing_tx_total",
+			Help:      "Number of transactions skipped because the UTXO store already holds them",
 		},
 	)
 }

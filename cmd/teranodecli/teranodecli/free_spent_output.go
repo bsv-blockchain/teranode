@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -112,16 +113,12 @@ func freeSpentOutput(ctx context.Context, store utxostore.Store, parent *chainha
 		return errors.NewStorageError("failed to look up spender %s", spender, err)
 	}
 
-	parentMeta, err := store.Get(ctx, parent, fields.Tx)
+	output, err := parentOutput(ctx, store, parent, vout)
 	if err != nil {
-		return errors.NewStorageError("failed to read parent %s", parent, err)
+		return err
 	}
 
-	if parentMeta.Tx == nil || int(vout) >= len(parentMeta.Tx.Outputs) {
-		return errors.NewInvalidArgumentError("parent %s has no output %d", parent, vout)
-	}
-
-	utxoHash, err := util.UTXOHashFromOutput(parent, parentMeta.Tx.Outputs[vout], vout)
+	utxoHash, err := util.UTXOHashFromOutput(parent, output, vout)
 	if err != nil {
 		return errors.NewProcessingError("failed to hash %s:%d", parent, vout, err)
 	}
@@ -156,6 +153,38 @@ func freeSpentOutput(ctx context.Context, store utxostore.Store, parent *chainha
 		parent, vout, spender, current.SpendingData.Vin, spender)
 
 	return nil
+}
+
+// parentOutput reads parent:vout from the parent's body, or, for a parent stored without its body
+// (utxostore_skipTxBodyBelowCheckpoint), from the parent outputs a spend reads.
+func parentOutput(ctx context.Context, store utxostore.Store, parent *chainhash.Hash, vout uint32) (*bt.Output, error) {
+	parentMeta, err := store.Get(ctx, parent, fields.Tx)
+	if err != nil {
+		return nil, errors.NewStorageError("failed to read parent %s", parent, err)
+	}
+
+	if parentMeta.Tx != nil {
+		if int(vout) >= len(parentMeta.Tx.Outputs) || parentMeta.Tx.Outputs[vout] == nil {
+			return nil, errors.NewInvalidArgumentError("parent %s has no output %d", parent, vout)
+		}
+
+		return parentMeta.Tx.Outputs[vout], nil
+	}
+
+	answers, err := store.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *parent, Vout: vout}})
+	if err != nil {
+		return nil, errors.NewStorageError("failed to read parent %s", parent, err)
+	}
+
+	if answers[0].Err != nil {
+		return nil, errors.NewStorageError("failed to read parent %s", parent, answers[0].Err)
+	}
+
+	if answers[0].Status != utxostore.ParentOutputMined && answers[0].Status != utxostore.ParentOutputNotMined {
+		return nil, errors.NewInvalidArgumentError("parent %s has no output %d", parent, vout)
+	}
+
+	return &bt.Output{Satoshis: answers[0].Satoshis, LockingScript: answers[0].LockingScript}, nil
 }
 
 func describeSpender(resp *utxostore.SpendResponse) string {

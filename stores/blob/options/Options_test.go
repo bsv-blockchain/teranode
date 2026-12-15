@@ -248,12 +248,14 @@ func TestFileOptionsToQuery(t *testing.T) {
 			WithDeleteAt(bhr),
 			WithFilename("test.txt"),
 			WithAllowOverwrite(true),
+			WithFormatVersion(fileformat.FormatVersion2),
 		}
 
 		query := FileOptionsToQuery(fileformat.FileTypeSubtreeMeta, opts...)
 
 		assert.Equal(t, "5", query.Get("dah"))
 		assert.Equal(t, "test.txt", query.Get("filename"))
+		assert.Equal(t, "2", query.Get(FormatVersionQueryParam))
 		assert.Equal(t, fileformat.FileTypeSubtreeMeta.String(), query.Get("fileType"))
 		assert.Empty(t, query.Get("allowOverwrite"), "FileOptionsToQuery never emits overwrite; only HTTPStore.SetFromReader adds it, to a POST")
 	})
@@ -269,9 +271,10 @@ func TestQueryToFileOptions(t *testing.T) {
 
 	t.Run("All query parameters", func(t *testing.T) {
 		query := url.Values{
-			"blockHeightRetention": []string{"5"},
-			"filename":             []string{"test.txt"},
-			"allowOverwrite":       []string{"true"},
+			"blockHeightRetention":  []string{"5"},
+			"filename":              []string{"test.txt"},
+			"allowOverwrite":        []string{"true"},
+			FormatVersionQueryParam: []string{"2"},
 		}
 
 		opts, err := QueryToFileOptions(query)
@@ -280,7 +283,17 @@ func TestQueryToFileOptions(t *testing.T) {
 
 		assert.Equal(t, uint32(5), options.DAH)
 		assert.Equal(t, "test.txt", options.Filename)
+		assert.Equal(t, fileformat.FormatVersion2, options.FormatVersion)
 		assert.False(t, options.AllowOverwrite, "QueryToFileOptions must never reconstruct overwrite")
+	})
+
+	// A version the server does not write is refused rather than written under another header.
+	t.Run("Unknown format version", func(t *testing.T) {
+		for _, version := range []string{"0", "1", "3", "two"} {
+			_, err := QueryToFileOptions(url.Values{FormatVersionQueryParam: []string{version}})
+			require.Error(t, err, version)
+			require.True(t, errors.Is(err, errors.ErrInvalidArgument), "got %v", err)
+		}
 	})
 
 	t.Run("Invalid DAH", func(t *testing.T) {

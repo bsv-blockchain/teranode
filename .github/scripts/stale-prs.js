@@ -330,8 +330,12 @@ function plan(prs, now, cfgIn) {
 // Summary
 // ---------------------------------------------------------------------------
 
+// Backslashes first, so an escape in the value cannot unescape the pipe after it.
 function cell(s) {
-  return String(s === null || s === undefined ? '' : s).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r\n|\r|\n/g, ' ');
 }
 
 function prRef(d, repo) {

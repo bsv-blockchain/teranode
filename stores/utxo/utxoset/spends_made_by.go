@@ -34,7 +34,7 @@ const spendsMadeBySQL = `
 SELECT k.pos, j.spending_vin, j.satoshis, j.script, j.hash_override
   FROM unnest($1::uuid[], $2::bytea[], $3::int[]) AS k(ukey, txid, pos)
   JOIN spend_journal j
-    ON j.ukey = k.ukey AND j.txid = k.txid AND j.spending_txid = $4::bytea`
+    ON j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid AND j.spending_txid = $4::bytea`
 
 // SpendsMadeBy returns the UTXOs this transaction consumed, as records this store's own Unspend
 // can restore.

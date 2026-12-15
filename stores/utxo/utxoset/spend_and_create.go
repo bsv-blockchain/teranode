@@ -252,7 +252,7 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		}
 
 		if len(spendErrors) > 0 {
-			return nil, spends, errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", len(spendErrors), len(spends), spendErrors[0])
+			return nil, spends, spendsFailed(spends, len(spendErrors), len(spends), spendErrors[0])
 		}
 
 		if options.SpendOnly {
@@ -263,6 +263,14 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 			committed = true
 
 			return nil, spends, nil
+		}
+	}
+
+	// The child's copy of its parents' lane positions from what its spends answered, when the
+	// caller brought none: the bulk paths spend parents they never read.
+	if s.laneShadow && !options.CreateOnly && options.ParentLanePositions == nil {
+		if parents := utxo.SpendLanePositions(tx, spends); parents != nil {
+			opts = append(opts[:len(opts):len(opts)], utxo.WithParentLanePositions(parents))
 		}
 	}
 

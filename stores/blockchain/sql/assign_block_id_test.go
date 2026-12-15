@@ -199,8 +199,12 @@ func TestReservationSweep_RunsWithInMemoryChainCheckDisabled(t *testing.T) {
 
 	ctx := context.Background()
 
-	// A stale reservation, older than staleReservationSweepAge.
-	staleHash := chainhash.HashH([]byte("toggle-off-stale"))
+	// A stale reservation, older than staleReservationSweepAge, beside a stored block: the one
+	// kind of reservation the sweep reclaims.
+	_, _, err = s.StoreBlock(ctx, block1, "")
+	require.NoError(t, err)
+
+	staleHash := *block1.Hash()
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO block_id_reservations (hash, block_id, reserved_at) VALUES ($1, $2, datetime('now','-2 hours'))`,
 		staleHash[:], uint64(7777))
@@ -327,9 +331,9 @@ func TestAssignBlockID_DurableReservationClearedOnCommit(t *testing.T) {
 	require.False(t, ok, "durable reservation row must be cleared on commit")
 }
 
-// TestSweepStaleReservations verifies the age-based sweep reclaims durable
-// reservations for blocks that were fetched but never committed (bounding table
-// growth), while leaving in-flight reservations untouched.
+// TestSweepStaleReservations pins what the sweep reclaims: an old reservation beside a stored block.
+// An old reservation of a block that is not stored marks a quick validation that may have stopped
+// part way, and is kept however old it is, as is a fresh one.
 func TestSweepStaleReservations(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	storeURL, err := url.Parse("sqlitememory:///")
@@ -354,11 +358,23 @@ func TestSweepStaleReservations(t *testing.T) {
 	freshID, err := s.AssignBlockID(ctx, &freshHash)
 	require.NoError(t, err)
 
-	s.sweepStaleReservations(ctx)
+	// An old reservation left beside a stored block, as a store racing AssignBlockID leaves it.
+	_, _, err = s.StoreBlock(ctx, block1, "")
+	require.NoError(t, err)
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO block_id_reservations (hash, block_id, reserved_at) VALUES ($1, $2, datetime('now','-2 hours'))`,
+		block1.Hash()[:], uint64(99998))
+	require.NoError(t, err)
+
+	s.SweepStaleReservations(ctx)
 
 	_, ok, err := s.durableReservationID(ctx, &staleHash)
 	require.NoError(t, err)
-	require.False(t, ok, "stale reservation (older than sweep age) must be reclaimed")
+	require.True(t, ok, "an old reservation of a block that is not stored must be kept")
+
+	_, ok, err = s.durableReservationID(ctx, block1.Hash())
+	require.NoError(t, err)
+	require.False(t, ok, "an old reservation beside a stored block must be reclaimed")
 
 	id, ok, err := s.durableReservationID(ctx, &freshHash)
 	require.NoError(t, err)

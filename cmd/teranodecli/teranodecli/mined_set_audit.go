@@ -192,10 +192,10 @@ func (a *minedSetAuditor) auditBlock(ctx context.Context, hash *chainhash.Hash, 
 
 		found++
 
-		// A transaction quick validation stamped is created locked and unlocked only after the
-		// block commits. One that carries the id but is still locked was stamped by an attempt
-		// that fell through to full validation, or by a commit whose unlock failed after the
-		// block was stored, and nothing unlocked it.
+		// A transaction quick validation stamped is created locked, and this build unlocks it
+		// before it stores the block, storing nothing if the unlock fails. One that carries the
+		// id but is still locked was left by an older build: an attempt that fell through to
+		// full validation, or a commit whose unlock failed after the block was stored.
 		switch {
 		case !slices.Contains(data.BlockIDs, meta.ID):
 			finding.Reason = "does not carry the block id"
@@ -385,8 +385,8 @@ const minedSetAuditLongHelp = `teranode-cli audit-mined-set --start-height=<h> -
 Lists main-chain blocks stored with mined_set true whose sampled transactions do not carry
 the block's id in the UTXO store, or carry it with their outputs still locked. Releases before PR 2180 could store such a block when a
 catch-up block fell from quick validation to full validation, or when a ProcessBlock caller
-supplied a block_id. A quick-validated block whose unlock failed after it was stored also
-leaves its transactions tagged but locked. Nothing tags or unlocks those transactions
+supplied a block_id. In older builds a quick-validated block whose unlock failed after it
+was stored also left its transactions tagged but locked. Nothing tags or unlocks those transactions
 afterwards, and a later block spending one of their outputs can fail.
 
 It samples two transactions per block (the first after the coinbase and the first of the
@@ -396,10 +396,6 @@ the subtree's hash, whose node count is too small for the block, or whose first 
 does not start with the coinbase placeholder), or no sampled transaction is in the UTXO
 store; UNCHECKED is not a pass. Blocks on a netting UTXO store's below-checkpoint route are skipped: full
 validation never stores them.
-
-Quick validation stores a block with mined_set true and unlocks its outputs just after, so
-a block being committed while the audit runs can show as locked; run it again for that
-height before acting on it.
 
 Remedy: there is no in-place repair. Resync an affected node.
 
