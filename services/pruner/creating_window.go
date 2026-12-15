@@ -44,7 +44,7 @@ import (
 // pruner_creatingTxSweepStartLookBack heights below its top. It reaches back that many heights below the
 // window top of the lowest block the pruner was told of since the start, whether or not a pass ran for
 // it; the band's first cycle after the start begins at that reach, so it reads what the window left
-// out first, and anything older within one cycle.
+// out first, and anything older by the end of the next cycle.
 // Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
 // only the unmined pool.
 
