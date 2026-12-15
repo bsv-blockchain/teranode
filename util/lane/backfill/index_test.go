@@ -62,6 +62,8 @@ func TestJudge(t *testing.T) {
 		{"main-chain and fork block", []Copy{mined(70, 700_000, 0), mined(8, 700_001, 1)}, NumberedInBlock, []placement{{700_001, 1, 8}}},
 		{"the same place from two copies", []Copy{identity(mined(7, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7}}},
 		{"seeded: block ID 0 at its height", []Copy{identity(mined(0, 700_001, 0))}, NumberedInBlock, []placement{{700_001, 0, 8}}},
+		{"seeded, then mined again in another subtree of that block", []Copy{identity(mined(0, 700_000, 0)), mined(7, 700_000, 3)}, NumberedInBlock, []placement{{700_000, 3, 7}}},
+		{"seeded beside a main-chain block at another height", []Copy{identity(mined(0, 700_001, 0)), mined(7, 700_000, 0)}, TwoPlaces, nil},
 		{"seeded at a height past the tip", []Copy{identity(mined(0, 800_000, 0))}, SeededPastTip, nil},
 		{"seeded past the tip beside a main-chain block", []Copy{identity(mined(7, 700_000, 0)), mined(0, 800_000, 0)}, SeededPastTip, nil},
 		{"seeded past the tip beside a position", []Copy{positioned, mined(0, 800_000, 0)}, SeededPastTip, nil},

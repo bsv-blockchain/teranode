@@ -88,13 +88,16 @@ type placement struct {
 
 // judge decides from every copy of a transaction whether it takes a backfill position and where.
 // A copy holding a value that is not a valid position is read as holding none; the audit counts
-// that value as a fault on its own.
+// that value as a fault on its own. A seeded copy (block ID 0) places the transaction at the
+// main-chain block at its height only when no other copy names that block: a record the seeder
+// wrote keeps block ID 0 beside the real block when that block is mined again, and the real copy
+// knows the subtree.
 func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 	var (
 		own                         uint64
 		coinbase, identity, offMain bool
 		seededPastTip               bool
-		placed                      []placement
+		placed, seeded              []placement
 	)
 
 	for _, c := range copies {
@@ -120,7 +123,7 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 				continue
 			}
 
-			placed = append(placed, placement{height: c.Height, subtree: c.Subtree, blockID: id})
+			seeded = append(seeded, placement{height: c.Height, subtree: c.Subtree, blockID: id})
 
 			continue
 		}
@@ -142,6 +145,12 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 		return Positioned, nil
 	case coinbase:
 		return CoinbaseUnpositioned, nil
+	}
+
+	for _, s := range seeded {
+		if !slices.ContainsFunc(placed, func(p placement) bool { return p.blockID == s.blockID }) {
+			placed = append(placed, s)
+		}
 	}
 
 	slices.SortFunc(placed, func(a, b placement) int {
