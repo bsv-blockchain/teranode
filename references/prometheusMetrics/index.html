@@ -8146,9 +8146,14 @@
 <td>Number of subtrees in the subtree exists cache</td>
 </tr>
 <tr>
+<td><code>teranode_blockvalidation_queued_subtree_keeps_total</code></td>
+<td>CounterVec</td>
+<td>Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by <code>result</code> label: <code>kept</code>, <code>waiting</code> (the parent is neither stored nor checked yet; the block is held, and counted again when its keep runs once the parent passes its check or is validated), <code>dropped</code> (a waiting block pushed out of the full hold, or listing more subtrees than it holds; its files keep their arrival height), <code>not_checked</code> (the header failed its check: its difficulty, target or timestamp, no more chain work than the best block, or a failed read or the 5 s check deadline), <code>not_bound</code> (the first or last subtree file could not be read, or the fetched list failed the header's merkle binding), <code>no_slot</code> (the keep slot, or both binding slots, stayed taken past the 5 s wait), <code>deadline</code> (stopped before every subtree), <code>store_failure</code> or <code>absent</code> (a listed subtree had neither its subtree nor its to-check file in the store yet; files that arrive later keep their arrival height). A block not kept can lose its subtree files to the pruner before it is validated</td>
+</tr>
+<tr>
 <td><code>teranode_blockvalidation_recovered_panics_total</code></td>
 <td>CounterVec</td>
-<td>Panics recovered in block validation, by <code>path</code> label: <code>worker</code>, <code>catchup</code>, <code>kafka</code> or <code>block_found</code>, or for an errgroup goroutine those start, <code>catchup_fetch</code>, <code>block_validation</code> or <code>service</code>. Each one is a bug in the node. The stack, and on most paths the block hash, are in the <code>PANIC</code> log line</td>
+<td>Panics recovered in block validation, by <code>path</code> label: <code>worker</code>, <code>catchup</code>, <code>kafka</code> or <code>block_found</code> (which also counts a queued block's subtree keep goroutines), or for an errgroup goroutine those start, <code>catchup_fetch</code>, <code>block_validation</code> or <code>service</code>. Each one is a bug in the node. The stack, and on most paths the block hash, are in the <code>PANIC</code> log line</td>
 </tr>
 </tbody>
 </table>
