@@ -465,6 +465,7 @@ func TestAuditLaneCoverageNumbersTheStore(t *testing.T) {
 	paged, second, third, seeded, unmined, offMain := chainhash.Hash{0x10}, chainhash.Hash{0x20}, chainhash.Hash{0x30}, chainhash.Hash{0x40}, chainhash.Hash{0x50}, chainhash.Hash{0x60}
 	positioned, coinbase, coinbaseNoPosition, unreadable := chainhash.Hash{0x70}, chainhash.Hash{0x80}, chainhash.Hash{0x90}, chainhash.Hash{0xA0}
 	numbered, outside, slotted, rewound := chainhash.Hash{0xB0}, chainhash.Hash{0xC0}, chainhash.Hash{0xD0}, chainhash.Hash{0x71}
+	parentOutside := chainhash.Hash{0xE0}
 
 	// The paged parent's spender was pruned: its slot is spent and holds no position. Its page is
 	// not numbered again.
@@ -487,6 +488,10 @@ func TestAuditLaneCoverageNumbersTheStore(t *testing.T) {
 	record(slotted, false, lane.Pack(3, 7), list(11), list(100), list(0), aerospike.BinMap{
 		fields.Utxos.String():                 []interface{}{spent, spent, spent, spent},
 		fields.SpendingLanePositions.String(): slots(lane.Pack(lane.CoinbaseLane, 11), lane.Pack(lane.BackfillLane, 12), lane.Pack(lane.BackfillLane, 3), lane.CheckpointSpender),
+	})
+	// A parent copy naming 255:12, outside segment 1.
+	record(parentOutside, false, lane.Pack(3, 8), list(11), list(100), list(0), aerospike.BinMap{
+		fields.ParentLanePositions.String(): []interface{}{signed(lane.Pack(lane.BackfillLane, 12))},
 	})
 
 	chain := audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, Hash: chainhash.Hash{11}}, {ID: 12, Height: 101, Hash: chainhash.Hash{12}}, {ID: 13, Height: 102, Hash: chainhash.Hash{13}}}, 0)
@@ -520,6 +525,7 @@ func TestAuditLaneCoverageNumbersTheStore(t *testing.T) {
 		audit.SlotPosition:         1, // the spender at 255:3, inside segment 1
 		audit.SlotCheckpoint:       1,
 		audit.SlotEmpty:            2, // the paged parent and its page: the spender was pruned
+		audit.ParentsConversionOut: 1,
 		audit.PageWithoutOwn:       1,
 	} {
 		require.Equal(t, want, tally.Counts[count], "%s; counts %v", count, tally.Counts)
