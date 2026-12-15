@@ -284,7 +284,7 @@ func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool)
 		return false, nil
 	}
 
-	if _, err := s.carryUnminedBodies(ctx, bound*TxBodyPartitionBlocks); err != nil {
+	if _, err := s.carryUnminedBodies(ctx, bound*TxBodyPartitionBlocks, height); err != nil {
 		return false, err
 	}
 
@@ -329,8 +329,16 @@ SELECT i.txid, b.raw_tx
 ON CONFLICT (txid) DO NOTHING`
 
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
-// tx_body_carry, and returns how many it copied. See carryUnminedBodySQL.
-func (s *Store) carryUnminedBodies(ctx context.Context, bound uint32) (int64, error) {
+// tx_body_carry, and returns how many it copied. See carryUnminedBodySQL. At
+// utxostore_laneMigration lanes the same read first retires the identity rows the lane index says
+// are settled at or below height, the pruner's height, and carries only the rest (retireAndCarry).
+func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (int64, error) {
+	if s.stopsMinedWrites() {
+		if n, ok, err := s.retireAndCarry(ctx, bound, height); ok || err != nil {
+			return n, err
+		}
+	}
+
 	tag, err := s.pool.Exec(ctx, carryUnminedBodySQL, int32(bound)) //nolint:gosec // a height fits int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] carry bodies of unmined transactions below height %d", bound, err)
