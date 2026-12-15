@@ -290,22 +290,28 @@ func TestCreatingWindowListsARecordUntilItIsFinalOrGone(t *testing.T) {
 
 // A hold keeps the creating state, so it stays listed until it is gone.
 func TestCreatingWindowKeepsAHoldListed(t *testing.T) {
-	w := newWindowStore(t)
-	s := newWindowServer(t, w)
+	for _, md := range []meta.Data{{Hold: true, Creating: true}, {Hold: true}} {
+		t.Run(fmt.Sprintf("creating=%v", md.Creating), func(t *testing.T) {
+			w := newWindowStore(t)
+			s := newWindowServer(t, w)
 
-	hold := w.file(97, 1)
-	w.getResp[hold] = &meta.Data{Hold: true, Creating: true}
+			hold := w.file(97, 1)
+			w.getResp[hold] = &meta.Data{Hold: true, Creating: true}
 
-	_, taken := pass(t, s, w, 100)
-	require.Equal(t, []chainhash.Hash{hold}, taken)
+			_, taken := pass(t, s, w, 100)
+			require.Equal(t, []chainhash.Hash{hold}, taken)
 
-	pass(t, s, w, 120)
-	require.Equal(t, 1, w.batchReads, "precondition: the pass read it by key")
-	require.Contains(t, s.creatingWin.list, hold)
+			w.getResp[hold] = &md
 
-	delete(w.getResp, hold)
-	pass(t, s, w, 121)
-	require.NotContains(t, s.creatingWin.list, hold)
+			pass(t, s, w, 120)
+			require.Equal(t, 1, w.batchReads, "precondition: the pass read it by key")
+			require.Contains(t, s.creatingWin.list, hold)
+
+			delete(w.getResp, hold)
+			pass(t, s, w, 121)
+			require.NotContains(t, s.creatingWin.list, hold)
+		})
+	}
 }
 
 // With more listed records than the per-pass cap, each pass takes the ones that waited longest, so a

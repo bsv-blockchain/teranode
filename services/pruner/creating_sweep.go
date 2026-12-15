@@ -16,9 +16,10 @@ import (
 // defaultCreatingSweepMaxPerPass is the per-pass cap used when
 // Pruner.CreatingTxSweepMaxPerPass is zero. The cap bounds the hashes a pass takes and so
 // the serial roll-forward loop, which does not grow with the unmined backlog after a crash
-// burst. It does not bound the store-side scan (see QueryStaleCreatingTxs). A backlog above the cap is not swept in order: each pass takes one page of it, and the
+// burst. It does not bound the store-side scan (see QueryStaleCreatingTxs). At off and shadow a backlog above the cap is not swept in order: each pass takes one page of it, and the
 // store hands back a different page each time (see the note on convergence at sweepCreatingTxs),
-// so a record beyond the cap is reached on a later pass, not necessarily the next one.
+// so a record beyond the cap is reached on a later pass, not necessarily the next one. At lanes the
+// pass takes listed records that waited longest first and new ones in hash rotation (creating_window.go).
 const defaultCreatingSweepMaxPerPass = 1000
 
 type handOffStage uint8
@@ -84,7 +85,7 @@ type handOff struct {
 // block leaves the longest chain: the mark off the chain removes the stamp, and the roll-forward
 // then completes a record with no block ID as conflicting.
 //
-// Convergence above the cap. The query has no cursor: every pass asks for one page of at most
+// Convergence above the cap, at off and shadow. The query has no cursor: every pass asks for one page of at most
 // pruner_creatingTxSweepMaxPerPass records from the whole range. A record whose parent is still
 // creating is left for a later pass, and it heals in a pass that takes it after its parent has
 // healed, so a backlog of dependent records drains only as fast as the pages happen to cover
@@ -124,7 +125,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 	}
 
 	if len(hashes) == maxPerPass {
-		s.logger.Infof("[pruner][creating-sweep][%d] hit per-pass cap of %d; the stale creating txs beyond it are taken by later passes, in no fixed order", blockHeight, maxPerPass)
+		s.logger.Infof("[pruner][creating-sweep][%d] hit per-pass cap of %d; the stale creating txs beyond it are taken by later passes", blockHeight, maxPerPass)
 	}
 
 	s.logger.Infof("[pruner][creating-sweep][%d] healing %d stale creating txs", blockHeight, len(hashes))
