@@ -8606,8 +8606,12 @@ create-if-missing schema steps.</p>
 <code>utxostore_laneMigration=shadow</code> from the next start of every process. This build converts only a
 store synced at shadow, where every record already holds its lane position: it runs the
 <code>audit-lane-coverage</code> scan over the whole store and records an empty conversion segment at the best
-block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
-that fails part way continues from what it recorded when run again.</p>
+block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
+record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
+<code>--dry-run</code> fills nothing and writes no lane map row, manifest or segment; opening the stores
+still makes their normal startup writes (see <code>--help</code>). Stop every teranode process first. A run that fails part way continues
+from what it recorded when run again.</p>
 <p>At <code>off</code>, a process that creates records, a seeder run that imports UTXOs (any run without
 <code>-skipUTXOs</code>) and seedimport refuse to start while the conversion is complete. <code>--reopen</code> records an empty, unfinished segment above the complete one, so
 they may start; shadow is then not strict until a run without <code>--reopen</code> completes a segment again.</p>
