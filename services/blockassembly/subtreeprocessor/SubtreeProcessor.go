@@ -46,6 +46,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -781,6 +782,11 @@ type SubtreeProcessor struct {
 	// the ordinary startup path, not a fault. Without this the signal reports
 	// every restart as an unbounded-growth incident.
 	consumerStarted atomic.Bool
+
+	// deferredMarkOff holds the transactions a reorg left unmarked because the lane index could not
+	// judge them, until block assembly takes them for its recheck (TakeDeferredMarkOffs).
+	deferredMarkOffMu sync.Mutex
+	deferredMarkOff   []chainhash.Hash
 }
 
 type State uint32
@@ -2103,7 +2109,11 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	//
 	// Block assembly can hold billions of transactions, so they go to the store a
 	// bounded chunk at a time: one list of them all is 32 bytes a transaction.
-	{
+	//
+	// At utxostore_laneMigration lanes the sweep does not run: it exists so the reload, which reads by
+	// unmined_since, finds transactions a mined write cleared it on, and at lanes nothing clears it.
+	// Its mark off, unjudged against the chain, would take markOwed from a creating record that may be mined.
+	if stp.settings == nil || stp.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
 		currentSubtree := stp.currentSubtree.Load()
 
 		nodeCount := len(currentSubtree.Nodes)
@@ -2178,9 +2188,9 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		if marked > 0 {
 			stp.logger.Infof("[SubtreeProcessor][reset] marked %d assembly txs as not on longest chain before clearing state", marked)
 		}
-
-		stp.reorgPendingD1 = nil
 	}
+
+	stp.reorgPendingD1 = nil
 
 	stp.phases.done("mark_assembly")
 
@@ -7235,6 +7245,31 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		lastBlockHeaderIDs[header.ID] = true
 	}
 
+	// At utxostore_laneMigration lanes no mined write fills block IDs, so a transaction a lane row of
+	// the chain left after the invalid block takes stays on it, and one the lane index cannot judge is
+	// not marked: the mark off would remove the markOwed stamp of a creating record that may be mined.
+	var (
+		laneSnap *lane.IndexSnapshot
+		laneView *lane.ChainView
+		unjudged []chainhash.Hash
+	)
+
+	readFields := []fields.FieldName{fields.BlockIDs}
+
+	atLanes := stp.settings != nil && stp.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if atLanes {
+		readFields = append(readFields, fields.LanePosition)
+
+		if laneSnap = lanereader.Current().Snapshot(); laneSnap != nil {
+			var loaded bool
+			if laneView, loaded = laneSnap.ViewFrom(*invalidBlock.Header.HashPrevBlock); !loaded {
+				stp.logger.Warnf("[reorgBlocks] the lane index has not loaded block %s, the parent of invalid block %s", invalidBlock.Header.HashPrevBlock, invalidBlock.String())
+			}
+		} else {
+			stp.logger.Warnf("[reorgBlocks] the lane index is not ready to judge the transactions of invalid block %s", invalidBlock.String())
+		}
+	}
+
 	txMetas := make([]*meta.Data, len(markNotOnLongestChain))
 	g, gCtx := errgroup.WithContext(ctx)
 	// Use SafeSetLimit (matching every other SetLimit call in this file): it
@@ -7248,7 +7283,7 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 	for idx, hash := range markNotOnLongestChain {
 		h := hash // per-iteration copy for pointer safety
 		g.Go(func() error {
-			txMeta, err := stp.utxoStore.Get(gCtx, &h, fields.BlockIDs)
+			txMeta, err := stp.utxoStore.Get(gCtx, &h, readFields...)
 			if err != nil {
 				return errors.NewProcessingError("[reorgBlocks] error getting transaction from utxo store", err)
 			}
@@ -7268,6 +7303,19 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		if txMeta == nil {
 			// transaction not found, not OK
 			return nil, errors.NewProcessingError("[reorgBlocks] transaction %s not found on longest chain", hash.String())
+		}
+
+		if atLanes {
+			// A transaction with no lane position is left for block assembly's recheck too, which
+			// marks it off if it carries no markOwed stamp and keeps a stamped one on the recheck.
+			taken, judged := lanereader.JudgeTaken(laneSnap, laneView, txMeta.LanePosition)
+			if !judged {
+				unjudged = append(unjudged, hash)
+			}
+
+			if taken || !judged {
+				continue
+			}
 		}
 
 		if len(txMeta.BlockIDs) == 1 && txMeta.BlockIDs[0] == invalidBlock.ID {
@@ -7298,7 +7346,27 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		}
 	}
 
+	if len(unjudged) > 0 {
+		stp.logger.Warnf("[reorgBlocks] the lane index cannot judge %d transactions of invalid block %s against the chain, so they are left for block assembly's recheck", len(unjudged), invalidBlock.String())
+
+		stp.deferredMarkOffMu.Lock()
+		stp.deferredMarkOff = append(stp.deferredMarkOff, unjudged...)
+		stp.deferredMarkOffMu.Unlock()
+	}
+
 	return checkMarkNotOnLongestChain, nil
+}
+
+// TakeDeferredMarkOffs returns, and forgets, the transactions a reorg did not mark off the longest
+// chain because the lane index could not judge them, for block assembly's recheck.
+func (stp *SubtreeProcessor) TakeDeferredMarkOffs() []chainhash.Hash {
+	stp.deferredMarkOffMu.Lock()
+	defer stp.deferredMarkOffMu.Unlock()
+
+	hashes := stp.deferredMarkOff
+	stp.deferredMarkOff = nil
+
+	return hashes
 }
 
 // setTxCountFromSubtrees recalculates the total transaction count

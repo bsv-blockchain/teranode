@@ -3,6 +3,7 @@ package backfill
 import (
 	"bytes"
 	"context"
+	"iter"
 	"sort"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -35,6 +36,32 @@ type Source struct {
 	SourceTipHash    chainhash.Hash
 	Blocks           []SourceBlock
 	Suffix           []chainhash.Hash
+}
+
+// StreamSource is a Source whose blocks are read one at a time, for a frozen source too large to
+// hold in memory: Blocks yields the main-chain blocks to number in rising height, and an error it
+// yields ends the numbering.
+type StreamSource struct {
+	SourceTipBlockID uint32
+	SourceTipHash    chainhash.Hash
+	Blocks           iter.Seq2[SourceBlock, error]
+	Suffix           []chainhash.Hash
+}
+
+// Stream returns the source as a StreamSource.
+func (s Source) Stream() StreamSource {
+	return StreamSource{
+		SourceTipBlockID: s.SourceTipBlockID,
+		SourceTipHash:    s.SourceTipHash,
+		Suffix:           s.Suffix,
+		Blocks: func(yield func(SourceBlock, error) bool) {
+			for _, b := range s.Blocks {
+				if !yield(b, nil) {
+					return
+				}
+			}
+		},
+	}
 }
 
 // Facts answers what the frozen stores hold about a transaction. Both calls must give the same
@@ -159,32 +186,52 @@ func takesPosition(txid chainhash.Hash, facts Facts) (bool, error) {
 // a block and the suffix, fails. It allocates nothing: positions follow from the manifest's first
 // position and the order.
 func Number(ctx context.Context, m *Manifest, src Source, facts Facts, seen Seen) (lane.ConversionSegment, error) {
+	return NumberStream(ctx, m, src.Stream(), facts, seen)
+}
+
+// NumberStream is Number over a source read one block at a time. It appends nothing until it has
+// checked every block the manifest already holds, so a source shorter than the manifest fails
+// having written nothing.
+func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Facts, seen Seen) (lane.ConversionSegment, error) {
 	written := m.Blocks()
-
-	if len(written) > len(src.Blocks) || (m.Finished() && len(written) != len(src.Blocks)) {
-		return lane.ConversionSegment{}, errors.NewProcessingError("manifest holds %d blocks, the source %d", len(written), len(src.Blocks))
-	}
-
 	header := m.Header()
 	if src.SourceTipBlockID != header.SourceTipBlockID || src.SourceTipHash != header.SourceTipHash {
 		return lane.ConversionSegment{}, errors.NewProcessingError("source tip block %d (%s) differs from manifest tip block %d (%s); the source changed", src.SourceTipBlockID, src.SourceTipHash.String(), header.SourceTipBlockID, header.SourceTipHash.String())
 	}
 
-	for i, b := range src.Blocks {
-		if err := ctx.Err(); err != nil {
+	var (
+		count      int
+		lastHeight uint32
+	)
+
+	for b, err := range src.Blocks {
+		if err != nil {
 			return lane.ConversionSegment{}, err
 		}
 
-		if i > 0 && b.Height <= src.Blocks[i-1].Height {
-			return lane.ConversionSegment{}, errors.NewProcessingError("source block %d at height %d does not rise above %d", i, b.Height, src.Blocks[i-1].Height)
+		if err = ctx.Err(); err != nil {
+			return lane.ConversionSegment{}, err
 		}
+
+		i := count
+		count++
+
+		if i >= len(written) && m.Finished() {
+			return lane.ConversionSegment{}, errors.NewProcessingError("manifest holds %d blocks, the source more", len(written))
+		}
+
+		if i > 0 && b.Height <= lastHeight {
+			return lane.ConversionSegment{}, errors.NewProcessingError("source block %d at height %d does not rise above %d", i, b.Height, lastHeight)
+		}
+
+		lastHeight = b.Height
 
 		order, err := BlockOrder(b, facts)
 		if err != nil {
 			return lane.ConversionSegment{}, err
 		}
 
-		if err = placeOnce(seen, order); err != nil {
+		if err = placeOnce(ctx, seen, order); err != nil {
 			return lane.ConversionSegment{}, err
 		}
 
@@ -201,16 +248,27 @@ func Number(ctx context.Context, m *Manifest, src Source, facts Facts, seen Seen
 		}
 	}
 
+	if count < len(written) {
+		return lane.ConversionSegment{}, errors.NewProcessingError("manifest holds %d blocks, the source %d", len(written), count)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
 	suffix, err := SuffixOrder(src.Suffix, facts)
 	if err != nil {
 		return lane.ConversionSegment{}, err
 	}
 
-	if err = placeOnce(seen, suffix); err != nil {
+	if err = placeOnce(ctx, seen, suffix); err != nil {
 		return lane.ConversionSegment{}, err
 	}
 
-	if m.HasSuffix() {
+	// An empty suffix writes no suffix record, so a segment that assigns nothing has the same
+	// manifest whichever run wrote it.
+	switch {
+	case m.HasSuffix():
 		stored, _, err := m.SuffixTxIDs()
 		if err != nil {
 			return lane.ConversionSegment{}, err
@@ -219,15 +277,25 @@ func Number(ctx context.Context, m *Manifest, src Source, facts Facts, seen Seen
 		if !sameTxIDs(stored, suffix) {
 			return lane.ConversionSegment{}, errors.NewProcessingError("the suffix differs from the one already recorded; the source changed")
 		}
-	} else if _, err = m.AppendSuffix(suffix); err != nil {
-		return lane.ConversionSegment{}, err
+	case len(suffix) == 0:
+	case m.Finished():
+		return lane.ConversionSegment{}, errors.NewProcessingError("the source has a suffix the finished manifest does not; the source changed")
+	default:
+		if _, err = m.AppendSuffix(suffix); err != nil {
+			return lane.ConversionSegment{}, err
+		}
 	}
 
 	return m.Finish()
 }
 
-func placeOnce(seen Seen, txids []chainhash.Hash) error {
+func placeOnce(ctx context.Context, seen Seen, txids []chainhash.Hash) error {
 	for _, txid := range txids {
+		// A large suffix can take hours to place on disk, so a cancel is checked per transaction.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		dup, err := seen.Add(txid)
 		if err != nil {
 			return err

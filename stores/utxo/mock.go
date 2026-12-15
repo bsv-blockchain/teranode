@@ -82,6 +82,11 @@ func (m *MockUtxostore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceB
 	return nil, nil
 }
 
+// QueryCreatingTxsInRange mocks the creating query over a height range.
+func (m *MockUtxostore) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]CreatingTx, error) {
+	return nil, nil
+}
+
 // Create mocks the creation of transaction metadata in the UTXO store.
 // Returns the configured mock response for transaction creation operations.
 func (m *MockUtxostore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...CreateOption) (*meta.Data, error) {

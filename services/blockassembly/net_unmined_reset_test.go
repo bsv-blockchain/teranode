@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,16 +11,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobopts "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +56,10 @@ type failingMarkStore struct {
 	failBlockIDs bool
 	// duringMark runs inside every unmined mark, while the scratch files exist.
 	duringMark func()
+	// lanePositions are the records' lane positions, read with fields.LanePosition.
+	lanePositions map[chainhash.Hash]uint64
+	// stamped are the records carrying markOwed, read with fields.MarkOwed.
+	stamped []chainhash.Hash
 }
 
 func (s *failingMarkStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
@@ -56,6 +73,22 @@ func (s *failingMarkStore) BatchDecorate(_ context.Context, items []*utxo.Unreso
 
 		if wantBlockIDs && slices.Contains(s.onBestChain, it.Hash) {
 			it.Data = &meta.Data{BlockIDs: []uint32{s.blockID}}
+		}
+
+		if pos, ok := s.lanePositions[it.Hash]; ok && slices.Contains(requested, fields.LanePosition) {
+			if it.Data == nil {
+				it.Data = &meta.Data{}
+			}
+
+			it.Data.LanePosition = pos
+		}
+
+		if slices.Contains(s.stamped, it.Hash) && slices.Contains(requested, fields.MarkOwed) {
+			if it.Data == nil {
+				it.Data = &meta.Data{}
+			}
+
+			it.Data.MarkOwed = true
 		}
 	}
 
@@ -161,6 +194,23 @@ func TestMarkNetUnminedMoveBackTxs_AFailedMarkFailsTheReset(t *testing.T) {
 	require.Error(t, err)
 	require.Len(t, store.chunks, 1)
 	require.Equal(t, 2, store.calls, "no call after the failed one")
+}
+
+// A reset marks the net unmined at every step: at utxostore_laneMigration lanes the store's mark
+// off the chain still removes the markOwed stamp of a creating record.
+func TestMarkNetUnminedMoveBackTxs_MarksAtEveryStep(t *testing.T) {
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			ba, store, items := markerWithStore(t)
+			ba.settings.UtxoStore.LaneMigration = step
+
+			txs := hashesNamed("l0", "l1", "l2")
+			back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
+
+			require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+			require.Len(t, store.marked(), len(txs))
+		})
+	}
 }
 
 // Every block has several subtrees, read in parallel, and the forward block has
@@ -351,6 +401,311 @@ func TestMarkNetUnminedMoveBackTxs_RemarksWhatTheBestChainMinedMeanwhile(t *test
 
 	require.ElementsMatch(t, txs, store.marked())
 	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one mined on the best chain is marked as on it again")
+}
+
+// At utxostore_laneMigration lanes a moveBack transaction is judged against the best chain's lane rows
+// before the mark off: one a row took is marked as on it instead, and one the lane index cannot judge
+// goes to the recheck unmarked, without failing the reset.
+func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testing.T) {
+	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	ba, store, items := markerWithStore(t)
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	counting := &countingStateClient{ClientI: ba.blockchainClient}
+	ba.blockchainClient = counting
+
+	best, _, err := ba.blockchainClient.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+
+	_, bestMeta, err := ba.blockchainClient.GetBlockHeader(t.Context(), best.Hash())
+	require.NoError(t, err)
+
+	// The best block's row takes lane 1 positions 5 and 6.
+	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5, 6))
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*best.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	txs := hashesNamed("lr0", "lr1", "lr2")
+	store.lanePositions = map[chainhash.Hash]uint64{
+		txs[0]: lane.Pack(1, 9), // no row takes it
+		txs[1]: lane.Pack(1, 5), // the best block took it
+		txs[2]: lane.Pack(1, 3), // below what the index holds: it cannot tell
+	}
+
+	back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
+
+	require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+
+	require.Equal(t, []chainhash.Hash{txs[0]}, store.marked(), "only the one no row took is marked off")
+	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one a row of the best chain took is marked as on it instead")
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "the one the index cannot judge is left for the recheck")
+	require.Equal(t, []chainhash.Hash{txs[2]}, recordedLaneRecheck(t, ba), "it is recorded, since it keeps its stamp")
+
+	// A restart reads it back.
+	ba.skippedForkRecheck = nil
+	require.NoError(t, ba.finishSkippedForkMarkAtStart(t.Context()))
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck)
+
+	writes := counting.recheckWrites
+
+	judged, err := ba.recheckSkippedForkMarks(t.Context())
+	require.NoError(t, err)
+	require.False(t, judged)
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "a recheck the index still cannot judge keeps it owed")
+	require.Equal(t, writes, counting.recheckWrites, "a recheck that changes nothing, which runs on every pass while one is owed, writes no record")
+
+	// The index now holds lane 1 from position 1, and no row takes 3: the recheck finishes the mark off.
+	rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
+	require.NoError(t, err)
+
+	idx = lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*best.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	// A lane the index holds nothing of stays unjudged, so the recheck records again before its mark off.
+	still := chainhash.HashH([]byte("lr3"))
+	store.lanePositions[still] = lane.Pack(2, 1)
+	ba.addSkippedForkRecheck([]chainhash.Hash{still})
+
+	var duringMark []chainhash.Hash
+
+	store.duringMark = func() { duringMark = recordedLaneRecheck(t, ba) }
+
+	judged, err = ba.recheckSkippedForkMarks(t.Context())
+	require.NoError(t, err)
+	require.True(t, judged)
+	require.Equal(t, []chainhash.Hash{txs[0], txs[2]}, store.marked(), "the recheck marks it off once the index judges it off the best chain")
+	require.Equal(t, map[chainhash.Hash]struct{}{still: {}}, ba.skippedForkRecheck)
+	require.ElementsMatch(t, []chainhash.Hash{txs[2], still}, duringMark, "the record keeps it until its mark off is written")
+	require.Equal(t, []chainhash.Hash{still}, recordedLaneRecheck(t, ba), "and drops it after")
+
+	// A record that is not a list of 32-byte hashes fails the start.
+	require.NoError(t, ba.blockchainClient.SetState(t.Context(), SkippedForkRecheckStateKey, make([]byte, chainhash.HashSize+1)))
+	require.Error(t, ba.finishSkippedForkMarkAtStart(t.Context()))
+}
+
+// countingStateClient counts the writes of SkippedForkRecheckStateKey and of the tip, and fails the
+// first while failRecheck is set.
+type countingStateClient struct {
+	blockchain.ClientI
+
+	recheckWrites int
+	tipWrites     int
+	failRecheck   bool
+}
+
+func (c *countingStateClient) SetState(ctx context.Context, key string, data []byte) error {
+	switch key {
+	case SkippedForkRecheckStateKey:
+		if c.failRecheck {
+			return errors.NewServiceError("blockchain service unavailable")
+		}
+
+		c.recheckWrites++
+	case StateKey:
+		c.tipWrites++
+	}
+
+	return c.ClientI.SetState(ctx, key, data)
+}
+
+// recordedLaneRecheck is the list saveLaneRecheck recorded under SkippedForkRecheckStateKey.
+func recordedLaneRecheck(t *testing.T, ba *BlockAssembler) []chainhash.Hash {
+	t.Helper()
+
+	data, err := ba.blockchainClient.GetState(t.Context(), SkippedForkRecheckStateKey)
+	require.NoError(t, err)
+	require.Zero(t, len(data)%chainhash.HashSize)
+
+	var hashes []chainhash.Hash
+	for i := 0; i < len(data); i += chainhash.HashSize {
+		hashes = append(hashes, chainhash.Hash(data[i:i+chainhash.HashSize]))
+	}
+
+	return hashes
+}
+
+// At utxostore_laneMigration lanes a moveBack record with no lane position has only its block IDs, which
+// lanes does not write: one stamped markOwed goes to the recheck unmarked, and one without is marked off.
+func TestMarkNetUnminedMoveBackTxs_AtLanesDefersAStampedRecordWithNoLanePosition(t *testing.T) {
+	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	ba, store, items := markerWithStore(t)
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	txs := hashesNamed("np0", "np1")
+	store.stamped = []chainhash.Hash{txs[0]}
+
+	back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
+
+	require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+
+	require.Equal(t, []chainhash.Hash{txs[1]}, store.marked())
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}}, ba.skippedForkRecheck)
+
+	// Nothing can judge it, so a recheck of it waits out the back-off rather than run every idle tick.
+	ba.runOwedSkippedForkWork(t.Context())
+	require.Contains(t, ba.skippedForkRecheck, txs[0])
+	require.False(t, ba.skippedForkMarkDue(time.Now().Add(time.Second)), "a recheck that judged nothing is not due again at once")
+}
+
+// At utxostore_laneMigration lanes a reset's mark off removes a creating record's markOwed stamp and
+// writes no unminedSince, on a creating record or a mined one.
+func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
+	ctx := t.Context()
+
+	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	storeSettings := test.CreateBaseTestSettings(t)
+	store, err := utxoaerospike.New(ctx, ulogger.TestLogger{}, storeSettings, u)
+	require.NoError(t, err)
+	require.NoError(t, store.SetBlockHeight(1000))
+
+	storeSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	// The parent carries a lane position, which a spend at lanes needs.
+	parent := laneTestTx(t, 7301)
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(1, 7301)))
+	require.NoError(t, err)
+
+	// stuck is a creating record whose only input a rival took, so the mark on stamps it markOwed.
+	stuck := laneTestChild(t, parent)
+	md, err := store.Create(ctx, stuck, 900, utxo.WithCreating(true), utxo.WithLanePosition(lane.Pack(1, 9)))
+	require.NoError(t, err)
+
+	rival := laneTestChild(t, parent)
+	rival.Outputs[0].Satoshis = 400
+	_, err = store.Spend(ctx, rival, 901, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+	require.NoError(t, err)
+	require.NoError(t, store.ReleaseSpendLease(ctx, stuck.TxIDChainHash(), md.Attempt, md.Attempt))
+	require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*stuck.TxIDChainHash()}, true))
+
+	items := setupBlockAssemblyTest(t)
+	setSubtreeRetryBackoff(t)
+
+	ba := items.blockAssembler
+	ba.utxoStore = store
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	best, _, err := ba.blockchainClient.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+
+	_, bestMeta, err := ba.blockchainClient.GetBlockHeader(ctx, best.Hash())
+	require.NoError(t, err)
+
+	// The best block's row takes lane 1 positions 1, 5 and 6, so stuck's position 9 is off the best chain.
+	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*best.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	// mined has no unminedSince, as a mined transaction's record has.
+	mined := laneTestTx(t, 7302)
+	_, err = store.Create(ctx, mined, 100, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: bestMeta.ID, BlockHeight: 100, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	read := func(tx *bt.Tx) *meta.Data {
+		got, err := store.Get(ctx, tx.TxIDChainHash(), fields.MarkOwed, fields.UnminedSince, fields.Creating)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	stuckBefore := read(stuck)
+	require.True(t, stuckBefore.MarkOwed, "precondition: the creating record is stamped")
+	require.Zero(t, read(mined).UnminedSince, "precondition: the mined record has no unminedSince")
+
+	back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, *stuck.TxIDChainHash(), *mined.TxIDChainHash())}}
+	require.NoError(t, ba.markNetUnminedMoveBackTxs(ctx, []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+
+	stuckAfter := read(stuck)
+	require.False(t, stuckAfter.MarkOwed, "the block left the chain, so the stamp is gone")
+	require.True(t, stuckAfter.Creating)
+	require.Equal(t, stuckBefore.UnminedSince, stuckAfter.UnminedSince, "no unminedSince written on the creating record")
+	require.Zero(t, read(mined).UnminedSince, "no unminedSince written on the mined record")
+}
+
+// deferringProcessor is a subtree processor whose reorg left transactions for the recheck.
+type deferringProcessor struct {
+	subtreeprocessor.Interface
+	deferred []chainhash.Hash
+}
+
+func (p *deferringProcessor) TakeDeferredMarkOffs() []chainhash.Hash {
+	d := p.deferred
+	p.deferred = nil
+
+	return d
+}
+
+// A reorg hands block assembly the transactions its subtree processor could not judge against the lane rows.
+func TestHandleReorg_TakesTheDeferredMarkOffs(t *testing.T) {
+	items, b2, mockStp := deepReorgFixture(t)
+	ba := items.blockAssembler
+	ba.settings.GlobalBlockHeightRetention = 1000
+
+	mockStp.On("Reorg", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	txs := hashesNamed("hr0")
+	ba.subtreeProcessor = &deferringProcessor{Interface: mockStp, deferred: txs}
+
+	_ = ba.handleReorg(t.Context(), b2, 2)
+
+	mockStp.AssertCalled(t, "Reorg", mock.Anything, mock.Anything, mock.Anything)
+	require.Contains(t, ba.skippedForkRecheck, txs[0])
+}
+
+// A reorg's transactions the lane index could not judge go onto the recheck, once each.
+func TestTakeDeferredMarkOffs_MovesThemOntoTheRecheck(t *testing.T) {
+	items := setupBlockAssemblyTest(t)
+	ba := items.blockAssembler
+
+	txs := hashesNamed("d0", "d1")
+	ba.subtreeProcessor = &deferringProcessor{Interface: ba.subtreeProcessor, deferred: txs}
+
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	best, bestMeta, err := ba.blockchainClient.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+	ba.setBestBlockHeader(best, bestMeta.Height)
+
+	counting := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
+	ba.blockchainClient = counting
+
+	ba.takeDeferredMarkOffs(t.Context())
+	ba.takeDeferredMarkOffs(t.Context())
+
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}, txs[1]: {}}, ba.skippedForkRecheck)
+
+	// A restart replays from the recorded tip, so the tip waits for the record.
+	require.ErrorContains(t, ba.SetState(t.Context()), SkippedForkRecheckStateKey)
+	require.Zero(t, counting.tipWrites, "no tip is recorded past deferrals the record does not hold")
+
+	counting.failRecheck = false
+
+	require.NoError(t, ba.SetState(t.Context()))
+	require.Equal(t, 1, counting.tipWrites)
+	require.ElementsMatch(t, txs, recordedLaneRecheck(t, ba), "they keep their stamps, so a restart must find them")
 }
 
 func TestMarkNetUnminedMoveBackTxs_AFailedCheckAgainstTheBestChainFailsTheReset(t *testing.T) {

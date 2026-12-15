@@ -180,6 +180,11 @@ func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore ui
 	return s.store.QueryStaleCreatingTxs(ctx, unminedSinceBefore, limit)
 }
 
+// QueryCreatingTxsInRange delegates to the wrapped store.
+func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return s.store.QueryCreatingTxsInRange(ctx, from, before)
+}
+
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	s.logger.Debugf("[UTXOStore][logger][Health] : %s", caller())
 	return s.store.Health(ctx, checkLiveness)

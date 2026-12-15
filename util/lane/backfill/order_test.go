@@ -10,6 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -409,19 +410,127 @@ func TestNumberRefusesAManifestLongerThanTheSource(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestNumberRefusesATransactionPlacedTwice(t *testing.T) {
+// A finished manifest refuses a source with more blocks before it appends anything. A stream error,
+// or a cancel while the suffix is placed, ends the numbering before the suffix is written.
+func TestNumberStreamRefusesALongerSourceAndPassesStreamErrors(t *testing.T) {
 	src, facts := exampleSource()
-	src.Suffix = append(src.Suffix, h("A"))
+	path := filepath.Join(t.TempDir(), "m")
 
-	m, err := CreateManifest(filepath.Join(t.TempDir(), "m"), testHeader())
+	m, err := CreateManifest(path, testHeader())
+	require.NoError(t, err)
+	_, err = Number(context.Background(), m, src, facts, MemorySeen{})
+	require.NoError(t, err)
+	require.NoError(t, m.Close())
+
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	longer := src
+	longer.Blocks = append(append([]SourceBlock(nil), src.Blocks...), SourceBlock{BlockID: 9, Height: 700_002, Subtrees: []SourceSubtree{{TxIDs: []chainhash.Hash{h("G")}}}})
+
+	m, err = ResumeManifest(path)
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, m.Close()) }()
 
-	_, err = Number(context.Background(), m, src, facts, MemorySeen{})
-	require.Error(t, err)
+	_, err = Number(context.Background(), m, longer, facts, MemorySeen{})
+	require.ErrorContains(t, err, "the source more")
 
-	src, _ = exampleSource()
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "nothing is appended")
+
+	broken := src.Stream()
+	broken.Blocks = func(yield func(SourceBlock, error) bool) {
+		yield(SourceBlock{}, errors.NewStorageError("the index is unreadable"))
+	}
+
+	fresh, err := CreateManifest(filepath.Join(t.TempDir(), "fresh"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, fresh.Close()) }()
+
+	_, err = NumberStream(context.Background(), fresh, broken, facts, MemorySeen{})
+	require.ErrorContains(t, err, "the index is unreadable")
+	require.Empty(t, fresh.Blocks())
+
+	onlySuffix := src.Stream()
+	onlySuffix.Blocks = func(func(SourceBlock, error) bool) {}
+
+	for _, tc := range []struct {
+		name   string
+		suffix bool
+	}{{"cancelled while placing the suffix", true}, {"cancelled with nothing to number", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := onlySuffix
+			stream.Suffix = []chainhash.Hash{h("F"), h("G"), h("H")}
+			if !tc.suffix {
+				stream.Suffix = nil
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			seen := &cancellingSeen{cancel: cancel}
+			if !tc.suffix {
+				cancel()
+			}
+
+			pending, err := CreateManifest(filepath.Join(t.TempDir(), "pending"), testHeader())
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, pending.Close()) }()
+
+			_, err = NumberStream(ctx, pending, stream, facts, seen)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, map[bool]int{true: 1, false: 0}[tc.suffix], seen.adds, "placing stops at the cancel")
+			require.False(t, pending.HasSuffix())
+			require.False(t, pending.Finished())
+		})
+	}
+
+	// A manifest finished with an empty suffix, which writes no suffix record, refuses a source
+	// that now has one.
+	noSuffix := src
+	noSuffix.Suffix = nil
+
+	finished, err := CreateManifest(filepath.Join(t.TempDir(), "finished"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, finished.Close()) }()
+
+	_, err = Number(context.Background(), finished, noSuffix, facts, MemorySeen{})
+	require.NoError(t, err)
+	require.False(t, finished.HasSuffix())
+
+	_, err = Number(context.Background(), finished, src, facts, MemorySeen{})
+	require.ErrorContains(t, err, "the source changed")
+}
+
+func TestNumberRefusesATransactionPlacedTwice(t *testing.T) {
+	for name, seen := range map[string]func(t *testing.T) Seen{
+		"memory": func(*testing.T) Seen { return MemorySeen{} },
+		"disk": func(t *testing.T) Seen {
+			s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"), ScratchCacheMiB)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+			return s
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src, facts := exampleSource()
+			src.Suffix = append(src.Suffix, h("A"))
+
+			m, err := CreateManifest(filepath.Join(t.TempDir(), "m"), testHeader())
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, m.Close()) }()
+
+			_, err = Number(context.Background(), m, src, facts, seen(t))
+			require.ErrorContains(t, err, "placed twice")
+		})
+	}
+
+	src, facts := exampleSource()
 	src.Blocks[1].Height = src.Blocks[0].Height
 
 	m2, err := CreateManifest(filepath.Join(t.TempDir(), "m2"), testHeader())
@@ -457,4 +566,22 @@ func TestBackfillImportsNothingLive(t *testing.T) {
 		// The UTXO store interface package itself, whose prefix the helper packages share.
 		require.NotEqual(t, "github.com/bsv-blockchain/teranode/stores/utxo", dep, "backfill depends on the UTXO store package")
 	}
+}
+
+// cancellingSeen cancels its context on the first Add and counts the Adds it receives.
+type cancellingSeen struct {
+	MemorySeen
+	cancel context.CancelFunc
+	adds   int
+}
+
+func (s *cancellingSeen) Add(txid chainhash.Hash) (bool, error) {
+	if s.MemorySeen == nil {
+		s.MemorySeen = MemorySeen{}
+	}
+
+	s.adds++
+	s.cancel()
+
+	return s.MemorySeen.Add(txid)
 }

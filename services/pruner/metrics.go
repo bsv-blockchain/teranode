@@ -28,6 +28,7 @@ var (
 	prunerCreatingSweepFailures prometheus.Counter
 
 	prunerCreatingSweepHandOffPending prometheus.Gauge
+	prunerCreatingSweepListed         prometheus.Gauge
 	prunerCreatingSweepHandOffDropped prometheus.Counter
 
 	// Blob deletion metrics
@@ -171,6 +172,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "pruner",
 			Name:      "creating_sweep_failures_total",
 			Help:      "Total create-first records the sweep could not roll forward (left creating for a later pass); a sustained non-zero rate means records are stuck (e.g. a permanently locked parent)",
+		},
+	)
+
+	prunerCreatingSweepListed = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "creating_sweep_listed",
+			Help:      "At utxostore_laneMigration=lanes, creating records the sweep found and keeps on its in-memory list until they are gone or no longer creating",
 		},
 	)
 

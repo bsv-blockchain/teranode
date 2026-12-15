@@ -196,7 +196,8 @@ func (f *laneFill) record(ctx context.Context, rec *aerospike.Record) (aerospike
 			return rec.Bins, nil
 		}
 
-		fresh, aErr := f.s.client.Get(nil, rec.Key, laneAuditBins...)
+		// Read the bins the scan read, so a numbered record keeps its heights and subtree indexes.
+		fresh, aErr := f.s.client.Get(nil, rec.Key, laneScanBins(f.opts.Numbering != nil)...)
 		if goneSinceScan(fresh, aErr) {
 			return nil, errors.NewProcessingError("[lane fill] a record changed while being filled is gone since the scan read it; run again")
 		}

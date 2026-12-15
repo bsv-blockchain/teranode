@@ -89,18 +89,34 @@ func TestWalkMainChainReadsDownToFromHeightInRisingOrder(t *testing.T) {
 	require.Len(t, chain.Blocks, 8)
 
 	for h, b := range chain.Blocks {
-		require.Equal(t, Block{ID: uint32(h + 10), Height: uint32(h), MinedSet: h%2 == 0}, b) //nolint:gosec // small
+		require.Equal(t, Block{ID: uint32(h + 10), Height: uint32(h), Hash: *src.headers[h].Hash(), MinedSet: h%2 == 0}, b) //nolint:gosec // small
 		require.True(t, chain.OnMain(b.ID))
+
+		// The numbering's lookups: a block's height by ID, and the block at a height.
+		height, ok := chain.MainHeight(b.ID)
+		require.True(t, ok)
+		require.Equal(t, b.Height, height)
+
+		id, hash, ok := chain.MainBlock(b.Height)
+		require.True(t, ok)
+		require.Equal(t, b.ID, id)
+		require.Equal(t, b.Hash, hash)
 	}
+
+	_, ok := chain.MainHeight(9)
+	require.False(t, ok, "not a main-chain block")
+
+	_, _, ok = chain.MainBlock(8)
+	require.False(t, ok, "above the tip")
 
 	// A walk from the tip's own height holds the tip.
 	chain, _, err = WalkMainChain(context.Background(), src, 7)
 	require.NoError(t, err)
-	require.Equal(t, []Block{{ID: 17, Height: 7}}, chain.Blocks)
+	require.Equal(t, []Block{{ID: 17, Height: 7, Hash: *src.headers[7].Hash()}}, chain.Blocks)
 
 	chain, _, err = WalkMainChain(context.Background(), src, 5)
 	require.NoError(t, err)
-	require.Equal(t, []Block{{ID: 15, Height: 5}, {ID: 16, Height: 6, MinedSet: true}, {ID: 17, Height: 7}}, chain.Blocks)
+	require.Equal(t, []Block{{ID: 15, Height: 5, Hash: *src.headers[5].Hash()}, {ID: 16, Height: 6, Hash: *src.headers[6].Hash(), MinedSet: true}, {ID: 17, Height: 7, Hash: *src.headers[7].Hash()}}, chain.Blocks)
 	require.False(t, chain.OnMain(14))
 }
 

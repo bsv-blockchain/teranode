@@ -68,6 +68,11 @@ func (m *NullStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefor
 	return nil, nil
 }
 
+// QueryCreatingTxsInRange returns nothing: the null store has no tentative-create state.
+func (m *NullStore) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return nil, nil
+}
+
 func (m *NullStore) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	return http.StatusOK, "NullStore Store available", nil
 }
