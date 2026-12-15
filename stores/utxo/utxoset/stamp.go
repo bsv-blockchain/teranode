@@ -85,6 +85,8 @@ const (
 	// The class of the partition-creation locks. Key 2 is a hash of the partition's name, so it
 	// has a class of its own rather than sharing "utxs" with the two fixed locks above.
 	partitionLockKey1 = 0x75747870 // "utxp"
+	// Serializes mined floor advances against ahead creation at any partition.
+	floorLockKey1, floorLockKey2 = 0x75747873, 0x666c6f72 // "utxs", "flor"
 )
 
 // fenceLockTimeout is how long the stamp's step 1 waits for the exclusive fence lock before

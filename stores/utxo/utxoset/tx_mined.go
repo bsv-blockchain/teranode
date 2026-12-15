@@ -99,24 +99,46 @@ func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error
 		return errors.NewProcessingError("[utxoset] refusing to recreate dropped tx_mined partition %d for height %d (floor %d)", window, height, floor)
 	}
 
+	if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	s.minedWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxMinedWindowPartition creates and attaches the tx_mined partition for window, if absent. It
+// touches no cache and does not read the floor; its callers decide whether the window may exist.
+func (s *Store) ensureTxMinedWindowPartition(ctx context.Context, window uint32) error {
+	return s.ensureTxMinedWindow(ctx, window, false)
+}
+
+func (s *Store) ensureTxMinedWindowAhead(ctx context.Context, window uint32) error {
+	return s.ensureTxMinedWindow(ctx, window, true)
+}
+
+func (s *Store) ensureTxMinedWindow(ctx context.Context, window uint32, checkFloor bool) error {
 	lo := window * TxMinedPartitionBlocks
 	hi := lo + TxMinedPartitionBlocks
 
 	// Built standalone and attached, so the block path never takes the parent's strongest
 	// lock at a partition boundary. See ensureAttachedPartition for the measurement behind it.
 	child := fmt.Sprintf("tx_mined_w%d", window)
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+	spec := partitionSpec{
 		parent: "tx_mined",
 		child:  child,
 		key:    "mined_height",
 		lo:     lo,
 		hi:     hi,
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN tx_inpoints SET STORAGE EXTERNAL`, child)},
-	}); err != nil {
+	}
+	if checkFloor {
+		spec.minedWindow = &window
+	}
+	if err := s.ensureAttachedPartition(ctx, spec); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_mined partition %d", window, err)
 	}
-
-	s.minedWindow.Store(window + 1)
 
 	return nil
 }
@@ -160,7 +182,7 @@ WITH parts AS (
 	       substring(c.relname from '[0-9]+$')::bigint AS n
 	  FROM pg_class c
 	 WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
-	   AND c.relkind = 'r'
+	   AND c.relkind IN ('r', 'p')
 	   AND c.relname ~ '^(tx_body_w|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'
 ), oldest AS (
 	SELECT tbl, min(n) AS n FROM parts GROUP BY tbl

@@ -50,6 +50,21 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 		return nil
 	}
 
+	if err := s.ensureTxBodyWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	// Only cache once the DDL has actually succeeded, or a transient failure becomes
+	// permanent: every later write would see a hit, skip the retry, and fail on a partition
+	// that was never created.
+	s.bodyWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxBodyWindowPartition creates and attaches the tx_body partition for window, if absent. It
+// touches no cache: the create path's ensure and the pruner's early creation both call it.
+func (s *Store) ensureTxBodyWindowPartition(ctx context.Context, window uint32) error {
 	lo := window * TxBodyPartitionBlocks
 	hi := lo + TxBodyPartitionBlocks
 
@@ -72,11 +87,6 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_body partition %d", window, err)
 	}
-
-	// Only cache once the DDL has actually succeeded, or a transient failure becomes
-	// permanent: every later write would see a hit, skip the retry, and fail on a partition
-	// that was never created.
-	s.bodyWindow.Store(window + 1)
 
 	return nil
 }

@@ -11,6 +11,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+const partitionAheadTimeout = 5 * time.Second
+
+const minedDropTimeout = 2 * time.Second
+
 // dropStandalonePartition reports whether this call removed the table. The optional
 // follow-up runs atomically with a successful drop, and still runs if a peer dropped
 // the table first.
@@ -21,26 +25,42 @@ func (s *Store) dropStandalonePartition(ctx context.Context, name, followUp stri
 		return err == nil, ignoreUndefinedTable(err)
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, minedDropTimeout)
+	defer cancel()
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Serialize the floor check in an ahead creator with this drop and floor update.
+	var locked bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1, $2)`, int32(floorLockKey1), int32(floorLockKey2)).Scan(&locked); err != nil {
+		return false, err
+	}
+	if !locked {
+		return false, errors.NewProcessingError("[utxoset] partition %s is being created; retry its drop next pass", name)
+	}
+	if _, err := tx.Exec(ctx, `SAVEPOINT partition_drop`); err != nil {
+		return false, err
+	}
+	removed := true
 	if _, err := tx.Exec(ctx, ddl); err != nil {
 		if ignoreUndefinedTable(err) != nil {
 			return false, err
 		}
-		_ = tx.Rollback(ctx)
-		_, err = s.pool.Exec(ctx, followUp)
-		return false, err
+		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT partition_drop`); err != nil {
+			return false, err
+		}
+		removed = false
 	}
 
 	if _, err := tx.Exec(ctx, followUp); err != nil {
 		return false, err
 	}
 
-	return true, tx.Commit(ctx)
+	return removed, tx.Commit(ctx)
 }
 
 func ignoreUndefinedTable(err error) error {
@@ -95,8 +115,9 @@ func (journalPruner) Start(_ context.Context) {
 	// goroutine, so there is nothing for this store to start and nothing to stop.
 }
 
-// Prune drops the bodies, undo partitions and tx_mined partitions that are due at this height,
-// then rebuilds at most one bloated UTXO index.
+// Prune keeps the next range's partitions one range ahead (createPartitionsAhead), drops
+// the bodies, undo partitions and tx_mined partitions that are due at this height, then rebuilds at
+// most one bloated UTXO index.
 //
 // The height is the tip, not a retention-adjusted one, so the retention is applied here.
 //
@@ -148,10 +169,22 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 		}
 	}()
 
+	// FIRST, because it is the one step with a deadline: the next range's partitions must exist
+	// before the first write reaches it, or that write creates them on the write path.
+	started := time.Now()
+	aheadCtx, cancelAhead := context.WithTimeout(ctx, partitionAheadTimeout)
+	_, err := p.store.createPartitionsAhead(aheadCtx, height)
+	cancelAhead()
+	timed("ahead", started)
+
+	if err != nil {
+		fail("ahead", err)
+	}
+
 	// The body horizon and the journal horizon are DIFFERENT numbers, 288 against 1440, so
 	// the two reclaims must not be gated behind one another. Doing so left the bodies
 	// unreclaimed for the whole of early sync, which is exactly when the disk is tightest.
-	started := time.Now()
+	started = time.Now()
 	bodies, err := p.store.dropTxBodyWindowsBelow(ctx, height)
 	timed("bodies", started)
 

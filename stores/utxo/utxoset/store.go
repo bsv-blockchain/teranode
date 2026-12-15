@@ -78,6 +78,12 @@ type Store struct {
 	// touched when it changes.
 	journalLeaf atomic.Uint32
 
+	// aheadJournal, aheadBody and aheadMined are the ranges the pruner last created one range ahead
+	// (createPartitionsAhead), plus one, so each range is created once. They are
+	// separate from journalLeaf, bodyWindow and minedWindow so that creating ahead never moves the
+	// cache the write paths check.
+	aheadJournal, aheadBody, aheadMined atomic.Uint32
+
 	// journalDDL serialises spend-journal partition creation within this process.
 	// CREATE TABLE IF NOT EXISTS is not concurrency-safe in PostgreSQL.
 	journalDDL sync.Mutex

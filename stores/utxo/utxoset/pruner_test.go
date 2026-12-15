@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/prometheus/client_golang/prometheus"
@@ -45,6 +46,44 @@ func TestStandalonePartitionDropReportsOnlyRemoval(t *testing.T) {
 			require.Equal(t, 1, removedCount)
 
 			removed, err := s.dropStandalonePartition(ctx, name, "")
+			require.NoError(t, err)
+			require.False(t, removed)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		lock string
+	}{
+		{"advisory lock", `SELECT pg_advisory_xact_lock($1, $2)`},
+		{"floor row", `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const name = "tx_mined_w999999"
+			_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
+			require.NoError(t, err)
+			holder, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = holder.Rollback(ctx) }()
+			if tc.name == "advisory lock" {
+				_, err = holder.Exec(ctx, tc.lock, int32(floorLockKey1), int32(floorLockKey2))
+			} else {
+				_, err = holder.Exec(ctx, tc.lock)
+			}
+			require.NoError(t, err)
+			bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			started := time.Now()
+			_, err = s.dropStandalonePartition(bounded, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+			require.Error(t, err)
+			require.NoError(t, bounded.Err(), "a blocked drop must not hold up the other reclaim steps")
+			require.Less(t, time.Since(started), 4*time.Second, "the blocked drop must release the pass promptly")
+			require.True(t, tableExists(t, s, ctx, name), "the failed transaction must roll back its drop")
+			require.NoError(t, holder.Commit(ctx))
+			removed, err := s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+			require.NoError(t, err)
+			require.True(t, removed)
+			removed, err = s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
 			require.NoError(t, err)
 			require.False(t, removed)
 		})
@@ -337,7 +376,7 @@ func TestPrunePassReportsTheHorizonsWhateverFails(t *testing.T) {
 func partitionNames(t *testing.T, s *Store, ctx context.Context, pattern string) map[string]bool {
 	t.Helper()
 
-	rows, err := s.pool.Query(ctx, `SELECT relname FROM pg_class WHERE relkind = 'r' AND relname ~ $1`, pattern)
+	rows, err := s.pool.Query(ctx, `SELECT relname FROM pg_class WHERE relkind IN ('r', 'p') AND relname ~ $1`, pattern)
 	require.NoError(t, err)
 
 	defer rows.Close()
@@ -375,7 +414,7 @@ func oldestPartition(t *testing.T, s *Store, ctx context.Context, pattern string
 
 	var oldest int32
 	require.NoError(t, s.pool.QueryRow(ctx,
-		`SELECT min(substring(relname from '[0-9]+$')::int) FROM pg_class WHERE relkind = 'r' AND relname ~ $1`,
+		`SELECT min(substring(relname from '[0-9]+$')::int) FROM pg_class WHERE relkind IN ('r', 'p') AND relname ~ $1`,
 		pattern).Scan(&oldest))
 
 	return uint32(oldest) //nolint:gosec // a partition number is never negative
@@ -442,8 +481,8 @@ func init() {
 func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
 	require.GreaterOrEqual(t, testutil.CollectAndCount(partitionsDropped), 4)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(bodiesCarried), 2)
-	require.Equal(t, 5, stepErrorSeriesAtStart, "the four reclaim steps and the horizon read")
-	require.Equal(t, 5, stepSecondsSeriesAtStart, "the four reclaim steps and the horizon read")
+	require.Equal(t, 6, stepErrorSeriesAtStart, "the range-ahead step, the four reclaim steps and the horizon read")
+	require.Equal(t, 6, stepSecondsSeriesAtStart, "the range-ahead step, the four reclaim steps and the horizon read")
 	require.GreaterOrEqual(t, testutil.CollectAndCount(stampNoWinner), 2)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(noIdentityReached), 2)
 	require.Equal(t, 1, stampSkipSeriesAtStart, "the held-lock skip")
