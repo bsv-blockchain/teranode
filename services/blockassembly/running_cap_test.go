@@ -235,19 +235,16 @@ func capRecordLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
 
 // The validator-unlock race left S locked over the cap and its child C unlocked. Under strict lane
 // input the reload loads neither and locks C again; fresh and quiet-lane records load as today, and
-// at shadow before the conversion, and at lanes, everything loads and is only counted.
+// at shadow before the conversion everything loads and is only counted. At lanes the reload reads
+// the lane window: TestLaneWindowReloadLoadsByRows.
 func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	for _, diskSort := range []bool{false, true} {
-		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
+		for _, step := range []string{"strict", "shadow count only"} {
 			strict := step == "strict"
 			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
 				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", diskSort, capReloadClient{})
-
-				if step == "lanes count only" {
-					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-				}
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
 				child := createCapRecord(t, utxoStore, stuck, 2, lane.Pack(3, 150), false)
