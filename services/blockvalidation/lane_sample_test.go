@@ -23,8 +23,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
-	"github.com/bsv-blockchain/teranode/util/lanereader"
-	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -385,7 +383,8 @@ func TestLaneSampleOffTheBlockPath(t *testing.T) {
 	t.Cleanup(cancel)
 
 	f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-	withLaneIndex(t, f)
+	withLaneReader(t, f)
+
 	next := restartedBlockValidation(t, f, slow, f.bv.subtreeStore, f.bv.blockchainClient)
 
 	results := make(chan laneSampleResult, 1)
@@ -425,28 +424,17 @@ func TestLaneSampleOffTheBlockPath(t *testing.T) {
 	}
 }
 
-// withLaneIndex starts the process's lane index on f's blockchain store, as the mined step at lanes
-// checks the block's rows against it, and puts back an empty index after the test.
-func withLaneIndex(t *testing.T, f quickLaneCommitFixture) {
-	t.Helper()
-
-	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
-
-	_, stop := startLaneReaderOn(t, f.bv.settings, f.blockChainStore)
-	t.Cleanup(stop)
-}
-
 // TestLaneSampleQueuedOnceMarkedMined: at lanes both routes that mark a block mined, the setMined
 // worker's run and quick validation's commit, queue its sample.
 func TestLaneSampleQueuedOnceMarkedMined(t *testing.T) {
 	cases := []struct {
 		name string
-		mark func(ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation)
+		mark func(t *testing.T, ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation)
 	}{
-		{name: "the setMined worker's run", mark: func(ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation) {
+		{name: "the setMined worker's run", mark: func(t *testing.T, ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation) {
 			require.NoError(t, bv.setMinedAndSample(ctx, f.block.Hash(), false))
 		}},
-		{name: "quick validation's commit", mark: func(ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation) {
+		{name: "quick validation's commit", mark: func(_ *testing.T, ctx context.Context, f quickLaneCommitFixture, bv *BlockValidation) {
 			bv.commitMinedLaneRows(ctx, f.block, true, "test")
 		}},
 	}
@@ -461,13 +449,13 @@ func TestLaneSampleQueuedOnceMarkedMined(t *testing.T) {
 			t.Cleanup(cancel)
 
 			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-			withLaneIndex(t, f)
+			withLaneReader(t, f)
 
 			results := make(chan laneSampleResult, 1)
 			f.bv.laneSampleChecked = func(_ chainhash.Hash, res laneSampleResult) { results <- res }
 			f.bv.startLaneSampler(ctx)
 
-			c.mark(ctx, f, f.bv)
+			c.mark(t, ctx, f, f.bv)
 			require.True(t, blockMined(t, f))
 
 			select {
