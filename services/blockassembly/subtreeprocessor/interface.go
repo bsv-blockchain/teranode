@@ -115,7 +115,7 @@ type Interface interface {
 
 	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
 	// tip, and keeps as dropped the transactions it skipped for it, each as the reload read it; one
-	// the store declined to lock is kept unlocked. See running_cap.go.
+	// the store declined to lock is kept whatever its lock state. See running_cap.go.
 	RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction)
 
 	// HoldChildrenOfCappedParents keeps out of the pool, where the cap acts (not at lanes), each arriving
