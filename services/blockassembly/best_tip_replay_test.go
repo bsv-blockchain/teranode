@@ -2091,7 +2091,7 @@ func TestMarkSkippedForkTxs_FailuresKeepItPending(t *testing.T) {
 	}
 
 	t.Run("deferred lane mark cannot be recorded", func(t *testing.T) {
-		items, _, f, y := skippedForkSetup(t, true, true)
+		items, _, _, y := skippedForkSetup(t, true, true)
 		ba := items.blockAssembler
 		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
@@ -2109,7 +2109,6 @@ func TestMarkSkippedForkTxs_FailuresKeepItPending(t *testing.T) {
 		require.ErrorContains(t, ba.markSkippedForkTxs(t.Context(), false), SkippedForkRecheckStateKey)
 		require.True(t, ba.skippedForkMarkPending)
 		require.Contains(t, ba.skippedForkRecheck, *y.TxIDChainHash())
-		require.NotContains(t, ba.skippedForkBlocksMarked, *f.Hash())
 		record, err := ba.blockchainClient.GetState(t.Context(), SkippedForkMarkStateKey)
 		require.NoError(t, err)
 		require.Equal(t, []byte{1}, record, "the restart must retry the skipped fork")
@@ -3046,6 +3045,30 @@ func TestRunOwedSkippedForkWork_RunsARecheckOffTheTip(t *testing.T) {
 // looked. Following the best header is a reorg from A2 to C3 over a moved-back block, A2, whose
 // transactions do not include Y, so the reorg's mark leaves Y marked mined. F2 is returned with
 // the block assembler's client, which does not serve the best-tip order.
+// stampingStore reads its store and adds markOwed to one record.
+type stampingStore struct {
+	utxo.Store
+	stamped chainhash.Hash
+}
+
+func (s *stampingStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, requested...); err != nil {
+		return err
+	}
+
+	for _, it := range items {
+		if it.Hash == s.stamped && it.Err == nil && slices.Contains(requested, fields.MarkOwed) {
+			if it.Data == nil {
+				it.Data = &meta.Data{}
+			}
+
+			it.Data.MarkOwed = true
+		}
+	}
+
+	return nil
+}
+
 func heldTxReorgSetup(t *testing.T) (*baTestItems, *noBestTipOrderClient, *model.BlockHeader, *model.BlockHeader, *bt.Tx) {
 	t.Helper()
 	initPrometheusMetrics()
@@ -3249,6 +3272,33 @@ func TestMarkSkippedForkTxs_HeldRepairOfAGoneForkBlock(t *testing.T) {
 		requireBlockAssemblyTip(t, items, c3)
 		require.NotZero(t, unminedSince(t, items, y))
 		require.Zero(t, unminedSince(t, items, v), "V is no transaction of a fork block whose subtree is gone")
+	})
+
+	// At lanes Z, held and stamped, cannot be judged, and its recheck record cannot be written. Y is
+	// still repaired, and Z stays on the recheck for the next tip write.
+	t.Run("at lanes the recheck record of an undecided held tx is refused", func(t *testing.T) {
+		items, client, f2, c3, y := heldTxReorgSetup(t)
+		ba := items.blockAssembler
+		ctx := t.Context()
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		z := replayPoolTx(y.TxIDChainHash(), 70)
+		_, err := items.utxoStore.(*utxosql.Store).Create(ctx, z, 1)
+		require.NoError(t, err)
+
+		ba.subtreeProcessor.AddBatch([]subtree.Node{{Hash: *z.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(len(z.Bytes()))}}, []*subtree.TxInpoints{{}})
+		require.Eventually(t, func() bool { return ba.subtreeProcessor.GetCurrentTxMap().Exists(*z.TxIDChainHash()) }, 5*time.Second, 10*time.Millisecond)
+
+		ba.utxoStore = &stampingStore{Store: items.utxoStore, stamped: *z.TxIDChainHash()}
+		ba.blockchainClient = &countingStateClient{ClientI: client, failRecheck: true}
+		ba.skippedForkBlocksMarked = map[chainhash.Hash]uint32{}
+
+		_, f2Meta, err := items.blockchainClient.GetBlockHeader(ctx, f2.Hash())
+		require.NoError(t, err)
+
+		require.NoError(t, ba.repairHeldTxsOfGoneBlocks(ctx, []blockHeaderWithMeta{{header: f2, meta: f2Meta}}, c3))
+		require.NotZero(t, unminedSince(t, items, y), "Y is repaired although Z's record cannot be written")
+		require.Contains(t, ba.skippedForkRecheck, *z.TxIDChainHash())
 	})
 
 	// A read of the pool cut short is not an empty pool.

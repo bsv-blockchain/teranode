@@ -280,6 +280,12 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	b.skippedForkMarkRan = true
 
 	defer func() {
+		// A hash this run deferred and could not record keeps the run pending, so a restart runs it
+		// again and defers the hash again.
+		if err == nil {
+			err = b.saveLaneRecheck(ctx)
+		}
+
 		if err == nil {
 			b.skippedForkMarkPending = false
 		}
@@ -2053,9 +2059,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 	if len(undecided) > 0 {
 		b.logger.Warnf("[branchOnlyMeta] the lane index cannot judge %d of %d transactions against the best chain %s, first %s: left for the recheck", len(undecided), len(hashes), best.Hash(), undecided[0])
 		b.addSkippedForkRecheck(undecided)
-		if err := b.saveLaneRecheck(ctx); err != nil {
-			return nil, nil, err
-		}
+		_ = b.saveLaneRecheck(ctx) // markSkippedForkTxs and SetState write it again
 	}
 
 	return kept, mined, nil
