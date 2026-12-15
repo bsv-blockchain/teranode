@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -140,6 +141,15 @@ func (s *capPositionStore) BatchDecorate(ctx context.Context, unresolved []*utxo
 
 	if err := s.Store.BatchDecorate(ctx, unresolved, fieldNames...); err != nil {
 		return err
+	}
+
+	// Aerospike returns only the bins asked for; the SQL store reads conflicting on every read
+	if !slices.Contains(fieldNames, fields.Conflicting) {
+		for _, u := range unresolved {
+			if u.Data != nil {
+				u.Data.Conflicting = false
+			}
+		}
 	}
 
 	if targeted && s.decorateItemFail != nil {

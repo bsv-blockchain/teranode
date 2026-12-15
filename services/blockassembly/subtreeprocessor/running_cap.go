@@ -1293,13 +1293,12 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 			return 0, r.Err
 		}
 
+		// a conflicting record is never mined, whatever its unmined mark says
 		switch {
-		case r.Data == nil:
+		case r.Data == nil, r.Data.Conflicting:
 			return 0, nil
 		case r.Data.UnminedSince == 0:
 			return 2, nil
-		case r.Data.Conflicting:
-			return 0, nil
 		default:
 			return 1, nil
 		}

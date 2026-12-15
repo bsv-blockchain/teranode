@@ -1308,10 +1308,13 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 }
 
 // At expiry a dropped child rejoins the pool once its parent is mined on the longest chain: a dropped
-// parent forgotten as mined, or a parent outside the dropped set mined while the child was kept.
+// parent forgotten as mined, or a parent outside the dropped set mined while the child was kept. A
+// parent in a conflict whose unmined mark is clear is not mined, so the child stays out.
 func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
-	for _, parentDropped := range []bool{true, false} {
-		t.Run(fmt.Sprintf("parent dropped %v", parentDropped), func(t *testing.T) {
+	for _, tc := range []struct{ parentDropped, conflicting bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		parentDropped := tc.parentDropped
+
+		t.Run(fmt.Sprintf("parent dropped %v, conflicting %v", parentDropped, tc.conflicting), func(t *testing.T) {
 			f := newCapFixture(t, true)
 			ctx := t.Context()
 
@@ -1334,8 +1337,21 @@ func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
 
 			f.store.setMined(parent)
 
+			if tc.conflicting {
+				f.store.mu.Lock()
+				f.store.conflicting = map[chainhash.Hash]bool{parent: true}
+				f.store.mu.Unlock()
+			}
+
 			f.stp.expireCapDrops(ctx, f.capView(expiry))
 			f.stp.readmitCapDrops(ctx, f.capView(expiry))
+
+			if tc.conflicting {
+				f.requireInPool(t, false, child)
+				require.Contains(t, f.stp.capDropped, child, "a child of a conflicting parent stays dropped")
+
+				return
+			}
 
 			f.requireInPool(t, true, child)
 			require.False(t, f.store.isLocked(child))
