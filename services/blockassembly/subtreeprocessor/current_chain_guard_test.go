@@ -53,11 +53,13 @@ func TestLanesOnChain(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []utxostore.LanePlace{{}, {BlockID: lanetest.RowHeight, Mined: true}}, places)
 
-	// Conflict resolution's ancestry guard judges by lane position only where the mined write stopped.
+	// Conflict resolution's ancestry and current-chain guards judge by lane position only where the
+	// mined write stopped.
 	for migration, judges := range map[settings.LaneMigration]bool{settings.LaneMigrationShadow: false, settings.LaneMigrationLanes: true} {
 		tSettings := test.CreateBaseTestSettings(t)
 		tSettings.UtxoStore.LaneMigration = migration
 
 		require.Equal(t, judges, AncestryGuard(&blockchain.Mock{}, tSettings).JudgesLanes(), string(migration))
+		require.Equal(t, judges, CurrentChainGuard(&blockchain.Mock{}, tSettings).JudgesLanes(), string(migration))
 	}
 }

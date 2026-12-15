@@ -41,6 +41,9 @@ func (g CurrentChainGuard) WithLanes(judge LaneChainJudge) CurrentChainGuard {
 	return g
 }
 
+// JudgesLanes reports whether the guard also judges transactions by their lane positions (WithLanes).
+func (g CurrentChainGuard) JudgesLanes() bool { return g.lanes != nil }
+
 // recordFields is fields plus the lane position when the guard judges by lanes, for a read whose
 // record the guard then judges.
 func (g CurrentChainGuard) recordFields(f ...fields.FieldName) []fields.FieldName {
