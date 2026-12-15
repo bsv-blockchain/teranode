@@ -112,20 +112,42 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 
 	// A rejection stamped on one record, in either batch SetConflicting sends: the parent's
 	// conflictingChildren update, or the transaction's own flag write.
+	// A missing flag record is skipped, and PARAMETER_ERROR on a native write turns native ops off.
+	parentOf := func(grandparent, _ *bt.Tx) *chainhash.Hash { return grandparent.TxIDChainHash() }
+	txOf := func(_, tx *bt.Tx) *chainhash.Hash { return tx.TxIDChainHash() }
+
 	for _, tc := range []struct {
-		name    string
-		target  func(grandparent, tx *bt.Tx) *chainhash.Hash
-		wantErr string
+		name       string
+		target     func(grandparent, tx *bt.Tx) *chainhash.Hash
+		code       types.ResultCode
+		nativeOn   bool
+		wantErr    string
+		wantNative bool
 	}{
 		{
 			name:    "a parent update the server rejects fails SetConflicting",
-			target:  func(grandparent, _ *bt.Tx) *chainhash.Hash { return grandparent.TxIDChainHash() },
+			target:  parentOf,
+			code:    types.UDF_BAD_RESPONSE,
 			wantErr: "could not update the conflicting children",
 		},
 		{
 			name:    "a conflicting flag the server rejects fails SetConflicting",
-			target:  func(_, tx *bt.Tx) *chainhash.Hash { return tx.TxIDChainHash() },
+			target:  txOf,
+			code:    types.UDF_BAD_RESPONSE,
 			wantErr: "could not write the conflicting flag",
+		},
+		{
+			name:   "a conflicting flag whose record is gone is skipped",
+			target: txOf,
+			code:   types.KEY_NOT_FOUND_ERROR,
+		},
+		{
+			name:       "a native flag write the server does not know turns native ops off",
+			target:     txOf,
+			code:       types.PARAMETER_ERROR,
+			nativeOn:   true,
+			wantErr:    "could not write the conflicting flag",
+			wantNative: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,11 +165,17 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			key, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, tc.target(grandparent, fx.tx).CloneBytes())
 			require.NoError(t, err)
 
+			if tc.nativeOn {
+				wasNative := store.UsesNativeTeranodeOps()
+				store.SetNativeMarkForTest(true)
+				t.Cleanup(func() { store.SetNativeMarkForTest(wasNative) })
+			}
+
 			restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
 				for _, r := range records {
 					// Only writes: the reads of the records before them must still succeed.
 					if _, read := r.(*aerospike.BatchRead); !read && bytes.Equal(r.BatchRec().Key.Digest(), key.Digest()) {
-						r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+						r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: tc.code}
 					}
 				}
 			})
@@ -155,7 +183,16 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 
 			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
 			restore()
-			require.ErrorContains(t, err, tc.wantErr)
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+
+			if tc.nativeOn {
+				require.Equal(t, tc.wantNative, store.UsesNativeTeranodeOps())
+			}
 		})
 	}
 
