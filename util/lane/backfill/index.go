@@ -291,6 +291,14 @@ func (w *IndexWriter) Flush() error {
 	return nil
 }
 
+// CloseInto closes the writer from a defer: when *err is nil, it takes the close's error, so a
+// write the close could not commit fails the caller.
+func (w *IndexWriter) CloseInto(err *error) {
+	if cErr := w.Close(); cErr != nil && *err == nil {
+		*err = cErr
+	}
+}
+
 // Close flushes the writer and frees its batch.
 func (w *IndexWriter) Close() error {
 	if w.batch == nil {

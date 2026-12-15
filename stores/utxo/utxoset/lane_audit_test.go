@@ -376,7 +376,7 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		{second, []utxo.CreateOption{inBlock11}}, // three coins, one transaction
 		{unmined, nil},
 		{pruned, []utxo.CreateOption{inBlock12}},
-		{seeded, []utxo.CreateOption{inBlock12}},
+		{seeded, nil},
 		{forked, []utxo.CreateOption{utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 101})}},
 		{positioned, []utxo.CreateOption{inBlock11, utxo.WithLanePosition(lane.Pack(3, 5))}},
 		{unplaced, nil},
@@ -386,8 +386,12 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	// Seeded is mined after its identity row was written, so it keeps that row.
+	_, err := s.SetMinedMulti(ctx, hashes(seeded), utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
+	require.NoError(t, err)
+
 	// The 2010 duplicate: one coinbase in blocks 11 and 12, which takes no backfill position.
-	_, err := s.SetMinedMulti(ctx, hashes(coinbase), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	_, err = s.SetMinedMulti(ctx, hashes(coinbase), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 	_, err = s.SetMinedMulti(ctx, hashes(coinbase), utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
 	require.NoError(t, err)
@@ -397,14 +401,14 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Pruned keeps only its coins, stamped with its block; seeded its coins and containment row at
-	// block ID 0 and its height, as a seed leaves them; and unplaced only unmined coins, which no
-	// record explains.
+	// Pruned keeps only its coins, stamped with its block; seeded its identity row, and its coins
+	// and containment row at block ID 0 and its height, as a seed leaves them; and unplaced only
+	// unmined coins, which no record explains. Seeded's identity row places it nowhere itself.
 	for _, gone := range []struct {
 		tx            *bt.Tx
 		blockID, high int
 		tables        []string
-	}{{pruned, 12, 101, []string{"tx_ident", "tx_mined"}}, {seeded, 0, 101, []string{"tx_ident"}}, {unplaced, 0, 0, []string{"tx_ident", "tx_mined"}}} {
+	}{{pruned, 12, 101, []string{"tx_ident", "tx_mined"}}, {seeded, 0, 101, nil}, {unplaced, 0, 0, []string{"tx_ident", "tx_mined"}}} {
 		for _, table := range gone.tables {
 			_, err = s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, gone.tx.TxIDChainHash()[:])
 			require.NoError(t, err)

@@ -4,9 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -274,4 +276,39 @@ func TestOpenSourceIndexRefusesAnExistingDirectory(t *testing.T) {
 
 	_, err = os.Stat(filepath.Join(dir, "new"))
 	require.True(t, os.IsNotExist(err), "Close removes the directory it created")
+}
+
+// A deferred close that cannot commit the writer's last batch fails its caller, unless the caller
+// already failed: a scan then reports the first error, never a short index as complete.
+func TestIndexWriterCloseInto(t *testing.T) {
+	x, err := OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+	require.NoError(t, err)
+
+	var closed error
+
+	x.Writer().CloseInto(&closed)
+	require.NoError(t, closed, "a writer with nothing to commit closes cleanly")
+
+	healthy := x.Writer()
+	require.NoError(t, healthy.AddCopy(chainhash.Hash{1}, Copy{}))
+	healthy.CloseInto(&closed)
+	require.NoError(t, closed)
+
+	failing, first := x.Writer(), x.Writer()
+	require.NoError(t, failing.AddCopy(chainhash.Hash{2}, Copy{}))
+	require.NoError(t, first.AddCopy(chainhash.Hash{3}, Copy{}))
+
+	var full error = syscall.ENOSPC
+	x.db.fault.Store(&full)
+
+	failing.CloseInto(&closed)
+	require.ErrorContains(t, closed, "could not write the numbering index")
+
+	var earlier error = errors.NewProcessingError("the scan failed first")
+
+	kept := earlier
+	first.CloseInto(&kept)
+	require.Same(t, earlier, kept, "the caller's own error stays")
+
+	require.Error(t, x.Close(), "closing reports the stored error")
 }

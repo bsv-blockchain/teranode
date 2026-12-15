@@ -248,11 +248,7 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *a
 	if r.numbering != nil {
 		number = r.numbering.Writer()
 
-		defer func() {
-			if closeErr := number.Close(); closeErr != nil && err == nil {
-				err = closeErr
-			}
-		}()
+		defer number.CloseInto(&err)
 	}
 
 	stmt := aerospike.NewStatement(namespace, set, laneScanBins(number != nil)...)
