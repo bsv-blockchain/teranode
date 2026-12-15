@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -239,36 +240,48 @@ func TestExistingDatabaseKeepsItsWidthsAndDropsOnTheRetention(t *testing.T) {
 	require.False(t, partitionNames(t, s, ctx, "^spend_journal_[0-9]+$")["spend_journal_3"], "dropped 8 blocks past its end")
 }
 
-// Services opening one new database together create the width record one at a time, and each one
-// reads back the first writer's widths rather than failing on the table's creation.
+// Services opening one new database create the width record one at a time: an opener waits while
+// another holds the record's lock, then reads back that opener's widths rather than writing its own.
 func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 	s, ctx := newTestStore(t)
 
 	_, err := s.pool.Exec(ctx, `DROP TABLE utxoset_widths`)
 	require.NoError(t, err)
 
-	const openers = 8
+	first, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
 
-	got := make([]PartitionWidths, openers)
-	errs := make([]error, openers)
-	done := make(chan struct{})
+	t.Cleanup(func() { _ = first.Rollback(ctx) })
 
-	for i := 0; i < openers; i++ {
-		go func(i int) {
-			defer func() { done <- struct{}{} }()
+	_, err = first.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, widthsLockKey)
+	require.NoError(t, err)
+	_, err = first.Exec(ctx, widthsTableSQL)
+	require.NoError(t, err)
+	_, err = first.Exec(ctx, writeWidthsSQL, int32(2), int32(8), int32(8))
+	require.NoError(t, err)
 
-			got[i], errs[i] = recordWidths(ctx, s.pool, WidthsFor(uint32(8*(i+1)))) //nolint:gosec // small
-		}(i)
+	type result struct {
+		w   PartitionWidths
+		err error
 	}
 
-	for i := 0; i < openers; i++ {
-		<-done
+	second := make(chan result, 1)
+
+	go func() {
+		w, err := recordWidths(ctx, s.pool, WidthsFor(16))
+		second <- result{w, err}
+	}()
+
+	select {
+	case r := <-second:
+		t.Fatalf("the second opener finished while the first held the record's lock: %v, %v", r.w, r.err)
+	case <-time.After(500 * time.Millisecond):
 	}
 
-	for i := 0; i < openers; i++ {
-		require.NoError(t, errs[i], "opener %d", i)
-		require.Equal(t, got[0], got[i], "opener %d", i)
-	}
+	require.NoError(t, first.Commit(ctx))
 
-	require.Equal(t, got[0], recordedWidths(t, s, ctx))
+	r := <-second
+	require.NoError(t, r.err)
+	require.Equal(t, WidthsFor(8), r.w, "the second opener reads back the first opener's widths")
+	require.Equal(t, WidthsFor(8), recordedWidths(t, s, ctx))
 }
