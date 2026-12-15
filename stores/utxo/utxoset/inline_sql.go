@@ -29,8 +29,9 @@ func litBool(param int, v bool) lit {
 }
 
 // scanByDesignSQL turns the pool's planner switches (store.go) back on for the rest of one
-// transaction. A statement whose job is to read a whole table or the catalog runs under it, and
-// only under it, so the plan each connection caches for its text is made with them on.
+// transaction. Whole-table and catalog scans generally run under it, so their cached plans use
+// those settings. The small preserved_parent expiry sweep runs directly on the pool: its expiry
+// predicate has no index, so a sequential scan is its only path.
 const scanByDesignSQL = `SELECT set_config('enable_seqscan', 'on', true),
        set_config('enable_hashjoin', 'on', true),
        set_config('enable_mergejoin', 'on', true)`
