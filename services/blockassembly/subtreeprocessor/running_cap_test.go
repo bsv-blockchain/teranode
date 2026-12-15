@@ -288,6 +288,19 @@ type capFixture struct {
 	unknown  atomic.Bool
 }
 
+// newCapFixtureAt is newCapFixture at a named step: "strict" (shadow after the conversion), "lanes, count
+// only" (lanes after the conversion), or a count-only shadow before it.
+func newCapFixtureAt(t testing.TB, step string) *capFixture {
+	t.Helper()
+
+	f := newCapFixture(t, step != "shadow, count only")
+	if step == "lanes, count only" {
+		f.stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	}
+
+	return f
+}
+
 func newCapFixture(t testing.TB, strict bool) *capFixture {
 	t.Helper()
 
@@ -527,12 +540,14 @@ func TestRunningCapWalkFindsTheTxsOverTheCap(t *testing.T) {
 }
 
 // After a block, under strict lane input, the pooled tx over the cap and its pooled descendants at
-// any depth are locked and then dropped; the rest stay. At shadow before the conversion the block only
-// counts what is over and locks nothing.
+// any depth are locked and then dropped; the rest stay. At shadow before the conversion, and at lanes,
+// the block only counts what is over and locks nothing.
 func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
-	for _, strict := range []bool{true, false} {
-		t.Run(map[bool]string{true: "strict", false: "shadow, count only"}[strict], func(t *testing.T) {
-			f := newCapFixture(t, strict)
+	for _, step := range []string{"strict", "shadow, count only", "lanes, count only"} {
+		strict := step == "strict"
+
+		t.Run(step, func(t *testing.T) {
+			f := newCapFixtureAt(t, step)
 
 			stuck, child, grandchild := capTxHash("stuck"), capTxHash("child"), capTxHash("grandchild")
 			fresh, quiet, none := capTxHash("fresh"), capTxHash("quiet"), capTxHash("none")
@@ -826,22 +841,23 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.False(t, f.store.isLocked(plainChild), "a not-mined arrival's pool is not walked")
 	})
 
-	t.Run("shadow, count only", func(t *testing.T) {
-		f := newCapFixture(t, false)
-		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+	for _, step := range []string{"shadow, count only", "lanes, count only"} {
+		t.Run(step, func(t *testing.T) {
+			f := newCapFixtureAt(t, step)
+			f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 
-		held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
-		require.NoError(t, err)
-		require.Nil(t, held,
-			"nothing is held below strict lane input")
+			held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "nothing is held where the cap only counts")
 
-		counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
-		late := capTxHash("late")
+			counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
+			late := capTxHash("late")
 
-		require.Equal(t, []chainhash.Hash{late}, f.filter(capTx{late, capTxHash("late-parent"), capOverPosition}))
-		require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))-counted, 0)
-		require.Zero(t, f.stp.capDroppedCount.Load())
-	})
+			require.Equal(t, []chainhash.Hash{late}, f.filter(capTx{late, capTxHash("late-parent"), capOverPosition}))
+			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))-counted, 0)
+			require.Zero(t, f.stp.capDroppedCount.Load())
+		})
+	}
 
 	t.Run("dequeue locks at once", func(t *testing.T) {
 		f := newCapFixture(t, true)

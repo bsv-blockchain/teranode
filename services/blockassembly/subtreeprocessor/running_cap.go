@@ -32,10 +32,10 @@ import (
 // with no transactions copies nothing, so the test waits for the next block that has some. A reorg's
 // move-back puts a transaction back as today, and the walk of the reorg's forward blocks finds it.
 //
-// Under strict lane input (settings.UtxoStoreSettings.LaneStrict) the cap acts. It locks an
-// over-cap transaction and every pooled descendant with the store's lock call, and only once the
-// lock has committed takes them out of the pool and keeps their hashes, with the height they were
-// dropped at, for global_blockHeightRetention blocks. A failed lock leaves them in the pool, and the
+// Under strict lane input other than lanes (settings.UtxoStoreSettings.RunningCapActs) the cap
+// acts. It locks an over-cap transaction and every pooled descendant with the store's lock call, and
+// only once the lock has committed takes them out of the pool and keeps their hashes, with the height
+// they were dropped at, for global_blockHeightRetention blocks. A failed lock leaves them in the pool, and the
 // next block's walk finds them again. An arriving transaction over the cap, or one spending a
 // dropped hash, is kept out, kept as dropped, and locked. A block that mines a dropped hash takes it
 // out of the set, and the dropped transactions that descend from it and are not over the cap rejoin
@@ -44,7 +44,8 @@ import (
 // record, and rejoins the pool once each parent is in the pool or mined.
 //
 // At utxostore_laneMigration shadow before the historical conversion, lane input is not strict, and
-// the cap only counts: the pooled transactions over it after each block, and the arrivals over it.
+// the cap only counts: the pooled transactions over it after each block, and the arrivals over it. It
+// only counts at lanes too (settings.UtxoStoreSettings.RunningCapActs).
 
 // capMode is what the running cap does at this node's migration step.
 type capMode int
@@ -52,9 +53,9 @@ type capMode int
 const (
 	// capOff: utxostore_laneMigration off; the pool keeps no lane positions.
 	capOff capMode = iota
-	// capCount: shadow before the historical conversion; the cap only counts.
+	// capCount: shadow before the historical conversion, and lanes; the cap only counts.
 	capCount
-	// capAct: strict lane input; the cap locks and drops.
+	// capAct: strict lane input other than lanes; the cap locks and drops.
 	capAct
 )
 
@@ -62,7 +63,7 @@ func (stp *SubtreeProcessor) runningCapMode() capMode {
 	switch {
 	case !stp.keepsLanePositions():
 		return capOff
-	case stp.laneStrict():
+	case stp.settings.UtxoStore.RunningCapActs():
 		return capAct
 	default:
 		return capCount
@@ -308,7 +309,7 @@ func (stp *SubtreeProcessor) readLaneCap(ctx context.Context, req *capReadReques
 		return nil, errors.NewProcessingError("no lane cap returned for height %d", height-retention)
 	}
 
-	// An unknown lane caps nothing, so under strict lane input publishing it would let that lane's
+	// An unknown lane caps nothing, so where the cap acts publishing it would let that lane's
 	// over-cap transactions back in; the read fails instead and the previous cap stands.
 	if stp.runningCapMode() == capAct && len(c.Unknown) != 0 {
 		return nil, errors.NewProcessingError("the running cap for height %d has unknown lanes %v", height-retention, c.Unknown)
@@ -583,7 +584,7 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, d capDrop)
 }
 
 // capAdmitLocked reports whether an arriving transaction at the given lane position may join the
-// pool under the running cap. Under strict lane input one over the cap, or spending a dropped hash,
+// pool under the running cap. Where the cap acts one over the cap, or spending a dropped hash,
 // is kept as dropped, unlocked until lockPendingCapDrops locks it, and refused. Below it every
 // arrival is admitted (filterTxEra counts those over the cap at shadow). The caller holds droppedMu.
 func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, position uint64) bool {
@@ -614,7 +615,7 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, nod
 	return false
 }
 
-// HoldChildrenOfCappedParents keeps out of the pool, under strict lane input, each arriving
+// HoldChildrenOfCappedParents keeps out of the pool, where the cap acts, each arriving
 // transaction with a parent still unmined on the longest chain whose lane position is over the cap.
 // unminedParents holds, per transaction, those parents' positions (zero for its other parents), or
 // nil for none; txInpoints and positions hold each transaction's own parents and position (nil for
@@ -731,7 +732,7 @@ func (stp *SubtreeProcessor) lockCapRound() func() {
 	}
 }
 
-// refuseChildrenOfCapDrops keeps out, under strict lane input, each of the round's admitted
+// refuseChildrenOfCapDrops keeps out, where the cap acts, each of the round's admitted
 // transactions that spends a dropped hash, passing over the round until a pass finds none. The era
 // filter checks in queue order, so a child queued ahead of a parent the filter refused later in the
 // round, or ahead of a descendant lockPendingCapDrops dropped, passed it. Each one joins the dropped

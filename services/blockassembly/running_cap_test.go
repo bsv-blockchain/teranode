@@ -235,14 +235,19 @@ func capRecordLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
 
 // The validator-unlock race left S locked over the cap and its child C unlocked. Under strict lane
 // input the reload loads neither and locks C again; fresh and quiet-lane records load as today, and
-// at shadow before the conversion everything loads and is only counted.
+// at shadow before the conversion, and at lanes, everything loads and is only counted.
 func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	for _, diskSort := range []bool{false, true} {
-		for _, strict := range []bool{true, false} {
-			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + map[bool]string{true: ", strict", false: ", shadow count only"}[strict]
+		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
+			strict := step == "strict"
+			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
-				ba, utxoStore := newCapReloadTest(t, strict, diskSort, capReloadClient{})
+				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", diskSort, capReloadClient{})
+
+				if step == "lanes count only" {
+					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				}
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
 				child := createCapRecord(t, utxoStore, stuck, 2, lane.Pack(3, 150), false)
@@ -457,7 +462,7 @@ func TestRunningCapReloadKeepsItsOwnCopyOfASkippedDescendant(t *testing.T) {
 	root, child := chainhash.HashH([]byte("root")), chainhash.HashH([]byte("child"))
 	parents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{root}, []uint32{1, 0})
 
-	r := &reloadCap{strict: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+	r := &reloadCap{acts: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
 	batch := []*utxo.UnminedTransaction{{Node: &subtreepkg.Node{Hash: child, Fee: 7}, TxInpoints: &parents, LanePosition: lane.Pack(3, 150)}}
 
 	kept, _ := r.filterDescendants(batch, nil)

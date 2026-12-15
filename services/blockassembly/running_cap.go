@@ -16,25 +16,27 @@ import (
 // transactions: capped, then dropped and locked").
 //
 // Today's reload loads every unmined record and unlocks the locked ones. A record the running cap
-// dropped is locked and unmined, so the reload would load and unlock it again. Under strict lane
-// input the reload therefore judges each record by its lane position against the cap for its
+// dropped is locked and unmined, so the reload would load and unlock it again. Where the cap acts
+// (settings.UtxoStoreSettings.RunningCapActs) the reload therefore judges each record by its lane position against the cap for its
 // target, block assembly's current block: a record below its lane's cap grant, and a record that
 // spends one the reload skipped, is skipped, left locked, locked when it is not, and kept as
 // dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
-// is retried. At utxostore_laneMigration shadow before the historical conversion the reload loads as
-// today and only counts what it would skip.
+// is retried. At utxostore_laneMigration shadow before the historical conversion, and at lanes, the
+// reload loads as today and only counts what it would skip.
 
 // reloadCap judges one reload's records against the running cap.
 type reloadCap struct {
-	strict bool
+	// acts is settings.UtxoStoreSettings.RunningCapActs: the reload locks and drops what is over the
+	// cap; otherwise it only counts it
+	acts bool
 	// laneCap is the cap read, nil when the target is within the cap and nothing is over it.
 	laneCap *lane.Cap
 	// height is the reload target's height.
 	height uint32
 	// firsts holds, by lane, the first position of the lane's cap grant; 0 caps nothing.
 	firsts [lane.MaxLane + 1]uint64
-	// skipped holds the records skipped, as read (under strict lane input, for the dropped set to put
-	// back), and toLock those of them still to lock under strict lane input: every one, including one
+	// skipped holds the records skipped, as read (where the cap acts, for the dropped set to put
+	// back), and toLock those of them still to lock where the cap acts: every one, including one
 	// read locked, since the lock also reports which a block has mined. locked counts those locked.
 	skipped map[chainhash.Hash]*utxo.UnminedTransaction
 	// mined holds the skipped records the lock found mined, which the reload leaves as they are
@@ -46,14 +48,15 @@ type reloadCap struct {
 }
 
 // newReloadCap reads the cap for the reload target, block assembly's current block. It returns nil
-// at off and with no target. A target within the cap returns a cap that caps nothing. Under strict
-// lane input a failed read is returned; below it the reload counts nothing.
+// at off and with no target. A target within the cap returns a cap that caps nothing. Where the cap
+// acts (settings.UtxoStoreSettings.RunningCapActs) a failed read is returned; elsewhere the reload
+// counts nothing.
 func (b *BlockAssembler) newReloadCap(ctx context.Context) (*reloadCap, error) {
 	if b.settings == nil || !b.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil, nil
 	}
 
-	strict := b.settings.UtxoStore.LaneStrict()
+	acts := b.settings.UtxoStore.RunningCapActs()
 
 	header, height := b.CurrentBlock()
 	retention := b.settings.UtxoStore.UnminedTxRetention
@@ -63,7 +66,7 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context) (*reloadCap, error) {
 	}
 
 	if height <= retention {
-		return &reloadCap{strict: strict, height: height}, nil
+		return &reloadCap{acts: acts, height: height}, nil
 	}
 
 	c, err := b.blockchainClient.LaneCap(ctx, header.Hash(), height-retention)
@@ -72,7 +75,7 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context) (*reloadCap, error) {
 	}
 
 	if err != nil {
-		if strict {
+		if acts {
 			return nil, errors.NewProcessingError("[loadUnminedTransactions] reading the running cap for height %d", height-retention, err)
 		}
 
@@ -82,11 +85,11 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context) (*reloadCap, error) {
 	}
 
 	// An unknown lane caps nothing, so its records over the cap would be loaded and unlocked.
-	if strict && len(c.Unknown) != 0 {
+	if acts && len(c.Unknown) != 0 {
 		return nil, errors.NewProcessingError("[loadUnminedTransactions] the running cap for height %d has unknown lanes %v", height-retention, c.Unknown)
 	}
 
-	r := &reloadCap{strict: strict, height: height, laneCap: c}
+	r := &reloadCap{acts: acts, height: height, laneCap: c}
 
 	for _, g := range c.Grants {
 		if g.First > lane.FirstPosition {
@@ -109,16 +112,16 @@ func (r *reloadCap) over(pos uint64) bool {
 }
 
 // keep judges one record, parents before children: it reports whether the reload loads it. A
-// record over the cap, or spending one already judged so, is skipped under strict lane input, and
-// below it only counted and loaded.
+// record over the cap, or spending one already judged so, is skipped where the cap acts, and
+// elsewhere only counted and loaded.
 func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Hash) bool {
 	if r == nil {
 		return true
 	}
 
-	// judged already, by filterRoots below strict lane input
+	// judged already, by filterRoots where the cap only counts
 	if _, ok := r.skipped[hash]; ok {
-		return !r.strict
+		return !r.acts
 	}
 
 	switch {
@@ -136,7 +139,7 @@ func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Ha
 
 	r.skipped[hash] = nil
 
-	if !r.strict {
+	if !r.acts {
 		return true
 	}
 
@@ -189,7 +192,7 @@ func (r *reloadCap) filterRoots(txs []*utxo.UnminedTransaction) []*utxo.UnminedT
 // skipRead keeps a copy of a record the disk-sorted reload's read skipped, whose iterator batch may
 // be reused, for the dropped set.
 func (r *reloadCap) skipRead(tx *utxo.UnminedTransaction) {
-	if r == nil || !r.strict || tx.Node == nil {
+	if r == nil || !r.acts || tx.Node == nil {
 		return
 	}
 
@@ -244,8 +247,8 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 
 		txs = kept
 
-		// below strict nothing is skipped, and a pass that skips nothing new is the last
-		if !r.strict || len(r.skipped) == before {
+		// where the cap only counts nothing is skipped, and a pass that skips nothing new is the last
+		if !r.acts || len(r.skipped) == before {
 			return txs
 		}
 	}
@@ -294,7 +297,7 @@ func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights 
 // unlockable returns locked without the records the cap skipped, which stay locked, and those its
 // lock found mined, which are left as they are.
 func (r *reloadCap) unlockable(locked []chainhash.Hash) []chainhash.Hash {
-	if r == nil || !r.strict || len(r.skipped)+len(r.mined) == 0 {
+	if r == nil || !r.acts || len(r.skipped)+len(r.mined) == 0 {
 		return locked
 	}
 
@@ -312,12 +315,12 @@ func (r *reloadCap) unlockable(locked []chainhash.Hash) []chainhash.Hash {
 	return kept
 }
 
-// lockReloadRoots locks, under strict lane input, the records skipped so far, which are those over
+// lockReloadRoots locks, where the cap acts, the records skipped so far, which are those over
 // the cap, before their descendants are judged. One the store did not lock that a second read finds mined
 // on the longest chain since the first (lockReloadSkipped) is not kept as dropped, so its children load as any record does. A failed lock fails
 // the reload.
 func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) error {
-	if r == nil || !r.strict || len(r.toLock) == 0 {
+	if r == nil || !r.acts || len(r.toLock) == 0 {
 		return nil
 	}
 
@@ -434,14 +437,14 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	}
 
 	action := reloadCapCounted
-	if r.strict {
+	if r.acts {
 		action = reloadCapSkipped
 	}
 
 	prometheusReloadCap.WithLabelValues(reloadCapOverCap, action).Add(float64(r.overCap))
 	prometheusReloadCap.WithLabelValues(reloadCapDescendant, action).Add(float64(r.descendants))
 
-	if !r.strict || len(r.skipped) == 0 {
+	if !r.acts || len(r.skipped) == 0 {
 		if r.overCap+r.descendants > 0 {
 			b.logger.Infof("[loadUnminedTransactions] %d records are over the running cap at height %d and %d spend one; at shadow before the lane conversion they are only counted", r.overCap, r.height, r.descendants)
 		}
