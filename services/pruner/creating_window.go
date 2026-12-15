@@ -40,10 +40,10 @@ import (
 //     start, also reads once the heights below both the start and the window: records from before
 //     lanes, those a reorg window found there, and those of blocks validated below it.
 //
-// A start loses the window's top and the list. The first pass then reads
-// pruner_creatingTxSweepStartLookBack heights below the window top of the lowest block the pruner was
-// told of since the start, whether or not a pass ran for it, and the band finds anything older within
-// one cycle.
+// A start loses the window's top and the list. The first pass's window then reads at most
+// pruner_creatingTxSweepStartLookBack heights below its top. It reaches back that many heights below the
+// window top of the lowest block the pruner was told of since the start, whether or not a pass ran for
+// it; the band reads what the window leaves out of that reach, and anything older, within one cycle.
 // Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
 // only the unmined pool.
 
@@ -119,6 +119,8 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 	}
 
 	from := w.nextFrom
+	reach := from
+
 	if !w.started {
 		lookBack := p.CreatingTxSweepStartLookBack
 		if lookBack == 0 {
@@ -126,13 +128,16 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 		}
 
 		// The first pass reaches back from the lowest block this process was told of, though the
-		// pruner skipped or replaced it, so a record filed while no pass ran is read once.
+		// pruner skipped or replaced it, so a record filed while no pass ran is read once. Its window
+		// reads at most lookBack heights below the top; the band starts at the reach and walks the
+		// rest, so a pass after a long catch-up never reads one wide range.
 		firstTop := top
 		if low := s.lowestNotified.Load(); low != 0 {
 			firstTop = min(top, saturatingSub(low, blockHeight-top))
 		}
 
-		from = saturatingSub(firstTop, lookBack)
+		reach = max(saturatingSub(firstTop, lookBack), 1)
+		from = max(reach, saturatingSub(top, lookBack))
 	}
 
 	if fork, reorged := s.creatingReorgFork(ctx, blockHeight); reorged && fork < from {
@@ -160,10 +165,10 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 
 	windowCount := len(found)
 
-	// Until the band's start is recorded, it is the lowest edge any window read, so a failed record
-	// never leaves a record the window found below the start a later pass records.
-	if w.bandStart == 0 && (w.bandAnchor == 0 || from < w.bandAnchor) {
-		w.bandAnchor = from
+	// Until the band's start is recorded, it is the lowest edge any window read or the first pass
+	// reached, so a failed record never leaves a record below the start a later pass records.
+	if edge := min(from, reach); w.bandStart == 0 && (w.bandAnchor == 0 || edge < w.bandAnchor) {
+		w.bandAnchor = edge
 	}
 
 	found = append(found, s.readCreatingBand(ctx, blockHeight, min(from, top))...)

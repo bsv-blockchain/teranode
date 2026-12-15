@@ -156,16 +156,20 @@ func TestCreatingWindowReadsEachHeightOnce(t *testing.T) {
 }
 
 // The first pass after a start reaches back from the lowest block the pruner was told of, though it
-// skipped that block's passes, and a look-back of 0 means the default of 36.
+// skipped that block's passes. Its window reads at most the look-back (0 means 36) below its top, and
+// the band starts at the reach, so a long catch-up never makes one wide read.
 func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		lookBack uint32
 		notified []uint32
 		want     [2]uint32
+		start    uint32
+		late     uint32
 	}{
-		{name: "990 replaced in the queue before a pass ran", lookBack: 36, notified: []uint32{990, 995}, want: [2]uint32{952, 998}},
-		{name: "look-back 0", lookBack: 0, want: [2]uint32{962, 998}},
+		{name: "990 replaced in the queue before a pass ran", lookBack: 36, notified: []uint32{990, 995}, want: [2]uint32{962, 998}, start: 952, late: 955},
+		{name: "a long catch-up from 100", lookBack: 36, notified: []uint32{100}, want: [2]uint32{962, 998}, start: 62},
+		{name: "look-back 0", lookBack: 0, want: [2]uint32{962, 998}, start: 962},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWindowStore(t)
@@ -181,8 +185,26 @@ func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T
 				require.Equal(t, tc.notified[len(tc.notified)-1], (<-s.pruneNotify).blockHeight, "precondition: the queue kept the latest")
 			}
 
-			window, _ := pass(t, s, w, 1_000)
+			var late chainhash.Hash
+			if tc.late != 0 {
+				late = w.file(tc.late, 1)
+			}
+
+			window, taken := pass(t, s, w, 1_000)
 			require.Equal(t, tc.want, window)
+			require.Equal(t, tc.start, s.creatingWin.bandStart, "the band starts at the reach")
+
+			if tc.late == 0 {
+				return
+			}
+
+			found := slices.Contains(taken, late)
+			for height := uint32(1_001); height < 1_020 && !found; height++ {
+				_, taken = pass(t, s, w, height)
+				found = slices.Contains(taken, late)
+			}
+
+			require.True(t, found, "the band reads the heights the window left out")
 		})
 	}
 }
