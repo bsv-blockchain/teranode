@@ -7934,6 +7934,41 @@
 <td>Age in blocks after which the creating sweep rolls back a record that only a locked parent blocks, once the sweep has itself seen every such parent locked, and not creating, for that long. The sweep counts from the first pass in which it saw the parent locked and keeps that in memory: the height at which the parent was stored is not used, because no field records when the lock was taken. A restart of the pruner loses those notes, so nothing is rolled back by this rule until the parents have been watched that long again. A value at or below CreatingTxSweepMinAgeBlocks is raised to that value plus one. The rollback deletes the record and its transaction, unspends its inputs and holds the txid. 0 turns the rule off: the record is retried on every pass that takes it</td>
 </tr>
 <tr>
+<td>CreatingTxSweepWindowMargin</td>
+<td>uint32</td>
+<td>3</td>
+<td>pruner_creatingTxSweepWindowMargin</td>
+<td>At utxostore_laneMigration=lanes only: heights below the last pass's top that the creating sweep's window reads again, for a record filed a few heights behind the tip. Each pass at lanes reads the heights from the last window's top, less this margin, up to pruner_creatingTxSweepMinAgeBlocks below the tip, instead of today's whole unminedSince range. 0 means no margin</td>
+</tr>
+<tr>
+<td>CreatingTxSweepStartLookBack</td>
+<td>uint32</td>
+<td>36</td>
+<td>pruner_creatingTxSweepStartLookBack</td>
+<td>At lanes only: most heights the first window after a start reads below its top, since a start loses the window's last top and the in-memory list. The heights down to this many below the window top of the lowest block the pruner was told of, and older records, are found by the band. 0 uses the default</td>
+</tr>
+<tr>
+<td>CreatingTxSweepListLimit</td>
+<td>uint32</td>
+<td>200000</td>
+<td>pruner_creatingTxSweepListLimit</td>
+<td>At lanes only: records the sweep keeps on its in-memory list of creating records it found and did not heal yet. Each pass reads the listed records it takes by key and drops those gone or no longer creating. A record found by the window while the list is full is not listed, and the next window starts no higher than its height. 0 uses the default</td>
+</tr>
+<tr>
+<td>CreatingTxSweepBandCycleBlocks</td>
+<td>uint32</td>
+<td>144</td>
+<td>pruner_creatingTxSweepBandCycleBlocks</td>
+<td>At lanes only: passes the band aims to take to walk, once, the heights between the first height the sweep read at lanes (recorded once in the blockchain service's state store) and the window's lower edge. A cycle walks up to where the window's lower edge stood when it began. Each pass reads that range divided by this value, rounded up, capped by pruner_creatingTxSweepBandMaxHeights; each cycle also reads once the heights below both the first height and the window. 0 uses the default</td>
+</tr>
+<tr>
+<td>CreatingTxSweepBandMaxHeights</td>
+<td>uint32</td>
+<td>18</td>
+<td>pruner_creatingTxSweepBandMaxHeights</td>
+<td>At lanes only: most heights the band reads in one pass. Past this value times pruner_creatingTxSweepBandCycleBlocks heights the slice stays at this value and the cycle grows. 0 uses the default</td>
+</tr>
+<tr>
 <td>SkipDeletions</td>
 <td>bool</td>
 <td>false</td>
