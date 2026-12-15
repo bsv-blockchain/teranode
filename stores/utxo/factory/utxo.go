@@ -118,6 +118,12 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes runs on the Aerospike UTXO store only, not %q", storeURL.Scheme)
 	}
 
+	// The pruner's creating sweep takes a creating record as one of a block's transactions only from its
+	// block IDs or its longest-chain mark, and lanes writes no block ID above the checkpoint.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && tSettings.UtxoStore.UseCreateFirstOrder {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes cannot run with utxostore_useCreateFirstOrder on: the pruner's creating sweep cannot yet see the block of a transaction mined at lanes")
+	}
+
 	dbInit, ok := availableDatabases[storeURL.Scheme]
 	if ok {
 		var utxoStore utxo.Store

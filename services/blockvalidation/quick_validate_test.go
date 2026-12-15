@@ -361,6 +361,8 @@ func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
 			Return(nil, []*utxo.Spend{}, nil).Maybe()
 
 		require.NoError(t, suite.Server.blockValidation.createAndSpendUTXOsForBatch(suite.Ctx, block, batch))
+		// Each transaction still went through its create; only the stamp of the existing records stopped.
+		require.Equal(t, 2, countCreatingCalls(suite.MockUTXOStore))
 		suite.MockUTXOStore.AssertNotCalled(t, "SetMinedMulti", mock.Anything, mock.Anything, mock.Anything)
 	})
 

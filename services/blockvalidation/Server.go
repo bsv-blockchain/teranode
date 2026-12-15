@@ -2698,8 +2698,8 @@ func newBlockRetryAttemptsCache() *ttlcache.Cache[chainhash.Hash, int] {
 
 // blockRetryDelay reports whether a block that failed with err goes back on the queue, and
 // after how long. Only failures that are not a verdict on the block are retried: a fetch
-// failure, a transient local incomplete result, and a deadline (the subtree check running
-// past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
+// failure, a transient local incomplete result, a parent the lane index could not place yet, and
+// a deadline (the subtree check running past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
 func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration, bool) {
 	var delay time.Duration
 
@@ -2718,6 +2718,10 @@ func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration
 		return 0, false
 	case errors.Is(err, context.DeadlineExceeded):
 		delay = blockDeadlineRetryDelay
+	case model.IsLaneParentUnjudged(err):
+		// At lanes, a parent the lane index could not place yet: the block is not stored, so the
+		// queue is what tries it again.
+		delay = blockFetchRetryDelay
 	case errors.IsTransientBlockIncomplete(err):
 		delay = blockFetchRetryDelay
 	case isTransportFailure(err):

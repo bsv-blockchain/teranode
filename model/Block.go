@@ -2696,6 +2696,27 @@ func NewMissingParentIncompleteError(txHash, parentTxHash chainhash.Hash, unmine
 	return err
 }
 
+const laneParentUnjudgedDataKey = "lane_parent_unjudged"
+
+// IsLaneParentUnjudged reports whether err, or any error it wraps, is the service error of a parent
+// the lane index could not place on the block's chain. Block validation retries such a block.
+func IsLaneParentUnjudged(err error) bool {
+	for cur := err; cur != nil; {
+		var e *errors.Error
+		if !errors.As(cur, &e) {
+			return false
+		}
+
+		if kind, ok := e.GetData(laneParentUnjudgedDataKey).(string); ok && kind != "" {
+			return true
+		}
+
+		cur = e.Unwrap()
+	}
+
+	return false
+}
+
 // MissingParentFrom returns the *MissingParentError carried by err or by any error it wraps.
 func MissingParentFrom(err error) (*MissingParentError, bool) {
 	for cur := err; cur != nil; {
@@ -2779,8 +2800,11 @@ func judgeParentAtLanes(judge LaneParentJudge, parentTxStruct missingParentTx, p
 
 		return parentTxMeta, nil
 	case verdict.Unjudged != "":
-		return nil, errors.NewServiceError("parent transaction %s of tx %s: the lane index cannot place it on the block's chain (%s)",
+		err := errors.NewServiceError("parent transaction %s of tx %s: the lane index cannot place it on the block's chain (%s)",
 			parentTxStruct.parentTxHash.String(), parentTxStruct.txHash.String(), verdict.Unjudged)
+		err.SetData(laneParentUnjudgedDataKey, verdict.Unjudged)
+
+		return nil, err
 	case verdict.Mined:
 		return nil, nil
 	case verdict.OffChain:
