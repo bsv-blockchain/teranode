@@ -69,5 +69,5 @@ func TestNonDefaultValidationOptions_CoversEveryWireField(t *testing.T) {
 	// Without this the walk would pass vacuously on an empty or truncated
 	// descriptor, which is the failure mode the test exists to prevent.
 	require.Equal(t, 17, covered,
-		"the guard is expected to cover 16 wire-settable fields; update this count deliberately when the proto changes")
+		"the guard is expected to cover 17 wire-settable fields; update this count deliberately when the proto changes")
 }
