@@ -6,8 +6,57 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
+
+type rollbackDeadlineTx struct {
+	pgx.Tx
+	bounded bool
+}
+
+type scanContextTracer struct{ ctx context.Context }
+
+func (tr *scanContextTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == conflictingSQL {
+		tr.ctx = ctx
+	}
+	return ctx
+}
+
+func (*scanContextTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type closeContextRows struct {
+	pgx.Rows
+	ctx       context.Context
+	cancelled bool
+}
+
+func (rows *closeContextRows) Close() {
+	rows.cancelled = rows.ctx.Err() != nil
+	rows.Rows.Close()
+}
+
+func TestConflictingIteratorCancelsScanBeforeClosingRows(t *testing.T) {
+	tracer := &scanContextTracer{}
+	poolTracer = tracer
+	t.Cleanup(func() { poolTracer = nil })
+	s, _ := newTestStore(t)
+	it, err := s.GetConflictingTxIterator()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = it.Close() })
+	require.NotNil(t, tracer.ctx)
+	iterator := it.(*unminedIterator)
+	rows := &closeContextRows{Rows: iterator.rows, ctx: tracer.ctx}
+	iterator.rows = rows
+	require.NoError(t, it.Close())
+	require.True(t, rows.cancelled, "scan must be cancelled before rows are closed")
+}
+
+func (tx *rollbackDeadlineTx) Rollback(ctx context.Context) error {
+	_, tx.bounded = ctx.Deadline()
+	return tx.Tx.Rollback(ctx)
+}
 
 func hashOf(b []byte) *chainhash.Hash {
 	var h chainhash.Hash
@@ -196,8 +245,23 @@ func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing
 
 	it, err := s.GetConflictingTxIterator()
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, it.Close()) })
+	iterator := it.(*unminedIterator)
+	trackedTx := &rollbackDeadlineTx{Tx: iterator.tx}
+	iterator.tx = trackedTx
 
-	got := drain(t, it, ctx)
+	acquired := s.pool.Stat().AcquiredConns()
+	var got []*utxo.UnminedTransaction
+	for {
+		batch, nextErr := it.Next(ctx)
+		require.NoError(t, nextErr)
+		if batch == nil {
+			break
+		}
+		got = append(got, batch...)
+	}
+	require.Equal(t, acquired-1, s.pool.Stat().AcquiredConns(), "exhaustion releases the scan connection")
+	require.True(t, trackedTx.bounded, "rollback must have a deadline")
 
 	names := make(map[string]bool, len(got))
 	for _, tx := range got {

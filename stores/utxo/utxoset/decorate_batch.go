@@ -157,7 +157,7 @@ UPDATE utxo u SET flags = CASE WHEN $5::boolean
                                THEN u.flags | $6::smallint
                                ELSE u.flags & ~$6::smallint END
   FROM hit
- WHERE u.leaf = hit.leaf AND u.ukey = hit.ukey AND u.txid = hit.txid
+ WHERE u.leaf = hit.leaf AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid
    AND ($5::boolean OR (u.flags & $6::smallint) <> 0)`
 
 // setLockedMinedSQL is the membership arm of SetLocked, run before setLockedSQL in the same
@@ -307,7 +307,7 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 	var unmined []chainhash.Hash
 
 	for _, g := range leafGroups(txids) {
-		hashes, err := queryTxids(ctx, dbTx, lockUnminedIdentSQL, g.leaf, g.txids)
+		hashes, err := queryTxids(ctx, dbTx, inline(lockUnminedIdentSQL, lit{1, int64(g.leaf)}), g.txids)
 		if err != nil {
 			return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] ident", err)
 		}
@@ -328,7 +328,7 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 		unminedIDs[i] = unmined[i][:]
 	}
 
-	forkMined, err := queryTxids(ctx, dbTx, forkMinedSQL, unminedIDs, s.lookupFloor())
+	forkMined, err := queryTxids(ctx, dbTx, inline(forkMinedSQL, lit{2, int64(s.lookupFloor())}), unminedIDs)
 	if err != nil {
 		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] fork mined", err)
 	}
@@ -404,14 +404,14 @@ func (s *Store) setLockedInFloor(ctx context.Context, dbTx pgx.Tx, txHashes []ch
 	sites := make([]string, 0, 10)
 
 	for _, g := range leafGroups(txids) {
-		batch.Queue(setLockedIdentSQL, g.leaf, g.txids, value, FlagLocked)
+		batch.Queue(inline(setLockedIdentSQL, lit{1, int64(g.leaf)}), g.txids, value, FlagLocked)
 		sites = append(sites, "[utxoset][SetLocked] ident")
 	}
 
 	// The containment arm carries the lookup floor, so it plans and locks the same partitions
 	// at any stamp lag. A row below the floor never supplies the locked bit to a reader (see
 	// the tier-2 read, which masks it), so a copy of the bit left stale there loses nothing.
-	batch.Queue(setLockedMinedSQL, txids, value, FlagLocked, floor)
+	batch.Queue(inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, value, FlagLocked)
 	sites = append(sites, "[utxoset][SetLocked] containment")
 
 	batch.Queue(setLockedSQL, leaves, txids, los, his, value, FlagLocked)

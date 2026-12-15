@@ -231,7 +231,7 @@ func (s *Store) markOnOnly(ctx context.Context, txids [][]byte) ([]chainhash.Has
 
 	for _, g := range leafGroups(txids) {
 		// NULL, because the chain contains these transactions.
-		marked, err := queryTxids(ctx, s.pool, markOnLongestChainSQL, g.leaf, g.txids, nil)
+		marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
 		}
@@ -257,7 +257,7 @@ func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte) ([]chai
 	var reached []chainhash.Hash
 
 	for _, g := range leafGroups(txids) {
-		marked, err := queryTxids(ctx, dbTx, markOnLongestChainSQL, g.leaf, g.txids, nil)
+		marked, err := queryTxids(ctx, dbTx, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
 		}
@@ -271,7 +271,7 @@ func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte) ([]chai
 	var released [][]byte
 
 	for _, g := range leafGroups(txids) {
-		hs, err := queryTxids(ctx, dbTx, releaseIdentLockSQL, g.leaf, g.txids, FlagLocked)
+		hs, err := queryTxids(ctx, dbTx, inline(releaseIdentLockSQL, lit{1, int64(g.leaf)}), g.txids, FlagLocked)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release identity lock", err)
 		}
@@ -316,7 +316,7 @@ func (s *Store) markOff(ctx context.Context, txids [][]byte) ([]chainhash.Hash, 
 	var reached []chainhash.Hash
 
 	for _, g := range leafGroups(txids) {
-		marked, err := queryTxids(ctx, s.pool, markOnLongestChainSQL, g.leaf, g.txids, height)
+		marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, height)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
 		}

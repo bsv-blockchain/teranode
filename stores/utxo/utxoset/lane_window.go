@@ -351,7 +351,7 @@ func (s *Store) laneWindowIdent(ctx context.Context, leaf int16, txids [][]byte,
 		query = laneWindowIdentParentSQL
 	}
 
-	rows, err := s.pool.Query(ctx, query, leaf, txids)
+	rows, err := s.pool.Query(ctx, inline(query, lit{1, int64(leaf)}), txids)
 	if err != nil {
 		return nil, 0, errors.NewStorageError("[utxoset] read tx_ident for the restart window", err)
 	}
