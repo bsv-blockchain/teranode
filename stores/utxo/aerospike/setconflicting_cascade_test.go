@@ -166,6 +166,9 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			require.NoError(t, err)
 
 			if tc.nativeOn {
+				// The store's background index self-test would demote native ops on its own.
+				store.StopConflictingIndexSelfTest()
+
 				wasNative := store.UsesNativeTeranodeOps()
 				store.SetNativeMarkForTest(true)
 				t.Cleanup(func() { store.SetNativeMarkForTest(wasNative) })
