@@ -108,6 +108,7 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 // subtree for numbering, in txid order.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
+	tally.ConversionWrites = true
 
 	if err := CheckLaneAuditTables(tables); err != nil {
 		return tally, err
@@ -218,6 +219,10 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		coinbase := flags&FlagCoinbase != 0
 
 		copyCount, entries := parentCopy(coinbase, parents)
+		if copyCount == audit.ParentsMissing && inpoints == nil {
+			// Written below the checkpoint: no inpoints, so no copy can be built from them.
+			copyCount = audit.ParentsNoInputs
+		}
 		if copyCount == audit.ParentsPresent {
 			copyCount = tally.ParentCopyCount(entries)
 		}
@@ -235,6 +240,10 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		}
 
 		record.BlockIDs = blockIDList(blockIDs)
+
+		if table == "tx_mined" && len(record.BlockIDs) == 1 {
+			tally.RepairFromRecord(record.BlockIDs[0], record.Own)
+		}
 
 		if number != nil {
 			c := backfill.Copy{Identity: identity, Coinbase: coinbase, Own: record.Own}
@@ -473,6 +482,11 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 			bad++
 		default:
 			present++
+
+			if table == "utxo" && minedHeight > 0 {
+				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+			}
+
 			tally.AddCoin(uint32(blockID), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
 		}
 

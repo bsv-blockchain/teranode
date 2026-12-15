@@ -73,6 +73,41 @@ func TestEmptySegmentGaps(t *testing.T) {
 
 	_, err = coveredTally(1).EmptySegmentGaps()
 	require.Error(t, err, "a walk that skipped blocks checked nothing below them")
+
+	// A store whose conversion writes positions also accepts what that conversion leaves; a lane 255
+	// position only when the chain carries the recorded segments.
+	require.ElementsMatch(t, []Count{OwnConversionLane, OwnCoinbaseElsewhere, ParentsNoInputs, BlocksBefore, BlocksReservedOnly},
+		slices.Collect(maps.Keys(conversionWritesAccepts)), "the accepted set is pinned")
+
+	for _, c := range slices.Collect(maps.Keys(conversionWritesAccepts)) {
+		for _, writes := range []bool{false, true} {
+			for _, namespace := range []bool{false, true} {
+				tally := coveredTally(0)
+				tally.ConversionWrites = writes
+				tally.Counts[c] = 2
+
+				if namespace {
+					tally.chain.Namespace = &Namespace{}
+				}
+
+				gaps, err := tally.EmptySegmentGaps()
+				require.NoError(t, err)
+
+				if writes && (c != OwnConversionLane || namespace) {
+					require.Empty(t, gaps, "%s, namespace %v", c, namespace)
+				} else {
+					require.Equal(t, []Gap{{What: c, N: 2}}, gaps, "%s, writes %v, namespace %v", c, writes, namespace)
+				}
+			}
+		}
+	}
+
+	tally = coveredTally(0)
+	tally.ConversionWrites = true
+	tally.Counts[ParentsMissing] = 1
+	gaps, err = tally.EmptySegmentGaps()
+	require.NoError(t, err)
+	require.Equal(t, []Gap{{What: ParentsMissing, N: 1}}, gaps, "a copy that could be built still blocks completion")
 }
 
 // The digest covers the segment and every count but the parent-copy sample's, kind, lane and scope

@@ -38,12 +38,14 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"coinbase naming another block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{12}}, OwnCoinbaseLaneWrong, CoverNoOwn},
 		{"coinbase lane on a non-coinbase", Record{Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLaneNotCB, CoverNoOwn},
 		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
+		{"coinbase in another lane, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverQueued},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A walk from height 0 holds genesis, whose block ID is 0 too.
 			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
+			tally.ConversionWrites = strings.Contains(tc.name, "where the conversion repairs rows")
 			tc.record.Kind = "test"
 			tc.record.Parents = ParentsPresent
 			tally.Add(tc.record)

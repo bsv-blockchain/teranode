@@ -1,0 +1,303 @@
+package utxoset
+
+import (
+	"bytes"
+	"context"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+)
+
+// laneConversionPool opens the conversion's pool on a test store's database.
+func laneConversionPool(t *testing.T, ctx context.Context, s *Store) *pgxpool.Pool {
+	t.Helper()
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	storeURL, err := url.Parse(dsn.(string))
+	require.NoError(t, err)
+
+	pool, err := OpenLaneConversionPool(ctx, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	return pool
+}
+
+// positionsOf is every lane position a table holds for a transaction, NULL as lane.None.
+func positionsOf(t *testing.T, ctx context.Context, s *Store, table string, tx *bt.Tx) []uint64 {
+	t.Helper()
+
+	rows, err := s.pool.Query(ctx, `SELECT lane_position FROM `+table+` WHERE txid = $1`, tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var out []uint64
+
+	for rows.Next() {
+		var p *int64
+		require.NoError(t, rows.Scan(&p))
+
+		if p == nil {
+			out = append(out, lane.None)
+		} else {
+			out = append(out, lane.FromSigned(*p))
+		}
+	}
+
+	require.NoError(t, rows.Err())
+
+	return out
+}
+
+// copyOf is a record table's parent copy for a transaction; nil when it holds none.
+func copyOf(t *testing.T, ctx context.Context, s *Store, table string, tx *bt.Tx) []uint64 {
+	t.Helper()
+
+	var b []byte
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT parent_lane_positions FROM `+table+` WHERE txid = $1`, tx.TxIDChainHash()[:]).Scan(&b))
+
+	if b == nil {
+		return nil
+	}
+
+	positions, _, err := lane.ReadPositions(b, len(b)/lane.PositionSize)
+	require.NoError(t, err)
+
+	return positions
+}
+
+// The conversion writes a position on each record and journal row of a transaction that holds none,
+// never over one a row holds, and leaves the unspent outputs; run again, it writes nothing.
+func TestWriteLanePositionsUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+	pool := laneConversionPool(t, ctx, s)
+
+	mined := utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}
+	parent, minedTx, kept := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
+
+	_, err := s.Create(ctx, parent, 100)
+	require.NoError(t, err)
+	_, err = s.Create(ctx, minedTx, 100, utxo.WithMinedBlockInfo(mined))
+	require.NoError(t, err)
+	_, err = s.Create(ctx, kept, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
+	require.NoError(t, err)
+
+	// Spending the parent's first output moves it to the spend journal.
+	_, _, err = s.SpendAndCreate(ctx, childOf(t, parent, 0), 101)
+	require.NoError(t, err)
+
+	items := []LanePosition{
+		{TxID: *parent.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 2)},
+		{TxID: *minedTx.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 3)},
+		{TxID: *kept.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 4)},
+	}
+
+	_, err = WriteLanePositions(ctx, pool, append(append([]LanePosition(nil), items...), LanePosition{TxID: chainhash.Hash{1}, Position: lane.Pack(3, 0)}))
+	require.Error(t, err, "a value that is not a position is refused")
+	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "tx_ident", parent), "and nothing was written")
+
+	LaneConversionBatch = 2
+	t.Cleanup(func() { LaneConversionBatch = 5_000 })
+
+	counts, err := WriteLanePositions(ctx, pool, items)
+	require.NoError(t, err)
+	require.Equal(t, LaneWriteCounts{"tx_ident": 1, "tx_mined": 1, "preserved_parent": 0, "spend_journal": 1}, counts)
+
+	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "tx_ident", parent))
+	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "spend_journal", parent))
+	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "utxo", parent), "the unspent outputs are left")
+	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 3)}, positionsOf(t, ctx, s, "tx_mined", minedTx))
+	require.Equal(t, []uint64{lane.Pack(3, 5)}, positionsOf(t, ctx, s, "tx_ident", kept), "a held position stays")
+
+	counts, err = WriteLanePositions(ctx, pool, items)
+	require.NoError(t, err)
+	require.Equal(t, LaneWriteCounts{"tx_ident": 0, "tx_mined": 0, "preserved_parent": 0, "spend_journal": 0}, counts, "a second run writes nothing")
+}
+
+// The conversion writes a record's parent copy from its inpoints when every parent has rows holding
+// one position, and leaves a row without inpoints, a coinbase and a row whose parent has none or two.
+func TestFillLaneParentCopiesUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+	pool := laneConversionPool(t, ctx, s)
+
+	parent, split, absent := mkTx(t, 3, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
+
+	_, err := s.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
+	require.NoError(t, err)
+	// split's identity row and its unspent output hold different positions.
+	_, err = s.Create(ctx, split, 100, utxo.WithLanePosition(lane.Pack(3, 6)))
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE utxo SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(3, 7)), split.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	child, belowCheckpoint, ofSplit, ofAbsent := childOf(t, parent, 0), childOf(t, parent, 1), childOf(t, split, 0), childOf(t, absent, 0)
+	for _, tx := range []*bt.Tx{child, belowCheckpoint, ofSplit, ofAbsent} {
+		_, err = s.Create(ctx, tx, 101)
+		require.NoError(t, err)
+	}
+
+	// child is mined in two blocks; its block 12 containment row lost its inpoints, as a block-path
+	// row has none, and its block 11 row keeps them.
+	for _, id := range []uint32{11, 12} {
+		_, err = s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: id, BlockHeight: 90 + id, OnLongestChain: true})
+		require.NoError(t, err)
+	}
+
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET parent_lane_positions = NULL WHERE txid = $1`, child.TxIDChainHash()[:])
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET tx_inpoints = NULL WHERE txid = $1 AND block_id = 12`, child.TxIDChainHash()[:])
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = NULL, parent_lane_positions = NULL WHERE txid = $1`, belowCheckpoint.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = NULL WHERE txid = ANY($1)`,
+		[][]byte{child.TxIDChainHash()[:], ofSplit.TxIDChainHash()[:], ofAbsent.TxIDChainHash()[:]})
+	require.NoError(t, err)
+
+	coinbase := mkCoinbase(t, 12_000)
+	_, err = s.Create(ctx, coinbase, 100)
+	require.NoError(t, err)
+
+	LaneConversionBatch = 2
+	t.Cleanup(func() { LaneConversionBatch = 5_000 })
+
+	fill, err := FillLaneParentCopies(ctx, pool)
+	require.NoError(t, err)
+	// Parents gone: ofAbsent's, and those of parent and split themselves, which the store never held.
+	require.Equal(t, ParentCopyFill{Written: 2, ParentGone: 3, ParentsDiffer: 1}, fill)
+
+	require.Equal(t, []uint64{lane.Pack(3, 5)}, copyOf(t, ctx, s, "tx_ident", child))
+
+	var withInpoints, without []byte
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT (SELECT parent_lane_positions FROM tx_mined WHERE txid = $1 AND block_id = 11),
+		(SELECT parent_lane_positions FROM tx_mined WHERE txid = $1 AND block_id = 12)`, child.TxIDChainHash()[:]).Scan(&withInpoints, &without))
+	require.Equal(t, lane.AppendPosition(nil, lane.Pack(3, 5)), withInpoints)
+	require.Nil(t, without, "a row without inpoints is left, beside its transaction's row with them")
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", belowCheckpoint))
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofSplit))
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofAbsent))
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", coinbase), "a coinbase needs no copy")
+
+	fill, err = FillLaneParentCopies(ctx, pool)
+	require.NoError(t, err)
+	require.Equal(t, ParentCopyFill{ParentGone: 3, ParentsDiffer: 1}, fill, "a second run writes nothing")
+}
+
+// The coin step gives each unspent output of a source's transaction its position, never over one it
+// holds, and writes nothing run again. It stops before a partition when free disk is below its
+// limit, and puts max_wal_size back after every run, also one an earlier killed run left lowered.
+func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+	pool := laneConversionPool(t, ctx, s)
+
+	numbered, kept := mkTx(t, 3, 5_000), mkTx(t, 2, 6_000)
+	_, err := s.Create(ctx, numbered, 100)
+	require.NoError(t, err)
+	_, err = s.Create(ctx, kept, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
+	require.NoError(t, err)
+
+	positions := map[chainhash.Hash]uint64{
+		*numbered.TxIDChainHash(): lane.Pack(lane.BackfillLane, 2),
+		*kept.TxIDChainHash():     lane.Pack(lane.BackfillLane, 3),
+	}
+	source := func(leaf int16, emit func(chainhash.Hash, uint64) error) error {
+		for txid, p := range positions {
+			if LeafFor(txid[:]) == leaf {
+				if err := emit(txid, p); err != nil {
+					return err
+				}
+			}
+		}
+
+		return nil
+	}
+
+	// Above the step's 4GB, set with ALTER SYSTEM as an operator might, so the step lowers it and sets
+	// it back rather than resetting it.
+	setWal := func(q string) {
+		t.Helper()
+		_, err := pool.Exec(ctx, q)
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `SELECT pg_reload_conf()`)
+		require.NoError(t, err)
+	}
+
+	setWal(`ALTER SYSTEM SET max_wal_size = '8GB'`)
+	t.Cleanup(func() { setWal(`ALTER SYSTEM RESET max_wal_size`) })
+
+	walSize := func() string {
+		var v string
+		require.NoError(t, pool.QueryRow(ctx, `SHOW max_wal_size`).Scan(&v))
+
+		return v
+	}
+	require.Eventually(t, func() bool {
+		var v string
+		require.NoError(t, pool.QueryRow(ctx, `SHOW max_wal_size`).Scan(&v))
+
+		return v == "8GB"
+	}, 10*time.Second, 50*time.Millisecond)
+
+	original := walSize()
+
+	walBack := func() {
+		t.Helper()
+		require.Eventually(t, func() bool { return walSize() == original }, 10*time.Second, 50*time.Millisecond, "max_wal_size is put back")
+
+		var recorded bool
+		require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass('lane_conversion_wal_setting') IS NOT NULL`).Scan(&recorded))
+		require.False(t, recorded, "and its record forgotten")
+	}
+
+	free := uint64(100 << 30)
+	var out bytes.Buffer
+	opts := CoinWriteOptions{MinFree: 20 << 30, Out: &out, FreeDisk: func(context.Context) (uint64, string, error) { return free, "/data", nil }}
+
+	// Low disk: stopped before the first partition, nothing written.
+	free = 19 << 30
+	n, err := WriteLaneCoinPositions(ctx, pool, source, opts)
+	require.ErrorContains(t, err, "stopped before partition 0: free disk 19 GiB at /data is below 20 GiB")
+	require.Zero(t, n)
+	require.Equal(t, []uint64{lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
+	walBack()
+
+	free = 100 << 30
+	out.Reset()
+	n, err = WriteLaneCoinPositions(ctx, pool, source, opts)
+	require.NoError(t, err, out.String())
+	require.Equal(t, int64(3), n)
+	require.Contains(t, out.String(), "coins: partition 0: free disk 100 GiB at /data")
+	require.Contains(t, out.String(), "max_wal_size lowered from 8GB to 4GB")
+	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "utxo", numbered))
+	require.Equal(t, []uint64{lane.Pack(3, 5), lane.Pack(3, 5)}, positionsOf(t, ctx, s, "utxo", kept), "a held position stays")
+	walBack()
+
+	// An earlier run killed while max_wal_size was lowered left its record: this run puts that back.
+	_, err = pool.Exec(ctx, `CREATE TABLE lane_conversion_wal_setting (id int PRIMARY KEY, setting text NOT NULL, from_alter_system bool NOT NULL)`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO lane_conversion_wal_setting VALUES (1, $1, true)`, original)
+	require.NoError(t, err)
+	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
+
+	out.Reset()
+	n, err = WriteLaneCoinPositions(ctx, pool, source, opts)
+	require.NoError(t, err, out.String())
+	require.Zero(t, n, "a second run writes nothing")
+	require.Contains(t, out.String(), "an earlier run left max_wal_size lowered")
+	walBack()
+}

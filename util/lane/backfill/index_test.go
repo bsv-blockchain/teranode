@@ -141,13 +141,35 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 	require.NoError(t, w.AddCopy(h("D"), mined(8, 700_001, 0)))
 	require.NoError(t, w.AddCopy(h("E"), mined(8, 700_001, 0)))
 	require.NoError(t, w.AddCopy(h("E"), Copy{Mined: true, BlockID: 8, Own: lane.Pack(2, 4)}))
+	// F's copies all hold its position, so none is filled.
+	require.NoError(t, w.AddCopy(h("F"), Copy{Mined: true, BlockID: 8, Own: lane.Pack(2, 5)}))
+	require.NoError(t, w.AddCopy(h("F"), Copy{Identity: true, Own: lane.Pack(2, 5)}))
+	// A coinbase in two main-chain blocks, as in 2010, takes the lower one's lane 254 position; one
+	// mined only in a fork block takes none.
+	require.NoError(t, w.AddCopy(h("cb2"), Copy{Coinbase: true, Mined: true, BlockID: 8, Height: 700_001}))
+	require.NoError(t, w.AddCopy(h("cb2"), Copy{Coinbase: true, Mined: true, BlockID: 7, Height: 700_000}))
+	require.NoError(t, w.AddCopy(h("cbfork"), Copy{Coinbase: true, Mined: true, BlockID: 70, Height: 700_000}))
 	require.NoError(t, w.Close())
 	require.NoError(t, w.Close(), "a second Close does nothing")
 	require.Nil(t, w.batch, "the batch went back to pebble's pool once")
 
 	outcomes := map[Outcome]int{}
 	require.NoError(t, x.Resolve(context.Background(), judgeChain, func(o Outcome) { outcomes[o]++ }))
-	require.Equal(t, map[Outcome]int{NumberedInBlock: 1, Positioned: 1}, outcomes)
+	require.Equal(t, map[Outcome]int{NumberedInBlock: 1, Positioned: 2, CoinbaseUnpositioned: 2}, outcomes)
+
+	fills := map[chainhash.Hash]uint64{}
+	require.NoError(t, x.CopyFills(context.Background(), func(txid chainhash.Hash, position uint64) error {
+		fills[txid] = position
+		return nil
+	}))
+	require.Equal(t, map[chainhash.Hash]uint64{h("E"): lane.Pack(2, 4)}, fills, "E's copy without the position gets it; records given whole are not filled")
+
+	coinbases := map[chainhash.Hash]uint32{}
+	require.NoError(t, x.Coinbases(context.Background(), func(txid chainhash.Hash, blockID uint32) error {
+		coinbases[txid] = blockID
+		return nil
+	}))
+	require.Equal(t, map[chainhash.Hash]uint32{h("cb2"): 7}, coinbases)
 
 	m, err := numberIndex(t, x, judgeChain, filepath.Join(t.TempDir(), "m"))
 	require.NoError(t, err)

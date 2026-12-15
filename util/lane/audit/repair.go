@@ -1,0 +1,99 @@
+package audit
+
+import (
+	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
+
+// CoinRepairDepth is how deep a block must be below the best block before a coin's stored block is
+// trusted as where its creator was mined: utxoset's stamp writes the block onto a coin only once its
+// containment partition, 1,440 blocks, retires.
+const CoinRepairDepth = 1_440
+
+// repairSet gathers the positions the conversion's repair may add to a main-chain block's rows. A
+// block named by any containment row takes its positions from those rows alone; a block no
+// containment row names, which the containment table no longer reaches, takes them from the coins
+// whose stored block it is.
+type repairSet struct {
+	fromRecords map[uint32]lane.LaneBitmaps
+	fromCoins   map[uint32]lane.LaneBitmaps
+	named       *roaring.Bitmap // blocks a containment row names, with a position or without
+}
+
+func (t *Tally) repairs() *repairSet {
+	if t.repair == nil {
+		t.repair = &repairSet{fromRecords: map[uint32]lane.LaneBitmaps{}, fromCoins: map[uint32]lane.LaneBitmaps{}, named: roaring.New()}
+	}
+
+	return t.repair
+}
+
+// RepairFromRecord notes a containment row (utxoset tx_mined) that says block blockID took own. A
+// row naming a block off the walked main chain, or holding no position in lanes 0 to 253, adds no
+// position; a main-chain block it names still takes its positions from containment rows only.
+func (t *Tally) RepairFromRecord(blockID uint32, own uint64) {
+	if t.chain == nil || !t.chain.OnMain(blockID) {
+		return
+	}
+
+	r := t.repairs()
+	r.named.Add(blockID)
+
+	if l, p := lane.Unpack(own); lane.Valid(own) && l < lane.CoinbaseLane {
+		addRepair(r.fromRecords, blockID, l, p)
+	}
+}
+
+// RepairFromCoin notes a coin (a utxoset utxo row) whose stored block is blockID and whose creator
+// holds own. Only a main-chain block at least CoinRepairDepth below the best walked block counts.
+func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
+	l, p := lane.Unpack(own)
+	if t.chain == nil || !lane.Valid(own) || l >= lane.CoinbaseLane || len(t.chain.Blocks) == 0 {
+		return
+	}
+
+	height, ok := t.chain.height(blockID)
+	if !ok || t.chain.Blocks[len(t.chain.Blocks)-1].Height-height < CoinRepairDepth {
+		return
+	}
+
+	addRepair(t.repairs().fromCoins, blockID, l, p)
+}
+
+func addRepair(m map[uint32]lane.LaneBitmaps, blockID uint32, l uint8, p uint64) {
+	lanes := m[blockID]
+	if lanes == nil {
+		lanes = lane.LaneBitmaps{}
+		m[blockID] = lanes
+	}
+
+	bm := lanes[l]
+	if bm == nil {
+		bm = roaring64.New()
+		lanes[l] = bm
+	}
+
+	bm.Add(p)
+}
+
+// Repairs returns, per main-chain block, the positions in lanes 0 to 253 the store says it took:
+// from containment rows for a block they name, otherwise from the coins whose stored block it is.
+func (t *Tally) Repairs() map[uint32]lane.LaneBitmaps {
+	out := map[uint32]lane.LaneBitmaps{}
+	if t.repair == nil {
+		return out
+	}
+
+	for id, lanes := range t.repair.fromRecords {
+		out[id] = lanes
+	}
+
+	for id, lanes := range t.repair.fromCoins {
+		if !t.repair.named.Contains(id) {
+			out[id] = lanes
+		}
+	}
+
+	return out
+}

@@ -302,6 +302,8 @@ var notPlannedStatements = map[string]string{
 	"partitionSQL":           "DDL",
 	"txIdentIndexSQL":        "DDL",
 	"scanByDesignSQL":        "sets the planner switches and reads no table",
+	"laneCoinMaxOffsetSQL":   "the offline conversion's walk of one partition by page range",
+	"laneCoinUpdateSQL":      "the offline conversion's walk of one partition by page range, joined to a table that exists only during the run",
 }
 
 func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
@@ -362,6 +364,17 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "judgeSuspectsSQL", sql: inline(judgeSuspectsSQL, lit{2, pinFloor}, lit{3, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "laneAuditOwnPositionsSQL", sql: inline(laneAuditOwnPositionsSQL, lit{2, pinLeaf}), leaf: true},
 		{name: "laneAuditTxBlocksSQL", sql: laneAuditTxBlocksSQL},
+		{name: "laneConvertIdentSQL", sql: inline(laneConvertIdentSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "laneConvertJournalSQL", sql: laneConvertJournalSQL},
+		{name: "laneConvertMinedSQL", sql: laneConvertMinedSQL},
+		{name: "laneConvertPreservedSQL", sql: laneConvertPreservedSQL},
+		{name: "laneParentCopyIdentSQL", sql: inline(laneParentCopyIdentSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "laneParentCopyMinedSQL", sql: laneParentCopyMinedSQL},
+		{name: "laneParentCopyPreservedSQL", sql: laneParentCopyPreservedSQL},
+		{name: "laneParentCopyRowsSQL", sql: fmt.Sprintf(laneParentCopyRowsSQL, "tx_ident"), scanByDesign: true},
+		{name: "laneParentCopyRowsSQL", sql: fmt.Sprintf(laneParentCopyRowsSQL, "tx_mined"), scanByDesign: true},
+		{name: "laneParentCopyRowsSQL", sql: fmt.Sprintf(laneParentCopyRowsSQL, "preserved_parent"), scanByDesign: true},
+		{name: "laneParentPositionsSQL", sql: laneParentPositionsSQL},
 		{name: "laneJournalKeptSQL", sql: fmt.Sprintf(laneJournalKeptSQL, ", lane_position", parts.journal)},
 		{name: "laneJournalRowsSQL", sql: laneJournalRowsSQL},
 		{name: "laneJournalScanSQL", sql: fmt.Sprintf(laneJournalScanSQL, ", lane_position", parts.journal), scanByDesign: true},

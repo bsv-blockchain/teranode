@@ -278,7 +278,8 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.ParentsSampleMatch:     9,
 		audit.ParentsSampleWrong:     2,
 		audit.ParentsSampleUnchecked: 1, // the child of a transaction never stored
-		audit.ParentsMissing:         7, // unmined, both rows of the mined-later record, the three spenders and ghost's preserved row
+		audit.ParentsMissing:         6, // unmined, both rows of the mined-later record and the three spenders
+		audit.ParentsNoInputs:        1, // ghost's preserved row, written with no inpoints, as below the checkpoint
 		audit.ParentsNotApplicable:   7,
 		audit.CoinWithPosition: int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs) +
 			len(stampedCoinbase.Outputs) - 1 + len(wrongCoinbase.Outputs) + len(notCoinbase.Outputs)),
@@ -575,8 +576,11 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 		utxo.WithParentLanePositions([]uint64{lane.Pack(2, 2)}), utxo.WithMinedBlockInfo(mined))
 	require.NoError(t, err)
 
+	// Its copy is missing and it stores no inpoints, as a record written below the checkpoint: no copy
+	// can be built, and at lanes nothing reads one, so it does not block completion.
 	tally, found = gaps()
-	require.Equal(t, []audit.Gap{{What: audit.ParentsMissing, N: 1}}, found, "counts %v", tally.Counts)
+	require.Empty(t, found, "counts %v", tally.Counts)
+	require.Equal(t, int64(1), tally.Counts[audit.ParentsNoInputs])
 
 	unpositioned := mkTx(t, 1, 7_000)
 	_, err = s.Create(ctx, unpositioned, 102)
@@ -586,7 +590,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 	require.Equal(t, []audit.Gap{
 		{What: audit.NumberInSuffix, N: 1},
 		{What: audit.OwnNone, N: 1},
-		{What: audit.ParentsMissing, N: 2},
+		{What: audit.ParentsMissing, N: 1},
 		{What: audit.CoverNoOwn, N: 1},
 		{What: audit.CoinWithoutPosition, N: 1},
 	}, found, "counts %v", tally.Counts)

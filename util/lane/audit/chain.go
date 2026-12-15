@@ -162,10 +162,15 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 			hasRows = !only
 		}
 
+		// The rows the conversion writes, in the coinbase lane 254 and the conversion lane 255, can sit
+		// on blocks from before shadow; only a row in lanes 0 to 253, which a mined step writes, marks
+		// where shadow's blocks start. Below that, a block without rows is from before shadow.
 		switch {
-		case hasRows:
+		case hasRows && (seenRows || !t.ConversionWrites || holdsSharedLane(rows)):
 			seenRows = true
 			t.Counts[BlocksWithRows]++
+		case hasRows:
+			t.Counts[BlocksReservedOnly]++
 		case !seenRows && t.chain.FromHeight > 0:
 			// A block below the walk may have rows, so these may be gaps; the report says so.
 			t.Counts[BlocksBeforeWalk]++
@@ -211,6 +216,17 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 	}
 
 	return samples, nil
+}
+
+// holdsSharedLane reports whether rows hold a row in lanes 0 to 253, the lanes leases grant.
+func holdsSharedLane(rows []lane.MapRow) bool {
+	for _, r := range rows {
+		if r.Lane < lane.CoinbaseLane {
+			return true
+		}
+	}
+
+	return false
 }
 
 // takenBy returns whether the rows of lane l list a position.

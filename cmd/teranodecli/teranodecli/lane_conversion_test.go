@@ -552,6 +552,17 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	require.False(t, scanned)
 	require.Len(t, c.segments(), 1)
 
+	// Recorded at this best block, it is still refused by a store whose conversion writes no positions.
+	same := newLaneConversionHarness(t)
+	tip, tipMeta, err := same.chain.GetBestBlockHeader(same.ctx)
+	require.NoError(t, err)
+	require.NoError(t, same.chain.InsertLaneConversionSegment(same.ctx, lane.ConversionSegment{
+		ID: 1, First: 2, PrefixLast: 4, Last: 4, SourceTipBlockID: tipMeta.ID, SourceTipHash: *tip.Hash(),
+	}))
+
+	out, err = same.run(same.chain, same.scan(), "m", false)
+	require.ErrorContains(t, err, "this store's conversion writes no positions, so it cannot finish it", out)
+
 	// Once complete, the next segment starts above the positions it assigned.
 	require.NoError(t, c.chain.InsertLaneConversionBlocks(c.ctx, 1, []lane.ConversionBlock{{Seq: 0, BlockID: c.first, Height: 1, First: 2, Count: 3}}))
 	require.NoError(t, c.chain.CompleteLaneConversionSegment(c.ctx, 1, chainhash.Hash{1}))

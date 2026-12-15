@@ -488,15 +488,26 @@ teranode-cli convert-lane-history --manifest <path> [options]
 ```
 
 Records the historical lane conversion complete, which makes lane input strict at
-`utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
-store synced at shadow, where every record already holds its lane position: it runs the
-`audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
-block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+`utxostore_laneMigration=shadow` from the next start of every process. It runs the
+`audit-lane-coverage` scan over the whole store. On Aerospike it converts only a store synced at
+shadow, where every record already holds its lane position, and records an empty conversion segment
+at the best block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
 record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
 `--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
 still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.
+
+On utxoset a run writes the numbering. It first repairs blocks whose lane rows miss positions the
+store says they took (one `repair:` line per block and lane), records the segment, then writes lane
+255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
+rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
+partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
+`max_wal_size` to 4GB for that step only and puts it back after, which needs a superuser or
+`GRANT ALTER SYSTEM ON PARAMETER max_wal_size`. Run it on the database's host. Every write is made
+only where a row holds nothing, so a killed run is resumed by running it again with the same
+`--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
+and records the segment complete.
 
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment

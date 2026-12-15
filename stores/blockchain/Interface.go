@@ -32,6 +32,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/blob/file"
@@ -488,6 +489,11 @@ type Store interface {
 	// InsertLaneMapRows records the map rows of one block, insert-only: a retry with rows that say
 	// the same thing writes nothing, and rows that differ from those stored fail.
 	InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error
+
+	// AddLaneMapPositions adds positions to one block's map rows of one lane, for the historical
+	// conversion of a stopped node: that lane's rows become the rows of the union. It returns how
+	// many positions the lane's rows listed before and after; a union that adds nothing writes nothing.
+	AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (before, after uint64, err error)
 
 	// LaneMapRows returns one block's map rows, checked, by lane and first position.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)

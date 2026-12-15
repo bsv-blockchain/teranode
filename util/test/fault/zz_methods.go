@@ -7,6 +7,7 @@ package fault
 var methodErrors = map[string]map[string]bool{
 	"AcquireBlobDeletionBatch":             {StoreBlockchain: true},
 	"AddBlock":                             {StoreBlockchain: true},
+	"AddLaneMapPositions":                  {StoreBlockchainStore: true},
 	"AssignBlockID":                        {StoreBlockchain: true, StoreBlockchainStore: true},
 	"BatchDecorate":                        {StoreUTXO: true},
 	"BatchPreviousOutputsDecorate":         {StoreUTXO: true},

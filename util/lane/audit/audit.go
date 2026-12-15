@@ -44,6 +44,7 @@ const (
 	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
 	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
 	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
+	ParentsNoInputs      Count = "parent copy: missing, and the store keeps no inputs to build it from (a utxoset record written below the checkpoint)"
 	ParentsConversionOut Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
 )
 
@@ -136,6 +137,7 @@ const (
 	CoverBadRow            Count = "rows check: a queued block and position whose map rows fail their check (FAULT)"
 	BlocksWithRows         Count = "blocks: on the main chain with rows"
 	BlocksBefore           Count = "blocks: on the main chain without rows, below the first with rows"
+	BlocksReservedOnly     Count = "blocks: on the main chain below the first with rows in lanes 0 to 253, holding rows only in the coinbase lane 254 or the conversion lane 255"
 	BlocksBeforeWalk       Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
 	BlocksGap              Count = "blocks: on the main chain without rows, above the first with rows"
 	BlocksGapMined         Count = "blocks: of those above, mined_set (FAULT)"
@@ -303,6 +305,17 @@ type Tally struct {
 	chain       *Chain
 	want        map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
 	Scope       []string                    // what the run read, for the report
+
+	// ConversionWrites is set for a store whose conversion writes positions, rows and repairs
+	// (utxoset). A coinbase stored before coinbases took lane 254 is then checked against its block's
+	// rows like any other position, since the repair adds it there; blocks holding only the rows the
+	// conversion writes stay from before shadow (Compare); and completion accepts what such a
+	// conversion leaves (conversionWritesAccepts).
+	ConversionWrites bool
+
+	// repair gathers, per main-chain block, the lane 0 to 253 positions the store says the block
+	// took (repair.go). One scan fills it; Merge does not carry it.
+	repair *repairSet
 }
 
 // NewTally starts a Tally that checks records against chain.
@@ -323,7 +336,7 @@ func (t *Tally) Add(r Record) {
 		t.Counts[CoverNoOwn]++
 	case len(r.BlockIDs) == 0:
 		t.Counts[CoverUnmined]++
-	case own == OwnCoinbaseElsewhere:
+	case own == OwnCoinbaseElsewhere && !t.ConversionWrites:
 		t.Counts[CoverCoinbase]++
 	default:
 		t.queue(r, own)
