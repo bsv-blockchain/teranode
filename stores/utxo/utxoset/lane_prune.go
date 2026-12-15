@@ -271,6 +271,7 @@ SELECT COALESCE(NULLIF(s.n_live_tup, 0), NULLIF(c.reltuples, -1)::bigint, -1)
 // judgeLeafRows judges the rows of one retiring journal partition, today's kept rows first, then
 // every other row, and says how far it got.
 func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (laneLeafCoverage, error) {
+	const readJournalErr = "[utxoset] lane rule: read journal partition %d"
 	table := fmt.Sprintf("spend_journal_%d", leaf)
 	c := laneLeafCoverage{total: -1}
 
@@ -306,7 +307,7 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 	// partition by design, so it runs with the planner's scans on.
 	scanTx, err := scanByDesign(ctx, l.s.pool)
 	if err != nil {
-		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
+		return c, errors.NewStorageError(readJournalErr, leaf, err)
 	}
 
 	defer rollbackScanTx(scanTx)
@@ -315,7 +316,7 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 	defer cancelScan()
 	q, err := scanTx.Query(scanCtx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
 	if err != nil {
-		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
+		return c, errors.NewStorageError(readJournalErr, leaf, err)
 	}
 
 	defer func() { cancelScan(); q.Close() }()
@@ -346,7 +347,7 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 	}
 
 	if err := q.Err(); err != nil {
-		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
+		return c, errors.NewStorageError(readJournalErr, leaf, err)
 	}
 
 	if len(batch) > 0 {

@@ -447,6 +447,7 @@ const carryFloorSQL = `SELECT reclaimed_below FROM tx_body_carry_floor WHERE id 
 
 // reclaimCarriedBodies applies reclaimCarriedBodySQL at the pruner height.
 func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
+	const reclaimBodiesErr = "[utxoset] reclaim carried bodies at height %d"
 	if height <= s.bodyRetention {
 		return nil
 	}
@@ -456,17 +457,17 @@ func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 	// The reclaim reads all of tx_body_carry by design, so it runs with the planner's scans on.
 	dbTx, err := scanByDesign(ctx, s.pool)
 	if err != nil {
-		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
 	}
 
 	defer rollbackScanTx(dbTx)
 
 	if err := dbTx.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
-		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
 	}
 
 	if err := dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
 	}
 
 	carriedBodiesReclaimed.Add(float64(n))
