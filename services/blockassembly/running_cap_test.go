@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -44,9 +45,12 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 type capPositionStore struct {
 	utxo.Store
 	positions map[chainhash.Hash]uint64
-	// mined are mined on the longest chain, so LockUnmined skips them; lockFail fails it
-	mined    map[chainhash.Hash]bool
-	lockFail error
+	// mined, conflicting and gone change in the store as LockUnmined starts, as a block, a conflict or
+	// a delete landing between the reload's read and its lock would, and it skips them; lockFail fails it
+	mined       map[chainhash.Hash]bool
+	conflicting map[chainhash.Hash]bool
+	gone        map[chainhash.Hash]bool
+	lockFail    error
 	// lockHang holds LockUnmined until the call's context ends, and so does lockHangOver for a call of
 	// more hashes than it, while set
 	lockHang     bool
@@ -68,7 +72,21 @@ func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.H
 	var unmined []chainhash.Hash
 
 	for _, hash := range hashes {
-		if !s.mined[hash] {
+		switch {
+		case s.mined[hash]:
+			if _, err := s.Store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 9, OnLongestChain: true}); err != nil {
+				return nil, nil, err
+			}
+		case s.conflicting[hash]:
+			// the SQL store's SetConflicting needs the parents' scripts, which these records lack
+			if _, err := s.Store.(*utxosql.Store).RawDB().ExecContext(ctx, "UPDATE transactions SET conflicting = ? WHERE hash = ?", true, hash[:]); err != nil {
+				return nil, nil, err
+			}
+		case s.gone[hash]:
+			if err := s.Store.Delete(ctx, &hash); err != nil {
+				return nil, nil, err
+			}
+		default:
 			unmined = append(unmined, hash)
 		}
 	}
@@ -244,13 +262,39 @@ func TestRunningCapReloadLock(t *testing.T) {
 
 				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
-				require.Equal(t, readLocked, capRecordLocked(t, utxoStore, stuck), "the lock leaves a mined record as it is")
+				require.False(t, capRecordLocked(t, utxoStore, stuck), "the block's mine unlocked it, and the lock left it so")
 				require.True(t, capRecordLocked(t, utxoStore, other))
 				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
 				require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of the mined record loads")
 				require.False(t, capRecordLocked(t, utxoStore, child), "and is unlocked as any record is")
 				require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
 				require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
+			})
+		}
+	}
+
+	// The store's lock also skips a record conflicting or deleted since the read; that is no mine, so its
+	// child stays out and is locked.
+	for _, diskSort := range []bool{false, true} {
+		for _, how := range []string{"conflicting", "deleted"} {
+			t.Run(fmt.Sprintf("a record the lock skips as %s keeps its child out, disk sort %t", how, diskSort), func(t *testing.T) {
+				ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
+
+				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+				child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
+
+				if how == "conflicting" {
+					utxoStore.conflicting = map[chainhash.Hash]bool{stuck: true}
+				} else {
+					utxoStore.gone = map[chainhash.Hash]bool{stuck: true}
+				}
+
+				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of a record that was not mined stays out")
+				require.True(t, capRecordLocked(t, utxoStore, child), "and is locked")
+				require.InDelta(t, 2, capDroppedSet(t), 0, "both are kept as dropped")
 			})
 		}
 	}

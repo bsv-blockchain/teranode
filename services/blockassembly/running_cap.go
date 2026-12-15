@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -312,8 +313,8 @@ func (r *reloadCap) unlockable(locked []chainhash.Hash) []chainhash.Hash {
 }
 
 // lockReloadRoots locks, under strict lane input, the records skipped so far, which are those over
-// the cap, before their descendants are judged. One the store did not lock, mined on the longest chain
-// since the read, is not kept as dropped, so its children load as any record does. A failed lock fails
+// the cap, before their descendants are judged. One the store did not lock that a second read finds mined
+// on the longest chain since the first (lockReloadSkipped) is not kept as dropped, so its children load as any record does. A failed lock fails
 // the reload.
 func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) error {
 	if r == nil || !r.strict || len(r.toLock) == 0 {
@@ -339,7 +340,10 @@ var (
 	reloadCapLockChunk   = 4096
 )
 
-// lockReloadSkipped locks r.toLock (LockUnmined) and forgets those the store did not lock.
+// lockReloadSkipped locks r.toLock (LockUnmined) and forgets those mined on the longest chain since
+// the read. The store also skips a record that is conflicting or gone, so each one it did not lock is
+// read again (reloadSkippedMined), and only one that is still stored, not conflicting and no longer
+// unmined is forgotten; any other stays skipped, so its children stay out and are locked with it.
 func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) error {
 	locked, _, err := subtreeprocessor.LockUnminedInChunks(ctx, b.utxoStore, r.toLock, reloadCapLockChunk, reloadCapLockTimeout)
 	if err != nil {
@@ -351,21 +355,71 @@ func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) er
 		isLocked[hash] = struct{}{}
 	}
 
+	var notLocked []chainhash.Hash
+
 	for _, hash := range r.toLock {
 		if _, ok := isLocked[hash]; !ok {
-			delete(r.skipped, hash)
-
-			if r.mined == nil {
-				r.mined = make(map[chainhash.Hash]struct{})
-			}
-
-			r.mined[hash] = struct{}{}
+			notLocked = append(notLocked, hash)
 		}
+	}
+
+	mined, err := b.reloadSkippedMined(ctx, notLocked)
+	if err != nil {
+		return err
+	}
+
+	for _, hash := range mined {
+		delete(r.skipped, hash)
+
+		if r.mined == nil {
+			r.mined = make(map[chainhash.Hash]struct{})
+		}
+
+		r.mined[hash] = struct{}{}
 	}
 
 	r.locked += len(locked)
 
 	return nil
+}
+
+// reloadSkippedMined returns those of hashes whose record is stored, not conflicting and carries no
+// unmined mark: mined on the longest chain. It reads reloadCapLockChunk hashes a call, each bounded by
+// reloadCapLockTimeout; a failed read, or a per-record error other than not found, fails the reload.
+func (b *BlockAssembler) reloadSkippedMined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	var mined []chainhash.Hash
+
+	for start := 0; start < len(hashes); start += reloadCapLockChunk {
+		chunk := hashes[start:min(start+reloadCapLockChunk, len(hashes))]
+
+		unresolved := make([]*utxo.UnresolvedMetaData, len(chunk))
+		for i := range chunk {
+			unresolved[i] = &utxo.UnresolvedMetaData{Hash: chunk[i], Idx: i}
+		}
+
+		readCtx, cancel := context.WithTimeout(ctx, reloadCapLockTimeout)
+		err := b.utxoStore.BatchDecorate(readCtx, unresolved, fields.UnminedSince, fields.Conflicting)
+
+		cancel()
+
+		if err != nil {
+			return nil, errors.NewProcessingError("[loadUnminedTransactions] reading %d records the running cap did not lock", len(chunk), err)
+		}
+
+		for i, u := range unresolved {
+			switch {
+			case u.Err == nil && u.Data != nil:
+				if !u.Data.Conflicting && u.Data.UnminedSince == 0 {
+					mined = append(mined, chunk[i])
+				}
+			case u.Err != nil && errors.Is(u.Err, errors.ErrTxNotFound):
+			default:
+				return nil, errors.NewProcessingError("[loadUnminedTransactions] reading %s, which the running cap did not lock", chunk[i], u.Err)
+			}
+		}
+	}
+
+	return mined, nil
 }
 
 // finishReloadCap counts the reload's judgement, locks the skipped descendants (lockReloadRoots
