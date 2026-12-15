@@ -553,8 +553,6 @@ func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 // A range-ahead step that fails must not cost the pass its reclaim: the drops still run, the
 // failure is counted under "ahead", and the next pass tries the range again.
 func TestPrunerReclaimsWhenTheRangeAheadFails(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
 	const leaf = 3000
 
 	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
@@ -563,6 +561,7 @@ func TestPrunerReclaimsWhenTheRangeAheadFails(t *testing.T) {
 		ahead partitionSpec
 	}{
 		{"spend journal", partitionSpec{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+1)}},
+		{"conflict children", partitionSpec{parent: "conflict_children", child: fmt.Sprintf("conflict_children_%d", leaf+1)}},
 		{"tx body", partitionSpec{parent: "tx_body", child: fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks+1)}},
 		{"tx mined", partitionSpec{parent: "tx_mined", child: fmt.Sprintf("tx_mined_w%d", leaf+1)}},
 	} {
