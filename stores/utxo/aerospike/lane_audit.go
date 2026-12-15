@@ -73,6 +73,15 @@ var laneAuditBins = []string{
 // leaves them out, so it returns the same records the audit always did.
 var laneNumberingBins = []string{fields.BlockHeights.String(), fields.SubtreeIdxs.String()}
 
+// laneScanBins are the bins a scan reads: the audit's, and numbering's beside them when it numbers.
+func laneScanBins(numbering bool) []string {
+	if !numbering {
+		return laneAuditBins
+	}
+
+	return append(slices.Clone(laneAuditBins), laneNumberingBins...)
+}
+
 // spentUtxoSize is a spent slot in the utxos bin: the 32-byte utxo hash and 36 bytes of spending
 // data. An unspent slot is the hash alone.
 const spentUtxoSize = 68
@@ -131,6 +140,15 @@ const laneAuditPartitionCount = 4096
 // against the record's distinct parents, read from its inputs or its external transaction. It
 // writes nothing. Stop teranode first, so the counts are of one state.
 func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions) (*audit.Tally, error) {
+	return auditLaneCoverage(ctx, client, namespace, set, chain, opts, nil)
+}
+
+// laneRecordFill changes a scanned record and returns its bins as it left them, for the audit to
+// tally (FillLaneCoverage).
+type laneRecordFill func(ctx context.Context, rec *aerospike.Record) (aerospike.BinMap, error)
+
+// auditLaneCoverage is AuditLaneCoverage, with each record first handed to fill when it is not nil.
+func auditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions, fill laneRecordFill) (*audit.Tally, error) {
 	seen := make(map[int]bool, len(opts.Partitions))
 
 	for _, partition := range opts.Partitions {
@@ -154,7 +172,7 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 	defer cancel()
 
 	reader := &laneAuditReader{ctx: ctx, client: client, namespace: namespace, set: set, external: opts.External, samples: audit.NewSampler(opts.ParentSamples),
-		policy: opts.ReadPolicy, numbering: opts.Numbering}
+		policy: opts.ReadPolicy, numbering: opts.Numbering, fill: fill}
 
 	jobs := make(chan int)
 
@@ -214,6 +232,8 @@ type laneAuditReader struct {
 	samples   *audit.Sampler
 	policy    *aerospike.BasePolicy // the point reads' policy
 	numbering *backfill.SourceIndex
+	// fill, when set, changes each record before it is tallied (FillLaneCoverage).
+	fill laneRecordFill
 }
 
 // auditPartition tallies the records of one partition, and writes those that take a backfill
@@ -235,12 +255,7 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *a
 		}()
 	}
 
-	bins := laneAuditBins
-	if number != nil {
-		bins = append(slices.Clone(laneAuditBins), laneNumberingBins...)
-	}
-
-	stmt := aerospike.NewStatement(namespace, set, bins...)
+	stmt := aerospike.NewStatement(namespace, set, laneScanBins(number != nil)...)
 
 	recordset, aErr := client.QueryPartitions(aerospike.NewQueryPolicy(), stmt, aerospike.NewPartitionFilterByRange(partition, 1))
 	if aErr != nil {
@@ -265,6 +280,15 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *a
 			}
 
 			scanned++
+
+			if r.fill != nil {
+				bins, err := r.fill(ctx, result.Record)
+				if err != nil {
+					return tally, scanned, errors.NewProcessingError("partition %d", partition, err)
+				}
+
+				result.Record.Bins = bins
+			}
 
 			if err := auditLaneRecord(r, result.Record, tally, chain, number); err != nil {
 				return tally, scanned, errors.NewProcessingError("partition %d", partition, err)

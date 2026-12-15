@@ -125,7 +125,8 @@ func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 		require.NoError(t, err)
 
 		refused, err := New(ctx, ulogger.TestLogger{}, &ts, u)
-		require.Error(t, err, "%s", step)
+		require.ErrorIs(t, err, errors.ErrConfiguration, "%s", step)
+		require.ErrorContains(t, err, "utxostore_laneMigration="+string(step))
 		require.Nil(t, refused)
 
 		for _, table := range laneColumnTables {

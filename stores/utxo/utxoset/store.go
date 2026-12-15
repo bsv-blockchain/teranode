@@ -267,6 +267,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		if err := settings.CheckLaneMigration(tSettings.UtxoStore.LaneMigration); err != nil {
 			return nil, err
 		}
+
+		// utxoset's tx_mined stamp, its lookups and its copy-forward still need the mined write,
+		// which lanes stops, so utxoset has no lanes stage yet.
+		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes is not supported on the utxoset store yet; run it at off or shadow")
+		}
 	}
 
 	cfg, seeding, err := poolConfig(storeURL)

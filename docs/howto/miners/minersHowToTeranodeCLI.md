@@ -438,7 +438,8 @@ teranode-cli trim-external-txs [options]
 Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
 store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
 highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
-affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+affects new creates only, and not a create that runs create-first (`utxostore_useCreateFirstOrder`),
+which keeps `.tx`; this command is the backfill for both. A transaction with more than 1,024 inputs
 keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
 `--help` lists the records it skips.
 
@@ -490,14 +491,18 @@ Records the historical lane conversion complete, which makes lane input strict a
 `utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
 store synced at shadow, where every record already holds its lane position: it runs the
 `audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
-block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
-that fails part way continues from what it recorded when run again.
+block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
+record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
+`--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
+still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
+from what it recorded when run again.
 
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
 main-chain block's mined step is unfinished (`mined_set` false), since it would count that block's
-transactions in the suffix. It records no segment and writes no position, though opening the blockchain store can still make its normal startup writes
+transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
 (`--help` lists them). A run without it that finds transactions to number lists them as gaps and
 writes no manifest.
 

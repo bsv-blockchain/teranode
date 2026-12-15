@@ -115,9 +115,11 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		// set the conflicting flag using a lua script in the batch
 		batchRecords = append(batchRecords, s.teranodeBatchRecord(
 			batchUDFPolicy, LuaPackage, key, subOpSetConflicting, "setConflicting",
-			setValue,
-			int(s.GetBlockHeight()),
-			s.settings.GetUtxoStoreSpentDeleteRetention(),
+			s.withLanesDAH(
+				setValue,
+				int(s.GetBlockHeight()),
+				s.settings.GetUtxoStoreSpentDeleteRetention(),
+			)...,
 		))
 
 		for i, input := range tx.Inputs {

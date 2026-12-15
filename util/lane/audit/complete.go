@@ -23,7 +23,9 @@ var emptySegmentAccepts = map[Count]bool{
 	ParentsUncounted:   true,
 	ParentsSampleMatch: true, ParentsSampleUnchecked: true,
 	SlotPosition: true, SlotCheckpoint: true, SlotFrozen: true,
-	PageWithOwn: true, PageWithoutOwn: true,
+	// The conversion's fill writes this marker; its caller checks the genesis row that covers it.
+	SlotConversionMarker: true,
+	PageWithOwn:          true, PageWithoutOwn: true,
 	PageNoMaster:     true,
 	CoinWithPosition: true, JournalWithPosition: true,
 	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,
