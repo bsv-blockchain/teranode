@@ -20,15 +20,17 @@ import (
 // being block assembly's current block. A record a row of that chain takes is mined and is not
 // loaded; one whose unmined_since is still set goes to the reload's repair, as a record whose block
 // IDs say mined does today. A record that reads unmined is loaded, and the running cap
-// (running_cap.go) then skips, locked, one below its lane's cap grant and one whose carried parent
-// position is such a record. A conflict loser and a coinbase no row takes are not loaded. The window
+// (running_cap.go) then, where it acts, skips, locked, one below its lane's cap grant and one whose
+// carried parent position is such a record; at lanes it only counts them. A record written before
+// the cap is not read: where the cap acts it is below its lane's cap grant, and at lanes, where the
+// cap only counts, the reload leaves it out of the pool unlocked. A conflict loser and a coinbase no row takes are not loaded. The window
 // is read through the reload's existing seam, as an UnminedTxIterator, so the sort, the parent check,
 // the unlock and the conflict handling are today's.
 //
 // Before it reads, the reload waits, bounded by laneRestartViewWait, for the lane index to hold the
 // target and the rows of every block from the cap's scan height to the target. A record it cannot
-// judge (no lane position, or a row the index cannot read) fails the reload, as does a store that
-// cannot read the window. A failed reload is retried as today: a reset's reload by its retry, a
+// judge (no lane position, or a row the index cannot read) fails the reload, as do a store that
+// cannot read the window and a cap that cannot be read, which leaves the window nowhere to start. A failed reload is retried as today: a reset's reload by its retry, a
 // start's by the start failing.
 
 // laneReloadIndexView is the lane index's view of the target's chain, nil while the index does not

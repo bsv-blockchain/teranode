@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -23,11 +24,16 @@ import (
 // chain with ids.
 type laneWindowClient struct {
 	blockchain.ClientI
-	cap *lane.Cap
-	ids []uint32
+	cap    *lane.Cap
+	ids    []uint32
+	capErr error
 }
 
 func (c laneWindowClient) LaneCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	if c.capErr != nil {
+		return nil, c.capErr
+	}
+
 	capped := *c.cap
 	capped.Height = height
 
@@ -486,6 +492,8 @@ func TestLaneWindowReloadFails(t *testing.T) {
 		add    func(t *testing.T, s *laneWindowStore)
 		noView bool
 		noRead bool
+		// capErr fails the cap read at lanes, where the cap only counts.
+		capErr error
 		want   string
 	}{
 		{
@@ -549,6 +557,15 @@ func TestLaneWindowReloadFails(t *testing.T) {
 			want:   "holds no rows of 1 of the 11 blocks",
 		},
 		{
+			// The window starts at the cap, so a reload with no cap has nothing to read from.
+			name:   "a cap read that fails at lanes",
+			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
+			height: 1005,
+			capErr: errors.NewServiceError("blockchain unavailable"),
+			noRead: true,
+			want:   "no reload target to read the lane window for",
+		},
+		{
 			name:   "an index that does not hold the target",
 			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
 			height: 1005,
@@ -569,6 +586,13 @@ func TestLaneWindowReloadFails(t *testing.T) {
 				ba, store := setupLaneWindowReload(t, diskSort, idx, tc.height, ids)
 				if tc.noView {
 					laneReloadIndexView = func(uint32, map[uint32]bool) *lane.ChainView { return nil }
+				}
+
+				if tc.capErr != nil {
+					client := ba.blockchainClient.(laneWindowClient)
+					client.capErr = tc.capErr
+					ba.blockchainClient = client
+					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 				}
 
 				if tc.add != nil {
