@@ -878,6 +878,11 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// shadows a peer-attributable verdict.
 			errorType = "local_block_wait_timeout"
 			isPeerError = false
+		case blockDataGoneFrom(*err) != nil:
+			// Every peer asked answered 404 for a block's subtree data, which points at pruned
+			// data rather than a failing peer. Must precede the ErrExternal case.
+			errorType = "peer_data_gone"
+			isPeerError = false
 		case errors.Is(*err, errors.ErrExternal):
 			// Every peer attempt failed to fetch subtree data. The individual failures
 			// were already attributed to the peers that produced them
@@ -2162,10 +2167,22 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 		}
 	}
 
+	// A block whose data is gone from every peer ends the fetch after the blocks before it are
+	// delivered. Its error is kept out of the group, so the group does not cancel their validation,
+	// and returned once validation has finished.
+	var dataGoneErr error
+
 	// Start fetching blocks
 	errorGroup.Go(func() (err error) {
 		defer recoverChildPanic(u.logger, recoveredPanicPathCatchupFetch, &err, nil, "[catchup][%s] fetchBlocksConcurrently", catchupCtx.blockUpTo.Hash().String())
-		return u.fetchBlocksConcurrently(gCtx, catchupCtx, validateBlocksChan, &size)
+
+		err = u.fetchBlocksConcurrently(gCtx, catchupCtx, validateBlocksChan, &size)
+		if err != nil && blockDataGoneFrom(err) != nil {
+			dataGoneErr = err
+			return nil
+		}
+
+		return err
 	})
 
 	// Start validation in parallel
@@ -2192,6 +2209,10 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 	// This terminates: close(writeJobsChan) is deferred inside the goroutine the errgroup waits on
 	// above, so the channel is always already closed by the time Wait returns.
 	drainWriteJobs(writeJobsChan)
+
+	if err == nil {
+		err = dataGoneErr
+	}
 
 	if err != nil {
 		catchupCtx.catchupError = err

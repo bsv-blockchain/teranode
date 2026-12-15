@@ -183,7 +183,7 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				unminedOp,
 			)
 			// +1: the store height trails the block being validated, the allowance the spend path makes
-			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true)...)
+			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true, false)...)
 			exprOps = append(exprOps, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		} else {
 			exprOps = []*aerospike.Operation{unminedOp}

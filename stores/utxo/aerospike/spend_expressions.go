@@ -303,7 +303,7 @@ func (s *Store) buildSpendOperations(
 	// expressions read the existing DAH (raise, never lower; clear when ineligible; leave
 	// pagination records alone), matching the Lua setDeleteAtHeight.
 	if blockHeightRetention > 0 {
-		ops = append(ops, s.buildDeleteAtHeightOps(currentBlockHeight, blockHeightRetention, false)...)
+		ops = append(ops, s.buildDeleteAtHeightOps(currentBlockHeight, blockHeightRetention, false, s.lanesDAH())...)
 	}
 
 	// Read final values after modifications

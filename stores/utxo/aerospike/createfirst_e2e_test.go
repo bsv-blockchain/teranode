@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -1615,12 +1616,22 @@ func TestRollBack_KeepsTheHistoricalSpendsThatPredateTheRecord(t *testing.T) {
 		callHeight     uint32
 		spendHeights   []uint32
 		wantKept       []bool
+		// lanes runs the rollback at utxostore_laneMigration lanes, where unspend also sends lanesDAH
+		// after keepBelowHeight.
+		lanes bool
 	}{
 		{
 			name:         "below the record and history is kept, the rest is cleared",
 			storeHeight:  1000,
 			spendHeights: []uint32{100, 856, 857, 890, 900, 950},
 			wantKept:     []bool{true, true, false, false, false, false},
+		},
+		{
+			name:         "at lanes, the same spends are kept and cleared",
+			storeHeight:  1000,
+			spendHeights: []uint32{100, 856, 857, 890, 900, 950},
+			wantKept:     []bool{true, true, false, false, false, false},
+			lanes:        true,
 		},
 		{
 			name:         "a stale attempt of the same record, rolled back much later, is reversed",
@@ -1684,6 +1695,10 @@ func TestRollBack_KeepsTheHistoricalSpendsThatPredateTheRecord(t *testing.T) {
 				client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 				t.Cleanup(deferFn)
 				cleanDB(t, client)
+
+				if tc.lanes {
+					atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+				}
 
 				parent := conflictingIndexParent(t, ctx, store, 7201, len(tc.spendHeights))
 

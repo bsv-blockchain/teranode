@@ -330,11 +330,17 @@ func TestProgressHookBeatsThroughAReset(t *testing.T) {
 }
 
 // The checkpoint-trusted branch of Reset processes coinbases concurrently in place of moveForward.
-// It must still beat once per block in each loop, and at shadow give each coinbase its block's ID
-// in the coinbase lane.
+// It must still beat once per block in each loop, and at shadow and lanes give each coinbase its
+// block's ID in the coinbase lane; at lanes, where the mined write stops, the record lists no block.
 func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) { fastForwardResetAt(t, step) })
+	}
+}
+
+func fastForwardResetAt(t *testing.T, step settings.LaneMigration) {
 	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
-	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	stp.settings.UtxoStore.LaneMigration = step
 
 	counter := &countingHook{}
 	stp.SetProgressHook(counter.hook)
@@ -354,9 +360,15 @@ func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
 		"one beat per block in each of: conflicting-node read, moveBack, processed_at clear, coinbase processing, processed_at")
 
 	for _, b := range moveForward {
-		md, err := utxoStore.Get(t.Context(), b.CoinbaseTx.TxIDChainHash(), fields.LanePosition)
+		md, err := utxoStore.Get(t.Context(), b.CoinbaseTx.TxIDChainHash(), fields.LanePosition, fields.BlockIDs)
 		require.NoError(t, err)
 		require.Equal(t, lane.CoinbasePosition(b.ID), md.LanePosition, "the coinbase of block %d", b.ID)
+
+		if step == settings.LaneMigrationLanes {
+			require.Empty(t, md.BlockIDs, "the coinbase of block %d", b.ID)
+		} else {
+			require.Equal(t, []uint32{b.ID}, md.BlockIDs, "the coinbase of block %d", b.ID)
+		}
 	}
 }
 

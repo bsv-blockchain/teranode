@@ -46,7 +46,7 @@ import (
 const spenderSQL = `
 SELECT k.vin, j.spending_txid, j.satoshis, j.script, j.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
-  JOIN spend_journal j ON j.ukey = k.ukey AND j.txid = k.txid`
+  JOIN spend_journal j ON j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid`
 
 // spenderLaneSQL is spenderSQL on a database with lane_position on spend_journal
 // (Store.laneCoinColumn). The last column is the spent output's lane position, which a replay
@@ -63,7 +63,7 @@ var spenderLaneSQL = laneStatement(spenderSQL,
 const classifySQL = `
 SELECT k.vin, u.flags, u.spendable_from, u.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
-  JOIN utxo u ON u.leaf = k.leaf AND u.ukey = k.ukey AND u.txid = k.txid`
+  JOIN utxo u ON u.leaf = k.leaf AND u.ukey >= k.ukey AND u.ukey <= k.ukey AND u.txid = k.txid`
 
 // spendIn consumes every input of tx, inside a caller-supplied database transaction.
 //

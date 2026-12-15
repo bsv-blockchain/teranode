@@ -272,6 +272,29 @@ func TestCompareKeepsAtMostMaxSamples(t *testing.T) {
 	require.Equal(t, int64(5), tally.Counts[CoverMissed])
 }
 
+// A genesis holding only the conversion's placeholder row does not start the blocks with rows, so a
+// mined block without rows above it counts as from before shadow, not as a gap.
+func TestCompareCountsAGenesisWithOnlyThePlaceholderRowAsWithoutRows(t *testing.T) {
+	placeholder := mustRows(t, lane.BackfillLane, lane.BackfillSlotSentinel)
+	chain := NewChain([]Block{{ID: 1, Height: 0}, {ID: 2, Height: 1, MinedSet: true}, {ID: 3, Height: 2, MinedSet: true}}, 0)
+
+	tally := NewTally(chain)
+	_, err := Compare(context.Background(), fakeRows{1: placeholder, 3: mustRows(t, 3, 1)}, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, map[Count]int64{BlocksBefore: 2, BlocksWithRows: 1}, tally.Counts)
+	require.Zero(t, tally.Faults())
+
+	gaps, err := tally.EmptySegmentGaps()
+	require.NoError(t, err)
+	require.Equal(t, []Gap{{What: BlocksBefore, N: 2}}, gaps)
+
+	// Genesis with any other row starts them: block 1 is then a gap.
+	tally = NewTally(chain)
+	_, err = Compare(context.Background(), fakeRows{1: mustRows(t, lane.BackfillLane, lane.BackfillSlotSentinel, 2), 3: mustRows(t, 3, 1)}, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tally.Counts[BlocksGapMined])
+}
+
 // With --from-height set, a block below the walk may have rows, so blocks without rows before the
 // first walked block with rows are not called "before the first with rows".
 func TestCompareDoesNotJudgeBlocksBeforeRowsWhenTheWalkIsCut(t *testing.T) {
