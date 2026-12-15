@@ -119,6 +119,7 @@
           "miner_name": "Miner",
           "listen_mode": "Mode",
           "storage": "Storage",
+          "alert_sequence": "Alert Sequence",
           "receivedAt": "Received at",
           "peer_id": "Peer"
         }
@@ -393,6 +394,7 @@
           "miner": "Miner",
           "listen_mode": "Mode",
           "storage": "Storage",
+          "alert_sequence": "Alert Seq",
           "hash": "Latest hash",
           "hash_and_miner": "Latest Block",
           "previousblockhash": "Previous hash",

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { buildHashBadges, hueForHash } from './data'
+import { buildHashBadges, hueForHash, renderCells } from './data'
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }))
 
@@ -65,5 +65,15 @@ describe('hueForHash', () => {
 
   it('returns a valid hue for a non-hex string', () => {
     expect(hueForHash('zzzz')).toBe(40)
+  })
+})
+
+describe('renderCells.alert_sequence', () => {
+  it.each([
+    ['shows the sequence', { alert_sequence: 12 }, '12'],
+    ['shows the genesis alert, sequence 0', { alert_sequence: 0 }, '0'],
+    ['shows a dash when the alert service is not reachable', {}, '-'],
+  ])('%s', (_, item, want) => {
+    expect(renderCells.alert_sequence('peer_id', item, 'alert_sequence').props.value).toBe(want)
   })
 })

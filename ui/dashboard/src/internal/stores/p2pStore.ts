@@ -241,6 +241,7 @@ export async function connectToP2PServer() {
                 existingNode.uptime !== newNode.uptime ||
                 existingNode.listen_mode !== newNode.listen_mode ||
                 existingNode.storage !== newNode.storage ||
+                existingNode.alert_sequence !== newNode.alert_sequence ||
                 existingNode.client_name !== newNode.client_name ||
                 existingNode.miner_name !== newNode.miner_name ||
                 existingNode.start_time !== newNode.start_time ||
