@@ -84,6 +84,25 @@ func TestCheckLaneCap(t *testing.T) {
 	}
 }
 
+// The netted list write is refused only at lanes, where nothing tells the creating sweep that a
+// tentative record belongs to a block.
+func TestCheckNettedListWrite(t *testing.T) {
+	for _, tc := range []struct {
+		step    LaneMigration
+		netted  bool
+		refused bool
+	}{
+		{LaneMigrationOff, true, false},
+		{LaneMigrationShadow, true, false},
+		{LaneMigrationRows, true, false},
+		{LaneMigrationLanes, true, true},
+		{LaneMigrationLanes, false, false},
+	} {
+		u := UtxoStoreSettings{LaneMigration: tc.step, NettedListWrite: tc.netted}
+		require.Equal(t, tc.refused, u.CheckNettedListWrite() != nil, "%s netted %t", tc.step, tc.netted)
+	}
+}
+
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
 // node mid-conversion keeps counting what is missing instead of refusing it.
 func TestLaneStrict(t *testing.T) {
