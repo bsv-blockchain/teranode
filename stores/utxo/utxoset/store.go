@@ -321,9 +321,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// a LATERAL subquery or an EXISTS fenced with OFFSET 0, so it is planned per outer row; and a
 	// join between two sets the statement built itself goes through a hashed subquery
 	// (x IN (SELECT ...)) IS TRUE, which these switches do not touch, so it stays linear. A
-	// statement that reads a whole table by design runs inside scanByDesign, which turns the
-	// switches back on for its own transaction. TestStorePinsEveryStatementPlan holds every
-	// statement to these shapes.
+	// whole-table scan runs inside scanByDesign, which turns the switches back on for its own
+	// transaction. The small preserved_parent expiry sweep runs on the pool: it has no index
+	// on the expiry height, so a sequential scan is its only path even with the switch off.
+	// TestStorePinsEveryStatementPlan checks the inventoried keyed statements.
 	//
 	// A value that decides which partitions a statement touches -- a leaf, a height floor, the
 	// body flag -- is written into the text (inline), so the reused plan is pruned and locked at

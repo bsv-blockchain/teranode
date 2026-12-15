@@ -475,6 +475,63 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 
 var directPlannedTable = regexp.MustCompile(`(?i)\b(?:tx_ident|utxo|spend_journal|tx_mined|tx_body|tx_body_carry|preserved_parent|conflict_children)\b`)
 
+// directSQLLiterals finds direct SQL for planned tables in pool and batch calls.
+func directSQLLiterals(parsed *ast.File) []*ast.BasicLit {
+	var found []*ast.BasicLit
+	ast.Inspect(parsed, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		sqlArg := 1
+		if sel.Sel.Name == "Queue" {
+			sqlArg = 0
+		} else if sel.Sel.Name != "Query" && sel.Sel.Name != "QueryRow" && sel.Sel.Name != "Exec" {
+			return true
+		}
+		if len(call.Args) <= sqlArg {
+			return true
+		}
+		ast.Inspect(call.Args[sqlArg], func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			text, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true // The Go parser has already rejected invalid literals.
+			}
+			upper := strings.ToUpper(strings.TrimSpace(text))
+			if strings.HasPrefix(upper, "ALTER TABLE ") || strings.HasPrefix(upper, "ANALYZE ") {
+				return true
+			}
+			if directPlannedTable.MatchString(text) {
+				found = append(found, lit)
+			}
+			return true
+		})
+		return true
+	})
+	return found
+}
+
+func TestStatementInventoryRejectsQueuedSQLLiteral(t *testing.T) {
+	const source = `package fixture
+	func queue() {
+		batch.Queue("UPDATE tx_ident SET flags = 0 WHERE leaf = $1", leaf)
+		batch.Queue(setLockedIdentSQL, leaf)
+	}`
+	parsed, err := parser.ParseFile(token.NewFileSet(), "fixture.go", source, 0)
+	require.NoError(t, err)
+	literals := directSQLLiterals(parsed)
+	require.Len(t, literals, 1)
+	require.Contains(t, literals[0].Value, "UPDATE tx_ident")
+}
+
 // requireStatementInventory fails on a statement of the package that pinnedStatements does not
 // list, so a new statement is pinned, or listed as scanning by design, before it ships.
 func requireStatementInventory(t *testing.T, stmts []pinnedStatement) {
@@ -503,33 +560,9 @@ func requireStatementInventory(t *testing.T, stmts []pinnedStatement) {
 		parsed, err := parser.ParseFile(fset, f, nil, 0)
 		require.NoError(t, err)
 
-		// Direct SQL literals that touch planned tables bypass the named-statement inventory.
-		// Put them in a named SQL constant, or explicitly account for an intentional scan.
-		ast.Inspect(parsed, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) < 2 {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || (sel.Sel.Name != "Query" && sel.Sel.Name != "QueryRow" && sel.Sel.Name != "Exec") {
-				return true
-			}
-			ast.Inspect(call.Args[1], func(n ast.Node) bool {
-				lit, ok := n.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					return true
-				}
-				text, err := strconv.Unquote(lit.Value)
-				require.NoError(t, err)
-				upper := strings.ToUpper(strings.TrimSpace(text))
-				if strings.HasPrefix(upper, "ALTER TABLE ") || strings.HasPrefix(upper, "ANALYZE ") {
-					return true // DDL and maintenance have no reusable query plan.
-				}
-				require.False(t, directPlannedTable.MatchString(text), "%s contains direct SQL against a planned table; name and inventory it: %s", fset.Position(lit.Pos()), text)
-				return true
-			})
-			return true
-		})
+		for _, lit := range directSQLLiterals(parsed) {
+			require.Fail(t, "direct SQL against a planned table", "%s: name and inventory %s", fset.Position(lit.Pos()), lit.Value)
+		}
 
 		for _, decl := range parsed.Decls {
 			gen, ok := decl.(*ast.GenDecl)
