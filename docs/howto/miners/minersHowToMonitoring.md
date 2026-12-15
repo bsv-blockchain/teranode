@@ -71,6 +71,10 @@ Also watch:
 - `teranode_blockvalidation_catchup_active` and
   `teranode_blockvalidation_processing_blocks_stuck` — non-zero for extended
   periods means the node has fallen behind or a block is wedged.
+- `teranode_blockvalidation_catchup_block_data_gone` — 1 means every peer
+  catch-up asked answered 404 for a block's subtree data, so catch-up has
+  stopped at that block's parent. The error log line names the block. If no
+  other peer serves it, the node needs a reseed.
 - `teranode_blockvalidation_catchup_prefetch_budget_parked_total` and
   `teranode_blockvalidation_catchup_prefetch_oversized_blocks_total` — why a
   catch-up is slow when nothing else looks wrong. Occasional parking is normal

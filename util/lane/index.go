@@ -706,16 +706,47 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 		return 0, 0, false, true
 	}
 
+	byRow, byFloor, judged = v.takenBelow(b.rows, b.height, func(blockID uint32) bool { return blockID == id })
+
+	return byRow, byFloor, true, judged
+}
+
+// TakenByRows is TakenBefore for a block the index does not hold, given by its rows: how many of the
+// positions rows take a block of the chain already took, by a row (byRow) or below a lane's floor
+// (byFloor). The chain is the view, so it is called on the view of the block's parent, and every row
+// on it counts as an ancestor's. judged is false when a spilled row the count needs is not in the
+// overflow's cache (its read is queued). A row that is not a well-formed range is an error.
+func (v *ChainView) TakenByRows(rows []MapRow) (byRow, byFloor uint64, judged bool, err error) {
+	own := make([]*indexRow, 0, len(rows))
+
+	for _, r := range rows {
+		ir, err := loadRow(0, r)
+		if err != nil {
+			return 0, 0, false, err
+		}
+
+		own = append(own, ir)
+	}
+
+	byRow, byFloor, judged = v.takenBelow(own, ^uint32(0), func(uint32) bool { return false })
+
+	return byRow, byFloor, judged, nil
+}
+
+// takenBelow counts the positions the rows own take that a block of the chain below height took, by
+// a row, or below a lane's floor when the floors hold on the chain. A row whose block skip names is
+// passed over. judged is false when a spilled row it needs is not in the overflow's cache.
+func (v *ChainView) takenBelow(own []*indexRow, height uint32, skip func(uint32) bool) (byRow, byFloor uint64, judged bool) {
 	unread, question := false, v.snap.over.question()
 
-	for i, own := range b.rows {
-		ls := v.snap.lanes[b.lanes[i]]
+	for _, o := range own {
+		ls := v.snap.lanes[o.lane]
 
 		if ls == nil {
 			continue
 		}
 
-		ownRow, err := v.snap.resident(own, question)
+		ownRow, err := v.snap.resident(o, question)
 		if err != nil {
 			unread = true
 		}
@@ -726,17 +757,17 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 			ownBits = ownRow.bitmap()
 		}
 
-		if !unread && v.floorValid && ls.fl != nil && ls.fl.floor > own.first {
+		if !unread && v.floorValid && ls.fl != nil && ls.fl.floor > o.first {
 			byFloor += ls.fl.settledIn(ownBits).GetCardinality()
 		}
 
 		for _, r := range ls.rows {
-			if r.blockID == id || r.last < own.first || r.first > own.last {
+			if skip(r.blockID) || r.last < o.first || r.first > o.last {
 				continue
 			}
 
 			// Only the block's ancestors: blocks on the chain below it.
-			if h, onChain := v.Height(r.blockID); !onChain || h >= b.height {
+			if h, onChain := v.Height(r.blockID); !onChain || h >= height {
 				continue
 			}
 
@@ -752,10 +783,63 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 	}
 
 	if unread {
-		return 0, 0, true, false
+		return 0, 0, false
 	}
 
-	return byRow, byFloor, true, true
+	return byRow, byFloor, true
+}
+
+// BlocksWithoutRows counts the blocks of the chain the index holds, folded ones included, that hold
+// no row: blocks loaded before their mined step inserted rows, and blocks stored without any. A
+// position no row of the chain takes may be in one of them, so a reader cannot call it unmined, or a
+// block's rows unrepeated, while any is left. It walks every block the index holds.
+func (v *ChainView) BlocksWithoutRows() int {
+	n := 0
+
+	for id, b := range v.snap.blocks {
+		if b.hasRows {
+			continue
+		}
+
+		if _, onChain := v.Height(id); onChain {
+			n++
+		}
+	}
+
+	return n
+}
+
+// WithoutRows is the blocks BlocksWithoutRows counts, by ID with their hash, for a reader to read
+// their rows again.
+func (v *ChainView) WithoutRows() map[uint32]chainhash.Hash {
+	out := map[uint32]chainhash.Hash{}
+
+	for hash, id := range v.snap.byHash {
+		b, ok := v.snap.blocks[id]
+		if !ok || b.hasRows {
+			continue
+		}
+
+		if _, onChain := v.Height(id); onChain {
+			out[id] = hash
+		}
+	}
+
+	return out
+}
+
+// OffChainTaker is a loaded block off the chain that took the packed lane position pos, if any, as
+// OffMainTaker is for the main chain: a fork's block on the main chain's view, or a main-chain block
+// above the fork point on a fork's view. judged is false when no such block was found and a spilled
+// row that might have taken pos was not in the overflow's cache.
+func (v *ChainView) OffChainTaker(pos uint64) (id uint32, ok, judged bool) {
+	id, _, ok, judged = v.snap.takerWhere(pos, func(blockID uint32) bool {
+		_, onChain := v.Height(blockID)
+
+		return onChain
+	})
+
+	return id, ok, judged
 }
 
 // TakenOffMain reports whether a loaded block at height that is not on the main chain took the
@@ -833,6 +917,17 @@ func (s *IndexSnapshot) ForkAt(height uint32) bool {
 // tell a spender only a fork block took from one no block took. judged is false when none was found
 // and a spilled row of a loaded block off the main chain was not in memory (its read queued or failed).
 func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged bool) {
+	return s.takerWhere(pos, func(blockID uint32) bool {
+		_, onMain := s.main[blockID]
+
+		return onMain
+	})
+}
+
+// takerWhere is a loaded block that took pos and that skip does not pass over, its height, whether
+// one was found, and whether the answer is judged: false when none was found and a spilled row that
+// might have taken pos was not in the overflow's cache.
+func (s *IndexSnapshot) takerWhere(pos uint64, skip func(uint32) bool) (id, height uint32, ok, judged bool) {
 	if !Valid(pos) {
 		return 0, 0, false, true
 	}
@@ -847,7 +942,7 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged 
 	unread, question := false, s.over.question()
 
 	ls.covering(p, func(r *indexRow) bool {
-		if _, onMain := s.main[r.blockID]; onMain {
+		if skip(r.blockID) {
 			return true
 		}
 

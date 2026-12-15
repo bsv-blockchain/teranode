@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -138,7 +139,7 @@ mined AS (
 )
 SELECT t.k
   FROM t
-  JOIN claim c ON c.leaf = t.leaf AND c.txid = t.txid`
+ WHERE ((t.leaf, t.txid) IN (SELECT c.leaf, c.txid FROM claim c)) IS TRUE`
 
 // createMinedPlanSQL is the block-path claim: a create that carries a block at or below the
 // highest checkpoint, where the chain is header-proven and the pair written onto the UTXOs at
@@ -227,8 +228,8 @@ mined AS (
 claim AS (
     SELECT t.k, t.txid
       FROM t
-      JOIN mined x ON x.txid = t.txid
-     WHERE NOT EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid)
+     WHERE (t.txid IN (SELECT x.txid FROM mined x)) IS TRUE
+       AND NOT EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid OFFSET 0)
        AND NOT EXISTS (SELECT 1 FROM utxo u
                         WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
                         ORDER BY u.ukey LIMIT 1 OFFSET 0)
@@ -240,8 +241,9 @@ claim AS (
 body AS (
     INSERT INTO tx_body (created_height, txid, raw_tx)
     SELECT t.created_height, t.txid, t.raw_tx
-      FROM t JOIN claim c ON c.txid = t.txid
+      FROM t
      WHERE t.raw_tx IS NOT NULL
+       AND (t.txid IN (SELECT c.txid FROM claim c)) IS TRUE
 ),
 UTXOs AS (
     INSERT INTO utxo (satoshis, created_height, spendable_from, mined_height, block_id,
@@ -251,7 +253,7 @@ UTXOs AS (
       FROM unnest($14::bigint[], $15::int[], $16::int[], $17::int[], $18::int[],
                   $19::smallint[], $20::smallint[], $21::uuid[], $22::bytea[], $23::bytea[])
         AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags, ukey, txid, script)
-      JOIN claim c ON c.txid = o.txid
+     WHERE (o.txid IN (SELECT c.txid FROM claim c)) IS TRUE
 )
 SELECT k FROM claim`
 
@@ -563,8 +565,8 @@ var (
 	createMinedPlanLaneForms = [4]string{
 		createMinedPlanLaneSQL,
 		laneStatement(createMinedPlanLaneSQL, minedParentLaneEdits...),
-		laneStatement(createMinedPlanLaneSQL, minedCoinLaneEdits...),
-		laneStatement(laneStatement(createMinedPlanLaneSQL, minedParentLaneEdits...), minedCoinLaneEdits...),
+		laneStatement(createMinedPlanLaneSQL, minedCoinLaneEdits(27)...),
+		laneStatement(laneStatement(createMinedPlanLaneSQL, minedParentLaneEdits...), minedCoinLaneEdits(27)...),
 	}
 )
 
@@ -584,13 +586,40 @@ var (
 		minedLaneValue + "\n      FROM t", minedLaneValue + ",\n           i.parent_lane_positions\n      FROM t",
 		"i.created_at, i.flags, i.lane_position\n", "i.created_at, i.flags, i.lane_position, i.parent_lane_positions\n",
 	}
-
-	minedCoinLaneEdits = []string{
-		"SELECT t.k, t.txid\n      FROM t\n      JOIN mined x", "SELECT t.k, t.txid, t.lane_position\n      FROM t\n      JOIN mined x",
-		"leaf, flags, ukey, txid, script)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script\n",
-		"leaf, flags, ukey, txid, script, lane_position)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script, NULLIF(c.lane_position, 0)\n",
-	}
 )
+
+// minedCoinLaneEdits writes each UTXO's lane_position, the position of the transaction that
+// created it, from a per-coin array the store builds (createPlan.coinLanes) as parameter param.
+// The coin takes it from its own row rather than from a join to the claim: a join between two
+// sets the statement built itself has no index, and with hash joins off (store.go) it would be a
+// nested loop rescanning one set per row of the other.
+func minedCoinLaneEdits(param int) []string {
+	p := strconv.Itoa(param)
+
+	return []string{
+		"$21::uuid[], $22::bytea[], $23::bytea[])\n        AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags, ukey, txid, script)",
+		"$21::uuid[], $22::bytea[], $23::bytea[], $" + p + "::bigint[])\n        AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags, ukey, txid, script, lane_position)",
+		"leaf, flags, ukey, txid, script)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script\n",
+		"leaf, flags, ukey, txid, script, lane_position)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script, NULLIF(o.lane_position, 0)\n",
+	}
+}
+
+// coinLanes is the per-coin lane positions the coin lane forms take: each UTXO gets its
+// transaction's position in signed form, 0 for none. nil when no transaction of the plan has one,
+// which the statement reads as NULL for every coin, as the multi-array unnest pads it.
+func (p *createPlan) coinLanes() []int64 {
+	byTxid := p.lanesByTxid()
+	if len(byTxid) == 0 {
+		return nil
+	}
+
+	out := make([]int64, len(p.utxoTxids))
+	for c, id := range p.utxoTxids {
+		out[c] = byTxid[string(id)]
+	}
+
+	return out
+}
 
 // createLaneForm is the index into createIdentClaimLaneForms and createMinedPlanLaneForms for this
 // database's lane columns.
@@ -798,19 +827,18 @@ UTXOs AS (
                   $12::smallint[], $13::uuid[], $14::bytea[], $15::bytea[])
         AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags,
              ukey, txid, script)
-      JOIN claim c ON c.leaf = o.leaf AND c.txid = o.txid
+     WHERE ((o.leaf, o.txid) IN (SELECT c.leaf, c.txid FROM claim c)) IS TRUE
 )
 SELECT c.k FROM claim c`
 
 // createSeedPlanLaneSQL is createSeedPlanSQL writing each coin's lane_position, the position the
-// seeder gave the transaction that created it ($16, one per transaction, 0 for none). The seeding
+// seeder gave the transaction that created it ($16, one per UTXO, 0 for none). The seeding
 // route writes no identity row, so the coin is where a read finds a seeded transaction's position.
 var createSeedPlanLaneSQL = laneStatement(createSeedPlanSQL,
-	"unnest($1::int[], $2::smallint[], $3::bytea[], $4::uuid[], $5::uuid[])\n        AS t(k, leaf, txid, lo, hi)",
-	"unnest($1::int[], $2::smallint[], $3::bytea[], $4::uuid[], $5::uuid[], $16::bigint[])\n        AS t(k, leaf, txid, lo, hi, lane_position)",
-	"SELECT t.k, t.leaf, t.txid\n", "SELECT t.k, t.leaf, t.txid, t.lane_position\n",
+	"$13::uuid[], $14::bytea[], $15::bytea[])\n        AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags,\n             ukey, txid, script)",
+	"$13::uuid[], $14::bytea[], $15::bytea[], $16::bigint[])\n        AS o(satoshis, created_height, spendable_from, mined_height, block_id, leaf, flags,\n             ukey, txid, script, lane_position)",
 	"leaf, flags, ukey, txid, script)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script\n",
-	"leaf, flags, ukey, txid, script, lane_position)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script, NULLIF(c.lane_position, 0)\n",
+	"leaf, flags, ukey, txid, script, lane_position)\n    SELECT o.satoshis, o.created_height, o.spendable_from, o.mined_height, o.block_id,\n           o.leaf, o.flags, o.ukey, o.txid, o.script, NULLIF(o.lane_position, 0)\n",
 )
 
 // runSeedPlan writes a seed's creates through createSeedPlanSQL, or createSeedPlanLaneSQL when the
@@ -823,7 +851,7 @@ func (s *Store) runSeedPlan(ctx context.Context, q querier, p *createPlan) error
 
 	if s.laneCoinColumn && p.lanes != nil {
 		stmt = createSeedPlanLaneSQL
-		args = append(args, p.lanes)
+		args = append(args, p.coinLanes())
 	}
 
 	rows, err := q.Query(ctx, stmt, args...)
@@ -840,14 +868,15 @@ var (
 	utxoCopyLaneColumns = append(append([]string(nil), utxoCopyColumns...), "lane_position")
 )
 
-// identClaimArgs is the argument list of the claim-only identity statement. raw_tx ($11) is still a
-// column of its t but nothing reads it, so NULL keeps the bodies off the wire; they go by COPY.
+// identClaimArgs is the argument list of the claim-only identity statement as identClaimForms writes
+// it, without the claim floor ($17). raw_tx ($11) is still a column of its t but nothing reads it,
+// so NULL keeps the bodies off the wire; they go by COPY.
 func (s *Store) identClaimArgs(p *createPlan) []any {
 	// Sized up front: growing a slice this wide for one more argument costs a whole second array.
 	args := append(make([]any, 0, 20),
 		p.idx, p.leaves, p.txids, p.heights, p.offChain, p.sizes,
 		p.inpoints, p.locktimes, p.createdAt, p.txFlags, [][]byte(nil), p.lo, p.hi,
-		p.minedHeight, p.blockID, p.subtreeIdx, s.claimFloor(), p.fees)
+		p.minedHeight, p.blockID, p.subtreeIdx, p.fees)
 	if s.laneColumn {
 		args = append(args, p.lanes)
 	}
@@ -904,14 +933,19 @@ var txIdentCopyColumns = []string{"leaf", "txid", "created_height", "off_chain_s
 // claimSavepoint is the savepoint the identity claim's COPY runs under.
 const claimSavepoint = "utxoset_claim_copy"
 
-// identClaimForms is the identity probe and claim statements for this database's lane columns.
+// identClaimForms is the identity probe and claim statements for this database's lane columns, with
+// the claim floor ($17) written into the text, so the membership guard's plan leaves out every
+// tx_mined partition below it (inline). identClaimArgs leaves the floor out of the arguments.
 func (s *Store) identClaimForms() (probe, claim string) {
+	probe, claim = createIdentProbeSQL, createIdentClaimSQL
 	if s.laneColumn {
 		form := s.createLaneForm()
-		return createIdentProbeLaneForms[form], createIdentClaimLaneForms[form]
+		probe, claim = createIdentProbeLaneForms[form], createIdentClaimLaneForms[form]
 	}
 
-	return createIdentProbeSQL, createIdentClaimSQL
+	floor := lit{17, int64(s.claimFloor())}
+
+	return inline(probe, floor), inline(claim, floor)
 }
 
 // claimIdentities is the identity claim: a probe with the claim's guards, then the identity rows of
@@ -1283,12 +1317,16 @@ func (s *Store) runMinedPlan(ctx context.Context, q querier, p *createPlan) erro
 		p.idx, p.leaves, p.txids, p.heights, p.minedHeight, p.blockID, p.subtreeIdx,
 		p.sizes, p.createdAt, p.txFlags, p.bodies, p.lo, p.hi,
 		p.utxoSats, p.utxoHeights, p.utxoSpendable, p.utxoMined, p.utxoBlockIDs,
-		p.utxoLeaves, p.utxoFlags, p.utxoUkeys, p.utxoTxids, p.utxoScripts, s.claimFloor(), p.fees)
+		p.utxoLeaves, p.utxoFlags, p.utxoUkeys, p.utxoTxids, p.utxoScripts, p.fees)
 	if s.laneColumn {
 		args = append(args, p.lanes)
 	}
 
-	rows, err := q.Query(ctx, stmt, args...)
+	if s.laneColumn && s.laneCoinColumn {
+		args = append(args, p.coinLanes())
+	}
+
+	rows, err := q.Query(ctx, inline(stmt, lit{24, int64(s.claimFloor())}), args...)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Create] store mined", err)
 	}

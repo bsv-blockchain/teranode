@@ -847,6 +847,16 @@ func TestShouldReportConsensusMalicious(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "block-invalid inherited from an invalid parent is not the peer's fault",
+			err:  markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid")),
+			want: false,
+		},
+		{
+			name: "the inherited mark survives a processing wrap",
+			err:  errors.NewProcessingError("catchup failed", markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid"))),
+			want: false,
+		},
+		{
 			name: "block-invalid wrapping a storage fault is ours, not the peer's",
 			err: errors.NewBlockInvalidError("block is not valid",
 				errors.NewStorageError("external blob does not hash to its key")),
@@ -1101,4 +1111,139 @@ func TestIsLocalCatchupFault(t *testing.T) {
 			require.Equal(t, tc.want, isLocalCatchupFault(tc.err))
 		})
 	}
+}
+
+// TestReleaseCatchupLock_DataGoneIsLabelled: a cycle that ends because the block's data is gone
+// shows as peer_data_gone and adds no charge of its own. A lone peer's 404, recorded by the fetch, is
+// still charged.
+func TestReleaseCatchupLock_DataGoneIsLabelled(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		peers       int
+		recorded    bool
+		wantCharged bool
+	}{
+		{name: "every peer answered 404", peers: 2},
+		{name: "the only peer answered 404", peers: 1, recorded: true, wantCharged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			recorder := newPeerFailureRecordingP2PClient()
+			server.p2pClient = recorder
+
+			header := testhelpers.CreateTestHeaders(t, 1)[0]
+			ctx := &CatchupContext{
+				blockUpTo: &model.Block{Header: header, Height: 1000},
+				baseURL:   "http://primary:8000",
+				peerID:    "primary",
+				startTime: time.Now(),
+			}
+
+			require.NoError(t, server.acquireCatchupLock(ctx))
+
+			notFound := markPeerNotFound(errors.NewServiceError("subtree not found"), errors.NewNotFoundError("404"))
+			if tc.recorded {
+				server.recordCatchupPeerFailure("primary", notFound)
+			}
+
+			ext := errors.NewExternalError("all peer attempts failed to fetch subtree abc", notFound)
+			ext.SetData(blockDataGoneKey, &blockDataGone{height: 1000, peers: tc.peers})
+			relErr := markCatchupFailureReported(ext)
+			server.releaseCatchupLock(ctx, &relErr)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+
+			if tc.wantCharged {
+				require.Equal(t, 1, recorder.failuresByPeer["primary"])
+			} else {
+				require.Empty(t, recorder.failuresByPeer)
+				require.Empty(t, recorder.errorMsgsByPeer)
+			}
+
+			status := server.getCatchupStatusInternal()
+			require.NotNil(t, status.PreviousAttempt)
+			require.Equal(t, "peer_data_gone", status.PreviousAttempt.ErrorType)
+		})
+	}
+}
+
+// An inherited-invalid verdict is not reported malicious and opens no peer-error window.
+// A plain consensus failure from the same peer is still reported.
+func TestReleaseCatchupLock_InheritedInvalidIsNotChargedToPeer(t *testing.T) {
+	header := testhelpers.CreateTestHeaders(t, 1)[0]
+
+	cases := []struct {
+		name          string
+		err           error
+		wantType      string
+		wantMalicious int
+	}{
+		{
+			name:          "inherited from an invalid parent",
+			err:           markInheritedInvalid(errors.NewBlockInvalidError("[ValidateBlock][abc] parent block is invalid")),
+			wantType:      "inherited_invalid",
+			wantMalicious: 0,
+		},
+		{
+			name:          "inherited mark under a processing wrap",
+			err:           errors.NewProcessingError("catchup failed", markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid"))),
+			wantType:      "inherited_invalid",
+			wantMalicious: 0,
+		},
+		{
+			name:          "plain consensus failure is still reported",
+			err:           errors.NewBlockInvalidError("[ValidateBlock][abc] bad coinbase length"),
+			wantType:      "validation_failure",
+			wantMalicious: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			recorder := newPeerFailureRecordingP2PClient()
+			server.p2pClient = recorder
+
+			ctx := &CatchupContext{
+				blockUpTo: &model.Block{Header: header, Height: 1000},
+				baseURL:   "http://honest-primary:8000",
+				peerID:    "honest-primary",
+				startTime: time.Now(),
+			}
+			require.NoError(t, server.acquireCatchupLock(ctx))
+
+			relErr := tc.err
+			server.releaseCatchupLock(ctx, &relErr)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+
+			require.Equal(t, tc.wantMalicious, recorder.maliciousByPeer["honest-primary"])
+			require.NotNil(t, server.previousCatchupAttempt)
+			require.Equal(t, tc.wantType, server.previousCatchupAttempt.ErrorType)
+
+			if tc.wantMalicious == 0 {
+				require.Empty(t, recorder.errorMsgsByPeer["honest-primary"], "no peer-error window for an honest peer")
+			}
+		})
+	}
+}
+
+func TestIsInheritedInvalidError(t *testing.T) {
+	inherited := markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid"))
+
+	require.True(t, isInheritedInvalidError(inherited))
+	require.True(t, errors.Is(inherited, errors.ErrBlockInvalid), "the mark must not change the error code")
+	require.True(t, isInheritedInvalidError(errors.NewProcessingError("wrapped", inherited)), "the mark must survive a wrap")
+	require.True(t, isInheritedInvalidError(errors.UnwrapGRPC(errors.WrapGRPC(inherited))), "the mark must survive a gRPC round trip")
+
+	require.False(t, isInheritedInvalidError(nil))
+	require.False(t, isInheritedInvalidError(errors.NewBlockInvalidError("bad coinbase length")))
+	require.False(t, isInheritedInvalidError(errors.NewProcessingError("wrapped", errors.NewBlockInvalidError("bad coinbase length"))))
+	require.False(t, isInheritedInvalidError(context.Canceled))
 }

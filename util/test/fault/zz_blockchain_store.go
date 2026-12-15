@@ -973,6 +973,19 @@ func (w *BlockchainStore) RenewLaneLease(p0 context.Context, p1 options.LaneLeas
 	return r0, r1, r2, r3, r4
 }
 
+func (w *BlockchainStore) ReopenLaneConversion(p0 context.Context, p1 lane.ConversionSegment) (r0 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "ReopenLaneConversion", true, p1)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.ReopenLaneConversion(p0, p1)
+	r0 = c.after(r0)
+
+	return r0
+}
+
 func (w *BlockchainStore) RevalidateBlock(p0 context.Context, p1 *chainhash.Hash) (r0 error) {
 	c := w.plan.enter(p0, StoreBlockchainStore, "RevalidateBlock", true, p1)
 	if err := c.before(); err != nil {

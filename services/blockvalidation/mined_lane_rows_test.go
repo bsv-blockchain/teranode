@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -1521,7 +1522,7 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 			var checked *membershipResult
 			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked = &res }
 
-			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, nil, members)
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, nil, members, false)
 			if c.wantErr {
 				require.Error(t, err)
 			} else {
@@ -1706,6 +1707,100 @@ func merkleRootOf(hashes []chainhash.Hash) *chainhash.Hash {
 	}
 
 	return &level[0]
+}
+
+// minedWriteCountingStore counts the mined writes, SetMinedMulti calls, that reach its store.
+type minedWriteCountingStore struct {
+	utxo.Store
+	writes atomic.Int64
+}
+
+func (s *minedWriteCountingStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *minedWriteCountingStore) NetsBelowCheckpoint() bool {
+	return utxo.NetsBelowCheckpoint(s.Store)
+}
+
+func (s *minedWriteCountingStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+	s.writes.Add(1)
+
+	return s.Store.SetMinedMulti(ctx, hashes, info)
+}
+
+// At lanes the setMined worker writes no record. It stores the block's rows, built from its lane
+// bitmaps files, once the duplicate check finds none of them on its chain, then sets mined_set. A
+// repeat invalidates the block; an index that cannot judge leaves it not mined, for a retry.
+func TestMinedStepAtLanes(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		migration settings.LaneMigration
+		// noReader runs the step with no lane index; repeat gives genesis a row taking one of the
+		// block's positions, a transaction already mined on the block's chain.
+		noReader, repeat bool
+		mined, invalid   bool
+		minedWrites      bool
+		wantErr          error
+	}{
+		{name: "shadow writes records, the control", migration: settings.LaneMigrationShadow, mined: true, minedWrites: true},
+		{name: "lanes", migration: settings.LaneMigrationLanes, mined: true},
+		{name: "lanes, a transaction already mined on the chain", migration: settings.LaneMigrationLanes, repeat: true, invalid: true},
+		{name: "lanes, no lane index", migration: settings.LaneMigrationLanes, noReader: true, wantErr: errors.ErrServiceError},
+	}
+
+	for _, kind := range quickLaneStores()[:2] {
+		for _, c := range cases {
+			t.Run(kind.name+"/"+c.name, func(t *testing.T) {
+				f := newQuickLaneCommitFixtureOn(t, kind, "LANES_STEP_"+kind.name+"_"+c.name)
+				withSubtreeFiles(t, f)
+
+				want := storeWithBitmaps(t, f)
+				positions := distinctPositions(t, f)
+
+				f.bv.settings.UtxoStore.LaneMigration = c.migration
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+
+				if c.repeat {
+					laneNum, slot := lane.Unpack(positions[0])
+					rows, err := lane.BuildMapRows(laneNum, lanePositions(slot))
+					require.NoError(t, err)
+					require.NoError(t, f.client.InsertLaneMapRows(ctx, f.bv.settings.ChainCfgParams.GenesisHash, rows))
+				}
+
+				t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+				if c.noReader {
+					lanereader.Start(ctx, nil, test.CreateBaseTestSettings(t), nil)
+				} else {
+					_, stop := startLaneReaderOn(t, f.bv.settings, f.blockChainStore)
+					t.Cleanup(stop)
+				}
+
+				counting := &minedWriteCountingStore{Store: f.bv.utxoStore}
+				f.bv.utxoStore = counting
+
+				err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+				if c.wantErr != nil {
+					require.ErrorIs(t, err, c.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+
+				_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+				require.NoError(t, err)
+				require.Equal(t, c.mined, meta.MinedSet, "mined_set")
+				require.Equal(t, c.invalid, meta.Invalid, "invalid")
+				require.Equal(t, c.minedWrites, counting.writes.Load() > 0, "mined writes")
+
+				if c.mined {
+					require.Equal(t, want, storedRows(t, f))
+				} else {
+					require.Empty(t, storedRows(t, f), "no rows for a block not mined")
+				}
+			})
+		}
+	}
 }
 
 // strictGateStores counts what a strict refusal must not do: rows inserted, lane bitmaps files

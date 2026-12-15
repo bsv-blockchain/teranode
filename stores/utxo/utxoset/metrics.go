@@ -172,7 +172,7 @@ var (
 // before it still cannot. The two gauge families are left out on purpose: the first prune pass's
 // catalog read sets them.
 func init() {
-	for _, step := range []string{"bodies", "undo", "containment", "reindex", "horizon"} {
+	for _, step := range []string{"ahead", "bodies", "undo", "containment", "reindex", "horizon"} {
 		pruneStepSeconds.WithLabelValues(step)
 		pruneStepErrors.WithLabelValues(step)
 	}
