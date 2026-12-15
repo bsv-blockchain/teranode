@@ -499,6 +499,50 @@ func TestBelowCheckpointListWithoutListLanesNamesNoPositions(t *testing.T) {
 	require.Len(t, recorder.created, 2)
 }
 
+// nettingMultiStore is optionRecordingMultiStore for a store that nets lists above the checkpoint.
+// It counts ClaimableRecord, which only the netted write asks, and answers false, so every chained
+// transaction is written level by level through SpendAndCreate.
+type nettingMultiStore struct {
+	*optionRecordingMultiStore
+	NettedListWriter
+	claimableAsked int
+}
+
+func (s *nettingMultiStore) NetsAboveCheckpoint() bool { return true }
+
+func (s *nettingMultiStore) ClaimableRecord(*bt.Tx) bool {
+	s.claimableAsked++
+
+	return false
+}
+
+// A list above the checkpoint on a store that nets lists takes the netted write; a list carrying mined
+// block infos is written level by level.
+func TestListAboveCheckpointNetsWithoutMinedBlockInfos(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		opts       []CreateOption
+		wantNetted bool
+	}{
+		{name: "a list to validate", wantNetted: true},
+		{name: "a list a block mined", opts: []CreateOption{WithMinedBlockInfo(MinedBlockInfo{BlockID: 7})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := multiTx(t, 1, 1, outsideOutpoint(1))
+			child := multiTx(t, 2, 1, outOf(root, 0))
+
+			lanes := &laneRecordingMultiStore{positions: map[chainhash.Hash]uint64{}, existing: map[chainhash.Hash]bool{}, spendLane: map[chainhash.Hash]uint64{}}
+			store := &nettingMultiStore{optionRecordingMultiStore: &optionRecordingMultiStore{laneRecordingMultiStore: lanes, created: map[chainhash.Hash]*CreateOptions{}}}
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2), []*bt.Tx{root, child}, 100, tc.opts...)
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			require.Equal(t, tc.wantNetted, store.claimableAsked > 0)
+			require.NotNil(t, store.created[*child.TxIDChainHash()])
+		})
+	}
+}
+
 // optionRecordingMultiStore records the options of every create a list makes.
 type optionRecordingMultiStore struct {
 	*laneRecordingMultiStore
