@@ -51,49 +51,43 @@ func TestStandalonePartitionDropReportsOnlyRemoval(t *testing.T) {
 		})
 	}
 
-	const name = "tx_mined_w999999"
-	_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
-	require.NoError(t, err)
-	holder, err := s.pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = holder.Rollback(ctx) }()
-	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(floorLockKey1), int32(floorLockKey2))
-	require.NoError(t, err)
-	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_, err = s.dropStandalonePartition(bounded, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
-	require.Error(t, err)
-	require.NoError(t, bounded.Err(), "a busy creator must not hold up the other reclaim steps")
-	require.True(t, tableExists(t, s, ctx, name))
-	require.NoError(t, holder.Commit(ctx))
-	removed, err := s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
-	require.NoError(t, err)
-	require.True(t, removed)
-	removed, err = s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
-	require.NoError(t, err)
-	require.False(t, removed)
-}
-
-func TestMinedDropDoesNotWaitIndefinitelyForFloorRow(t *testing.T) {
-	s, ctx := newTestStore(t)
-	const name = "tx_mined_w999998"
-	_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
-	require.NoError(t, err)
-	holder, err := s.pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = holder.Rollback(ctx) }()
-	_, err = holder.Exec(ctx, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
-	require.NoError(t, err)
-	bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	_, err = s.dropStandalonePartition(bounded, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
-	require.Error(t, err)
-	require.NoError(t, bounded.Err(), "a blocked floor update must not hold the prune pass indefinitely")
-	require.True(t, tableExists(t, s, ctx, name), "the timed-out transaction must roll back its drop")
-	require.NoError(t, holder.Commit(ctx))
-	removed, err := s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
-	require.NoError(t, err)
-	require.True(t, removed)
+	for _, tc := range []struct {
+		name string
+		lock string
+	}{
+		{"advisory lock", `SELECT pg_advisory_xact_lock($1, $2)`},
+		{"floor row", `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const name = "tx_mined_w999999"
+			_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
+			require.NoError(t, err)
+			holder, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = holder.Rollback(ctx) }()
+			if tc.name == "advisory lock" {
+				_, err = holder.Exec(ctx, tc.lock, int32(floorLockKey1), int32(floorLockKey2))
+			} else {
+				_, err = holder.Exec(ctx, tc.lock)
+			}
+			require.NoError(t, err)
+			bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			started := time.Now()
+			_, err = s.dropStandalonePartition(bounded, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+			require.Error(t, err)
+			require.NoError(t, bounded.Err(), "a blocked drop must not hold up the other reclaim steps")
+			require.Less(t, time.Since(started), 4*time.Second, "the blocked drop must release the pass promptly")
+			require.True(t, tableExists(t, s, ctx, name), "the failed transaction must roll back its drop")
+			require.NoError(t, holder.Commit(ctx))
+			removed, err := s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+			require.NoError(t, err)
+			require.True(t, removed)
+			removed, err = s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+			require.NoError(t, err)
+			require.False(t, removed)
+		})
+	}
 }
 
 // TestPrunerServiceContract covers what the pruner service must satisfy for the daemon to

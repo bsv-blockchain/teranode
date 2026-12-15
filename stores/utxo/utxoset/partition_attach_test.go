@@ -591,7 +591,7 @@ func TestPrunerReclaimsWhenRangeAheadWaitsForLock(t *testing.T) {
 	_, err = svc.Prune(bounded, height, "test")
 	require.Error(t, err)
 	require.NoError(t, bounded.Err(), "the ahead step must time out before the pass")
-	require.Less(t, time.Since(started), 10*time.Second, "the blocked ahead step must release the pass promptly")
+	require.Less(t, time.Since(started), 7*time.Second, "the blocked ahead step must release the pass promptly")
 	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "reclaim must run while the lock remains held")
 }
 
@@ -612,4 +612,19 @@ func TestAheadMinedDDLDoesNotLockFloorRow(t *testing.T) {
 	require.NoError(t, err, "partition DDL must not hold the floor row against the stamp")
 	require.NoError(t, blocker.Commit(ctx))
 	require.NoError(t, awaitEnsure(t, done))
+
+	// An older pruner advances the floor without taking the new advisory lock.
+	blocker, err = s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, `LOCK TABLE tx_mined IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	done = make(chan error, 1)
+	go func() { done <- s.ensureTxMinedWindowAhead(ctx, 3002) }()
+	require.Eventually(t, func() bool { return waitingOn(s, ctx, "relation") }, 5*time.Second, 10*time.Millisecond)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined_floor SET floor = 3003, stamp_complete_floor = $1, stamp_fence = $1 WHERE id = 0`, 3003*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	require.NoError(t, blocker.Commit(ctx))
+	require.NoError(t, awaitEnsure(t, done))
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3002"), "an old pruner may advance the floor during creation")
 }

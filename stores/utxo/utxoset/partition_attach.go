@@ -240,6 +240,18 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 		return errors.NewStorageError("[utxoset] create and attach partition %s of %s", spec.child, spec.parent, err)
 	}
 
+	if spec.minedWindow != nil {
+		// Older pruners do not take the floor advisory lock. Recheck under a row lock
+		// after the DDL, so their floor advance cannot commit before this attach does.
+		var floor uint32
+		if err := tx.QueryRow(ctx, `SELECT floor FROM tx_mined_floor WHERE id = 0 FOR SHARE`).Scan(&floor); err != nil {
+			return errors.NewStorageError("[utxoset] recheck tx_mined floor", err)
+		}
+		if *spec.minedWindow < floor {
+			return nil // rollback removes the partition created above
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return errors.NewStorageError("[utxoset] commit partition attach of %s", spec.child, err)
 	}
