@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +48,7 @@ func (c *lowReputationStubP2PClient) IsPeerMalicious(_ context.Context, _ string
 
 func (c *lowReputationStubP2PClient) GetPeersForCatchup(_ context.Context) ([]*p2p.PeerInfo, error) {
 	c.peerLookups++
-	return nil, nil
+	return c.peers, nil
 }
 
 func newLowReputationCatchupServer(t *testing.T, p2pClient P2PClientI) *Server {
@@ -260,6 +261,128 @@ func TestProcessCatchupChItem_FallbackDecisionIgnoresReasonText(t *testing.T) {
 				wantCalls = 1
 			}
 			require.Equal(t, wantCalls, catchupCalls)
+		})
+	}
+}
+
+// TestProcessCatchupChItem_LowReputationFallbackKeepsGateWalkGoneData pins that a fallback to a
+// low-reputation primary keeps what the gate's walk found gone: its gone sources are not asked
+// again, a stop it recorded keeps the cycle off the cap, and a primary those verdicts skip is not run.
+func TestProcessCatchupChItem_LowReputationFallbackKeepsGateWalkGoneData(t *testing.T) {
+	initPrometheusMetrics()
+
+	const primary = "12D3KooWL1NF6fdTJ9cucEuwvuX8V8KtpJZZnUE4umdLBuK15eUZ"
+
+	alt := peer.ID("gate-walk-alt").String()
+
+	// goneErr is the production shape of a fetch that every peer answered with a 404.
+	goneErr := func(parent chainhash.Hash, sources ...string) error {
+		ext := errors.NewExternalError("all peer attempts failed to fetch subtree aa")
+		ext.SetData(blockDataGoneKey, &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), parentHash: parent, height: 417, peers: 2, sourcePeers: sources})
+
+		return errors.NewProcessingError("worker failed", errors.NewServiceError("failed to fetch subtree data", markCatchupFailureReported(ext)))
+	}
+
+	elsewhere := chainhash.HashH([]byte("not-the-tip"))
+
+	cases := []struct {
+		name string
+		// altGone and primaryErr build the alternative's gone verdict and the primary's error from the tip.
+		altGone      func(tip chainhash.Hash) error
+		primaryErr   func(tip chainhash.Hash) error
+		priorStop    bool
+		wantAsked    []string
+		wantAttempts int
+	}{
+		{
+			name:         "stop recorded, fallback fails: the gone source is not asked again and the cycle is not counted",
+			altGone:      func(tip chainhash.Hash) error { return goneErr(tip, alt) },
+			primaryErr:   func(chainhash.Hash) error { return errors.ErrBlockIncomplete },
+			wantAsked:    []string{alt, primary, "cached"},
+			wantAttempts: 0,
+		},
+		{
+			name:         "no stop recorded, fallback fails: the cached walk still skips the gone source and the cycle counts",
+			altGone:      func(chainhash.Hash) error { return goneErr(elsewhere, alt) },
+			primaryErr:   func(chainhash.Hash) error { return errors.ErrBlockIncomplete },
+			wantAsked:    []string{alt, primary, "cached"},
+			wantAttempts: 1,
+		},
+		{
+			name:         "the primary's own gone verdict keeps the gate walk's gone sources",
+			altGone:      func(chainhash.Hash) error { return goneErr(elsewhere, alt) },
+			primaryErr:   func(chainhash.Hash) error { return goneErr(elsewhere, primary) },
+			wantAsked:    []string{alt, primary, "cached"},
+			wantAttempts: 1,
+		},
+		{
+			name:         "the primary's own gone verdict does not count a cycle whose gate walk recorded a stop",
+			altGone:      func(tip chainhash.Hash) error { return goneErr(tip, alt) },
+			primaryErr:   func(chainhash.Hash) error { return goneErr(elsewhere, primary) },
+			wantAsked:    []string{alt, primary, "cached"},
+			wantAttempts: 0,
+		},
+		{
+			name:       "a primary the gate walk's verdict named is not fallen back to",
+			altGone:    func(chainhash.Hash) error { return goneErr(elsewhere, alt, primary) },
+			primaryErr: func(chainhash.Hash) error { return nil },
+			wantAsked:  []string{alt},
+		},
+		{
+			name:       "a primary the renewed stop skips is not fallen back to",
+			altGone:    func(tip chainhash.Hash) error { return goneErr(tip, alt) },
+			primaryErr: func(chainhash.Hash) error { return nil },
+			priorStop:  true,
+			wantAsked:  []string{alt},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &lowReputationStubP2PClient{unhealthyCause: p2p.PeerHealthCauseLowReputation, unhealthyReason: "low reputation score: 19.00", score: 19}
+			stub.peers = []*p2p.PeerInfo{{ID: peer.ID("gate-walk-alt"), DataHubURL: "http://alt:8000", Height: 1000, ReputationScore: 90}}
+			u := newLowReputationCatchupServer(t, stub)
+
+			tip, err := u.readTipHash(context.Background())
+			require.NoError(t, err)
+
+			if tc.priorStop {
+				// The primary's block named the gone subtree; its recheck is due, so the skip gate admits the item.
+				u.blockDataGone = &blockDataGone{parentHash: *tip, height: 417, sourcePeers: []string{primary}, recheckAt: time.Now().Add(-time.Second)}
+			}
+
+			var asked []string
+			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+				asked = append(asked, peerID)
+
+				switch peerID {
+				case alt:
+					return tc.altGone(*tip)
+				case primary:
+					return tc.primaryErr(*tip)
+				default:
+					return errors.ErrBlockIncomplete
+				}
+			}
+
+			block := lowReputationTestBlock(tc.name)
+			u.processBlockNotify.Set(*block.Hash(), true, ttlcache.DefaultTTL)
+			u.catchupAlternatives.Set(*block.Hash(), []processBlockCatchup{
+				{block: block, peerID: alt, baseURL: "http://alt:8000"},
+				{block: block, peerID: "cached", baseURL: "http://cached"},
+			}, ttlcache.DefaultTTL)
+
+			u.processCatchupChItem(context.Background(), processBlockCatchup{block: block, peerID: primary, baseURL: "http://peer.example"})
+
+			require.Equal(t, tc.wantAsked, asked)
+			require.Equal(t, 1, stub.peerLookups, "the alternative walk must not run twice in one cycle")
+			require.Nil(t, u.processBlockNotify.Get(*block.Hash()), "the cycle must clear the marker so a later announcement can retry the block")
+
+			attempts := 0
+			if item := u.blockCatchupAttempts.Get(*block.Hash()); item != nil {
+				attempts = item.Value()
+			}
+			require.Equal(t, tc.wantAttempts, attempts)
 		})
 	}
 }
