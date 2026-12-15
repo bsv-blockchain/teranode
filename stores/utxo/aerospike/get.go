@@ -679,6 +679,11 @@ func (s *Store) getTxFromBins(bins aerospike.BinMap) (tx *bt.Tx, err error) {
 // The function handles field dependencies such as:
 //   - TxInpoints requires Inputs and External fields
 //   - BlockIDs requires BlockHeights field
+//   - Creating and RollingBack require Hold, so that the record a rolled back create-first attempt
+//     leaves, which carries no transaction data, is read as its markers alone: Creating,
+//     RollingBack, Hold and the attempt token, whatever other fields were requested
+//   - Creating and RollingBack require Reversed, so that a rollback whose spends are reversed
+//     can be told apart without reading the transaction
 //   - Other abstracted field mappings
 //
 // This abstraction layer allows callers to request high-level fields without
@@ -729,6 +734,24 @@ func (s *Store) addAbstractedBins(bins []fields.FieldName) []fields.FieldName {
 		}
 	}
 
+	if slices.Contains(newBins, fields.Creating) || slices.Contains(newBins, fields.RollingBack) {
+		if !slices.Contains(newBins, fields.Hold) {
+			newBins = append(newBins, fields.Hold)
+		}
+
+		if !slices.Contains(newBins, fields.Reversed) {
+			newBins = append(newBins, fields.Reversed)
+		}
+
+		if !slices.Contains(newBins, fields.Finalizing) {
+			newBins = append(newBins, fields.Finalizing)
+		}
+
+		if !slices.Contains(newBins, fields.MarkOwed) {
+			newBins = append(newBins, fields.MarkOwed)
+		}
+	}
+
 	if slices.Contains(newBins, fields.BlockIDs) {
 		if !slices.Contains(newBins, fields.BlockHeights) {
 			newBins = append(newBins, fields.BlockHeights)
@@ -750,6 +773,17 @@ func (s *Store) addAbstractedBins(bins []fields.FieldName) []fields.FieldName {
 	}
 
 	return newBins
+}
+
+// BoundedTx is a projection marker. Request the size of the external body,
+// including the previous-output scripts omitted from SizeInBytes.
+func batchReadBinNames(expanded []fields.FieldName) []string {
+	names := fields.FieldNamesToStrings(expanded)
+	if i := slices.Index(expanded, fields.BoundedTx); i >= 0 {
+		names[i] = fields.ExtendedSize.String()
+	}
+
+	return withBodySkippedBin(names)
 }
 
 // buildBatchRecords constructs the per-item aerospike BatchRead records for a
@@ -778,7 +812,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 	}
 
 	sharedExpanded := s.addAbstractedBins(sharedBins)
-	sharedNames := withBodySkippedBin(fields.FieldNamesToStrings(sharedExpanded))
+	sharedNames := batchReadBinNames(sharedExpanded)
 
 	for idx, item := range items {
 		key, err := aerospike.NewKey(s.namespace, s.setName, item.Hash[:])
@@ -792,7 +826,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 		if len(item.Fields) > 0 {
 			// Item-specific field set: expand and convert it on its own.
 			expanded = s.addAbstractedBins(item.Fields)
-			names = withBodySkippedBin(fields.FieldNamesToStrings(expanded))
+			names = batchReadBinNames(expanded)
 		}
 
 		item.Fields = expanded
@@ -867,6 +901,15 @@ NEXT_BATCH_RECORD:
 
 		items[idx].Data = &meta.Data{}
 
+		if hold, _ := bins[fields.Hold.String()].(bool); hold {
+			items[idx].Data.Creating = true
+			items[idx].Data.RollingBack = true
+			items[idx].Data.Hold = true
+			items[idx].Data.Attempt, _ = bins[fields.Attempt.String()].([]byte)
+
+			continue NEXT_BATCH_RECORD
+		}
+
 		// If the tx is external, we need to fetch it from the external store...
 		var externalTx *bt.Tx
 
@@ -890,8 +933,15 @@ NEXT_BATCH_RECORD:
 		// fields.Tx answers a transaction with no inputs.
 		bodyless := bodyNotRetained(bins)
 
+		skipBody := false
 		if ok && external {
-			if needsFullExternalTx {
+			if slices.Contains(items[idx].Fields, fields.BoundedTx) {
+				size, _ := bins[fields.ExtendedSize.String()].(int)
+				skipBody = size <= 0 || size > fields.MaxBoundedTxBytes
+				items[idx].Data.BodyReadLimited = skipBody
+			}
+
+			if needsFullExternalTx && !skipBody {
 				externalTxFetched++
 				if externalTx, err = s.readExternalForFields(ctx, items[idx].Hash, items[idx].Fields, bins); err != nil {
 					items[idx].Err = err
@@ -1047,6 +1097,11 @@ NEXT_BATCH_RECORD:
 				items[idx].Data.SizeInBytes = uint64(sizeInBytes) // nolint:gosec
 
 			case fields.TxInpoints:
+				// The fallback below opens the same blob independently.
+				if skipBody {
+					continue
+				}
+
 				if external {
 					if bins[fields.Inputs.String()] != nil {
 						items[idx].Data.TxInpoints, err = trimmedTxInpoints(bins)
@@ -1159,6 +1214,32 @@ NEXT_BATCH_RECORD:
 					items[idx].Data.Creating = creatingBool
 				}
 
+			case fields.RollingBack:
+				rollingBackBool, ok := bins[key.String()].(bool)
+				if ok {
+					items[idx].Data.RollingBack = rollingBackBool
+				}
+
+			case fields.Attempt:
+				if attempt, ok := bins[key.String()].([]byte); ok {
+					items[idx].Data.Attempt = attempt
+				}
+
+			case fields.Reversed:
+				if reversed, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.Reversed = reversed
+				}
+
+			case fields.Finalizing:
+				if finalizing, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.Finalizing = finalizing
+				}
+
+			case fields.MarkOwed:
+				if markOwed, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.MarkOwed = markOwed
+				}
+
 			case fields.ConflictingChildren:
 				res, err := processConflictingChildren(bins)
 				if err != nil {
@@ -1216,7 +1297,7 @@ NEXT_BATCH_RECORD:
 
 	// Log external transaction fetch statistics for memory usage debugging
 	if externalTxFetched > 0 || externalTxSkipped > 0 {
-		s.logger.Infof("[BatchDecorate] Processed %d items - External txs: %d fetched, %d skipped (fields didn't require fetch)", len(items), externalTxFetched, externalTxSkipped)
+		s.logger.Infof("[BatchDecorate] Processed %d items - External txs: %d fetched, %d skipped", len(items), externalTxFetched, externalTxSkipped)
 	}
 
 	return nil
@@ -1874,6 +1955,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		// can be reconstructed with the era-aware unspendable rule keyed to their
 		// creation height, and so parent-output items can report it. The parent's
 		// inputs, version and locktime are not read: nothing on this path uses them.
+		// Hold is read so the data-less record that a rolled-back create-first attempt leaves for
+		// its txid answers as a missing parent, not as a record with no outputs bin.
+		// Hold is read so the data-less record that a rolled-back create-first attempt leaves for
+		// its txid answers as a missing parent, not as a record with no outputs bin.
 		bins := outpointBins
 		if laneShadow {
 			bins = outpointLaneBins
@@ -1931,6 +2016,15 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		}
 
 		bins := batchRecord.Record.Bins
+
+		// A hold carries no transaction. A child that spends its txid has no parent to read, which
+		// is what a missing record means to the caller, a definite not found that it can defer or
+		// park, and not a fault of this node's storage.
+		if hold, _ := bins[fields.Hold.String()].(bool); hold {
+			txErrors[previousTxHash] = errors.NewTxNotFoundError("transaction %s is held by a rolled back create-first attempt and carries no outputs", previousTxHash.String())
+
+			continue
+		}
 
 		var previousTx *bt.Tx
 
@@ -2210,6 +2304,12 @@ func creationHeightFromBlockHeights(blockHeights []uint32, genesisActivationHeig
 func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
 	// requested is the expanded set: fields.Tx and fields.TxInpoints both add fields.Inputs.
 	if slices.Contains(requested, fields.Inputs) {
+		// A funding batch must not leave all its decoded transactions in the
+		// count-limited cache after the caller releases the body slots.
+		if slices.Contains(requested, fields.BoundedTx) {
+			return s.getExternalTransaction(ctx, hash)
+		}
+
 		return s.GetTxFromExternalStore(ctx, hash)
 	}
 
@@ -2724,8 +2824,8 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
 // and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase).
 var (
-	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase}
+	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.LanePosition, fields.IsCoinbase}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The

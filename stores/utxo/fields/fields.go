@@ -10,9 +10,15 @@ package fields
 // ensuring consistency and preventing typos when accessing UTXO data.
 type FieldName string
 
+// MaxBoundedTxBytes limits one serialized funding body read for an outpoint status check.
+const MaxBoundedTxBytes = 1 << 20
+
 const (
 	// Tx represents the full serialized transaction data
 	Tx FieldName = "tx"
+	// BoundedTx qualifies Tx for funding reads. Stores may omit the body and
+	// return metadata alone when the stored payload exceeds MaxBoundedTxBytes.
+	BoundedTx FieldName = "boundedTx"
 	// TxID represents the transaction ID
 	TxID FieldName = "txID"
 	// Inputs represents the transaction inputs data
@@ -44,6 +50,29 @@ const (
 	Locked FieldName = "locked"
 	// Creating indicates the transaction is in the process of being created (multi-record 2-phase commit)
 	Creating FieldName = "creating"
+	// RollingBack marks a creating record whose create-first transition is being undone; nothing may finalize it
+	RollingBack FieldName = "rollingBack"
+	// Attempt is the random token of one create-first attempt; it is written with Creating on the master and
+	// every pagination child, and every write that ends the attempt is filtered on it
+	Attempt FieldName = "attempt"
+	// Hold marks the master of a rolled-back create-first attempt that is kept as a placeholder for its txid
+	Hold FieldName = "hold"
+	// HoldUntil is the unix time in seconds until which a hold refuses a new create of its txid
+	HoldUntil FieldName = "holdUntil"
+	// Busy marks a hold whose holder is reversing the spends of its inputs
+	Busy FieldName = "busy"
+	// Spenders maps the lease of each actor that may still be spending the inputs of a creating record
+	// to the unix time in seconds by which its spend must end
+	Spenders FieldName = "spenders"
+	// Reversed marks a rolling back record whose spends have all been reversed, so the rollback needs
+	// no transaction data to finish
+	Reversed FieldName = "reversed"
+	// Finalizing marks a creating master whose finalize has begun to clear its pagination children: every
+	// input of the attempt is spent, and no rollback may claim the record from then on
+	Finalizing FieldName = "finalizing"
+	// MarkOwed marks a creating master whose transaction is in a block of the longest chain: the mark that
+	// clears unminedSince was asked for it and waits until the record is complete. No rollback may claim it
+	MarkOwed FieldName = "markOwed"
 	// UtxoSpendableIn indicates the number of blocks after which the UTXO becomes spendable
 	UtxoSpendableIn FieldName = "utxoSpendableIn"
 	// SpendingHeight is the block height at which the UTXO was spent

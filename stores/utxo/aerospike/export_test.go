@@ -5,11 +5,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
+
+// BoundedBatchPolicy is boundedBatchPolicy, the batch policy of a netted write cut to its deadline.
+var BoundedBatchPolicy = boundedBatchPolicy
 
 // ConflictingIndexVerdict reports whether the conflicting index self-test has
 // finished and, if it has, whether it trusted the index.
@@ -34,6 +39,12 @@ func (s *Store) StopConflictingIndexSelfTest() {
 // writes, and clears it when given nil.
 func SetChildDAHBeforeWrite(f func()) {
 	childDAHBeforeWrite = f
+}
+
+// SetAfterChildAdoptionFailure installs the hook that runs after a create fails to give the surviving
+// pagination children its attempt token, and clears it when given nil.
+func SetAfterChildAdoptionFailure(f func()) {
+	afterChildAdoptionFailure = f
 }
 
 // UsesNativeOps reports whether the store engaged the native operate-path at start-up and still has it.
@@ -104,6 +115,41 @@ func (s *Store) ConflictWALFallbackScans() int64 {
 	return s.conflictWALScans.Load()
 }
 
+// FailChildAdoption makes the batch that gives surviving pagination children the attempt token
+// fail, and delegates every other batch to the real client. With batchLevel the batch call itself
+// returns the error, otherwise each record carries it. RestoreBatchOperate undoes it.
+func (s *Store) FailChildAdoption(batchLevel bool) {
+	failure := aerospike.ErrTimeout
+
+	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		if len(records) > 0 {
+			if bw, ok := records[0].(*aerospike.BatchWrite); ok && bw.Policy != nil && bw.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
+				if batchLevel {
+					return failure
+				}
+
+				for _, record := range records {
+					record.BatchRec().Err = failure
+				}
+
+				return nil
+			}
+		}
+
+		return s.client.BatchOperate(policy, records)
+	}
+}
+
+// RestoreBatchOperate removes the override that FailChildAdoption installed.
+func (s *Store) RestoreBatchOperate() {
+	s.batchOperateFn = nil
+}
+
+// SetBatcherWait sets how long a submitter waits for a batcher to deliver.
+func (s *Store) SetBatcherWait(d time.Duration) {
+	s.batcherWait = d
+}
+
 // RollbackIdempotentMatchesForTest runs the abort path's rollback for a failed
 // spend by tx whose only successful inputs were the given idempotent matches,
 // with an unwinnable sibling failure so no transient window suppresses it.
@@ -140,6 +186,25 @@ func (s *Store) ResolveSpendCompletionsForTest(ctx context.Context, tx *bt.Tx, s
 	res := s.resolveSpendCompletions(ctx, tx, items, false)
 
 	return res.spentSpends, res.succeeded
+}
+
+// SpenderState is the creating state of the record of a spender, as spenderOwnsSpend reads it.
+type SpenderState struct {
+	Absent          bool
+	Creating        bool
+	RollingBack     bool
+	Hold            bool
+	HasUnminedSince bool
+	UnminedSince    int
+	MarkOwed        bool
+}
+
+// SpenderOwnsSpend runs spenderOwnsSpend for a match recorded at recordedHeight.
+func SpenderOwnsSpend(st SpenderState, recordedHeight uint32, hasRecordedHeight bool) bool {
+	return spenderOwnsSpend(
+		creatingState{absent: st.Absent, creating: st.Creating, rollingBack: st.RollingBack, hold: st.Hold, hasUnminedSince: st.HasUnminedSince, unminedSince: st.UnminedSince, markOwed: st.MarkOwed},
+		&batchSpend{recordedHeight: recordedHeight, hasRecordedHeight: hasRecordedHeight},
+	)
 }
 
 // LeaveSharedClientOpenOnClose makes Close and CloseClient leave the process-wide client cache
@@ -198,6 +263,12 @@ func UsePrunerServiceForTest(t testing.TB) {
 	})
 }
 
+// MarkFinalizingForTest runs the write that marks the master of a paginated create-first attempt
+// finalizing, which a finalize sends before it clears the first pagination child.
+func (s *Store) MarkFinalizingForTest(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) (bool, error) {
+	return s.markFinalizing(ctx, hash, attempt, lease)
+}
+
 // ExternalParentOutputsForTest returns what the outpoint lookups read of the external parent hash
 // at creationHeight's era, as a transaction without inputs whose dropped outputs are nil.
 func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
@@ -207,6 +278,58 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 	}
 
 	return outputs.tx(), nil
+}
+
+// SetSentinelRowTimeout lowers how long the fill waits for its genesis row, and returns the restore.
+func SetSentinelRowTimeout(d time.Duration) (restore func()) {
+	was := sentinelRowTimeout
+	sentinelRowTimeout = d
+
+	return func() { sentinelRowTimeout = was }
+}
+
+// SetMaxBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
+func SetMaxBatchKeys(n int) (restore func()) {
+	old := maxBatchKeys
+	maxBatchKeys = n
+
+	return func() { maxBatchKeys = old }
+}
+
+// WrapBatchOperateForTest has every batch the store sends pass through wrap after the server
+// answered it, and returns the restore.
+func (s *Store) WrapBatchOperateForTest(wrap func(records []aerospike.BatchRecordIfc)) (restore func()) {
+	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		err := s.client.BatchOperate(policy, records)
+		wrap(records)
+
+		return err
+	}
+
+	return func() { s.batchOperateFn = nil }
+}
+
+// LaneAuditBins are the bins the conversion's scan reads of each record.
+var LaneAuditBins = laneAuditBins
+
+// FillLaneRecordForTest runs the conversion's fill on one record as rec holds it, read with
+// LaneAuditBins, and returns what the fill counted.
+func (s *Store) FillLaneRecordForTest(ctx context.Context, rec *aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
+	return s.FillLaneRecordsForTest(ctx, []*aerospike.Record{rec}, sentinelRow)
+}
+
+// FillLaneRecordsForTest runs the conversion's fill on several records with one run's state, as a
+// scan does, and returns what it counted.
+func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
+	f := &laneFill{s: s, opts: LaneFillOptions{SentinelRow: sentinelRow}, report: &LaneFillReport{Counts: map[LaneFillCount]int64{}}}
+
+	for _, rec := range recs {
+		if _, err := f.record(ctx, rec); err != nil {
+			return nil, err
+		}
+	}
+
+	return f.report.Counts, nil
 }
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.

@@ -201,6 +201,17 @@ type Server struct {
 	// to ensure chain-extending blocks are processed before fork blocks
 	blockPriorityQueue *BlockPriorityQueue
 
+	// queuedKeepSlotWeighted lets one queued block's keep run at a time; queuedKeepSlot creates it.
+	queuedKeepSlotWeighted *semaphore.Weighted
+	queuedKeepSlotOnce     sync.Once
+	// queuedKeepCheckedHeaders are the queued headers that passed checkedQueuedBlockHeight, up to
+	// queuedKeepCheckedMax.
+	queuedKeepCheckedHeaders *checkedHeaders
+	// queuedKeepWaitingChildren are queued blocks held until their parent passes its check.
+	queuedKeepWaitingChildren *waitingChildren
+	// queuedKeepBindWeighted bounds the queued blocks' subtree-list bindings running at once.
+	queuedKeepBindWeighted *semaphore.Weighted
+
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier
 
@@ -245,6 +256,11 @@ type Server struct {
 	// pinning a worker and the catchup lock. TTL window only (no touch-on-hit) so the
 	// block can be retried again later if better peers appear.
 	blockCatchupAttempts *ttlcache.Cache[chainhash.Hash, int]
+
+	// blockDataGone, when set, is a block whose subtree data every peer asked answered 404 for.
+	// Catch-up stays stopped while the tip is the block's parent, except for a periodic recheck.
+	blockDataGoneMu sync.Mutex
+	blockDataGone   *blockDataGone
 
 	// blockRetryAttempts counts worker requeues per block hash after a failure that is not
 	// a verdict (fetch error, deadline). Capped by BlockValidation.MaxRetries and cleared
@@ -1181,7 +1197,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	}
 
 	// The fetching mark is claimed before the exists check, which must come after its in-flight
-	// check (see claimFetchMark). It is dropped once the block is queued or this call returns.
+	// check (see claimFetchMark). It is dropped when this call returns, which for a newly queued block is after its keep.
 	releaseFetchMark := u.claimFetchMark(blockFound.hash)
 	defer releaseFetchMark()
 
@@ -1840,7 +1856,7 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 	// Create meta regenerator for potential meta file recovery (no peer URL for gRPC, local store only)
 	metaRegenerator := u.blockValidation.createMetaRegenerator(nil)
 	block.SetCheckpointConfirmedAncestor(u.blockValidation.checkpointConfirmedAncestor(ctx, block, false))
-	if ok, err := block.Valid(laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+	if ok, err := block.Valid(u.blockValidation.laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 		// Transient catchup-state (e.g. parent tx not yet in our store) must not be
 		// reported as a consensus failure to the caller. See issue #1031.
 		if errors.Is(err, errors.ErrBlockIncomplete) {
@@ -2597,6 +2613,9 @@ func (u *Server) finishProcessedBlock(workerID int, blockFound processBlockFound
 
 		u.clearBlockRetryAttempts(blockFound.hash)
 
+		// Queued children whose keep waited for this block run it again now it is stored.
+		u.releaseQueuedKeepChildren(context.Background(), blockFound.hash)
+
 		// The per-(hash, peerID) corrupt counter (bitcoin-sv/teranode#4692) is cleared on a
 		// genuine validation success inside processBlockFound (accountCorruptAttempt). It is NOT
 		// cleared here: a worker "success" also covers the exists / catchup / cap-exhausted
@@ -2698,8 +2717,8 @@ func newBlockRetryAttemptsCache() *ttlcache.Cache[chainhash.Hash, int] {
 
 // blockRetryDelay reports whether a block that failed with err goes back on the queue, and
 // after how long. Only failures that are not a verdict on the block are retried: a fetch
-// failure, a transient local incomplete result, and a deadline (the subtree check running
-// past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
+// failure, a transient local incomplete result, a parent the lane index could not place yet, and
+// a deadline (the subtree check running past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
 func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration, bool) {
 	var delay time.Duration
 
@@ -2718,6 +2737,10 @@ func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration
 		return 0, false
 	case errors.Is(err, context.DeadlineExceeded):
 		delay = blockDeadlineRetryDelay
+	case model.IsLaneParentUnjudged(err):
+		// At lanes, a parent the lane index could not place yet: the block is not stored, so the
+		// queue is what tries it again.
+		delay = blockFetchRetryDelay
 	case errors.IsTransientBlockIncomplete(err):
 		delay = blockFetchRetryDelay
 	case isTransportFailure(err):
@@ -2937,6 +2960,9 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	// catchup gets a local-panic error back (issue 4993).
 	attemptRecorded := false
 
+	// A recheck admitted for this item covers only this item's verdicts.
+	defer u.endRecheckAdmission()
+
 	// acquireCatchupLock is the only writer of catchupAttempts and the only place that resets
 	// blocksValidated, and this goroutine runs each catchup. If the counter did not change, no
 	// catchup in this cycle took the lock, and blocksValidated still holds an earlier cycle's count.
@@ -2983,6 +3009,32 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		return
 	}
 
+	// Every peer asked answered 404 for the data of the block after our tip. A new announcement is a
+	// new target hash, so the per-hash cap above never holds here; this stop is keyed on the tip and
+	// skips only the peers whose own block named the gone subtree.
+	if u.skipCatchupWhileDataGone(ctx, c.block.Hash(), c.peerID) {
+		// Another peer may have announced the same block while this item was queued; its
+		// announcement is in the cached alternatives.
+		walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, nil)
+		if walk.localPanic {
+			attemptRecorded = true
+			u.endCatchupCycleOnLocalPanic(c.block.Hash())
+
+			return
+		}
+
+		// A walk in which a cached source failed some other way, and none succeeded, counts toward
+		// the cap, so the walk cannot rerun on every announcement while the stop holds.
+		if walk.failed && !walk.goneStop && !walk.succeeded {
+			attemptRecorded = true
+			u.countFailedCatchupCycle(c.block.Hash())
+		}
+
+		u.processBlockNotify.Delete(*c.block.Hash())
+		u.catchupAlternatives.Delete(*c.block.Hash())
+		return
+	}
+
 	// Local-policy decline cooldown, keyed per (hash, peerID) (bitcoin-sv/teranode#4692). THIS PEER
 	// has spent its decline budget for this hash; the hash itself is not in cooldown, because the
 	// size that produced those declines is peer-declared — see excessiveBlockSizeDeclined for why
@@ -2992,15 +3044,15 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	if u.policyDeclineAttemptsExhausted(c.block.Hash(), c.peerID) {
 		u.logger.Warnf("[catchup] Block %s from peer %s in cooldown after exhausting local-policy declines (cap %d); trying alternative peers", c.block.Hash().String(), c.peerID, u.settings.BlockValidation.MaxCorruptAttemptsPerBlock)
 
-		succeeded, localPanic := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
-		if localPanic {
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
 
 			return
 		}
 
-		if !succeeded {
+		if !walk.succeeded {
 			blockHash := c.block.Hash()
 			u.logger.Warnf("[catchup] All alternative peers failed for block %s, clearing processing marker for retry", blockHash.String())
 			u.processBlockNotify.Delete(*blockHash)
@@ -3018,15 +3070,15 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		u.logger.Warnf("[catchup][%s] peer %s (%s) refused as catchup source (%s), trying alternative peers", c.block.Hash().String(), c.peerID, c.baseURL, reason)
 
 		// Try alternative peers from P2P service instead of just skipping
-		succeeded, localPanic := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
-		if localPanic {
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
 
 			return
 		}
 
-		if !succeeded {
+		if !walk.succeeded {
 			blockHash := c.block.Hash()
 			u.logger.Warnf("[catchup] All alternative peers failed for block %s, clearing processing marker for retry", blockHash.String())
 			u.processBlockNotify.Delete(*blockHash)
@@ -3049,6 +3101,34 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			u.logCatchupFSMRefusal(c.block.Hash().String(), err)
 			u.processBlockNotify.Delete(*c.block.Hash())
 			u.catchupAlternatives.Delete(*c.block.Hash())
+			return
+		}
+
+		// Every peer asked answered 404 for a block's subtree data. Record the stop, which skips
+		// this peer, whose block named the subtree, and add no charge or rotation here. The fetch
+		// charged a lone peer's 404. The other cached alternatives are tried before the cycle ends.
+		// Must run before the ErrExternal branch, which this error also matches.
+		if gone := blockDataGoneFrom(err); gone != nil {
+			attemptRecorded = true
+			stopped := u.stopCatchupForGoneData(ctx, gone)
+
+			walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, gone.sourcePeers)
+			if walk.localPanic {
+				u.endCatchupCycleOnLocalPanic(c.block.Hash())
+
+				return
+			}
+
+			// With no stop recorded (the tip is not the gone block's parent, as on a heavier fork)
+			// nothing else limits the retries, so the cycle counts toward the cap like any
+			// all-peers-failed cycle.
+			if !walk.succeeded && !stopped && !walk.goneStop {
+				u.countFailedCatchupCycle(c.block.Hash())
+			}
+
+			u.processBlockNotify.Delete(*c.block.Hash())
+			u.catchupAlternatives.Delete(*c.block.Hash())
+
 			return
 		}
 
@@ -3220,8 +3300,8 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		blockHash := c.block.Hash()
 
 		// First, try intelligent peer selection from P2P service
-		succeeded, localPanic := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
-		if succeeded {
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		if walk.succeeded {
 			// Recovered via an alternative peer — reset the attempt counter.
 			u.clearCatchupAttempts(blockHash)
 			return
@@ -3229,7 +3309,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 
 		// A goroutine panicked in this node. Every cached alternative would hit the same bug,
 		// so end the cycle here, as the primary path does for that error.
-		if localPanic {
+		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(blockHash)
 
@@ -3237,64 +3317,25 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// If P2P service peers didn't work, fall back to cached alternatives
-		catchupSucceeded := false
-		alternatives := u.catchupAlternatives.Get(*blockHash)
-		if alternatives != nil && alternatives.Value() != nil {
-			altList := alternatives.Value()
-			u.logger.Infof("[catchup] Trying %d cached alternative sources for block %s", len(altList), blockHash.String())
+		cached := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID, walk.goneSources)
+		if cached.localPanic {
+			attemptRecorded = true
+			u.endCatchupCycleOnLocalPanic(blockHash)
 
-			// Try each alternative
-			for _, alt := range altList {
-				// Skip the same peer that just failed
-				if alt.peerID == c.peerID {
-					continue
-				}
-
-				// Check if peer is truly malicious (serving invalid blocks)
-				// Don't filter by isPeerBad - low reputation peers might still work for catchup
-				if u.isPeerMalicious(ctx, alt.peerID) {
-					u.logger.Warnf("[catchup] Skipping alternative peer %s - marked as malicious", alt.peerID)
-					continue
-				}
-
-				u.logger.Infof("[catchup] Trying cached alternative peer %s for block %s", alt.peerID, blockHash.String())
-
-				// Try catchup with alternative peer
-				if altErr := u.catchupFunc(ctx, alt.block, alt.peerID, alt.baseURL); altErr == nil {
-					u.logger.Infof("[catchup] Successfully processed block %s from alternative peer %s", blockHash.String(), alt.peerID)
-					// Clear processing marker, alternatives, and the attempt counter.
-					u.processBlockNotify.Delete(*blockHash)
-					u.catchupAlternatives.Delete(*blockHash)
-					u.clearCatchupAttempts(blockHash)
-					catchupSucceeded = true
-					break
-				} else if isLocalPanic(altErr) {
-					// A goroutine panicked in this node, a bug that is the same for
-					// every peer. Try no further alternative and charge none. The block below
-					// then counts the attempt unless the cycle made progress and clears the
-					// markers, as the primary path does for this error.
-					u.logger.Warnf("[catchup] Alternative peer %s: a goroutine panicked in this node validating block %s; trying no further alternatives: %v", alt.peerID, blockHash.String(), altErr)
-
-					break
-				} else {
-					u.logger.Warnf("[catchup] Alternative peer %s also failed for block %s: %v", alt.peerID, blockHash.String(), altErr)
-					u.reportCatchupFailureForError(ctx, alt.peerID, altErr)
-				}
-			}
-		} else {
-			u.logger.Infof("[catchup] No cached alternative sources available for block %s", blockHash.String())
+			return
 		}
 
-		if !catchupSucceeded {
+		if !cached.succeeded {
 			// #1057: every peer source (P2P-selected and cached alternatives) failed
 			// this cycle. Count it toward the per-block cap (unless it made progress)
 			// so an incomplete block no peer can complete (e.g. ErrBlockIncomplete from
 			// a seeded peer) cannot re-enter catchup forever; re-enqueue is gated by
-			// catchupAttemptsExhausted once the cap is reached.
-			attemptRecorded = true
-			attempts := u.recordCatchupAttemptUnlessProgress(blockHash)
-			if u.settings.BlockValidation.CatchupMaxAttemptsPerBlock > 0 && attempts >= u.settings.BlockValidation.CatchupMaxAttemptsPerBlock {
-				u.logger.Warnf("[catchup] Block %s exhausted catchup attempts (%d/%d); entering cooldown before any further retry", blockHash.String(), attempts, u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
+			// catchupAttemptsExhausted once the cap is reached. A cycle that recorded a
+			// gone-data stop is not counted: the stop limits the retries, and a count here
+			// could refuse a later announcement of this block by a peer the stop does not skip.
+			if !walk.goneStop && !cached.goneStop {
+				attemptRecorded = true
+				u.countFailedCatchupCycle(blockHash)
 			}
 
 			// Clear processing marker and alternatives to allow retries
@@ -3305,6 +3346,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		// Success - clear alternatives for this block; reset the attempt counter so a
 		// later unrelated catchup for this hash starts fresh.
 		u.clearCatchupAttempts(c.block.Hash())
+		u.clearBlockDataGoneIfTipMoved(ctx)
 		u.catchupAlternatives.Delete(*c.block.Hash())
 		// Clear the processing marker
 		u.processBlockNotify.Delete(*c.block.Hash())
@@ -3322,6 +3364,15 @@ func (u *Server) endCatchupCycleOnLocalPanic(blockHash *chainhash.Hash) {
 	u.logger.Warnf("[catchup] A goroutine panicked in this node validating block %s during an alternative peer's catchup (attempt %d/%d); ending this cycle and clearing markers to allow retry", blockHash.String(), attempts, u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
 	u.processBlockNotify.Delete(*blockHash)
 	u.catchupAlternatives.Delete(*blockHash)
+}
+
+// countFailedCatchupCycle counts a failed catchup cycle toward the per-block cap unless it made
+// progress, and logs when that exhausts the block's attempts.
+func (u *Server) countFailedCatchupCycle(blockHash *chainhash.Hash) {
+	attempts := u.recordCatchupAttemptUnlessProgress(blockHash)
+	if u.settings.BlockValidation.CatchupMaxAttemptsPerBlock > 0 && attempts >= u.settings.BlockValidation.CatchupMaxAttemptsPerBlock {
+		u.logger.Warnf("[catchup] Block %s exhausted catchup attempts (%d/%d); entering cooldown before any further retry", blockHash.String(), attempts, u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
+	}
 }
 
 // recordCatchupAttemptUnlessProgress records a failed catchup cycle toward the
@@ -3729,7 +3780,8 @@ const (
 	recoveredPanicPathKafka      = "kafka"
 	recoveredPanicPathBlockFound = "block_found"
 
-	// The paths below count panics in errgroup goroutines, recovered by recoverChildPanic.
+	// The paths below count panics in errgroup goroutines, recovered by recoverChildPanic. A queued
+	// block's subtree keep counts its goroutines' panics under recoveredPanicPathBlockFound.
 	recoveredPanicPathCatchupFetch    = "catchup_fetch"    // catchup's fetch and validate pipeline
 	recoveredPanicPathBlockValidation = "block_validation" // fan-outs inside one block's validation
 	recoveredPanicPathService         = "service"          // service start and startup sweeps
@@ -3928,10 +3980,15 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 		}
 	}
 
-	// Add to priority queue
-	u.blockPriorityQueue.Add(blockFound, priority, block.Height)
+	// Add to priority queue. Another announcer's copy of a queued block only adds a source and
+	// starts no second keep.
+	added := u.blockPriorityQueue.Add(blockFound, priority, block.Height)
 
 	u.logger.Infof("[queueFetchedBlock] Added block %s with priority %d at height %d", blockFound.hash.String(), priority, block.Height)
+
+	if added {
+		u.keepQueuedBlockSubtrees(ctx, block)
+	}
 
 	// A waiting caller is not answered here: its reply is on the queued item, and the worker
 	// answers it once the block is settled (answerQueuedBlock).

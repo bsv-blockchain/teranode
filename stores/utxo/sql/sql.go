@@ -441,6 +441,20 @@ func (s *Store) Close(ctx context.Context) error {
 // outpoint-only fast path (SkipExtendedInputs on Create, SkipUTXOHashCheck on Spend).
 func (s *Store) SupportsOutpointOnlySpend() bool { return true }
 
+// SupportsCreateFirst returns false: the SQL store ignores CreateOptions.Creating,
+// so SpendAndCreate keeps spend-first order.
+func (s *Store) SupportsCreateFirst() bool { return false }
+
+// FinalizeTransaction is a no-op: the SQL store has no tentative-create state.
+func (s *Store) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return nil
+}
+
+// QueryStaleCreatingTxs returns nothing: the SQL store has no tentative-create state.
+func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
+
 // Health checks the database connection and returns status information.
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	details := fmt.Sprintf("SQL Engine is %s", s.engine)
@@ -2198,8 +2212,8 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 		// Outpoint-scope inputs carry no unlocking script, sequence number or
 		// previous output. Attached to Data.Tx they would make a transaction that
 		// meta.Data.TxIsSerializable accepts but whose bytes are wrong, so only
-		// inputs read in full are attached. TxInpoints was derived above.
-		if inputsScope != inputsQueryFull {
+		// inputs with all wire fields are attached. TxInpoints was derived above.
+		if !inputsScope.hasWireFields() {
 			tx.Inputs = nil
 		}
 
@@ -2233,9 +2247,9 @@ func needsBlockIDsQuery(bins []fields.FieldName) bool {
 //
 // The outpoint columns (previous_transaction_hash, previous_tx_idx) are all
 // fields.TxInpoints consumes: subtree.NewTxInpointsFromInputs reads the parent
-// hash and vout of each input and nothing else. The remaining four columns exist
-// so fields.Tx and fields.Inputs can rebuild a whole transaction, and they carry
-// the unlocking script, which is the bulk of an input by size.
+// hash and vout of each input and nothing else. Unlocking scripts and sequence
+// numbers complete the wire transaction. Previous scripts and amounts are extra
+// data for the extended format, outside the transaction's SizeInBytes.
 type inputsQueryScope int
 
 const (
@@ -2243,9 +2257,15 @@ const (
 	inputsQueryNone inputsQueryScope = iota
 	// inputsQueryOutpoints means only the parent hash and vout are needed.
 	inputsQueryOutpoints
+	// inputsQueryWire omits the parent output data, which can dwarf the body.
+	inputsQueryWire
 	// inputsQueryFull means every column is needed to rebuild the transaction.
 	inputsQueryFull
 )
+
+func (scope inputsQueryScope) hasWireFields() bool {
+	return scope == inputsQueryWire || scope == inputsQueryFull
+}
 
 // inputsScopeFor reports which inputs columns a field set actually needs. Both
 // read paths call it so the grouping is stated once rather than copied.
@@ -2254,7 +2274,11 @@ const (
 // outputs table (see the fields.Utxos block in Get) and never reads tx.Inputs,
 // so pulling the inputs rows for it was pure waste.
 func inputsScopeFor(bins []fields.FieldName) inputsQueryScope {
-	if contains(bins, fields.Tx) || contains(bins, fields.Inputs) {
+	tx := contains(bins, fields.Tx)
+	if tx && contains(bins, fields.BoundedTx) {
+		return inputsQueryWire
+	}
+	if tx || contains(bins, fields.Inputs) {
 		return inputsQueryFull
 	}
 
@@ -2265,16 +2289,23 @@ func inputsScopeFor(bins []fields.FieldName) inputsQueryScope {
 	return inputsQueryNone
 }
 
-// inputsQuerySQL builds the inputs SELECT for a scope. The ORDER BY is load
-// bearing in both scopes: TxInpoints ordering has to match the transaction's
-// input order.
-func inputsQuerySQL(scope inputsQueryScope, whereClause string) string {
-	cols := "previous_transaction_hash,previous_tx_idx"
-	if scope == inputsQueryFull {
-		cols += ",previous_tx_satoshis,previous_tx_script,unlocking_script,sequence_number"
-	}
+func (scope inputsQueryScope) columns() string {
+	const outpoint = "previous_transaction_hash,previous_tx_idx"
+	const wire = ",unlocking_script,sequence_number"
 
-	return "SELECT " + cols + " FROM inputs WHERE " + whereClause + " ORDER BY idx"
+	switch scope {
+	case inputsQueryFull:
+		return outpoint + ",previous_tx_satoshis,previous_tx_script" + wire
+	case inputsQueryWire:
+		return outpoint + wire
+	default:
+		return outpoint
+	}
+}
+
+// TxInpoints ordering has to match the transaction's input order.
+func inputsQuerySQL(scope inputsQueryScope, whereClause string) string {
+	return "SELECT " + scope.columns() + " FROM inputs WHERE " + whereClause + " ORDER BY idx"
 }
 
 // inputScanRow holds the Scan destinations for one row of the inputs table. A
@@ -2303,7 +2334,10 @@ func (r *inputScanRow) scanTargets(scope inputsQueryScope, leading ...interface{
 	targets = append(targets, &r.prevTxHash, &r.prevTxIdx)
 
 	if scope == inputsQueryFull {
-		targets = append(targets, &r.prevSatoshis, &r.prevScript, &r.unlocking, &r.sequence)
+		targets = append(targets, &r.prevSatoshis, &r.prevScript)
+	}
+	if scope.hasWireFields() {
+		targets = append(targets, &r.unlocking, &r.sequence)
 	}
 
 	return targets
@@ -2318,6 +2352,8 @@ func (r *inputScanRow) toInput(scope inputsQueryScope) (*bt.Input, error) {
 	if scope == inputsQueryFull {
 		input.PreviousTxSatoshis = r.prevSatoshis
 		input.PreviousTxScript = r.prevScript
+	}
+	if scope.hasWireFields() {
 		input.UnlockingScript = r.unlocking
 		input.SequenceNumber = r.sequence
 	}
@@ -4834,6 +4870,36 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.Delete(ctx, hash)
 }
 
+// EndCreateFirstRollback is DeleteComplete here. The SQL store has no tentative state, so
+// BeginCreateFirstRollback never marks a record and nothing calls this for one.
+func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return s.DeleteComplete(ctx, hash)
+}
+
+// TakeRollbackHold reports false and writes nothing. The SQL store has no tentative state, so
+// no record is rolling back and no hold exists.
+func (s *Store) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
+// ReleaseRollbackHold does nothing. The SQL store has no tentative state, so no hold is taken.
+func (s *Store) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+
+// ClearCreateFirstHold reports false and writes nothing. The SQL store has no tentative state,
+// so it never leaves a hold.
+func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	return false, nil
+}
+
+// BeginCreateFirstRollback reports false and writes nothing. The SQL store has no
+// tentative-create state (SupportsCreateFirst is false), so every record is final and there
+// is nothing to roll back.
+func (s *Store) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
 func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
 	if len(hashes) == 0 {
 		return make(map[chainhash.Hash][]uint32), nil
@@ -5512,8 +5578,8 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 		// callers distinguish "no transaction" by that nil.
 		//
 		// This matches getUnbatched: Data.Tx is attached for fields.Tx and
-		// fields.Outputs only, and carries inputs only when they were read in
-		// full. fields.TxInpoints used to attach a Tx here too, built from
+		// fields.Outputs only, and carries inputs only when all wire fields
+		// were read. fields.TxInpoints used to attach a Tx here too, built from
 		// outpoint-scope inputs with no unlocking script, sequence number or
 		// previous output. meta.Data.TxIsSerializable accepts that shape, and
 		// whether a caller got it depended on utxostore_getBatcherSize.
@@ -5523,7 +5589,7 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 				Version:  row.version,
 				LockTime: row.lockTime,
 			}
-			if inputsScope == inputsQueryFull && row.data.Tx != nil {
+			if inputsScope.hasWireFields() && row.data.Tx != nil {
 				tx.Inputs = row.data.Tx.Inputs
 			}
 			if needOutputs && row.data.Tx != nil {
@@ -5571,12 +5637,7 @@ func (s *Store) batchDecorateInputs(ctx context.Context, ids []int, idToTx map[i
 	// transaction_id leads the projection so a batch can be split back out per
 	// transaction; the rest of the column list is the scope's, so an outpoint-only
 	// caller does not pay for the unlocking script of every input in the batch.
-	cols := "transaction_id, previous_transaction_hash, previous_tx_idx"
-	if scope == inputsQueryFull {
-		cols += ", previous_tx_satoshis, previous_tx_script, unlocking_script, sequence_number"
-	}
-
-	q := `SELECT ` + cols + ` FROM inputs WHERE transaction_id IN ` + inClause + ` ORDER BY transaction_id, idx`
+	q := `SELECT transaction_id, ` + scope.columns() + ` FROM inputs WHERE transaction_id IN ` + inClause + ` ORDER BY transaction_id, idx`
 
 	rows, err := s.db.QueryContext(ctx, q, idArgs...)
 	if err != nil {
@@ -8020,4 +8081,19 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 	}
 
 	return utxo.SpendsForTx(txMeta.Tx)
+}
+
+// TakeSpendLease reports false and writes nothing. The SQL store has no tentative state, so no spend needs a lease.
+func (s *Store) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+// ReleaseSpendLease does nothing. The SQL store has no tentative state, so no spend needs a lease.
+func (s *Store) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	return nil
+}
+
+// SpendLeasesLive reports false. The SQL store has no tentative state, so no spend needs a lease.
+func (s *Store) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
 }

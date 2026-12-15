@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/tracing"
@@ -25,8 +26,8 @@ import (
 
 const (
 	// utxoStatusMaxRecords is the hard per-request cap for POST /api/v1/utxos/status.
-	// Per record the worst case is one output-status read, one funding-record read
-	// (the full transaction body), one spender block-reference read (block IDs and
+	// Per record the worst case is one output-status read, a funding size probe
+	// and one bounded body read, one spender block-reference read (block IDs and
 	// heights only, no transaction body) and one main-chain check per block the
 	// transaction sits in (a remote call when the main-chain cache does not cover the
 	// height). Funding and spender records are memoised per transaction, and each
@@ -35,16 +36,9 @@ const (
 	// asset_maxBatchRecords still applies when it is lower.
 	utxoStatusMaxRecords = 1024
 
-	// utxoStatusBodyReads bounds how many funding-record reads (each loads a full
-	// transaction body, possibly from an external blob) this route runs at once
-	// across the whole process, over all requests. Each read also takes a
-	// GetTransactionMeta permit (asset_concurrency_get_transaction_meta), shared
-	// with the other routes that read transaction records. Only the requested
-	// outputs' value, script hash and UTXO hash are kept after each read. A store
-	// that batches reads in a time window (Aerospike's get batcher, 10 ms by
-	// default) answers about this many per window, so a lower bound costs latency
-	// on large batches: 1024 distinct funding transactions take up to
-	// 1024/utxoStatusBodyReads windows.
+	// Funding and spender metadata share these process-wide slots. Each
+	// funding read admits at most fields.MaxBoundedTxBytes of wire data.
+	// Keep the slot until the requested outputs have been summarized.
 	utxoStatusBodyReads  = 32
 	utxoStatusSpendReads = 128
 
@@ -72,6 +66,7 @@ const (
 	utxoReasonReassign = "reassigned"
 	utxoReasonScript   = "script_rules_unknown"
 	utxoReasonChanged  = "changed_during_read"
+	utxoReasonBody     = "funding_body_unavailable"
 )
 
 // utxoStatusBodySem bounds the funding-record reads of every
@@ -170,8 +165,10 @@ type UTXOStatusResponse struct {
 // from a UTXO snapshot holds only the outputs that were unspent then, with a
 // hole at each spent one, and Aerospike answers OK for a hole; a hole is
 // reported as unknown (output_not_found), and no value or script hash is taken
-// from a body that is not the complete requested transaction. An output the
-// store has no entry for while it still holds the transaction's record (with or
+// from a body that is not the complete requested transaction. A skipped
+// funding body (zero or excessive size) cannot support an unspent answer
+// (funding_body_unavailable). A known spender can still be returned.
+// An output the store has no entry for while it still holds the transaction's record (with or
 // without a body) is unknown (output_not_found); not_found_may_be_pruned is kept
 // for a transaction whose record the store does not hold. An output the store
 // holds whose funding record cannot be read is unknown (store_unavailable), and
@@ -445,6 +442,9 @@ type utxoStatusFundingRecord struct {
 	// meta holds IsCoinbase, BlockIDs, BlockHeights, UnminedSince, Conflicting
 	// and Locked. Its Tx is always nil.
 	meta *meta.Data
+	// A skipped body may hide a hole in a seeded record or an output
+	// that cannot be spent, even when the store reports OK.
+	bodySkipped bool
 	// hasBody is true when the store returned the complete requested
 	// transaction, so its output count is the real one.
 	hasBody bool
@@ -637,6 +637,7 @@ func (l *utxoStatusLookup) summarise(hash *chainhash.Hash, data *meta.Data, vout
 	}
 
 	if data.Tx == nil {
+		rec.bodySkipped = data.BodyReadLimited || data.SizeInBytes == 0 || data.SizeInBytes > fields.MaxBoundedTxBytes
 		return rec
 	}
 
@@ -992,6 +993,10 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 		return unknown(utxoReasonLocked)
 	default:
 		return unknown(utxoReasonOther)
+	}
+
+	if rec.Status == utxoStatusUnspent && fr.bodySkipped {
+		return unknown(utxoReasonBody)
 	}
 
 	// Aerospike's GetSpend ignores coinbase maturity, so derive it here as well.

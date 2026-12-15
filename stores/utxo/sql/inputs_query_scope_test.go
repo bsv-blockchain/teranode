@@ -38,6 +38,8 @@ func TestInputsScopeFor(t *testing.T) {
 		{"utxos only", []fields.FieldName{fields.Utxos}, inputsQueryNone},
 		// The two that genuinely rebuild a transaction.
 		{"tx", []fields.FieldName{fields.Tx}, inputsQueryFull},
+		{"bounded tx", []fields.FieldName{fields.Tx, fields.BoundedTx}, inputsQueryWire},
+		{"marker alone", []fields.FieldName{fields.BoundedTx}, inputsQueryNone},
 		{"inputs", []fields.FieldName{fields.Inputs}, inputsQueryFull},
 		// A wide request wins over a narrow one in the same set.
 		{"tx and tx inpoints", []fields.FieldName{fields.TxInpoints, fields.Tx}, inputsQueryFull},
@@ -83,6 +85,12 @@ func TestInputsQuerySQLOmitsBodyColumnsForOutpointScope(t *testing.T) {
 	// Ordering is load bearing: TxInpoints ordering has to match input order.
 	require.Contains(t, outpoints, "ORDER BY idx")
 
+	wire := inputsQuerySQL(inputsQueryWire, "transaction_id = $1")
+	require.NotContains(t, wire, "previous_tx_script")
+	require.NotContains(t, wire, "previous_tx_satoshis")
+	require.Contains(t, wire, "unlocking_script")
+	require.Contains(t, wire, "sequence_number")
+
 	full := inputsQuerySQL(inputsQueryFull, "transaction_id = $1")
 	for _, col := range bodyOnlyInputColumns {
 		require.Contains(t, full, col, "full scope must still select %s", col)
@@ -99,6 +107,7 @@ func TestInputScanRowTargetsMatchColumnCount(t *testing.T) {
 		cols  int
 	}{
 		{inputsQueryOutpoints, 2},
+		{inputsQueryWire, 4},
 		{inputsQueryFull, 6},
 	} {
 		var row inputScanRow
@@ -189,6 +198,24 @@ func TestInputScanRowReuseKeepsEveryInput(t *testing.T) {
 		require.NoError(t, store.BatchDecorate(ctx, items, fields.Tx))
 		require.NoError(t, items[0].Err)
 		check(t, items[0].Data.Tx)
+	})
+
+	t.Run("bounded tx", func(t *testing.T) {
+		bins := []fields.FieldName{fields.Tx, fields.BoundedTx}
+		data, err := store.getUnbatched(ctx, hash, bins)
+		require.NoError(t, err)
+		items := []*utxo.UnresolvedMetaData{{Hash: *hash}}
+		require.NoError(t, store.BatchDecorate(ctx, items, bins...))
+		require.NoError(t, items[0].Err)
+		for _, got := range []*bt.Tx{data.Tx, items[0].Data.Tx} {
+			require.NotNil(t, got)
+			require.Equal(t, tx.Bytes(), got.Bytes())
+			require.Equal(t, hash, got.TxIDChainHash())
+			for _, input := range got.Inputs {
+				require.Nil(t, input.PreviousTxScript)
+				require.Zero(t, input.PreviousTxSatoshis)
+			}
+		}
 	})
 
 	t.Run("outpoint scope", func(t *testing.T) {

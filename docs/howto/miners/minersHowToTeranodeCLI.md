@@ -435,7 +435,8 @@ teranode-cli trim-external-txs [options]
 Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
 store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
 highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
-affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+affects new creates only, and not a create that runs create-first (`utxostore_useCreateFirstOrder`),
+which keeps `.tx`; this command is the backfill for both. A transaction with more than 1,024 inputs
 keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
 `--help` lists the records it skips.
 
@@ -487,8 +488,12 @@ Records the historical lane conversion complete, which makes lane input strict a
 `utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
 store synced at shadow, where every record already holds its lane position: it runs the
 `audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
-block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
-that fails part way continues from what it recorded when run again.
+block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
+record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
+`--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
+still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
+from what it recorded when run again.
 
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so

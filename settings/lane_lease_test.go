@@ -30,13 +30,22 @@ func TestCheckLaneLeaseRefusesANonPositiveGrantDuration(t *testing.T) {
 	require.NoError(t, s.CheckLaneLease())
 }
 
-func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
+// There is no rows stage: a node goes from shadow straight to lanes, so rows is refused at start.
+func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 	require.NoError(t, CheckLaneMigration(LaneMigrationOff))
 	require.NoError(t, CheckLaneMigration(LaneMigrationShadow))
+	require.NoError(t, CheckLaneMigration(LaneMigrationLanes))
 
-	for _, m := range []LaneMigration{LaneMigrationRows, LaneMigrationLanes, "on", ""} {
+	for _, m := range []LaneMigration{LaneMigrationRows, "on", ""} {
 		require.Error(t, CheckLaneMigration(m), "%q", m)
 	}
+
+	// Only lanes stops the mined write; an unknown value keeps it.
+	for _, m := range []LaneMigration{LaneMigrationOff, LaneMigrationShadow, LaneMigrationRows, "on", ""} {
+		require.False(t, m.StopsMinedWrites(), "%q", m)
+	}
+
+	require.True(t, LaneMigrationLanes.StopsMinedWrites())
 
 	require.False(t, LaneMigrationOff.Stamps())
 	require.True(t, LaneMigrationShadow.Stamps())
@@ -47,6 +56,25 @@ func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
 	// writes nothing for a typo.
 	require.False(t, LaneMigration("on").Stamps())
 	require.False(t, LaneMigration("").Stamps())
+}
+
+// The netted list write is refused only at lanes, where nothing tells the creating sweep that a
+// tentative record belongs to a block.
+func TestCheckNettedListWrite(t *testing.T) {
+	for _, tc := range []struct {
+		step    LaneMigration
+		netted  bool
+		refused bool
+	}{
+		{LaneMigrationOff, true, false},
+		{LaneMigrationShadow, true, false},
+		{LaneMigrationRows, true, false},
+		{LaneMigrationLanes, true, true},
+		{LaneMigrationLanes, false, false},
+	} {
+		u := UtxoStoreSettings{LaneMigration: tc.step, NettedListWrite: tc.netted}
+		require.Equal(t, tc.refused, u.CheckNettedListWrite() != nil, "%s netted %t", tc.step, tc.netted)
+	}
 }
 
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a

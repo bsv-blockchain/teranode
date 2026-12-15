@@ -99,6 +99,10 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 		return nil, err
 	}
 
+	if err := tSettings.UtxoStore.CheckNettedListWrite(); err != nil {
+		return nil, err
+	}
+
 	var port int
 
 	var err error
@@ -110,6 +114,18 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	// lanes runs on Aerospike only, the one store this build's lanes checks are built and tested
+	// on, so any other store is refused before it opens.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && storeURL.Scheme != "aerospike" {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes runs on the Aerospike UTXO store only, not %q", storeURL.Scheme)
+	}
+
+	// The pruner's creating sweep takes a creating record as one of a block's transactions only from its
+	// block IDs or its longest-chain mark, and lanes writes no block ID above the checkpoint.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && tSettings.UtxoStore.UseCreateFirstOrder {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes cannot run with utxostore_useCreateFirstOrder on: the pruner's creating sweep cannot yet see the block of a transaction mined at lanes")
 	}
 
 	dbInit, ok := availableDatabases[storeURL.Scheme]
@@ -138,6 +154,10 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 				return nil, errors.NewConfigurationError("utxostore_laneMigration=%s requires a UTXO store that can write lane positions", tSettings.UtxoStore.LaneMigration)
 			}
 			taker.SetLanePositionSource(unconfiguredLaneSource{})
+		}
+
+		if tSettings.UtxoStore.UseCreateFirstOrder && !utxoStore.SupportsCreateFirst() {
+			logger.Warnf("[UTXOStore] utxostore_useCreateFirstOrder is enabled but the %s store does not support create-first ordering, the setting is ignored and spend-first ordering is used", storeURL.Scheme)
 		}
 
 		if storeURL.Query().Get("logging") == "true" {

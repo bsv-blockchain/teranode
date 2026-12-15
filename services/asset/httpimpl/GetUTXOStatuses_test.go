@@ -477,6 +477,9 @@ func TestGetUTXOStatuses(t *testing.T) {
 		mockRepo.AssertNotCalled(t, "GetTxFundingRecord", &spenderID)
 	})
 
+	wrappedMiss := errors.NewStorageError("external record unavailable", errors.ErrNotFound)
+	require.ErrorIs(t, wrappedMiss, errors.ErrNotFound)
+
 	// mined is true only when placed, false only when known unmined, and absent otherwise.
 	for _, tc := range []struct {
 		name       string
@@ -485,24 +488,32 @@ func TestGetUTXOStatuses(t *testing.T) {
 		checkErr   error
 		wantMined  *bool
 		wantHeight uint32
+		wantWarns  int32
 	}{
 		{name: "an unmined spender is mined=false", refs: &meta.Data{UnminedSince: 150}, wantMined: new(bool)},
 		{name: "a spender only in a block off the main chain is mined=false", refs: &meta.Data{BlockIDs: []uint32{ch.forkID}, BlockHeights: []uint32{statusForkHeight}}, wantMined: new(bool)},
 		{name: "a spender whose block ID is not the block at that height has no mined field", refs: &meta.Data{BlockIDs: []uint32{ch.ids[30]}, BlockHeights: []uint32{70}}},
 		{name: "a spender whose main-chain check fails has no mined field", refs: &meta.Data{BlockIDs: []uint32{ch.ids[70]}, BlockHeights: []uint32{70}}, checkErr: errors.NewServiceUnavailableError("down")},
 		{name: "a spender whose record is not held has no mined field", refsErr: errors.NewTxNotFoundError("gone")},
-		{name: "a spender whose record cannot be read has no mined field", refsErr: errors.NewStorageError("backend down")},
+		{name: "a spender whose record cannot be read has no mined field", refsErr: errors.NewStorageError("backend down"), wantWarns: 1},
+		{name: "a storage error wrapping a spender miss is logged", refsErr: wrappedMiss, wantWarns: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			httpServer, mockRepo, ec, rec, cc := statusHTTP(t, ch, statusBody(statusOutpoint{fundID, 0}))
+			logger := &countingLogger{Logger: httpServer.logger}
+			httpServer.logger = logger
 
 			bestBlockMocks(mockRepo, statusChainTip)
 			mockRepo.On("GetUtxo", mock.Anything).Return(&utxo.SpendResponse{
 				Status:       int(utxo.Status_SPENT),
 				SpendingData: spendpkg.NewSpendingData(&spenderID, 1),
 			}, nil)
-			mockRepo.On("GetTxFundingRecord", &fundID).Return(&meta.Data{Tx: tx, UnminedSince: 150}, nil)
-			mockRepo.On("GetTxBlockRefs", &spenderID).Return(tc.refs, tc.refsErr)
+			mockRepo.On("GetTxFundingRecord", &fundID).Return(ch.minedAt(tx, 50), nil)
+
+			var permits int
+			mockRepo.On("GetTxBlockRefs", &spenderID).Run(func(mock.Arguments) {
+				permits = len(utxoStatusBodySem)
+			}).Return(tc.refs, tc.refsErr).Once()
 
 			cc.checkErr = tc.checkErr
 
@@ -510,8 +521,14 @@ func TestGetUTXOStatuses(t *testing.T) {
 
 			require.Equal(t, utxoStatusSpent, r.Status)
 			require.NotNil(t, r.Spender)
+			require.Equal(t, spenderID.String(), r.Spender.TxID)
+			require.Equal(t, 1, r.Spender.Vin)
 			require.Equal(t, tc.wantMined, r.Spender.Mined)
 			require.Equal(t, tc.wantHeight, r.Spender.BlockHeight)
+			require.Equal(t, tc.wantWarns, logger.warns.Load())
+			require.Equal(t, 1, permits)
+			require.Empty(t, utxoStatusBodySem)
+			mockRepo.AssertExpectations(t)
 		})
 	}
 
@@ -1075,6 +1092,47 @@ func TestGetUTXOStatuses(t *testing.T) {
 		require.Equal(t, utxoReasonNoOutput, r.Reason)
 	})
 
+	for _, tc := range []struct {
+		name    string
+		size    uint64
+		limited bool
+		status  string
+		reason  string
+	}{
+		{"no recorded size", 0, false, utxoStatusUnknown, "funding_body_unavailable"},
+		{"above the read limit", 1<<20 + 1, false, utxoStatusUnknown, "funding_body_unavailable"},
+		{"at the read limit", 1 << 20, false, utxoStatusUnspent, ""},
+		{"oversized extended payload", 100, true, utxoStatusUnknown, "funding_body_unavailable"},
+		{"ordinary size", 100, false, utxoStatusUnspent, ""},
+		{"confirmed spend without a recorded size", 0, false, utxoStatusSpent, ""},
+	} {
+		t.Run("funding body absent: "+tc.name, func(t *testing.T) {
+			httpServer, mockRepo, ec, rec := mockStatusHTTP(t, statusBody(statusOutpoint{fundID, 0}))
+			bestBlockMocks(mockRepo, statusChainTip)
+			funding := &meta.Data{SizeInBytes: tc.size, BodyReadLimited: tc.limited, UnminedSince: 150}
+			spend := &utxo.SpendResponse{Status: int(utxo.Status_OK)}
+			var wantSpender *UTXOStatusSpender
+			if tc.status == utxoStatusSpent {
+				funding = ch.minedAt(nil, 50)
+				spend.Status = int(utxo.Status_SPENT)
+				spend.SpendingData = spendpkg.NewSpendingData(&spenderID, 3)
+				mockRepo.On("GetBlockchainClient").Return(ch.client)
+				mockRepo.On("GetTxBlockRefs", &spenderID).Return(ch.minedAt(nil, 70), nil).Once()
+				wantSpender = &UTXOStatusSpender{TxID: spenderID.String(), Vin: 3, Mined: new(true), BlockHeight: 70}
+			}
+			mockRepo.On("GetTxFundingRecord", &fundID).Return(funding, nil).Once()
+			mockRepo.On("GetUtxo", &utxo.Spend{TxID: &fundID, Vout: 0}).Return(spend, nil).Once()
+
+			r := callStatus(t, httpServer, ec, rec).Results[0]
+			require.Equal(t, tc.status, r.Status)
+			require.Equal(t, tc.reason, r.Reason)
+			require.Nil(t, r.Satoshis)
+			require.Empty(t, r.LockingScriptSha256)
+			require.Equal(t, wantSpender, r.Spender)
+			mockRepo.AssertExpectations(t)
+		})
+	}
+
 	t.Run("output not found and meta store error is store_unavailable", func(t *testing.T) {
 		httpServer, mockRepo, ec, rec, _ := statusHTTP(t, ch, statusBody(statusOutpoint{fundID, 0}))
 
@@ -1212,18 +1270,29 @@ func TestGetUTXOStatuses(t *testing.T) {
 		require.Nil(t, r.Spender)
 	})
 
-	t.Run("pruned: store ErrNotFound on the output is also unknown", func(t *testing.T) {
-		httpServer, mockRepo, ec, rec, _ := statusHTTP(t, ch, statusBody(statusOutpoint{fundID, 0}))
+	for _, tc := range []struct {
+		name       string
+		outputErr  error
+		fundingErr error
+		reason     string
+	}{
+		{"both records pruned", errors.ErrTxNotFound, errors.ErrTxNotFound, utxoReasonPruned},
+		{"both records absent", errors.ErrNotFound, errors.ErrNotFound, utxoReasonPruned},
+		{"storage error wrapping a missing output", wrappedMiss, errors.ErrNotFound, utxoReasonStore},
+		{"storage error wrapping a missing funding record", errors.ErrNotFound, wrappedMiss, utxoReasonStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpServer, mockRepo, ec, rec := mockStatusHTTP(t, statusBody(statusOutpoint{fundID, 0}))
+			bestBlockMocks(mockRepo, statusChainTip)
+			mockRepo.On("GetUtxo", mock.Anything).Return(nil, tc.outputErr).Once()
+			mockRepo.On("GetTxFundingRecord", &fundID).Return(nil, tc.fundingErr).Once()
 
-		bestBlockMocks(mockRepo, statusChainTip)
-		mockRepo.On("GetUtxo", mock.Anything).Return(nil, errors.NewTxNotFoundError("pruned"))
-		mockRepo.On("GetTxFundingRecord", mock.Anything, mock.Anything).Return(nil, errors.NewTxNotFoundError("pruned"))
-
-		r := callStatus(t, httpServer, ec, rec).Results[0]
-
-		require.Equal(t, utxoStatusUnknown, r.Status)
-		require.Equal(t, utxoReasonPruned, r.Reason)
-	})
+			r := callStatus(t, httpServer, ec, rec).Results[0]
+			require.Equal(t, utxoStatusUnknown, r.Status)
+			require.Equal(t, tc.reason, r.Reason)
+			mockRepo.AssertExpectations(t)
+		})
+	}
 
 	t.Run("output index beyond the transaction is unknown", func(t *testing.T) {
 		httpServer, mockRepo, ec, rec, _ := statusHTTP(t, ch, statusBody(statusOutpoint{fundID, 5}))
@@ -1484,6 +1553,29 @@ func TestGetUTXOStatusesFundingReads(t *testing.T) {
 		require.True(t, fr.outputs[0].storablePost, "and spendable after it")
 		require.False(t, fr.outputs[1].storablePre)
 		require.False(t, fr.outputs[1].storablePost, "OP_FALSE OP_RETURN is unspendable in every era")
+	})
+
+	t.Run("a spender waiting for a funding slot respects cancellation", func(t *testing.T) {
+		httpServer, mockRepo, _, _ := mockStatusHTTP(t, statusBody())
+		lookup := newUTXOStatusLookup(httpServer, statusChainTip, nil)
+		spender := statusHash(2)
+		require.Empty(t, utxoStatusBodySem)
+		for range cap(utxoStatusBodySem) {
+			utxoStatusBodySem <- struct{}{}
+		}
+		defer func() {
+			for range len(utxoStatusBodySem) {
+				<-utxoStatusBodySem
+			}
+		}()
+
+		wait, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		refs, err := lookup.blockRefs(wait, &spender)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, refs)
+		require.Len(t, utxoStatusBodySem, cap(utxoStatusBodySem))
+		mockRepo.AssertNotCalled(t, "GetTxBlockRefs", mock.Anything)
 	})
 
 	t.Run("at most utxoStatusBodyReads funding reads run at once across concurrent requests", func(t *testing.T) {

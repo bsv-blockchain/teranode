@@ -351,6 +351,24 @@ func TestIndexTakenBefore(t *testing.T) {
 	c.add(4, 3, 4, rowsOf(t, 4, 101, 102))
 	c.tip(4) // block 1 folded: 1 to 100 below the floor
 
+	// Judged before they are stored, block 5's rows count the same against its parent's chain.
+	parent, ok := c.idx.Snapshot().ViewFrom(blockHash(4))
+	require.True(t, ok)
+
+	byRow, byFloor, judged, err := parent.TakenByRows(rowsOf(t, 4, 50, 102, 103))
+	require.NoError(t, err)
+	require.True(t, judged)
+	require.Equal(t, uint64(1), byRow, "102, block 4's")
+	require.Equal(t, uint64(1), byFloor, "50, below the floor")
+
+	byRow, byFloor, judged, err = parent.TakenByRows(rowsOf(t, 4, 103, 104))
+	require.NoError(t, err)
+	require.True(t, judged)
+	require.Zero(t, byRow+byFloor, "positions no ancestor took")
+
+	_, _, _, err = parent.TakenByRows([]MapRow{{Lane: 4, First: 9, Last: 3}})
+	require.Error(t, err, "a row that is not a range")
+
 	// Block 5 takes 50 (below the floor), 102 (block 4's) and 103 (new).
 	c.add(5, 4, 5, rowsOf(t, 4, 50, 102, 103))
 	c.tip(5)
@@ -359,6 +377,10 @@ func TestIndexTakenBefore(t *testing.T) {
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byRow, "102, block 4's")
 	require.Equal(t, uint64(1), byFloor, "50, below the floor")
+
+	// The chain ending at block 4 does not hold block 5's rows.
+	byRow, byFloor, _, _ = parent.TakenByRows(rowsOf(t, 4, 103))
+	require.Zero(t, byRow+byFloor)
 
 	byRow, byFloor, hasRows, _ = c.main().TakenBefore(4)
 	require.True(t, hasRows)
@@ -936,6 +958,32 @@ func TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows(t *testing.T) {
 	require.True(t, s.BeforeStart(Pack(8, 50)), "a lane the index holds nothing of")
 
 	require.Equal(t, 1, s.MainBlocksWithoutRows())
+
+	// The same per chain: block 3 is on the main chain and under fork block 40.
+	fork, ok := s.ViewFrom(blockHash(40))
+	require.True(t, ok)
+	require.Equal(t, 1, s.Main().BlocksWithoutRows())
+	require.Equal(t, 1, fork.BlocksWithoutRows())
+
+	// A taker off a chain: main block 5 is off the fork, fork block 40 is off the main chain.
+	id, ok, judged := fork.OffChainTaker(Pack(7, 54))
+	require.True(t, judged)
+	require.True(t, ok)
+	require.Equal(t, uint32(5), id)
+
+	id, ok, _ = s.Main().OffChainTaker(Pack(7, 90))
+	require.True(t, ok)
+	require.Equal(t, uint32(40), id)
+
+	_, ok, judged = fork.OffChainTaker(Pack(7, 90))
+	require.True(t, judged)
+	require.False(t, ok, "the fork's own row is on its chain")
+
+	_, ok, _ = fork.OffChainTaker(Pack(7, 52))
+	require.False(t, ok, "block 2 is on both chains")
+
+	_, ok, _ = s.Main().OffChainTaker(Pack(7, 93))
+	require.False(t, ok, "no row takes it")
 }
 
 // TestIndexBeforeStartAfterAFold: once rows fold, the floor's first folded row bounds what the index
