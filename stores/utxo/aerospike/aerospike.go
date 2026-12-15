@@ -210,6 +210,11 @@ type Store struct {
 	// counted; a spend carries its position either way.
 	laneSlotWrites atomic.Bool
 
+	// lanesDAHProven is whether the server set a delete height on a fully spent unmined record when
+	// the spend carried lanesDAH, which the same start-up probe checks at
+	// utxostore_laneMigration lanes. It only decides what the probe logs.
+	lanesDAHProven atomic.Bool
+
 	// laneParentReplies is whether the server reports the spent record's own lane position in a
 	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
 	// counted (countLaneParentPositions).
@@ -676,7 +681,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 	// With lane positions on, check that the server records a spender's lane position in the
 	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
-	// positions off it does not run.
+	// positions off it does not run. At lanes it also logs whether the server honours lanesDAH.
 	if s.laneShadow() {
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
 	}
@@ -1808,7 +1813,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.PreserveUntil.String(), nil)))
 
 		if blockHeightRetention > 0 {
-			ops = append(ops, s.buildDeleteAtHeightOps(currentHeight, blockHeightRetention, false)...)
+			ops = append(ops, s.buildDeleteAtHeightOps(currentHeight, blockHeightRetention, false, s.lanesDAH())...)
 			ops = append(ops, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		}
 

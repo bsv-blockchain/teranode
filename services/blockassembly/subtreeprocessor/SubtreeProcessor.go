@@ -9589,13 +9589,18 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 
 	createOpts := []utxostore.CreateOption{
 		utxostore.WithCreateOnly(),
-		utxostore.WithMinedBlockInfo(
+		utxostore.WithCaller(utxostore.CallerBlockAssembly),
+	}
+
+	// At utxostore_laneMigration lanes the mined write stops, at create too: the coinbase's
+	// position in the coinbase lane, which its block's rows list, says where it was mined.
+	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		createOpts = append(createOpts, utxostore.WithMinedBlockInfo(
 			utxostore.MinedBlockInfo{
 				BlockID:     block.ID,
 				BlockHeight: blockHeight,
 				SubtreeIdx:  0, // Coinbase is always the first transaction in the first subtree
-			}),
-		utxostore.WithCaller(utxostore.CallerBlockAssembly),
+			}))
 	}
 
 	createOpts = stp.withCoinbaseLanePosition(createOpts, block.ID)
@@ -10768,7 +10773,10 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
 	// the pool to runnable parallelism. Under a cgroup CPU quota (the normal
 	// container/k8s deployment) NumCPU() reports host cores and would
 	// oversubscribe. Matches map.go and the errgroup limit at line ~2292.
-	inserter := newBucketInserter(transactionMap, workers)
+	inserter := newBucketInserter(ctx, transactionMap, workers)
+
+	// the group's context ends with g.Wait: the caller's is the one that says the build was cancelled
+	callerCtx := ctx
 
 	g, ctx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(stp.logger, g, concurrentSubtreeReads)
@@ -10865,10 +10873,15 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
 		return nil, nil, errors.NewProcessingError("error putting hashes into transaction map", insertErr)
 	}
 
+	// a cancelled build, a fork's that a reorg waits for, ends before the freeze, which takes seconds on a large set
+	if err = callerCtx.Err(); err != nil {
+		return nil, nil, errors.NewProcessingError("transaction map build cancelled", err)
+	}
+
 	// The set is fully built and has no further writers: freeze it, which lays
 	// the hashes out sorted for the ~hundreds of millions of Exists probes in
 	// processRemainderTxHashes and dequeueDuringBlockMovement.
-	if err = transactionMap.Freeze(workers); err != nil {
+	if err = transactionMap.FreezeContext(callerCtx, workers); err != nil {
 		return nil, nil, errors.NewProcessingError("error freezing transaction map", err)
 	}
 

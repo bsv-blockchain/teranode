@@ -2752,7 +2752,14 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// unchunked SetMinedMulti call would overrun the aerospike client connection pool.
 	// OnLongestChain: quick validation runs only on the checkpointed chain, and the block is stored
 	// mined, so no setMined run clears the unmined mark full validation's records carry.
-	for subtreeIdx, hashes := range existingTxHashes {
+	// At lanes the stamp, a second write to records that already exist, stops with the mined write:
+	// the block's lane rows say where it mined them.
+	stamped := existingTxHashes
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		stamped = nil
+	}
+
+	for subtreeIdx, hashes := range stamped {
 		minedBlockInfo := utxo.MinedBlockInfo{
 			BlockID:        block.ID,
 			BlockHeight:    block.Height,

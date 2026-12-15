@@ -92,7 +92,7 @@ func (s *Store) ReAssignUTXO(ctx context.Context, old *utxo.Spend, newUtxo *utxo
 
 	var reassigned, present int64
 
-	if err := s.pool.QueryRow(ctx, reassignSQL, leaf, ukey, old.TxID[:], newUtxo.UTXOHash[:], FlagFrozen,
+	if err := s.pool.QueryRow(ctx, inline(reassignSQL, lit{1, int64(leaf)}), ukey, old.TxID[:], newUtxo.UTXOHash[:], FlagFrozen,
 		int32(spendableFrom)). //nolint:gosec // block heights are far below 2^31
 		Scan(&reassigned, &present); err != nil {
 		return errors.NewStorageError("[utxoset][ReAssignUTXO] %s:%d", old.TxID, old.Vout, err)

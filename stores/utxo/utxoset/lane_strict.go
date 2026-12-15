@@ -138,15 +138,15 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 // retried list may be writing it, uncommitted and so not yet visible.
 var storedParentLanesSQL = `SELECT k.n
   FROM unnest($1::smallint[], $2::bytea[]) WITH ORDINALITY AS k(leaf, txid, n)
- WHERE (EXISTS (SELECT 1 FROM tx_ident x WHERE x.leaf = k.leaf AND x.txid = k.txid)
-        OR EXISTS (SELECT 1 FROM tx_mined x WHERE x.txid = k.txid)
-        OR EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid))
+ WHERE (EXISTS (SELECT 1 FROM tx_ident x WHERE x.leaf = k.leaf AND x.txid = k.txid OFFSET 0)
+        OR EXISTS (SELECT 1 FROM tx_mined x WHERE x.txid = k.txid OFFSET 0)
+        OR EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid OFFSET 0))
    AND NOT EXISTS (SELECT 1 FROM tx_ident x WHERE x.leaf = k.leaf AND x.txid = k.txid
-                      AND (x.lane_position & ` + laneMask + `) <> 0)
+                      AND (x.lane_position & ` + laneMask + `) <> 0 OFFSET 0)
    AND NOT EXISTS (SELECT 1 FROM tx_mined x WHERE x.txid = k.txid
-                      AND (x.lane_position & ` + laneMask + `) <> 0)
+                      AND (x.lane_position & ` + laneMask + `) <> 0 OFFSET 0)
    AND NOT EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid
-                      AND (x.lane_position & ` + laneMask + `) <> 0)
+                      AND (x.lane_position & ` + laneMask + `) <> 0 OFFSET 0)
  ORDER BY k.n
  LIMIT 1`
 

@@ -78,7 +78,7 @@ func (s *Store) readStuckFlagVersions(ctx context.Context, hash chainhash.Hash, 
 		anyLocked bool
 	)
 
-	if err := s.pool.QueryRow(ctx, stuckFlagVersionsSQL, leaf, hash[:], floor, lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
+	if err := s.pool.QueryRow(ctx, inline(stuckFlagVersionsSQL, lit{1, int64(leaf)}, lit{3, int64(floor)}), hash[:], lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
 		return nil, false, errors.NewStorageError("[utxoset][StuckFlags][%s] reading the row versions", hash.String(), err)
 	}
 
@@ -196,9 +196,9 @@ func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, fl
 	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
 
 	batch := &pgx.Batch{}
-	batch.Queue(stuckFlagLockIdentSQL, leaf, hash[:])
-	batch.Queue(stuckFlagLockMinedSQL, hash[:], floor)
-	batch.Queue(stuckFlagLockUtxoSQL, leaf, lo, hi, hash[:])
+	batch.Queue(inline(stuckFlagLockIdentSQL, lit{1, int64(leaf)}), hash[:])
+	batch.Queue(inline(stuckFlagLockMinedSQL, lit{2, int64(floor)}), hash[:])
+	batch.Queue(inline(stuckFlagLockUtxoSQL, lit{1, int64(leaf)}), lo, hi, hash[:])
 
 	results := dbTx.SendBatch(ctx, batch)
 
