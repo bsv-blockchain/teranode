@@ -1787,7 +1787,7 @@ func TestQueryCreatingTxsInRangeEdges(t *testing.T) {
 	t.Cleanup(deferFn)
 	cleanDB(t, client)
 
-	parent := conflictingIndexParent(t, ctx, store, 8301, 4)
+	parent := conflictingIndexParent(t, ctx, store, 8301, 5)
 
 	created := map[uint32]chainhash.Hash{}
 
@@ -1802,6 +1802,11 @@ func TestQueryCreatingTxsInRangeEdges(t *testing.T) {
 
 	final := conflictingIndexTx(t, parent, []uint32{3}, 1)
 	_, err := store.Create(ctx, final, 11)
+	require.NoError(t, err)
+
+	// A creating record stored at height 0 has unminedSince 0, which means "no unmined height".
+	zero := conflictingIndexTx(t, parent, []uint32{4}, 1)
+	_, err = store.Create(ctx, zero, 0, utxo.WithCreating(true))
 	require.NoError(t, err)
 
 	query := func(from, before uint32) []utxo.CreatingTx {
@@ -1824,7 +1829,7 @@ func TestQueryCreatingTxsInRangeEdges(t *testing.T) {
 
 	require.Equal(t, at(11), query(11, 12), "the top is exclusive and the final record at 11 is filtered out")
 	require.Equal(t, at(10, 11, 12), query(10, 13))
-	require.Equal(t, at(10), query(0, 11), "from 0 reads from 1")
+	require.Equal(t, at(10), query(0, 11), "from 0 reads from 1, so the record at unminedSince 0 is not returned")
 	require.Equal(t, at(12), query(12, 13), "the bottom is inclusive")
 	require.Empty(t, query(12, 12))
 	require.Empty(t, query(13, 12))
