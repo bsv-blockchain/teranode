@@ -280,8 +280,9 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	b.skippedForkMarkRan = true
 
 	defer func() {
-		// A hash this run deferred and could not record keeps the run pending, so a restart runs it
-		// again and defers the hash again.
+		// A hash this run deferred and could not record keeps the run pending, so a restart reads the
+		// readable fork blocks again and defers it again. One only the held repair found in the pool
+		// is not found again by a restart, whose pool is empty: it waits for a later write.
 		if err == nil {
 			err = b.saveLaneRecheck(ctx)
 		}
