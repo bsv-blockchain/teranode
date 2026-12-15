@@ -2909,7 +2909,8 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 }
 
 // JudgeTaken answers only what the index can tell: a position below what it holds, a view whose
-// older blocks it does not hold, or a negative lookup while a block of the view has no rows, is not judged.
+// older blocks it does not hold or whose floors do not hold, or a negative lookup while a block of
+// the view has no rows, is not judged.
 func TestJudgeTaken(t *testing.T) {
 	const (
 		onMain = iota
@@ -2918,10 +2919,29 @@ func TestJudgeTaken(t *testing.T) {
 		forkWithoutRows
 		forkBesidePendingMain
 		idSet
+		belowAnchor
+		noView
 	)
 
 	view := func(t *testing.T, chain int) (*lane.IndexSnapshot, *lane.ChainView) {
 		t.Helper()
+
+		if chain == belowAnchor {
+			// Blocks 100 to 105 each take their own height in lane 1; 100 to 103 fold into the floors.
+			idx := lane.NewIndex(2)
+			for h := uint32(100); h <= 105; h++ {
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: benchBlockHash(h), Parent: benchBlockHash(h - 1), TxCount: 1}, takes(t, 1, uint64(h))))
+				require.NoError(t, idx.SetTip(benchBlockHash(h)))
+			}
+
+			snap := idx.Snapshot()
+			require.Equal(t, uint32(103), snap.AnchorHeight())
+
+			v, ok := snap.ViewFrom(benchBlockHash(101))
+			require.True(t, ok)
+
+			return snap, v
+		}
 
 		idx := lane.NewIndex(lane.DefaultSettleDepth)
 		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 100, Height: 100, Hash: benchBlockHash(100), Parent: benchBlockHash(99), TxCount: 1}, takes(t, 1, 5, 6)))
@@ -2949,6 +2969,10 @@ func TestJudgeTaken(t *testing.T) {
 		require.NoError(t, idx.SetTip(tip))
 
 		snap := idx.Snapshot()
+		if chain == noView {
+			return snap, nil
+		}
+
 		if chain == idSet {
 			return snap, snap.ViewOfIDs(map[uint32]bool{100: true})
 		}
@@ -2974,6 +2998,8 @@ func TestJudgeTaken(t *testing.T) {
 		{"a fork block of the view has no rows yet", forkWithoutRows, false, lane.Pack(1, 9), false, false},
 		{"a main-chain block above the fork's join has no rows yet", forkBesidePendingMain, false, lane.Pack(1, 9), false, true},
 		{"a view given as a set of block IDs", idSet, false, lane.Pack(1, 9), false, false},
+		{"a view that ends below the anchor, where the floors do not hold", belowAnchor, false, lane.Pack(1, 101), false, false},
+		{"no view of the chain", noView, false, lane.Pack(1, 5), false, false},
 		{"an invalid position", onMain, false, 0, false, false},
 		{"no snapshot", onMain, true, lane.Pack(1, 5), false, false},
 	} {
