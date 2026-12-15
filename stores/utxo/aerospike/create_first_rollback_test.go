@@ -16,6 +16,7 @@ import (
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -1210,4 +1211,91 @@ func TestDeleteComplete_RefusedWhileASpendLeaseIsLive(t *testing.T) {
 	require.NoError(t, store.ReleaseSpendLease(ctx, hash, md.Attempt, lease))
 	require.NoError(t, store.DeleteComplete(ctx, hash))
 	require.ErrorIs(t, store.GetMeta(ctx, hash, got), errors.ErrTxNotFound)
+}
+
+// A child that spends an output of a parent still creating must not end final while that parent can
+// still be rolled back: the rollback turns the parent into a hold, and the child's spend of it would
+// then be recorded nowhere.
+func TestChildIsNotFinalBeforeItsTentativeParent(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+
+	grand := tests.ParentTx
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	// P spends grand:0, and W, another transaction, spends grand:0 first.
+	parent := spendableChildTx(t, grand, 0)
+	other := spendableChildTx(t, grand, 0)
+	other.Version = 9
+
+	_, err = store.Spend(ctx, other, 101)
+	require.NoError(t, err)
+
+	// C spends P:0 and grand:1.
+	child := spendableChildTx(t, parent, 0)
+	require.NoError(t, child.From(grand.TxIDChainHash().String(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
+
+	parentMeta, err := store.Create(ctx, parent, 101, utxo.WithCreating(true))
+	require.NoError(t, err)
+
+	childMeta, err := store.Create(ctx, child, 101, utxo.WithCreating(true))
+	require.NoError(t, err)
+
+	// A list writes C's spend of P:0 into P while P is creating, and C spends grand:1 itself.
+	writeChildSpend(t, client, store, parent, 0, child, 0, 101)
+
+	_, err = store.SpendInputs(ctx, child, 101, 0, []bool{false, true}, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	// The list stopped before it finalized either record, and let go of their leases.
+	require.NoError(t, store.ReleaseSpendLease(ctx, parent.TxIDChainHash(), parentMeta.Attempt, parentMeta.Attempt))
+	require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), childMeta.Attempt, childMeta.Attempt))
+
+	// A healer reaches C before P.
+	_, _, childErr := utxo.RollForwardCreating(ctx, logger, store, child, childMeta.Attempt, 102)
+
+	existing := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), existing))
+
+	settled, err := utxo.SettleTentativeInTheWay(ctx, logger, store, parent, existing, 102)
+	require.NoError(t, err)
+	require.True(t, settled)
+
+	gotParent := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), gotParent))
+	require.True(t, gotParent.Hold, "P cannot be completed, so it is rolled back to a hold")
+
+	gotChild := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), gotChild))
+	require.True(t, gotChild.Creating, "C must still be creating when P is rolled back, not final (roll-forward of C answered %v)", childErr)
+}
+
+// writeChildSpend records, in parent's record, output vout spent by input vin of child at
+// blockHeight, as the Lua spend writes it, with the raw client: a parent still creating refuses the
+// store's own spend.
+func writeChildSpend(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, parent *bt.Tx, vout uint32, child *bt.Tx, vin int, blockHeight uint32) {
+	t.Helper()
+
+	hash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[vout], vout)
+	require.NoError(t, err)
+
+	entry := append(append([]byte{}, hash[:]...), spend.NewSpendingData(child.TxIDChainHash(), vin).Bytes()...)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	policy := util.GetAerospikeWritePolicy(test.CreateBaseTestSettings(t), 0)
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+
+	_, aErr := client.Operate(policy, key,
+		aerospike.ListSetOp(fields.Utxos.String(), int(vout), aerospike.NewBytesValue(entry)),
+		aerospike.AddOp(aerospike.NewBin(fields.SpentUtxos.String(), 1)),
+	)
+	require.Nil(t, aErr)
 }
