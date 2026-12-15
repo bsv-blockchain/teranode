@@ -34,6 +34,7 @@ type windowStore struct {
 	maxBatch   int
 	// rangeErrs is popped once per range read; a nil entry or an empty list reads.
 	rangeErrs []error
+	batchErr  error
 }
 
 func newWindowStore(t *testing.T) *windowStore {
@@ -102,7 +103,7 @@ func (w *windowStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedM
 		item.Data = &snapshot
 	}
 
-	return nil
+	return w.batchErr
 }
 
 func newWindowServer(t *testing.T, store utxo.Store) *Server {
@@ -390,6 +391,20 @@ func TestCreatingWindowReadsListedRecordsInBatches(t *testing.T) {
 	require.Len(t, taken, 1_500)
 	require.Equal(t, 1_500, w.batchReads)
 	require.Equal(t, creatingListReadBatch, w.maxBatch)
+
+	// A failed batch can carry partial results; none may retire a listed record.
+	a, b := w.file(97, 1_501), w.file(97, 1_502)
+	s.creatingWin.list = map[chainhash.Hash]uint64{a: 0, b: 1}
+	delete(w.getResp, a)
+	w.getResp[b].Creating = false
+	w.batchErr = errors.NewStorageError("batch failed")
+	taken = s.readListed(t.Context(), 110, []turnOf{{hash: a}, {hash: b}})
+	require.ElementsMatch(t, []chainhash.Hash{a, b}, taken)
+	require.Contains(t, s.creatingWin.list, a)
+	require.Contains(t, s.creatingWin.list, b)
+	w.batchErr = nil
+	require.Empty(t, s.readListed(t.Context(), 111, []turnOf{{hash: a}, {hash: b}}))
+	require.Empty(t, s.creatingWin.list)
 }
 
 // A record the window finds while the list is full is still tried, and the next window starts no
@@ -579,6 +594,16 @@ func TestCreatingBandSlice(t *testing.T) {
 		s.readCreatingBand(t.Context(), 0, tc.below)
 		require.Equal(t, [][2]uint32{tc.want}, w.ranges, "below %d", tc.below)
 	}
+
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.creatingWin.bandStart, s.creatingWin.bandNext, s.creatingWin.bandEnd, s.creatingWin.bandFloorRead = 1_000, 1_000, 1_144, true
+	w.rangeErrs = []error{errors.NewStorageError("band failed")}
+	s.readCreatingBand(t.Context(), 0, 1_144)
+	require.Equal(t, uint32(1_000), s.creatingWin.bandNext)
+	s.readCreatingBand(t.Context(), 0, 1_144)
+	require.Equal(t, [][2]uint32{{1_000, 1_001}, {1_000, 1_001}}, w.ranges)
+	require.Equal(t, uint32(1_001), s.creatingWin.bandNext)
 }
 
 // A reorg moves the window's lower edge back to the height the chains forked at. If the pass after the
@@ -587,10 +612,12 @@ func TestCreatingWindowReachesBackToAFork(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		failedReads      int
+		failHeight       uint32
 		after, afterNext [2]uint32
 	}{
 		{name: "found at once", after: [2]uint32{10, 20}, afterNext: [2]uint32{17, 21}},
 		{name: "found after a failed read", failedReads: 1, after: [2]uint32{15, 20}, afterNext: [2]uint32{10, 21}},
+		{name: "current header read fails", failedReads: 1, failHeight: 22, after: [2]uint32{15, 20}, afterNext: [2]uint32{10, 21}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chain := newFloorChain(t, 20)
@@ -607,6 +634,9 @@ func TestCreatingWindowReachesBackToAFork(t *testing.T) {
 			extendFork(t, chain, 10, 23)
 
 			client.fail["GetBlockHeadersByHeight"] = tc.failedReads
+			if tc.failHeight != 0 {
+				client.failHeight = tc.failHeight
+			}
 
 			window, _ = pass(t, s, w, 22)
 			require.Equal(t, tc.after, window)
