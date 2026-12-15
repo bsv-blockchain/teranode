@@ -162,6 +162,8 @@ type laneWindowLoad struct {
 	// repairsUnminedSince: a record the rows call mined that still has unmined_since set goes to the
 	// reload's repair. Not at lanes, where the mined write stops and unmined_since is left set.
 	repairsUnminedSince bool
+	// capActs is reloadCap.acts: the cap skips and locks what is over it, and does not only count it.
+	capActs bool
 
 	batches chan []*utxo.UnminedTransaction
 	cancel  context.CancelFunc
@@ -207,6 +209,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	l := &laneWindowLoad{
 		judge:               laneWindowJudge{view: view, caps: laneCapGrants(rc.laneCap)},
 		repairsUnminedSince: !b.settings.UtxoStore.LaneMigration.StopsMinedWrites(),
+		capActs:             rc.acts,
 		batches:             make(chan []*utxo.UnminedTransaction, 4),
 		done:                make(chan struct{}),
 		counts:              map[string]uint64{},
@@ -300,17 +303,24 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 
 			if over {
 				outcome = laneRecCappedParent
-				// The cap skips and locks it, so a Skip record goes to the cap too, as in laneRecCapped.
-				rec.Tx.Skip = false
+				// Where the cap acts it skips and locks it, so a Skip record goes to the cap too, as in
+				// laneRecCapped.
+				if l.capActs {
+					rec.Tx.Skip = false
+				}
 			}
 
 			rec.Tx.ParentOverCap = over
 			rec.Tx.ParentLanePositions = rec.ParentLanePositions
 			out = append(out, rec.Tx)
 		case laneRecCapped:
-			// The cap skips and locks it without its parents, so a record whose parents could not be
-			// read (a Skip record) goes to the cap too, rather than being dropped unlocked.
-			rec.Tx.Skip = false
+			// Where the cap acts it skips and locks it without its parents, so a record whose parents
+			// could not be read (a Skip record) goes to the cap too, rather than being dropped unlocked.
+			// Where it only counts, a Skip record stays one, as below the cap.
+			if l.capActs {
+				rec.Tx.Skip = false
+			}
+
 			out = append(out, rec.Tx)
 		}
 

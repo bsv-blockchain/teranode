@@ -295,6 +295,26 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 
 			pool := ba.subtreeProcessor.GetCurrentTxMap()
 
+			// At lanes the cap only counts: a capped record loads as any other, and one whose parents
+			// could not be read stays a Skip record.
+			if !ba.settings.UtxoStore.RunningCapActs() {
+				for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild, idle, reorged} {
+					require.True(t, pool.Exists(h), "%s is loaded", h)
+				}
+
+				for _, h := range []chainhash.Hash{mined, oldParent, loser, coinbase, capSkip, childSkip, creating} {
+					require.False(t, pool.Exists(h), "%s is not loaded", h)
+				}
+
+				for _, h := range []chainhash.Hash{lost, idle, reorged, capSkip, childSkip} {
+					require.False(t, laneWindowLocked(t, store, h), "%s is not locked where the cap only counts", h)
+				}
+
+				require.NotZero(t, laneWindowUnminedSince(t, store, oldParent), "lanes leaves unmined_since set: no repair")
+
+				return
+			}
+
 			for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild} {
 				require.True(t, pool.Exists(h), "%s is loaded", h)
 			}
@@ -327,7 +347,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 func TestLaneWindowReloadParentCheck(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
 		t.Run(string(step), func(t *testing.T) {
-			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}})
+			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20, 21}}})
 			ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
 			ba.settings.UtxoStore.LaneMigration = step
 			ba.settings.BlockAssembly.OnRestartValidateParentChain = true
@@ -346,12 +366,22 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 			childOfUnmined := store.add(t, unminedParent, 4, lane.Pack(1, 32), false, func(r *utxo.LaneWindowRecord) {
 				r.ParentLanePositions = []uint64{lane.Pack(1, 31)}
 			})
+			// Block 1003 took it, and the pruner has since deleted its record: at lanes nothing
+			// preserves the parent of an unmined child.
+			prunedParent := store.add(t, p, 5, lane.Pack(1, 21), false, nil)
+			store.records = store.records[:len(store.records)-1]
+			require.NoError(t, store.Delete(t.Context(), &prunedParent))
+
+			childOfPruned := store.add(t, prunedParent, 6, lane.Pack(1, 33), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 21)}
+			})
 
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
 			pool := ba.subtreeProcessor.GetCurrentTxMap()
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfMined), "a child of a parent a row takes loads at lanes")
 			require.False(t, pool.Exists(childOfUnmined), "a child of an unmined parent the reload did not load is dropped")
+			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfPruned), "a child of a pruned parent a row takes loads at lanes")
 			require.False(t, pool.Exists(minedParent))
 
 			// A record without its parents' lane positions cannot be judged at lanes.

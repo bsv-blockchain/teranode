@@ -4173,6 +4173,19 @@ func (b *BlockAssembler) validateParentChainOn(
 
 				// Check if parent exists in UTXO store
 				parentMeta, exists := parentMetadata[parentTxID]
+				if !exists && parentRows != nil {
+					// At lanes nothing preserves the parent of an unmined child, so the pruner may
+					// have deleted a parent a row of the chain takes.
+					mined, err := parentMinedByRows(parentRows, tx, parentIdx)
+					if err != nil {
+						return nil, err
+					}
+
+					if mined {
+						continue
+					}
+				}
+
 				if !exists {
 					// Parent not found in UTXO store at all
 					// This means BatchDecorate couldn't find it - it doesn't exist
