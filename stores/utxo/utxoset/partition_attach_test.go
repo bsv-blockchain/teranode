@@ -486,6 +486,22 @@ func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 		require.True(t, s.partitionAttached(ctx, p), "%s must be attached while the height is in the range below it", p.child)
 	}
 
+	journal := fmt.Sprintf("spend_journal_%d", leaf+1)
+	var kind, key string
+	var children int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT c.relkind::text, COALESCE(pg_get_partkeydef(c.oid), ''),
+       (SELECT count(*) FROM pg_inherits WHERE inhparent = c.oid)
+  FROM pg_class c WHERE c.oid = to_regclass($1)`, journal).Scan(&kind, &key, &children))
+	if spendJournalHashWays > 1 {
+		require.Equal(t, "p", kind)
+		require.Equal(t, "HASH (txid)", key)
+		require.Equal(t, spendJournalHashWays, children)
+	} else {
+		require.Equal(t, "r", kind)
+		require.Empty(t, key)
+		require.Zero(t, children)
+	}
+
 	for _, p := range next(2) {
 		require.False(t, s.partitionAttached(ctx, p), "%s is two ranges ahead and must wait", p.child)
 	}
