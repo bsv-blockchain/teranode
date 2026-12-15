@@ -445,7 +445,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	prometheusReloadCap.WithLabelValues(reloadCapDescendant, action).Add(float64(r.descendants))
 
 	if !r.acts || len(r.skipped) == 0 {
-		if r.overCap+r.descendants > 0 {
+		if !r.acts && r.overCap+r.descendants > 0 {
 			b.logger.Infof("[loadUnminedTransactions] %d records are over the running cap at height %d and %d spend one; at shadow before the lane conversion, and at lanes, they are only counted", r.overCap, r.height, r.descendants)
 		}
 

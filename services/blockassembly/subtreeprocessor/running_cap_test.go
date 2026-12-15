@@ -1490,9 +1490,9 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 	}
 }
 
-// The cap is read in the background after each block. A failed read, or under strict one with an
-// unknown lane, leaves the previous cap; a read a reorg or reset overtook, or one for a lower block
-// than the published cap, is discarded.
+// The cap is read in the background after each block. A failed read, or where the cap acts one with
+// an unknown lane, leaves the previous cap; at lanes, where it only counts, that read is published. A
+// read a reorg or reset overtook, or one for a lower block than the published cap, is discarded.
 func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -1537,6 +1537,14 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 
 	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 6})
 	require.Equal(t, uint32(capTestTip+4), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
+
+	atLanes := newCapFixtureAt(t, "lanes, count only")
+	failures = promtestutil.ToFloat64(prometheusRunningCapReadFailures)
+
+	atLanes.unknown.Store(true)
+	atLanes.moveForward(t, atLanes.block(t, capTestTip, 2, capTxHash("mined-unknown-at-lanes")))
+	require.Equal(t, uint32(capTestTip), atLanes.stp.laneCap.Load().tip, "at lanes a read with an unknown lane is published")
+	require.Zero(t, promtestutil.ToFloat64(prometheusRunningCapReadFailures)-failures)
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
