@@ -36,6 +36,13 @@ var readSleepBetweenRetries time.Duration
 var readSleepMultiplier float64
 var readExitFastOnExhaustedConnectionPool bool
 
+// readTimeoutDelay, writeTimeoutDelay and batchTimeoutDelay set the client's TimeoutDelay:
+// after a socket read timeout the client drains the connection in the background for this
+// long and returns it to the pool, instead of closing it. 0 (the default) closes it.
+var readTimeoutDelay time.Duration
+var writeTimeoutDelay time.Duration
+var batchTimeoutDelay time.Duration
+
 var writeMaxRetries int
 var writeTimeout time.Duration
 var writeSocketTimeout time.Duration
@@ -196,6 +203,11 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 			return nil, err
 		}
 
+		readTimeoutDelay, err = getQueryDuration(readPolicyURL, "TimeoutDelay", aerospike.NewPolicy().TimeoutDelay, logger)
+		if err != nil {
+			return nil, err
+		}
+
 		writePolicyURL := tSettings.Aerospike.WritePolicyURL
 		if writePolicyURL == nil {
 			return nil, errors.NewConfigurationError("no aerospike_writePolicy setting found")
@@ -229,6 +241,11 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 		}
 
 		writeExitFastOnExhaustedConnectionPool, err = getQueryBool(writePolicyURL, "ExitFastOnExhaustedConnectionPool", aerospike.NewPolicy().ExitFastOnExhaustedConnectionPool, logger)
+		if err != nil {
+			return nil, err
+		}
+
+		writeTimeoutDelay, err = getQueryDuration(writePolicyURL, "TimeoutDelay", aerospike.NewWritePolicy(0, 0).TimeoutDelay, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -267,6 +284,11 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 		}
 
 		batchAllowInlineSSD, err = getQueryBool(batchPolicyURL, "AllowInlineSSD", aerospike.NewBatchPolicy().AllowInlineSSD, logger)
+		if err != nil {
+			return nil, err
+		}
+
+		batchTimeoutDelay, err = getQueryDuration(batchPolicyURL, "TimeoutDelay", aerospike.NewBatchPolicy().TimeoutDelay, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -844,6 +866,7 @@ func GetAerospikeReadPolicy(tSettings *settings.Settings, options ...AerospikeRe
 	readPolicy.SleepBetweenRetries = readSleepBetweenRetries
 	readPolicy.SleepMultiplier = readSleepMultiplier
 	readPolicy.ExitFastOnExhaustedConnectionPool = readExitFastOnExhaustedConnectionPool
+	readPolicy.TimeoutDelay = readTimeoutDelay
 
 	// Apply the provided options
 	for _, opt := range options {
@@ -913,6 +936,7 @@ func GetAerospikeWritePolicy(tSettings *settings.Settings, generation uint32, op
 	writePolicy.SleepBetweenRetries = writeSleepBetweenRetries
 	writePolicy.SleepMultiplier = writeSleepMultiplier
 	writePolicy.ExitFastOnExhaustedConnectionPool = writeExitFastOnExhaustedConnectionPool
+	writePolicy.TimeoutDelay = writeTimeoutDelay
 	writePolicy.CommitLevel = aerospike.COMMIT_ALL // strong consistency
 
 	// Apply the provided options
@@ -942,6 +966,7 @@ func GetAerospikeBatchPolicy(tSettings *settings.Settings) *aerospike.BatchPolic
 	batchPolicy.MaxRetries = batchMaxRetries
 	batchPolicy.SleepBetweenRetries = batchSleepBetweenRetries
 	batchPolicy.SleepMultiplier = batchSleepMultiplier
+	batchPolicy.TimeoutDelay = batchTimeoutDelay
 
 	return batchPolicy
 }

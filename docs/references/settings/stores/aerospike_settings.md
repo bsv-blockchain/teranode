@@ -58,6 +58,7 @@ aerospike:///?MaxRetries=5&SleepBetweenRetries=500ms&TotalTimeout=1s&SocketTimeo
 | ExitFastOnExhaustedConnectionPool | bool | yes | yes | no | no | Fail at once when the connection pool is exhausted |
 | AllowInlineSSD | bool | no | no | yes | no | Process batch keys inline on SSD namespaces |
 | ConcurrentNodes | int | no | no | yes | no | Number of nodes the batch is sent to at the same time; 0 sends to all |
+| TimeoutDelay | duration | yes | yes | yes | no | After a socket timeout, how long the client may drain the socket to reuse it instead of closing it; 0 (the default) closes it |
 
 The read mode and the commit level are not configurable:
 

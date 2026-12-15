@@ -568,6 +568,7 @@ func TestGetAerospikeReadPolicy(t *testing.T) {
 				assert.Equal(t, readMaxRetries, policy.MaxRetries)
 				assert.Equal(t, readTimeout, policy.TotalTimeout)
 				assert.Equal(t, readSocketTimeout, policy.SocketTimeout)
+				assert.Equal(t, 300*time.Millisecond, policy.TimeoutDelay)
 			},
 		},
 		{
@@ -593,6 +594,8 @@ func TestGetAerospikeReadPolicy(t *testing.T) {
 					UseDefaultPolicies: tt.useDefaultPolicies,
 				},
 			}
+
+			setTimeoutDelaysForTest(t, 300*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond)
 
 			policy := GetAerospikeReadPolicy(settings, tt.options...)
 			require.NotNil(t, policy)
@@ -629,6 +632,7 @@ func TestGetAerospikeWritePolicy(t *testing.T) {
 				assert.Equal(t, writeMaxRetries, policy.MaxRetries)
 				assert.Equal(t, writeTimeout, policy.TotalTimeout)
 				assert.Equal(t, aerospike.COMMIT_ALL, policy.CommitLevel)
+				assert.Equal(t, 400*time.Millisecond, policy.TimeoutDelay)
 			},
 		},
 		{
@@ -655,6 +659,8 @@ func TestGetAerospikeWritePolicy(t *testing.T) {
 					UseDefaultPolicies: tt.useDefaultPolicies,
 				},
 			}
+
+			setTimeoutDelaysForTest(t, 300*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond)
 
 			policy := GetAerospikeWritePolicy(settings, tt.generation, tt.options...)
 			require.NotNil(t, policy)
@@ -687,6 +693,7 @@ func TestGetAerospikeBatchPolicy(t *testing.T) {
 				assert.Equal(t, batchAllowInlineSSD, policy.AllowInlineSSD)
 				assert.Equal(t, concurrentNodes, policy.ConcurrentNodes)
 				assert.Equal(t, batchMaxRetries, policy.MaxRetries)
+				assert.Equal(t, 500*time.Millisecond, policy.TimeoutDelay)
 			},
 		},
 	}
@@ -699,11 +706,59 @@ func TestGetAerospikeBatchPolicy(t *testing.T) {
 				},
 			}
 
+			setTimeoutDelaysForTest(t, 300*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond)
+
 			policy := GetAerospikeBatchPolicy(settings)
 			require.NotNil(t, policy)
 			tt.validatePolicy(t, policy)
 		})
 	}
+}
+
+// TestGetAerospikeClientParsesTimeoutDelay pins that the TimeoutDelay key in each policy URL
+// reaches the value the policy getters copy. Parsing runs before the connect attempt.
+func TestGetAerospikeClientParsesTimeoutDelay(t *testing.T) {
+	setTimeoutDelaysForTest(t, 0, 0, 0)
+
+	parse := func(s string) *url.URL {
+		u, err := url.Parse(s)
+		require.NoError(t, err)
+
+		return u
+	}
+
+	tSettings := &settings.Settings{
+		Aerospike: settings.AerospikeSettings{
+			ReadPolicyURL:  parse("aerospike:///?TimeoutDelay=250ms"),
+			WritePolicyURL: parse("aerospike:///?TimeoutDelay=350ms"),
+			BatchPolicyURL: parse("aerospike:///?TimeoutDelay=450ms"),
+		},
+	}
+
+	u := parse("aerospike://127.0.0.1:1/test?Timeout=100ms&FailIfNotConnected=true")
+	_, _ = getAerospikeClient(ulogger.TestLogger{}, u, tSettings)
+
+	aerospikePoliciesMu.RLock()
+	defer aerospikePoliciesMu.RUnlock()
+
+	require.Equal(t, 250*time.Millisecond, readTimeoutDelay)
+	require.Equal(t, 350*time.Millisecond, writeTimeoutDelay)
+	require.Equal(t, 450*time.Millisecond, batchTimeoutDelay)
+}
+
+// setTimeoutDelaysForTest sets the parsed TimeoutDelay values the policy getters copy, and
+// restores them when the test ends.
+func setTimeoutDelaysForTest(t *testing.T, read, write, batch time.Duration) {
+	aerospikePoliciesMu.Lock()
+	oldRead, oldWrite, oldBatch := readTimeoutDelay, writeTimeoutDelay, batchTimeoutDelay
+	readTimeoutDelay, writeTimeoutDelay, batchTimeoutDelay = read, write, batch
+	aerospikePoliciesMu.Unlock()
+
+	t.Cleanup(func() {
+		aerospikePoliciesMu.Lock()
+		readTimeoutDelay, writeTimeoutDelay, batchTimeoutDelay = oldRead, oldWrite, oldBatch
+		aerospikePoliciesMu.Unlock()
+	})
 }
 
 func TestGetAerospikeBatchWritePolicy(t *testing.T) {

@@ -43,9 +43,9 @@ func TestAerospikePolicyLongdescsNameOnlyParsedKeys(t *testing.T) {
 	}
 
 	parsedKeys := map[string][]string{
-		"aerospike_readPolicy":  {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier", "ExitFastOnExhaustedConnectionPool"},
-		"aerospike_writePolicy": {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier", "ExitFastOnExhaustedConnectionPool"},
-		"aerospike_batchPolicy": {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier", "AllowInlineSSD", "ConcurrentNodes"},
+		"aerospike_readPolicy":  {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier", "ExitFastOnExhaustedConnectionPool", "TimeoutDelay"},
+		"aerospike_writePolicy": {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier", "ExitFastOnExhaustedConnectionPool", "TimeoutDelay"},
+		"aerospike_batchPolicy": {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier", "AllowInlineSSD", "ConcurrentNodes", "TimeoutDelay"},
 		"aerospike_queryPolicy": {"MaxRetries", "TotalTimeout", "SocketTimeout", "SleepBetweenRetries", "SleepMultiplier"},
 	}
 
