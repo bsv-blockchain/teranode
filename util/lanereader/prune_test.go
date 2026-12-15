@@ -722,6 +722,27 @@ func TestPruneJudgeRetire(t *testing.T) {
 	}
 }
 
+// TestPruneJudgeRetireKeepsAFloorWithNoAnchor: an index given a stored floor that has folded no block
+// has no anchor to bound the floor's blocks by, so a position below that floor is not retired.
+func TestPruneJudgeRetireKeepsAFloorWithNoAnchor(t *testing.T) {
+	idx := lane.NewIndex(100)
+	require.NoError(t, idx.StartFloor(lane.Floor{Lane: 7, Position: 1_000}))
+
+	for h := uint32(1); h <= 50; h++ {
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)},
+			laneRows(t, fillerLane, uint64(h))))
+	}
+
+	require.NoError(t, idx.SetTip(pruneBlockHash(50)))
+
+	r := newReader(ulogger.TestLogger{}, nil, 100)
+	r.idx.Store(idx)
+
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(7, 500)).Via)
+	require.Zero(t, r.Snapshot().AnchorHeight())
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonUnarchived}, r.PruneJudge(PruneStoreUtxosetIdentity, 288).Retire(lane.Pack(7, 500), false, 50))
+}
+
 // TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs: a retirement is counted under its own store with
 // today=keep, and is not a disagreement, so it writes no warning; a nil or unready judge retires
 // nothing.

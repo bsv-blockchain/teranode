@@ -868,6 +868,11 @@ func rowCount(t *testing.T, s *Store, ctx context.Context, table string, tx *bt.
 	return n
 }
 
+// identityMetric reads one series of a lane pruner counter for the identity retirement.
+func identityMetric(t *testing.T, name, label, value string) float64 {
+	return lanePrunerMetric(t, name, map[string]string{"store": lanereader.PruneStoreUtxosetIdentity, label: value})
+}
+
 func retiredTotal(t *testing.T) float64 {
 	return lanePrunerMetric(t, "utxoset_prune_identities_retired_total", nil)
 }
@@ -887,9 +892,11 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		lanes   bool
 		install func(t *testing.T)
 		retires bool
+		// notReady is an index with no tip: the pass reads no row for the rule and says so.
+		notReady bool
 	}{
 		{name: "lanes", lanes: true, install: installRetireLaneIndex, retires: true},
-		{name: "lanes, index not ready", lanes: true, install: func(t *testing.T) {
+		{name: "lanes, index not ready", lanes: true, notReady: true, install: func(t *testing.T) {
 			lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
 			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 		}},
@@ -920,6 +927,8 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 			noPos := identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonNoPosition)
 			coinbase := identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase)
 			journalRows := journalReads(t, "journal_row")
+			identityRows := identityMetric(t, "teranode_lane_pruner_extra_reads_total", "kind", "identity_row")
+			notReady := identityMetric(t, "teranode_lane_pruner_unjudged_total", "reason", lanereader.ReasonNotReady)
 
 			dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
 			require.NoError(t, err)
@@ -945,6 +954,11 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 				require.Equal(t, coinbase+1, identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
 			} else {
 				require.Equal(t, retired, retiredTotal(t))
+			}
+
+			if tc.notReady {
+				require.Equal(t, notReady+1, identityMetric(t, "teranode_lane_pruner_unjudged_total", "reason", lanereader.ReasonNotReady))
+				require.Equal(t, identityRows, identityMetric(t, "teranode_lane_pruner_extra_reads_total", "kind", "identity_row"), "no row read for the rule")
 			}
 
 			// The journal's copy-forward carries the spends of the surviving identity rows only.
