@@ -441,6 +441,12 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.Equal(t, []chainhash.Hash{txs[0]}, store.marked(), "only the one no row took is marked off")
 	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one a row of the best chain took is marked as on it instead")
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "the one the index cannot judge is left for the recheck")
+	require.Equal(t, []chainhash.Hash{txs[2]}, recordedLaneRecheck(t, ba), "it is recorded, since it keeps its stamp")
+
+	// A restart reads it back.
+	ba.skippedForkRecheck = nil
+	require.NoError(t, ba.finishSkippedForkMarkAtStart(t.Context()))
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck)
 
 	judged, err := ba.recheckSkippedForkMarks(t.Context())
 	require.NoError(t, err)
@@ -456,11 +462,38 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.NoError(t, idx.SetTip(*best.Hash()))
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
 
+	// A lane the index holds nothing of stays unjudged, so the recheck records again before its mark off.
+	still := chainhash.HashH([]byte("lr3"))
+	store.lanePositions[still] = lane.Pack(2, 1)
+	ba.addSkippedForkRecheck([]chainhash.Hash{still})
+
+	var duringMark []chainhash.Hash
+
+	store.duringMark = func() { duringMark = recordedLaneRecheck(t, ba) }
+
 	judged, err = ba.recheckSkippedForkMarks(t.Context())
 	require.NoError(t, err)
 	require.True(t, judged)
 	require.Equal(t, []chainhash.Hash{txs[0], txs[2]}, store.marked(), "the recheck marks it off once the index judges it off the best chain")
-	require.Empty(t, ba.skippedForkRecheck)
+	require.Equal(t, map[chainhash.Hash]struct{}{still: {}}, ba.skippedForkRecheck)
+	require.ElementsMatch(t, []chainhash.Hash{txs[2], still}, duringMark, "the record keeps it until its mark off is written")
+	require.Equal(t, []chainhash.Hash{still}, recordedLaneRecheck(t, ba), "and drops it after")
+}
+
+// recordedLaneRecheck is the list saveLaneRecheck recorded under SkippedForkRecheckStateKey.
+func recordedLaneRecheck(t *testing.T, ba *BlockAssembler) []chainhash.Hash {
+	t.Helper()
+
+	data, err := ba.blockchainClient.GetState(t.Context(), SkippedForkRecheckStateKey)
+	require.NoError(t, err)
+	require.Zero(t, len(data)%chainhash.HashSize)
+
+	var hashes []chainhash.Hash
+	for i := 0; i < len(data); i += chainhash.HashSize {
+		hashes = append(hashes, chainhash.Hash(data[i:i+chainhash.HashSize]))
+	}
+
+	return hashes
 }
 
 // At utxostore_laneMigration lanes a moveBack record with no lane position has only its block IDs, which
@@ -614,10 +647,13 @@ func TestTakeDeferredMarkOffs_MovesThemOntoTheRecheck(t *testing.T) {
 	txs := hashesNamed("d0", "d1")
 	ba.subtreeProcessor = &deferringProcessor{Interface: ba.subtreeProcessor, deferred: txs}
 
-	ba.takeDeferredMarkOffs()
-	ba.takeDeferredMarkOffs()
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	ba.takeDeferredMarkOffs(t.Context())
+	ba.takeDeferredMarkOffs(t.Context())
 
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}, txs[1]: {}}, ba.skippedForkRecheck)
+	require.ElementsMatch(t, txs, recordedLaneRecheck(t, ba), "they keep their stamps, so a restart must find them")
 }
 
 func TestMarkNetUnminedMoveBackTxs_AFailedCheckAgainstTheBestChainFailsTheReset(t *testing.T) {

@@ -7210,7 +7210,7 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 
 		if atLanes {
 			// A transaction with no lane position is left for block assembly's recheck too, which
-			// reads its markOwed stamp before it marks it off on its block IDs.
+			// marks it off if it carries no markOwed stamp and keeps a stamped one on the recheck.
 			taken, judged := lanereader.JudgeTaken(laneSnap, laneView, txMeta.LanePosition)
 			if !judged {
 				unjudged = append(unjudged, hash)

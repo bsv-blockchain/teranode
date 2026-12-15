@@ -344,6 +344,9 @@ type BlockAssembler struct {
 	skippedForkMarkRetryAt   time.Time
 	skippedForkMarkRan       bool
 	skippedForkRecheck       map[chainhash.Hash]struct{}
+	// skippedForkRechecking holds the hashes a recheck is checking, which saveLaneRecheck keeps in
+	// the record until the check has finished.
+	skippedForkRechecking []chainhash.Hash
 
 	// currentRunningState tracks the current operational state
 	currentRunningState atomic.Value
@@ -3647,7 +3650,7 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		reorgFailed = true
 	}
 
-	b.takeDeferredMarkOffs()
+	b.takeDeferredMarkOffs(ctx)
 
 	if reset {
 		// we have an invalid block in the reorg or reorg failed, we need to reset the block assembly and load the unmined transactions again
