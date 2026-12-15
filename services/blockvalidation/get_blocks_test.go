@@ -6765,6 +6765,8 @@ func (s *subtreeListSetFailingStore) Set(ctx context.Context, key []byte, fileTy
 // to validation first, and nothing past it is handed out. Any other worker error still ends
 // delivery at once, past the gone block too.
 func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
+	t.Parallel()
+
 	goneErr := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
 	goneErr.SetData(blockDataGoneKey, &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), height: 3, peers: 2})
 	localErr := errors.NewStorageError("subtree store unavailable")

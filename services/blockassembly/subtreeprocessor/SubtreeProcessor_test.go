@@ -3267,6 +3267,8 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 }
 
 func TestRemoveTxsFromSubtreesBasic(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	t.Run("should not error with empty hash list", func(t *testing.T) {
@@ -3435,6 +3437,8 @@ func requireCoinbasePlaceholderIntact(t *testing.T, stp *SubtreeProcessor) {
 // spends where children[0] sits in the current subtree and children[1..] span a
 // chained subtree.
 func TestRemoveTxsFromSubtreesOrdering(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	t.Run("removes all hashes when a current-subtree hash precedes a chained-subtree hash", func(t *testing.T) {
@@ -3882,6 +3886,8 @@ func TestRemoveTxsFromSubtreesIntegration(t *testing.T) {
 // properly removes child transactions from subtrees using GetAndLockChildren
 // and removeTxsFromSubtrees.
 func TestRemoveCoinbaseUtxosChildrenRemoval(t *testing.T) {
+	t.Parallel()
+
 	t.Run("removeCoinbaseUtxos_with_child_transactions", func(t *testing.T) {
 		ctx := context.Background()
 		utxoStoreURL, err := url.Parse("sqlitememory:///test")
@@ -5435,6 +5441,8 @@ func addPaths() []addPath {
 // next subtree, the full one is chained once, nothing is lost, and the caller's skipNotification
 // goes out with the rotated subtree.
 func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
+	t.Parallel()
+
 	for _, path := range addPaths() {
 		for _, skip := range path.skips {
 			t.Run(fmt.Sprintf("%s/skipNotification=%v", path.name, skip), func(t *testing.T) {
@@ -5539,6 +5547,8 @@ func TestFullOpenSubtree_EveryAddPathSurfacesAFailedRotation(t *testing.T) {
 // its capacity, it is not rotated while it has room, every subtree chained from it holds exactly
 // its leaf count, and later adds chain.
 func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
+	t.Parallel()
+
 	for _, path := range addPaths() {
 		for _, filled := range []int{1, 2, 3} {
 			t.Run(fmt.Sprintf("%s/filled=%d", path.name, filled), func(t *testing.T) {
@@ -5606,6 +5616,8 @@ func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
 // placeNodeAt leaves one the map already held (parents nil); addNodePreValidated is only called
 // for a tx its caller inserted, so it always removes it.
 func TestPlaceNodeAt_FailedRotation(t *testing.T) {
+	t.Parallel()
+
 	rows := []struct {
 		name     string
 		inserted bool // the tx is in the map before the call

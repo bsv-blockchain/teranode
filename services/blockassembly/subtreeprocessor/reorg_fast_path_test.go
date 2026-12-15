@@ -87,6 +87,46 @@ func (c fastPathCounts) declinedSince(before fastPathCounts) []string {
 	return reasons
 }
 
+// fastPathWatch is what one processor's fast path did, as its fastPathOutcome hook saw it. A test
+// that runs in parallel reads it rather than the package-level counters, which every processor adds to.
+type fastPathWatch struct {
+	mu       sync.Mutex
+	applied  int
+	declined []string
+}
+
+func watchFastPath(stp *SubtreeProcessor) *fastPathWatch {
+	w := &fastPathWatch{}
+
+	hook := func(applied bool, reason string) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
+		if applied {
+			w.applied++
+		} else {
+			w.declined = append(w.declined, reason)
+		}
+	}
+
+	stp.fastPathOutcome.Store(&hook)
+
+	return w
+}
+
+// counts is the watch at a moment, in the shape readFastPathCounts gives.
+func (w *fastPathWatch) counts() fastPathCounts {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	counts := fastPathCounts{applied: float64(w.applied), declined: make(map[string]float64)}
+	for _, reason := range w.declined {
+		counts.declined[reason]++
+	}
+
+	return counts
+}
+
 // fastPathRun is what the fast path did on a scenario run through fastReorgPath.
 type fastPathRun struct {
 	applied bool
@@ -114,9 +154,10 @@ func fastReorgPath(t testing.TB, sc *reorgScenario) error {
 // recordingFastPath is fastReorgPath that notes into rec whether the fast path applied or declined.
 func recordingFastPath(rec *fastPathRun) reorgPath {
 	return func(t testing.TB, sc *reorgScenario) error {
-		before := readFastPathCounts()
+		watch := watchFastPath(sc.stp)
+		before := watch.counts()
 		err := fastReorgPath(t, sc)
-		after := readFastPathCounts()
+		after := watch.counts()
 
 		rec.applied = after.applied > before.applied
 		rec.reasons = after.declinedSince(before)
@@ -219,6 +260,8 @@ func outerErrorLayers(err error) string {
 // A decline falls through to the move-back loop: a decline that returned would arm the reset flag of
 // reorgBlocks. The removeMap holds a lost-block transaction no winner has, which only the slow path drops.
 func TestReorgScenario_FastPathDeclineFallsThrough(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.removeMapD1 = 5
 
@@ -302,9 +345,13 @@ var laneShapes = map[string]struct{}{
 }
 
 func TestReorgDifferential_FastPathMatchesSlowPath(t *testing.T) {
+	t.Parallel()
+
 	for name, tweak := range fastPathMatrix() {
 		for _, disk := range differentialTxMaps() {
 			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
+				t.Parallel()
+
 				cfg := smallScenarioConfig()
 				cfg.diskTxMap = disk
 				tweak(&cfg)
@@ -319,6 +366,8 @@ func TestReorgDifferential_FastPathMatchesSlowPath(t *testing.T) {
 // assembly, the effective D1 ones read from the UTXO store, and every chained subtree with the lane
 // bitmaps the slow path builds for it.
 func TestReorgDifferential_FastPathKeepsLanePositions(t *testing.T) {
+	t.Parallel()
+
 	for name, tweak := range fastPathMatrix() {
 		if _, ok := laneShapes[name]; !ok && !heavyTests() {
 			continue
@@ -326,6 +375,8 @@ func TestReorgDifferential_FastPathKeepsLanePositions(t *testing.T) {
 
 		for _, disk := range differentialTxMaps() {
 			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
+				t.Parallel()
+
 				cfg := smallScenarioConfig()
 				cfg.diskTxMap = disk
 				cfg.lanePositions = true
@@ -355,6 +406,8 @@ func TestReorgDifferential_FastPathKeepsLanePositions(t *testing.T) {
 // blocks, scattered or front-clustered hits. Six seeds under `make test`; all 24 under heavy tests
 // (`make test-heavy`, the mutant script).
 func TestReorgDifferential_FastPathMatchesSlowPathOnRandomForks(t *testing.T) {
+	t.Parallel()
+
 	seeds := uint64(6)
 	if heavyTests() {
 		seeds = 24
@@ -382,6 +435,8 @@ func TestReorgDifferential_FastPathMatchesSlowPathOnRandomForks(t *testing.T) {
 		cfg.pendingChains = rng.IntN(60)
 
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
+
 			requireFastPathMatchesSlow(t, cfg)
 		})
 	}
@@ -415,6 +470,8 @@ func fastPathDeclineCases() map[string]struct {
 
 // No decline reason depends on the map type, so the disk map runs only under heavy tests.
 func TestReorgDifferential_FastPathDeclinesWhatItCannotProve(t *testing.T) {
+	t.Parallel()
+
 	disks := []bool{false}
 	if heavyTests() {
 		disks = append(disks, true)
@@ -423,6 +480,8 @@ func TestReorgDifferential_FastPathDeclinesWhatItCannotProve(t *testing.T) {
 	for name, c := range fastPathDeclineCases() {
 		for _, disk := range disks {
 			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
+				t.Parallel()
+
 				cfg := smallScenarioConfig()
 				cfg.diskTxMap = disk
 				c.tweak(&cfg)
@@ -436,6 +495,8 @@ func TestReorgDifferential_FastPathDeclinesWhatItCannotProve(t *testing.T) {
 // A reorg with an invalid lost block is followed by a reset in block assembly, so the fast path
 // leaves it to the slow path.
 func TestReorgScenario_FastPathDeclinesAnInvalidLostBlock(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	_, err := sc.client.InvalidateBlock(t.Context(), sc.lost.Hash())
@@ -450,6 +511,8 @@ func TestReorgScenario_FastPathDeclinesAnInvalidLostBlock(t *testing.T) {
 // A saved list of txs deleted with the lost block or a winning block is a sign of an interrupted
 // earlier removal; the locked removal would merge it and change what the fast path flagged.
 func TestReorgScenario_FastPathDeclinesASavedReorgDeletedTxsFile(t *testing.T) {
+	t.Parallel()
+
 	for name, pick := range map[string]func(sc *reorgScenario) *model.Block{
 		"lost block":    func(sc *reorgScenario) *model.Block { return sc.lost },
 		"winning block": func(sc *reorgScenario) *model.Block { return sc.forward[1] },
@@ -467,6 +530,8 @@ func TestReorgScenario_FastPathDeclinesASavedReorgDeletedTxsFile(t *testing.T) {
 // the slow path. An orphan map entry hidden by a missing one, or a foreign file under a lost subtree's key,
 // would otherwise drop transactions without a trace.
 func TestReorgScenario_FastPathDeclinesWhatTheStateCannotBack(t *testing.T) {
+	t.Parallel()
+
 	for name, tc := range map[string]struct {
 		mutate func(t *testing.T, sc *reorgScenario)
 		reason string
@@ -530,6 +595,8 @@ func TestReorgScenario_FastPathDeclinesWhatTheStateCannotBack(t *testing.T) {
 // rebuild gives every chained node the hint of its new subtree, so the first removal after the reorg is
 // as cheap as before it.
 func TestReorgScenario_FastPathLeavesEveryChainedNodeWithItsSubtreeHint(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.diskTxMap = true
 
@@ -596,17 +663,20 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 }
 
 // A fast path declines a reorg of more than one lost block: the coinbase interplay of several is not
-// covered. It leaves everything as it found it.
+// covered. It leaves everything as it found it. Serial: it reads the package-level decline counter,
+// and pins that the counter and the fastPathOutcome hook report the same decline.
 func TestReorgScenario_FastPathDeclinesMoreThanOneBackBlock(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.settings.BlockAssembly.ReorgFastPath = true
 
+	watch := watchFastPath(sc.stp)
 	before := readFastPathCounts()
 	res, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost, sc.lost}, sc.forward, [][]chainhash.Hash{nil, nil})
 
 	require.NoError(t, err)
 	require.Nil(t, res)
 	require.Equal(t, []string{"back_blocks"}, readFastPathCounts().declinedSince(before))
+	require.Equal(t, []string{"back_blocks"}, watch.counts().declinedSince(fastPathCounts{}))
 	require.Equal(t, sc.pendingOrder(), txHashes(assemblyNodes(sc.stp)), "nothing changed")
 }
 
@@ -614,6 +684,8 @@ func TestReorgScenario_FastPathDeclinesMoreThanOneBackBlock(t *testing.T) {
 // fast path once against both blocks. With kept mined sets on the paths agree; with retention 0 only the
 // diverging hashes are left out of the comparison.
 func TestReorgDifferential_FastPathUnionFilteredFinalDrain(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name      string
 		retention time.Duration
@@ -879,6 +951,8 @@ func (sc *reorgScenario) prepareForwardSetWithLostDelta(t testing.TB, n int) {
 // With the winning blocks' set prepared, the fast path uses it: the winners' subtrees are not read
 // again, and the reorg ends as it does without the set.
 func TestReorgFastPath_UsesTheSetPreparedForTheWinners(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 
 	var (
@@ -913,6 +987,8 @@ func TestReorgFastPath_UsesTheSetPreparedForTheWinners(t *testing.T) {
 
 // A set prepared for other blocks than the ones the reorg moves onto is not used.
 func TestReorgFastPath_IgnoresASetPreparedForOtherBlocks(t *testing.T) {
+	t.Parallel()
+
 	reads := 0
 
 	requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
@@ -931,6 +1007,8 @@ func TestReorgFastPath_IgnoresASetPreparedForOtherBlocks(t *testing.T) {
 // the set is taken, and at one after. reorgInPlace is called on its own, because the slow path that runs
 // after a decline lets go of the slot too, once it moves a block forward.
 func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
+	t.Parallel()
+
 	for name, c := range map[string]struct {
 		reason string
 		tweak  func(cfg *reorgScenarioConfig)
@@ -947,12 +1025,12 @@ func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
 			sc.prepareForwardSet(t, 2)
 			require.Len(t, forkEntries(sc.stp), 2)
 
-			before := readFastPathCounts()
+			watch := watchFastPath(sc.stp)
 
 			result, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost}, sc.forward, nil)
 			require.NoError(t, err)
 			require.Nil(t, result, "declined")
-			require.Equal(t, []string{c.reason}, readFastPathCounts().declinedSince(before))
+			require.Equal(t, []string{c.reason}, watch.counts().declinedSince(fastPathCounts{}))
 			require.Empty(t, forkEntries(sc.stp))
 		})
 	}
@@ -1226,6 +1304,8 @@ func TestReorgFastPath_MemoryGateChargesRetiredCompetitor(t *testing.T) {
 // The differential harness still matches the slow path on prepared sets, over what the fast path's own
 // differential cases run.
 func TestReorgDifferential_FastPathWithPreparedSetsMatchesSlow(t *testing.T) {
+	t.Parallel()
+
 	configs := map[string]func(cfg *reorgScenarioConfig){
 		"small":         func(cfg *reorgScenarioConfig) {},
 		"one winner":    func(cfg *reorgScenarioConfig) { cfg.forwardBlocks = 1 },
@@ -1267,6 +1347,8 @@ func handOff(sc *reorgScenario, hash chainhash.Hash) bool {
 // reorg, as it does after the slow path's forward steps (kept mined sets). The one union set sits under
 // F2, so a later move-back of only F2 also forgets F1's: a late F1 hand-off is placed (documented fallback).
 func TestReorgDifferential_FastPathKeepsTheWinnersMinedSet(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	var rec fastPathRun
@@ -1296,6 +1378,8 @@ func TestReorgDifferential_FastPathKeepsTheWinnersMinedSet(t *testing.T) {
 // and the drop of one nobody mined is kept. A dropped tx makes the fast path decline, so the slow path
 // does it.
 func TestReorgDifferential_DroppedTxsForgottenWhenTheWinnersMineThem(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 
 	var dropped []chainhash.Hash
@@ -1334,6 +1418,8 @@ func TestReorgDifferential_DroppedTxsForgottenWhenTheWinnersMineThem(t *testing.
 // A declined fast path leaves the slow path to keep a set per forward block, exactly as with the fast
 // path off: one entry for each block that mined something, none for an empty one.
 func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.emptyForwardLast = true
 
@@ -1375,6 +1461,8 @@ func withSetup(path reorgPath, setup func(sc *reorgScenario)) reorgPath {
 // descendants live in the slow path. The fast path declines when the era could refuse the lost block, or
 // when a drop exists, rather than duplicate them.
 func TestReorgDifferential_FastPathDeclinesWhenTheTxEraRefusesTheLostBlock(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 
 	// the era is 100..199 and the lost block is at height 1
@@ -1397,6 +1485,8 @@ func TestReorgDifferential_FastPathDeclinesWhenTheTxEraRefusesTheLostBlock(t *te
 }
 
 func TestReorgDifferential_FastPathDeclinesWhenADroppedTxExists(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 
 	// the parent of every lost-block transaction is dropped, so the D1 ones are refused
@@ -1417,6 +1507,8 @@ func TestReorgDifferential_FastPathDeclinesWhenADroppedTxExists(t *testing.T) {
 }
 
 func TestReorgDifferential_FastPathStaysFastWhenTheEraHoldsTheLostBlock(t *testing.T) {
+	t.Parallel()
+
 	// an era that includes the lost block's height, and no drops: the common case stays fast
 	setEra := func(sc *reorgScenario) {
 		sc.stp.SetTxEra(sc.lost.Height)
@@ -1437,6 +1529,8 @@ func TestReorgDifferential_FastPathStaysFastWhenTheEraHoldsTheLostBlock(t *testi
 // so a build that misses a parent then must read as cancelled, not failed: the fast path supersedes
 // them, as reset does, and the requests made from then on are live.
 func TestReorgScenario_FastPathSupersedesTheStoreRequestsOfTheOldSubtrees(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	old := sc.stp.supersedeToken()
@@ -1456,6 +1550,8 @@ func TestReorgScenario_FastPathSupersedesTheStoreRequestsOfTheOldSubtrees(t *tes
 // Effective D1 is read from the lost block's subtrees a second time, after the delta was computed. A
 // subtree that no longer holds the node the delta recorded cannot be installed: the fast path declines.
 func TestReorgScenario_FastPathDeclinesWhenALostSubtreeChangedBetweenTheTwoReads(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.pendingSpendsLost, cfg.lostChildOfPending = 0, 0
 
@@ -1524,6 +1620,8 @@ func requireResetRecoversEveryUnminedTx(t *testing.T, sc *reorgScenario) {
 // A failure between the coinbase removal and the end of the build: the old subtrees are put back and
 // hold the pending set, and effective D1 is in no subtree at all.
 func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffectiveD1(t *testing.T) {
+	t.Parallel()
+
 	first := fastPathFirstBeat(t, smallScenarioConfig())
 
 	// Strict lane input: an effective D1 record without a valid lane position fails the D1 insert on
@@ -1573,12 +1671,12 @@ func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffect
 				}
 			})
 
-			before := readFastPathCounts()
+			watch := watchFastPath(sc.stp)
 			err := sc.stp.reorgBlocks(ctx, []*model.Block{sc.lost}, sc.forward)
 
 			require.Error(t, err)
 			require.ErrorContains(t, err, c.wantErr)
-			require.Empty(t, readFastPathCounts().declinedSince(before), "a failure of the fast path, not a decline")
+			require.Empty(t, watch.counts().declined, "a failure of the fast path, not a decline")
 			require.NotEmpty(t, sc.stp.reorgPendingD1, "effective D1 is recorded for the reset")
 			require.Equal(t, sc.pendingOrder(), txHashes(assemblyNodes(sc.stp)), "the pending set is back in the subtrees")
 			require.Empty(t, sc.utxo.marked(true))
@@ -1591,6 +1689,8 @@ func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffect
 // A disk map write that fails inside a fast-path step fails the reorg at that step's check, before the
 // next step builds on the map.
 func TestReorgScenario_FastPathDiskTxMapErrorFailsTheStepItHappenedIn(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.diskTxMap = true
 	first := fastPathFirstBeat(t, cfg)
@@ -1621,6 +1721,8 @@ func TestReorgScenario_FastPathDiskTxMapErrorFailsTheStepItHappenedIn(t *testing
 // A failure after the build, in the awaited stores before the marks (PR 2b): effective D1 is installed,
 // nothing is marked, and the reset recovers everything.
 func TestReorgScenario_FastPathFailedStoreEndsInAResetThatSweepsTheInstalledSubtrees(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.reorgStoreDeadline = 10 * time.Second
 	cfg.storeConsumer = failAwaited
@@ -1644,6 +1746,8 @@ func TestReorgScenario_FastPathFailedStoreEndsInAResetThatSweepsTheInstalledSubt
 // reorg returns them and the reset recovers, as above. A failing coinbase application of a winning block
 // is the one a test can reach: the first winning block's coinbase is already in the store.
 func TestReorgScenario_FastPathFailedCoinbaseApplicationEndsInAResetThatSweepsTheInstalledSubtrees(t *testing.T) {
+	t.Parallel()
+
 	first := fastPathFirstBeat(t, smallScenarioConfig())
 
 	sc := newReorgScenario(t, smallScenarioConfig())
@@ -1670,6 +1774,8 @@ func TestReorgScenario_FastPathFailedCoinbaseApplicationEndsInAResetThatSweepsTh
 // set (the hits) is the only set of deletes, whatever the size of the pending set. The slow path inserts
 // every survivor into a fresh map, which grows with the pending set.
 func TestReorgScenario_FastPathMapWritesDoNotGrowWithThePendingSet(t *testing.T) {
+	t.Parallel()
+
 	const (
 		hits     = 300
 		arrivals = 40
@@ -1745,6 +1851,8 @@ func TestReorgScenario_FastPathMapWritesDoNotGrowWithThePendingSet(t *testing.T)
 // The awaited stores of PR 2b hold for the fast path: its subtrees are stored before the first
 // longest-chain mark and announced after it, and a failed store fails the reorg before any mark.
 func TestReorgScenario_FastPathStoresBeforeTheMarksAndAnnouncesAfter(t *testing.T) {
+	t.Parallel()
+
 	for _, c := range []struct {
 		name   string
 		answer func(req NewSubtreeRequest)
@@ -1809,6 +1917,8 @@ func TestReorgScenario_FastPathStoresBeforeTheMarksAndAnnouncesAfter(t *testing.
 // The meta of a subtree that holds an effective D1 transaction reads its inpoints from the map, and a
 // reset or a removal between two steps would find the node without one.
 func TestReorgScenario_FastPathEveryInstalledNodeIsInTheMapAtEveryBeat(t *testing.T) {
+	t.Parallel()
+
 	for _, disk := range []bool{false, true} {
 		cfg := smallScenarioConfig()
 		cfg.diskTxMap = disk
@@ -1863,6 +1973,8 @@ func (s *coinbaseDeleteStore) Delete(ctx context.Context, hash *chainhash.Hash) 
 // mined from there on, in no installed subtree: a failure inside the removal, or the length check right
 // after it, must still leave effective D1 recorded for the reset.
 func TestReorgScenario_FastPathFailureInsideTheCoinbaseRemovalEndsInAResetThatSweepsEffectiveD1(t *testing.T) {
+	t.Parallel()
+
 	for name, inject := range map[string]func(sc *reorgScenario) error{
 		"the removal fails": func(*reorgScenario) error { return errors.NewStorageError("injected coinbase delete failure") },
 		"the removal takes a transaction out of the assembly": func(sc *reorgScenario) error {
@@ -1898,6 +2010,8 @@ func TestReorgScenario_FastPathFailureInsideTheCoinbaseRemovalEndsInAResetThatSw
 // template may contain the transaction, as it can after any Remove; the processor applies the removal
 // when it resumes its removal channel.
 func TestReorgScenario_FastPathRemovalAcceptedAfterTheFlagPassIsAppliedOnTheNextDequeue(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.settings.BlockAssembly.ReorgFastPath = true
 
