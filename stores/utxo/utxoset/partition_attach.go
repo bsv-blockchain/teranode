@@ -95,8 +95,8 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 	return done, nil
 }
 
-// partitionWaitLogThreshold is how long a store may wait for another store's partition attach before
-// the wait is logged.
+// partitionWaitLogThreshold is the elapsed advisory-lock call time above which an attached
+// partition's lock acquisition is logged. It includes the database round trip.
 const partitionWaitLogThreshold = 50 * time.Millisecond
 
 // ensureAttachedPartition adds spec's partition to its parent without ever taking the
@@ -149,9 +149,11 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 		}
 	}
 
+	lockStarted := time.Now()
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(spec.child)); err != nil {
 		return errors.NewStorageError("[utxoset] lock partition attach of %s", spec.child, err)
 	}
+	lockElapsed := time.Since(lockStarted)
 
 	if spec.minedWindow != nil {
 		var complete uint32
@@ -172,11 +174,9 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 
 	switch {
 	case err == nil && isPartition && !detachPending:
-		// Another store created it while this one waited on the advisory lock: that wait is the
-		// stall a boundary costs a store that did not run the DDL, so a long one is logged.
-		if waited := time.Since(started); waited > partitionWaitLogThreshold {
-			s.logger.Infof("[utxoset] waited %s for partition %s of %s, which another store created",
-				waited.Round(time.Microsecond), spec.child, spec.parent)
+		if lockElapsed > partitionWaitLogThreshold {
+			s.logger.Infof("[utxoset] partition advisory lock for %s of %s took %s",
+				spec.child, spec.parent, lockElapsed.Round(time.Microsecond))
 		}
 
 		return nil
