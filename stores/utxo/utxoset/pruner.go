@@ -264,7 +264,7 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
 	}
 
-	defer func() { _ = dbTx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollbackScanTx(dbTx)
 
 	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
 	if err != nil {

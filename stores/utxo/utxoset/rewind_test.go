@@ -15,6 +15,44 @@ type rollbackDeadlineTx struct {
 	bounded bool
 }
 
+type scanContextTracer struct{ ctx context.Context }
+
+func (tr *scanContextTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == conflictingSQL {
+		tr.ctx = ctx
+	}
+	return ctx
+}
+
+func (*scanContextTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type closeContextRows struct {
+	pgx.Rows
+	ctx       context.Context
+	cancelled bool
+}
+
+func (rows *closeContextRows) Close() {
+	rows.cancelled = rows.ctx.Err() != nil
+	rows.Rows.Close()
+}
+
+func TestConflictingIteratorCancelsScanBeforeClosingRows(t *testing.T) {
+	tracer := &scanContextTracer{}
+	poolTracer = tracer
+	t.Cleanup(func() { poolTracer = nil })
+	s, _ := newTestStore(t)
+	it, err := s.GetConflictingTxIterator()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = it.Close() })
+	require.NotNil(t, tracer.ctx)
+	iterator := it.(*unminedIterator)
+	rows := &closeContextRows{Rows: iterator.rows, ctx: tracer.ctx}
+	iterator.rows = rows
+	require.NoError(t, it.Close())
+	require.True(t, rows.cancelled, "scan must be cancelled before rows are closed")
+}
+
 func (tx *rollbackDeadlineTx) Rollback(ctx context.Context) error {
 	_, tx.bounded = ctx.Deadline()
 	return tx.Tx.Rollback(ctx)

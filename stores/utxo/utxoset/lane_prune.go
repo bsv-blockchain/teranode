@@ -309,14 +309,16 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
 	}
 
-	defer func() { _ = scanTx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollbackScanTx(scanTx)
 
-	q, err := scanTx.Query(ctx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	q, err := scanTx.Query(scanCtx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
 	if err != nil {
 		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
 	}
 
-	defer q.Close()
+	defer func() { cancelScan(); q.Close() }()
 
 	batch := make([]laneJournalRow, 0, laneJudgeBatch)
 

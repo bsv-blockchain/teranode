@@ -2,7 +2,6 @@ package utxoset
 
 import (
 	"context"
-	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
@@ -91,8 +90,9 @@ SELECT i.txid, i.fee, i.size_in_bytes, i.tx_inpoints, i.created_at, i.off_chain_
 type unminedIterator struct {
 	rows pgx.Rows
 	// tx, when set, is the transaction rows runs in (scanByDesign), ended with them.
-	tx  pgx.Tx
-	err error
+	tx         pgx.Tx
+	err        error
+	cancelScan context.CancelFunc
 	// withLane: the rows end with lane_position (unminedLaneSQL).
 	withLane bool
 }
@@ -218,18 +218,16 @@ func (it *unminedIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction
 
 // end closes the rows and ends their transaction, if they have one.
 func (it *unminedIterator) end() {
+	if it.cancelScan != nil {
+		it.cancelScan()
+		it.cancelScan = nil
+	}
 	it.rows.Close()
 
 	if it.tx != nil {
-		rollbackIteratorTx(it.tx)
+		rollbackScanTx(it.tx)
 		it.tx = nil
 	}
-}
-
-func rollbackIteratorTx(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
 }
 
 func (it *unminedIterator) Err() error { return it.err }
@@ -326,12 +324,14 @@ func (s *Store) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 		return nil, errors.NewStorageError("[utxoset][GetConflictingTxIterator]", err)
 	}
 
-	rows, err := dbTx.Query(context.Background(), conflictingSQL, FlagConflicting, FlagCoinbase)
+	scanCtx, cancel := context.WithCancel(context.Background())
+	rows, err := dbTx.Query(scanCtx, conflictingSQL, FlagConflicting, FlagCoinbase)
 	if err != nil {
-		rollbackIteratorTx(dbTx)
+		cancel()
+		rollbackScanTx(dbTx)
 
 		return nil, errors.NewStorageError("[utxoset][GetConflictingTxIterator]", err)
 	}
 
-	return &unminedIterator{rows: rows, tx: dbTx}, nil
+	return &unminedIterator{rows: rows, tx: dbTx, cancelScan: cancel}, nil
 }

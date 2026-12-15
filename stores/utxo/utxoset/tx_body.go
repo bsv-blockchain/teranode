@@ -459,7 +459,7 @@ func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
 	}
 
-	defer func() { _ = dbTx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollbackScanTx(dbTx)
 
 	if err := dbTx.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
 		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,12 +44,18 @@ func scanByDesign(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
 	}
 
 	if _, err := tx.Exec(ctx, scanByDesignSQL); err != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		rollbackScanTx(tx)
 
 		return nil, err
 	}
 
 	return tx, nil
+}
+
+func rollbackScanTx(tx pgx.Tx) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = tx.Rollback(ctx)
 }
 
 // statementCacheCapacity is how many prepared statements the pool keeps per connection (store.go).

@@ -394,14 +394,16 @@ func (s *Store) preDropCheck(ctx context.Context, window string) (bool, error) {
 		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
 	}
 
-	defer func() { _ = dbTx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollbackScanTx(dbTx)
 
-	rows, err := dbTx.Query(ctx, fmt.Sprintf(preDropCheckSQL, window))
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	rows, err := dbTx.Query(scanCtx, fmt.Sprintf(preDropCheckSQL, window))
 	if err != nil {
 		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
 	}
 
-	defer rows.Close()
+	defer func() { cancelScan(); rows.Close() }()
 
 	found := rows.Next()
 
