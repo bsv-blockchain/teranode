@@ -165,7 +165,7 @@ func TestMinedStepWritesTheBlocksProofFile(t *testing.T) {
 
 			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
 			require.NoError(t, err)
-			require.NoError(t, f.bv.storeMinedLaneRows(ctx, f.block, meta, false, nil, nil))
+			require.NoError(t, f.bv.storeMinedLaneRows(ctx, f.block, meta, false, nil, nil, false))
 
 			again, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
 			require.NoError(t, err)

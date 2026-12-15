@@ -9521,13 +9521,18 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 
 	createOpts := []utxostore.CreateOption{
 		utxostore.WithCreateOnly(),
-		utxostore.WithMinedBlockInfo(
+		utxostore.WithCaller(utxostore.CallerBlockAssembly),
+	}
+
+	// At utxostore_laneMigration lanes the mined write stops, at create too: the coinbase's
+	// position in the coinbase lane, which its block's rows list, says where it was mined.
+	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		createOpts = append(createOpts, utxostore.WithMinedBlockInfo(
 			utxostore.MinedBlockInfo{
 				BlockID:     block.ID,
 				BlockHeight: blockHeight,
 				SubtreeIdx:  0, // Coinbase is always the first transaction in the first subtree
-			}),
-		utxostore.WithCaller(utxostore.CallerBlockAssembly),
+			}))
 	}
 
 	createOpts = stp.withCoinbaseLanePosition(createOpts, block.ID)

@@ -1856,7 +1856,7 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 	// Create meta regenerator for potential meta file recovery (no peer URL for gRPC, local store only)
 	metaRegenerator := u.blockValidation.createMetaRegenerator(nil)
 	block.SetCheckpointConfirmedAncestor(u.blockValidation.checkpointConfirmedAncestor(ctx, block, false))
-	if ok, err := block.Valid(laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+	if ok, err := block.Valid(u.blockValidation.laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 		// Transient catchup-state (e.g. parent tx not yet in our store) must not be
 		// reported as a consensus failure to the caller. See issue #1031.
 		if errors.Is(err, errors.ErrBlockIncomplete) {
@@ -2717,8 +2717,8 @@ func newBlockRetryAttemptsCache() *ttlcache.Cache[chainhash.Hash, int] {
 
 // blockRetryDelay reports whether a block that failed with err goes back on the queue, and
 // after how long. Only failures that are not a verdict on the block are retried: a fetch
-// failure, a transient local incomplete result, and a deadline (the subtree check running
-// past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
+// failure, a transient local incomplete result, a parent the lane index could not place yet, and
+// a deadline (the subtree check running past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
 func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration, bool) {
 	var delay time.Duration
 
@@ -2737,6 +2737,10 @@ func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration
 		return 0, false
 	case errors.Is(err, context.DeadlineExceeded):
 		delay = blockDeadlineRetryDelay
+	case model.IsLaneParentUnjudged(err):
+		// At lanes, a parent the lane index could not place yet: the block is not stored, so the
+		// queue is what tries it again.
+		delay = blockFetchRetryDelay
 	case errors.IsTransientBlockIncomplete(err):
 		delay = blockFetchRetryDelay
 	case isTransportFailure(err):

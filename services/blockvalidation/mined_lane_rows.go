@@ -32,9 +32,10 @@ import (
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
 // commit); once the rows are in, the membership check compares the two (checkLaneMembership), and
 // at strict lane input it compares them before the insert and refuses a mismatch or a member whose
-// position a route could not say.
+// position a route could not say. refuseRepeats, set by the setMined worker at lanes, checks the
+// built rows against the block's chain before anything is stored (refuseRepeatedLaneRows).
 func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool,
-	files *minedLaneFiles, members *utxo.MinedLanePositions) error {
+	files *minedLaneFiles, members *utxo.MinedLanePositions, refuseRepeats bool) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
 	}
@@ -68,6 +69,13 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 		}
 
 		members = nil
+	}
+
+	// At lanes the duplicate check reads the built rows, before anything of the block is stored.
+	if refuseRepeats {
+		if err = refuseRepeatedLaneRows(ctx, block, rows.Rows); err != nil {
+			return err
+		}
 	}
 
 	// The proof file goes in after the checks and before the rows. An attempt the checks refuse
