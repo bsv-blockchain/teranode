@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/ordishs/gocore"
 )
 
@@ -174,7 +175,8 @@ func dialAttemptContext(ctx context.Context, remainingCandidates int) (context.C
 //     169.254.169.254 lives here;
 //   - loopback (127.0.0.0/8, ::1), since a peer should never make us dial our own
 //     localhost admin/RPC services, and no legitimate peer advertises a loopback source;
-//   - unspecified (0.0.0.0, ::).
+//   - unspecified (0.0.0.0, ::) and the rest of 0.0.0.0/8, which net.IP's predicates do
+//     not classify and which a peer's hostname could otherwise resolve to.
 //
 // Private-network ranges (RFC1918, IPv6 ULA fc00::/7 and shared address space
 // 100.64.0.0/10) are blocked unless SetSSRFAllowPrivateNetworks(true), which the daemon
@@ -191,6 +193,8 @@ func DefaultSSRFDialPolicy(ip net.IP) string {
 		return "link-local address"
 	case ip.IsUnspecified():
 		return "unspecified address"
+	case thisNetwork.Contains(ip):
+		return "this-network address"
 	default:
 		return privateNetworkDialPolicy(ip)
 	}
@@ -221,6 +225,9 @@ func SetSSRFAllowPrivateNetworks(allowed bool) {
 func SSRFAllowPrivateNetworks() bool {
 	return ssrfAllowPrivateNetworks.Load()
 }
+
+// thisNetwork is RFC 1122's 0.0.0.0/8. Contains also matches the IPv4-mapped form.
+var thisNetwork = &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(8, 32)}
 
 // sharedAddressSpace is RFC 6598's 100.64.0.0/10. Carrier NAT and some Kubernetes pod
 // networks (EKS custom networking among them) use it for internal addresses, which
@@ -586,10 +593,10 @@ func DoHTTPRequest(ctx context.Context, url string, requestBody ...[]byte) ([]by
 	// Wait for either read completion or context timeout
 	select {
 	case <-ctx.Done():
-		return nil, errors.NewNetworkTimeoutError("http request [%s] timed out while reading body", url)
+		return nil, errors.NewNetworkTimeoutError("http request [%s] timed out while reading body", urlutil.RedactString(url))
 	case <-done:
 		if readErr != nil {
-			return nil, errors.NewServiceError("http request [%s] failed to read body", url, readErr)
+			return nil, errors.NewServiceError("http request [%s] failed to read body", urlutil.RedactString(url), readErr)
 		}
 		return blockBytes, nil
 	}
@@ -637,14 +644,14 @@ func readBodyBounded(ctx context.Context, url string, body io.Reader, maxBytes i
 
 	select {
 	case <-ctx.Done():
-		return nil, errors.NewNetworkTimeoutError("http request [%s] timed out while reading body", url)
+		return nil, errors.NewNetworkTimeoutError("http request [%s] timed out while reading body", urlutil.RedactString(url))
 	case <-done:
 		if readErr != nil {
-			return nil, errors.NewServiceError("http request [%s] failed to read body", url, readErr)
+			return nil, errors.NewServiceError("http request [%s] failed to read body", urlutil.RedactString(url), readErr)
 		}
 
 		if int64(len(blockBytes)) > maxBytes {
-			return nil, errors.NewExternalError("http request [%s] response body exceeds %d bytes", url, maxBytes)
+			return nil, errors.NewExternalError("http request [%s] response body exceeds %d bytes", urlutil.RedactString(url), maxBytes)
 		}
 
 		return blockBytes, nil
@@ -744,7 +751,16 @@ func ValidateURL(rawURL string) error {
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return errors.NewInvalidArgumentError("invalid URL: %s", err)
+		// url.Parse embeds the string it was given verbatim in its error, so
+		// the reason is unwrapped from it rather than wrapped whole. No
+		// credential reaches here today (callers pass peer base URLs, and the
+		// userinfo check below rejects the rest), but this is the one message
+		// in this file still shaped like the leak the file was swept for.
+		//
+		// The "%s" is dropped for the reason in the 503 message above:
+		// errors.New* takes the trailing error as the wrapped error, leaving no
+		// parameters, so fmt.Errorf never runs and the verb survives.
+		return errors.NewInvalidArgumentError("invalid URL", urlutil.ParseErrorReason(err))
 	}
 
 	scheme := strings.ToLower(parsed.Scheme)
@@ -833,6 +849,15 @@ func executeHTTPRequest(ctx context.Context, cancelFn context.CancelFunc, rawURL
 func buildOutboundRequest(ctx context.Context, rawURL string, headers map[string]string, requestBody ...[]byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
+		// A URL that will not parse comes back as a *url.Error that quotes rawURL
+		// whole, password included. DoLocalServiceHTTPRequestBodyReader reaches
+		// here without ValidateURL in front of it, so this is the only place that
+		// path can strip it. Any other failure (a nil ctx) quotes no URL.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, errors.NewServiceError("failed to create http request", urlutil.ParseErrorReason(urlErr))
+		}
+
 		return nil, errors.NewServiceError("failed to create http request", err)
 	}
 
@@ -932,45 +957,29 @@ func executeHTTPRequestWithClient(ctx context.Context, cancelFn context.CancelFu
 		// reuse rather than tearing down, so the same bounded helper applies.
 		drainAndCloseErrorBody(resp.Body)
 
-		return nil, cancelFn, errors.NewServiceError("http request [%s] returned HTML - assume bad URL", rawURL)
+		return nil, cancelFn, errors.NewServiceError("http request [%s] returned HTML - assume bad URL", urlutil.RedactString(rawURL))
 	}
 
 	return resp.Body, cancelFn, nil
 }
 
-// maxHTTPErrorBodyBytes bounds how much of a non-2xx response body is read for the
-// error message. The body is peer-supplied and is read on every failure path,
-// including the ones reached from DoHTTPRequestBounded: without a bound, a hostile
-// peer defeats that function's cap simply by answering with an error status and then
-// streaming indefinitely. An error message only needs enough to be diagnosable.
-//
-// Kept small because the snippet is %q-escaped below, and escaping expands: a body of
-// control bytes becomes up to four characters each, so this is the bound on bytes read,
-// not on the length of the resulting message.
-const maxHTTPErrorBodyBytes = 2 * 1024
-
-// maxHTTPErrorBodyDrainBytes bounds how much of the REMAINDER of an error body is
-// drained, after the snippet above has been read, purely so the connection can go
-// back into http.Transport's idle pool.
+// maxHTTPErrorBodyDrainBytes bounds how much of a non-2xx response body is drained,
+// purely so the connection can go back into http.Transport's idle pool. None of it is
+// retained: see buildHTTPError for why the body never reaches the error.
 //
 // The trade-off is deliberate. A body must be read to EOF for the connection to be
-// reusable, so capping the read at maxHTTPErrorBodyBytes and closing turned every
-// error larger than 2 KiB into a fresh TCP (+TLS) handshake — on the high-rate
-// failure path, which is exactly when handshakes hurt most. An unbounded
-// io.Copy(io.Discard, ...) would restore reuse but reopen the hole the snippet cap
-// was added to close: a hostile peer answering with an error status and streaming
-// forever. So the drain is itself bounded. A body whose remainder fits is drained
-// and its connection reused; anything larger is abandoned and Close tears the
-// connection down, which is the correct outcome for a peer that streams
-// unboundedly on an error status.
-//
-// The budget is measured from wherever the snippet read stopped, so bodies just
-// over the snippet cap — the common case for a verbose error page — are fully
-// drained.
+// reusable, so closing without reading turns every error response into a fresh
+// TCP (+TLS) handshake — on the high-rate failure path, which is exactly when
+// handshakes hurt most. An unbounded io.Copy(io.Discard, ...) would restore reuse but
+// let a hostile peer answer with an error status and stream forever, defeating the
+// cap on DoHTTPRequestBounded. So the drain is itself bounded. A body that fits is
+// drained and its connection reused; anything larger is abandoned and Close tears the
+// connection down, which is the correct outcome for a peer that streams unboundedly
+// on an error status.
 const maxHTTPErrorBodyDrainBytes = 64 * 1024
 
-// maxHTTPErrorBodyDrainWait bounds how long the CALLER waits for the remainder drain
-// before abandoning it to the background.
+// maxHTTPErrorBodyDrainWait bounds how long the CALLER waits for the drain before
+// abandoning it to the background.
 //
 // It exists because the drain's two requirements pull in opposite directions:
 //
@@ -986,7 +995,7 @@ const maxHTTPErrorBodyDrainBytes = 64 * 1024
 //     up to six 503 retries.
 //
 // So the drain is synchronous up to this budget and abandoned past it. A peer whose
-// remainder is already buffered — the common case for a verbose error page — drains in
+// body is already buffered — the common case for a verbose error page — drains in
 // microseconds and its connection is reused; a dribbler costs the caller this much and
 // no more.
 //
@@ -1000,9 +1009,8 @@ const maxHTTPErrorBodyDrainBytes = 64 * 1024
 // reuse the synchronous drain exists to buy.
 const maxHTTPErrorBodyDrainWait = 250 * time.Millisecond
 
-// drainAndCloseErrorBody drains the remainder of an error body and closes it so the
-// connection can return to http.Transport's idle pool, while bounding what that costs
-// the caller.
+// drainAndCloseErrorBody drains an error body and closes it so the connection can
+// return to http.Transport's idle pool, while bounding what that costs the caller.
 //
 // Bounded three ways: in BYTES by maxHTTPErrorBodyDrainBytes, against a peer that
 // streams forever; in the CALLER'S TIME by maxHTTPErrorBodyDrainWait; and, once
@@ -1010,12 +1018,6 @@ const maxHTTPErrorBodyDrainWait = 250 * time.Millisecond
 //
 // The goroutine takes sole ownership of the body and closes it exactly once, whether it
 // finished or was abandoned — callers must not touch the body afterwards.
-//
-// Note what this does NOT bound: a caller can still block on the snippet read in
-// buildHTTPError, which is synchronous and capped in bytes (2 KiB) but not in time.
-// That exposure is pre-existing and strictly smaller than the unbounded io.ReadAll it
-// replaced; bounding it in time needs a bounded-time reader and would trade away the
-// body of a legitimately slow error response.
 func drainAndCloseErrorBody(body io.ReadCloser) {
 	if body == nil {
 		return
@@ -1062,16 +1064,17 @@ func drainErrorBody(body io.ReadCloser) {
 // node's own stack, so keep the delivering peer". A remote rate limit is neither a
 // local fault nor a peer fault, and must not perturb those decisions.
 //
-// The body is read up to maxHTTPErrorBodyBytes; anything beyond that is discarded
-// rather than retained in the error string, and the message says so. The snippet is
-// %q-escaped because this message is logged verbatim and forwarded to the peer
-// registry: raw peer bytes would otherwise let a peer embed newlines to forge log
-// lines, or terminal escapes, and would break the single-line log convention.
+// The error carries only the status code and the redacted URL, never any of the body.
+// The URL is chosen by the peer, so the body is whatever answers there: with a redirect
+// or a DataHub URL aimed at an internal service, that is a response from inside this
+// node's network. The error is logged, stored in the peer registry as LastCatchupError
+// and served by the Asset /peers endpoint, so an echoed body would hand that response
+// to an unauthenticated caller (bitcoin-sv/teranode#4855). The status code is enough
+// for every caller's decisions, which branch on the error type above.
 //
-// The remainder of the body is then drained and closed by drainAndCloseErrorBody,
-// bounded in bytes and in how long it may hold this function, so the connection can be
-// reused without a dribbling peer stalling the caller. The call is deferred so it also
-// covers the early return on a read error and any future early return added here.
+// The body is drained and closed by drainAndCloseErrorBody, bounded in bytes and in
+// how long it may hold this function, so the connection can be reused without a
+// dribbling peer stalling the caller.
 func buildHTTPError(resp *http.Response, rawURL string) error {
 	errFn := errors.NewServiceError
 	switch resp.StatusCode {
@@ -1083,40 +1086,9 @@ func buildHTTPError(resp *http.Response, rawURL string) error {
 		errFn = errors.NewServiceRateLimitedError
 	}
 
-	if resp.Body != nil {
-		// Ownership of the body transfers to the drain once this returns; the snippet
-		// read below completes first, because the deferred call runs last.
-		defer drainAndCloseErrorBody(resp.Body)
+	drainAndCloseErrorBody(resp.Body)
 
-		// Read one byte past the cap so truncation is detected by arrival of that
-		// byte, not by a length equality: io.LimitReader(body, max) returns exactly
-		// max bytes both for a body of exactly max and for a longer one, so
-		// len(b) == max would report complete peer errors as cut short — a false
-		// diagnostic in the very place an operator is trying to diagnose something.
-		// The extra byte is never rendered, so the %q-expansion bound documented on
-		// maxHTTPErrorBodyBytes is unchanged.
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes+1))
-		if readErr != nil {
-			return errFn("http request [%s] returned status code [%d]", rawURL, resp.StatusCode, readErr)
-		}
-
-		b := raw
-		truncated := len(raw) > maxHTTPErrorBodyBytes
-
-		if truncated {
-			b = raw[:maxHTTPErrorBodyBytes]
-		}
-
-		if b != nil {
-			if truncated {
-				return errFn("http request [%s] returned status code [%d] with body %q (truncated)", rawURL, resp.StatusCode, string(b))
-			}
-
-			return errFn("http request [%s] returned status code [%d] with body %q", rawURL, resp.StatusCode, string(b))
-		}
-	}
-
-	return errFn("http request [%s] returned status code [%d]", rawURL, resp.StatusCode)
+	return errFn("http request [%s] returned status code [%d]", urlutil.RedactString(rawURL), resp.StatusCode)
 }
 
 // parseRetryAfter parses an HTTP Retry-After header value into a duration.
@@ -1301,7 +1273,7 @@ func rejectedError(url string, attempts int, lastErr error) error {
 		errFn = errors.NewServiceRateLimitedError
 	}
 
-	return errFn("http request [%s] still rejected after %d attempts", url, attempts, lastErr)
+	return errFn("http request [%s] still rejected after %d attempts", urlutil.RedactString(url), attempts, lastErr)
 }
 
 // rejectionOrContextError returns err, unless the caller's deadline ran out after the server
@@ -1365,7 +1337,7 @@ func doHTTPRequestWithRetryAfter(ctx context.Context, timeoutMs int, rawURL stri
 
 		cancelFn()
 
-		return nil, 0, resp.StatusCode, errors.NewServiceError("http request [%s] returned HTML - assume bad URL", rawURL)
+		return nil, 0, resp.StatusCode, errors.NewServiceError("http request [%s] returned HTML - assume bad URL", urlutil.RedactString(rawURL))
 	}
 
 	return &readCloserWithCancel{ReadCloser: resp.Body, cancelFn: cancelFn}, 0, resp.StatusCode, nil

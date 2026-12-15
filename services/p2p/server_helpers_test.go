@@ -78,12 +78,12 @@ func TestServerHelpers_ReconcileConnectionStates_SyncsBothDirections(t *testing.
 	unknownID := mustNewPeerID(t)
 	missedID := mustNewPeerID(t)
 
-	s.addConnectedPeer(liveID, "", 0, nil, "")
-	s.addConnectedPeer(goneID, "", 0, nil, "")
-	s.addConnectedPeer(unknownID, "", 0, nil, "")
+	s.addConnectedPeer(liveID, "", peerHeightClaim{}, nil, "")
+	s.addConnectedPeer(goneID, "", peerHeightClaim{}, nil, "")
+	s.addConnectedPeer(unknownID, "", peerHeightClaim{}, nil, "")
 	// missed is live but its messages arrived before the liveness snapshot
 	// included it, so the hot path only registered it as gossiped.
-	s.addPeer(missedID, "", 0, nil, "")
+	s.addPeer(missedID, "", peerHeightClaim{}, nil, "")
 
 	// live and missed have open connections (Addrs populated from the host's
 	// connections), gone is a known topic peer whose connection closed
@@ -119,7 +119,7 @@ func TestServerHelpers_StartPeerMapCleanup_RunsReconcile(t *testing.T) {
 	s.registryBatcher = newPeerRegistryBatcher(context.Background(), s.logger, s.peerRegistry, 0)
 
 	stale := mustNewPeerID(t)
-	s.addConnectedPeer(stale, "", 0, nil, "")
+	s.addConnectedPeer(stale, "", peerHeightClaim{}, nil, "")
 
 	// Known topic peer with no open connection: the ticker-driven reconcile
 	// must clear its stale connected flag.
@@ -146,7 +146,7 @@ func TestServerHelpers_ReconcileConnectionStates_ErrorAndGuardPaths(t *testing.T
 	// ListPeers failure: the pass is skipped and flags stay untouched.
 	s3, reg3 := newServerWithLocalRegistry(t)
 	stale := mustNewPeerID(t)
-	s3.addConnectedPeer(stale, "", 0, nil, "")
+	s3.addConnectedPeer(stale, "", peerHeightClaim{}, nil, "")
 	counting := newCountingRegistryClient(s3.peerRegistry)
 	s3.peerRegistry = counting
 	s3.P2PClient = &MockServerP2PClient{peers: []p2pMessageBus.PeerInfo{{ID: stale.String()}}}
@@ -160,7 +160,7 @@ func TestServerHelpers_ReconcileConnectionStates_ErrorAndGuardPaths(t *testing.T
 	// UpdateConnectionState failures: the loop logs and continues, covering
 	// both the clear and the flag direction.
 	live := mustNewPeerID(t)
-	s3.addPeer(live, "", 0, nil, "")
+	s3.addPeer(live, "", peerHeightClaim{}, nil, "")
 	s3.P2PClient = &MockServerP2PClient{peers: []p2pMessageBus.PeerInfo{
 		{ID: stale.String()},
 		{ID: live.String(), Addrs: []string{"/ip4/10.0.0.9/tcp/9905"}},
@@ -256,7 +256,7 @@ func TestServerHelpers_AddPeer_Registers(t *testing.T) {
 	s, reg := newServerWithLocalRegistry(t)
 	pid := mustNewPeerID(t)
 
-	s.addPeer(pid, "client/1.0", 100, nil, "http://peer.example")
+	s.addPeer(pid, "client/1.0", peerHeightClaim{Height: 100, AdvertisedHeight: 100}, nil, "http://peer.example")
 
 	got, ok := reg.Get(pid.String())
 	require.True(t, ok)
@@ -269,7 +269,7 @@ func TestServerHelpers_AddConnectedPeer_FlipsConnected(t *testing.T) {
 	s, reg := newServerWithLocalRegistry(t)
 	pid := mustNewPeerID(t)
 
-	s.addConnectedPeer(pid, "", 50, nil, "")
+	s.addConnectedPeer(pid, "", peerHeightClaim{Height: 50, AdvertisedHeight: 50}, nil, "")
 
 	got, ok := reg.Get(pid.String())
 	require.True(t, ok)
@@ -279,7 +279,7 @@ func TestServerHelpers_AddConnectedPeer_FlipsConnected(t *testing.T) {
 func TestServerHelpers_RemovePeer_DropsEntry(t *testing.T) {
 	s, reg := newServerWithLocalRegistry(t)
 	pid := mustNewPeerID(t)
-	s.addConnectedPeer(pid, "", 1, nil, "")
+	s.addConnectedPeer(pid, "", peerHeightClaim{Height: 1, AdvertisedHeight: 1}, nil, "")
 	require.Equal(t, 1, reg.Count())
 
 	s.removePeer(pid)
@@ -294,7 +294,7 @@ func TestServerHelpers_GetPeer_FoundAndNotFound(t *testing.T) {
 	_, found := s.getPeer(pid)
 	require.False(t, found)
 
-	s.addPeer(pid, "", 1, nil, "")
+	s.addPeer(pid, "", peerHeightClaim{Height: 1, AdvertisedHeight: 1}, nil, "")
 	got, found := s.getPeer(pid)
 	require.True(t, found)
 	require.Equal(t, pid.String(), got.ID)
@@ -303,7 +303,7 @@ func TestServerHelpers_GetPeer_FoundAndNotFound(t *testing.T) {
 func TestServerHelpers_UpdateStorage_PersistsMode(t *testing.T) {
 	s, reg := newServerWithLocalRegistry(t)
 	pid := mustNewPeerID(t)
-	s.addPeer(pid, "", 1, nil, "")
+	s.addPeer(pid, "", peerHeightClaim{Height: 1, AdvertisedHeight: 1}, nil, "")
 
 	s.updateStorage(pid, "pruned")
 	got, _ := reg.Get(pid.String())
@@ -334,9 +334,9 @@ func TestServerHelpers_InjectPeerForTesting_MarksFull(t *testing.T) {
 func TestGetNodeStatusMessage_CountsOnlyConnectedPeers(t *testing.T) {
 	s, _ := newServerWithLocalRegistry(t)
 
-	s.addConnectedPeer(mustNewPeerID(t), "client/1.0", 10, nil, "")
-	s.addConnectedPeer(mustNewPeerID(t), "client/1.0", 20, nil, "")
-	s.addPeer(mustNewPeerID(t), "client/1.0", 30, nil, "") // gossiped, not connected
+	s.addConnectedPeer(mustNewPeerID(t), "client/1.0", peerHeightClaim{Height: 10, AdvertisedHeight: 10}, nil, "")
+	s.addConnectedPeer(mustNewPeerID(t), "client/1.0", peerHeightClaim{Height: 20, AdvertisedHeight: 20}, nil, "")
+	s.addPeer(mustNewPeerID(t), "client/1.0", peerHeightClaim{Height: 30, AdvertisedHeight: 30}, nil, "") // gossiped, not connected
 
 	msg := s.getNodeStatusMessage(context.Background())
 	require.NotNil(t, msg)
@@ -394,7 +394,7 @@ func TestServerHelpers_GetPeerIDFromDataHubURL(t *testing.T) {
 
 	require.Empty(t, s.getPeerIDFromDataHubURL("http://anywhere"))
 
-	s.addPeer(pid, "", 1, nil, "http://datahub.example/api/v1")
+	s.addPeer(pid, "", peerHeightClaim{Height: 1, AdvertisedHeight: 1}, nil, "http://datahub.example/api/v1")
 
 	require.Equal(t, pid.String(), s.getPeerIDFromDataHubURL("http://datahub.example/api/v1"))
 	require.Empty(t, s.getPeerIDFromDataHubURL("http://other.example"))
@@ -541,16 +541,19 @@ func TestHandleNodeStatusTopic_BoundsInflatedAdvertisedHeight(t *testing.T) {
 
 	s.handleNodeStatusTopic(context.Background(), msgBytes, remote.String())
 
-	expectedHeight := uint32(10_100)
 	got, ok := reg.Get(remote.String())
 	require.True(t, ok)
-	require.Equal(t, expectedHeight, got.Height)
+	require.Equal(t, uint32(10_100), got.Height,
+		"registry height drives sync decisions, so it stays capped at localHeight+maxLead")
+	require.Equal(t, uint32(1_000_000), got.AdvertisedHeight,
+		"the registry also keeps the peer's raw claim, for operator-facing display")
 	require.NotNil(t, got.BlockHash)
 	require.Equal(t, blockHash, got.BlockHash.String())
 
 	select {
 	case notification := <-s.notificationCh:
-		require.Equal(t, expectedHeight, notification.BestHeight)
+		require.Equal(t, uint32(1_000_000), notification.BestHeight,
+			"the notification is telemetry, so it reports what the peer advertised, not the cap")
 		require.Equal(t, blockHash, notification.BestBlockHash)
 	default:
 		t.Fatal("expected node_status notification")
@@ -580,16 +583,19 @@ func TestHandleBlockTopic_BoundsInflatedAdvertisedHeight(t *testing.T) {
 
 	s.handleBlockTopic(context.Background(), msgBytes, remote.String())
 
-	expectedHeight := uint32(10_100)
 	got, ok := reg.Get(remote.String())
 	require.True(t, ok)
-	require.Equal(t, expectedHeight, got.Height)
+	require.Equal(t, uint32(10_100), got.Height,
+		"registry height drives sync decisions, so it stays capped at localHeight+maxLead")
+	require.Equal(t, uint32(1_000_000), got.AdvertisedHeight,
+		"the registry also keeps the peer's raw claim, for operator-facing display")
 	require.NotNil(t, got.BlockHash)
 	require.Equal(t, blockHash, got.BlockHash.String())
 
 	select {
 	case notification := <-s.notificationCh:
-		require.Equal(t, expectedHeight, notification.Height)
+		require.Equal(t, uint32(1_000_000), notification.Height,
+			"the notification is telemetry, so it reports what the peer advertised, not the cap")
 		require.Equal(t, blockHash, notification.Hash)
 	default:
 		t.Fatal("expected block notification")
@@ -954,6 +960,49 @@ func TestIsUnsafeIP(t *testing.T) {
 		// Unspecified addresses
 		{"unspecified_ipv4", "0.0.0.0", "unspecified address"},
 		{"unspecified_ipv6", "::", "unspecified address"},
+
+		// Shared address space (RFC 6598): carrier NAT and Tailscale overlays.
+		{"shared_low", "100.64.0.1", "shared address space (RFC 6598)"},
+		{"shared_mid", "100.100.100.100", "shared address space (RFC 6598)"},
+		{"shared_high", "100.127.255.255", "shared address space (RFC 6598)"},
+		{"shared_ipv4_mapped", "::ffff:100.64.0.1", "shared address space (RFC 6598)"},
+		{"just_below_shared_is_public", "100.63.255.255", ""},
+		{"just_above_shared_is_public", "100.128.0.0", ""},
+
+		// Other IANA special-purpose IPv4 blocks.
+		{"this_network", "0.0.0.1", "this-network address"},
+		{"ietf_assignment", "192.0.0.1", "IETF protocol assignment address"},
+		{"just_above_ietf_is_public", "192.0.1.1", ""},
+		{"test_net_1", "192.0.2.1", "documentation address"},
+		{"test_net_2", "198.51.100.7", "documentation address"},
+		{"test_net_3", "203.0.113.9", "documentation address"},
+		{"benchmarking_low", "198.18.0.1", "benchmarking address"},
+		{"benchmarking_high", "198.19.255.255", "benchmarking address"},
+		{"just_below_benchmarking_is_public", "198.17.255.255", ""},
+		{"reserved_240", "240.0.0.1", "reserved address"},
+		{"six_to_four_relay_anycast", "192.88.99.1", "6to4 relay anycast address"},
+		{"multicast_ipv4", "224.0.1.1", "multicast address"},
+		{"multicast_ipv4_high", "239.255.255.250", "multicast address"},
+		{"broadcast", "255.255.255.255", "broadcast address"},
+
+		// IPv6 special-purpose blocks.
+		{"multicast_ipv6", "ff0e::1", "multicast address"},
+		{"nat64", "64:ff9b::7f00:1", "NAT64 address"},
+		{"nat64_local", "64:ff9b:1::1", "local-use NAT64 address"},
+		{"discard_only", "100::1", "discard-only address"},
+		{"teredo", "2001::1", "Teredo address"},
+		{"doc_ipv6", "2001:db8::1", "documentation address"},
+		{"six_to_four", "2002:a00:1::1", "6to4 address"},
+		{"ipv4_compatible_embeds_private", "::a00:1", "IPv4-compatible address"},
+		{"ipv4_compatible_embeds_public", "::808:808", "IPv4-compatible address"},
+		{"public_ipv6_next_to_teredo", "2001:1::1", ""},
+		{"benchmarking_ipv6", "2001:2::1", "benchmarking address"},
+		{"orchid", "2001:10::1", "ORCHID address"},
+		{"orchid_v2", "2001:20::1", "ORCHID address"},
+		{"doc_ipv6_3fff", "3fff::1", "documentation address"},
+		{"srv6_sid", "5f00::1", "SRv6 SID address"},
+		{"site_local", "fec0::1", "site-local address"},
+		{"ipv4_translated", "::ffff:0:808:808", "IPv4-translated address"},
 	}
 
 	for _, tt := range tests {
@@ -1005,6 +1054,12 @@ func TestValidateDataHubURL(t *testing.T) {
 		{"valid_with_port", "http://example.com:8080/api", false, ""},
 		{"valid_public_ip", "http://8.8.8.8/api", false, ""},
 		{"valid_public_ipv6", "http://[2607:f8b0:4004:800::200e]/api", false, ""},
+
+		// Shared address space / carrier NAT (RFC 6598) is not IsPrivate, but
+		// is where a Tailscale-style overlay lives.
+		{"shared_address_space", "http://100.100.100.100:8090/api/v1", true, "shared address space"},
+		{"benchmarking_range", "http://198.18.0.1/api", true, "benchmarking"},
+		{"multicast_literal", "http://224.0.1.1/api", true, "multicast"},
 
 		// Empty URL
 		{"empty_url", "", true, "empty"},
@@ -1117,39 +1172,219 @@ func TestServerHelpers_SanitizeAdvertisedTip_ClampsAndOverflow(t *testing.T) {
 	t.Run("within lead is returned unchanged", func(t *testing.T) {
 		s, _ := newServerWithLocalRegistry(t)
 		s.settings.P2P.MaxUnvalidatedAdvertisedHeightLead = 50
-		height, hash, ok := s.sanitizeAdvertisedTip(pid, 140, validHash, 100)
+		heights, hash, ok := s.sanitizeAdvertisedTip(pid, 140, validHash, 100)
 		require.True(t, ok)
 		require.NotNil(t, hash)
-		require.Equal(t, uint32(140), height)
+		require.Equal(t, uint32(140), heights.Height)
+		require.Equal(t, uint32(140), heights.AdvertisedHeight)
 	})
 
 	t.Run("beyond lead is capped to local height plus lead", func(t *testing.T) {
 		s, _ := newServerWithLocalRegistry(t)
 		s.settings.P2P.MaxUnvalidatedAdvertisedHeightLead = 10
-		height, hash, ok := s.sanitizeAdvertisedTip(pid, 1000, validHash, 100)
+		heights, hash, ok := s.sanitizeAdvertisedTip(pid, 1000, validHash, 100)
 		require.True(t, ok)
 		require.NotNil(t, hash)
-		require.Equal(t, uint32(110), height, "capped to localHeight+maxLead")
+		require.Equal(t, uint32(110), heights.Height, "capped to localHeight+maxLead")
+		require.Equal(t, uint32(1000), heights.AdvertisedHeight, "the advertised value is not tied to local progress")
 	})
 
 	t.Run("uint32 overflow clamps the ceiling instead of wrapping", func(t *testing.T) {
-		s, _ := newServerWithLocalRegistry(t)
+		s, reg := newServerWithLocalRegistry(t)
 		s.settings.P2P.MaxUnvalidatedAdvertisedHeightLead = 100
 		localHeight := ^uint32(0) - 5 // localHeight+maxLead overflows uint32
-		height, hash, ok := s.sanitizeAdvertisedTip(pid, ^uint32(0), validHash, localHeight)
+		reg.Register(&blockchain.PeerInfo{ID: pid})
+		heights, hash, ok := s.sanitizeAdvertisedTip(pid, ^uint32(0), validHash, localHeight)
 		require.True(t, ok)
 		require.NotNil(t, hash)
-		require.Equal(t, ^uint32(0), height,
+		require.Equal(t, ^uint32(0), heights.Height,
 			"ceiling clamps to max uint32 so a near-max advertisement is accepted, not wrapped")
+		require.Equal(t, ^uint32(0), heights.AdvertisedHeight,
+			"a claim inside the local+lead window is not implausible, whatever its absolute value")
+
+		got, ok := reg.Get(pid)
+		require.True(t, ok)
+		require.Zero(t, got.BanScore, "a claim inside the local+lead window must not be scored")
+	})
+
+	t.Run("advertised height at the plausibility ceiling is accepted", func(t *testing.T) {
+		s, reg := newServerWithLocalRegistry(t)
+		s.settings.P2P.MaxUnvalidatedAdvertisedHeightLead = 10_000
+		reg.Register(&blockchain.PeerInfo{ID: pid})
+		heights, hash, ok := s.sanitizeAdvertisedTip(pid, maxPlausibleAdvertisedHeight, validHash, 900_000)
+		require.True(t, ok)
+		require.NotNil(t, hash)
+		require.Equal(t, uint32(910_000), heights.Height, "sync cap still applies to the local+lead ceiling")
+		require.Equal(t, uint32(maxPlausibleAdvertisedHeight), heights.AdvertisedHeight)
+
+		got, ok := reg.Get(pid)
+		require.True(t, ok)
+		require.Zero(t, got.BanScore, "a claim at the ceiling is plausible and must not be scored")
+	})
+
+	t.Run("implausible advertised height is rejected and scored as a protocol violation", func(t *testing.T) {
+		s, reg := newServerWithLocalRegistry(t)
+		s.settings.P2P.MaxUnvalidatedAdvertisedHeightLead = 10_000
+		reg.Register(&blockchain.PeerInfo{ID: pid})
+		heights, hash, ok := s.sanitizeAdvertisedTip(pid, maxPlausibleAdvertisedHeight+1, validHash, 900_000)
+		require.False(t, ok, "a claim beyond the plausibility ceiling must not be stored or displayed")
+		require.Nil(t, hash)
+		require.Equal(t, uint32(0), heights.Height)
+		require.Equal(t, uint32(0), heights.AdvertisedHeight)
+
+		got, scored := reg.Get(pid)
+		require.True(t, scored, "the peer must be charged for the implausible claim")
+		require.Positive(t, got.BanScore)
+	})
+
+	t.Run("uint32-max claim from a peer far ahead of local progress is rejected", func(t *testing.T) {
+		s, reg := newServerWithLocalRegistry(t)
+		reg.Register(&blockchain.PeerInfo{ID: pid})
+		heights, _, ok := s.sanitizeAdvertisedTip(pid, ^uint32(0), validHash, 900_000)
+		require.False(t, ok)
+		require.Equal(t, uint32(0), heights.AdvertisedHeight)
+
+		got, scored := reg.Get(pid)
+		require.True(t, scored)
+		require.Positive(t, got.BanScore)
 	})
 
 	t.Run("invalid hash is rejected", func(t *testing.T) {
 		s, _ := newServerWithLocalRegistry(t)
-		height, hash, ok := s.sanitizeAdvertisedTip(pid, 100, "not-a-hash", 100)
+		heights, hash, ok := s.sanitizeAdvertisedTip(pid, 100, "not-a-hash", 100)
 		require.False(t, ok)
 		require.Nil(t, hash)
-		require.Equal(t, uint32(0), height)
+		require.Equal(t, uint32(0), heights.Height)
+		require.Equal(t, uint32(0), heights.AdvertisedHeight)
 	})
+
+	// chainhash.NewHashFromStr zero-pads anything shorter than 64 hex chars
+	// (the empty string decodes to the all-zero hash with a nil error), so
+	// without an explicit length check an omitted best_block_hash would
+	// register the peer with a "known" tip of 0000...00.
+	// Only unscored node_status reaches the length check, so its rejection
+	// must stay below Warn or a peer gets a free per-message log line.
+	for name, advertised := range map[string]string{"empty hash is rejected": "", "short hash is rejected": validHash[:63]} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newServerWithLocalRegistry(t)
+			capture := &captureLogger{}
+			s.logger = capture
+			_, hash, ok := s.sanitizeAdvertisedTip(pid, 100, advertised, 100)
+			require.False(t, ok)
+			require.Nil(t, hash)
+			require.Empty(t, capture.warns, "an unscored tip rejection must not log at Warn")
+		})
+	}
+}
+
+// parseHash must enforce the full 64-hex-char form for the same reason as
+// sanitizeAdvertisedTip: chainhash.NewHashFromStr silently zero-pads.
+func TestServerHelpers_ParseHash_RequiresFullLength(t *testing.T) {
+	s, _ := newServerWithLocalRegistry(t)
+
+	const validHash = "0000000000000000000000000000000000000000000000000000000000000001"
+
+	hash, err := s.parseHash(validHash, "test")
+	require.NoError(t, err)
+	require.Equal(t, validHash, hash.String())
+
+	// Sanity-check the premise this guard exists for.
+	padded, err := chainhash.NewHashFromStr("")
+	require.NoError(t, err, "premise: chainhash accepts the empty string")
+	require.Equal(t, chainhash.Hash{}, *padded, "premise: it decodes to the all-zero hash")
+
+	for _, bad := range []string{"", "0", validHash[:63], strings.Repeat("0", 65)} {
+		_, err := s.parseHash(bad, "test")
+		require.Error(t, err, "hash of length %d must be rejected", len(bad))
+	}
+}
+
+// TestHandleBlockTopic_RejectsImplausibleAdvertisedHeight checks that a block
+// announcement beyond the plausibility ceiling reaches no operator-facing
+// surface and no catchup trigger, and that the announcing peer is scored.
+func TestHandleBlockTopic_RejectsImplausibleAdvertisedHeight(t *testing.T) {
+	s, reg := newServerWithLocalRegistry(t)
+	setServerLocalHeight(t, s, 900_000)
+
+	self := mustNewPeerID(t)
+	mockP2P := new(MockServerP2PClient)
+	mockP2P.peerID = self
+	s.P2PClient = mockP2P
+	s.notificationCh = make(chan *notificationMsg, 1)
+
+	producer := kafka.NewKafkaAsyncProducerMock()
+	s.blocksKafkaProducerClient = producer
+
+	remote := mustNewPeerID(t)
+	reg.Register(&blockchain.PeerInfo{ID: remote.String()})
+
+	msgBytes, err := json.Marshal(BlockMessage{
+		PeerID:     remote.String(),
+		ClientName: "client/1.0",
+		Hash:       chainhash.HashH([]byte("implausible block")).String(),
+		Height:     maxPlausibleAdvertisedHeight + 1,
+		DataHubURL: "http://example.com:8090",
+	})
+	require.NoError(t, err)
+
+	s.handleBlockTopic(context.Background(), msgBytes, remote.String())
+
+	select {
+	case notification := <-s.notificationCh:
+		t.Fatalf("unexpected block notification for an implausible height: %+v", notification)
+	default:
+	}
+
+	select {
+	case published := <-producer.PublishChannel():
+		t.Fatalf("unexpected Kafka publish for an implausible height: %+v", published)
+	default:
+	}
+
+	got, ok := reg.Get(remote.String())
+	require.True(t, ok)
+	require.Equal(t, blockchain.DefaultBanConfig().ReasonPoints[ReasonProtocolViolation], got.BanScore,
+		"the announcing peer must be charged exactly one protocol violation")
+	require.Zero(t, got.Height, "the implausible claim must not reach the sync height")
+	require.Zero(t, got.AdvertisedHeight, "the implausible claim must not reach the displayed height")
+}
+
+// TestHandleNodeStatusTopic_RejectsImplausibleAdvertisedHeight checks that a
+// node_status beyond the plausibility ceiling is still relayed for monitoring
+// but without the height, is never stored, and costs the peer ban score.
+func TestHandleNodeStatusTopic_RejectsImplausibleAdvertisedHeight(t *testing.T) {
+	s, reg := newServerWithLocalRegistry(t)
+	setServerLocalHeight(t, s, 900_000)
+
+	self := mustNewPeerID(t)
+	mockP2P := new(MockServerP2PClient)
+	mockP2P.peerID = self
+	s.P2PClient = mockP2P
+	s.notificationCh = make(chan *notificationMsg, 1)
+
+	remote := mustNewPeerID(t)
+	msgBytes, err := json.Marshal(NodeStatusMessage{
+		PeerID:        remote.String(),
+		BestHeight:    maxPlausibleAdvertisedHeight + 1,
+		BestBlockHash: chainhash.HashH([]byte("implausible tip")).String(),
+	})
+	require.NoError(t, err)
+
+	s.handleNodeStatusTopic(context.Background(), msgBytes, remote.String())
+
+	select {
+	case notification := <-s.notificationCh:
+		require.Zero(t, notification.BestHeight, "the implausible height must not reach WebSocket clients")
+		require.Empty(t, notification.BestBlockHash, "the hash paired with a rejected height must not be relayed")
+	default:
+		t.Fatal("expected node_status notification")
+	}
+
+	got, ok := reg.Get(remote.String())
+	require.True(t, ok)
+	require.Positive(t, got.BanScore, "the advertising peer must be charged a protocol violation")
+	require.Zero(t, got.Height, "the implausible claim must not reach the sync height")
+	require.Zero(t, got.AdvertisedHeight, "the implausible claim must not reach the displayed height")
 }
 
 // TestHandleBlockTopic_RejectsBlacklistedDataHubURL guards the fix for block
@@ -1386,12 +1621,13 @@ func TestServerGetPeersReturnsConnectedPeersWithHeight(t *testing.T) {
 	connectedPID := mustNewPeerID(t)
 	disconnectedPID := mustNewPeerID(t)
 
-	s.addConnectedPeer(connectedPID, "client/1.0", 123, nil, "")
-	s.addPeer(disconnectedPID, "client/1.0", 99, nil, "")
+	s.addConnectedPeer(connectedPID, "client/1.0", peerHeightClaim{Height: 123, AdvertisedHeight: 962710}, nil, "")
+	s.addPeer(disconnectedPID, "client/1.0", peerHeightClaim{Height: 99, AdvertisedHeight: 99}, nil, "")
 
 	resp, err := s.GetPeers(context.Background(), &emptypb.Empty{})
 	require.NoError(t, err)
 	require.Len(t, resp.Peers, 1, "disconnected peers must be excluded")
 	require.Equal(t, connectedPID.String(), resp.Peers[0].Id)
-	require.Equal(t, uint32(123), resp.Peers[0].CurrentHeight)
+	require.Equal(t, uint32(123), resp.Peers[0].CurrentHeight, "sync-decision height stays capped")
+	require.Equal(t, uint32(962710), resp.Peers[0].AdvertisedHeight, "raw advertised claim must reach the GetPeers contract too")
 }

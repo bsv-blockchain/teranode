@@ -2,6 +2,7 @@ package util
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -114,6 +115,8 @@ func TestValidateAdminAPIKey(t *testing.T) {
 			if tt.wantError {
 				require.NotEmpty(t, logger.errors, "expected a placeholder-ignored error log")
 				require.Contains(t, logger.errors[0], "grpc_admin_api_key")
+				// Even a public placeholder is a configured credential value: never echo it.
+				require.NotContains(t, logger.errors[0], strings.TrimSpace(tt.apiKey))
 			} else {
 				require.Empty(t, logger.errors, "did not expect an error log, got %v", logger.errors)
 			}

@@ -6,7 +6,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/sighash"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/bsv-blockchain/teranode/services/legacy/bsvutil"
+	hash "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +38,7 @@ func TestScriptTests(t *testing.T) {
 		script := &bscript.Script{}
 		_ = script.AppendOpcodes(bscript.OpDUP)
 		_ = script.AppendOpcodes(bscript.OpHASH160)
-		_ = script.AppendPushData(bsvutil.Hash160(pubkey))
+		_ = script.AppendPushData(hash.Hash160(pubkey))
 		_ = script.AppendOpcodes(bscript.OpEQUALVERIFY)
 		_ = script.AppendOpcodes(bscript.OpCHECKSIG)
 		return script
@@ -1474,7 +1474,6 @@ func TestScriptTests(t *testing.T) {
 				SCRIPT_ERR_UNSATISFIED_LOCKTIME: "go-bdk locktime enforcement differs",
 				SCRIPT_ERR_SIG_PUSHONLY:         "go-bdk may not enforce SIGPUSHONLY",
 				SCRIPT_ERR_SIG_HASHTYPE:         "go-bdk may not enforce strict sighash types",
-				SCRIPT_ERR_SCRIPTNUM_OVERFLOW:   "go-bdk may handle large numbers differently",
 				SCRIPT_ERR_STACK_SIZE:           "go-bdk may have different stack limits",
 				SCRIPT_ERR_SCRIPT_SIZE:          "go-bdk may have different script size limits",
 				SCRIPT_ERR_OP_COUNT:             "go-bdk may have different op count limits",

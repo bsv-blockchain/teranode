@@ -150,8 +150,8 @@ The service exposes the following HTTP endpoints:
 - `GET /health`: Check the health status of the service.
 - `HEAD /blob/{key}.{fileType}`: Check if a blob exists.
 - `GET /blob/{key}.{fileType}`: Retrieve a blob (supports Range headers for partial content).
-- `POST /blob/{key}.{fileType}`: Store a blob; replaces an existing one only for an authenticated request that sets `allowOverwrite=true`.
-- `PATCH /blob/{key}.{fileType}`: Set the delete-at-height (DAH) value for a blob via `dah` query parameter.
+- `POST /blob/{key}.{fileType}`: Store a blob; replaces an existing one only for an authenticated request that sets `allowOverwrite=true`. `formatVersion=2` writes the 2.0 header, which only `tx` and `outputs` files have; any other version, or a file type without a 2.0 header, is refused with 400.
+- `PATCH /blob/{key}.{fileType}`: Set the delete-at-height (DAH) value for a blob via `dah` query parameter. With `extendDah` instead, the request only moves a scheduled deletion later and never schedules one; it wins over `dah` if both are sent.
 - `DELETE /blob/{key}.{fileType}`: Delete a blob.
 
 Note: `{key}` is a base64-encoded blob identifier and `{fileType}` is the file extension corresponding to the blob type.
@@ -178,7 +178,7 @@ returned as a configuration error.
 3. **DAH Management**: Allows setting and retrieving Delete-At-Height values for blob lifecycle management.
 4. **Streaming**: Supports streaming for both storing and retrieving blobs.
 5. **Metadata Support**: Allows retrieving header and footer metadata from blobs.
-6. **Atomic Writes with Error Recovery**: `SetFromReader` uses temporary files and atomic rename, with automatic cleanup on errors.
+6. **Atomic Writes with Error Recovery**: `SetFromReader` uses temporary files and atomic rename, with automatic cleanup on errors. A write that passes `options.WithExclusivePublish()` is published by hard link instead (see below).
 
 ## Error Handling
 
@@ -221,6 +221,8 @@ The service can be configured with various options through the `options.StoreOpt
 
 Query parameters are automatically converted to `options.FileOption` using `options.QueryToFileOptions()` for per-request configuration.
 
+The `filename` query parameter is untrusted input and is validated by `options.ValidateFilename()` before any backend sees it. It must be a single portable basename: non-empty, at most 255 bytes, not `.` or `..`, and free of slashes, backslashes, NUL bytes, colons and percent-encoded separators. Requests that fail this check receive `400 Bad Request`; for `POST`, `PATCH` and `DELETE` the check runs after the token check, so an unauthenticated mutation is refused with `401` first. The file and S3 backends apply the same rule to `WithFilename` internally, and the S3 backend additionally verifies that the final object key stays under the configured `subDirectory`.
+
 ## Streaming Write Safety (SetFromReader)
 
 The `SetFromReader` method provides safe streaming writes with automatic error recovery:
@@ -230,7 +232,16 @@ The `SetFromReader` method provides safe streaming writes with automatic error r
 The file-based blob store implements atomic writes using temporary files:
 
 1. Data is written to a temporary file (`.tmp` extension)
-2. On success, the temp file is atomically renamed to the final filename
+2. On success, the temp file is atomically renamed to the final filename. Without
+   `WithAllowOverwrite(true)` a key that already exists is refused with
+   `ErrBlobAlreadyExists` by a check made before the body is written; two writers that both
+   pass that check both publish, and the later rename replaces the earlier blob.
+   A write that also passes `options.WithExclusivePublish()` is instead hard-linked to its
+   final name, which fails with `ErrBlobAlreadyExists` if the name exists, so of two writers
+   racing on one key exactly one is told it created the blob. The legacy sync's subtree writer
+   (`services/legacy/netsync/subtree_writer.go`) is the only caller that passes it. A crash
+   between the link and the removal of the temporary name leaves a `.tmp` file that is a second
+   link to the blob, and a filesystem without hard links falls back to the rename.
 3. On error (including reader errors), the temp file is automatically deleted
 
 ### Abort Support via io.Pipe

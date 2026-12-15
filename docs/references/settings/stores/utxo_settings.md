@@ -7,9 +7,9 @@
 | Setting | Type | Default | Environment Variable | Usage |
 |---------|------|---------|---------------------|-------|
 | UtxoStore | *url.URL | "" | utxostore | **CRITICAL** - UTXO store backend URL |
-| BlockHeightRetention | uint32 | globalBlockHeightRetention | utxostore_blockHeightRetention | Block height retention period |
-| UnminedTxRetention | uint32 | globalBlockHeightRetention/2 | utxostore_unminedTxRetention | Unmined transaction retention |
-| ParentPreservationBlocks | uint32 | blocksInADayOnAverage*10 | utxostore_parentPreservationBlocks | Parent preservation period |
+| BlockHeightRetention | uint32 | 288 (globalBlockHeightRetention) | utxostore_blockHeightRetention | Block height retention period |
+| UnminedTxRetention | uint32 | 144 (globalBlockHeightRetention/2) | utxostore_unminedTxRetention | Unmined transaction retention |
+| ParentPreservationBlocks | uint32 | 1440 (blocksInADayOnAverage*10) | utxostore_parentPreservationBlocks | Parent preservation period |
 | OutpointBatcherSize | int | 100 | utxostore_outpointBatcherSize | Outpoint operation batch size |
 | OutpointBatcherDurationMillis | int | 10 | utxostore_outpointBatcherDurationMillis | Outpoint batch duration |
 | SpendBatcherDurationMillis | int | 100 | utxostore_spendBatcherDurationMillis | Spend batch duration |
@@ -36,21 +36,47 @@
 | OutpointBatcherMaxConcurrent | int | 0 | utxostore_outpointBatcherMaxConcurrent | Per-batcher outpoint/decorate concurrency override, the #1187 read fan-out throttle (0 = inherit utxostore_batcherMaxConcurrent) |
 | DBTimeout | time.Duration | 5s | utxostore_dbTimeoutDuration | **CRITICAL** - Database operation timeout |
 | UseExternalTxCache | bool | true | utxostore_useExternalTxCache | External transaction cache usage |
-| ExternalTxCacheMaxItems | int | 1024 | utxostore_externalTxCacheMaxItems | Max entries in each external transaction cache (0 = unbounded) |
+| ExternalTxCacheMaxItems | int | 1024 | utxostore_externalTxCacheMaxItems | Max entries in the full external transaction cache (0 = unbounded) |
+| ExternalOutputsCacheMaxBytes | int64 | 268435456 | utxostore_externalOutputsCacheMaxBytes | Byte budget of the Aerospike cache of external parents' outputs for outpoint lookups (0 = no byte bound) |
 | ExternalizeAllTransactions | bool | false | utxostore_externalizeAllTransactions | Transaction externalization control |
 | ExternalStoreConcurrency | int | 16 | utxostore_externalStoreConcurrency | Maximum concurrent external storage operations |
 | VerboseDebug | bool | false | utxostore_verbose_debug | Verbose debug logging |
-| UpdateTxMinedStatus | bool | true | utxostore_updateTxMinedStatus | Transaction mined status updates |
 | MaxMinedRoutines | int | 128 | utxostore_maxMinedRoutines | Max mined transaction routines |
 | MaxMinedBatchSize | int | 1024 | utxostore_maxMinedBatchSize | Max mined transaction batch size |
 | BlockHeightRetentionAdjustment | int32 | 0 | utxostore_blockHeightRetentionAdjustment | **CRITICAL** - Retention adjustment |
 | DisableDAHCleaner | bool | false | utxostore_disableDAHCleaner | **CRITICAL** - DAH cleaner process control |
-| PrunerParentUpdateBatcherSize | int | 2000 | utxostore_prunerParentUpdateBatcherSize | Pruner parent update batch size |
-| PrunerParentUpdateBatcherDurationMillis | int | 100 | utxostore_prunerParentUpdateBatcherDurationMillis | Pruner parent update batch duration |
-| PrunerDeleteBatcherSize | int | 5000 | utxostore_prunerDeleteBatcherSize | Pruner delete batch size |
-**Note**: PostgreSQL connection pool settings (MaxOpenConns, MaxIdleConns, ConnMaxLifetime, ConnMaxIdleTime) are now configured globally via `PostgresSettings`. See [Global Settings](../global_settings.md) for details.
-| PrunerDeleteBatcherDurationMillis | int | 100 | utxostore_prunerDeleteBatcherDurationMillis | Pruner delete batch duration |
-| PrunerMaxConcurrentOperations | int | 0 | utxostore_prunerMaxConcurrentOperations | Pruner max concurrent operations (0=use queue size) |
+| SkipTxBodyBelowCheckpoint | bool | false | utxostore_skipTxBodyBelowCheckpoint | utxoset and aerospike - skip the transaction body at or below the hardcoded checkpoint; an aerospike record keeps only the outputs a spend can read. Affects new creates only; `teranode-cli rewrite-body-records` backfills existing aerospike records |
+| TrimExternalBelowCheckpoint | bool | false | utxostore_trimExternalBelowCheckpoint | aerospike only - for a large transaction mined at or below the hardcoded checkpoint, write only the outputs that can ever be spent, spent or not (.outputs), instead of the full transaction (.tx). A create that runs create-first (utxostore_useCreateFirstOrder) keeps .tx; teranodecli trim-external-txs converts it later |
+| SpendJournalRetentionBlocks | uint32 | 288 | utxostore_spendJournalRetentionBlocks | utxoset only - blocks of spends the undo journal keeps for reorgs and the replay of an interrupted block; 0 is the default, values are held to 100 through 1440 |
+| RetainWindowsIndefinitely | bool | false | utxostore_retainWindowsIndefinitely | utxoset only - keep every tx_mined and undo partition instead of dropping them past retention; the stamp still runs, and the disk grows without bound |
+| NettedBelowWorkers | int | 16 | utxostore_nettedBelowWorkers | utxoset only - chunks of a list that the below-checkpoint netted write runs at once, each one database transaction; at most half of the pool's connections are used, whatever the value |
+| ConflictingChildrenMaxNodes | int | 100000 | utxostore_conflictingChildrenMaxNodes | Fail-closed node budget per root of a conflicting-descendant walk (<=0 = unlimited). Subtree validation walks a block's conflicting transactions as one batch from N roots (the transactions and their counter-spenders) and allows N × this budget: the old aggregate bound of N separate walks. Worst case, the visited set reaches N × this budget entries, and a single runaway cone fails after N × this budget reads rather than this budget. A walk that stops on the budget still rejects the block with `TX_INVALID` if it already reached a counter-conflicting transaction (a conflicting transaction, a counter-spender or a counter-spender's descendant) mined on the candidate chain; the conflicting transactions' own descendants are only checked for frozen outputs. Otherwise the block fails with `UTXO_WALK_LIMIT_EXCEEDED` and is retried |
+
+### PostgreSQL Connection Pool (PostgresPool)
+
+These settings override the [global Postgres pool settings](../global_settings.md#postgresql-connection-pool)
+for the UTXO store only. Each is read directly (not through `PostgresPool`'s own struct tags, which only
+describe the opaque `utxostore_postgres_pool` field as a whole) via `getPostgresPoolSettings("utxostore",
+...)`, and all default to the zero value. The family is six numeric/duration settings plus `RetryEnabled` and five circuit breaker settings
+(`utxostore_postgres_circuitBreakerEnabled`, `..._circuitBreakerFailureThreshold`, `..._circuitBreakerHalfOpenMax`,
+`..._circuitBreakerCooldown`, `..._circuitBreakerFailureWindow`; documented in the
+[global table](../global_settings.md#postgresql-connection-pool)). `PostgresPool` stays `nil` only when
+none of the twelve is configured: any non-zero numeric/duration value, `RetryEnabled=true`, or an
+explicit `CircuitBreakerEnabled` (`true` or `false`) creates it, so a lone `utxostore_postgres_retryEnabled = true`
+does take effect. Once the pool exists, zero numeric/duration values and an unset `CircuitBreakerEnabled`
+fall back to the global values; an explicit `CircuitBreakerEnabled=false` is preserved. `RetryEnabled` has
+no global fallback: the service's value (`false` included) replaces the global one outright. Note that
+`utxostore_postgres_retryEnabled = false` alone is indistinguishable from unset and does not create the pool.
+
+| Setting | Type | Default | Environment Variable | Usage |
+|---------|------|---------|---------------------|-------|
+| MaxOpenConns | int | 0 (falls back to global if unset) | utxostore_postgres_maxOpenConns | Maximum concurrent database connections |
+| MaxIdleConns | int | 0 (falls back to global if unset) | utxostore_postgres_maxIdleConns | Maximum idle connections in pool |
+| ConnMaxLifetime | time.Duration | 0 (falls back to global if unset) | utxostore_postgres_connMaxLifetime | Maximum connection reuse duration |
+| ConnMaxIdleTime | time.Duration | 0 (falls back to global if unset) | utxostore_postgres_connMaxIdleTime | Maximum idle time before closing |
+| RetryEnabled | bool | false (no global fallback; see above) | utxostore_postgres_retryEnabled | Enable retries for transient errors |
+| RetryMaxAttempts | int | 0 (falls back to global if unset) | utxostore_postgres_retryMaxAttempts | Maximum retry attempts |
+| RetryBaseDelay | time.Duration | 0 (falls back to global if unset) | utxostore_postgres_retryBaseDelay | Base delay for retry backoff |
 
 ## URL Query Parameters
 
@@ -129,7 +155,7 @@ Anything else — including unknown / non-aerospike errors — is treated as non
 
 ```text
 utxostore = "postgres://user:pass@host:5432/db?logging=true"
-utxostore_dbTimeout = "60s"
+utxostore_dbTimeoutDuration = "60s"
 ```
 
 ### Aerospike Store

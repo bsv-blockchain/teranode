@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -17,6 +18,41 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 )
+
+// minedLanePositionsKey is the context key of ContextWithMinedLanePositions.
+type minedLanePositionsKey struct{}
+
+// ContextWithMinedLanePositions returns ctx carrying positions, which UpdateTxMinedStatus hands to
+// every SetMinedMulti call of a run that marks a block mined (MinedBlockInfo.LanePositions), so
+// the store reports each record's own lane position into it. Block validation sets it only at
+// utxostore_laneMigration shadow; an unmarking run never passes it on.
+func ContextWithMinedLanePositions(ctx context.Context, positions *utxo.MinedLanePositions) context.Context {
+	return context.WithValue(ctx, minedLanePositionsKey{}, positions)
+}
+
+// txsWithoutRecordKey is the context key of ContextWithTxsWithoutRecord.
+type txsWithoutRecordKey struct{}
+
+// ContextWithTxsWithoutRecord returns ctx carrying, by subtree index, the node indexes of a block's
+// transactions stored without a record, which a run that marks the block mined passes over: quick
+// validation skipped their creates as data-only, and lists them in each subtree's lane bitmaps
+// file. Block validation sets it at utxostore_laneMigration shadow and the steps after it.
+func ContextWithTxsWithoutRecord(ctx context.Context, nodes map[int]*roaring64.Bitmap) context.Context {
+	return context.WithValue(ctx, txsWithoutRecordKey{}, nodes)
+}
+
+func txsWithoutRecordFrom(ctx context.Context) map[int]*roaring64.Bitmap {
+	nodes, _ := ctx.Value(txsWithoutRecordKey{}).(map[int]*roaring64.Bitmap)
+
+	return nodes
+}
+
+// minedLanePositionsFrom returns the collection ctx carries, or nil.
+func minedLanePositionsFrom(ctx context.Context) *utxo.MinedLanePositions {
+	positions, _ := ctx.Value(minedLanePositionsKey{}).(*utxo.MinedLanePositions)
+
+	return positions
+}
 
 type txMinedStatus interface {
 	SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error)
@@ -142,6 +178,14 @@ func initWorker(tSettings *settings.Settings) {
 	}()
 }
 
+// MinedWriteIncompleteKey is set to true in the data of the error UpdateTxMinedStatus returns when
+// the only records left unmarked are ones that do not exist: every failed batch's error says so
+// (utxo.SetMinedOnlyMissing), so the store marked each other transaction of it in full, and no batch
+// left a coverage gap. Nothing else was found: the batches that succeeded were checked against a
+// non-empty list of the chain's block ids and hold no transaction already on our chain, and the check
+// against older blocks ran. The transactions of the batches that failed are not checked.
+const MinedWriteIncompleteKey = "mined_write_incomplete"
+
 func UpdateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, txMetaStore txMinedStatus,
 	block *Block, blockID uint32, chainBlockIDs []uint32, onLongestChain bool, blockchainClient blockchainClientI, unsetMined ...bool) error {
 	// start the worker, if not already started
@@ -205,10 +249,6 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 	)
 	defer endSpan(err)
 
-	if !tSettings.UtxoStore.UpdateTxMinedStatus {
-		return nil
-	}
-
 	maxMinedBatchSize := tSettings.UtxoStore.MaxMinedBatchSize
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -219,9 +259,15 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 		blockInvalidErrorMu = sync.Mutex{}
 		setMinedErrorCount  = atomic.Uint64{}   // SetMinedMulti returned an error (I/O / store failure)
 		coverageGapCount    = atomic.Uint64{}   // SetMinedMulti returned success but a submitted tx was not durably tagged
+		unproven            = atomic.Bool{}     // a SetMinedMulti error does not say its only failures are missing records
 		oldBlockIDs         = make([]uint32, 0) // Collect old block IDs for slow-path
 		oldBlockIDsMu       sync.Mutex
 	)
+
+	var withoutRecord map[int]*roaring64.Bitmap
+	if !unsetMined {
+		withoutRecord = txsWithoutRecordFrom(ctx)
+	}
 
 	for subtreeIdx, subtree := range block.SubtreeSlices {
 		subtreeIdx := subtreeIdx
@@ -229,7 +275,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 
 		if subtree == nil {
 			if unsetMined {
-				// if unsetting, we can ignore missing subtrees
+				// A subtree of an invalid block that is absent from the store cannot be
+				// recovered by retrying: either it was never fetched, so no tx was tagged
+				// from it, or it has been pruned. The caller turns a transient read
+				// failure into an error before calling us, so only those cases reach here.
 				logger.Warnf("[UpdateTxMinedStatus][%s] unsetting mined status, missing subtree %d of %d - ignoring", block.String(), subtreeIdx, len(block.Subtrees))
 				continue
 			}
@@ -243,6 +292,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 			SubtreeIdx:     subtreeIdx,
 			OnLongestChain: onLongestChain,
 			UnsetMined:     unsetMined,
+		}
+
+		if !unsetMined {
+			minedBlockInfo.LanePositions = minedLanePositionsFrom(ctx)
 		}
 
 		g.Go(func() error {
@@ -278,7 +331,15 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 						// Phase 1: Fast path - check in-memory recent block IDs
 						if _, exists := chainBlockIDsMap[bID]; exists {
 							blockInvalidErrorMu.Lock()
-							blockInvalidError = errors.NewBlockInvalidError("[UpdateTxMinedStatus][%s] block contains a transaction already on our chain: %s, blockID %d (fast path)", block.Hash().String(), hash.String(), bID)
+							// The block id is the store's key, not a public identifier, so it
+							// is logged rather than put in the verdict. Once per block, and the
+							// first hit sets both: a block can carry this for every transaction
+							// it holds, and the verdict must name the transaction whose id was
+							// logged.
+							if blockInvalidError == nil {
+								logger.Warnf("[UpdateTxMinedStatus][%s] transaction %s is already on our chain in block ID %d (fast path)", block.Hash().String(), hash.String(), bID)
+								blockInvalidError = errors.NewBlockInvalidError("[UpdateTxMinedStatus][%s] block contains a transaction already on our chain: %s (fast path)", block.Hash().String(), hash.String())
+							}
 							blockInvalidErrorMu.Unlock()
 							continue
 						}
@@ -297,6 +358,8 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 				}
 			}
 
+			skip := withoutRecord[subtreeIdx]
+
 			for idx := 0; idx < len(subtree.Nodes); idx++ {
 				if subtree.Nodes[idx].Hash.IsEqual(subtreepkg.CoinbasePlaceholderHash) {
 					if subtreeIdx != 0 || idx != 0 {
@@ -306,9 +369,12 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 					continue
 				}
 
-				hashes = append(hashes, &subtree.Nodes[idx].Hash)
+				// A transaction stored without a record has nothing to mark.
+				if skip == nil || !skip.Contains(uint64(idx)) { //nolint:gosec // idx is never negative
+					hashes = append(hashes, &subtree.Nodes[idx].Hash)
+				}
 
-				if idx > 0 && idx%maxMinedBatchSize == 0 {
+				if idx > 0 && idx%maxMinedBatchSize == 0 && len(hashes) > 0 {
 					batchNr := idx / maxMinedBatchSize
 					batchTotal := len(subtree.Nodes) / maxMinedBatchSize
 
@@ -326,6 +392,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 						// Log error, increment counter, and continue processing all transactions
 						logger.Warnf("[UpdateTxMinedStatus][%s] error setting mined tx for batch %d/%d: %v", block.Hash().String(), batchNr, batchTotal, err)
 						setMinedErrorCount.Add(1)
+
+						if !utxo.SetMinedOnlyMissing(err) {
+							unproven.Store(true)
+						}
 					} else {
 						checkBatchResults(hashes, blockIDsMap)
 					}
@@ -349,6 +419,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 					// Log error, increment counter, and continue processing all transactions
 					logger.Warnf("[UpdateTxMinedStatus][%s] error setting mined tx for remainder batch: %v", block.Hash().String(), err)
 					setMinedErrorCount.Add(1)
+
+					if !utxo.SetMinedOnlyMissing(err) {
+						unproven.Store(true)
+					}
 				} else {
 					checkBatchResults(hashes, blockIDsMap)
 				}
@@ -399,7 +473,9 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 		}
 
 		if isAncestor {
-			return errors.NewBlockInvalidError("[UpdateTxMinedStatus][%s] block contains a transaction already on our chain (slow path detected, checked %d unique old block IDs)", block.Hash().String(), len(oldBlockIDsSlice))
+			logger.Warnf("[UpdateTxMinedStatus][%s] block contains a transaction already on our chain, found among %d unique old block IDs (slow path)", block.Hash().String(), len(oldBlockIDsSlice))
+
+			return errors.NewBlockInvalidError("[UpdateTxMinedStatus][%s] block contains a transaction already on our chain (slow path)", block.Hash().String())
 		}
 
 		logger.Debugf("[UpdateTxMinedStatus][%s] slow path check passed - %d old block IDs not ancestors of this block", block.Hash().String(), len(oldBlockIDsSlice))
@@ -408,23 +484,36 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 	// Check if there were any SetMinedMulti errors or coverage gaps. We track these
 	// separately so operators can distinguish a store I/O failure from a postcondition
 	// violation (the store returned nil error but didn't durably tag every submitted tx).
+	//
+	// Both paths return the error. On the unset path (reverting an invalid block) a
+	// swallowed failure let the caller set mined_set, so the block was never revisited
+	// and its transactions kept the stale tag. Unset is idempotent and a missing tx is a
+	// no-op in the store, so an error here is a real store fault and a retry can clear it.
+	// Until one does, the block stays at mined_set=false and block assembly's
+	// WaitForPendingBlocks holds its Start, Reset and reorg, exactly as it already does for
+	// a valid block whose update fails. That is deliberate: reverting the tag is what marks
+	// a tx unmined again, so block assembly carrying on would reload without those txs.
+	// covGaps is always zero on the unset path: checkBatchResults skips it.
 	ioErrs := setMinedErrorCount.Load()
 	covGaps := coverageGapCount.Load()
-	if ioErrs > 0 || covGaps > 0 {
-		if unsetMined {
-			// For invalid blocks, we've already logged the errors - continue without error
-			logger.Warnf("[UpdateTxMinedStatus][%s] completed with %d SetMinedMulti errors and %d coverage gaps for invalid block (already logged)", block.Hash().String(), ioErrs, covGaps)
-		} else {
-			// For valid blocks, SetMinedMulti errors are critical - return error
-			switch {
-			case ioErrs > 0 && covGaps > 0:
-				return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches and %d coverage gap(s) detected", block.Hash().String(), ioErrs, covGaps)
-			case ioErrs > 0:
-				return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches", block.Hash().String(), ioErrs)
-			default:
-				return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status: %d coverage gap(s) from SetMinedMulti", block.Hash().String(), covGaps)
-			}
+
+	var writeErr *errors.Error
+
+	switch {
+	case ioErrs > 0 && covGaps > 0:
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches and %d coverage gap(s) detected", block.Hash().String(), ioErrs, covGaps)
+	case ioErrs > 0:
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches", block.Hash().String(), ioErrs)
+	case covGaps > 0:
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status: %d coverage gap(s) from SetMinedMulti", block.Hash().String(), covGaps)
+	}
+
+	if writeErr != nil {
+		if blockInvalidError == nil && !unsetMined && !unproven.Load() && covGaps == 0 && len(chainBlockIDsMap) > 0 && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
+			writeErr.SetData(MinedWriteIncompleteKey, true)
 		}
+
+		return writeErr
 	}
 
 	// if the block was found to be invalid, return that error

@@ -2,10 +2,14 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -42,11 +46,10 @@ func TestUpdateTxMinedStatus(t *testing.T) {
 		tSettings.ChainCfgParams = &chaincfg.RegressionNetParams
 
 		tSettings.UtxoStore = settings.UtxoStoreSettings{
-			SpendBatcherSize:    1,
-			UpdateTxMinedStatus: true,
-			MaxMinedBatchSize:   1024,
-			MaxMinedRoutines:    1,                // SQLite only supports one writer at a time
-			DBTimeout:           30 * time.Second, // Increase timeout for SQLite in-memory operations
+			SpendBatcherSize:  1,
+			MaxMinedBatchSize: 1024,
+			MaxMinedRoutines:  1,                // SQLite only supports one writer at a time
+			DBTimeout:         30 * time.Second, // Increase timeout for SQLite in-memory operations
 		}
 		setWorkerSettings(tSettings)
 
@@ -240,10 +243,9 @@ func TestUpdateTxMinedStatus_BlockIDCollisionDetection(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -377,13 +379,17 @@ func TestUpdateTxMinedStatus_BlockIDCollisionDetection(t *testing.T) {
 		chainBlockIDs := []uint32{1000, 1100, 1200, 1300, 1400, 1500, 1600}
 
 		// Trying to mine block 1600 which contains a transaction already in block 1000
-		err := UpdateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 1600, chainBlockIDs, true, nil)
+		warnLogger := &warnCaptureLogger{Logger: ulogger.TestLogger{}}
+		err := UpdateTxMinedStatus(ctx, warnLogger, tSettings, mockStore, block, 1600, chainBlockIDs, true, nil)
 
 		// Should get BlockInvalidError because transaction was already mined in block 1000 (on same chain)
 		// even though it's way outside the old retention*2 window (which would have been ~576 blocks)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "block contains a transaction already on our chain")
-		assert.Contains(t, err.Error(), "1000") // Should mention the conflicting block ID
+		// The conflicting block's store id is logged; the verdict names the transaction.
+		require.NotContains(t, err.Error(), "blockID")
+		require.NotContains(t, err.Error(), "block ID 1000")
+		require.Contains(t, fmt.Sprint(warnLogger.warned()), "block ID 1000")
 
 		mockStore.AssertExpectations(t)
 	})
@@ -395,10 +401,9 @@ func TestUpdateTxMinedStatus_ContextCancellation(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -441,10 +446,9 @@ func TestUpdateTxMinedStatus_DuplicateDetection(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  1,
 	}
 
 	testTx := newTx(100)
@@ -541,42 +545,6 @@ func TestUpdateTxMinedStatus_DuplicateDetection(t *testing.T) {
 	})
 }
 
-// TestUpdateTxMinedStatus_ConfigurationDisabled tests disabled configuration scenario
-func TestUpdateTxMinedStatus_ConfigurationDisabled(t *testing.T) {
-	ctx := context.Background()
-	logger := ulogger.NewErrorTestLogger(t)
-
-	testTx := newTx(100)
-	block := &Block{}
-	block.Height = 100
-	block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
-	block.SubtreeSlices = []*subtree.Subtree{
-		{
-			Nodes: []subtree.Node{
-				{Hash: *testTx.TxIDChainHash()},
-			},
-		},
-	}
-
-	// Create a fresh mock for this test to avoid interference from previous tests
-	freshMockStore := &utxo.MockUtxostore{}
-
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: false, // Disabled
-	}
-	setWorkerSettings(tSettings)
-
-	// Should not call SetMinedMulti when disabled
-	err := UpdateTxMinedStatus(ctx, logger, tSettings, freshMockStore, block, 15, []uint32{}, true, nil)
-
-	require.NoError(t, err)
-	// Allow some time for any async processing to complete
-	time.Sleep(10 * time.Millisecond)
-	freshMockStore.AssertNotCalled(t, "SetMinedMulti")
-}
-
 // TestUpdateTxMinedStatus_DifferentBatchSizes tests different batch size configurations
 func TestUpdateTxMinedStatus_DifferentBatchSizes(t *testing.T) {
 	ctx := context.Background()
@@ -587,10 +555,9 @@ func TestUpdateTxMinedStatus_DifferentBatchSizes(t *testing.T) {
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   1, // Very small batch size
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 1, // Very small batch size
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -633,10 +600,9 @@ func TestUpdateTxMinedStatus_CoinbasePlaceholderHandling(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -713,10 +679,9 @@ func TestUpdateTxMinedStatus_ConcurrentProcessing(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    3, // Allow concurrent processing
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  3, // Allow concurrent processing
 	}
 	setWorkerSettings(tSettings)
 
@@ -769,10 +734,9 @@ func TestUpdateTxMinedStatus_MissingSubtree(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -798,10 +762,9 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   2, // Small batch size for testing
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 2, // Small batch size for testing
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -882,35 +845,6 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		mockStore.AssertExpectations(t)
 	})
 
-	t.Run("should skip processing when UpdateTxMinedStatus disabled", func(t *testing.T) {
-		mockStore := &utxo.MockUtxostore{}
-
-		disabledSettings := test.CreateBaseTestSettings(t)
-		disabledSettings.UtxoStore = settings.UtxoStoreSettings{
-			SpendBatcherSize:    1,
-			UpdateTxMinedStatus: false, // Disabled
-		}
-
-		testTx := newTx(100)
-		block := &Block{}
-		block.Height = 100
-		block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
-		block.SubtreeSlices = []*subtree.Subtree{
-			{
-				Nodes: []subtree.Node{
-					{Hash: *testTx.TxIDChainHash()},
-				},
-			},
-		}
-
-		chainBlockIDsMap := map[uint32]bool{}
-
-		err := updateTxMinedStatus(ctx, logger, disabledSettings, mockStore, block, 15, chainBlockIDsMap, true, nil, false)
-
-		require.NoError(t, err)
-		mockStore.AssertNotCalled(t, "SetMinedMulti")
-	})
-
 	t.Run("should handle mixed block ID validation results", func(t *testing.T) {
 		mockStore := &utxo.MockUtxostore{}
 
@@ -946,12 +880,16 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		// Chain contains block ID 5 and 15
 		chainBlockIDsMap := map[uint32]bool{5: true, 15: true}
 
-		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, chainBlockIDsMap, true, nil, false)
+		warnLogger := &warnCaptureLogger{Logger: ulogger.TestLogger{}}
+		err := updateTxMinedStatus(ctx, warnLogger, tSettings, mockStore, block, 15, chainBlockIDsMap, true, nil, false)
 
 		// Should fail because tx1 conflicts (block ID 5 is on current chain)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "block contains a transaction already on our chain")
-		assert.Contains(t, err.Error(), "blockID 5")
+		// The conflicting block's store id is logged; the verdict names the transaction.
+		require.NotContains(t, err.Error(), "blockID")
+		require.NotContains(t, err.Error(), "block ID 5")
+		require.Contains(t, fmt.Sprint(warnLogger.warned()), "block ID 5")
 
 		mockStore.AssertExpectations(t)
 	})
@@ -1099,48 +1037,71 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			},
 		}
 
-		// Hash present, but slice does not contain current blockID 15.
+		// Hash present, but its slice does not contain current blockID 15.
 		blockIDsMap := map[chainhash.Hash][]uint32{
-			*testTx.TxIDChainHash(): {7},
+			*testTx.TxIDChainHash(): {},
 		}
 
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(blockIDsMap, nil).Once()
 
-		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, false)
+		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "coverage gap(s) from SetMinedMulti")
-		assert.NotContains(t, err.Error(), "batches", "pure coverage-gap error must not mention batches")
+		require.Contains(t, err.Error(), "coverage gap(s) from SetMinedMulti")
+		require.NotContains(t, err.Error(), "batches", "pure coverage-gap error must not mention batches")
+		require.False(t, minedWriteIncomplete(err), "a coverage gap does not say the record is missing")
 		mockStore.AssertExpectations(t)
 	})
 
-	t.Run("I/O-only failure reports a batch-specific error", func(t *testing.T) {
-		// Pure I/O scenario: SetMinedMulti returns an error. The model layer logs
-		// and counts it, then surfaces a batches-failed error.
-		mockStore := &utxo.MockUtxostore{}
+	// Pure I/O: SetMinedMulti returns an error, which the model layer surfaces as a batches-failed
+	// error. Only a run that marks the block, and whose store says its only failures are missing
+	// records, is marked as having left only unmarked records.
+	for _, c := range []struct {
+		name       string
+		unsetMined bool
+		// onlyMissing has the store say every failure is a transaction with no record; cleanupOnTop
+		// joins a failed lock clear of extra records on top of that error, as the store does.
+		onlyMissing  bool
+		cleanupOnTop bool
+	}{
+		{name: "I/O-only failure reports a batch-specific error"},
+		{name: "a batch whose only failures are missing records is marked as only unmarked records", onlyMissing: true},
+		{name: "an I/O failure of a run that unmarks the block is not marked as only unmarked records", unsetMined: true, onlyMissing: true},
+		{name: "a lock clear of extra records that did not finish is not marked as only unmarked records", onlyMissing: true, cleanupOnTop: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mockStore := &utxo.MockUtxostore{}
 
-		testTx := newTx(302)
-		block := &Block{}
-		block.Height = 100
-		block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
-		block.SubtreeSlices = []*subtree.Subtree{
-			{
-				Nodes: []subtree.Node{{Hash: *testTx.TxIDChainHash()}},
-			},
-		}
+			testTx := newTx(302)
+			block := &Block{}
+			block.Height = 100
+			block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
+			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *testTx.TxIDChainHash()}}}}
 
-		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
-			Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
+			var storeErr error = errors.NewNetworkTimeoutError("simulated timeout")
+			if c.onlyMissing {
+				storeErr = utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))
+			}
 
-		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, false)
+			if c.cleanupOnTop {
+				// The store's cleanup error comes first and wraps the mined update's.
+				storeErr = errors.Join(errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag"), storeErr)
+			}
 
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to set mined status for")
-		assert.Contains(t, err.Error(), "1 batches")
-		assert.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
-		mockStore.AssertExpectations(t)
-	})
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), storeErr).Once()
+
+			err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, c.unsetMined)
+
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "failed to set mined status for")
+			require.Contains(t, err.Error(), "1 batches")
+			require.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
+			require.Equal(t, !c.unsetMined && c.onlyMissing && !c.cleanupOnTop, minedWriteIncomplete(err), "only a write that marks the block and failed only on missing records judges what it left")
+			mockStore.AssertExpectations(t)
+		})
+	}
 
 	t.Run("mixed I/O and coverage failures report a combined error", func(t *testing.T) {
 		// Two SetMinedMulti calls: one returns success with a coverage gap, the
@@ -1153,10 +1114,9 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		// trigger.
 		freshSettings := test.CreateBaseTestSettings(t)
 		freshSettings.UtxoStore = settings.UtxoStoreSettings{
-			SpendBatcherSize:    1,
-			UpdateTxMinedStatus: true,
-			MaxMinedBatchSize:   1,
-			MaxMinedRoutines:    1,
+			SpendBatcherSize:  1,
+			MaxMinedBatchSize: 1,
+			MaxMinedRoutines:  1,
 		}
 		setWorkerSettings(freshSettings)
 
@@ -1181,19 +1141,175 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		// First batch ([tx1, tx2]): success but tx1's slice omits blockID 15 -> 1 coverage gap.
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(map[chainhash.Hash][]uint32{
-				*tx1.TxIDChainHash(): {7},  // coverage gap: 15 missing
+				*tx1.TxIDChainHash(): {},   // coverage gap: 15 missing
 				*tx2.TxIDChainHash(): {15}, // covered
 			}, nil).Once()
 		// Second batch ([tx3]): I/O failure -> 1 batch error.
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
 
-		err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, false)
+		err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
+		require.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
+		require.False(t, minedWriteIncomplete(err), "neither a timeout nor a coverage gap says the records are missing")
 		mockStore.AssertExpectations(t)
 	})
+
+	// A batch flushed before the subtree's last is judged like the last: an unmarked failure there
+	// leaves the block unmarked even when the last batch failed only on missing records.
+	for _, c := range []struct {
+		name        string
+		firstMarked bool
+	}{
+		{name: "an unmarked failure in a batch before the last leaves the block unmarked"},
+		{name: "marked failures in every batch mark the block", firstMarked: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			freshSettings := test.CreateBaseTestSettings(t)
+			freshSettings.UtxoStore = settings.UtxoStoreSettings{SpendBatcherSize: 1, MaxMinedBatchSize: 2, MaxMinedRoutines: 1}
+			setWorkerSettings(freshSettings)
+
+			mockStore := &utxo.MockUtxostore{}
+
+			tx1, tx2, tx3, tx4 := newTx(451), newTx(452), newTx(453), newTx(454)
+			block := &Block{}
+			block.Height = 100
+			block.Subtrees = []*chainhash.Hash{tx1.TxIDChainHash()}
+			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{
+				{Hash: *tx1.TxIDChainHash()}, {Hash: *tx2.TxIDChainHash()}, {Hash: *tx3.TxIDChainHash()}, {Hash: *tx4.TxIDChainHash()},
+			}}}
+
+			missing := utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))
+
+			var firstErr error = errors.NewNetworkTimeoutError("simulated timeout")
+			if c.firstMarked {
+				firstErr = missing
+			}
+
+			// With a batch size of 2 the loop flushes [tx1, tx2, tx3] at idx 2 and leaves [tx4] for the remainder.
+			batchOf := func(n int) interface{} {
+				return mock.MatchedBy(func(hashes []*chainhash.Hash) bool { return len(hashes) == n })
+			}
+			mockStore.On("SetMinedMulti", mock.Anything, batchOf(3), mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), firstErr).Once()
+			mockStore.On("SetMinedMulti", mock.Anything, batchOf(1), mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), missing).Once()
+
+			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
+
+			require.ErrorContains(t, err, "failed to set mined status for 2 batches")
+			require.Equal(t, c.firstMarked, minedWriteIncomplete(err))
+			mockStore.AssertExpectations(t)
+		})
+	}
+
+	// The error for unmarked records hides a verdict the write also reached, so it must not say the
+	// write found nothing else.
+	for _, c := range []struct {
+		name     string
+		ids      []uint32
+		chainIDs map[uint32]bool
+		client   *mockBlockchainClientForSlowPath
+		marked   bool
+	}{
+		{name: "a transaction already on our chain beside a failed batch", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{9: true}},
+		{name: "an older block id with no blockchain client to check it", ids: []uint32{15, 3}, chainIDs: map[uint32]bool{9: true}},
+		{name: "an empty list of the chain's block ids, which skips the check", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{}},
+		// The control: the same older id, checked and found off our chain, leaves only the unmarked records.
+		{name: "an older block id the blockchain finds off our chain", ids: []uint32{15, 3}, chainIDs: map[uint32]bool{9: true}, client: &mockBlockchainClientForSlowPath{checkBlockResult: false}, marked: true},
+	} {
+		t.Run(fmt.Sprintf("%s, marked as only unmarked records %t", c.name, c.marked), func(t *testing.T) {
+			freshSettings := test.CreateBaseTestSettings(t)
+			freshSettings.UtxoStore = settings.UtxoStoreSettings{
+				SpendBatcherSize:  1,
+				MaxMinedBatchSize: 1,
+				MaxMinedRoutines:  1,
+			}
+			setWorkerSettings(freshSettings)
+
+			mockStore := &utxo.MockUtxostore{}
+
+			tx1, tx2, tx3 := newTx(501), newTx(502), newTx(503)
+			block := &Block{}
+			block.Height = 100
+			block.Subtrees = []*chainhash.Hash{tx1.TxIDChainHash()}
+			block.SubtreeSlices = []*subtree.Subtree{
+				{
+					Nodes: []subtree.Node{
+						{Hash: *tx1.TxIDChainHash()},
+						{Hash: *tx2.TxIDChainHash()},
+						{Hash: *tx3.TxIDChainHash()},
+					},
+				},
+			}
+
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32{
+					*tx1.TxIDChainHash(): c.ids,
+					*tx2.TxIDChainHash(): {15},
+				}, nil).Once()
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))).Once()
+
+			var client blockchainClientI
+			if c.client != nil {
+				client = c.client
+			}
+
+			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, c.chainIDs, true, client, false)
+
+			require.ErrorContains(t, err, "failed to set mined status for 1 batches")
+			require.Equal(t, c.marked, minedWriteIncomplete(err))
+			mockStore.AssertExpectations(t)
+		})
+	}
+
+	// The mined write passes over the transactions the lane bitmaps files list as stored without a
+	// record, sends no batch they fill whole, and still submits them all when unsetting.
+	t.Run("transactions listed without a record are passed over", func(t *testing.T) {
+		freshSettings := test.CreateBaseTestSettings(t)
+		freshSettings.UtxoStore = settings.UtxoStoreSettings{SpendBatcherSize: 1, MaxMinedBatchSize: 1, MaxMinedRoutines: 1}
+		setWorkerSettings(freshSettings)
+
+		txs := []*bt.Tx{newTx(501), newTx(502), newTx(503)}
+		block := &Block{}
+		block.Height = 100
+		block.Subtrees = []*chainhash.Hash{txs[0].TxIDChainHash()}
+		block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *txs[0].TxIDChainHash()}, {Hash: *txs[1].TxIDChainHash()}, {Hash: *txs[2].TxIDChainHash()}}}}
+
+		listed := ContextWithTxsWithoutRecord(ctx, map[int]*roaring64.Bitmap{0: roaring64.BitmapOf(0, 1)})
+
+		for _, unset := range []bool{false, true} {
+			var batches [][]chainhash.Hash
+
+			mockStore := &utxo.MockUtxostore{}
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				batch := make([]chainhash.Hash, 0, 2)
+				for _, hash := range args.Get(1).([]*chainhash.Hash) {
+					batch = append(batch, *hash)
+				}
+
+				batches = append(batches, batch)
+			}).Return(map[chainhash.Hash][]uint32{*txs[2].TxIDChainHash(): {15}}, nil)
+
+			err := updateTxMinedStatus(listed, logger, freshSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, unset)
+			require.NoError(t, err)
+
+			if unset {
+				require.Equal(t, [][]chainhash.Hash{{*txs[0].TxIDChainHash(), *txs[1].TxIDChainHash()}, {*txs[2].TxIDChainHash()}}, batches)
+			} else {
+				require.Equal(t, [][]chainhash.Hash{{*txs[2].TxIDChainHash()}}, batches)
+			}
+		}
+	})
+}
+
+// minedWriteIncomplete reports whether err carries MinedWriteIncompleteKey.
+func minedWriteIncomplete(err error) bool {
+	var e *errors.Error
+
+	return errors.As(err, &e) && e.GetData(MinedWriteIncompleteKey) == true
 }
 
 // Test_updateTxMinedStatus_EdgeCases tests additional edge cases and boundary conditions
@@ -1203,10 +1319,9 @@ func Test_updateTxMinedStatus_EdgeCases(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	tSettings.UtxoStore = settings.UtxoStoreSettings{
-		SpendBatcherSize:    1,
-		UpdateTxMinedStatus: true,
-		MaxMinedBatchSize:   10,
-		MaxMinedRoutines:    1,
+		SpendBatcherSize:  1,
+		MaxMinedBatchSize: 10,
+		MaxMinedRoutines:  1,
 	}
 	setWorkerSettings(tSettings)
 
@@ -1264,10 +1379,9 @@ func Test_updateTxMinedStatus_EdgeCases(t *testing.T) {
 		// Create large batch size settings
 		largeBatchSettings := test.CreateBaseTestSettings(t)
 		largeBatchSettings.UtxoStore = settings.UtxoStoreSettings{
-			SpendBatcherSize:    1,
-			UpdateTxMinedStatus: true,
-			MaxMinedBatchSize:   1000, // Very large batch
-			MaxMinedRoutines:    1,
+			SpendBatcherSize:  1,
+			MaxMinedBatchSize: 1000, // Very large batch
+			MaxMinedRoutines:  1,
 		}
 
 		// Create subtree with many transactions
@@ -1303,10 +1417,9 @@ func Test_updateTxMinedStatus_EdgeCases(t *testing.T) {
 
 		boundarySettings := test.CreateBaseTestSettings(t)
 		boundarySettings.UtxoStore = settings.UtxoStoreSettings{
-			SpendBatcherSize:    1,
-			UpdateTxMinedStatus: true,
-			MaxMinedBatchSize:   3, // Exact boundary testing
-			MaxMinedRoutines:    1,
+			SpendBatcherSize:  1,
+			MaxMinedBatchSize: 3, // Exact boundary testing
+			MaxMinedRoutines:  1,
 		}
 
 		// Create exactly 3 transactions (should fit in one batch exactly)
@@ -1382,7 +1495,7 @@ func Test_updateTxMinedStatus_EdgeCases(t *testing.T) {
 		mockStore.AssertExpectations(t)
 	})
 
-	t.Run("should not return error for invalid blocks when SetMinedMulti errors occur", func(t *testing.T) {
+	t.Run("should return error for invalid blocks when SetMinedMulti errors occur", func(t *testing.T) {
 		mockStore := &utxo.MockUtxostore{}
 
 		testTx := newTx(100)
@@ -1405,11 +1518,12 @@ func Test_updateTxMinedStatus_EdgeCases(t *testing.T) {
 
 		chainBlockIDsMap := map[uint32]bool{}
 
-		// Call with unsetMined=true (invalid block) - errors should be logged but not returned
+		// Call with unsetMined=true (invalid block). A swallowed error here let the caller
+		// set mined_set with the revert incomplete, so the block was never revisited (GAP-BV-057).
 		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, chainBlockIDsMap, true, nil, true)
 
-		// Should NOT return error for invalid blocks - errors are logged only
-		require.NoError(t, err)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "failed to set mined status for 1 batches")
 
 		mockStore.AssertExpectations(t)
 	})
@@ -1432,11 +1546,129 @@ func (m *mockBlockchainClientForSlowPath) CheckBlockIsAncestorOfBlock(ctx contex
 	return m.checkBlockResult, m.checkBlockError
 }
 
+// warnCaptureLogger records Warnf messages so a test can assert what was logged,
+// delegating every other method to an embedded test logger.
+type warnCaptureLogger struct {
+	ulogger.Logger
+
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (l *warnCaptureLogger) Warnf(format string, args ...interface{}) {
+	l.mu.Lock()
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+	l.Logger.Warnf(format, args...)
+}
+
+func (l *warnCaptureLogger) warned() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	out := make([]string, len(l.warnings))
+	copy(out, l.warnings)
+
+	return out
+}
+
+// TestUpdateTxMinedStatus_BlockIDsStayOutOfTheVerdict: block ids are this node's
+// store keys, not block hashes or heights, and the verdict crosses to RPC and is
+// stored as the invalid block's reason. The id, and on the slow path the number
+// of ids checked, go to the log. The fast-path verdict names the transaction; the
+// slow-path verdict names none, as before.
+func TestUpdateTxMinedStatus_BlockIDsStayOutOfTheVerdict(t *testing.T) {
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+	setWorkerSettings(tSettings)
+
+	minedBlock := func(tx *bt.Tx) *Block {
+		return &Block{
+			Height:        100,
+			Subtrees:      []*chainhash.Hash{tx.TxIDChainHash()},
+			SubtreeSlices: []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *tx.TxIDChainHash()}}}},
+		}
+	}
+
+	t.Run("fast path", func(t *testing.T) {
+		logger := &warnCaptureLogger{Logger: ulogger.TestLogger{}}
+		testTx := newTx(100)
+		mockStore := &utxo.MockUtxostore{}
+		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+			Return(map[chainhash.Hash][]uint32{*testTx.TxIDChainHash(): {77123, 15}}, nil).Once()
+
+		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, minedBlock(testTx), 15, map[uint32]bool{77123: true}, true, nil, false)
+		require.ErrorIs(t, err, errors.ErrBlockInvalid)
+		require.Contains(t, err.Error(), "block contains a transaction already on our chain")
+		require.NotContains(t, err.Error(), "77123")
+
+		require.Contains(t, fmt.Sprint(logger.warned()), "77123", "the id is still recorded")
+	})
+
+	t.Run("fast path, two transactions already on our chain", func(t *testing.T) {
+		// The verdict is stored as the block's invalid reason, so the transaction it
+		// names must be the one whose block id was logged: otherwise that
+		// transaction's id is recorded nowhere.
+		logger := &warnCaptureLogger{Logger: ulogger.TestLogger{}}
+		txA, txB := newTx(100), newTx(200)
+		blockIDOf := map[string]string{txA.TxID(): "block ID 77123", txB.TxID(): "block ID 77124"}
+
+		block := minedBlock(txA)
+		block.SubtreeSlices[0].Nodes = append(block.SubtreeSlices[0].Nodes, subtree.Node{Hash: *txB.TxIDChainHash()})
+
+		mockStore := &utxo.MockUtxostore{}
+		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+			Return(map[chainhash.Hash][]uint32{
+				*txA.TxIDChainHash(): {77123, 15},
+				*txB.TxIDChainHash(): {77124, 15},
+			}, nil).Once()
+
+		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{77123: true, 77124: true}, true, nil, false)
+		require.ErrorIs(t, err, errors.ErrBlockInvalid)
+
+		var logged []string
+		for _, line := range logger.warned() {
+			if strings.Contains(line, "is already on our chain in block ID") {
+				logged = append(logged, line)
+			}
+		}
+
+		require.Len(t, logged, 1, "once per block")
+
+		named := 0
+		for txID, blockID := range blockIDOf {
+			if strings.Contains(err.Error(), txID) {
+				named++
+				require.Contains(t, logged[0], txID, "the logged transaction is the one the verdict names")
+				require.Contains(t, logged[0], blockID)
+			}
+		}
+
+		require.Equal(t, 1, named, "the verdict names exactly one transaction")
+	})
+
+	t.Run("slow path", func(t *testing.T) {
+		logger := &warnCaptureLogger{Logger: ulogger.TestLogger{}}
+		testTx := newTx(100)
+		mockStore := &utxo.MockUtxostore{}
+		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+			Return(map[chainhash.Hash][]uint32{*testTx.TxIDChainHash(): {88445, 15}}, nil).Once()
+
+		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, minedBlock(testTx), 15, map[uint32]bool{10: true}, true,
+			&mockBlockchainClientForSlowPath{checkBlockResult: true}, false)
+		require.ErrorIs(t, err, errors.ErrBlockInvalid)
+		require.Contains(t, err.Error(), "block contains a transaction already on our chain")
+		require.Contains(t, err.Error(), "slow path")
+		require.NotContains(t, err.Error(), "block IDs", "neither the ids nor how many of them the store holds")
+
+		require.Contains(t, fmt.Sprint(logger.warned()), "1 unique old block IDs", "the count is still recorded")
+	})
+}
+
 func TestUpdateTxMinedStatus_SlowPathDetection(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.UtxoStore.UpdateTxMinedStatus = true
 	setWorkerSettings(tSettings)
 
 	t.Run("should detect collision via slow-path when block ID is not in chainBlockIDsMap", func(t *testing.T) {
@@ -1594,7 +1826,8 @@ func TestUpdateTxMinedStatus_SlowPathDetection(t *testing.T) {
 
 		// Should return error from blockchain client
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to check old block IDs")
+		require.Contains(t, err.Error(), "failed to check old block IDs")
+		require.False(t, minedWriteIncomplete(err), "the older-block check never ran to a verdict")
 
 		mockStore.AssertExpectations(t)
 	})

@@ -19,9 +19,10 @@ package txmetacache
 
 import (
 	"context"
-	"encoding/binary"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -30,8 +31,11 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/cespare/xxhash/v2"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -43,11 +47,11 @@ import (
 // - Cache hit ratio (hits vs. misses) to evaluate cache effectiveness
 // - Insertion and eviction rates to detect memory pressure
 type metrics struct {
-	insertions atomic.Uint64 // Tracks number of items inserted into the cache; indicates write throughput
-	hits       atomic.Uint64 // Tracks number of successful cache retrievals; indicates cache effectiveness
-	misses     atomic.Uint64 // Tracks number of failed cache retrievals; helps identify sizing issues
-	evictions  atomic.Uint64 // Tracks number of items evicted from the cache; indicates memory pressure
-	getOrigin  atomic.Uint64 // Tracks origin-store metadata retrievals
+	insertions stripedCounter // Tracks number of items inserted into the cache; indicates write throughput
+	hits       stripedCounter // Tracks number of successful cache retrievals; indicates cache effectiveness
+	misses     stripedCounter // Tracks number of failed cache retrievals; helps identify sizing issues
+	evictions  stripedCounter // Tracks number of items evicted from the cache; indicates memory pressure
+	getOrigin  atomic.Uint64  // Tracks origin-store metadata retrievals
 }
 
 const (
@@ -91,11 +95,106 @@ func putTxMetaCacheReadBuffer(buf *[]byte) {
 //
 // Thread-safety: All operations are thread-safe and can be called concurrently from multiple goroutines.
 type TxMetaCache struct {
-	utxoStore                     utxo.Store     // The underlying UTXO store that this cache wraps; provides persistence
-	cache                         cacheBackend   // Storage primitive (ImprovedCache or PointerCache) chosen by BucketType at construction
-	metrics                       metrics        // Performance metrics for monitoring cache efficiency and throughput
-	logger                        ulogger.Logger // Logger for operational logging and diagnostic information
-	noOfBlocksToKeepInTxMetaCache uint32         // Cache retention horizon (blocks); kept for compatibility with the height-based expiration plumbing in ImprovedCache
+	utxoStore                     utxo.Store                    // The underlying UTXO store that this cache wraps; provides persistence
+	cache                         cacheBackend                  // Storage primitive (ImprovedCache or PointerCache) chosen by BucketType at construction
+	metrics                       metrics                       // Performance metrics for monitoring cache efficiency and throughput
+	logger                        ulogger.Logger                // Logger for operational logging and diagnostic information
+	noOfBlocksToKeepInTxMetaCache uint32                        // Cache retention horizon (blocks); kept for compatibility with the height-based expiration plumbing in ImprovedCache
+	lanes                         [writeBackLanes]writeBackLane // BatchDecorate write-back, one writer per bucket range (see writeback_lanes.go)
+	tombstones                    *tombstones                   // txs DeleteDemoted evicted; every write path evicts them again (see DeleteDemoted)
+	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later), when
+	// an entry keeps the transaction's own lane position for the subtree's lane bitmaps.
+	laneShadow bool
+	// laneStrict is strict lane input (settings.UtxoStoreSettings.LaneStrict): every value the
+	// cache admits, and every entry GetMeta and GetMetaCachedInto hand out, must carry a valid own
+	// lane position. GetMetaCached and GetMetaCachedMulti, which no production path calls, do not
+	// check.
+	laneStrict bool
+}
+
+// admitStrict refuses, under strict lane input, a batch of cache values unless every one is the
+// cache form with a valid own lane position (meta.OwnCacheBytesView). It checks the whole batch
+// before anything is written, so a refused batch inserts nothing.
+func (t *TxMetaCache) admitStrict(values [][]byte) error {
+	if !t.laneStrict {
+		return nil
+	}
+
+	bad, missing, first := 0, 0, -1
+
+	for i, v := range values {
+		if _, _, err := meta.OwnCacheBytesView(v); err != nil {
+			bad++
+
+			// Plain MetaBytes lack only the position; anything else does not check out at all.
+			if meta.OwnCachePositionMissing(v) {
+				missing++
+			}
+
+			if first < 0 {
+				first = i
+			}
+		}
+	}
+
+	if bad == 0 {
+		return nil
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, missing)
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed, bad-missing)
+
+	return errors.NewProcessingError("txmeta cache refused %d of %d values without a valid own lane position under strict lane input, the first at %d", bad, len(values), first)
+}
+
+// checkedGetter is a byte backend whose read tells a present entry that does not decode from a miss.
+type checkedGetter interface {
+	GetChecked(hash chainhash.Hash) (*meta.Data, bool, error)
+}
+
+// cacheGet is t.cache.Get, except that under strict lane input a present entry that does not decode
+// is an error rather than a miss.
+func (t *TxMetaCache) cacheGet(hash chainhash.Hash) (*meta.Data, bool, error) {
+	checked, isChecked := t.cache.(checkedGetter)
+	if !t.laneStrict || !isChecked {
+		data, ok := t.cache.Get(hash)
+
+		return data, ok, nil
+	}
+
+	data, ok, err := checked.GetChecked(hash)
+	if err != nil {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+
+		return nil, false, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hash, err)
+	}
+
+	return data, ok, nil
+}
+
+// readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
+// missing or invalid: such an entry can only have got in before strict input, and is an error, not
+// a miss.
+func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
+	if !t.laneStrict || lane.Valid(position) {
+		return nil
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing, 1)
+
+	// Evicted, so a later read misses and goes to the store instead of failing again.
+	t.cache.Del(hash[:])
+
+	return errors.NewProcessingError("txmeta cache entry for %s has no valid own lane position under strict lane input", hash)
+}
+
+// CreatingConflictEvictor forwards recovery eviction through the cache wrapper.
+func (t *TxMetaCache) CreatingConflictEvictor() func([]chainhash.Hash) {
+	if publisher, ok := utxo.As[utxo.CreatingConflictEvictorProvider](t.utxoStore); ok {
+		return publisher.CreatingConflictEvictor()
+	}
+
+	return nil
 }
 
 // CacheStats provides statistical information about the current state of the cache.
@@ -122,6 +221,17 @@ type CacheStats struct {
 	// PreviousGenEntries is the count of valid entries from the previous generation
 	// that have not yet been overwritten.
 	PreviousGenEntries uint64
+
+	// LaneWaits counts the times a lockfree-cache writer found every lane busy.
+	LaneWaits uint64
+
+	// Evictions is the number of entries the cache dropped to make room (ring
+	// wraps); only the lockfree cache reports it. Explicit deletes are counted
+	// in the cache's own metrics.
+	Evictions uint64
+
+	Bytes         uint64
+	CapacityBytes uint64
 }
 
 // BucketType defines the allocation strategy for the cache's internal buckets.
@@ -165,6 +275,13 @@ const (
 	// number of cached entries. Use only behind benchmark gating until the
 	// trade-off is measured for your workload.
 	Pointer
+
+	// Lockfree selects LaneCache (lockfree_lanes.go): off-heap per-writer
+	// rings with a set-associative index, lock-free reads and writes, and no
+	// index rebuild when a ring wraps. Pair it with GetMetaCachedInto for reads that allocate
+	// nothing per entry. Like ImprovedCache, its off-heap memory is never
+	// unmapped; a cache lives for the life of the process.
+	Lockfree
 )
 
 // NewTxMetaCache creates a new transaction metadata cache that wraps an existing UTXO store.
@@ -198,6 +315,11 @@ func NewTxMetaCache(
 		return nil, errors.NewServiceError("Cannot use TxMetaCache as the underlying store for TxMetaCache")
 	}
 
+	if tSettings.SubtreeValidation.TxMetaTombstoneWindow <= 0 {
+		// a non-positive window forgets every demotion at once, so writes re-cache demoted txs
+		return nil, errors.NewConfigurationError("subtreevalidation_txMetaTombstoneWindow must be positive, got %s", tSettings.SubtreeValidation.TxMetaTombstoneWindow)
+	}
+
 	initPrometheusMetrics()
 
 	// base size (MB) from the tagged setting
@@ -216,13 +338,22 @@ func NewTxMetaCache(
 		}
 
 		cache = pc
+	} else if bucketType == Lockfree {
+		lc, err := NewLaneCache(maxMB * 1024 * 1024)
+		if err != nil {
+			return nil, errors.NewProcessingError("error creating lock-free cache", err)
+		}
+
+		cache = &lockFreeBackend{cache: lc, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
 	} else {
+		LogCacheConfig(logger, BucketsCount, MapInitialCapacity)
+
 		c, err := New(maxMB*1024*1024, bucketType, tSettings.SubtreeValidation.TxMetaCacheTrimRatio)
 		if err != nil {
 			return nil, errors.NewProcessingError("error creating cache", err)
 		}
 
-		cache = &improvedCacheBackend{cache: c}
+		cache = &improvedCacheBackend{cache: c, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
 	}
 
 	const percentageOfGlobalBlockHeightRetentionToKeep = 10
@@ -241,6 +372,9 @@ func NewTxMetaCache(
 		metrics:                       metrics{},
 		logger:                        logger,
 		noOfBlocksToKeepInTxMetaCache: noOfBlocksToKeepInTxMetaCache,
+		tombstones:                    newTombstones(tSettings.SubtreeValidation.TxMetaTombstoneWindow, time.Now),
+		laneShadow:                    tSettings.UtxoStore.LaneMigration.Stamps(),
+		laneStrict:                    tSettings.UtxoStore.LaneStrict(),
 	}
 
 	if bucketType == Pointer {
@@ -267,7 +401,20 @@ func NewTxMetaCache(
 // Returns:
 // - Error if the cache operation fails
 func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
-	if err := t.cache.Set(hash, txMeta); err != nil {
+	if t.laneStrict && !lane.Valid(txMeta.LanePosition) {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, 1)
+
+		return errors.NewProcessingError("txmeta cache refused %s without a valid own lane position under strict lane input", hash)
+	}
+
+	if t.skipTombstoned(hash[:]) {
+		return nil
+	}
+
+	err := t.cache.Set(hash, txMeta)
+	t.evictTombstoned(hash[:])
+
+	if err != nil {
 		return err
 	}
 
@@ -287,7 +434,18 @@ func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
 // Returns:
 // - Error if the cache operation fails
 func (t *TxMetaCache) SetCacheFromBytes(key, txMetaBytes []byte) error {
-	if err := t.cache.SetFromBytes(key, t.appendHeightToValue(txMetaBytes)); err != nil {
+	if err := t.admitStrict([][]byte{txMetaBytes}); err != nil {
+		return err
+	}
+
+	if t.skipTombstoned(key) {
+		return nil
+	}
+
+	err := t.cache.SetFromBytes(key, txMetaBytes)
+	t.evictTombstoned(key)
+
+	if err != nil {
 		return err
 	}
 
@@ -307,12 +465,16 @@ func (t *TxMetaCache) SetCacheFromBytes(key, txMetaBytes []byte) error {
 // Returns:
 // - Error if the batch cache operation fails
 func (t *TxMetaCache) SetCacheMulti(keys [][]byte, values [][]byte) error {
-	valuesWithHeight := make([][]byte, len(values))
-	for i, value := range values {
-		valuesWithHeight[i] = t.appendHeightToValue(value)
+	if err := t.admitStrict(values); err != nil {
+		return err
 	}
 
-	if err := t.cache.SetMultiFromBytes(keys, valuesWithHeight); err != nil {
+	keys, values, _ = t.withoutTombstoned(keys, values, nil)
+
+	err := t.cache.SetMultiFromBytes(keys, values)
+	t.evictTombstoned(keys...)
+
+	if err != nil {
 		return err
 	}
 
@@ -322,8 +484,7 @@ func (t *TxMetaCache) SetCacheMulti(keys [][]byte, values [][]byte) error {
 }
 
 // SetCacheMultiSequential is the partition-aware twin of SetCacheMulti. It
-// appends the current block height to each value (same as SetCacheMulti) and
-// then delegates to ImprovedCache.SetMultiSequential, which performs all
+// delegates to ImprovedCache.SetMultiSequential, which performs all
 // bucket writes on the calling goroutine without errgroup fan-out.
 //
 // Use this in receivers that already have parallelism elsewhere (one
@@ -334,12 +495,16 @@ func (t *TxMetaCache) SetCacheMultiSequential(keys [][]byte, values [][]byte) er
 		return nil
 	}
 
-	valuesWithHeight := make([][]byte, len(values))
-	for i, value := range values {
-		valuesWithHeight[i] = t.appendHeightToValue(value)
+	if err := t.admitStrict(values); err != nil {
+		return err
 	}
 
-	if err := t.cache.SetMultiSequential(keys, valuesWithHeight); err != nil {
+	keys, values, _ = t.withoutTombstoned(keys, values, nil)
+
+	err := t.cache.SetMultiSequential(keys, values)
+	t.evictTombstoned(keys...)
+
+	if err != nil {
 		return err
 	}
 
@@ -357,12 +522,16 @@ func (t *TxMetaCache) SetCacheMultiSequentialWithHashes(keys [][]byte, values []
 		return nil
 	}
 
-	valuesWithHeight := make([][]byte, len(values))
-	for i, value := range values {
-		valuesWithHeight[i] = t.appendHeightToValue(value)
+	if err := t.admitStrict(values); err != nil {
+		return err
 	}
 
-	if err := t.cache.SetMultiSequentialWithHashes(keys, valuesWithHeight, hashes); err != nil {
+	keys, values, hashes = t.withoutTombstoned(keys, values, hashes)
+
+	err := t.cache.SetMultiSequentialWithHashes(keys, values, hashes)
+	t.evictTombstoned(keys...)
+
+	if err != nil {
 		return err
 	}
 
@@ -371,8 +540,22 @@ func (t *TxMetaCache) SetCacheMultiSequentialWithHashes(keys [][]byte, values []
 	return nil
 }
 
+// SetCacheMultiValuesRaw stores values as given (no block height is appended)
+// on the calling goroutine. It deliberately avoids SetMultiFromBytes: its
+// per-bucket goroutine fan-out, run from every concurrent BatchDecorate under a
+// miss burst, flooded the scheduler and the bucket locks and starved the Kafka
+// txmeta handler.
 func (t *TxMetaCache) SetCacheMultiValuesRaw(keys [][]byte, values [][]byte) error {
-	if err := t.cache.SetMultiFromBytes(keys, values); err != nil {
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
+	keys, values, _ = t.withoutTombstoned(keys, values, nil)
+
+	err := t.cache.SetMultiSequential(keys, values)
+	t.evictTombstoned(keys...)
+
+	if err != nil {
 		return err
 	}
 
@@ -398,7 +581,7 @@ func (t *TxMetaCache) SetCacheMultiValuesRaw(keys [][]byte, values [][]byte) err
 // Hit/miss counts are exposed via the standard txmetacache Prometheus metrics.
 func (t *TxMetaCache) GetMetaCached(_ context.Context, hash chainhash.Hash) (*meta.Data, bool) {
 	d, ok := t.cache.Get(hash)
-	if !ok {
+	if !ok || t.tombstones.contains(hash[:]) {
 		t.metrics.misses.Add(1)
 		return nil, false
 	}
@@ -406,6 +589,259 @@ func (t *TxMetaCache) GetMetaCached(_ context.Context, hash chainhash.Hash) (*me
 	t.metrics.hits.Add(1)
 
 	return d, true
+}
+
+// GetMetaCachedMulti is GetMetaCached for many hashes: out[i] is the cached
+// entry for hashes[i], or nil on a miss. Lookups that share a cache bucket take
+// its read lock once, so pass hashes grouped by ProbeRangeOf to get the
+// benefit. keyHashes, if non-nil, holds KeyHash(&hashes[i]) so the cache does
+// not hash them again. Same read-only contract as GetMetaCached.
+func (t *TxMetaCache) GetMetaCachedMulti(_ context.Context, hashes []chainhash.Hash, keyHashes []uint64, out []*meta.Data) {
+	t.cache.GetMulti(hashes, keyHashes, out)
+
+	for _, i := range t.tombstones.matchesHashes(hashes, nil) {
+		out[i] = nil
+	}
+
+	hits := 0
+
+	for _, d := range out[:len(hashes)] {
+		if d != nil {
+			hits++
+		}
+	}
+
+	t.metrics.hits.Add(uint64(hits))                 //nolint:gosec // non-negative count
+	t.metrics.misses.Add(uint64(len(hashes) - hits)) //nolint:gosec // non-negative count
+}
+
+// intoScratch is GetMetaCachedInto's per-call working memory: the serialised
+// entries and their spans. Nothing decoded keeps a reference to it, so it is
+// pooled. (Allocations over 32 KB come from the heap under one global lock;
+// allocating these per call serialised every concurrent reader on it.)
+type intoScratch struct {
+	raw   []byte
+	spans [][2]int
+}
+
+var intoScratchPool = sync.Pool{
+	New: func() any { return &intoScratch{} },
+}
+
+// intoScratchMaxRetain caps the raw buffer kept in the pool, so one oversized
+// batch does not pin its buffer for the life of the process.
+const intoScratchMaxRetain = 4 * 1024 * 1024
+
+// intoScratchBytesPerEntry is the room reserved per lookup when a scratch has
+// to grow: a little above a typical entry (fee, size, flags and one or two
+// parents). The pool loses its scratches on every GC; reserving for the batch
+// up front replaces the doubling growth the reads would otherwise go through.
+const intoScratchBytesPerEntry = 128
+
+// reserve makes sure raw has room for n entries, up to intoScratchMaxRetain.
+func (sc *intoScratch) reserve(n int) {
+	need := min(n*intoScratchBytesPerEntry, intoScratchMaxRetain)
+	if cap(sc.raw) < need {
+		sc.raw = make([]byte, 0, need)
+	}
+}
+
+// Decoded parent hashes and vouts are carved from chunks that are never
+// reused, because callers keep the TxInpoints. A chunk is held by a per-P
+// carver in intoCarverPool until it is used up, so the heap's global span lock
+// is taken once per chunk (a few thousand lookups) rather than once per
+// call: allocating a slab per call serialised every concurrent reader on that
+// lock once more than ~32 readers ran. A chunk stays alive while any caller
+// still holds a TxInpoints carved from it; idle carvers are dropped on GC.
+const (
+	intoParentChunk = 256 * 1024 / chainhash.HashSize
+	intoVoutChunk   = 256 * 1024 / 4
+)
+
+type intoCarver struct {
+	parents []chainhash.Hash
+	vouts   []uint32
+}
+
+var intoCarverPool = sync.Pool{
+	New: func() any { return &intoCarver{} },
+}
+
+// take returns room for at least needP parent hashes and needV vout words,
+// starting a new chunk when the current one is too short.
+func (cv *intoCarver) take(needP, needV int) ([]chainhash.Hash, []uint32) {
+	if needP > len(cv.parents) {
+		cv.parents = make([]chainhash.Hash, max(needP, intoParentChunk))
+	}
+
+	if needV > len(cv.vouts) {
+		cv.vouts = make([]uint32, max(needV, intoVoutChunk))
+	}
+
+	return cv.parents, cv.vouts
+}
+
+// advance marks np parents and nv vouts as handed out.
+func (cv *intoCarver) advance(np, nv int) {
+	cv.parents, cv.vouts = cv.parents[np:], cv.vouts[nv:]
+}
+
+// GetMetaCachedInto looks up hashes and decodes each hit into out[i], setting
+// found[i]. It allocates no *meta.Data: hits' parent hashes and vouts are
+// decoded into shared chunks (see intoCarver) that the returned TxInpoints
+// reference, each capped to its own entry. Chunks are never reused, so results
+// may be kept for as long as the caller likes.
+//
+// keyHashes, if non-nil, holds KeyHash(&hashes[i]) and saves backends that place
+// entries by it from hashing again (see GetMetaCachedMulti).
+//
+// Entries that fail to decode are evicted and count as misses. Under strict lane
+// input every entry that does not decode, or carries no valid own lane position, is
+// evicted and left unfound, and after the whole batch the call returns an error
+// naming how many, with the hits counted. Otherwise it returns the number of hits, or an error if out, found
+// or a non-nil keyHashes is shorter than hashes. Only a call that returns no
+// error updates the hit and miss metrics, once.
+func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Hash, keyHashes []uint64, out []CachedMeta, found []bool) (int, error) {
+	n := len(hashes)
+	if len(out) < n || len(found) < n || (keyHashes != nil && len(keyHashes) < n) {
+		return 0, errors.NewProcessingError("GetMetaCachedInto: %d hashes but room for %d results and %d flags", n, len(out), len(found))
+	}
+
+	if n == 0 {
+		return 0, nil
+	}
+
+	sc := intoScratchPool.Get().(*intoScratch)
+
+	defer func() {
+		if cap(sc.raw) > intoScratchMaxRetain {
+			sc.raw = nil
+		}
+
+		sc.raw = sc.raw[:0]
+		intoScratchPool.Put(sc)
+	}()
+
+	if cap(sc.spans) < n {
+		sc.spans = make([][2]int, n)
+	}
+
+	spans := sc.spans[:n]
+
+	sc.reserve(n)
+	t.cache.GetRawMulti(hashes, keyHashes, &sc.raw, spans)
+
+	for _, i := range t.tombstones.matchesHashes(hashes, nil) {
+		spans[i] = [2]int{-1, -1}
+	}
+
+	carver := intoCarverPool.Get().(*intoCarver)
+	defer intoCarverPool.Put(carver)
+
+	hits := 0
+
+	// Under strict lane input, how many present entries were refused and the first refusal. The
+	// whole batch is walked first, so every bad entry is evicted and counted and one retry of the
+	// batch reads them all from the store, rather than one retry per bad entry.
+	var (
+		refused      int
+		firstRefusal error
+	)
+
+	refuse := func(i int, err error) {
+		out[i], found[i] = CachedMeta{}, false
+		refused++
+
+		if firstRefusal == nil {
+			firstRefusal = err
+		}
+	}
+
+	for i, sp := range spans {
+		if sp[0] < 0 {
+			out[i], found[i] = CachedMeta{}, false
+			continue
+		}
+
+		entry := sc.raw[sp[0]:sp[1]]
+		parents, vouts := carver.take(metaArenaNeed(entry))
+
+		m, np, nv, err := decodeCachedMeta(entry, parents, vouts)
+		if err != nil {
+			t.cache.Del(hashes[i][:])
+
+			if t.laneStrict {
+				// A present entry that does not decode is an error, not a miss.
+				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+				refuse(i, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hashes[i], err))
+
+				continue
+			}
+
+			out[i], found[i] = CachedMeta{}, false
+
+			continue
+		}
+
+		if err = t.readStrict(&hashes[i], m.LanePosition); err != nil {
+			refuse(i, err)
+
+			continue
+		}
+
+		// The decoder above already walked the entry to an exact 8-byte own position, which
+		// readStrict checked, but it ignores flag bits past the five it decodes; strict input
+		// refuses those, as admission and the single read do.
+		if t.laneStrict && entry[16]&^0b11111 != 0 {
+			lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+			t.cache.Del(hashes[i][:])
+			refuse(i, errors.NewProcessingError("txmeta cache entry for %s has unknown flag bits under strict lane input", hashes[i]))
+
+			continue
+		}
+
+		carver.advance(np, nv)
+		out[i], found[i] = m, true
+		hits++
+	}
+
+	if refused > 0 {
+		return hits, errors.NewProcessingError("txmeta cache refused %d of %d present entries under strict lane input, each evicted; the first", refused, refused+hits, firstRefusal)
+	}
+
+	t.metrics.hits.Add(uint64(hits))       //nolint:gosec // non-negative count
+	t.metrics.misses.Add(uint64(n - hits)) //nolint:gosec // non-negative count
+
+	return hits, nil
+}
+
+// ProbeRanges is the number of disjoint, contiguous cache bucket ranges that
+// batched cache lookups are grouped by (see ProbeRangeOf). With the production
+// bucket count each range spans 32 buckets.
+const ProbeRanges = min(256, BucketsCount)
+
+// KeyHash is the hash the cache places a transaction's entry by.
+func KeyHash(hash *chainhash.Hash) uint64 {
+	return xxhash.Sum64(hash[:])
+}
+
+// ProbeRangeOf returns the bucket range of the entry whose KeyHash is
+// keyHash. Grouping a large lookup by range and handing each group to
+// GetMetaCachedMulti makes every bucket's read lock be taken once per group
+// instead of once per key.
+func ProbeRangeOf(keyHash uint64) int {
+	return int(keyHash % BucketsCount / (BucketsCount / ProbeRanges))
+}
+
+// BucketLocality reports whether grouping a large lookup by ProbeRangeOf pays
+// off on this cache's backend. The bucketed backends take a lock per bucket,
+// so a grouped batch takes each lock once. The lockfree cache has one global
+// index and no locks; for it the grouping only scatters the caller's result
+// writes, and it ignores keyHashes.
+func (t *TxMetaCache) BucketLocality() bool {
+	_, lockfree := t.cache.(*lockFreeBackend)
+
+	return !lockfree
 }
 
 // GetMeta retrieves transaction metadata for a given transaction hash, first checking the cache
@@ -422,7 +858,12 @@ func (t *TxMetaCache) GetMetaCached(_ context.Context, hash chainhash.Hash) (*me
 // This is one of the primary interface methods that proxies calls to the underlying store
 // with a caching layer in between for improved performance.
 func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
-	if cached, ok := t.cache.Get(*hash); ok {
+	cached, ok, err := t.cacheGet(*hash)
+	if err != nil && !t.tombstones.contains(hash[:]) {
+		return err
+	}
+
+	if ok && !t.tombstones.contains(hash[:]) {
 		// In pointer mode the cache hands out the same *meta.Data to every
 		// concurrent reader. *data = *cached copies the struct but
 		// ParentTxHashes still points at the cache's backing slice — a
@@ -448,6 +889,10 @@ func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *m
 			*data = *cached
 		}
 
+		if err := t.readStrict(hash, data.LanePosition); err != nil {
+			return err
+		}
+
 		t.metrics.hits.Add(1)
 		data.BlockIDs = make([]uint32, 0) // expected behavior, needs to be non-nil
 
@@ -465,8 +910,12 @@ fromStore:
 
 	t.metrics.getOrigin.Add(1)
 
-	// add to cache, but only if the blockIDs have not been set and the tx is not conflicting
-	if len(data.BlockIDs) == 0 && !data.Conflicting {
+	// add to cache, but only if the blockIDs have not been set and the tx is not conflicting.
+	// GetMeta reads no lane position, so at shadow it caches nothing unless the position came with
+	// it: an entry without the position would be a hit that leaves the transaction out of its
+	// subtree's lane bitmaps. Every GetMeta for the transaction reads the store until a read that
+	// names fields.LanePosition, subtree validation's BatchDecorate, caches it with its position.
+	if len(data.BlockIDs) == 0 && !data.Conflicting && (!t.laneShadow || lane.Valid(data.LanePosition)) {
 		// don't return errors from SetCache, as it is not critical if the cache fails to set
 		_ = t.SetCache(hash, data)
 	}
@@ -549,20 +998,25 @@ func (t *TxMetaCache) UnderlyingStore() utxo.Store {
 //
 // The method optimizes retrieval by first checking the cache for each transaction,
 // then batching any cache misses into a single call to the underlying store.
-func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, fields ...fields.FieldName) error {
-	if err := t.utxoStore.BatchDecorate(ctx, hashes, fields...); err != nil {
+func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
 		return err
 	}
 
+	// A coinbase has no parents, so empty inpoints say nothing about whether they were read. Its
+	// meta is complete only when the read asked for them: a reduced-field read can ask for the
+	// coinbase flag and not the inpoints.
+	inpointsRead := len(readFields) == 0 || slices.Contains(readFields, fields.TxInpoints)
+
 	t.metrics.getOrigin.Add(uint64(len(hashes)))
 
-	// Batch cache population: build keys/values once and call SetCacheMulti.
-	// Note: values are serialized the same way SetCache() does (via MetaBytes).
+	// Batch cache population: build keys/values once and hand them to writeBack.
+	// Note: values are serialized the same way SetCache() does (meta.CacheBytesInto).
 	keys := make([][]byte, 0, len(hashes))
 	values := make([][]byte, 0, len(hashes))
 
 	// The per-tx MetaBytes serialization buffers are recycled through a pool:
-	// SetCacheMultiValuesRaw (SetMulti) copies the value bytes into the cache's
+	// writeBack copies the value bytes into the cache's
 	// own chunk storage before returning, so each buffer is dead afterwards.
 	// They are held in `values` until then, so return them only after the cache
 	// write completes (deferred), not per iteration.
@@ -586,14 +1040,20 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 
 		// Never cache a partial meta. A cached entry must be complete enough to
 		// serialize for subtree validation, which requires TxInpoints (the parent
-		// tx hashes). A reduced-field BatchDecorate — e.g. the {BlockIDs,
-		// BlockHeights} parent prefetch in subtree validation — leaves TxInpoints
+		// tx hashes). A reduced-field BatchDecorate (one asking only for
+		// BlockIDs and BlockHeights, say) leaves TxInpoints
 		// empty, so caching it would poison the cache: a later subtree-meta
 		// serialize rejects the inpoints-less node and the block wedges forever.
 		// Every non-coinbase tx has at least one parent, so empty ParentTxHashes
 		// here means the field was not populated; skip caching it and let the
 		// store (which can reconstruct inpoints from its inputs) serve the read.
-		if !data.Data.IsCoinbase && len(data.Data.TxInpoints.ParentTxHashes) == 0 {
+		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead) {
+			continue
+		}
+
+		// Under strict lane input only an entry with its own position may go in. A read that did
+		// not name fields.LanePosition brings none; its caller decides whether that is an error.
+		if t.laneStrict && !lane.Valid(data.Data.LanePosition) {
 			continue
 		}
 
@@ -604,7 +1064,8 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		// Serialize into a pooled buffer; the cache copies it on insert.
 		bufPtr := metaBytesBufPool.Get().(*[]byte)
 
-		txMetaBytes, err := data.Data.MetaBytesInto((*bufPtr)[:0])
+		// The cache form: MetaBytes, and the own lane position when the read asked for it.
+		txMetaBytes, err := data.Data.CacheBytesInto((*bufPtr)[:0])
 		if err != nil {
 			putMetaBytesBuf(bufPtr)
 
@@ -625,7 +1086,7 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 	}
 
 	if len(keys) > 0 {
-		if err := t.SetCacheMultiValuesRaw(keys, values); err != nil {
+		if err := t.writeBack(keys, values); err != nil {
 			// Preserve prior behavior: cache population failures are logged but don't fail BatchDecorate.
 			if errors.Is(err, errors.ErrProcessing) {
 				t.logger.Debugf("error setting cache batch for %d txMeta entries: %v", len(keys), err)
@@ -747,6 +1208,11 @@ func (t *TxMetaCache) GetConflictingTxIterator() (utxo.UnminedTxIterator, error)
 	return t.utxoStore.GetConflictingTxIterator()
 }
 
+// ConflictingTxHashes asks the underlying store; the cache holds no conflicting set.
+func (t *TxMetaCache) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool, error) {
+	return t.utxoStore.ConflictingTxHashes(ctx)
+}
+
 func (t *TxMetaCache) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
 	return t.utxoStore.RemoveFromConflictingChildren(ctx, removals)
 }
@@ -807,6 +1273,88 @@ func (t *TxMetaCache) Delete(_ context.Context, hash *chainhash.Hash) error {
 	return nil
 }
 
+// DeleteDemoted evicts txs just demoted to conflicting and keeps them out of the
+// cache for subtreevalidation_txMetaTombstoneWindow. Unlike Delete, it also
+// blocks any write that lands after it: a txmeta ADD consumed late from another
+// partition, or a read-through write (GetMeta, BatchDecorate) whose store read
+// returned the tx before the demotion.
+//
+// It records the tombstones before it deletes, and every write path checks them
+// after its write, so either the write sees the tombstone and evicts again, or
+// it finished before the tombstone was recorded and the delete below removes it.
+// A write that checked before the tombstone existed can still land after this
+// returns and stay readable until its own post-write eviction, so every read
+// path also checks the tombstones after reading: once this returns, no read
+// returns these txs.
+func (t *TxMetaCache) DeleteDemoted(hashes []chainhash.Hash) {
+	t.tombstones.add(hashes)
+
+	for i := range hashes {
+		t.cache.Del(hashes[i][:])
+	}
+
+	t.metrics.evictions.Add(uint64(len(hashes)))
+}
+
+// Every write path drops tombstoned entries before its write, so a demoted tx
+// is not readable even briefly, and evicts tombstoned keys after it, for a
+// DeleteDemoted that ran during the write. With no tombstones each is one
+// atomic load.
+
+// skipTombstoned reports whether key is tombstoned and must not be written.
+func (t *TxMetaCache) skipTombstoned(key []byte) bool {
+	if !t.tombstones.contains(key) {
+		return false
+	}
+
+	prometheusTxMetaCacheTombstonedWritesEvicted.Inc()
+
+	return true
+}
+
+// withoutTombstoned returns the batch without its tombstoned entries. It copies
+// only when there is one; hashes may be nil.
+func (t *TxMetaCache) withoutTombstoned(keys, values [][]byte, hashes []uint64) ([][]byte, [][]byte, []uint64) {
+	drop := t.tombstones.matches(keys, nil)
+	if len(drop) == 0 {
+		return keys, values, hashes
+	}
+
+	prometheusTxMetaCacheTombstonedWritesEvicted.Add(float64(len(drop)))
+
+	keptKeys := make([][]byte, 0, len(keys)-len(drop))
+	keptValues := make([][]byte, 0, len(keys)-len(drop))
+
+	var keptHashes []uint64
+	if hashes != nil {
+		keptHashes = make([]uint64, 0, len(keys)-len(drop))
+	}
+
+	for i := range keys {
+		if len(drop) > 0 && drop[0] == i {
+			drop = drop[1:]
+			continue
+		}
+
+		keptKeys = append(keptKeys, keys[i])
+		keptValues = append(keptValues, values[i])
+
+		if hashes != nil {
+			keptHashes = append(keptHashes, hashes[i])
+		}
+	}
+
+	return keptKeys, keptValues, keptHashes
+}
+
+// evictTombstoned evicts the written keys a concurrent DeleteDemoted tombstoned.
+func (t *TxMetaCache) evictTombstoned(keys ...[]byte) {
+	for _, i := range t.tombstones.matches(keys, nil) {
+		t.cache.Del(keys[i])
+		prometheusTxMetaCacheTombstonedWritesEvicted.Inc()
+	}
+}
+
 // DeleteComplete removes the transaction from the durable store completely
 // (master record, pagination children and external blob(s)) via the wrapped
 // store, then drops the cache entry. Unlike Delete — which is cache-only — this
@@ -839,20 +1387,99 @@ func (t *TxMetaCache) DeleteComplete(ctx context.Context, hash *chainhash.Hash) 
 	return err
 }
 
-// appendHeightToValue appends the current block height to the end of the
-// txMetaBytes. Kept for compatibility with the existing ImprovedCache plumbing
-// (the v2 receiver in #912 uses the same pattern). PointerCache's bridge
-// tolerates the trailing 4 bytes — NewMetaDataFromBytes reads forward by
-// declared lengths and ignores the suffix.
-//
-// The height is encoded as a big-endian uint32 in the last 4 bytes.
-func (t *TxMetaCache) appendHeightToValue(txMetaBytes []byte) []byte {
-	height := t.utxoStore.GetBlockHeight()
-	valueWithHeight := make([]byte, len(txMetaBytes)+4)
-	copy(valueWithHeight, txMetaBytes)
-	binary.BigEndian.PutUint32(valueWithHeight[len(txMetaBytes):], height)
+// EndCreateFirstRollback ends the rollback of a record in the underlying store and evicts the
+// cache entry whatever the outcome, for the same reason DeleteComplete does.
+func (t *TxMetaCache) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	err := t.utxoStore.EndCreateFirstRollback(ctx, hash, attempt)
 
-	return valueWithHeight
+	t.cache.Del(hash[:])
+	t.metrics.evictions.Add(1)
+
+	return err
+}
+
+// TakeRollbackHold delegates to the wrapped store and evicts the cache entry, which would keep
+// reporting the record as it was before the hold was taken.
+func (t *TxMetaCache) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	took, err := t.utxoStore.TakeRollbackHold(ctx, hash, attempt)
+
+	t.cache.Del(hash[:])
+	t.metrics.evictions.Add(1)
+
+	return took, err
+}
+
+// ReleaseRollbackHold delegates to the wrapped store.
+func (t *TxMetaCache) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return t.utxoStore.ReleaseRollbackHold(ctx, hash, attempt)
+}
+
+// SpendRollbackTimeout returns the rollback bound of the wrapped store, so that the shared
+// rollback and roll-forward run under the same bound through the cache. Zero when the wrapped
+// store names none.
+func (t *TxMetaCache) SpendRollbackTimeout() time.Duration {
+	if b, ok := t.utxoStore.(interface{ SpendRollbackTimeout() time.Duration }); ok {
+		return b.SpendRollbackTimeout()
+	}
+
+	return 0
+}
+
+// SpendWaitTimeout returns the spend wait of the wrapped store, zero when it names none.
+func (t *TxMetaCache) SpendWaitTimeout() time.Duration {
+	if b, ok := t.utxoStore.(interface{ SpendWaitTimeout() time.Duration }); ok {
+		return b.SpendWaitTimeout()
+	}
+
+	return 0
+}
+
+// ReadRecordLanes returns what the wrapped store reads of a record's lane position, so a
+// roll-forward through the cache carries it; lane.None when that store reads none.
+func (t *TxMetaCache) ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (uint64, []uint32, error) {
+	if reader, ok := utxo.As[utxo.RecordLaneReader](t.utxoStore); ok {
+		return reader.ReadRecordLanes(ctx, txid)
+	}
+
+	return lane.None, nil, nil
+}
+
+// TakeSpendLease delegates to the wrapped store.
+func (t *TxMetaCache) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	return t.utxoStore.TakeSpendLease(ctx, hash, attempt)
+}
+
+// ReleaseSpendLease delegates to the wrapped store.
+func (t *TxMetaCache) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	return t.utxoStore.ReleaseSpendLease(ctx, hash, attempt, lease)
+}
+
+// SpendLeasesLive delegates to the wrapped store.
+func (t *TxMetaCache) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return t.utxoStore.SpendLeasesLive(ctx, hash, attempt)
+}
+
+// ClearCreateFirstHold clears a hold in the underlying store and evicts the cache entry
+// whatever the outcome, for the same reason DeleteComplete does.
+func (t *TxMetaCache) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	cleared, err := t.utxoStore.ClearCreateFirstHold(ctx, hash, adopt)
+
+	t.cache.Del(hash[:])
+	t.metrics.evictions.Add(1)
+
+	return cleared, err
+}
+
+// BeginCreateFirstRollback marks a creating record as rolling back in the underlying store
+// and evicts the cache entry whatever the outcome, for the same reason DeleteComplete does:
+// a cached entry would keep reporting the record as an ordinary creating one.
+func (t *TxMetaCache) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	began, err := t.utxoStore.BeginCreateFirstRollback(ctx, hash, attempt)
+
+	t.cache.Del(hash[:])
+	t.metrics.evictions.Add(1)
+
+	return began, err
 }
 
 // GetCacheStats retrieves current operational statistics from the underlying cache.
@@ -876,6 +1503,10 @@ func (t *TxMetaCache) GetCacheStats() *CacheStats {
 		ValidEntriesCount:  s.ValidEntriesCount,
 		CurrentGenEntries:  s.CurrentGenEntries,
 		PreviousGenEntries: s.PreviousGenEntries,
+		LaneWaits:          s.LaneWaits,
+		Evictions:          s.Evictions,
+		Bytes:              s.Bytes,
+		CapacityBytes:      s.CapacityBytes,
 	}
 }
 
@@ -897,6 +1528,37 @@ func (t *TxMetaCache) Health(ctx context.Context, checkLiveness bool) (int, stri
 // SupportsOutpointOnlySpend delegates to the wrapped store.
 func (t *TxMetaCache) SupportsOutpointOnlySpend() bool {
 	return t.utxoStore.SupportsOutpointOnlySpend()
+}
+
+// OutpointOnlySpendReady forwards the wrapped store's answer.
+func (t *TxMetaCache) OutpointOnlySpendReady() bool {
+	return utxo.OutpointOnlySpendReady(t.utxoStore)
+}
+
+// NetsBelowCheckpoint forwards the wrapped store's answer.
+func (t *TxMetaCache) NetsBelowCheckpoint() bool {
+	return utxo.NetsBelowCheckpoint(t.utxoStore)
+}
+
+// SupportsCreateFirst delegates to the wrapped store.
+func (t *TxMetaCache) SupportsCreateFirst() bool { return t.utxoStore.SupportsCreateFirst() }
+
+// FinalizeTransaction delegates and invalidates the cached meta so a stale
+// Creating=true entry cannot be served after the flag is cleared.
+func (t *TxMetaCache) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	err := t.utxoStore.FinalizeTransaction(ctx, tx, attempt, lease)
+	if err != nil && !utxo.IsAlreadyFinal(err) {
+		return err
+	}
+
+	_ = t.Delete(ctx, tx.TxIDChainHash())
+
+	return err
+}
+
+// QueryStaleCreatingTxs delegates to the wrapped store.
+func (t *TxMetaCache) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return t.utxoStore.QueryStaleCreatingTxs(ctx, unminedSinceBefore, limit)
 }
 
 // Close delegates to the wrapped UTXO store so its in-flight batched writes
@@ -1140,6 +1802,27 @@ func (t *TxMetaCache) SetConflicting(ctx context.Context, txHashes []chainhash.H
 	return affectedSpends, spendingChildren, nil
 }
 
+// ReadStuckFlags implements utxo.StuckFlagClearer by passing the call to the wrapped store. A clear
+// leaves the cache as SetLocked(false) does: neither updates a cached entry's locked bit.
+func (t *TxMetaCache) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+	clearer, ok := utxo.As[utxo.StuckFlagClearer](t.utxoStore)
+	if !ok {
+		return nil, errors.NewProcessingError("[TxMetaCache] the wrapped UTXO store cannot clear stuck flags")
+	}
+
+	return clearer.ReadStuckFlags(ctx, hash)
+}
+
+// ClearStuckFlags implements utxo.StuckFlagClearer by passing the call to the wrapped store.
+func (t *TxMetaCache) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	clearer, ok := utxo.As[utxo.StuckFlagClearer](t.utxoStore)
+	if !ok {
+		return nil, nil, errors.NewProcessingError("[TxMetaCache] the wrapped UTXO store cannot clear stuck flags")
+	}
+
+	return clearer.ClearStuckFlags(ctx, hash, decide)
+}
+
 // SetLocked marks transactions as locked and not spendable.
 //
 // Parameters:
@@ -1250,6 +1933,11 @@ func (t *TxMetaCache) GetBlockState() utxo.BlockState {
 	return t.utxoStore.GetBlockState()
 }
 
+// Stamper forwards to the underlying UTXO store, whose stamp it is.
+func (t *TxMetaCache) Stamper() pruner.Stamper {
+	return t.utxoStore.Stamper()
+}
+
 // QueryOldUnminedTransactions forwards the query request to the underlying UTXO store.
 // The cache doesn't directly manage unmined transactions, so this is a pass-through operation.
 func (t *TxMetaCache) QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error) {
@@ -1266,4 +1954,28 @@ func (t *TxMetaCache) PreserveTransactions(ctx context.Context, txIDs []chainhas
 // The cache doesn't directly manage preservation expiry, so this is a pass-through operation.
 func (t *TxMetaCache) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
 	return t.utxoStore.ProcessExpiredPreservations(ctx, currentHeight)
+}
+
+// SpendsMadeBy passes through. There is nothing to cache: it is asked only when undoing a
+// conflict resolution, which is a reorg or a crash replay, and the answer describes coins whose
+// state the same operation is about to change.
+func (t *TxMetaCache) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	return t.utxoStore.SpendsMadeBy(ctx, txHash)
+}
+
+func (t *TxMetaCache) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	return t.utxoStore.LoadConflictRecovery(ctx, id)
+}
+func (t *TxMetaCache) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) error {
+	return t.utxoStore.SaveConflictRecovery(ctx, id, r)
+}
+func (t *TxMetaCache) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
+	return t.utxoStore.RestoreConflictSpends(ctx, spends, height)
+}
+func (t *TxMetaCache) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) error {
+	return t.utxoStore.SetConflictLocks(ctx, id, parents, locked)
+}
+
+func (t *TxMetaCache) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) error {
+	return t.utxoStore.ReleaseConflictLocks(ctx, id, parents)
 }

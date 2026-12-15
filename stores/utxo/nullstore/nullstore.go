@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/util"
 )
 
@@ -33,6 +34,11 @@ type NullStore struct {
 	// it satisfies the interface contract rather than being a laxer special
 	// case that the shared test suite would let through.
 	utxo.BlockStateFields
+}
+
+// Stamper implements utxo.Store. The null store keeps nothing, so it has nothing to stamp.
+func (m *NullStore) Stamper() pruner.Stamper {
+	return pruner.NoStamp
 }
 
 // BatchDecorate implements utxo.Store.
@@ -48,6 +54,19 @@ func NewNullStore() (*NullStore, error) {
 
 // SupportsOutpointOnlySpend reports false: the null store performs no real UTXO work.
 func (m *NullStore) SupportsOutpointOnlySpend() bool { return false }
+
+// SupportsCreateFirst returns false: the null store has no tentative-create state.
+func (m *NullStore) SupportsCreateFirst() bool { return false }
+
+// FinalizeTransaction is a no-op: the null store has no tentative-create state.
+func (m *NullStore) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return nil
+}
+
+// QueryStaleCreatingTxs returns nothing: the null store has no tentative-create state.
+func (m *NullStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
 
 func (m *NullStore) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	return http.StatusOK, "NullStore Store available", nil
@@ -172,7 +191,7 @@ func (m *NullStore) ParentOutputsForValidation(ctx context.Context, outpoints []
 
 // SpendAndCreateMulti writes the list through DefaultSpendAndCreateMulti.
 func (m *NullStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
-	return utxo.DefaultSpendAndCreateMulti(ctx, m, 1, txs, blockHeight, opts...)
+	return utxo.DefaultSpendAndCreateMulti(ctx, m, utxo.UniformSpendAndCreateMultiWidths(1), txs, blockHeight, opts...)
 }
 
 func (m *NullStore) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) error {
@@ -270,6 +289,11 @@ func (m *NullStore) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 	return nil, nil
 }
 
+// ConflictingTxHashes reports no conflicting transactions: the null store holds none.
+func (m *NullStore) ConflictingTxHashes(_ context.Context) ([]chainhash.Hash, bool, error) {
+	return nil, true, nil
+}
+
 func (m *NullStore) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
 	return nil
 }
@@ -284,6 +308,31 @@ func (m *NullStore) Delete(ctx context.Context, hash *chainhash.Hash) error {
 
 func (m *NullStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	return nil
+}
+
+// EndCreateFirstRollback does nothing: the null store holds no records.
+func (m *NullStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+
+// TakeRollbackHold reports false: the null store holds no records, so none is rolling back.
+func (m *NullStore) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
+// ReleaseRollbackHold does nothing: the null store holds no records.
+func (m *NullStore) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+
+// ClearCreateFirstHold reports false: the null store holds no records, so none is a hold.
+func (m *NullStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	return false, nil
+}
+
+// BeginCreateFirstRollback reports false: the null store holds no records, so none is creating.
+func (m *NullStore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
 }
 
 func (m *NullStore) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings *settings.Settings) error {
@@ -340,4 +389,42 @@ func (m *NullStore) PreserveTransactions(ctx context.Context, txIDs []chainhash.
 
 func (m *NullStore) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
 	return nil
+}
+
+// SpendsMadeBy returns nothing, in keeping with every other method here.
+func (m *NullStore) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	return nil, nil
+}
+
+func (m *NullStore) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) error {
+	return nil
+}
+func (m *NullStore) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	return nil, nil
+}
+func (m *NullStore) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
+	return nil
+}
+
+func (m *NullStore) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) error {
+	return nil
+}
+
+func (m *NullStore) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) error {
+	return nil
+}
+
+// TakeSpendLease reports false and writes nothing. The null store holds no records, so none is creating.
+func (m *NullStore) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+// ReleaseSpendLease does nothing. The null store holds no records, so none is creating.
+func (m *NullStore) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	return nil
+}
+
+// SpendLeasesLive reports false. The null store holds no records, so none is creating.
+func (m *NullStore) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
 }

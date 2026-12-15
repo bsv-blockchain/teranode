@@ -470,8 +470,9 @@ func TestReleaseCatchupLock_DrainChargesPrimaryEvenOnMixedCycle(t *testing.T) {
 	server.recordCatchupPeerFailure("primary-peer", errors.NewNotFoundError("status code [404] subtree not found"))
 
 	// ...and the cycle's terminal error is unrelated: a generic peer error, not
-	// ErrExternal/ErrBlockInvalid/ErrBlockIncomplete/local.
-	relErr := error(errors.NewProcessingError("terminal generic peer error"))
+	// ErrExternal/ErrBlockInvalid/ErrBlockIncomplete/local. Not a ProcessingError:
+	// that code is local and would skip the reportPeerErr branch.
+	relErr := error(errors.NewNetworkInvalidResponseError("terminal generic peer error"))
 	server.releaseCatchupLock(ctx, &relErr)
 
 	recorder.mu.Lock()
@@ -846,6 +847,16 @@ func TestShouldReportConsensusMalicious(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "block-invalid inherited from an invalid parent is not the peer's fault",
+			err:  markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid")),
+			want: false,
+		},
+		{
+			name: "the inherited mark survives a processing wrap",
+			err:  errors.NewProcessingError("catchup failed", markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid"))),
+			want: false,
+		},
+		{
 			name: "block-invalid wrapping a storage fault is ours, not the peer's",
 			err: errors.NewBlockInvalidError("block is not valid",
 				errors.NewStorageError("external blob does not hash to its key")),
@@ -895,6 +906,15 @@ func TestShouldReportConsensusMalicious(t *testing.T) {
 			err: errors.NewBlockInvalidError("block is not valid",
 				errors.NewContextCanceledError("catchup context cancelled on shutdown")),
 			want: false,
+		},
+		{
+			// The processing exemption must not swallow a consensus code that a
+			// processing wrapper carries: this is blessMissingTransaction's shape for a
+			// block that double-spends against its own ancestry.
+			name: "processing error wrapping tx-invalid is still the peer's fault",
+			err: errors.NewProcessingError("failed to check counter conflicting tx on current chain",
+				errors.NewTxInvalidError("transaction is already mined on our chain")),
+			want: true,
 		},
 	}
 
@@ -1034,6 +1054,56 @@ func TestIsLocalCatchupFault(t *testing.T) {
 				errors.NewContextCanceledError("catchup context cancelled on shutdown")),
 			want: true,
 		},
+		{
+			name: "bare processing error is ours",
+			err:  errors.NewProcessingError("failed to add node to subtree"),
+			want: true,
+		},
+		{
+			// The counter-spend lookup during conflict resolution missed a record the
+			// pruner removed: our state, not anything the peer served.
+			name: "conflict resolution read miss is ours",
+			err: errors.NewProcessingError("failed to check counter conflicting tx on current chain",
+				errors.NewProcessingError("failed to get counter conflicting tx meta",
+					errors.NewTxNotFoundError("tx not found"))),
+			want: true,
+		},
+		{
+			name: "conflict walk budget exceeded is ours",
+			err: errors.NewProcessingError("failed to bless missing transaction",
+				errors.NewUtxoWalkLimitExceededError("conflicting walk exceeded 100000 nodes")),
+			want: true,
+		},
+		{
+			// blessMissingTransaction wraps a counter-spend already mined in the block's
+			// own ancestry in a ProcessingError. The block double-spends its own history,
+			// so the consensus code must win over the processing wrapper.
+			name: "processing error wrapping tx-invalid is the peer's",
+			err: errors.NewProcessingError("failed to check counter conflicting tx on current chain",
+				errors.NewTxInvalidError("transaction is already mined on our chain")),
+			want: false,
+		},
+		{
+			name: "block-invalid wrapping a processing error is the peer's",
+			err: errors.NewBlockInvalidError("parent not on chain",
+				errors.NewProcessingError("parent check failed")),
+			want: false,
+		},
+		{
+			name: "processing error wrapping a corrupt body is the peer's",
+			err:  errors.NewProcessingError("catchup failed", errors.NewBlockCorruptError("body does not bind to header")),
+			want: false,
+		},
+		{
+			name: "processing error wrapping an invalid peer response is the peer's",
+			err:  errors.NewProcessingError("catchup failed", errors.NewNetworkInvalidResponseError("subtree bytes hash to a different hash")),
+			want: false,
+		},
+		{
+			name: "processing error wrapping an incomplete block is the peer's",
+			err:  errors.NewProcessingError("catchup failed", errors.NewBlockIncompleteError("no coinbase from seeded peer")),
+			want: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -1041,4 +1111,82 @@ func TestIsLocalCatchupFault(t *testing.T) {
 			require.Equal(t, tc.want, isLocalCatchupFault(tc.err))
 		})
 	}
+}
+
+// An inherited-invalid verdict is not reported malicious and opens no peer-error window.
+// A plain consensus failure from the same peer is still reported.
+func TestReleaseCatchupLock_InheritedInvalidIsNotChargedToPeer(t *testing.T) {
+	header := testhelpers.CreateTestHeaders(t, 1)[0]
+
+	cases := []struct {
+		name          string
+		err           error
+		wantType      string
+		wantMalicious int
+	}{
+		{
+			name:          "inherited from an invalid parent",
+			err:           markInheritedInvalid(errors.NewBlockInvalidError("[ValidateBlock][abc] parent block is invalid")),
+			wantType:      "inherited_invalid",
+			wantMalicious: 0,
+		},
+		{
+			name:          "inherited mark under a processing wrap",
+			err:           errors.NewProcessingError("catchup failed", markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid"))),
+			wantType:      "inherited_invalid",
+			wantMalicious: 0,
+		},
+		{
+			name:          "plain consensus failure is still reported",
+			err:           errors.NewBlockInvalidError("[ValidateBlock][abc] bad coinbase length"),
+			wantType:      "validation_failure",
+			wantMalicious: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			recorder := newPeerFailureRecordingP2PClient()
+			server.p2pClient = recorder
+
+			ctx := &CatchupContext{
+				blockUpTo: &model.Block{Header: header, Height: 1000},
+				baseURL:   "http://honest-primary:8000",
+				peerID:    "honest-primary",
+				startTime: time.Now(),
+			}
+			require.NoError(t, server.acquireCatchupLock(ctx))
+
+			relErr := tc.err
+			server.releaseCatchupLock(ctx, &relErr)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+
+			require.Equal(t, tc.wantMalicious, recorder.maliciousByPeer["honest-primary"])
+			require.NotNil(t, server.previousCatchupAttempt)
+			require.Equal(t, tc.wantType, server.previousCatchupAttempt.ErrorType)
+
+			if tc.wantMalicious == 0 {
+				require.Empty(t, recorder.errorMsgsByPeer["honest-primary"], "no peer-error window for an honest peer")
+			}
+		})
+	}
+}
+
+func TestIsInheritedInvalidError(t *testing.T) {
+	inherited := markInheritedInvalid(errors.NewBlockInvalidError("parent block is invalid"))
+
+	require.True(t, isInheritedInvalidError(inherited))
+	require.True(t, errors.Is(inherited, errors.ErrBlockInvalid), "the mark must not change the error code")
+	require.True(t, isInheritedInvalidError(errors.NewProcessingError("wrapped", inherited)), "the mark must survive a wrap")
+	require.True(t, isInheritedInvalidError(errors.UnwrapGRPC(errors.WrapGRPC(inherited))), "the mark must survive a gRPC round trip")
+
+	require.False(t, isInheritedInvalidError(nil))
+	require.False(t, isInheritedInvalidError(errors.NewBlockInvalidError("bad coinbase length")))
+	require.False(t, isInheritedInvalidError(errors.NewProcessingError("wrapped", errors.NewBlockInvalidError("bad coinbase length"))))
+	require.False(t, isInheritedInvalidError(context.Canceled))
 }

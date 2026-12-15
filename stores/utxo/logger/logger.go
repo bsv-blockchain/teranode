@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -25,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/ulogger"
 )
 
@@ -34,6 +36,20 @@ type Store struct {
 	logger ulogger.Logger
 	store  utxo.Store
 }
+
+// CreatingConflictEvictor forwards recovery eviction through the logging wrapper.
+func (s *Store) CreatingConflictEvictor() func([]chainhash.Hash) {
+	if publisher, ok := utxo.As[utxo.CreatingConflictEvictorProvider](s.store); ok {
+		return publisher.CreatingConflictEvictor()
+	}
+
+	return nil
+}
+
+// Callers that check the store for an optional method, such as the pruner
+// service looking for a pruner, use utxo.As, which looks through the wrapper by
+// way of Unwrap. Without it, turning logging on would hide those methods.
+var _ utxo.Unwrapper = (*Store)(nil)
 
 // New creates a new logging wrapper around the provided UTXO store.
 // All operations on the returned store will be logged with detailed information
@@ -130,9 +146,38 @@ func (s *Store) GetBlockState() utxo.BlockState {
 	return blockState
 }
 
+func (s *Store) Stamper() pruner.Stamper {
+	return s.store.Stamper()
+}
+
 // SupportsOutpointOnlySpend delegates to the wrapped store.
 func (s *Store) SupportsOutpointOnlySpend() bool {
 	return s.store.SupportsOutpointOnlySpend()
+}
+
+// OutpointOnlySpendReady forwards the wrapped store's answer.
+func (s *Store) OutpointOnlySpendReady() bool {
+	return utxo.OutpointOnlySpendReady(s.store)
+}
+
+// NetsBelowCheckpoint forwards the wrapped store's answer.
+func (s *Store) NetsBelowCheckpoint() bool {
+	return utxo.NetsBelowCheckpoint(s.store)
+}
+
+// SupportsCreateFirst delegates to the wrapped store.
+func (s *Store) SupportsCreateFirst() bool {
+	return s.store.SupportsCreateFirst()
+}
+
+// FinalizeTransaction delegates to the wrapped store.
+func (s *Store) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return s.store.FinalizeTransaction(ctx, tx, attempt, lease)
+}
+
+// QueryStaleCreatingTxs delegates to the wrapped store.
+func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return s.store.QueryStaleCreatingTxs(ctx, unminedSinceBefore, limit)
 }
 
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
@@ -239,6 +284,82 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return err
 }
 
+func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	err := s.store.EndCreateFirstRollback(ctx, hash, attempt)
+	s.logger.Debugf("[UTXOStore][logger][EndCreateFirstRollback] hash %s err %v : %s", hash.String(), err, caller())
+
+	return err
+}
+
+func (s *Store) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	took, err := s.store.TakeRollbackHold(ctx, hash, attempt)
+	s.logger.Debugf("[UTXOStore][logger][TakeRollbackHold] hash %s took %v err %v : %s", hash.String(), took, err, caller())
+
+	return took, err
+}
+
+func (s *Store) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	err := s.store.ReleaseRollbackHold(ctx, hash, attempt)
+	s.logger.Debugf("[UTXOStore][logger][ReleaseRollbackHold] hash %s err %v : %s", hash.String(), err, caller())
+
+	return err
+}
+
+// SpendRollbackTimeout returns the rollback bound of the wrapped store, so that the shared
+// rollback and roll-forward run under the same bound through this wrapper. Zero when the wrapped
+// store names none.
+func (s *Store) SpendRollbackTimeout() time.Duration {
+	if b, ok := s.store.(interface{ SpendRollbackTimeout() time.Duration }); ok {
+		return b.SpendRollbackTimeout()
+	}
+
+	return 0
+}
+
+// SpendWaitTimeout returns the spend wait of the wrapped store, zero when it names none.
+func (s *Store) SpendWaitTimeout() time.Duration {
+	if b, ok := s.store.(interface{ SpendWaitTimeout() time.Duration }); ok {
+		return b.SpendWaitTimeout()
+	}
+
+	return 0
+}
+
+func (s *Store) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	lease, took, err := s.store.TakeSpendLease(ctx, hash, attempt)
+	s.logger.Debugf("[UTXOStore][logger][TakeSpendLease] hash %s took %v err %v : %s", hash.String(), took, err, caller())
+
+	return lease, took, err
+}
+
+func (s *Store) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	err := s.store.ReleaseSpendLease(ctx, hash, attempt, lease)
+	s.logger.Debugf("[UTXOStore][logger][ReleaseSpendLease] hash %s err %v : %s", hash.String(), err, caller())
+
+	return err
+}
+
+func (s *Store) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	live, err := s.store.SpendLeasesLive(ctx, hash, attempt)
+	s.logger.Debugf("[UTXOStore][logger][SpendLeasesLive] hash %s live %v err %v : %s", hash.String(), live, err, caller())
+
+	return live, err
+}
+
+func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	cleared, err := s.store.ClearCreateFirstHold(ctx, hash, adopt)
+	s.logger.Debugf("[UTXOStore][logger][ClearCreateFirstHold] hash %s adopt %v cleared %v err %v : %s", hash.String(), adopt, cleared, err, caller())
+
+	return cleared, err
+}
+
+func (s *Store) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	began, err := s.store.BeginCreateFirstRollback(ctx, hash, attempt)
+	s.logger.Debugf("[UTXOStore][logger][BeginCreateFirstRollback] hash %s began %v err %v : %s", hash.String(), began, err, caller())
+
+	return began, err
+}
+
 func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
 	blockIDsMap, err := s.store.SetMinedMulti(ctx, hashes, minedBlockInfo)
 	s.logger.Debugf("[UTXOStore][logger][SetMinedMulti] hashes %v blockID %d err %v : %s", hashes, minedBlockInfo.BlockID, err, caller())
@@ -260,6 +381,10 @@ func (s *Store) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (utxo.Unm
 
 func (s *Store) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 	return s.store.GetConflictingTxIterator()
+}
+
+func (s *Store) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool, error) {
+	return s.store.ConflictingTxHashes(ctx)
 }
 
 func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
@@ -414,4 +539,36 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 	s.logger.Debugf("[UTXOStore][logger][ProcessExpiredPreservations] currentHeight %d err %v : %s", currentHeight, err, caller())
 
 	return err
+}
+
+// SpendsMadeBy passes through, with the record count logged. The records themselves are not
+// logged: undoing a conflict on a wide transaction would produce thousands.
+func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	spends, err := s.store.SpendsMadeBy(ctx, txHash)
+	s.logger.Debugf("[UTXOStore][logger][SpendsMadeBy] %s returned %d spends, err %v", txHash.String(), len(spends), err)
+
+	return spends, err
+}
+
+// Unwrap returns the wrapped store.
+func (s *Store) Unwrap() utxo.Store {
+	return s.store
+}
+
+func (s *Store) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) error {
+	return s.store.SaveConflictRecovery(ctx, id, r)
+}
+func (s *Store) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	return s.store.LoadConflictRecovery(ctx, id)
+}
+func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
+	return s.store.RestoreConflictSpends(ctx, spends, height)
+}
+
+func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) error {
+	return s.store.SetConflictLocks(ctx, id, parents, locked)
+}
+
+func (s *Store) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) error {
+	return s.store.ReleaseConflictLocks(ctx, id, parents)
 }

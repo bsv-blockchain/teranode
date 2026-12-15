@@ -9,14 +9,17 @@ import stderrors "errors"
 //	processing error -> error when manipulating data, i.e., when processing a block, a transaction, etc., inside the method/function.
 var (
 	ErrBlobAlreadyExists          = New(ERR_BLOB_EXISTS, "blob already exists")
+	ErrBlobCorrupt                = New(ERR_BLOB_CORRUPT, "blob corrupt")
 	ErrBlobError                  = New(ERR_BLOB_ERROR, "blob error")
 	ErrBlobNotFound               = New(ERR_BLOB_NOT_FOUND, "blob not found")
 	ErrBlockAssemblyReset         = New(ERR_BLOCK_ASSEMBLY_RESET, "block assembly reset")
+	ErrBlockBodyMismatch          = New(ERR_BLOCK_BODY_MISMATCH, "the body is not the body its header commits to")
 	ErrBlockCoinbaseMissingHeight = New(ERR_BLOCK_COINBASE_MISSING_HEIGHT, "the coinbase signature script doesn't have the block height")
 	ErrBlockCorrupt               = New(ERR_BLOCK_CORRUPT, "block corrupt")
 	ErrBlockPolicyDeclined        = New(ERR_BLOCK_POLICY_DECLINED, "block declined by local policy")
 	ErrBlockError                 = New(ERR_BLOCK_ERROR, "block error")
 	ErrBlockExists                = New(ERR_BLOCK_EXISTS, "block exists")
+	ErrBlockIDOrder               = New(ERR_BLOCK_ID_ORDER, "block id is not above its parent's id")
 	ErrBlockHeaderContext         = New(ERR_BLOCK_HEADER_CONTEXT, "block header context invalid")
 	ErrBlockIncomplete            = New(ERR_BLOCK_INCOMPLETE, "block incomplete")
 	ErrBlockInvalid               = New(ERR_BLOCK_INVALID, "block invalid")
@@ -38,6 +41,7 @@ var (
 	ErrServiceNotStarted          = New(ERR_SERVICE_NOT_STARTED, "service not started")
 	ErrServiceUnavailable         = New(ERR_SERVICE_UNAVAILABLE, "service unavailable")
 	ErrServiceRateLimited         = New(ERR_SERVICE_RATE_LIMITED, "service rate limited")
+	ErrServiceNotReady            = New(ERR_SERVICE_NOT_READY, "service not ready")
 	ErrFrozen                     = New(ERR_UTXO_FROZEN, "tx is frozen")
 	ErrNonFinal                   = New(ERR_UTXO_NON_FINAL, "tx is non-final")
 	ErrSpent                      = New(ERR_UTXO_SPENT, "utxo already spent")
@@ -45,6 +49,7 @@ var (
 	ErrUtxoInvalidSize            = New(ERR_UTXO_INVALID_SIZE, "utxo invalid size")
 	ErrUtxoUnspent                = New(ERR_UTXO_UNSPENT, "utxo is unspent")
 	ErrUtxoWalkLimitExceeded      = New(ERR_UTXO_WALK_LIMIT_EXCEEDED, "utxo walk limit exceeded")
+	ErrUtxoSpendingTxPruned       = New(ERR_UTXO_SPENDING_TX_PRUNED, "spending transaction was pruned")
 	ErrUtxoError                  = New(ERR_UTXO_ERROR, "utxo error")
 	ErrStateError                 = New(ERR_STATE_ERROR, "error in state")
 	ErrStateInitialization        = New(ERR_STATE_INITIALIZATION, "error initializing state")
@@ -59,6 +64,7 @@ var (
 	ErrThresholdExceeded          = New(ERR_THRESHOLD_EXCEEDED, "threshold exceeded")
 	ErrTxCoinbaseImmature         = New(ERR_TX_COINBASE_IMMATURE, "coinbase is not spendable yet")
 	ErrTxConflicting              = New(ERR_TX_CONFLICTING, "tx conflicting")
+	ErrTxRejectedConflicting      = New(ERR_TX_REJECTED_CONFLICTING, "tx rejected as conflicting")
 	ErrTxError                    = New(ERR_TX_ERROR, "tx error")
 	ErrTxExists                   = New(ERR_TX_EXISTS, "tx already exists")
 	ErrTxInvalid                  = New(ERR_TX_INVALID, "tx invalid")
@@ -287,6 +293,50 @@ func NewBlockPolicyDeclinedError(message string, params ...interface{}) *Error {
 	return New(ERR_BLOCK_POLICY_DECLINED, message, params...)
 }
 
+// NewBlockIDOrderError creates a new error for a block whose id is not above its parent's id.
+// StoreBlock refuses such a block: the ancestry queries bound their walk by the gap between two
+// ids, so a child stored below its parent would make them answer "not an ancestor" for a true
+// ancestor. Callers match it with Is(err, ErrBlockIDOrder).
+func NewBlockIDOrderError(message string, params ...interface{}) *Error {
+	return New(ERR_BLOCK_ID_ORDER, message, params...)
+}
+
+// ErrBlockQuickValidationUnfinished is the code StoreBlock refuses a block stored without an id
+// with, while an id reservation for its hash is visible, the block is not stored, and its height is
+// at or below the highest checkpoint. Declared on its own so the aligned block above is left as it is.
+var ErrBlockQuickValidationUnfinished = New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, "the block's id is reserved and the block is not stored")
+
+// NewBlockQuickValidationUnfinishedError creates a new error for a block stored without an id
+// while an id reservation for its hash is visible and the block is not stored. Quick validation
+// takes one before it writes the block's records, and the AssignBlockID RPC can take one for any
+// hash. Callers match it with Is(err, ErrBlockQuickValidationUnfinished).
+func NewBlockQuickValidationUnfinishedError(message string, params ...interface{}) *Error {
+	return New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, message, params...)
+}
+
+// IsBlockBodyMismatch reports whether err carries ERR_BLOCK_BODY_MISMATCH anywhere
+// in its chain: a block body that was read to its declared end and cannot be the
+// block its header names (wrong merkle root, duplicate transaction, no coinbase).
+//
+// The code is a marker, not a verdict of its own. The sites that raise it (the
+// legacy pipeline sink and its stream builder and transaction stream,
+// services/legacy/netsync) wrap ErrBlockBodyMismatch inside their
+// NewBlockInvalidError, so the outermost code stays ERR_BLOCK_INVALID and every
+// reader of that verdict is unchanged; this marker is what lets the legacy peer
+// server tell those three refusals, which SV Node scores DoS(100), from every
+// other invalid verdict, which it does not ban for. A delivery that ended early
+// never carries it: those sites judge only a body that parsed to its end. The
+// marker alone is not grounds for a ban: SV Node scores those three only after
+// the message checksum passed, and the legacy streaming path cannot check that
+// checksum yet (peer.BlockBodyRejectedError.ProvenBad).
+func IsBlockBodyMismatch(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return Is(err, ErrBlockBodyMismatch)
+}
+
 // IsBlockCorrupt reports whether err (or anything it wraps, including across a gRPC
 // boundary) is a block-corrupt error. Callers gate the re-download / peer-strike path
 // on this and must check it BEFORE any generic ErrBlockInvalid handling so a corrupt
@@ -364,6 +414,12 @@ func NewTxConflictingError(message string, params ...interface{}) *Error {
 	return New(ERR_TX_CONFLICTING, message, params...)
 }
 
+// NewTxRejectedConflictingError creates a new error with the transaction rejected as
+// conflicting error code: every input that failed to spend conflicts with an accepted tx.
+func NewTxRejectedConflictingError(message string, params ...interface{}) *Error {
+	return New(ERR_TX_REJECTED_CONFLICTING, message, params...)
+}
+
 // NewTxLockedError creates a new error with the transaction locked error code.
 func NewTxLockedError(message string, params ...interface{}) *Error {
 	return New(ERR_TX_LOCKED, message, params...)
@@ -405,6 +461,17 @@ func NewServiceUnavailableError(message string, params ...interface{}) *Error {
 // not the peer's fault; retry with backoff.
 func NewServiceRateLimitedError(message string, params ...interface{}) *Error {
 	return New(ERR_SERVICE_RATE_LIMITED, message, params...)
+}
+
+// NewServiceNotReadyError creates a new error with the service not ready error code.
+//
+// The service is up but still loading state it needs, and refuses work it will
+// accept shortly; nothing is broken. It is distinct from ERR_SERVICE_NOT_STARTED,
+// whose producers report a service that failed to start, and from
+// ERR_SERVICE_UNAVAILABLE, which callers treat as a fault. It carries no gRPC
+// status of its own (codes.Internal), so it does not wake the client retry gate.
+func NewServiceNotReadyError(message string, params ...interface{}) *Error {
+	return New(ERR_SERVICE_NOT_READY, message, params...)
 }
 
 // NewServiceNotStartedError creates a new error with the service not started error code.
@@ -480,6 +547,25 @@ func NewUtxoWalkLimitExceededError(message string, params ...interface{}) *Error
 	return New(ERR_UTXO_WALK_LIMIT_EXCEEDED, message, params...)
 }
 
+// NewUtxoSpendingTxPrunedError creates a new error indicating that the
+// transaction attempting to spend an output is one the pruner has already
+// removed. It has two producers. In both stores, the output still names the
+// transaction as its spender, the spend was recorded long enough ago to be
+// history (utxo.IsHistoricalSpend), and the transaction has no record. In the
+// Aerospike store it is also the answer to a deletedChildren marker the pruner
+// wrote before spend heights were recorded (Lua INVALID_SPEND), which checks
+// neither the height nor whether the transaction's record exists. Without this answer the spend would succeed as an
+// idempotent re-spend and let the caller recreate the pruned transaction.
+//
+// It carries its own code rather than ERR_UTXO_ERROR because callers have to
+// tell it apart from the generic utxo error: it is one of the rejections that
+// must roll back the sibling spends of the same transaction (see
+// utxo.IsSpendRollbackError / utxo.NeedsSpendRollback in
+// stores/utxo/rollback_set.go).
+func NewUtxoSpendingTxPrunedError(message string, params ...interface{}) *Error {
+	return New(ERR_UTXO_SPENDING_TX_PRUNED, message, params...)
+}
+
 // NewUtxoError creates a new generic utxo error.
 func NewUtxoError(message string, params ...interface{}) *Error {
 	return New(ERR_UTXO_ERROR, message, params...)
@@ -513,6 +599,28 @@ func NewBlobNotFoundError(message string, params ...interface{}) *Error {
 // NewBlobError creates a new error with the blob error code.
 func NewBlobError(message string, params ...interface{}) *Error {
 	return New(ERR_BLOB_ERROR, message, params...)
+}
+
+// NewBlobCorruptError creates an error for a stored blob whose bytes are present but unusable,
+// such as a missing, truncated or wrong-type header. Stores write blobs whole (temp file then
+// rename, or a single S3 put), so such a blob stays broken and a retry of the same read cannot
+// help. A store keeps its StorageError and adds this as the cause, so the StorageError and
+// IsRetryableError checks are unchanged. The rendered message contains BLOB_CORRUPT, which the
+// substring match in IsMaliciousResponseError catches, so a caller that must not retry checks
+// IsBlobCorrupt first. Block validation's priority-queue worker does: it neither requeues a block
+// that failed on one nor tries another source for it. Catchup and the legacy park do not check it
+// yet; they treat it as a local storage fault and retry the block later.
+func NewBlobCorruptError(message string, params ...interface{}) *Error {
+	return New(ERR_BLOB_CORRUPT, message, params...)
+}
+
+// IsBlobCorrupt reports whether err, or anything it wraps, is a blob-corrupt error.
+func IsBlobCorrupt(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return Is(err, ErrBlobCorrupt)
 }
 
 // NewBlobFooterSizeMismatchError creates a new error with the blob footer size mismatch error code.

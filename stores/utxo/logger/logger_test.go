@@ -14,6 +14,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -31,6 +33,15 @@ type MockStore struct {
 	// SupportsOutpointOnlySpendResult is returned by SupportsOutpointOnlySpend so a
 	// delegation test can assert the logger decorator forwards the wrapped value.
 	SupportsOutpointOnlySpendResult bool
+}
+
+type creatingConflictPublisherStore struct {
+	*MockStore
+	evicted []chainhash.Hash
+}
+
+func (s *creatingConflictPublisherStore) CreatingConflictEvictor() func([]chainhash.Hash) {
+	return func(hashes []chainhash.Hash) { s.evicted = append(s.evicted, hashes...) }
 }
 
 func (m *MockStore) SetBlockHeight(blockHeight uint32) error {
@@ -65,6 +76,8 @@ func (m *MockStore) GetBlockState() utxo.BlockState {
 	}
 }
 
+func (m *MockStore) Stamper() pruner.Stamper { return pruner.NoStamp }
+
 func (m *MockStore) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	args := m.Called(ctx, checkLiveness)
 	return args.Int(0), args.String(1), args.Error(2)
@@ -76,17 +89,65 @@ func (m *MockStore) Close(ctx context.Context) error {
 }
 
 func (m *MockStore) SupportsOutpointOnlySpend() bool { return m.SupportsOutpointOnlySpendResult }
+func (m *MockStore) SupportsCreateFirst() bool       { return false }
+func (m *MockStore) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return nil
+}
+func (m *MockStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
 
 // TestSupportsOutpointOnlySpend_Delegates verifies the logger decorator forwards the
 // wrapped store's fast-path capability in both directions (so a SQL store wrapped by the
 // logger still reports true, and the gates that query through the decorator engage).
+// TestConflictingTxHashes_Delegates pins that the logger decorator returns the
+// wrapped store's answer unchanged, including indexed=false.
+func TestConflictingTxHashes_Delegates(t *testing.T) {
+	ctx := context.Background()
+	want := []chainhash.Hash{{1}, {2}}
+
+	inner := &MockStore{}
+	inner.On("ConflictingTxHashes", ctx).Return(want, true, nil).Once()
+	inner.On("ConflictingTxHashes", ctx).Return(nil, false, nil).Once()
+
+	s := New(ctx, ulogger.TestLogger{}, inner)
+
+	hashes, indexed, err := s.ConflictingTxHashes(ctx)
+	require.NoError(t, err)
+	require.True(t, indexed)
+	require.Equal(t, want, hashes)
+
+	hashes, indexed, err = s.ConflictingTxHashes(ctx)
+	require.NoError(t, err)
+	require.False(t, indexed)
+	require.Nil(t, hashes)
+
+	inner.AssertExpectations(t)
+}
+
 func TestSupportsOutpointOnlySpend_Delegates(t *testing.T) {
 	for _, want := range []bool{true, false} {
 		inner := &MockStore{SupportsOutpointOnlySpendResult: want}
 		s := New(context.Background(), ulogger.TestLogger{}, inner)
 		require.Equal(t, want, s.SupportsOutpointOnlySpend(), "logger must delegate SupportsOutpointOnlySpend to the wrapped store")
+		require.Equal(t, want, utxo.OutpointOnlySpendReady(s))
+	}
+
+	// An Aerospike server that did not prove the skip keeps the gates closed through the logger.
+	for _, ready := range []bool{true, false} {
+		s := New(context.Background(), ulogger.TestLogger{}, &readinessMockStore{MockStore: MockStore{SupportsOutpointOnlySpendResult: true}, ready: ready})
+		require.True(t, s.SupportsOutpointOnlySpend())
+		require.Equal(t, ready, utxo.OutpointOnlySpendReady(s))
 	}
 }
+
+// readinessMockStore is a store whose server answers the outpoint-only probe with ready.
+type readinessMockStore struct {
+	MockStore
+	ready bool
+}
+
+func (s *readinessMockStore) OutpointOnlySpendReady() bool { return s.ready }
 
 func (m *MockStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
 	args := m.Called(ctx, hash, data)
@@ -132,6 +193,49 @@ func (m *MockStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) er
 	return args.Error(0)
 }
 
+func (m *MockStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	args := m.Called(ctx, hash, attempt)
+	return args.Error(0)
+}
+
+func (m *MockStore) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	args := m.Called(ctx, hash, attempt)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockStore) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	args := m.Called(ctx, hash, attempt)
+	return args.Error(0)
+}
+
+func (m *MockStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	args := m.Called(ctx, hash, adopt)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockStore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	args := m.Called(ctx, hash, attempt)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockStore) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	args := m.Called(ctx, hash, attempt)
+
+	lease, _ := args.Get(0).([]byte)
+
+	return lease, args.Bool(1), args.Error(2)
+}
+
+func (m *MockStore) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	args := m.Called(ctx, hash, attempt, lease)
+	return args.Error(0)
+}
+
+func (m *MockStore) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	args := m.Called(ctx, hash, attempt)
+	return args.Bool(0), args.Error(1)
+}
+
 func (m *MockStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
 	args := m.Called(ctx, hashes, minedBlockInfo)
 	return args.Get(0).(map[chainhash.Hash][]uint32), args.Error(1)
@@ -161,6 +265,14 @@ func (m *MockStore) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(utxo.UnminedTxIterator), args.Error(1)
+}
+
+func (m *MockStore) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool, error) {
+	args := m.Called(ctx)
+	if args.Get(0) == nil {
+		return nil, args.Bool(1), args.Error(2)
+	}
+	return args.Get(0).([]chainhash.Hash), args.Bool(1), args.Error(2)
 }
 
 func (m *MockStore) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
@@ -477,6 +589,23 @@ func TestSpendAndCreate(t *testing.T) {
 	assert.Equal(t, expectedData, data)
 	assert.Equal(t, expectedSpends, spends)
 	assert.Equal(t, expectedErr, err)
+	mockStore.AssertExpectations(t)
+}
+
+func TestBeginCreateFirstRollback_Delegates(t *testing.T) {
+	mockStore := &MockStore{}
+	store := New(context.Background(), ulogger.TestLogger{}, mockStore).(*Store)
+
+	ctx := context.Background()
+	hash := createTestTx(1).TxIDChainHash()
+	expectedErr := errors.NewError("begin error")
+
+	mockStore.On("BeginCreateFirstRollback", ctx, hash, []byte{1}).Return(true, expectedErr)
+
+	began, err := store.BeginCreateFirstRollback(ctx, hash, []byte{1})
+
+	require.True(t, began)
+	require.Equal(t, expectedErr, err)
 	mockStore.AssertExpectations(t)
 }
 
@@ -1109,6 +1238,11 @@ func TestInterfaceCompliance(t *testing.T) {
 	require.NotNil(t, loggerStore)
 }
 
+// SpendsMadeBy returns nothing: no test here drives the conflict-undo path.
+func (m *MockStore) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	return nil, nil
+}
+
 // newLoggedSQLiteStore wraps a sqlitememory UTXO store in the logger store.
 func newLoggedSQLiteStore(t *testing.T) (utxo.Store, utxo.Store) {
 	t.Helper()
@@ -1123,6 +1257,15 @@ func newLoggedSQLiteStore(t *testing.T) (utxo.Store, utxo.Store) {
 	require.NoError(t, err)
 
 	return New(ctx, ulogger.TestLogger{}, base), base
+}
+
+// The logger store forwards Stamper to the inner store. A sql store has nothing to stamp, so
+// what comes back is pruner.NoStamp, and the wrapper does not invent a stamp of its own.
+func TestStamper_Forwards(t *testing.T) {
+	s, base := newLoggedSQLiteStore(t)
+
+	require.Equal(t, base.Stamper(), s.Stamper())
+	require.Equal(t, pruner.NoStamp, s.Stamper())
 }
 
 // The logger store forwards a list to the inner store's SpendAndCreateMulti,
@@ -1162,4 +1305,313 @@ func TestParentOutputsForValidation_Forwards(t *testing.T) {
 	require.Equal(t, root.Outputs[1].Satoshis, answers[0].Satoshis)
 	require.Equal(t, root.Outputs[1].LockingScript.Bytes(), answers[0].LockingScript.Bytes())
 	require.Equal(t, utxo.ParentOutputTxNotFound, answers[1].Status)
+}
+
+// The pruner service finds a store's pruner with utxo.As, so a sql store
+// wrapped in the logger must still hand back its own pruner service.
+func TestAs_FindsPrunerBehindLogger(t *testing.T) {
+	sql.ResetPrunerServiceForTests()
+	t.Cleanup(sql.ResetPrunerServiceForTests)
+
+	s, base := newLoggedSQLiteStore(t)
+
+	_, plain := s.(pruner.PrunerServiceProvider)
+	require.False(t, plain, "the logger does not implement the pruner provider itself")
+
+	provider, ok := utxo.As[pruner.PrunerServiceProvider](s)
+	require.True(t, ok)
+
+	service, err := provider.GetPrunerService()
+	require.NoError(t, err)
+	require.NotNil(t, service)
+
+	inner, err := base.(pruner.PrunerServiceProvider).GetPrunerService()
+	require.NoError(t, err)
+	require.Same(t, inner, service)
+}
+
+// A logged store whose wrapped store has no pruner reports no pruner provider.
+func TestAs_NoPrunerBehindLogger(t *testing.T) {
+	inner, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	s := New(context.Background(), ulogger.TestLogger{}, inner)
+
+	_, ok := utxo.As[pruner.PrunerServiceProvider](s)
+	require.False(t, ok)
+}
+
+// indexWaitingStore adds the optional WaitForIndexReady method to a real store,
+// standing in for the aerospike store, which is the only store that has it.
+type indexWaitingStore struct {
+	utxo.Store
+	waited []string
+}
+
+func (s *indexWaitingStore) WaitForIndexReady(_ context.Context, indexName string) error {
+	s.waited = append(s.waited, indexName)
+	return nil
+}
+
+type indexWaiter = interface {
+	WaitForIndexReady(ctx context.Context, indexName string) error
+}
+
+// utxo.As looks through the logger, so a caller asking for the concrete store
+// gets the wrapped one back.
+func TestAs_FindsStoreBehindLogger(t *testing.T) {
+	s, base := newLoggedSQLiteStore(t)
+
+	_, isSQL := s.(*sql.Store)
+	require.False(t, isSQL, "a plain type assertion cannot see through the logger")
+
+	found, ok := utxo.As[*sql.Store](s)
+	require.True(t, ok)
+	require.Same(t, base, found)
+}
+
+// Block assembly waits for the unmined_since index when the store has
+// WaitForIndexReady. With logging on, the wait must still reach the store.
+func TestAs_FindsIndexWaiterBehindLogger(t *testing.T) {
+	_, base := newLoggedSQLiteStore(t)
+
+	inner := &indexWaitingStore{Store: base}
+	s := New(context.Background(), ulogger.TestLogger{}, inner)
+
+	waiter, ok := utxo.As[indexWaiter](s)
+	require.True(t, ok)
+	require.NoError(t, waiter.WaitForIndexReady(context.Background(), "unminedSinceIndex"))
+	require.Equal(t, []string{"unminedSinceIndex"}, inner.waited)
+}
+
+// The logger does not add WaitForIndexReady itself, so a logged store without
+// it still reports that it has none and block assembly records the wait as
+// skipped rather than successful.
+func TestAs_LoggedSQLStoreHasNoIndexWaiter(t *testing.T) {
+	s, _ := newLoggedSQLiteStore(t)
+
+	_, ok := utxo.As[indexWaiter](s)
+	require.False(t, ok)
+}
+
+func TestAs_NilStore(t *testing.T) {
+	_, ok := utxo.As[*sql.Store](nil)
+	require.False(t, ok)
+}
+
+func (m *MockStore) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) error {
+	return nil
+}
+func (m *MockStore) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	return nil, nil
+}
+func (m *MockStore) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
+	return nil
+}
+
+func (m *MockStore) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) error {
+	return nil
+}
+
+func (m *MockStore) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) error {
+	return nil
+}
+
+// recoveryPassthrough records the conflict recovery calls that the logging store forwards.
+type recoveryPassthrough struct {
+	utxo.Store
+	calls []string
+}
+
+func (s *recoveryPassthrough) SaveConflictRecovery(context.Context, chainhash.Hash, *utxo.ConflictRecovery) error {
+	s.calls = append(s.calls, "save")
+	return nil
+}
+
+func (s *recoveryPassthrough) LoadConflictRecovery(context.Context, chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	s.calls = append(s.calls, "load")
+	return &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryFinished}, nil
+}
+
+func (s *recoveryPassthrough) RestoreConflictSpends(context.Context, []*utxo.Spend, uint32) error {
+	s.calls = append(s.calls, "restore")
+	return nil
+}
+
+func (s *recoveryPassthrough) SetConflictLocks(context.Context, chainhash.Hash, []chainhash.Hash, bool) error {
+	s.calls = append(s.calls, "lock")
+	return nil
+}
+
+func (s *recoveryPassthrough) ReleaseConflictLocks(context.Context, chainhash.Hash, []chainhash.Hash) error {
+	s.calls = append(s.calls, "release")
+	return nil
+}
+
+func TestLoggerStore_ForwardsConflictRecovery(t *testing.T) {
+	inner := &recoveryPassthrough{}
+	store := New(context.Background(), ulogger.TestLogger{}, inner)
+	ctx := context.Background()
+	id := chainhash.Hash{1}
+
+	require.NoError(t, store.SaveConflictRecovery(ctx, id, nil))
+	r, err := store.LoadConflictRecovery(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, utxo.ConflictRecoveryFinished, r.Phase)
+	require.NoError(t, store.RestoreConflictSpends(ctx, nil, 1))
+	require.NoError(t, store.SetConflictLocks(ctx, id, nil, true))
+	require.NoError(t, store.ReleaseConflictLocks(ctx, id, nil))
+	require.Equal(t, []string{"save", "load", "restore", "lock", "release"}, inner.calls)
+}
+
+func TestLoggerStore_CreateFirstDelegates(t *testing.T) {
+	inner := &MockStore{}
+	store := New(context.Background(), ulogger.TestLogger{}, inner).(*Store)
+	ctx := context.Background()
+
+	require.False(t, store.SupportsCreateFirst())
+	require.NoError(t, store.FinalizeTransaction(ctx, &bt.Tx{}, nil, nil))
+
+	hashes, err := store.QueryStaleCreatingTxs(ctx, 100, 0)
+	require.NoError(t, err)
+	require.Nil(t, hashes)
+
+	publisher := &creatingConflictPublisherStore{MockStore: inner}
+	wrapped := New(ctx, ulogger.TestLogger{}, publisher).(*Store)
+	want := []chainhash.Hash{{1}, {2}}
+	wrapped.CreatingConflictEvictor()(want)
+	require.Equal(t, want, publisher.evicted)
+}
+
+func TestHoldMethods_Delegate(t *testing.T) {
+	mockStore := &MockStore{}
+	store := New(context.Background(), ulogger.TestLogger{}, mockStore).(*Store)
+
+	ctx := context.Background()
+	hash := createTestTx(1).TxIDChainHash()
+	attempt := []byte{1, 2}
+	expectedErr := errors.NewError("hold error")
+
+	mockStore.On("EndCreateFirstRollback", ctx, hash, attempt).Return(expectedErr)
+	mockStore.On("TakeRollbackHold", ctx, hash, attempt).Return(true, expectedErr)
+	mockStore.On("ReleaseRollbackHold", ctx, hash, attempt).Return(expectedErr)
+	mockStore.On("ClearCreateFirstHold", ctx, hash, true).Return(true, expectedErr)
+
+	require.Equal(t, expectedErr, store.EndCreateFirstRollback(ctx, hash, attempt))
+
+	took, err := store.TakeRollbackHold(ctx, hash, attempt)
+	require.True(t, took)
+	require.Equal(t, expectedErr, err)
+
+	require.Equal(t, expectedErr, store.ReleaseRollbackHold(ctx, hash, attempt))
+
+	cleared, err := store.ClearCreateFirstHold(ctx, hash, true)
+	require.True(t, cleared)
+	require.Equal(t, expectedErr, err)
+
+	mockStore.AssertExpectations(t)
+}
+
+func TestSpendLeaseMethods_Delegate(t *testing.T) {
+	mockStore := &MockStore{}
+	store := New(context.Background(), ulogger.TestLogger{}, mockStore).(*Store)
+
+	ctx := context.Background()
+	hash := createTestTx(1).TxIDChainHash()
+	attempt := []byte{1, 2}
+	lease := []byte{3, 4}
+	expectedErr := errors.NewError("lease error")
+
+	mockStore.On("TakeSpendLease", ctx, hash, attempt).Return(lease, true, expectedErr)
+	mockStore.On("ReleaseSpendLease", ctx, hash, attempt, lease).Return(expectedErr)
+	mockStore.On("SpendLeasesLive", ctx, hash, attempt).Return(true, expectedErr)
+
+	gotLease, took, err := store.TakeSpendLease(ctx, hash, attempt)
+	require.Equal(t, lease, gotLease)
+	require.True(t, took)
+	require.Equal(t, expectedErr, err)
+
+	require.Equal(t, expectedErr, store.ReleaseSpendLease(ctx, hash, attempt, lease))
+
+	live, err := store.SpendLeasesLive(ctx, hash, attempt)
+	require.True(t, live)
+	require.Equal(t, expectedErr, err)
+
+	mockStore.AssertExpectations(t)
+}
+
+// boundedMockStore is a wrapped store that names its own rollback bound.
+type boundedMockStore struct {
+	*MockStore
+
+	bound time.Duration
+}
+
+func (b *boundedMockStore) SpendRollbackTimeout() time.Duration { return b.bound }
+
+// TestSpendRollbackTimeout_ComesFromTheWrappedStore pins that the shared rollback and roll-forward
+// see the bound of the store behind the wrapper, and zero, which selects the shared default, when
+// that store names none.
+func TestSpendRollbackTimeout_ComesFromTheWrappedStore(t *testing.T) {
+	ctx := context.Background()
+
+	bounded := New(ctx, ulogger.TestLogger{}, &boundedMockStore{MockStore: &MockStore{}, bound: 30 * time.Second}).(*Store)
+	require.Equal(t, 30*time.Second, bounded.SpendRollbackTimeout())
+
+	unbounded := New(ctx, ulogger.TestLogger{}, &MockStore{}).(*Store)
+	require.Equal(t, time.Duration(0), unbounded.SpendRollbackTimeout())
+}
+
+// waitBoundedMockStore is a wrapped store that names its own spend wait.
+type waitBoundedMockStore struct {
+	*MockStore
+
+	wait time.Duration
+}
+
+func (b *waitBoundedMockStore) SpendWaitTimeout() time.Duration { return b.wait }
+
+// TestSpendWaitTimeout_ComesFromTheWrappedStore pins that a create-first rollback sees the spend
+// wait of the store behind the wrapper, and zero, which selects the shared default, when that store
+// names none.
+func TestSpendWaitTimeout_ComesFromTheWrappedStore(t *testing.T) {
+	ctx := context.Background()
+
+	bounded := New(ctx, ulogger.TestLogger{}, &waitBoundedMockStore{MockStore: &MockStore{}, wait: 45 * time.Second}).(*Store)
+	require.Equal(t, 45*time.Second, bounded.SpendWaitTimeout())
+
+	unbounded := New(ctx, ulogger.TestLogger{}, &MockStore{}).(*Store)
+	require.Equal(t, time.Duration(0), unbounded.SpendWaitTimeout())
+}
+
+// guardRecorder is a store whose Unspend records the reversal guard of its context.
+type guardRecorder struct {
+	*nullstore.NullStore
+
+	guard utxo.ReversalGuard
+	calls int
+}
+
+func (g *guardRecorder) Unspend(ctx context.Context, _ []*utxo.Spend, _ ...bool) error {
+	g.guard, _ = utxo.ReversalGuardFrom(ctx)
+	g.calls++
+
+	return nil
+}
+
+// The logging store hands the context of Unspend on unchanged, so a create-first reversal still
+// reaches the store that reverses the spends with the record it undoes and the call height.
+func TestUnspendKeepsTheReversalGuard(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	inner := &guardRecorder{NullStore: ns}
+	hash := chainhash.Hash{7}
+	ctx := utxo.WithReversalCallHeight(utxo.WithReversedRecord(context.Background(), &hash), 321)
+
+	require.NoError(t, New(ctx, ulogger.TestLogger{}, inner).Unspend(ctx, nil))
+	require.Equal(t, 1, inner.calls)
+	require.NotNil(t, inner.guard.Record)
+	require.Equal(t, hash, *inner.guard.Record)
+	require.Equal(t, uint32(321), inner.guard.CallHeight)
 }

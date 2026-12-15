@@ -269,6 +269,71 @@ func TestSeenHashCache_PublishFailed(t *testing.T) {
 	})
 }
 
+// A grant admit refuses leaves no trace on any of Check's three grant paths,
+// and admit is never consulted for an announcement Check would suppress.
+func TestSeenHashCache_CheckAdmit(t *testing.T) {
+	now := time.Now()
+	refuse := func() bool { return false }
+
+	t.Run("refused new hash is not inserted and evicts nothing", func(t *testing.T) {
+		var c seenHashCache
+		c.setLimits(1, 1, 0)
+
+		publish, _ := c.Check("hash-a", "peer-1", now)
+		require.True(t, publish)
+
+		publish, _ = c.CheckAdmit("hash-b", "peer-1", now, refuse)
+		require.False(t, publish)
+		require.Equal(t, 1, c.Len(), "a refused hash must not take a slot")
+
+		publish, _ = c.Check("hash-a", "peer-1", now)
+		require.False(t, publish, "hash-a must still be deduplicated, not evicted by the refused hash")
+
+		publish, _ = c.CheckAdmit("hash-b", "peer-1", now, nil)
+		require.True(t, publish, "a refused hash is not remembered as announced")
+	})
+
+	t.Run("refused retry on a live entry does not spend its budget", func(t *testing.T) {
+		var c seenHashCache
+		c.setLimits(0, 1, 0)
+
+		c.Check("hash-a", "peer-1", now)
+		c.PublishFailed("hash-a", "peer-1")
+
+		publish, _ := c.CheckAdmit("hash-a", "peer-1", now, refuse)
+		require.False(t, publish)
+
+		publish, _ = c.CheckAdmit("hash-a", "peer-1", now, nil)
+		require.True(t, publish, "the retry grant must still be open after a refusal")
+	})
+
+	t.Run("refused fresh grant on an expired entry does not reset it", func(t *testing.T) {
+		var c seenHashCache
+		c.setLimits(0, 1, seenHashPublishWindow)
+
+		c.Check("hash-a", "peer-1", now)
+
+		expired := now.Add(seenHashPublishWindow)
+		publish, _ := c.CheckAdmit("hash-a", "peer-1", expired, refuse)
+		require.False(t, publish)
+
+		publish, _ = c.CheckAdmit("hash-a", "peer-1", expired.Add(time.Second), nil)
+		require.True(t, publish, "the entry must still be expired, not restarted by the refused grant")
+	})
+
+	t.Run("admit is not consulted for a suppressed repeat", func(t *testing.T) {
+		var c seenHashCache
+		c.setLimits(0, 1, 0)
+
+		c.Check("hash-a", "peer-1", now)
+
+		consulted := false
+		publish, _ := c.CheckAdmit("hash-a", "peer-1", now, func() bool { consulted = true; return true })
+		require.False(t, publish)
+		require.False(t, consulted, "a duplicate must never reach the rate limiter")
+	})
+}
+
 // The cache is called from defaultGossipHandlerConcurrency workers per topic;
 // hammer it from several goroutines and hold the publisher-budget invariant.
 func TestSeenHashCache_ConcurrentChecks(t *testing.T) {
@@ -322,6 +387,25 @@ func TestApplyPeerMapLimits_ConfiguresSeenHashCaches(t *testing.T) {
 
 	publish, _ = s.blockSeenHashes.Check("hash-a", "peer-1", now.Add(time.Minute))
 	require.True(t, publish, "the configured TTL must be in force: the entry expired after one minute")
+}
+
+// A TTL shorter than the publish window would make Check's expiry branch fire
+// before the window is consulted, re-publishing every repeat: the effective
+// TTL is clamped to the window for every consumer of the cache.
+func TestSeenHashCache_TTLIsClampedToPublishWindow(t *testing.T) {
+	var c seenHashCache
+	c.setLimits(0, 1, 5*time.Second)
+
+	now := time.Now()
+
+	publish, _ := c.Check("hash-a", "peer-1", now)
+	require.True(t, publish)
+
+	publish, _ = c.Check("hash-a", "peer-1", now.Add(6*time.Second))
+	require.False(t, publish, "a repeat past the configured 5s TTL but inside the 15s window must still be suppressed")
+
+	publish, _ = c.Check("hash-a", "peer-1", now.Add(seenHashPublishWindow))
+	require.True(t, publish, "at the window the clamped TTL expires and the entry is fresh")
 }
 
 func TestSeenHashCache_DeleteExpired(t *testing.T) {

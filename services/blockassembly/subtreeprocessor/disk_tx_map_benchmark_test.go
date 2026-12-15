@@ -36,7 +36,13 @@ func BenchmarkDiskTxMap_SetIfNotExists(b *testing.B) {
 	}
 }
 
+// On a 4-CPU CI runner this row read 38% apart between two runs of the same code, so -short
+// (CI) skips it; BenchmarkDiskTxMap_SetIfNotExists times the same call single-threaded.
 func BenchmarkDiskTxMap_SetIfNotExists_Parallel(b *testing.B) {
+	if testing.Short() {
+		b.Skip("too noisy on a 4-CPU runner; skipped in -short")
+	}
+
 	m, err := NewDiskTxMap(DiskTxMapOptions{
 		BasePath: b.TempDir(),
 		Prefix:   "bench-par",
@@ -99,6 +105,8 @@ func BenchmarkDiskTxMap_ExistenceOnly(b *testing.B) {
 // TestDiskTxMap_ThroughputTarget verifies >1M ops/sec for SetIfNotExists.
 // Pre-computes hashes to measure map performance, not SHA256 throughput.
 func TestDiskTxMap_ThroughputTarget(t *testing.T) {
+	skipUnlessHeavyTests(t)
+
 	const (
 		numGoroutines = 16
 		opsPerWorker  = 100_000
@@ -161,6 +169,8 @@ func TestDiskTxMap_ThroughputTarget(t *testing.T) {
 
 // TestDiskTxMap_MultiDiskThroughput tests with multiple Badger disk shards.
 func TestDiskTxMap_MultiDiskThroughput(t *testing.T) {
+	skipUnlessHeavyTests(t)
+
 	const (
 		numGoroutines = 16
 		opsPerWorker  = 100_000
@@ -230,6 +240,8 @@ func TestDiskTxMap_MultiDiskThroughput(t *testing.T) {
 // shard lock + filter + map layer (no serialization, no Badger).
 // This is what determines the dedup ceiling.
 func TestDiskTxMap_ExistenceLayerThroughput(t *testing.T) {
+	skipUnlessHeavyTests(t)
+
 	const (
 		numGoroutines = 16
 		opsPerWorker  = 500_000

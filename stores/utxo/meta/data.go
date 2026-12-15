@@ -54,6 +54,19 @@ type Data struct {
 	// IsCoinbase indicates if this is a coinbase transaction
 	IsCoinbase bool `json:"isCoinbase"`
 
+	// Finalizing marks a creating record whose finalize has begun to clear its pagination children.
+	// Every input of its attempt was spent before the mark was written, and no rollback may claim the
+	// record from then on, so recovery only completes the finalize. Not part of the serialized form.
+	// It is declared here, beside IsCoinbase, because it fits in the padding before LockTime: with
+	// the other flags below it would add eight bytes to this struct. TestDataSize holds the size.
+	Finalizing bool `json:"finalizing,omitempty"`
+
+	// MarkOwed marks a creating record whose transaction is in a block of the longest chain. The mark
+	// that clears unminedSince was asked for it while it was creating, and waits until the record is
+	// complete. No rollback may claim the record, and it is not announced to block assembly. Not part
+	// of the serialized form. It sits in the same padding as Finalizing.
+	MarkOwed bool `json:"markOwed,omitempty"`
+
 	// LockTime is the block height or timestamp until which this transaction is locked.
 	// This can differ from the transaction's own locktime, especially for coinbase transactions.
 	LockTime uint32 `json:"lockTime"`
@@ -70,14 +83,46 @@ type Data struct {
 	// canonical spender that an earlier ProcessConflicting demoted.
 	CreatedAt int64 `json:"createdAt,omitempty"`
 
+	// LanePosition is the record's lane position (util/lane), written once at
+	// create and never updated. It fits in the padding that grouping the bools
+	// below freed, so this struct, allocated per record read, stays the size it
+	// was. TestDataSize holds it. Zero (lane.None) means this read has no position:
+	// the field was not named, or the record was created with none (the lane
+	// migration off, before it existed, or a tool that opens its own store rather
+	// than going through the daemon), or the store no longer
+	// holds it. On utxoset that last case is a read answered from a live UTXO, an
+	// undo copy or a thin preserved row, once the row is below the lookup floor or
+	// its tx_mined partition has dropped.
+	// At shadow the daemon refuses stores that cannot write positions, such as null or pebble.
+	//
+	// It is deliberately NOT carried by any of the binary encodings on this type
+	// (Bytes/NewDataFromBytes, MetaBytes/MetaBytesInto/NewMetaDataFromBytes).
+	// Bytes ends with an unlengthed run of 4-byte block IDs read to EOF, and the
+	// Meta pair has a fixed header with no version, so eight more bytes would
+	// decode as block IDs or shift fields rather than fail. Carrying it needs a
+	// versioned encoding: the lane metadata encoding (LaneMetaBytesInto) on the
+	// txmeta topic, and the txmeta cache form (CacheBytesInto), which at
+	// utxostore_laneMigration shadow puts the own position after MetaBytes, where
+	// a decoder that walks the inpoints finds it.
+	//
+	// So at shadow the txmeta cache keeps it. GetMetaCachedInto and the pointer
+	// cache return the cached position, and subtree validation reads it from
+	// there when it builds a subtree's lane bitmaps. The byte backends' Get and
+	// GetMeta decode with NewMetaDataFromBytes and return zero. utxo.MetaFields
+	// does not name it, so GetMeta from the store returns zero too; a store read
+	// returns it only when the caller names fields.LanePosition. The one exception
+	// is on utxoset, where a GetMeta that shares a get batch with a read that
+	// named the field can get the position, because the batch reads the column if
+	// any item asked, so a non-zero value on a read that did not name the field is
+	// not an answer to it. The validator's handoff to block assembly reads the
+	// position a create returned on this struct (lanes Phase 1, P2b).
+	LanePosition uint64 `json:"lanePosition,omitempty"`
+
 	// Frozen is a flag indicating if the transaction is frozen
 	Frozen bool `json:"frozen"`
 
 	// Conflicting is a flag indicating if the transaction is conflicting
 	Conflicting bool `json:"conflicting"`
-
-	// ConflictingChildren contains the transaction IDs of all transactions that tried to spend this conflicting transaction
-	ConflictingChildren []chainhash.Hash `json:"conflictingChildren"`
 
 	// Locked is a flag indicating if the transaction is locked and not spendable
 	Locked bool `json:"locked"`
@@ -93,6 +138,26 @@ type Data struct {
 	// When true, the transaction is incomplete and should trigger re-processing for auto-recovery
 	Creating bool `json:"creating"`
 
+	// RollingBack marks a creating record whose create-first transition is being undone: its
+	// spends are being reversed and the record deleted. Only the rollback owner may complete
+	// it, so finalize and roll-forward refuse a record in this state. Always accompanies Creating.
+	RollingBack bool `json:"rollingBack"`
+
+	// Hold marks the placeholder a rolled-back create-first attempt leaves for its txid. It carries no
+	// transaction data. Always accompanies Creating and RollingBack. Not part of the serialized form.
+	Hold bool `json:"hold,omitempty"`
+
+	// Reversed marks a rolling back record whose spends have all been reversed, so the rollback can
+	// be finished without the transaction data. Not part of the serialized form.
+	Reversed bool `json:"reversed,omitempty"`
+
+	// Attempt is the token of the create-first attempt that wrote a creating record. It is nil for a
+	// record that is not creating or that no create-first attempt wrote. Not part of the serialized form.
+	Attempt []byte `json:"attempt,omitempty"`
+
+	// ConflictingChildren contains the transaction IDs of all transactions that tried to spend this conflicting transaction
+	ConflictingChildren []chainhash.Hash `json:"conflictingChildren"`
+
 	// SpendingDatas is the transaction ID of the transaction that spent the given tx output idx
 	SpendingDatas []*spendpkg.SpendingData `json:"spendingDatas"`
 }
@@ -104,7 +169,7 @@ type Data struct {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -128,6 +193,8 @@ func NewMetaDataFromBytes(dataBytes []byte, d *Data) (err error) {
 	d.Conflicting = (dataBytes[16] & 0b100) == 0b100
 	d.Locked = (dataBytes[16] & 0b1000) == 0b1000
 	d.InBlock = (dataBytes[16] & 0b10000) == 0b10000
+	d.Creating = (dataBytes[16] & 0b100000) == 0b100000
+	d.RollingBack = (dataBytes[16] & 0b1000000) == 0b1000000
 
 	d.TxInpoints, err = subtree.NewTxInpointsFromBytes(dataBytes[17:])
 
@@ -141,7 +208,7 @@ func NewMetaDataFromBytes(dataBytes []byte, d *Data) (err error) {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -176,6 +243,8 @@ func NewDataFromBytes(dataBytes []byte) (d *Data, err error) {
 	d.Conflicting = dataBytes[16]&0b100 == 0b100
 	d.Locked = dataBytes[16]&0b1000 == 0b1000
 	d.InBlock = dataBytes[16]&0b10000 == 0b10000
+	d.Creating = dataBytes[16]&0b100000 == 0b100000
+	d.RollingBack = dataBytes[16]&0b1000000 == 0b1000000
 
 	buf := bytes.NewReader(dataBytes[17:])
 
@@ -220,7 +289,10 @@ func NewDataFromBytes(dataBytes []byte) (d *Data, err error) {
 // nil outputs at every index that was not a live UTXO at snapshot time, and the
 // UTXO store hands that shape straight back out — from the external .outputs
 // blob (stores/utxo/aerospike/get.go getExternalTransaction) or from the inline
-// bins (getTxFromBins). Serializing it panics inside go-bt, whose Output.Size()
+// bins (getTxFromBins), symmetrically: a seeded parent above
+// MaxTxSizeInStoreInBytes arrives by the first route and one below it by the
+// second, and both reach the caller as this same shape.
+// Serializing it panics inside go-bt, whose Output.Size()
 // and Output.appendTo() dereference the nil *Output; Tx.TxIDChainHash() and
 // Tx.MarshalJSON() reach the same fault.
 //
@@ -260,7 +332,7 @@ func (d *Data) TxIsSerializable() bool {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -298,6 +370,14 @@ func (d *Data) Bytes() ([]byte, error) {
 		buf[16] |= 0b10000
 	}
 
+	if d.Creating {
+		buf[16] |= 0b100000
+	}
+
+	if d.RollingBack {
+		buf[16] |= 0b1000000
+	}
+
 	txInpointsBytes, err := d.TxInpoints.Serialize()
 	if err != nil {
 		return nil, err
@@ -327,7 +407,7 @@ func (d *Data) Bytes() ([]byte, error) {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -397,6 +477,14 @@ func (d *Data) MetaBytesInto(dst []byte) ([]byte, error) {
 
 	if d.InBlock {
 		buf[16] |= 0b10000
+	}
+
+	if d.Creating {
+		buf[16] |= 0b100000
+	}
+
+	if d.RollingBack {
+		buf[16] |= 0b1000000
 	}
 
 	buf = append(buf, txInpointsBytes...)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -149,81 +150,59 @@ func TestDoHTTPRequestNotFound(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "404")
-	assert.Contains(t, err.Error(), "not found")
+	require.ErrorIs(t, err, errors.ErrNotFound)
+	assert.NotContains(t, err.Error(), "not found", "the response body must not reach the error")
 }
 
-// TestBuildHTTPErrorBodyIsBounded pins the cap on the non-2xx error body.
-//
-// The body of a failed response is peer-supplied and is read on every failure path,
-// including the ones reached from DoHTTPRequestBounded. An unbounded read there lets
-// a hostile peer defeat that function's cap outright: answer with an error status,
-// then stream indefinitely. The bytes never reach the caller, but they are still
-// allocated, and they are interpolated into the error string.
-func TestBuildHTTPErrorBodyIsBounded(t *testing.T) {
-	// Markers at both ends: the head must survive, the tail must be cut. Asserting on
-	// both is what distinguishes a real truncation from a body that merely happened to
-	// be short.
-	const headMarker = "ERRBODYHEAD"
-	const tailMarker = "ERRBODYTAIL"
+// TestBuildHTTPErrorBodyNeverReachesError pins that no byte of a non-2xx body reaches
+// the error, for every status class and caller. The body is whatever answers at a
+// peer-chosen URL — possibly an internal service — and the error is logged, stored as
+// the peer's LastCatchupError and served by the Asset /peers endpoint
+// (bitcoin-sv/teranode#4855). Leaving the body out also removes any way for a peer to
+// forge log lines or plant terminal escapes through it.
+func TestBuildHTTPErrorBodyNeverReachesError(t *testing.T) {
+	const secret = "SECRET-4855"
 
-	oversizedBody := headMarker + strings.Repeat("A", 4*maxHTTPErrorBodyBytes) + tailMarker
+	hostileBody := secret + "\nERROR forged log line\x1b[31m\x00" + strings.Repeat("A", 8*1024)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, err := w.Write([]byte(oversizedBody))
-		require.NoError(t, err)
-	}))
-	defer server.Close()
+	callers := map[string]func(ctx context.Context, url string) error{
+		"unbounded": func(ctx context.Context, url string) error {
+			_, err := DoHTTPRequest(ctx, url)
+			return err
+		},
+		"bounded": func(ctx context.Context, url string) error {
+			_, err := DoHTTPRequestBounded(ctx, url, 1024)
+			return err
+		},
+		"streaming": func(ctx context.Context, url string) error {
+			_, err := DoHTTPRequestBodyReader(ctx, url)
+			return err
+		},
+	}
 
-	ctx := context.Background()
+	for _, status := range []int{http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusServiceUnavailable} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(hostileBody))
+		}))
+		t.Cleanup(server.Close)
 
-	t.Run("unbounded caller", func(t *testing.T) {
-		_, err := DoHTTPRequest(ctx, server.URL)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), headMarker, "the start of the body should still be diagnosable")
-		require.NotContains(t, err.Error(), tailMarker, "the body must be truncated, not read to completion")
-		require.Less(t, len(err.Error()), len(oversizedBody), "error must not retain the whole body")
-	})
+		for name, call := range callers {
+			t.Run(fmt.Sprintf("%d/%s", status, name), func(t *testing.T) {
+				err := call(context.Background(), server.URL)
+				require.Error(t, err)
 
-	t.Run("bounded caller keeps its cap on an error status", func(t *testing.T) {
-		// The response never reaches the body-cap logic in DoHTTPRequestBounded, because
-		// a non-2xx status short-circuits into buildHTTPError. Without the bound there,
-		// the maxBytes argument below would be meaningless.
-		_, err := DoHTTPRequestBounded(ctx, server.URL, 1024)
-		require.Error(t, err)
-		require.NotContains(t, err.Error(), tailMarker, "an error status must not bypass the allocation cap")
-		require.Less(t, len(err.Error()), len(oversizedBody))
-	})
-}
-
-// TestBuildHTTPErrorBodyIsEscaped pins the companion property to the size bound: the
-// snippet is peer-controlled, and this error string is logged verbatim and forwarded
-// to the peer registry. Bounding the length without escaping the content still lets a
-// peer embed newlines to forge log lines, or terminal escapes, and breaks the
-// project's single-line log convention.
-func TestBuildHTTPErrorBodyIsEscaped(t *testing.T) {
-	// A forged log line, an ANSI escape, and a NUL, in a body well under the cap so
-	// this test can only fail on escaping, never on truncation.
-	hostileBody := "real\nERROR forged log line\x1b[31m\x00tail"
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, err := w.Write([]byte(hostileBody))
-		require.NoError(t, err)
-	}))
-	defer server.Close()
-
-	_, err := DoHTTPRequest(context.Background(), server.URL)
-	require.Error(t, err)
-
-	msg := err.Error()
-	require.NotContains(t, msg, "\n", "a peer must not be able to split the message across log lines")
-	require.NotContains(t, msg, "\x1b", "terminal escapes must not survive into operator logs")
-	require.NotContains(t, msg, "\x00", "control bytes must not survive into operator logs")
-
-	// The content is still present, just escaped, so the message stays diagnosable.
-	require.Contains(t, msg, `\n`, "the newline should appear in escaped form")
-	require.Contains(t, msg, "forged log line")
+				msg := err.Error()
+				require.NotContains(t, msg, secret)
+				require.NotContains(t, msg, "forged log line")
+				require.NotContains(t, msg, "\n")
+				require.NotContains(t, msg, "\x1b")
+				require.NotContains(t, msg, "AAAA")
+				require.Contains(t, msg, fmt.Sprintf("returned status code [%d]", status))
+			})
+		}
+	}
 }
 
 func TestDoHTTPRequestServerError(t *testing.T) {
@@ -239,7 +218,7 @@ func TestDoHTTPRequestServerError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "500")
-	assert.Contains(t, err.Error(), "internal server error")
+	assert.NotContains(t, err.Error(), "internal server error", "the response body must not reach the error")
 }
 
 func TestDoHTTPRequestServerErrorNoBody(t *testing.T) {
@@ -254,8 +233,7 @@ func TestDoHTTPRequestServerErrorNoBody(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "400")
-	// An empty body is %q-escaped to an empty quoted string.
-	assert.Contains(t, err.Error(), `with body ""`)
+	assert.NotContains(t, err.Error(), "with body")
 }
 
 func TestDoHTTPRequestHTMLResponse(t *testing.T) {
@@ -548,8 +526,7 @@ func TestDoHTTPRequestServerErrorWithNilBody(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "500")
-	// An effectively-nil body is %q-escaped to an empty quoted string.
-	assert.Contains(t, err.Error(), `with body ""`)
+	assert.NotContains(t, err.Error(), "with body")
 }
 
 func TestDoHTTPRequestLargeResponse(t *testing.T) {
@@ -825,7 +802,7 @@ func TestDoHTTPRequest_ErrorResponseBodyReadError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "500")
-	assert.Contains(t, err.Error(), "server error")
+	assert.NotContains(t, err.Error(), "server error", "the response body must not reach the error")
 }
 
 func TestDoHTTPRequest_NilFirstRequestBody(t *testing.T) {
@@ -858,8 +835,7 @@ func TestDoHTTPRequest_ErrorResponseNilBody(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "400")
-	// An empty body is %q-escaped to an empty quoted string.
-	assert.Contains(t, err.Error(), `with body ""`)
+	assert.NotContains(t, err.Error(), "with body")
 }
 
 func TestDoHTTPRequest_CreateRequestError(t *testing.T) {
@@ -1004,7 +980,7 @@ func TestValidateURL_RejectsUserinfo(t *testing.T) {
 
 func TestDefaultSSRFDialPolicy(t *testing.T) {
 	// The policy is a pure function; no SSRF toggle needed.
-	// Only link-local (incl. the metadata endpoint), loopback and unspecified are blocked.
+	// Link-local (incl. the metadata endpoint), loopback, unspecified and 0.0.0.0/8 are always blocked.
 	blocked := []string{
 		"127.0.0.1",
 		"::1",
@@ -1013,6 +989,9 @@ func TestDefaultSSRFDialPolicy(t *testing.T) {
 		"fe80::1",
 		"0.0.0.0",
 		"::",
+		"0.0.0.1",
+		"0.255.255.255",
+		"::ffff:0.0.0.1",
 	}
 	for _, ipStr := range blocked {
 		t.Run("blocked_"+ipStr, func(t *testing.T) {
@@ -1079,24 +1058,40 @@ func TestSSRFDialContext_DisabledAllowsPrivate(t *testing.T) {
 
 // TestSSRFDialContext_RejectsDNSRebinding reproduces the DNS-rebinding TOCTOU attack and
 // proves the dial guard blocks it. A peer-controlled name "looks" public but resolves to a
-// private/loopback address; the guard must reject the dial rather than connect to the
+// loopback or 0.0.0.0/8 address; the guard must reject the dial rather than connect to the
 // internal target. We inject the resolver because the real attack relies on a hostile
 // authoritative server we cannot stand up in a unit test.
 func TestSSRFDialContext_RejectsDNSRebinding(t *testing.T) {
 	SetSSRFProtection(true)
 	defer SetSSRFProtection(false)
 
+	// Both are refused even with private networks allowed.
+	origAllowPrivate := SSRFAllowPrivateNetworks()
+	SetSSRFAllowPrivateNetworks(true)
+	defer SetSSRFAllowPrivateNetworks(origAllowPrivate)
+
 	orig := ssrfLookupHost
 	defer func() { ssrfLookupHost = orig }()
-	// Resolver returns a loopback address for a "public-looking" hostname.
-	ssrfLookupHost = func(_ context.Context, host string) ([]string, error) {
-		require.Equal(t, "evil.example.com", host)
-		return []string{"127.0.0.1"}, nil
-	}
 
-	_, err := ssrfDialContext(context.Background(), "tcp", "evil.example.com:80")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "loopback address")
+	for _, tc := range []struct{ resolved, reason string }{
+		{"127.0.0.1", "loopback address"},
+		{"0.0.0.1", "this-network address"},
+	} {
+		t.Run(tc.resolved, func(t *testing.T) {
+			ssrfLookupHost = func(_ context.Context, host string) ([]string, error) {
+				require.Equal(t, "evil.example.com", host)
+				return []string{tc.resolved}, nil
+			}
+
+			// Bounded so an unrefused dial fails fast instead of waiting out the dialer's 30s.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			_, err := ssrfDialContext(ctx, "tcp", "evil.example.com:80")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.reason)
+		})
+	}
 }
 
 // TestSSRFDialContext_RejectsMixedPublicBlocked ensures a resolver answer mixing a public
@@ -1743,6 +1738,230 @@ func TestSharedAndSafeClientsShareRedirectRule(t *testing.T) {
 			require.Equal(t, sharedErr.Error(), safeErr.Error(), "both clients must give the same reason")
 		})
 	}
+}
+
+// TestBuildHTTPErrorRedactsURLPassword covers the status-code error built for a
+// non-OK response. That message is logged and forwarded, so a URL carrying a
+// password must reach it masked, with or without a body, and when the body read
+// fails.
+func TestBuildHTTPErrorRedactsURLPassword(t *testing.T) {
+	const password = "canary-http-error-password"
+
+	rawURL := "http://teranode:" + password + "@blob.example:8080/subtree"
+
+	bodies := map[string]func() io.ReadCloser{
+		"no body":    func() io.ReadCloser { return nil },
+		"short body": func() io.ReadCloser { return io.NopCloser(strings.NewReader("not found")) },
+		"long body": func() io.ReadCloser {
+			return io.NopCloser(strings.NewReader(strings.Repeat("x", 4*1024)))
+		},
+		"failed read": func() io.ReadCloser { return io.NopCloser(failingReader{}) },
+	}
+
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: http.StatusNotFound, Body: body()}
+
+			err := buildHTTPError(resp, rawURL)
+			require.Error(t, err)
+
+			require.NotContains(t, err.Error(), password, "the URL password reached the error message")
+			require.Contains(t, err.Error(), "teranode", "the username should survive redaction")
+			require.Contains(t, err.Error(), "blob.example:8080", "the host should survive redaction")
+		})
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// withCredentials rewrites a test server URL to carry userinfo, so the
+// assertions below are about a URL that really holds a password rather than
+// about a string that merely looks like one.
+func withCredentials(t *testing.T, serverURL, password, path string) string {
+	t.Helper()
+
+	u, err := url.Parse(serverURL)
+	require.NoError(t, err)
+
+	u.User = url.UserPassword("teranode", password)
+	u.Path = path
+
+	return u.String()
+}
+
+// requireRedacted is the assertion every branch below shares: the password is
+// gone, and enough of the URL survives that the operator can still tell which
+// peer failed.
+func requireRedacted(t *testing.T, err error, password, host string) {
+	t.Helper()
+
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), password, "the URL password reached the error message")
+	require.Contains(t, err.Error(), "teranode", "the username should survive redaction")
+	require.Contains(t, err.Error(), host, "the host should survive redaction")
+}
+
+// TestDoHTTPRequestRedactsURLPasswordOnEveryFailurePath covers the branches
+// TestBuildHTTPErrorRedactsURLPassword does not reach: the body-read timeout,
+// the body-read error, and the "returned HTML" rejection. Each formats the
+// request URL into its message, so each is a place a store password can escape.
+func TestDoHTTPRequestRedactsURLPasswordOnEveryFailurePath(t *testing.T) {
+	const password = "canary-dohttp-password"
+
+	t.Run("timed out while reading body", func(t *testing.T) {
+		// Headers first, then a body that never arrives, so the failure lands
+		// in the read select rather than in the request itself.
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "64")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-release
+		}))
+
+		defer func() {
+			close(release)
+			server.Close()
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+
+		u, err := url.Parse(server.URL)
+		require.NoError(t, err)
+
+		_, err = DoHTTPRequest(ctx, withCredentials(t, server.URL, password, "/subtree"))
+		requireRedacted(t, err, password, u.Host)
+		require.Contains(t, err.Error(), "timed out while reading body")
+	})
+
+	t.Run("failed to read body", func(t *testing.T) {
+		// Declaring more bytes than are written makes the server close the
+		// connection short, so io.ReadAll fails with an unexpected EOF.
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("short"))
+		}))
+		defer server.Close()
+
+		u, err := url.Parse(server.URL)
+		require.NoError(t, err)
+
+		_, err = DoHTTPRequest(context.Background(), withCredentials(t, server.URL, password, "/subtree"))
+		requireRedacted(t, err, password, u.Host)
+		require.Contains(t, err.Error(), "failed to read body")
+	})
+
+	t.Run("returned HTML", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>nope</html>"))
+		}))
+		defer server.Close()
+
+		u, err := url.Parse(server.URL)
+		require.NoError(t, err)
+
+		_, err = DoHTTPRequest(context.Background(), withCredentials(t, server.URL, password, "/subtree"))
+		requireRedacted(t, err, password, u.Host)
+		require.Contains(t, err.Error(), "returned HTML")
+	})
+}
+
+// TestDoHTTPRequestBodyReaderWithRetryRedactsAndRendersFully covers the message
+// built once the 503 ladder is exhausted. It carried three verbs and, after
+// errors.New* took lastErr as the wrapped error, only two arguments, so it
+// rendered "%!v(MISSING)" in production.
+func TestDoHTTPRequestBodyReaderWithRetryRedactsAndRendersFully(t *testing.T) {
+	const password = "canary-retry-password"
+
+	var attempts atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	cfg := retryConfig{maxAttempts: 2, initialDelay: time.Millisecond, maxDelay: time.Millisecond}
+
+	_, err = doHTTPRequestBodyReaderWithRetry(context.Background(), withCredentials(t, server.URL, password, "/subtree"), cfg)
+	requireRedacted(t, err, password, u.Host)
+
+	require.Equal(t, int32(2), attempts.Load(), "the ladder should have been exhausted")
+	require.Contains(t, err.Error(), "still rejected after 2 attempts")
+	require.NotContains(t, err.Error(), "MISSING", "the message is formatted with fewer arguments than verbs")
+	require.NotContains(t, err.Error(), "%!", "the message renders a format verb literally")
+}
+
+// TestValidateURLRejectsUnparseableURLWithoutEchoingIt pins the last message in
+// this file shaped like the leak the file was swept for: url.Parse embeds the
+// string it was given verbatim in its error, so the reason is unwrapped from it
+// rather than wrapped whole.
+//
+// No credential reaches this line today - callers pass peer base URLs, and the
+// userinfo check a few lines below rejects the rest - so this is consistency
+// with the rest of the file rather than a live exposure.
+func TestValidateURLRejectsUnparseableURLWithoutEchoingIt(t *testing.T) {
+	const password = "canary-validateurl-password"
+
+	restore := SSRFProtectionEnabled()
+	SetSSRFProtection(true)
+
+	defer SetSSRFProtection(restore)
+
+	// A space in the host is what makes url.Parse refuse it.
+	err := ValidateURL("http://teranode:" + password + "@blob server:8080/subtree")
+	require.Error(t, err)
+
+	require.NotContains(t, err.Error(), password, "the URL password reached the error message")
+	require.NotContains(t, err.Error(), "teranode:", "the URL userinfo reached the error message")
+
+	require.Contains(t, err.Error(), "invalid URL")
+	require.Contains(t, strings.ToLower(err.Error()), "invalid character",
+		"expected the parse failure reason to survive, got: %v", err)
+	require.NotContains(t, err.Error(), "%", "the message renders a format verb literally")
+
+	// A raw "#" in the password ends the authority there, and url.Parse's own
+	// reason quotes everything before it as an invalid port. The full password
+	// is never in that reason, so the assertion is on the part that used to be.
+	err = ValidateURL("http://teranode:canary-validate#url-password@blobserver:8080/subtree")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "canary-validate", "the start of the URL password reached the error message")
+	require.Contains(t, err.Error(), "invalid URL")
+}
+
+// TestDoLocalServiceHTTPRequestRejectsUnparseableURLWithoutEchoingIt covers the
+// one request path that runs no ValidateURL before building the request, so the
+// *url.Error from http.NewRequestWithContext is the first thing to see a bad URL.
+// That error quotes the URL whole. The local service URLs come from this node's
+// settings, where userinfo is a working credential.
+func TestDoLocalServiceHTTPRequestRejectsUnparseableURLWithoutEchoingIt(t *testing.T) {
+	// A space in the host is what makes url.Parse refuse it; the password is
+	// intact in the string and in a leaking error.
+	const password = "canary-localservice-password"
+
+	_, err := DoLocalServiceHTTPRequestBodyReader(context.Background(), "http://teranode:"+password+"@asset server:8090/block")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), password, "the URL password reached the error message")
+	require.NotContains(t, err.Error(), "teranode:", "the URL userinfo reached the error message")
+	require.Contains(t, err.Error(), "failed to create http request")
+	require.Contains(t, strings.ToLower(err.Error()), "invalid character",
+		"expected the parse failure reason to survive, got: %v", err)
+
+	// A raw "/" in the password ends the authority there, and net/url's own
+	// reason quotes ":canary-local" as an invalid port.
+	_, err = DoLocalServiceHTTPRequestBodyReader(context.Background(), "http://teranode:canary-local/url-password@asset:8090/block")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "canary-local", "the start of the URL password reached the error message")
+	require.NotContains(t, err.Error(), "url-password", "the URL reached the error message")
 }
 
 func TestBuildHTTPError_429MapsToRateLimited(t *testing.T) {

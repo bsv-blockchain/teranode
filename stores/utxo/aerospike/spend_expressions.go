@@ -3,6 +3,7 @@ package aerospike
 
 import (
 	"context"
+	"encoding/binary"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -11,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 )
 
@@ -32,11 +34,16 @@ type SpendState struct {
 	RecordUtxos int
 	// SpentExtraRecs is the number of spent extra records
 	SpentExtraRecs *int
+	// DAHVersion is the master's deleteAtHeight version after the write
+	DAHVersion dahVersion
+	// LanePosition is the record's own lane position (util/lane), read at shadow; 0 when the record
+	// has none, or the value is not a valid position.
+	LanePosition uint64
 }
 
 // parseSpendState extracts the SpendState from Aerospike bins.
 func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
-	state := SpendState{}
+	state := SpendState{DAHVersion: parseDAHVersion(bins)}
 
 	// Parse blockIDs
 	if blockIDs, ok := bins[fields.BlockIDs.String()]; ok && blockIDs != nil {
@@ -45,6 +52,12 @@ func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
 			state.BlockIDs = s.parseBlockIDsFromSlice(v)
 		case []uint32:
 			state.BlockIDs = v
+		}
+	}
+
+	if p, ok := bins[fields.LanePosition.String()].(int); ok {
+		if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+			state.LanePosition = position
 		}
 	}
 
@@ -87,10 +100,13 @@ func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
 	if deleteAtHeightResults, ok := bins[fields.DeleteAtHeight.String()]; ok && deleteAtHeightResults != nil {
 		switch v := deleteAtHeightResults.(type) {
 		case aerospike.OpResults:
-			s.parseDAHFromSlice([]interface{}(v), &SetMinedState{
-				OldDeleteAtHeight: state.OldDeleteAtHeight,
-				NewDeleteAtHeight: state.NewDeleteAtHeight,
-			})
+			// Batch operations return the two DAH reads (before, after) as OpResults. The result
+			// used to be parsed into a throwaway struct and dropped, so the old/new DAH stayed nil
+			// and the child-record DAH follow-up never ran on this path.
+			tempState := &SetMinedState{}
+			s.parseDAHFromSlice([]interface{}(v), tempState)
+			state.OldDeleteAtHeight = tempState.OldDeleteAtHeight
+			state.NewDeleteAtHeight = tempState.NewDeleteAtHeight
 		case []interface{}:
 			// Create temporary SetMinedState to reuse parsing logic
 			tempState := &SetMinedState{}
@@ -98,6 +114,7 @@ func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
 			state.OldDeleteAtHeight = tempState.OldDeleteAtHeight
 			state.NewDeleteAtHeight = tempState.NewDeleteAtHeight
 		case int:
+			s.debugBareDAH()
 			dah := uint32(v)
 			state.OldDeleteAtHeight = &dah
 			state.NewDeleteAtHeight = &dah
@@ -246,6 +263,12 @@ func (s *Store) buildSpendOperations(
 		aerospike.GetBinOp(fields.BlockIDs.String()),
 	}
 
+	// At shadow the spend reads the record's own lane position, so the spender gets it without a read
+	// of its own, as the Lua and native spends report it.
+	if s.laneShadow() {
+		ops = append(ops, aerospike.GetBinOp(fields.LanePosition.String()))
+	}
+
 	// Create new UTXO bytes (32-byte hash + 36-byte spending data = 68 bytes)
 	newUtxo := make([]byte, 68)
 	copy(newUtxo[0:32], utxoHash)
@@ -256,22 +279,31 @@ func (s *Store) buildSpendOperations(
 		aerospike.ListSetOp(fields.Utxos.String(), int(offset), newUtxo),
 	)
 
+	// Record the spend's block height in the spendHeights bin, as teranode.lua's setSpendHeight
+	// does: 4 little-endian bytes at offset*4, the bin grown to cover them. A spend written without
+	// its height never counts as historical (utxo.IsHistoricalSpend), so a later replay of a
+	// pruned transaction that matches it would be accepted instead of refused. A re-spend that names the same spender fails the first-seen filter and is answered
+	// by the Lua spend, which reports the recorded height. The resize only grows the bin; NoFail
+	// keeps a bin already long enough from failing the call.
+	height := make([]byte, spendHeightSize)
+	binary.LittleEndian.PutUint32(height, currentBlockHeight)
+
+	ops = append(ops,
+		aerospike.BitResizeOp(aerospike.NewBitPolicy(aerospike.BitWriteFlagsNoFail), fields.SpendHeights.String(),
+			(int(offset)+1)*spendHeightSize, aerospike.BitResizeFlagsGrowOnly),
+		aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendHeights.String(), int(offset)*spendHeightSize*8, spendHeightSize*8, height),
+	)
+
 	// Increment spentUtxos counter
 	ops = append(ops,
 		aerospike.AddOp(aerospike.NewBin(fields.SpentUtxos.String(), 1)),
 	)
 
-	// Set deleteAtHeight to nil initially
-	ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.DeleteAtHeight.String(), nil)))
-
-	// Add deleteAtHeight expression if retention is enabled
+	// Add deleteAtHeight ops if retention is enabled. The bin is not nulled first: the
+	// expressions read the existing DAH (raise, never lower; clear when ineligible; leave
+	// pagination records alone), matching the Lua setDeleteAtHeight.
 	if blockHeightRetention > 0 {
-		dahExp := s.buildDeleteAtHeightExpression(currentBlockHeight, blockHeightRetention, false, false)
-		ops = append(ops, aerospike.ExpWriteOp(
-			fields.DeleteAtHeight.String(),
-			dahExp,
-			aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail,
-		))
+		ops = append(ops, s.buildDeleteAtHeightOps(currentBlockHeight, blockHeightRetention, false)...)
 	}
 
 	// Read final values after modifications
@@ -337,7 +369,7 @@ func (s *Store) SpendMultiWithExpressions(ctx context.Context, batch []*batchSpe
 		batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 
 		// Build operations
-		blockHeightRetention := s.settings.GetUtxoStoreBlockHeightRetention()
+		blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 		ops := s.buildSpendOperations(
 			offset,
 			bItem.spend.UTXOHash[:],
@@ -357,14 +389,25 @@ func (s *Store) SpendMultiWithExpressions(ctx context.Context, batch []*batchSpe
 		return
 	}
 
-	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
-	if err := s.batchOperate(batchPolicy, batchRecords); err != nil {
+	writeCtx, cancelWrite := spendWriteContext(ctx, batch)
+	answered, err := s.batchOperateWithin(writeCtx, util.GetAerospikeBatchPolicy(s.settings), batchRecords)
+
+	cancelWrite()
+
+	if err != nil {
 		// complete is CAS-guarded: items already completed above (key-creation/
 		// validation failures) are no-ops here, so this safely covers every
 		// remaining item without racing or double-signalling.
 		for _, bItem := range batch {
 			bItem.complete(errors.NewStorageError("[SPEND_BATCH_EXP] failed to batch spend", err))
 		}
+
+		if answered {
+			s.recordSpendOutcome(err, takeSlots(batch))
+		} else {
+			s.releaseSlots(takeSlots(batch))
+		}
+
 		return
 	}
 
@@ -399,19 +442,16 @@ func (s *Store) processSpendBatchResultsExpressions(
 	// block height so each tx's delete-at-height is stamped from its own spend
 	// height (a single batch may aggregate spends from different blocks).
 	extraRecordsByHeight := make(map[uint32][]*chainhash.Hash)
-	dahSetItems := make([]struct {
-		TxID           *chainhash.Hash
-		ChildCount     int
-		DeleteAtHeight uint32
-	}, 0)
-	externalDAH := make([]struct {
-		TxID *chainhash.Hash
-		DAH  uint32
-	}, 0)
+	// Child (pagination) record DAH follow-ups, last state per txid wins.
+	var childDAH childDAHFollowUps
 
 	// Records filtered out by the expression — retried through Lua before
 	// completing them, so each item is still completed exactly once.
 	var retryThroughLua []*batchSpend
+
+	// Breaker slots by outcome. An item retried through Lua keeps its slot, and
+	// the Lua path accounts for it.
+	var successSlots, failureSlots, answerSlots, releasedSlots []breakerSlot
 
 	for idx, batchRecord := range batchRecords {
 		bItem, ok := spendIndex[idx]
@@ -428,6 +468,8 @@ func (s *Store) processSpendBatchResultsExpressions(
 				if aErr.ResultCode == types.KEY_NOT_FOUND_ERROR {
 					bItem.complete(errors.NewTxNotFoundError("transaction not found: %s", bItem.spend.TxID.String()))
 					errCount++
+					answerSlots = append(answerSlots, takeSlot(bItem))
+
 					continue
 				}
 
@@ -445,9 +487,17 @@ func (s *Store) processSpendBatchResultsExpressions(
 
 			bItem.complete(errors.NewStorageError("spend error for %s:%d", bItem.spend.TxID.String(), bItem.spend.Vout, batchRec.Err))
 			errCount++
-			if isInfrastructureFailure(batchRec.Err) {
+
+			switch {
+			case isInfrastructureFailure(batchRec.Err):
 				infraErrCount++
+				failureSlots = append(failureSlots, takeSlot(bItem))
+			case isServerAnswer(batchRec.Err):
+				answerSlots = append(answerSlots, takeSlot(bItem))
+			default:
+				releasedSlots = append(releasedSlots, takeSlot(bItem))
 			}
+
 			continue
 		}
 
@@ -455,6 +505,8 @@ func (s *Store) processSpendBatchResultsExpressions(
 		if batchRec.Record == nil || batchRec.Record.Bins == nil {
 			bItem.complete(nil)
 			okCount++
+			successSlots = append(successSlots, takeSlot(bItem))
+
 			continue
 		}
 
@@ -462,8 +514,15 @@ func (s *Store) processSpendBatchResultsExpressions(
 		if err != nil {
 			bItem.complete(errors.NewProcessingError("failed to parse spend state", err))
 			errCount++
+			releasedSlots = append(releasedSlots, takeSlot(bItem))
+
 			continue
 		}
+
+		bItem.spend.ParentLanePosition = state.LanePosition
+		// At shadow the operate reads the record's bin itself, so on a master record no position is
+		// an answer; with lane positions off it does not read it.
+		bItem.spend.ParentHasNoLanePosition = s.laneShadow() && state.LanePosition == lane.None && s.onMasterRecord(bItem.spend.Vout)
 
 		// Check if all UTXOs are now spent (pagination record check)
 		if state.TotalExtraRecs == nil {
@@ -471,56 +530,51 @@ func (s *Store) processSpendBatchResultsExpressions(
 			if state.RecordUtxos > 0 && state.SpentUtxos == state.RecordUtxos {
 				extraRecordsByHeight[bItem.blockHeight] = append(extraRecordsByHeight[bItem.blockHeight], bItem.spend.TxID)
 			}
-		} else if state.TotalExtraRecs != nil {
-			// Master record - check DAH changes for external transactions
-			if state.External {
-				dahChanged := false
-				if state.OldDeleteAtHeight == nil && state.NewDeleteAtHeight != nil {
-					dahChanged = true
-				} else if state.OldDeleteAtHeight != nil && state.NewDeleteAtHeight == nil {
-					dahChanged = true
-				} else if state.OldDeleteAtHeight != nil && state.NewDeleteAtHeight != nil {
-					dahChanged = *state.OldDeleteAtHeight != *state.NewDeleteAtHeight
-				}
-
-				if dahChanged {
-					if state.NewDeleteAtHeight != nil {
-						dahSetItems = append(dahSetItems, struct {
-							TxID           *chainhash.Hash
-							ChildCount     int
-							DeleteAtHeight uint32
-						}{TxID: bItem.spend.TxID, ChildCount: *state.TotalExtraRecs, DeleteAtHeight: *state.NewDeleteAtHeight})
-					}
-
-					externalDAH = append(externalDAH, struct {
-						TxID *chainhash.Hash
-						DAH  uint32
-					}{TxID: bItem.spend.TxID, DAH: func() uint32 {
-						if state.NewDeleteAtHeight != nil {
-							return *state.NewDeleteAtHeight
-						}
-						return 0
-					}()})
-				}
-			}
+		} else {
+			// Master record: queue the child-record DAH follow-up if the master DAH changed
+			childDAH.collect(bItem.spend.TxID, SetMinedState{
+				External:          state.External,
+				TotalExtraRecs:    state.TotalExtraRecs,
+				OldDeleteAtHeight: state.OldDeleteAtHeight,
+				NewDeleteAtHeight: state.NewDeleteAtHeight,
+				DAHVersion:        state.DAHVersion,
+			})
 		}
 
 		bItem.complete(nil)
 		okCount++
+		successSlots = append(successSlots, takeSlot(bItem))
 	}
 
 	// Record circuit-breaker outcome. Only count true infrastructure errors;
 	// data-state errors (KEY_NOT_FOUND_ERROR, FILTERED_OUT) take their own
 	// per-record branches above and are deliberately excluded from
-	// infraErrCount — issue #953.
-	if s.spendCircuitBreaker != nil {
-		if okCount > 0 {
-			s.spendCircuitBreaker.RecordSuccess()
+	// infraErrCount — issue #953. A data-state answer still proves the server
+	// answered, so a probe among those items counts as a success, and a probe
+	// with no usable answer gives its slot back.
+	if infraErrCount > 0 {
+		// A closed-admission success resets earlier failures, but the failure
+		// in this batch must remain counted. Probe successes must wait until
+		// after the failure, or carried successes could close half-open first.
+		for _, slot := range successSlots {
+			if !slot.taken {
+				s.spendCircuitBreaker.RecordSuccess(slot)
+				break
+			}
 		}
-		if infraErrCount > 0 {
-			s.spendCircuitBreaker.RecordFailure()
+		s.spendCircuitBreaker.RecordBatchFailure(failureSlots)
+		for _, slot := range successSlots {
+			if slot.taken {
+				s.spendCircuitBreaker.RecordSuccess(slot)
+			}
 		}
+	} else if okCount > 0 {
+		s.recordSpendSuccess(successSlots)
 	}
+
+	s.recordServerAnswer(answerSlots)
+
+	s.releaseSlots(releasedSlots)
 
 	prometheusUtxoMapSpend.Add(float64(okCount))
 	if errCount > 0 {
@@ -531,18 +585,19 @@ func (s *Store) processSpendBatchResultsExpressions(
 	var postErr error
 
 	for bh, txids := range extraRecordsByHeight {
-		if err := s.IncrementSpentRecordsMulti(txids, 1, bh); err != nil {
+		if err := s.IncrementSpentRecordsMulti(ctx, txids, 1, bh); err != nil {
 			postErr = errors.Join(postErr, err)
 		}
 	}
 
-	if len(dahSetItems) > 0 {
-		if err := s.SetDAHForChildRecordsMulti(dahSetItems); err != nil {
-			postErr = errors.Join(postErr, err)
-		}
-	}
+	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
+	postErr = errors.JoinCapped(10, postErr, applied.unsetErr, applied.setErr)
 
 	if postErr != nil {
+		// The spends were already completed, so the caller cannot see this; count it.
+		if prometheusUtxoMapErrors != nil {
+			prometheusUtxoMapErrors.WithLabelValues("SpendExpressions", "ChildDAHFollowUp").Inc()
+		}
 		s.logger.Errorf("[SPEND_BATCH_EXP] follow-up errors: %v", postErr)
 	}
 

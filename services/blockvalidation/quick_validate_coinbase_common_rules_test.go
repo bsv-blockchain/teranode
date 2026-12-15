@@ -14,11 +14,11 @@ import (
 )
 
 // TestQuickValidate_CoinbaseCommonRules pins bitcoin-sv/teranode#4835 on the quick-validation path,
-// which never calls block.Valid and so has to enforce model.CoinbaseCommonRuleViolation itself. By
+// which never calls block.Valid and so has to enforce model.TxCommonRuleViolation itself. By
 // the time the check runs the body is bound on both shapes (see checkQuickValidationCoinbase), so a
 // coinbase with no outputs is genuine invalidity and must never be committed.
 //
-// Mutation proof: removing the CoinbaseCommonRuleViolation call from checkQuickValidationCoinbase
+// Mutation proof: removing the TxCommonRuleViolation call from checkQuickValidationCoinbase
 // lets every subtest commit the block, so its invalid assertion and its "AddBlock not called"
 // assertion both redden.
 func TestQuickValidate_CoinbaseCommonRules(t *testing.T) {
@@ -28,6 +28,8 @@ func TestQuickValidate_CoinbaseCommonRules(t *testing.T) {
 
 		// Permissive, so a failure to reject shows up as a COMMIT rather than as a mock panic. A
 		// coinbase-only body never reaches the UTXO store, so the subtree-body mocks do not apply.
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -51,6 +53,8 @@ func TestQuickValidate_CoinbaseCommonRules(t *testing.T) {
 
 		// Permissive, so a failure to reject shows up as a COMMIT rather than as a mock panic. A
 		// coinbase-only body never reaches the UTXO store, so the subtree-body mocks do not apply.
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()

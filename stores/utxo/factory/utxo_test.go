@@ -2,6 +2,7 @@ package factory
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"testing"
 
@@ -12,12 +13,72 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
+	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
+
+// A factory caller such as seeder has no daemon to install its allocator. Enabling
+// lanes must reject its creates, rather than treating a missing source as off.
+func TestNewStoreRequiresLaneSourceForEnabledCreates(t *testing.T) {
+	for _, mode := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		for _, logging := range []string{"false", "true"} {
+			t.Run(string(mode)+"/logging="+logging, func(t *testing.T) {
+				ctx := context.Background()
+				s := test.CreateBaseTestSettings(t)
+				s.UtxoStore.LaneMigration = mode
+				var err error
+				s.UtxoStore.UtxoStore, err = url.Parse("sqlitememory://?logging=" + logging)
+				require.NoError(t, err)
+				store, err := NewStore(ctx, ulogger.TestLogger{}, s, "seeder", false)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+				tx := utxotests.BuildMultiWorkload(t, 0xaa, 1, 1).Roots[0]
+				_, _, err = store.SpendAndCreate(ctx, tx, 930, utxo.WithCreateOnly())
+				if mode == settings.LaneMigrationOff {
+					require.NoError(t, err)
+					data, getErr := store.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+					require.NoError(t, getErr)
+					require.Zero(t, data.LanePosition)
+					return
+				}
+				require.ErrorIs(t, err, errors.ErrConfiguration)
+				_, err = store.Get(ctx, tx.TxIDChainHash())
+				require.ErrorIs(t, err, errors.ErrTxNotFound)
+				taker, ok := utxo.As[utxo.LanePositionTaker](store)
+				require.True(t, ok)
+				holder, ok := utxo.As[utxo.LanePositionHolder](store)
+				require.True(t, ok)
+				require.ErrorIs(t, holder.StartLanePositions(ctx), errors.ErrConfiguration)
+				require.ErrorIs(t, holder.LanePositionsReady(), errors.ErrConfiguration)
+				taker.SetLanePositionSource(utxotests.NewScriptedLanePositions(1))
+				_, _, err = store.SpendAndCreate(ctx, tx, 930, utxo.WithCreateOnly())
+				require.NoError(t, err, "the daemon can install the real source before use")
+				data, err := store.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), data.LanePosition)
+			})
+		}
+	}
+}
+
+func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
+	availableDatabases["null-lane-test"] = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (utxo.Store, error) {
+		return nullstore.NewNullStore()
+	}
+	t.Cleanup(func() { delete(availableDatabases, "null-lane-test") })
+	s := test.CreateBaseTestSettings(t)
+	s.UtxoStore.UtxoStore = &url.URL{Scheme: "null-lane-test"}
+	s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	store, err := NewStore(context.Background(), ulogger.TestLogger{}, s, "direct-tool", false)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.Nil(t, store)
+}
 
 // MockUTXOStore implements the utxo.Store interface for testing
 type MockUTXOStore struct {
@@ -66,8 +127,17 @@ func (m *MockUTXOStore) GetBlockState() utxo.BlockState {
 	}
 }
 
+func (m *MockUTXOStore) Stamper() pruner.Stamper { return pruner.NoStamp }
+
 // Implement remaining interface methods as no-ops for testing
 func (m *MockUTXOStore) SupportsOutpointOnlySpend() bool { return false }
+func (m *MockUTXOStore) SupportsCreateFirst() bool       { return false }
+func (m *MockUTXOStore) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return nil
+}
+func (m *MockUTXOStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
 
 func (m *MockUTXOStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
 	return nil, nil
@@ -83,6 +153,38 @@ func (m *MockUTXOStore) Delete(ctx context.Context, hash *chainhash.Hash) error 
 
 func (m *MockUTXOStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	return nil
+}
+
+func (m *MockUTXOStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+
+func (m *MockUTXOStore) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
+func (m *MockUTXOStore) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+
+func (m *MockUTXOStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	return false, nil
+}
+
+func (m *MockUTXOStore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
+func (m *MockUTXOStore) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (m *MockUTXOStore) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	return nil
+}
+
+func (m *MockUTXOStore) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
 }
 
 func (m *MockUTXOStore) GetSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendResponse, error) {
@@ -123,6 +225,9 @@ func (m *MockUTXOStore) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (
 
 func (m *MockUTXOStore) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 	return nil, nil
+}
+func (m *MockUTXOStore) ConflictingTxHashes(_ context.Context) ([]chainhash.Hash, bool, error) {
+	return nil, true, nil
 }
 
 func (m *MockUTXOStore) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
@@ -466,4 +571,70 @@ func TestAvailableDatabases_GlobalVariable(t *testing.T) {
 	// Clean up
 	delete(availableDatabases, "test")
 	assert.Equal(t, initialLen, len(availableDatabases))
+}
+
+// SpendsMadeBy returns nothing: no test here drives the conflict-undo path.
+func (m *MockUTXOStore) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	return nil, nil
+}
+
+func (m *MockUTXOStore) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) error {
+	return nil
+}
+func (m *MockUTXOStore) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	return nil, nil
+}
+func (m *MockUTXOStore) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
+	return nil
+}
+
+func (m *MockUTXOStore) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) error {
+	return nil
+}
+
+func (m *MockUTXOStore) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) error {
+	return nil
+}
+
+type warnCapturingLogger struct {
+	ulogger.TestLogger
+	warns *[]string
+}
+
+func (l warnCapturingLogger) Warnf(format string, args ...interface{}) {
+	*l.warns = append(*l.warns, fmt.Sprintf(format, args...))
+}
+
+func TestNewStore_CreateFirstWarning(t *testing.T) {
+	newSettings := func(t *testing.T, createFirst bool) *settings.Settings {
+		tSettings := test.CreateBaseTestSettings(t)
+		u, err := url.Parse("sqlitememory:///createfirstwarn")
+		require.NoError(t, err)
+
+		tSettings.UtxoStore.UtxoStore = u
+		tSettings.UtxoStore.UseCreateFirstOrder = createFirst
+
+		return tSettings
+	}
+
+	t.Run("warns when the store cannot honour the flag", func(t *testing.T) {
+		var warns []string
+
+		store, err := NewStore(context.Background(), warnCapturingLogger{warns: &warns}, newSettings(t, true), "test-source", false)
+		require.NoError(t, err)
+		require.False(t, store.SupportsCreateFirst())
+
+		require.Len(t, warns, 1)
+		require.Contains(t, warns[0], "utxostore_useCreateFirstOrder")
+		require.Contains(t, warns[0], "sqlitememory")
+		require.NotContains(t, warns[0], "\n")
+	})
+
+	t.Run("silent when the flag is off", func(t *testing.T) {
+		var warns []string
+
+		_, err := NewStore(context.Background(), warnCapturingLogger{warns: &warns}, newSettings(t, false), "test-source", false)
+		require.NoError(t, err)
+		require.Empty(t, warns)
+	})
 }

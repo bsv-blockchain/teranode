@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -12,7 +13,10 @@ import (
 // implementation; an atomic implementation using a database transaction is a
 // followup.
 func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
-	return utxo.SequentialSpendAndCreate(ctx, s.logger, s, tx, blockHeight, opts...)
+	// SQL does not support create-first (SupportsCreateFirst()==false), so this is always
+	// spend-first; the flag is honoured uniformly so a capable backend can opt in.
+	createFirst := s.SupportsCreateFirst() && s.settings.UtxoStore.UseCreateFirstOrder
+	return utxo.SequentialSpendAndCreate(ctx, s.logger, s, tx, blockHeight, createFirst, opts...)
 }
 
 // SpendAndCreateMulti implements utxo.Store through the shared
@@ -23,6 +27,19 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 // recognises that error and sendSpendBatch retries it. Writing a level one
 // transaction at a time instead made every spend wait out the batcher timer on
 // its own: 300 independent transactions took 3.1s against 56ms concurrently.
+// A WithBelowCheckpoint list goes in two waves, as wide as quick validation's
+// create and spend phases were; see utxo.DefaultSpendAndCreateMulti.
 func (s *Store) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
-	return utxo.DefaultSpendAndCreateMulti(ctx, s, utxo.SpendAndCreateMultiConcurrency(s.settings), txs, blockHeight, opts...)
+	return utxo.DefaultSpendAndCreateMulti(ctx, s, utxo.SpendAndCreateMultiWidthsFor(s.settings), txs, blockHeight, opts...)
+}
+
+// SpendRollbackTimeout bounds the rollback utxo.SequentialSpendAndCreate runs
+// after a failed create: utxostore_spendRollbackTimeout, the bound this store's
+// own partial-spend rollback uses. Zero leaves the shared default in force.
+func (s *Store) SpendRollbackTimeout() time.Duration {
+	if s.settings == nil {
+		return 0
+	}
+
+	return s.settings.UtxoStore.SpendRollbackTimeout
 }

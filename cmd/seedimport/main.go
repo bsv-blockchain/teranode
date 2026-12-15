@@ -18,6 +18,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/cmd/seedimport/seedimport"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/urlutil"
+	blockchainsvc "github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -84,7 +86,19 @@ func run(ctx context.Context, logger ulogger.Logger, s *settings.Settings, block
 
 	seedURL, err := url.Parse(seedURLStr)
 	if err != nil {
-		return errors.NewConfigurationError("invalid --seed-url %q", seedURLStr, err)
+		// Neither the raw flag value nor url.Parse's error may be echoed: the
+		// value can carry userinfo credentials, and url.Parse embeds the string
+		// it was given verbatim in its error. Even its bare reason can quote part of
+		// a password, so report a fixed reason.
+		// No format verb: errors.New* strips a trailing error parameter as
+		// the wrapped error and only calls fmt.Errorf when parameters
+		// remain, so a "%v" here would survive into the message unrendered.
+		// The wrapped reason renders after " -> " on its own.
+		return errors.NewConfigurationError("invalid --seed-url", urlutil.ParseErrorReason(err))
+	}
+
+	if s.UtxoStore.LaneMigration != settings.LaneMigrationOff {
+		return errors.NewConfigurationError("seedimport requires utxostore_laneMigration=off; lane-enabled imports are not supported")
 	}
 
 	hashPrefix := -2
@@ -100,11 +114,6 @@ func run(ctx context.Context, logger ulogger.Logger, s *settings.Settings, block
 		return errors.NewStorageError("failed to create seed store", err)
 	}
 
-	utxoStore, err := utxofactory.NewStore(ctx, logger, s, "seedimport", false)
-	if err != nil {
-		return errors.NewStorageError("failed to create utxo store", err)
-	}
-
 	bcStoreURL := s.BlockChain.StoreURL
 	if bcStoreURL == nil {
 		return errors.NewConfigurationError("blockchain store URL not found in config")
@@ -113,6 +122,17 @@ func run(ctx context.Context, logger ulogger.Logger, s *settings.Settings, block
 	bcStore, err := blockchain.NewStore(logger, bcStoreURL, s)
 	if err != nil {
 		return errors.NewStorageError("failed to create blockchain store", err)
+	}
+
+	// The import writes records without lane positions, which a completed conversion would vouch
+	// for at the next start at shadow. Checked before the UTXO store opens.
+	if err = blockchainsvc.RefuseOffAfterLaneConversion(ctx, bcStore, "seedimport"); err != nil {
+		return err
+	}
+
+	utxoStore, err := utxofactory.NewStore(ctx, logger, s, "seedimport", false)
+	if err != nil {
+		return errors.NewStorageError("failed to create utxo store", err)
 	}
 
 	if s.ChainCfgParams == nil {

@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+index c5d9aaf43..f41f511e5 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -422,13 +422,13 @@ func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReor
+ 	plan.d1Nodes = make([]subtreepkg.Node, 0, len(effective))
+ 	plan.d1Inpoints = make([]subtreepkg.TxInpoints, 0, len(effective))
+ 
+ 	for _, d := range effective {
+ 		i := needed[d.Subtree]
+ 
+-		if d.Node >= len(nodes[i]) || !nodes[i][d.Node].Hash.Equal(d.Hash) {
++		if false && (d.Node >= len(nodes[i]) || !nodes[i][d.Node].Hash.Equal(d.Hash)) { // mutant: a lost subtree that changed between the two reads goes unnoticed
+ 			stp.logger.Warnf("[reorgInPlace] the lost block's subtree %d changed between two reads, declining", d.Subtree)
+ 
+ 			return "read_failed"
+ 		}
+ 
+ 		for _, parent := range inpoints[i][d.Node].ParentTxHashes {

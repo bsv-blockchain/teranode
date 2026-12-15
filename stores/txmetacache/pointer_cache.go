@@ -19,9 +19,11 @@ import (
 //
 // With chainhash.Hash keys the per-cell overhead is ~24 bytes higher than the
 // previous uint64-keyed layout; the constant is calibrated against that.
-// Phase B benchmarks confirmed entries fit at ~280-320 bytes each; 320 leaves
-// modest headroom for parent-hash-heavy transactions.
-const pointerCacheAvgEntryBytes = 320
+// Measured with a full cache of two-parent entries: 319 bytes each before the
+// create-first fields (RollingBack, Hold, Reversed, Attempt) grew meta.Data from
+// 240 to 264 bytes, and 367 bytes each after. One-parent entries cost 336 and
+// four-parent entries 447. 368 matches the two-parent median, as 320 did before.
+const pointerCacheAvgEntryBytes = 368
 
 // Compile-time check that *PointerCache satisfies the cacheBackend contract.
 var _ cacheBackend = (*PointerCache)(nil)
@@ -188,7 +190,15 @@ func metadataOnly(data *meta.Data) (*meta.Data, error) {
 		Frozen:      data.Frozen,
 		Conflicting: data.Conflicting,
 		Locked:      data.Locked,
-		TxInpoints:  inpoints,
+		// Creating MUST be carried: a create-first tx still mid-flight is Creating=true, and
+		// processTxMetaUsingCache treats a Creating entry as a miss so it falls back to the
+		// store. Dropping it here (pointer-cache mode) would cache a mid-flight tx as
+		// Creating=false and let subtree validation count it as validated — diverging from the
+		// byte backend, which preserves the flag (meta bit 5).
+		Creating:   data.Creating,
+		TxInpoints: inpoints,
+		// The byte backends keep it after MetaBytes (meta.CacheBytesInto).
+		LanePosition: data.LanePosition,
 	}, nil
 }
 
@@ -222,6 +232,39 @@ func (c *PointerCache) Get(hash chainhash.Hash) (*meta.Data, bool) {
 	return d, ok
 }
 
+// GetMulti is Get for each hash, one bucket lock per key: pointer mode does not
+// batch its locks (it is not the deployed bucket type). Implements
+// cacheBackend.
+func (c *PointerCache) GetMulti(hashes []chainhash.Hash, _ []uint64, out []*meta.Data) {
+	for i, h := range hashes {
+		out[i], _ = c.Get(h)
+	}
+}
+
+// GetRawMulti serialises each found entry into *dst. Pointer mode stores
+// decoded entries, so this re-encodes them; it is not the deployed bucket
+// type. Implements cacheBackend.
+func (c *PointerCache) GetRawMulti(hashes []chainhash.Hash, _ []uint64, dst *[]byte, spans [][2]int) {
+	for i, h := range hashes {
+		d, ok := c.Get(h)
+		if !ok {
+			spans[i] = [2]int{-1, -1}
+			continue
+		}
+
+		start := len(*dst)
+
+		out, err := d.CacheBytesInto((*dst)[start:])
+		if err != nil {
+			spans[i] = [2]int{-1, -1}
+			continue
+		}
+
+		*dst = append((*dst)[:start], out...)
+		spans[i] = [2]int{start, len(*dst)}
+	}
+}
+
 // SetFromBytes is the byte-oriented bridge: deserialises value into a fresh
 // *meta.Data and inserts it. Implements cacheBackend.
 //
@@ -237,6 +280,12 @@ func (c *PointerCache) SetFromBytes(key, value []byte) error {
 	data := &meta.Data{}
 	if err := meta.NewMetaDataFromBytes(value, data); err != nil {
 		return errors.NewProcessingError("failed to unmarshal txMeta bytes for pointer cache", err)
+	}
+
+	// The own lane position the cache form carries after the inpoints, which
+	// NewMetaDataFromBytes leaves unread (meta.CacheBytesInto).
+	if size, sizeErr := data.TxInpoints.SerializedSize(); sizeErr == nil && 17+size <= len(value) {
+		data.LanePosition = meta.CachedLanePosition(value[17+size:])
 	}
 
 	c.insert(*hash, data)
@@ -378,12 +427,13 @@ func (c *PointerCache) Reset() {
 // are left untouched.
 // Implements cacheBackend.
 func (c *PointerCache) UpdateStats(s *Stats) {
-	var entries, totalAdded uint64
+	var entries, slots, totalAdded uint64
 
 	for _, b := range c.buckets {
 		b.mu.RLock()
 		entries += uint64(len(b.m))
 		b.mu.RUnlock()
+		slots += uint64(len(b.ring))
 		totalAdded += b.added.Load()
 	}
 
@@ -391,4 +441,6 @@ func (c *PointerCache) UpdateStats(s *Stats) {
 	s.TotalMapSize += entries
 	s.TotalElementsAdded += totalAdded
 	s.CurrentGenEntries += entries
+	s.Bytes += entries * pointerCacheAvgEntryBytes
+	s.CapacityBytes += slots * pointerCacheAvgEntryBytes
 }

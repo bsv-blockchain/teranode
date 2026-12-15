@@ -14,6 +14,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	gosubtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -27,6 +28,9 @@ import (
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofields "github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -478,6 +482,15 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 	// the block-timestamp / response / chain-walk caches and triggers the
 	// off-chain-set rebuild (mirroring InvalidateBlock), so GetBestBlockHeader
 	// inside Phase 4 reflects the new tip without any manual cache flush.
+	// A deleted block's subtree can also have kept-aside conflicting txs next to it.
+	require.NoError(t, subtreeStore.Set(ctx, subtree3Root[:], fileformat.FileTypeSubtreeConflicting, []byte{0x01}))
+	// And lane bitmaps, at utxostore_laneMigration shadow.
+	require.NoError(t, subtreeStore.Set(ctx, subtree3Root[:], fileformat.FileTypeSubtreeLaneBitmaps, []byte{0x01}))
+	// And each block's proof file.
+	for _, b := range []*model.Block{block2, block3, block4, block3alt} {
+		require.NoError(t, subtreeStore.Set(ctx, b.Hash()[:], fileformat.FileTypeLaneProof, []byte{0x01}))
+	}
+
 	opts := Options{
 		TargetHeight: 2,
 		AssumeYes:    true,
@@ -490,6 +503,8 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 			Subtree:    subtreeStore,
 		},
 	}
+
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
 	stats, err := Rewind(ctx, logger, tSettings, opts)
 	require.NoError(t, err)
@@ -560,6 +575,24 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, exists, "subtree blob %s should be deleted from blob store", name)
 	}
+
+	exists, err := subtreeStore.Exists(ctx, subtree3Root[:], fileformat.FileTypeSubtreeConflicting)
+	require.NoError(t, err)
+	require.False(t, exists, "kept-aside conflicting txs of subtree3 should be deleted from blob store")
+
+	exists, err = subtreeStore.Exists(ctx, subtree3Root[:], fileformat.FileTypeSubtreeLaneBitmaps)
+	require.NoError(t, err)
+	require.False(t, exists, "lane bitmaps of subtree3 should be deleted from blob store")
+
+	for name, b := range map[string]*model.Block{"block3": block3, "block4": block4, "block3alt": block3alt} {
+		exists, err = subtreeStore.Exists(ctx, b.Hash()[:], fileformat.FileTypeLaneProof)
+		require.NoError(t, err)
+		require.False(t, exists, "the proof file of %s should be deleted from blob store", name)
+	}
+
+	exists, err = subtreeStore.Exists(ctx, block2.Hash()[:], fileformat.FileTypeLaneProof)
+	require.NoError(t, err)
+	require.True(t, exists, "the proof file of block2 should survive the rewind")
 
 	// Surviving subtree blobs remain.
 	for name, h := range map[string]*chainhash.Hash{
@@ -1668,4 +1701,497 @@ func TestNewSubtreeStore_RejectsNilURL(t *testing.T) {
 	_, err := newSubtreeStore(logger(), tSettings)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not configured")
+}
+
+// stampedUTXOStore stands in for a UTXO store that writes blocks permanently at a fixed depth,
+// for the boundary the preflight refuses to cross. The sql store underneath answers everything
+// else; the stamp, which the sql store does not have, is supplied here. Its floors and depth are
+// fixed values, not a real stamp: a rewind reads only those two.
+type stampedUTXOStore struct {
+	utxo.Store
+
+	fence uint32
+	depth uint32
+}
+
+func (s stampedUTXOStore) Stamper() pruner.Stamper { return s }
+
+func (s stampedUTXOStore) Floors(context.Context) (pruner.StampFloors, error) {
+	return pruner.StampFloors{StampFence: s.fence, StampCompleteFloor: s.fence}, nil
+}
+
+func (s stampedUTXOStore) StampDepth() uint32 { return s.depth }
+
+func (stampedUTXOStore) WindowBlocks() uint32 { return 96 }
+
+// OpenDrain is refused: a rewind never opens a drain.
+func (stampedUTXOStore) OpenDrain(context.Context) (pruner.StampDrain, pruner.StampFloors, error) {
+	return nil, pruner.StampFloors{}, errors.NewProcessingError("a rewind never opens a stamp drain")
+}
+
+// TestRewindBlockchain_RefusesToExposeAStampedHeight: with a stamp fence of 96 and a stamp depth
+// of 96, the highest stamped height is 95 and the lowest safe target is 191. A target below
+// that is refused with no override, --force-deep included; the boundary target is accepted (and
+// short-circuits through DryRun). The numbers are a third of mainnet's because the chain
+// builder here holds at most 255 blocks; the rule is the same arithmetic.
+func TestRewindBlockchain_RefusesToExposeAStampedHeight(t *testing.T) {
+	const chainHeight = 200
+
+	run := func(t *testing.T, target int64) error {
+		ctx := context.Background()
+		bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+		bits, err := model.NewNBitFromString("207fffff")
+		require.NoError(t, err)
+		buildLinearChain(t, ctx, bcStore, chainHeight, bits, tSettings.ChainCfgParams.GenesisHash)
+		require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+
+		_, err = Rewind(ctx, logger(), tSettings, Options{
+			TargetHeight: target,
+			DryRun:       true,
+			AssumeYes:    true,
+			ForceDeep:    true,
+			Stores: &Stores{
+				Blockchain: bcStore,
+				UTXO:       stampedUTXOStore{Store: utxoStore, fence: 96, depth: 96},
+				Subtree:    subtreeStore,
+			},
+		})
+
+		return err
+	}
+
+	t.Run("refused one below the boundary", func(t *testing.T) {
+		err := run(t, 190)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "highest stamped height 95")
+		require.Contains(t, err.Error(), "lowest safe target is 191")
+		require.NotContains(t, err.Error(), "--force-deep", "there is no override")
+	})
+
+	t.Run("accepted at the boundary", func(t *testing.T) {
+		require.NoError(t, run(t, 191))
+	})
+}
+
+// TestRewindBlockchain_RefusesToExposeAStampedHeightThroughTheLoggingWrapper: a store opened with
+// logging=true reaches the tool wrapped in stores/utxo/logger. The wrapper forwards Stamper like
+// any other method, so the preflight still reads the stamp boundary and refuses the target.
+func TestRewindBlockchain_RefusesToExposeAStampedHeightThroughTheLoggingWrapper(t *testing.T) {
+	const chainHeight = 200
+
+	ctx := context.Background()
+	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+	buildLinearChain(t, ctx, bcStore, chainHeight, bits, tSettings.ChainCfgParams.GenesisHash)
+	require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+
+	wrapped := storelogger.New(ctx, logger(), stampedUTXOStore{Store: utxoStore, fence: 96, depth: 96})
+
+	_, err = Rewind(ctx, logger(), tSettings, Options{
+		TargetHeight: 190,
+		DryRun:       true,
+		AssumeYes:    true,
+		ForceDeep:    true,
+		Stores: &Stores{
+			Blockchain: bcStore,
+			UTXO:       wrapped,
+			Subtree:    subtreeStore,
+		},
+	})
+	require.Error(t, err, "the logging wrapper hid the stamp boundary from the preflight")
+	require.Contains(t, err.Error(), "lowest safe target is 191")
+}
+
+// TestRewindBlockchain_SQLStoreHasNoStampBoundary: the plain sql store is asked for its stamp the
+// same way as any other and answers pruner.NoStamp, whose zero fence means nothing is stamped.
+// The preflight reads that as no boundary and permits a deep target, as it always has for a
+// store without a stamp. Without the zero-fence test, fence - 1 + depth wraps to the top of
+// uint32 and every target would be refused.
+func TestRewindBlockchain_SQLStoreHasNoStampBoundary(t *testing.T) {
+	const chainHeight = 200
+
+	ctx := context.Background()
+	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+	require.Equal(t, pruner.NoStamp, utxoStore.Stamper(), "the sql store has nothing to stamp")
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+	buildLinearChain(t, ctx, bcStore, chainHeight, bits, tSettings.ChainCfgParams.GenesisHash)
+	require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+
+	_, err = Rewind(ctx, logger(), tSettings, Options{
+		TargetHeight: 1,
+		DryRun:       true,
+		AssumeYes:    true,
+		ForceDeep:    true,
+		Stores: &Stores{
+			Blockchain: bcStore,
+			UTXO:       utxoStore,
+			Subtree:    subtreeStore,
+		},
+	})
+	require.NoError(t, err)
+}
+
+// TestRewind_ClearsBlockIDReservations checks that a rewind which deletes blocks
+// also clears every durable block-id reservation. A reservation that outlived the
+// rewind would let a child keep an id reserved before its deleted parent was stored
+// again under a new, higher id, so the child would land below its parent, which
+// StoreBlock refuses. The node is stopped while the tool runs, so the durable table
+// is the only reservation state the next start sees; the in-memory map of the store
+// instance used here is not checked because the tool runs as its own process.
+func TestRewind_ClearsBlockIDReservations(t *testing.T) {
+	ctx := context.Background()
+	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+	storeChainWithPendingChild(t, ctx, bcStore, tSettings, nil)
+
+	stats, err := Rewind(ctx, logger(), tSettings, Options{
+		TargetHeight: 2,
+		AssumeYes:    true,
+		Stores: &Stores{
+			Blockchain: bcStore,
+			UTXO:       utxoStore,
+			Subtree:    subtreeStore,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, stats.BlocksDeleted, "the rewind must delete blocks for the reservations to matter")
+	require.Zero(t, countBlockIDReservations(t, ctx, bcStore), "a rewind that deletes blocks must clear every reservation")
+}
+
+// TestRewind_ClearsBlockIDReservationsBeforeAFailure checks that phase 2 clears the
+// reservations before it deletes the first block, so a run that fails part-way
+// never leaves deleted blocks beside surviving reservations. The tip names a
+// subtree with no blob in the subtree store, so rewindOneBlock fails on its first
+// block, on GetSubtrees.
+func TestRewind_ClearsBlockIDReservationsBeforeAFailure(t *testing.T) {
+	ctx := context.Background()
+	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+	missingSubtree := chainhash.HashH([]byte("subtree with no blob"))
+	storeChainWithPendingChild(t, ctx, bcStore, tSettings, &missingSubtree)
+
+	_, err := Rewind(ctx, logger(), tSettings, Options{
+		TargetHeight: 2,
+		AssumeYes:    true,
+		Stores: &Stores{
+			Blockchain: bcStore,
+			UTXO:       utxoStore,
+			Subtree:    subtreeStore,
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "GetSubtrees", "the run must fail inside phase 2, after it starts")
+	require.Zero(t, countBlockIDReservations(t, ctx, bcStore), "phase 2 must clear the reservations before it deletes any block")
+}
+
+// At shadow, a proof file the subtree store fails to delete stops the rewind before it changes
+// anything of the block's, so a rerun reads the block again. With lanes off the rewind still
+// deletes a proof file left from shadow, and goes on when a delete fails.
+func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
+	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		t.Run(string(migration), func(t *testing.T) { rewindWithProofDeleteFailing(t, migration) })
+	}
+}
+
+func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration) {
+	ctx := context.Background()
+	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+	tSettings.UtxoStore.LaneMigration = migration
+
+	// The tip's own subtree: only its coinbase placeholder.
+	st, err := gosubtree.NewTreeByLeafCount(1)
+	require.NoError(t, err)
+	require.NoError(t, st.AddCoinbaseNode())
+
+	stBytes, err := st.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(ctx, st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
+
+	storeChainWithPendingChild(t, ctx, bcStore, tSettings, st.RootHash())
+
+	tipHeader, tipBefore, err := bcStore.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+
+	run := func(subtree blob.Store) (*Stats, error) {
+		return Rewind(ctx, logger(), tSettings, Options{
+			TargetHeight: 2,
+			AssumeYes:    true,
+			Stores:       &Stores{Blockchain: bcStore, UTXO: utxoStore, Subtree: subtree},
+		})
+	}
+
+	if !migration.Stamps() {
+		// A proof file left by an earlier run at shadow: the tip's parent's is deleted, the tip's
+		// delete fails and the rewind goes on.
+		tipHash := tipHeader.Hash()
+		parentHash := tipHeader.HashPrevBlock
+		require.NoError(t, subtreeStore.Set(ctx, parentHash[:], fileformat.FileTypeLaneProof, []byte{0x01}))
+
+		failing := proofDelFailsStore{Store: subtreeStore, dels: new(int), only: tipHash}
+		stats, err := run(failing)
+		require.NoError(t, err, "with lanes off a failed proof file delete does not stop the rewind")
+		require.Equal(t, 2, stats.BlocksDeleted)
+		require.Equal(t, 2, *failing.dels, "each rewound block's proof file delete is tried")
+
+		exists, err := subtreeStore.Exists(ctx, parentHash[:], fileformat.FileTypeLaneProof)
+		require.NoError(t, err)
+		require.False(t, exists, "a proof file left from shadow is deleted with lanes off")
+
+		return
+	}
+
+	// A rerun while the delete still fails is refused the same way.
+	for range 2 {
+		_, err = run(proofDelFailsStore{Store: subtreeStore, dels: new(int)})
+		require.ErrorContains(t, err, "deleting the proof file")
+
+		_, tipAfter, err := bcStore.GetBestBlockHeader(ctx)
+		require.NoError(t, err)
+		require.Equal(t, tipBefore.Height, tipAfter.Height, "the block whose proof file stayed is not deleted")
+
+		exists, err := subtreeStore.Exists(ctx, st.RootHash()[:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+		require.True(t, exists, "the block's subtree file stays for the rerun to read")
+	}
+
+	stats, err := run(subtreeStore)
+	require.NoError(t, err)
+	require.Equal(t, 2, stats.BlocksDeleted, "the rerun deletes the blocks, with no proof file to find")
+}
+
+// proofDelFailsStore counts every delete of a proof file in dels, and fails it: every one, or with
+// only set, only that block's.
+type proofDelFailsStore struct {
+	blob.Store
+
+	dels *int
+	only *chainhash.Hash
+}
+
+func (s proofDelFailsStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeLaneProof {
+		*s.dels++
+
+		if s.only == nil || bytes.Equal(key, s.only[:]) {
+			return errors.NewStorageError("the subtree store is read-only")
+		}
+	}
+
+	return s.Store.Del(ctx, key, fileType, opts...)
+}
+
+// TestClearBlockIDReservations_StoreAndForceNotIdle covers the two edges of the
+// clear: a store that keeps no reservations is refused rather than skipped, and
+// with --force-not-idle the operator is warned that a running node's in-memory
+// reservations are out of the tool's reach.
+func TestClearBlockIDReservations_StoreAndForceNotIdle(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a store that cannot clear is refused", func(t *testing.T) {
+		bcStore, _, _, _ := newTestStores(t, ctx)
+		wrapped := &errOnGetStateStore{Store: bcStore}
+
+		e := &env{logger: logger(), blockchainStore: wrapped}
+
+		err := e.clearBlockIDReservations(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "cannot clear block id reservations")
+	})
+
+	t.Run("force-not-idle warns about the running node's memory", func(t *testing.T) {
+		bcStore, _, _, _ := newTestStores(t, ctx)
+
+		pending := chainhash.HashH([]byte("reserved while the node runs"))
+		_, err := bcStore.AssignBlockID(ctx, &pending)
+		require.NoError(t, err)
+
+		log := &capturingLogger{}
+		e := &env{logger: log, blockchainStore: bcStore, opts: Options{ForceNotIdle: true}}
+
+		require.NoError(t, e.clearBlockIDReservations(ctx))
+		require.Zero(t, countBlockIDReservations(t, ctx, bcStore))
+		require.Contains(t, log.warnText(), "--force-not-idle")
+		require.Contains(t, log.infoText(), "cleared 1 block id reservations")
+	})
+}
+
+// storeChainWithPendingChild stores four blocks on genesis and reserves an id for
+// a child of the tip that is never stored. Only the tip may name a subtree, and
+// that subtree has no blob unless the caller writes one; the others name none, so
+// phase 2 can delete them without subtree blobs.
+func storeChainWithPendingChild(t *testing.T, ctx context.Context, bcStore blockchain_store.Store, tSettings *settings.Settings, tipSubtree *chainhash.Hash) {
+	t.Helper()
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	prevHash := tSettings.ChainCfgParams.GenesisHash
+	var blocks []*model.Block
+	for i := 1; i <= 4; i++ {
+		coinbase := makeCoinbaseTx(t, byte(i), byte(i))
+		block := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      uint32(1700000000 + i),
+				Nonce:          uint32(i),
+				HashPrevBlock:  prevHash,
+				HashMerkleRoot: coinbase.TxIDChainHash(),
+				Bits:           *bits,
+			},
+			CoinbaseTx:       coinbase,
+			TransactionCount: 1,
+		}
+		if i == 4 && tipSubtree != nil {
+			block.Subtrees = []*chainhash.Hash{tipSubtree}
+		}
+		_, _, err = bcStore.StoreBlock(ctx, block, "peer", blockchainoptions.WithMinedSet(true))
+		require.NoError(t, err, "StoreBlock height %d", i)
+
+		blocks = append(blocks, block)
+		prevHash = block.Hash()
+	}
+
+	require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+	require.NoError(t, setBlockAssemblerState(ctx, bcStore, 4, blocks[3].Header))
+
+	// A child of the tip that was reserved but never stored.
+	pendingChild := chainhash.HashH([]byte("reserved before the rewind"))
+	_, err = bcStore.AssignBlockID(ctx, &pendingChild)
+	require.NoError(t, err)
+	require.Equal(t, 1, countBlockIDReservations(t, ctx, bcStore))
+}
+
+func countBlockIDReservations(t *testing.T, ctx context.Context, store blockchain_store.Store) int {
+	t.Helper()
+
+	var count int
+	require.NoError(t, store.GetDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM block_id_reservations`).Scan(&count))
+
+	return count
+}
+
+// inputsNotRecorded answers Get for one transaction without its inputs, as the aerospike store does
+// for a record trimmed or stored without its body below the checkpoint.
+type inputsNotRecorded struct {
+	utxo.Store
+	target chainhash.Hash
+}
+
+func (s inputsNotRecorded) Get(ctx context.Context, hash *chainhash.Hash, fields ...utxofields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, fields...)
+	if err == nil && data != nil && data.Tx != nil && *hash == s.target {
+		stripped := data.Tx.Clone()
+		stripped.Inputs = nil
+		data.Tx = stripped
+	}
+
+	return data, err
+}
+
+// Below the checkpoint, a transaction whose parents' spends cannot be undone, or a block whose
+// transactions cannot be listed, must stop the rewind before it writes anything, in a dry run too.
+func TestRewind_RefusesATransactionWithoutRecordedInputsBeforeAnyChange(t *testing.T) {
+	for _, tc := range []struct {
+		dryRun, subtreeMissing bool
+	}{{false, false}, {true, false}, {false, true}} {
+		t.Run(fmt.Sprintf("dryRun=%v subtreeMissing=%v", tc.dryRun, tc.subtreeMissing), func(t *testing.T) {
+			ctx := context.Background()
+			bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+			params := *tSettings.ChainCfgParams
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: 10, Hash: &chainhash.Hash{1}}}
+			tSettings.ChainCfgParams = &params
+
+			bits, err := model.NewNBitFromString("207fffff")
+			require.NoError(t, err)
+
+			kept := makeRegularTx(t, 0x31)
+			stripped := makeRegularTx(t, 0x32)
+
+			// The rewind deletes in reverse, so without the check it would delete kept and
+			// then stop at stripped.
+			adapter := blobStoreSet{store: subtreeStore}
+			root1 := makeSubtreeAndStore(t, ctx, adapter, nil)
+			root2 := makeSubtreeAndStore(t, ctx, adapter, []subtreeNode{
+				{hash: *stripped.TxIDChainHash(), fee: 1, size: uint64(stripped.Size())},
+				{hash: *kept.TxIDChainHash(), fee: 1, size: uint64(kept.Size())},
+			})
+
+			block1 := &model.Block{
+				Header:           &model.BlockHeader{Version: 1, Timestamp: 1700000001, Nonce: 1, HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: root1, Bits: *bits},
+				CoinbaseTx:       makeCoinbaseTx(t, 0x01, 0x41),
+				TransactionCount: 1,
+				Subtrees:         []*chainhash.Hash{root1},
+			}
+			block2 := &model.Block{
+				Header:           &model.BlockHeader{Version: 1, Timestamp: 1700000002, Nonce: 2, HashPrevBlock: block1.Hash(), HashMerkleRoot: root2, Bits: *bits},
+				CoinbaseTx:       makeCoinbaseTx(t, 0x02, 0x42),
+				TransactionCount: 3,
+				Subtrees:         []*chainhash.Hash{root2},
+			}
+
+			_, _, err = bcStore.StoreBlock(ctx, block1, "peer", blockchainoptions.WithMinedSet(true))
+			require.NoError(t, err)
+			block2ID, _, err := bcStore.StoreBlock(ctx, block2, "peer", blockchainoptions.WithMinedSet(true))
+			require.NoError(t, err)
+			require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+
+			for _, tx := range []*bt.Tx{kept, stripped} {
+				_, _, err = utxoStore.SpendAndCreate(ctx, tx, 0, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: uint32(block2ID), BlockHeight: 2, SubtreeIdx: 0})) //nolint:gosec // test block id
+				require.NoError(t, err)
+			}
+
+			if tc.subtreeMissing {
+				require.NoError(t, subtreeStore.Del(ctx, root2[:], fileformat.FileTypeSubtree))
+			}
+
+			preHeight := utxoStore.GetBlockHeight()
+
+			_, err = Rewind(ctx, logger(), tSettings, Options{
+				TargetHeight: 1,
+				DryRun:       tc.dryRun,
+				AssumeYes:    true,
+				Stores:       &Stores{Blockchain: bcStore, UTXO: inputsNotRecorded{Store: utxoStore, target: *stripped.TxIDChainHash()}, Subtree: subtreeStore},
+			})
+			require.ErrorContains(t, err, "nothing was changed")
+
+			if !tc.subtreeMissing {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.Contains(t, err.Error(), stripped.TxIDChainHash().String())
+			}
+
+			_, err = utxoStore.Get(ctx, kept.TxIDChainHash())
+			require.NoError(t, err, "the other transaction of the block must not be deleted")
+			require.Equal(t, preHeight, utxoStore.GetBlockHeight(), "the UTXO store's height must not move")
+
+			_, _, err = bcStore.GetBlock(ctx, block2.Hash())
+			require.NoError(t, err, "the block must not be deleted")
+		})
+	}
+}
+
+// A record without recorded inputs that the preflight check does not read, such as one seeded from a
+// UTXO snapshot, is still refused before its parents or its record are touched.
+func TestDeleteTxWithParents_RefusesATransactionWithoutRecordedInputs(t *testing.T) {
+	ctx := context.Background()
+	_, utxoStore, _, tSettings := newTestStores(t, ctx)
+
+	tx := makeRegularTx(t, 0x33)
+	_, _, err := utxoStore.SpendAndCreate(ctx, tx, 0, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}))
+	require.NoError(t, err)
+
+	e := &env{logger: logger(), settings: tSettings, utxoStore: inputsNotRecorded{Store: utxoStore, target: *tx.TxIDChainHash()}, stats: &Stats{}}
+	pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
+
+	_, err = e.deleteTxWithParents(ctx, tx.TxIDChainHash(), pf, newRemovalCollector())
+	require.ErrorIs(t, err, errors.ErrProcessing)
+
+	_, err = utxoStore.Get(ctx, tx.TxIDChainHash())
+	require.NoError(t, err, "the record must not be deleted")
 }

@@ -61,10 +61,8 @@ func newUnlockSyncManager(t *testing.T, validationClient *validator.MockValidato
 	}
 
 	sm.peerStates.Set(peer, &peerSyncState{
-		syncCandidate:   true,
-		requestQueue:    txmap.NewSyncedSlice[wire.InvVect](10),
-		requestedTxns:   expiringmap.New[chainhash.Hash, struct{}](time.Minute),
-		requestedBlocks: expiringmap.New[chainhash.Hash, blockRequestOrigin](time.Minute),
+		syncCandidate: true,
+		requestQueue:  txmap.NewSyncedSlice[wire.InvVect](10),
 	})
 
 	return sm, peer
@@ -203,22 +201,36 @@ func TestProcessOrphanTransactions_UnlockFailureIsAccepted(t *testing.T) {
 	require.Equal(t, *orphan.TxIDChainHash(), accepted[0].TxHash)
 }
 
-func TestPreValidateTransactions_UnlockFailureDoesNotFailBlock(t *testing.T) {
+// TestProcessOrphanTransactions_ConflictingOrphanIsDropped pins that an orphan the
+// validator rejects as conflicting leaves the orphan pool once its parent arrives,
+// instead of staying until it expires and being validated again for each parent.
+func TestProcessOrphanTransactions_ConflictingOrphanIsDropped(t *testing.T) {
+	tracing.SetupMockTracer()
 	initPrometheusMetrics()
 
-	cv := &countingValidator{failFirst: 5, failErr: unlockFailedErr()}
+	for name, rejection := range map[string]error{
+		"stored as conflicting":   errors.NewTxConflictingError("double spend"),
+		"rejected as conflicting": errors.NewTxRejectedConflictingError("double spend"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm, _ := newUnlockSyncManager(t, &validator.MockValidator{Errors: []error{rejection}})
 
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.Legacy.SpendBatcherSize = 1
-	tSettings.Legacy.SpendBatcherConcurrency = 1
+			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+			parent, orphan := txs[0], txs[1]
 
-	sm := &SyncManager{
-		settings:         tSettings,
-		logger:           ulogger.TestLogger{},
-		validationClient: cv,
+			parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
+			parents.Set(*parent.TxIDChainHash(), struct{}{})
+
+			sm.orphanTxs.Set(*orphan.TxIDChainHash(), &orphanTxAndParents{tx: orphan, parents: parents, addedAt: time.Now()})
+
+			var accepted []*TxHashAndFee
+
+			sm.processOrphanTransactions(t.Context(), parent.TxIDChainHash(), &accepted)
+
+			require.Empty(t, accepted)
+
+			_, stillOrphan := sm.orphanTxs.Get(*orphan.TxIDChainHash())
+			require.False(t, stillOrphan, "a conflicting orphan is dropped from the pool")
+		})
 	}
-
-	err := sm.PreValidateTransactions(context.Background(), makeTxMap(t, 5), chainhash.Hash{}, 100, 0, 0, false, false)
-	require.NoError(t, err, "accepted transactions whose unlock failed must not abort legacy block sync")
-	require.Equal(t, int64(5), cv.callCount.Load(), "every transaction is validated once and none is retried")
 }

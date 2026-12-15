@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/jarcoal/httpmock"
@@ -370,73 +372,9 @@ func TestCatchup_MultiIterationNoDuplicates(t *testing.T) {
 // TestCatchup_HeaderChainCacheWithMultiIteration tests that the header chain cache
 // correctly handles headers from multi-iteration catchup without duplicates
 func TestCatchup_HeaderChainCacheWithMultiIteration(t *testing.T) {
-	ctx := context.Background()
-	server, mockBlockchainClient, mockUTXOStore, cleanup := setupTestCatchupServer(t)
-	defer cleanup()
-
-	mockUTXOStore.On("GetBlockHeight").Return(uint32(0))
-
-	// Create 15,000 headers to span 2 iterations
 	numHeaders := 15_000
-	allHeaders := testhelpers.CreateTestHeaders(t, numHeaders)
+	server, _, result, _ := catchUpInTwoBatches(t, numHeaders, nil)
 
-	targetBlock := &model.Block{
-		Header: allHeaders[numHeaders-1],
-		Height: uint32(numHeaders - 1),
-	}
-
-	// Setup mocks
-	mockBlockchainClient.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).
-		Return(false, nil).Once()
-
-	bestBlockHeader := allHeaders[0]
-	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
-		Return(bestBlockHeader, &model.BlockHeaderMeta{Height: 0}, nil)
-
-	mockBlockchainClient.On("GetBlockLocator", mock.Anything, bestBlockHeader.Hash(), uint32(0)).
-		Return([]*chainhash.Hash{bestBlockHeader.Hash()}, nil)
-
-	mockBlockchainClient.On("GetBlockExists", mock.Anything, mock.Anything).
-		Return(false, nil).Maybe()
-
-	mockBlockchainClient.On("GetBlockHeader", mock.Anything, allHeaders[0].Hash()).
-		Return(allHeaders[0], &model.BlockHeaderMeta{Height: 0}, nil).Maybe()
-
-	mockBlockchainClient.On("GetBlockHeader", mock.Anything, mock.Anything).
-		Return(nil, nil, errors.NewNotFoundError("block not found")).Maybe()
-
-	httpmock.ActivateNonDefault(util.HTTPClient())
-	defer httpmock.DeactivateAndReset()
-
-	iterationCount := 0
-	httpmock.RegisterResponder(
-		"GET",
-		`=~^http://test-peer/headers_from_common_ancestor/.*`,
-		func(req *http.Request) (*http.Response, error) {
-			iterationCount++
-
-			var responseHeaders []byte
-			switch iterationCount {
-			case 1:
-				// Iteration 1: headers 0-9999
-				for i := 0; i < 10_000; i++ {
-					responseHeaders = append(responseHeaders, allHeaders[i].Bytes()...)
-				}
-			case 2:
-				// Iteration 2: headers 9999-14999 (includes duplicate at start)
-				for i := 9_999; i < numHeaders; i++ {
-					responseHeaders = append(responseHeaders, allHeaders[i].Bytes()...)
-				}
-			}
-
-			return httpmock.NewBytesResponse(200, responseHeaders), nil
-		},
-	)
-
-	// Execute catchup
-	result, _, err := server.catchupGetBlockHeaders(ctx, targetBlock, "peer-test-001", "http://test-peer")
-
-	require.NoError(t, err)
 	require.NotNil(t, result)
 
 	// Verify chain can be validated by building cache
@@ -444,19 +382,82 @@ func TestCatchup_HeaderChainCacheWithMultiIteration(t *testing.T) {
 	cache := server.headerChainCache
 	cache.Clear()
 
-	err = cache.BuildFromHeaders(result.Headers, 10)
-	assert.NoError(t, err, "Header chain cache should build successfully without chain breaks")
+	err := cache.BuildFromHeaders(result.Headers, 10)
+	require.NoError(t, err, "Header chain cache should build successfully without chain breaks")
 
 	// Verify cache stats
 	totalHeaders, validationSets := cache.GetCacheStats()
-	assert.Equal(t, numHeaders, totalHeaders, "Cache should contain all headers")
-	assert.Equal(t, numHeaders, validationSets, "Cache should have validation sets for all headers")
+	require.Equal(t, numHeaders, totalHeaders, "Cache should contain all headers")
+	require.Equal(t, numHeaders, validationSets, "Cache should have validation sets for all headers")
 
 	// Verify we can retrieve validation headers for a block at the boundary
 	if len(result.Headers) > 10_000 {
 		blockAt10k := result.Headers[10_000]
 		validationHeaders, found := cache.GetValidationHeaders(blockAt10k.Hash())
-		assert.True(t, found, "Should find validation headers for block at position 10000")
-		assert.NotNil(t, validationHeaders, "Validation headers should not be nil")
+		require.True(t, found, "Should find validation headers for block at position 10000")
+		require.NotNil(t, validationHeaders, "Validation headers should not be nil")
 	}
+}
+
+// A window that ends at a checkpoint keeps ending there when the fetch takes a second batch: only
+// the first batch's start is compared with our locator, and later batches start at the last held header.
+func TestCatchup_MultiIterationWindowEndsAtTheCheckpoint(t *testing.T) {
+	_, allHeaders, result, batches := catchUpInTwoBatches(t, 10_006, func(server *Server, headers []*model.BlockHeader) {
+		server.settings.ChainCfgParams = &chaincfg.Params{Checkpoints: []chaincfg.Checkpoint{{Height: 10_000, Hash: headers[10_000].Hash()}}}
+	})
+
+	require.Equal(t, 2, batches)
+	require.Len(t, result.Headers, 10_001, "blocks 0 to checkpoint 10,000")
+	require.Equal(t, allHeaders[10_000].Hash(), result.Headers[len(result.Headers)-1].Hash())
+	require.Equal(t, "Reached the next checkpoint (10001 headers)", result.StopReason)
+}
+
+// catchUpInTwoBatches catches up from block 0 to the last of numHeaders test headers, from a peer
+// that serves blocks 0 to 9,999 and then 9,999 to the end. prepare, when set, adjusts the server first.
+func catchUpInTwoBatches(t *testing.T, numHeaders int, prepare func(*Server, []*model.BlockHeader)) (*Server, []*model.BlockHeader, *catchup.Result, int) {
+	server, mockBlockchainClient, mockUTXOStore, cleanup := setupTestCatchupServer(t)
+	t.Cleanup(cleanup)
+	t.Cleanup(func() {
+		mockBlockchainClient.AssertExpectations(t)
+		mockUTXOStore.AssertExpectations(t)
+	})
+
+	allHeaders := testhelpers.CreateTestHeaders(t, numHeaders)
+	if prepare != nil {
+		prepare(server, allHeaders)
+	}
+
+	mockUTXOStore.On("GetBlockHeight").Return(uint32(0))
+
+	targetBlock := &model.Block{Header: allHeaders[numHeaders-1], Height: uint32(numHeaders - 1)}
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).Return(false, nil).Once()
+	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Return(allHeaders[0], &model.BlockHeaderMeta{Height: 0}, nil)
+	mockBlockchainClient.On("GetBlockLocator", mock.Anything, allHeaders[0].Hash(), uint32(0)).Return([]*chainhash.Hash{allHeaders[0].Hash()}, nil)
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	t.Cleanup(httpmock.DeactivateAndReset)
+
+	batches := 0
+	httpmock.RegisterResponder("GET", `=~^http://test-peer/headers_from_common_ancestor/.*`,
+		func(req *http.Request) (*http.Response, error) {
+			batches++
+
+			from, to := 0, 10_000
+			if batches > 1 {
+				from, to = 9_999, numHeaders
+			}
+
+			var responseHeaders []byte
+			for i := from; i < to; i++ {
+				responseHeaders = append(responseHeaders, allHeaders[i].Bytes()...)
+			}
+
+			return httpmock.NewBytesResponse(200, responseHeaders), nil
+		},
+	)
+
+	result, _, err := server.catchupGetBlockHeaders(context.Background(), targetBlock, "peer-test-001", "http://test-peer")
+	require.NoError(t, err)
+
+	return server, allHeaders, result, batches
 }

@@ -44,6 +44,29 @@ const (
 	Locked FieldName = "locked"
 	// Creating indicates the transaction is in the process of being created (multi-record 2-phase commit)
 	Creating FieldName = "creating"
+	// RollingBack marks a creating record whose create-first transition is being undone; nothing may finalize it
+	RollingBack FieldName = "rollingBack"
+	// Attempt is the random token of one create-first attempt; it is written with Creating on the master and
+	// every pagination child, and every write that ends the attempt is filtered on it
+	Attempt FieldName = "attempt"
+	// Hold marks the master of a rolled-back create-first attempt that is kept as a placeholder for its txid
+	Hold FieldName = "hold"
+	// HoldUntil is the unix time in seconds until which a hold refuses a new create of its txid
+	HoldUntil FieldName = "holdUntil"
+	// Busy marks a hold whose holder is reversing the spends of its inputs
+	Busy FieldName = "busy"
+	// Spenders maps the lease of each actor that may still be spending the inputs of a creating record
+	// to the unix time in seconds by which its spend must end
+	Spenders FieldName = "spenders"
+	// Reversed marks a rolling back record whose spends have all been reversed, so the rollback needs
+	// no transaction data to finish
+	Reversed FieldName = "reversed"
+	// Finalizing marks a creating master whose finalize has begun to clear its pagination children: every
+	// input of the attempt is spent, and no rollback may claim the record from then on
+	Finalizing FieldName = "finalizing"
+	// MarkOwed marks a creating master whose transaction is in a block of the longest chain: the mark that
+	// clears unminedSince was asked for it and waits until the record is complete. No rollback may claim it
+	MarkOwed FieldName = "markOwed"
 	// UtxoSpendableIn indicates the number of blocks after which the UTXO becomes spendable
 	UtxoSpendableIn FieldName = "utxoSpendableIn"
 	// SpendingHeight is the block height at which the UTXO was spent
@@ -70,6 +93,9 @@ const (
 	Reassignments FieldName = "reassignments"
 	// DeleteAtHeight specifies the block height at which the record should be deleted
 	DeleteAtHeight FieldName = "deleteAtHeight"
+	// DAHVersion counts the writes of DeleteAtHeight on a master record. Every writer bumps it with the write,
+	// so a child page write that carries an older version can be refused.
+	DAHVersion FieldName = "dahVer"
 	// CreatedAt is the timestamp when the unmined transaction was first added to the store
 	CreatedAt FieldName = "createdAt"
 	// UnminedSince is the block height when an unmined transaction was first stored.
@@ -83,6 +109,46 @@ const (
 	PreserveUntil FieldName = "preserveUntil"
 	// DeletedChildren map of child records that have been deleted
 	DeletedChildren FieldName = "deletedChildren"
+	// SpendHeights holds the block height of each output's spend, 4 little-endian bytes per output
+	// in output order; zero means none was recorded
+	SpendHeights FieldName = "spendHeights"
+	// LanePosition is the record's lane position (util/lane): written once at
+	// create, never updated. Absent on a record created with none (the lane
+	// migration off, before it existed, or a tool that opens its own store), and
+	// on utxoset unreadable once the row carrying it has aged out; see
+	// meta.Data.LanePosition. At shadow the daemon refuses unsupported stores.
+	// On Aerospike a page record gets the master's position in the write that
+	// clears its creating bin, from the create that wrote the master, so a spend
+	// on it can answer it. A page holds none when it was written before pages
+	// carried it, or when a retried create that found the master already stored,
+	// or the mined step, cleared its creating bin.
+	// Not part of utxo.MetaFields: a caller names it.
+	LanePosition FieldName = "lanePos"
+	// SpendingLanePositions is the slot lane-position bin: a byte string on the
+	// master or page record that holds the outputs, eight little-endian bytes
+	// per output in output order, beside the utxos bin, zero for an output with
+	// no position. A fresh Lua or native spend that carries the spender's lane
+	// position writes it in the same record write as the slot's spending data,
+	// growing the bin to cover that output; the expression operate writes no bin.
+	// The slot's binary spending-data layout is unchanged.
+	// It has the spendHeights bin's shape. See stores/utxo/aerospike/lane_bins.go.
+	SpendingLanePositions FieldName = "spendLanePos"
+	// ParentLanePositions is the child's copy of its parents' lane positions: a
+	// list on the master record, one signed 64-bit lane position per distinct
+	// parent in TxInpoints parent order. A create with lane positions on writes
+	// it when the list it is given is not empty, every entry is a valid position
+	// and it holds at most maxParentLanePositions (about 116,500); a longer list
+	// is left off and its parents count as not carried. The store does not check
+	// the list's length against the parent count: the caller builds one position
+	// per distinct parent.
+	ParentLanePositions FieldName = "parentLanePos"
+	// SlotMovesOwed is the slot moves a transaction's record still owes its parents: a list on
+	// the master record of the input indexes whose parent slot named the transaction at another
+	// validator's lane position when its create was written (utxo.AdoptedLanePosition). Only a
+	// create that adopted or found such a slot writes it, in the same write as the record, so a
+	// record without a race has no such bin. Whoever moves a listed slot to the record's own
+	// position removes its index, and the bin goes with the last one (utxo.SlotLaneRewriter).
+	SlotMovesOwed FieldName = "slotMovesOwed"
 )
 
 // String returns the string representation of the FieldName.

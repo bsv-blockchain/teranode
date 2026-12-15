@@ -19,7 +19,7 @@ The catchup lifecycle is orchestrated by the server in `services/blockvalidation
 
 3. **Find common ancestor**
    - Computes the best common ancestor between local and remote chains using the header list and locator.
-   - Implemented by `services/blockvalidation/catchup/common_ancestor.go` and `common_ancestor_finder.go`.
+   - Implemented by `findCommonAncestor` in `services/blockvalidation/catchup.go`; the chain-connection check is `ValidateChainConnection` in `services/blockvalidation/catchup/header_validation.go`.
    - Also determines fork depth.
 
 4. **Validate fork depth**
@@ -59,7 +59,7 @@ The catchup lifecycle is orchestrated by the server in `services/blockvalidation
   - Step sequencing, exclusive lock, FSM transitions, metrics, logging.
 - **Header fetcher**: `services/blockvalidation/catchup_get_block_headers.go`
   - Locator-based header retrieval, per-iteration peer checks, and result aggregation.
-- **Common ancestor**: `services/blockvalidation/catchup/common_ancestor.go`, `common_ancestor_finder.go`
+- **Common ancestor**: `findCommonAncestor` in `services/blockvalidation/catchup.go`, with `ValidateChainConnection` in `services/blockvalidation/catchup/header_validation.go`
   - Common ancestor resolution and chain connection checks.
 - **Header cache**: `services/blockvalidation/catchup/header_chain_cache.go`
   - Builds an in-memory cache to accelerate subsequent validation.
@@ -136,13 +136,13 @@ The `headers_from_common_ancestor` endpoint is central to the catchup process. U
 
 1. **Request Format**: The endpoint receives a block locator (list of block hashes) and returns headers starting from the common ancestor.
 
-2. **Response Format**: 
+2. **Response Format**:
    - The response MUST include the common ancestor as the first header
    - Followed by headers AFTER the common ancestor in oldest-to-newest order
    - This allows the receiver to verify the chain connection
 
 3. **Common Ancestor Finding**:
-   - The `FindCommonAncestor` function expects to find a match between the locator hashes and the returned headers
+   - `findCommonAncestor` in `catchup.go` expects to find a match between the locator hashes and the returned headers
    - The common ancestor MUST be present in the returned headers for the algorithm to work
    - After finding the common ancestor, headers are filtered to remove those already in the local chain
 
@@ -160,7 +160,7 @@ When writing tests for catchup functionality, the following principles must be f
 2. **Mock Setup Order**:
    - Set up `GetBlockExists` mocks BEFORE the HTTP handlers are called
    - Mocks added inside HTTP handlers may not be registered in time
-   - Use `.Maybe()` for mocks that might be called multiple times
+   - Don't mark an expectation a test relies on `.Maybe()`: it makes the call optional. A plain `.Return(...)` allows repeated calls but does not check that any call occurred. Run `AssertExpectations(t)` after the handler (directly or through `t.Cleanup`) so a missing required call fails the test
 
 3. **Header Response Structure**:
    - Always include the common ancestor as the first header in the response

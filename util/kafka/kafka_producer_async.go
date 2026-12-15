@@ -19,6 +19,7 @@ import (
 
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -48,6 +49,16 @@ type KafkaAsyncProducerI interface {
 	// down. Use for best-effort topics where blocking the caller's hot path on Kafka
 	// back-pressure is worse than losing a message.
 	TryPublish(msg *Message) bool
+}
+
+// TopicPartitionCounter is an optional capability of an async producer: it can
+// ask the broker how many partitions its topic actually has. Services that
+// partition by a configured count - the validator's v2 txmeta routing, for
+// one - reconcile their number against reality through this at start-up.
+// Optional so test doubles and in-memory implementations need not carry it;
+// callers must degrade to "cannot verify", never to "assumed agree".
+type TopicPartitionCounter interface {
+	TopicPartitionCount(ctx context.Context) (int32, error)
 }
 
 // defaultOuterBatcherLinger is the default time the outer async batcher
@@ -242,7 +253,7 @@ func NewKafkaAsyncProducerFromURL(ctx context.Context, logger ulogger.Logger, ur
 	}
 
 	producer, err := retry.Retry(ctx, logger, func() (*KafkaAsyncProducer, error) {
-		return NewKafkaAsyncProducer(logger, producerConfig)
+		return newKafkaAsyncProducer(ctx, logger, producerConfig)
 	}, retry.WithMessage(fmt.Sprintf("[P2P] error starting kafka async producer for topic %s", producerConfig.Topic)))
 	if err != nil {
 		logger.Fatalf("[P2P] failed to start kafka async producer for topic %s: %v", producerConfig.Topic, err)
@@ -277,7 +288,13 @@ func clampBatchMaxBytes(flushBytes int) int32 {
 
 // NewKafkaAsyncProducer creates a new async producer with the given configuration using franz-go.
 func NewKafkaAsyncProducer(logger ulogger.Logger, cfg KafkaProducerConfig) (*KafkaAsyncProducer, error) {
-	logger.Debugf("Starting async kafka producer for %v", cfg.URL)
+	return newKafkaAsyncProducer(context.Background(), logger, cfg)
+}
+
+// newKafkaAsyncProducer is NewKafkaAsyncProducer with ctx bounding topic creation,
+// so a cancelled caller is not held for franz-go's request retry timeout.
+func newKafkaAsyncProducer(ctx context.Context, logger ulogger.Logger, cfg KafkaProducerConfig) (*KafkaAsyncProducer, error) {
+	logger.Debugf("Starting async kafka producer for %s", urlutil.Redact(cfg.URL))
 
 	producer := &KafkaAsyncProducer{
 		Config: cfg,
@@ -356,8 +373,8 @@ func NewKafkaAsyncProducer(logger ulogger.Logger, cfg KafkaProducerConfig) (*Kaf
 		return nil, errors.NewServiceError("Failed to create Kafka async producer for %s", cfg.Topic, err)
 	}
 
-	// Create topic if it doesn't exist (uses Background; constructor is not cancelable)
-	if err := createTopicWithFranz(context.Background(), client, cfg); err != nil {
+	// Create topic if it doesn't exist
+	if err := createTopicWithFranz(ctx, client, cfg); err != nil {
 		client.Close()
 		return nil, err
 	}
@@ -659,10 +676,10 @@ func (c *KafkaAsyncProducer) Start(ctx context.Context, ch chan *Message) {
 
 		select {
 		case <-signals:
-			c.Config.Logger.Infof("[kafka] Received signal, shutting down producer %v ...", c.Config.URL)
+			c.Config.Logger.Infof("[kafka] Received signal, shutting down producer %s ...", urlutil.Redact(c.Config.URL))
 			cancel()
 		case <-internalCtx.Done():
-			c.Config.Logger.Infof("[kafka] Context done, shutting down producer %v ...", c.Config.URL)
+			c.Config.Logger.Infof("[kafka] Context done, shutting down producer %s ...", urlutil.Redact(c.Config.URL))
 		}
 
 		_ = c.Stop()
@@ -728,10 +745,10 @@ func (c *KafkaAsyncProducer) startInMemory(ctx context.Context, ch chan *Message
 
 		select {
 		case <-signals:
-			c.Config.Logger.Infof("[kafka] Received signal, shutting down producer %v ...", c.Config.URL)
+			c.Config.Logger.Infof("[kafka] Received signal, shutting down producer %s ...", urlutil.Redact(c.Config.URL))
 			cancel()
 		case <-internalCtx.Done():
-			c.Config.Logger.Infof("[kafka] Context done, shutting down producer %v ...", c.Config.URL)
+			c.Config.Logger.Infof("[kafka] Context done, shutting down producer %s ...", urlutil.Redact(c.Config.URL))
 		}
 
 		_ = c.Stop()
@@ -842,6 +859,38 @@ func (c *KafkaAsyncProducer) TryPublish(msg *Message) bool {
 	}
 
 	return util.TrySend(c.publishChannel, msg)
+}
+
+// TopicPartitionCount asks the broker, via topic metadata, how many partitions
+// the producer's configured topic actually has. Satisfies TopicPartitionCounter.
+// This is a start-up reconciliation aid, not a hot path: it performs one
+// metadata request and returns any broker error rather than guessing.
+func (c *KafkaAsyncProducer) TopicPartitionCount(ctx context.Context) (int32, error) {
+	if c.client == nil {
+		return 0, errors.NewServiceError("kafka producer has no live client")
+	}
+
+	admin := kadm.NewClient(c.client)
+
+	meta, err := admin.Metadata(ctx, c.Config.Topic)
+	if err != nil {
+		return 0, errors.NewServiceError("topic metadata request failed for %s: %v", c.Config.Topic, err)
+	}
+
+	detail, ok := meta.Topics[c.Config.Topic]
+	if !ok {
+		return 0, errors.NewServiceError("topic %s not present in broker metadata", c.Config.Topic)
+	}
+
+	return partitionCountFromTopicDetail(detail)
+}
+
+func partitionCountFromTopicDetail(detail kadm.TopicDetail) (int32, error) {
+	if detail.Err != nil {
+		return 0, detail.Err
+	}
+
+	return int32(len(detail.Partitions)), nil
 }
 
 // createTopicWithFranz creates a new Kafka topic with the specified configuration.

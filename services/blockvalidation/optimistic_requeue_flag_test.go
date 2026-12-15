@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"math"
 	"net/url"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func TestOptimisticAdded_CaughtUpFloaterInvalidateFailure_RequeuesWithOnChainFla
 
 	// LocalClient hardwires FSM=RUNNING (isCaughtUp true); failing InvalidateBlock forces the caught-up
 	// floater rollback to fall through to the requeue.
-	client := &invalidateFailsFirstNClient{ClientI: localClient, failFirst: 999}
+	client, faults := invalidateFailsFirstN(localClient, math.MaxInt)
 
 	subtreeValidationClient := &subtreevalidation.MockSubtreeValidation{}
 	subtreeValidationClient.Mock.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -130,7 +131,7 @@ func TestOptimisticAdded_CaughtUpFloaterInvalidateFailure_RequeuesWithOnChainFla
 		t.Fatal("the optimistically-added floater was not re-queued after markBlockAsInvalid failed")
 	}
 
-	require.Equal(t, 1, client.attempts(), "the caught-up floater route must have attempted the invalidate once")
+	require.Equal(t, 1, faults.Count("InvalidateBlock"), "the caught-up floater route must have attempted the invalidate once")
 }
 
 // TestOptimisticAdded_CatchupFloater_RequeuesWithOnChainFlag pins the transient else route: with the
@@ -182,7 +183,7 @@ func TestOptimisticAdded_CatchupFloater_RequeuesWithOnChainFlag(t *testing.T) {
 }
 
 // TestOptimisticAdded_InvalidBodyInvalidateFailure_RequeuesWithOnChainFlag pins the ErrBlockInvalid
-// route: block.Valid condemns a merkle-bound bad-coinbase-length body as invalid, the handler calls
+// route: block.Valid condemns a merkle-bound body whose coinbase overpays as invalid, the handler calls
 // markBlockAsInvalid, and when that InvalidateBlock fails the on-chain unvalidated body must be
 // re-queued with the flag rather than left silently accepted.
 func TestOptimisticAdded_InvalidBodyInvalidateFailure_RequeuesWithOnChainFlag(t *testing.T) {
@@ -200,15 +201,18 @@ func TestOptimisticAdded_InvalidBodyInvalidateFailure_RequeuesWithOnChainFlag(t 
 	localClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
 	require.NoError(t, err)
 
-	client := &invalidateFailsFirstNClient{ClientI: localClient, failFirst: 999}
+	client, faults := invalidateFailsFirstN(localClient, math.MaxInt)
 
 	subtreeValidationClient := &subtreevalidation.MockSubtreeValidation{}
 	subtreeValidationClient.Mock.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	// A merkle-bound body whose coinbase scriptSig (1 byte) is below the consensus floor: block.Valid
-	// step 4b condemns it ErrBlockInvalid once the body is bound. CheckBlockSubtrees is mocked to pass,
-	// so the invalid verdict comes only from block.Valid.
-	coinbaseTx := shortScriptSigCoinbaseForService(t)
+	// A merkle-bound body whose coinbase pays twice the subsidy. The reward check is not part of the
+	// integrity floor, so the block is added early, and block.Valid condemns it ErrBlockInvalid in
+	// the background. CheckBlockSubtrees is mocked to pass, so the invalid verdict comes only from
+	// block.Valid. The coinbase encodes height 1, the height StoreBlock derives from the genesis
+	// parent, so the store's own coinbase-height guard accepts the early add.
+	coinbaseTx := coinbaseAtHeight(t, 1)
+	coinbaseTx.Outputs[0].Satoshis = 2 * 50 * 100000000
 
 	subtree, err := subtreepkg.NewTreeByLeafCount(2)
 	require.NoError(t, err)
@@ -225,7 +229,7 @@ func TestOptimisticAdded_InvalidBodyInvalidateFailure_RequeuesWithOnChainFlag(t 
 
 	hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, merkleRoot)
 	block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{subtree.RootHash()},
-		uint64(subtree.Length()), uint64(coinbaseTx.Size()), 100, 0) //nolint:gosec
+		uint64(subtree.Length()), uint64(coinbaseTx.Size()), 1, 0) //nolint:gosec
 	require.NoError(t, err)
 
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
@@ -245,5 +249,5 @@ func TestOptimisticAdded_InvalidBodyInvalidateFailure_RequeuesWithOnChainFlag(t 
 		t.Fatal("the optimistically-added invalid body was not re-queued after markBlockAsInvalid failed")
 	}
 
-	require.Equal(t, 1, client.attempts(), "the ErrBlockInvalid route must have attempted the invalidate once")
+	require.Equal(t, 1, faults.Count("InvalidateBlock"), "the ErrBlockInvalid route must have attempted the invalidate once")
 }
