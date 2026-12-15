@@ -318,10 +318,9 @@ func TestNew_HeavyRateLimiterUsesDistinctMetricLabelForCatchupRoutes(t *testing.
 		"the non-catchup heavy-route rejection must be counted under heavy")
 }
 
-// TestNew_TrustedProxyCIDRsReplaceEchoDefaults — an allowlist means that list
-// plus loopback, not echo's additive private-network defaults, or any RFC1918
-// client can forge X-Forwarded-For. Asset follows http_trustedProxies unless
-// asset_trustedProxyCIDRs is set, which wins for this server only.
+// TestNew_TrustedProxyCIDRsReplaceEchoDefaults — an allowlist is that list plus
+// loopback, not echo's private-network defaults (any RFC1918 client could forge
+// X-Forwarded-For); asset_trustedProxyCIDRs overrides http_trustedProxies.
 func TestNew_TrustedProxyCIDRsReplaceEchoDefaults(t *testing.T) {
 	tests := []struct {
 		name           string

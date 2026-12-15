@@ -12,11 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestConfigure pins the trust rule each http_trustedProxies value gives:
-// which peers may report the client IP in X-Forwarded-For and the scheme in
-// X-Forwarded-Proto. Ban lists and rate limits key on that IP. Past
-// maxXFFBytes only the rightmost entries are read, which must not change the
-// client a trusted proxy reported.
+// TestConfigure pins which peers may report the client IP (X-Forwarded-For)
+// and scheme (X-Forwarded-Proto) per http_trustedProxies value. Past
+// maxXFFBytes, reading only the rightmost entries keeps the proxy's client.
 func TestConfigure(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -87,13 +85,14 @@ func TestConfigureRejectsInvalidValues(t *testing.T) {
 }
 
 // TestConfigureOversizedXFFIsBounded: echo splits the whole X-Forwarded-For
-// before the ban list or rate limiter can reject a request, so a ~1 MiB value,
-// one long line or many empty ones, must cost what a 512-byte value can (a
-// window of empty entries is the worst case, ~23 KiB), not a full split.
+// before the ban list or rate limiter runs, so a ~1 MiB value of any shape
+// must cost what 512 bytes can (worst case ~23 KiB), not a full split.
 func TestConfigureOversizedXFFIsBounded(t *testing.T) {
 	longLine := []string{strings.Repeat("192.0.2.50,", 1<<20/11) + "198.51.100.7"}
 	emptyLines := append(make([]string, 60000), "198.51.100.7")
 	longLastEntry := []string{strings.Repeat(",", 1<<20) + strings.Repeat("1", maxXFFBytes+1)}
+	// The first line and its separator total exactly maxXFFBytes.
+	capThenLongLine := append([]string{strings.Repeat(" ", maxXFFBytes-2) + "1"}, longLine...)
 
 	for name, value := range map[string]string{"default": "", "CIDRs": "10.0.0.0/8"} {
 		for shape, tc := range map[string]struct {
@@ -103,6 +102,7 @@ func TestConfigureOversizedXFFIsBounded(t *testing.T) {
 			"long line":       {longLine, "198.51.100.7"},
 			"empty lines":     {emptyLines, "198.51.100.7"},
 			"long last entry": {longLastEntry, "10.0.0.5"},
+			"cap then long":   {capThenLongLine, "198.51.100.7"},
 		} {
 			t.Run(name+"/"+shape, func(t *testing.T) {
 				e := echo.New()

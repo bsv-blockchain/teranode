@@ -99,8 +99,8 @@ func capXFF(extract echo.IPExtractor) echo.IPExtractor {
 
 		tail, ok := xffTail(xffs)
 		if !ok {
-			// No whole entry fits: the rightmost entry alone is over the cap,
-			// so it is not an IP, and echo returns the peer for that too.
+			// No whole entry fits: the rightmost entry alone is over the cap
+			// and is treated as not an IP, as echo treats an unparseable one.
 			return direct(req)
 		}
 
