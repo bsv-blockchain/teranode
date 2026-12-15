@@ -2897,6 +2897,13 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 
 			mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
 			require.Equal(t, []any{true, ""}, []any{mined, reason}, "a caller that waits gets the answer once the read lands")
+
+			// A read that lands between the first answer and the check of whether to wait is asked about again.
+			judgeTakenFirst = func(*lane.IndexSnapshot, *lane.ChainView, uint64) (bool, bool) { return false, false }
+			t.Cleanup(func() { judgeTakenFirst = JudgeTaken })
+
+			taken, judged = r.JudgeTakenWait(t.Context(), r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+			require.Equal(t, []bool{true, true}, []bool{taken, judged}, "the stale first answer is not returned")
 		})
 	}
 }
