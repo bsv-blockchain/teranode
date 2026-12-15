@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -28,6 +29,9 @@ import (
 //     absent (the transaction was mined and a reorg/reset moved its block off the longest
 //     chain) is it stamped, with utxo.BackdatedUnminedSince: current height minus
 //     unminedTxRetention, floored at 1.
+//
+// At utxostore_laneMigration lanes neither direction writes unmined_since or the delete height.
+// The create-first settle below still runs on a mark on, and a mark off still removes markOwed.
 //
 // Both rules protect the same invariant: a parent must not be pruned while an unmined child
 // still references it. The pruner's parent-preservation scan keys off unmined_since, while
@@ -132,8 +136,14 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 }
 
 // markTransactionsOnLongestChain is the mark itself, for records that need no settling.
+//
+// At utxostore_laneMigration lanes it writes neither unminedSince nor the delete height: the lane
+// rows say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane
+// rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
+// stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
 func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
-	if len(txHashes) == 0 {
+	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if len(txHashes) == 0 || (atLanes && onLongestChain) {
 		return nil
 	}
 
@@ -207,6 +217,10 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				aerospike.ExpWriteFlagEvalNoFail,
 			),
 			aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil)),
+		}
+
+		if atLanes {
+			exprOps = []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil))}
 		}
 	}
 

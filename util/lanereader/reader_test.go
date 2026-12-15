@@ -2865,6 +2865,9 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			require.Equal(t, "not_loaded", reason)
 
 			if tc.refuses {
+				taken, judged := r.JudgeTakenWait(t.Context(), r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+				require.Equal(t, []bool{false, false}, []bool{taken, judged}, "a caller that waits still cannot judge a row the store refuses")
+
 				mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
 				require.Equal(t, []any{false, "not_loaded"}, []any{mined, reason}, "a caller that waits still cannot judge a row the store refuses")
 
@@ -2884,10 +2887,135 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			require.Greater(t, p.over.Stats().Dropped, first)
 			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
 
+			taken, judged := JudgeTaken(r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+			require.Equal(t, []bool{false, false}, []bool{taken, judged}, "the spilled row is not read yet")
+
 			time.AfterFunc(10*time.Millisecond, func() { close(release) })
+
+			taken, judged = r.JudgeTakenWait(t.Context(), r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+			require.Equal(t, []bool{true, true}, []bool{taken, judged}, "a caller that waits is judged once the read lands")
 
 			mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
 			require.Equal(t, []any{true, ""}, []any{mined, reason}, "a caller that waits gets the answer once the read lands")
+
+			// A read that lands between the first answer and the check of whether to wait is asked about again.
+			judgeTakenFirst = func(*lane.IndexSnapshot, *lane.ChainView, uint64) (bool, bool) { return false, false }
+			t.Cleanup(func() { judgeTakenFirst = JudgeTaken })
+
+			taken, judged = r.JudgeTakenWait(t.Context(), r.Snapshot(), r.MainView(), lane.Pack(9, 41))
+			require.Equal(t, []bool{true, true}, []bool{taken, judged}, "the stale first answer is not returned")
+		})
+	}
+}
+
+// JudgeTaken answers only what the index can tell: a position below what it holds, a view whose
+// older blocks it does not hold or whose floors do not hold, or a negative lookup while a block of
+// the view has no rows, is not judged.
+func TestJudgeTaken(t *testing.T) {
+	const (
+		onMain = iota
+		pendingMain
+		disconnectedFork
+		forkWithoutRows
+		forkBesidePendingMain
+		idSet
+		belowAnchor
+		noView
+	)
+
+	view := func(t *testing.T, chain int) (*lane.IndexSnapshot, *lane.ChainView) {
+		t.Helper()
+
+		if chain == belowAnchor {
+			// Blocks 100 to 105 each take their own height in lane 1; 100 to 103 fold into the floors.
+			idx := lane.NewIndex(2)
+			for h := uint32(100); h <= 105; h++ {
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: benchBlockHash(h), Parent: benchBlockHash(h - 1), TxCount: 1}, takes(t, 1, uint64(h))))
+				require.NoError(t, idx.SetTip(benchBlockHash(h)))
+			}
+
+			snap := idx.Snapshot()
+			require.Equal(t, uint32(103), snap.AnchorHeight())
+
+			v, ok := snap.ViewFrom(benchBlockHash(101))
+			require.True(t, ok)
+
+			return snap, v
+		}
+
+		idx := lane.NewIndex(lane.DefaultSettleDepth)
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 100, Height: 100, Hash: benchBlockHash(100), Parent: benchBlockHash(99), TxCount: 1}, takes(t, 1, 5, 6)))
+
+		tip, from := benchBlockHash(100), benchBlockHash(100)
+
+		switch chain {
+		case pendingMain:
+			tip, from = benchBlockHash(101), benchBlockHash(101)
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 101, Height: 101, Hash: tip, Parent: benchBlockHash(100), TxCount: 5, RowsPending: true}, nil))
+		case disconnectedFork:
+			// A fork block whose parent the index never loaded.
+			from = benchBlockHash(300)
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 300, Height: 300, Hash: from, Parent: benchBlockHash(299), TxCount: 1}, takes(t, 1, 50)))
+		case forkWithoutRows:
+			from = benchBlockHash(201)
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 201, Height: 101, Hash: from, Parent: benchBlockHash(100), TxCount: 5, RowsPending: true}, nil))
+		case forkBesidePendingMain:
+			// The main tip's rows have not come, but the judged fork leaves the main chain below it.
+			tip, from = benchBlockHash(101), benchBlockHash(201)
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 101, Height: 101, Hash: tip, Parent: benchBlockHash(100), TxCount: 5, RowsPending: true}, nil))
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 201, Height: 101, Hash: from, Parent: benchBlockHash(100), TxCount: 1}, takes(t, 1, 7)))
+		}
+
+		require.NoError(t, idx.SetTip(tip))
+
+		snap := idx.Snapshot()
+		if chain == noView {
+			return snap, nil
+		}
+
+		if chain == idSet {
+			return snap, snap.ViewOfIDs(map[uint32]bool{100: true})
+		}
+
+		v, ok := snap.ViewFrom(from)
+		require.True(t, ok)
+
+		return snap, v
+	}
+
+	for _, tc := range []struct {
+		name          string
+		chain         int
+		none          bool
+		pos           uint64
+		taken, judged bool
+	}{
+		{"a row takes it", onMain, false, lane.Pack(1, 5), true, true},
+		{"no row takes it", onMain, false, lane.Pack(1, 9), false, true},
+		{"below what the index holds", onMain, false, lane.Pack(1, 3), false, false},
+		{"a main-chain block has no rows yet", pendingMain, false, lane.Pack(1, 9), false, false},
+		{"a fork the index holds only part of", disconnectedFork, false, lane.Pack(1, 9), false, false},
+		{"a fork block of the view has no rows yet", forkWithoutRows, false, lane.Pack(1, 9), false, false},
+		{"a main-chain block above the fork's join has no rows yet", forkBesidePendingMain, false, lane.Pack(1, 9), false, true},
+		{"a view given as a set of block IDs", idSet, false, lane.Pack(1, 9), false, false},
+		{"a view that ends below the anchor, where the floors do not hold", belowAnchor, false, lane.Pack(1, 101), false, false},
+		{"no view of the chain", noView, false, lane.Pack(1, 5), false, false},
+		{"an invalid position", onMain, false, 0, false, false},
+		{"no snapshot", onMain, true, lane.Pack(1, 5), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				snap *lane.IndexSnapshot
+				v    *lane.ChainView
+			)
+
+			if !tc.none {
+				snap, v = view(t, tc.chain)
+			}
+
+			taken, judged := JudgeTaken(snap, v, tc.pos)
+			require.Equal(t, tc.taken, taken)
+			require.Equal(t, tc.judged, judged)
 		})
 	}
 }

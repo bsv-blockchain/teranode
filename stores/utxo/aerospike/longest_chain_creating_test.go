@@ -1,6 +1,7 @@
 package aerospike_test
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -8,11 +9,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -266,7 +269,15 @@ func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing
 	unwinnable := func(t *testing.T, seed int) (*bt.Tx, *meta.Data) {
 		t.Helper()
 
-		parent := conflictingIndexParent(t, ctx, store, seed, 2)
+		// The parent carries a lane position, which a spend at lanes needs.
+		parent := bt.NewTx()
+		require.NoError(t, parent.From(fmt.Sprintf("%064x", seed), 0, "51", 2_000_000))
+		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(1, uint64(seed))))
+		require.NoError(t, err)
+
 		stuck := conflictingIndexTx(t, parent, []uint32{0}, 1)
 
 		md, err := store.Create(ctx, stuck, 900, utxo.WithCreating(true))
@@ -280,52 +291,66 @@ func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing
 		return stuck, md
 	}
 
-	t.Run("a record the mark cannot complete is stamped and closed to a rollback", func(t *testing.T) {
-		stuck, md := unwinnable(t, 8301)
-		hash := stuck.TxIDChainHash()
+	// At utxostore_laneMigration lanes the stamp is kept in step as at off: a reorg can bring a block
+	// whose records are still creating onto the main chain, or take one off it.
+	for _, tc := range []struct {
+		step settings.LaneMigration
+		seed int
+	}{{settings.LaneMigrationOff, 8301}, {settings.LaneMigrationLanes, 8321}} {
+		tSettings.UtxoStore.LaneMigration = tc.step
+		seed := tc.seed
 
-		err := store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
-		require.ErrorIs(t, err, errors.ErrSpent, "the record could not be completed")
+		t.Run(string(tc.step), func(t *testing.T) {
+			t.Run("a record the mark cannot complete is stamped and closed to a rollback", func(t *testing.T) {
+				stuck, md := unwinnable(t, seed)
+				hash := stuck.TxIDChainHash()
 
-		require.Equal(t, true, recordBins(t, client, store, hash, 0, fields.MarkOwed)[fields.MarkOwed.String()], "the record carries the stamp")
+				err := store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+				require.ErrorIs(t, err, errors.ErrSpent, "the record could not be completed")
 
-		got := &meta.Data{}
-		require.NoError(t, store.GetMeta(ctx, hash, got))
-		require.True(t, got.Creating)
-		require.True(t, got.MarkOwed, "a read of the record reports the stamp")
+				require.Equal(t, true, recordBins(t, client, store, hash, 0, fields.MarkOwed)[fields.MarkOwed.String()], "the record carries the stamp")
 
-		live, err := store.SpendLeasesLive(ctx, hash, md.Attempt)
-		require.NoError(t, err)
-		require.False(t, live, "no spend lease is there to refuse a rollback for another reason")
+				got := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, hash, got))
+				require.True(t, got.Creating)
+				require.True(t, got.MarkOwed, "a read of the record reports the stamp")
 
-		began, err := store.BeginCreateFirstRollback(ctx, hash, md.Attempt)
-		require.NoError(t, err)
-		require.False(t, began, "no rollback may claim the record of a transaction on the longest chain")
+				live, err := store.SpendLeasesLive(ctx, hash, md.Attempt)
+				require.NoError(t, err)
+				require.False(t, live, "no spend lease is there to refuse a rollback for another reason")
 
-		ended, err := utxo.RollBackCreatingEnded(ctx, logger, store, stuck, md.Attempt)
-		require.NoError(t, err)
-		require.False(t, ended)
+				began, err := store.BeginCreateFirstRollback(ctx, hash, md.Attempt)
+				require.NoError(t, err)
+				require.False(t, began, "no rollback may claim the record of a transaction on the longest chain")
 
-		require.NoError(t, store.GetMeta(ctx, hash, got))
-		require.True(t, got.Creating, "the record is still there for a roll-forward")
-		require.False(t, got.RollingBack)
-	})
+				ended, err := utxo.RollBackCreatingEnded(ctx, logger, store, stuck, md.Attempt)
+				require.NoError(t, err)
+				require.False(t, ended)
 
-	t.Run("a mark off the longest chain takes the stamp away, and the record can be rolled back again", func(t *testing.T) {
-		stuck, md := unwinnable(t, 8302)
-		hash := stuck.TxIDChainHash()
+				require.NoError(t, store.GetMeta(ctx, hash, got))
+				require.True(t, got.Creating, "the record is still there for a roll-forward")
+				require.False(t, got.RollingBack)
+			})
 
-		require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
-		require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "precondition: the record is stamped")
+			t.Run("a mark off the longest chain takes the stamp away, and the record can be rolled back again", func(t *testing.T) {
+				stuck, md := unwinnable(t, seed+1)
+				hash := stuck.TxIDChainHash()
 
-		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
+				require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+				require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "precondition: the record is stamped")
 
-		require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "the block left the longest chain, so the mark is no longer owed")
+				require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
 
-		ended, err := utxo.RollBackCreatingEnded(ctx, logger, store, stuck, md.Attempt)
-		require.NoError(t, err)
-		require.True(t, ended, "the attempt is an ordinary tentative one again")
-	})
+				require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "the block left the longest chain, so the mark is no longer owed")
+
+				ended, err := utxo.RollBackCreatingEnded(ctx, logger, store, stuck, md.Attempt)
+				require.NoError(t, err)
+				require.True(t, ended, "the attempt is an ordinary tentative one again")
+			})
+		})
+	}
+
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 
 	// A server that serves native sub-op 14 does not know the stamp, so its mark would leave it on
 	// the record after the block has left the longest chain, and no rollback could then claim the
