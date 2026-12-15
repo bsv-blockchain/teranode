@@ -483,7 +483,7 @@ local function reportLanePos(response, rec, spends)
     return response
 end
 
-function spend(rec, offset, utxoHash, spendingData, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention)
+function spend(rec, offset, utxoHash, spendingData, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention, lanesDAH)
     -- Create a single spend item for spendMulti
     local spend = map()
 
@@ -500,7 +500,7 @@ function spend(rec, offset, utxoHash, spendingData, ignoreConflicting, ignoreLoc
     list.append(spends, spend)
 
     -- Just return the result from spendMulti - it already has the correct structure
-    return spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention)
+    return spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention, lanesDAH)
 end
 
 --                           _ __  __       _ _   _
@@ -510,7 +510,7 @@ end
 -- |___/ .__/ \___|_| |_|\__,_|_|  |_|\__,_|_|\__|_|
 --     |_|
 --
-function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention)
+function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention, lanesDAH)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -735,7 +735,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         rec[BIN_SPEND_LANE_POS] = slotLanes
     end
 
-    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
+    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesDAH)
 
     aerospike:update(rec)
 
@@ -816,7 +816,9 @@ end
 --
 -- skipUtxoHash, when true, reverses an outpoint-only spend, which recorded no real utxo hash: the
 -- hash comparison is skipped and the entry keeps the hash it holds. The ownership check still runs.
-function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight, blockHeightRetention, skipUtxoHash, keepBelowHeight)
+--
+-- lanesDAH, true at utxostore_laneMigration lanes, follows keepBelowHeight: see setDeleteAtHeight.
+function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight, blockHeightRetention, skipUtxoHash, keepBelowHeight, lanesDAH)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -901,7 +903,7 @@ function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight
         end
     end
 
-    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
+    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesDAH)
 
     aerospike:update(rec)
 
@@ -1375,6 +1377,11 @@ end
 --   rec: table - The record to update
 --   currentBlockHeight: number - The current block height
 --   blockHeightRetention: number - The number of blocks to retain the record for
+--   lanesDAH: boolean - true at utxostore_laneMigration lanes, where the mined write is to stop: a
+--     fully spent master takes its delete height with no mined test, and the pruner's lane rule
+--     keeps it while it or a spender is unmined, off the main chain or shallow. teranode sends it
+--     only at lanes, so at off and shadow, and from a teranode that predates it, the rule is
+--     exactly as before.
 -- Returns:
 --   string - A signal indicating the action taken
 --   number - The number of extra records, when the signal concerns a paginated master
@@ -1386,7 +1393,7 @@ end
 -- \__ \  __/ |_| |_| |  __/ |  __/ ||  __// ___ \ |_|  _  |  __/ | (_| | | | | |_
 -- |___/\___|\__|____/ \___|_|\___|\__\___/_/   \_\__|_| |_|\___|_|\__, |_| |_|\__|
 --                                                                 |___/
-function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
+function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesDAH)
     if blockHeightRetention == 0 then
         return "", nil
     end
@@ -1395,7 +1402,7 @@ function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
        return "", nil
     end
 
-    -- Check if all the UTXOs are spent and set the deleteAtHeight, but only for transactions that have been in at least one block
+    -- Check if all the UTXOs are spent and set the deleteAtHeight, but outside lanes only for transactions that have been in at least one block
     local blockIDs = rec[BIN_BLOCK_IDS]
     local totalExtraRecs = rec[BIN_TOTAL_EXTRA_RECS]
     local spentExtraRecs = rec[BIN_SPENT_EXTRA_RECS] or 0  -- Default to 0 if nil
@@ -1473,12 +1480,14 @@ function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
     -- Cache blockIDs size check to avoid recalculation
     local hasBlockIDs = blockIDs and #blockIDs > 0
     local isOnLongestChain = (rec[BIN_UNMINED_SINCE] == nil)
+    -- At lanes the mined state is not relied on, so the mined test is left to the pruner's lane rule.
+    local mined = lanesDAH == true or (hasBlockIDs and isOnLongestChain)
 
-    -- This is a master record: only set deleteAtHeight if all UTXOs are spent and transaction is in at least one block
+    -- This is a master record: deleteAtHeight needs every UTXO spent and, except at lanes, a block on the longest chain
     local allSpent = (totalExtraRecs == spentExtraRecs) and (rec[BIN_SPENT_UTXOS] == rec[BIN_RECORD_UTXOS])
 
-    -- Set or update deleteAtHeight if all UTXOs are spent, transaction is in at least one block, AND on longest chain
-    if allSpent and hasBlockIDs and isOnLongestChain then
+    -- Set or update deleteAtHeight if all UTXOs are spent and the record counts as mined (see mined above)
+    if allSpent and mined then
         if not existingDeleteAtHeight or existingDeleteAtHeight < newDeleteHeight then
             assignDeleteAtHeight(rec, newDeleteHeight)
             if rec[BIN_EXTERNAL] then
@@ -1511,7 +1520,7 @@ end
 --|___/\___|\__|\____\___/|_| |_|_| |_|_|\___|\__|_|_| |_|\__, |
 --                                                        |___/
 --
-function setConflicting(rec, setValue, currentBlockHeight, blockHeightRetention)
+function setConflicting(rec, setValue, currentBlockHeight, blockHeightRetention, lanesDAH)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -1524,7 +1533,7 @@ function setConflicting(rec, setValue, currentBlockHeight, blockHeightRetention)
 
     rec[BIN_CONFLICTING] = setValue
 
-    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
+    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesDAH)
 
     aerospike:update(rec)
 
@@ -1688,7 +1697,7 @@ end
 -- | | | | | (__| | |  __/ | | | | |  __/ | | | |_ ___) | |_) |  __/ | | | |_| |___ >  <| |_| | | (_| |  _ <  __/ (__\__ \
 -- |_|_| |_|\___|_|  \___|_| |_| |_|\___|_| |_|\__|____/| .__/ \___|_| |_|\__|_____/_/\_\\__|_|  \__,_|_| \_\___|\___|___/
 --                                                     |_|
-function incrementSpentExtraRecs(rec, inc, currentBlockHeight, blockHeightRetention)
+function incrementSpentExtraRecs(rec, inc, currentBlockHeight, blockHeightRetention, lanesDAH)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -1729,7 +1738,7 @@ function incrementSpentExtraRecs(rec, inc, currentBlockHeight, blockHeightRetent
 
     rec[BIN_SPENT_EXTRA_RECS] = spentExtraRecs
 
-    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention)
+    local signal, childCount, conflicting = setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesDAH)
 
     aerospike:update(rec)
 

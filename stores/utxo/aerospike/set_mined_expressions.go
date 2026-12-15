@@ -573,7 +573,8 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //  2. If conflicting -> set DAH if there is none, otherwise no change
 //  3. If pagination record (totalExtraRecs not set) -> no change (Lua only signals here)
 //  4. If allSpent AND hasBlocks AND isOnLongestChain -> set DAH if none, raise it if lower;
-//     never lower an existing higher DAH
+//     never lower an existing higher DAH. With lanes (utxostore_laneMigration lanes, where the mined
+//     write is to stop) the test is allSpent alone, as Lua's lanesDAH makes it.
 //  5. Otherwise, clear an existing DAH
 //
 // The retention == 0 guard is the caller's: the ops are only added when retention > 0.
@@ -611,12 +612,12 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 // child keeps the old value until something else touches the master. The Lua path has the same
 // property. For setMined, the lock-clear write of a retry repairs a failed clear, or a failed raise of
 // a page that still has its lower DAH (see pageDAH).
-func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
-	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain)
+func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain, lanes bool) []*aerospike.Operation {
+	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain, lanes)
 }
 
-func (s *Store) buildDeleteAtHeightOpsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
-	setExp, clearExp := s.buildDeleteAtHeightExpressionsFor(newDAH, blockHeightRetention, onLongestChain)
+func (s *Store) buildDeleteAtHeightOpsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain, lanes bool) []*aerospike.Operation {
+	setExp, clearExp := s.buildDeleteAtHeightExpressionsFor(newDAH, blockHeightRetention, onLongestChain, lanes)
 	flags := aerospike.ExpWriteFlagAllowDelete | aerospike.ExpWriteFlagEvalNoFail
 
 	return []*aerospike.Operation{
@@ -646,7 +647,7 @@ func (s *Store) buildDAHVersionBumpExpression() *aerospike.Expression {
 // buildDeleteAtHeightExpressionsFor builds the set/raise expression and the clear expression from
 // the same branch conditions so the two can never disagree. The new DAH is given as an expression,
 // so it can be computed from the record.
-func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain bool) (*aerospike.Expression, *aerospike.Expression) {
+func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain, lanes bool) (*aerospike.Expression, *aerospike.Expression) {
 
 	// Helper expressions for readability
 	conflictingBin := aerospike.ExpBoolBin(fields.Conflicting.String())
@@ -722,6 +723,11 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 		hasBlocks,
 		isOnLongestChainExp,
 	)
+
+	// At lanes the mined state is not relied on; the pruner's lane rule keeps an unsettled record.
+	if lanes {
+		shouldSetDAHMaster = allSpent
+	}
 
 	// A lagging cached tip must not stamp a mined record below its retention window.
 	heightsBin := aerospike.ExpListBin(fields.BlockHeights.String())
@@ -853,7 +859,7 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 	// retention window elapsed.
 	blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if blockHeightRetention > 0 {
-		ops = append(ops, s.buildDeleteAtHeightOps(minedBlockInfo.BlockHeight, blockHeightRetention, minedBlockInfo.OnLongestChain)...)
+		ops = append(ops, s.buildDeleteAtHeightOps(minedBlockInfo.BlockHeight, blockHeightRetention, minedBlockInfo.OnLongestChain, false)...)
 	}
 
 	// Read final values after modifications (blockIDs and DAH), and whether the master still has
