@@ -29,8 +29,9 @@ type partitionSpec struct {
 	// many backends can grow the child at once: each relation has its own extension lock.
 	// The child is still one range partition of the parent, so DETACH and DROP of it take
 	// its sub-partitions with it in the same statement.
-	hashKey  string
-	hashWays int
+	hashKey     string
+	hashWays    int
+	minedWindow *uint32 // when set, skip creation below the durable mined floor
 }
 
 // partitionStateSQL reports whether the named table exists and, if so, whether it is an
@@ -84,10 +85,9 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 		done++
 	}
 
-	// A window above the current one cannot be below the dropped floor, which only rises past
-	// windows the stamp has finished, so the floor read the write path makes is not needed here.
+	// A rewind can put this height behind the durable mined floor.
 	if window := height/TxMinedPartitionBlocks + 1; s.aheadMined.Load() != window+1 {
-		if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
+		if err := s.ensureTxMinedWindowAhead(ctx, window); err != nil {
 			return done, err
 		}
 
@@ -145,8 +145,25 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// A drop of any mined partition can advance the floor past this one.
+	if spec.minedWindow != nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1, $2)`, int32(floorLockKey1), int32(floorLockKey2)); err != nil {
+			return errors.NewStorageError("[utxoset] lock tx_mined floor", err)
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(spec.child)); err != nil {
 		return errors.NewStorageError("[utxoset] lock partition attach of %s", spec.child, err)
+	}
+
+	if spec.minedWindow != nil {
+		var floor uint32
+		if err := tx.QueryRow(ctx, `SELECT floor FROM tx_mined_floor WHERE id = 0 FOR SHARE`).Scan(&floor); err != nil {
+			return errors.NewStorageError("[utxoset] read tx_mined floor", err)
+		}
+		if *spec.minedWindow < floor {
+			return nil
+		}
 	}
 
 	var (

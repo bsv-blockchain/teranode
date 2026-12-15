@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/prometheus/client_golang/prometheus"
@@ -49,6 +50,28 @@ func TestStandalonePartitionDropReportsOnlyRemoval(t *testing.T) {
 			require.False(t, removed)
 		})
 	}
+
+	const name = "tx_mined_w999999"
+	_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
+	require.NoError(t, err)
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(ctx) }()
+	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(floorLockKey1), int32(floorLockKey2))
+	require.NoError(t, err)
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err = s.dropStandalonePartition(bounded, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.Error(t, err)
+	require.NoError(t, bounded.Err(), "a busy creator must not hold up the other reclaim steps")
+	require.True(t, tableExists(t, s, ctx, name))
+	require.NoError(t, holder.Commit(ctx))
+	removed, err := s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.NoError(t, err)
+	require.True(t, removed)
+	removed, err = s.dropStandalonePartition(ctx, name, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.NoError(t, err)
+	require.False(t, removed)
 }
 
 // TestPrunerServiceContract covers what the pruner service must satisfy for the daemon to

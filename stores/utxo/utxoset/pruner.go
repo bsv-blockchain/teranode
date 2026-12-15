@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+const partitionAheadTimeout = 5 * time.Second
+
 // dropStandalonePartition reports whether this call removed the table. The optional
 // follow-up runs atomically with a successful drop, and still runs if a peer dropped
 // the table first.
@@ -27,20 +29,33 @@ func (s *Store) dropStandalonePartition(ctx context.Context, name, followUp stri
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Serialize the floor check in an ahead creator with this drop and floor update.
+	var locked bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1, $2)`, int32(floorLockKey1), int32(floorLockKey2)).Scan(&locked); err != nil {
+		return false, err
+	}
+	if !locked {
+		return false, errors.NewProcessingError("[utxoset] partition %s is being created; retry its drop next pass", name)
+	}
+	if _, err := tx.Exec(ctx, `SAVEPOINT partition_drop`); err != nil {
+		return false, err
+	}
+	removed := true
 	if _, err := tx.Exec(ctx, ddl); err != nil {
 		if ignoreUndefinedTable(err) != nil {
 			return false, err
 		}
-		_ = tx.Rollback(ctx)
-		_, err = s.pool.Exec(ctx, followUp)
-		return false, err
+		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT partition_drop`); err != nil {
+			return false, err
+		}
+		removed = false
 	}
 
 	if _, err := tx.Exec(ctx, followUp); err != nil {
 		return false, err
 	}
 
-	return true, tx.Commit(ctx)
+	return removed, tx.Commit(ctx)
 }
 
 func ignoreUndefinedTable(err error) error {
@@ -152,7 +167,9 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	// FIRST, because it is the one step with a deadline: the next range's partitions must exist
 	// before the first write reaches it, or that write creates them on the write path.
 	started := time.Now()
-	_, err := p.store.createPartitionsAhead(ctx, height)
+	aheadCtx, cancelAhead := context.WithTimeout(ctx, partitionAheadTimeout)
+	_, err := p.store.createPartitionsAhead(aheadCtx, height)
+	cancelAhead()
 	timed("ahead", started)
 
 	if err != nil {

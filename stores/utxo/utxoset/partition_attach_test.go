@@ -506,6 +506,32 @@ func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 
 	require.NoError(t, s.ensureSpendJournalPartition(ctx, (leaf+1)*SpendJournalPartitionBlocks), "the write path finds the leaf created ahead")
 	require.Equal(t, uint32(leaf+2), s.journalLeaf.Load())
+
+	// A restarted pruner can receive a height behind the durable mined floor.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined_floor SET floor = $1, stamp_complete_floor = $2, stamp_fence = $2 WHERE id = 0`, leaf+2, (leaf+2)*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	s.aheadMined.Store(0)
+	_, err = s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE tx_mined_w%d`, leaf+1))
+	require.NoError(t, err)
+	_, err = s.createPartitionsAhead(ctx, height)
+	require.NoError(t, err)
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("tx_mined_w%d", leaf+1)), "a retired partition must not be recreated")
+
+	// A concurrent drop can advance the floor while the creator waits for the floor lock.
+	child := fmt.Sprintf("tx_mined_w%d", leaf+2)
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(ctx) }()
+	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(floorLockKey1), int32(floorLockKey2))
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.ensureTxMinedWindowAhead(ctx, leaf+2) }()
+	require.Eventually(t, func() bool { return waitingOn(s, ctx, "advisory") }, 5*time.Second, 10*time.Millisecond)
+	_, err = holder.Exec(ctx, `UPDATE tx_mined_floor SET floor = $1, stamp_complete_floor = $2, stamp_fence = $2 WHERE id = 0`, leaf+3, (leaf+3)*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	require.NoError(t, holder.Commit(ctx))
+	require.NoError(t, awaitEnsure(t, done))
+	require.False(t, tableExists(t, s, ctx, child), "the floor must be read after acquiring the floor lock")
 }
 
 // A range-ahead step that fails must not cost the pass its reclaim: the drops still run, the
@@ -543,4 +569,26 @@ func TestPrunerReclaimsWhenTheRangeAheadFails(t *testing.T) {
 	_, err = svc.Prune(ctx, height+1, "test")
 	require.NoError(t, err)
 	require.True(t, s.partitionAttached(ctx, ahead), "the next pass retries the range it could not create")
+}
+
+func TestPrunerReclaimsWhenRangeAheadWaitsForLock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+	s, ctx := newTestStore(t)
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+	const leaf = 3000
+	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
+	old := uint32(leaf - 2)
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+	lock, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = lock.Rollback(ctx) }()
+	_, err = lock.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(fmt.Sprintf("spend_journal_%d", leaf+1)))
+	require.NoError(t, err)
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err = svc.Prune(bounded, height, "test")
+	require.Error(t, err)
+	require.NoError(t, bounded.Err(), "the ahead step must time out before the pass")
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "reclaim must run while the lock remains held")
 }
