@@ -288,7 +288,7 @@ func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte) ([]chai
 	if len(released) > 0 {
 		floor := s.lookupFloor()
 
-		if _, err := queryTxids(ctx, dbTx, releaseMinedLockSQL, released, FlagLocked, floor); err != nil {
+		if _, err := queryTxids(ctx, dbTx, inline(releaseMinedLockSQL, lit{3, int64(floor)}), released, FlagLocked); err != nil {
 			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release containment lock", err)
 		}
 

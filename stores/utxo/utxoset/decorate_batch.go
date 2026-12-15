@@ -328,7 +328,7 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 		unminedIDs[i] = unmined[i][:]
 	}
 
-	forkMined, err := queryTxids(ctx, dbTx, forkMinedSQL, unminedIDs, s.lookupFloor())
+	forkMined, err := queryTxids(ctx, dbTx, inline(forkMinedSQL, lit{2, int64(s.lookupFloor())}), unminedIDs)
 	if err != nil {
 		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] fork mined", err)
 	}
