@@ -89,7 +89,7 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	orphans, oerr := pool.Query(ctx, `
         SELECT c.relname FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = current_schema() AND c.relkind = 'r'
+         WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
            AND c.relname ~ '^(tx_body_w|tx_ident_l|utxo_p|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'`)
 	if oerr == nil {
 		var names []string

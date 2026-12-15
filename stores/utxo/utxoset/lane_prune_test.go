@@ -15,9 +15,29 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
+
+type laneScanTracer struct {
+	ctx               context.Context
+	closed, cancelled bool
+}
+
+func (tr *laneScanTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == fmt.Sprintf(laneJournalScanSQL, ", lane_position", "spend_journal_3") {
+		tr.ctx = ctx
+	}
+	return ctx
+}
+
+func (tr *laneScanTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if tr.ctx != nil && tr.ctx == ctx {
+		tr.closed = true
+		tr.cancelled = ctx.Err() != nil
+	}
+}
 
 // lanePrunerMetric reads one series of a lane pruner counter from the default registry, 0 when
 // absent.
@@ -435,6 +455,7 @@ func TestJournalDropCountsAFailedJudgeAndStillDrops(t *testing.T) {
 		nothingCarried        bool
 		keptDone              bool
 		keptJudged            int
+		checkScan             bool
 	}{
 		{name: "the kept rows' position read fails", positions: badPositions},
 		{name: "the kept rows' probe is refused", kept: keptRefused},
@@ -443,9 +464,15 @@ func TestJournalDropCountsAFailedJudgeAndStillDrops(t *testing.T) {
 		{name: "the scan is refused", scan: scanRefused, keptDone: true, keptJudged: 1},
 		{name: "a scanned row cannot be scanned", scan: scanBadRow, keptDone: true, keptJudged: 1},
 		{name: "the last batch's position read fails", positions: badPositions, nothingCarried: true, keptDone: true},
-		{name: "a full batch's position read fails", positions: badPositions, batch: 1, nothingCarried: true, keptDone: true},
+		{name: "a full batch's position read fails", positions: badPositions, batch: 1, nothingCarried: true, keptDone: true, checkScan: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var tracer *laneScanTracer
+			if tc.checkScan {
+				tracer = &laneScanTracer{}
+				poolTracer = tracer
+				t.Cleanup(func() { poolTracer = nil })
+			}
 			s, ctx := newLaneCopyStore(t)
 			installJournalLaneIndex(t, journalIndexBlock)
 
@@ -492,6 +519,10 @@ func TestJournalDropCountsAFailedJudgeAndStillDrops(t *testing.T) {
 
 			cov, err := s.newLaneJournalJudge(carry, 1).judgeLeafRows(ctx, uint32(1_010/SpendJournalPartitionBlocks))
 			require.Error(t, err)
+			if tracer != nil {
+				require.True(t, tracer.closed, "the journal scan must close")
+				require.True(t, tracer.cancelled, "the scan must be cancelled before rows are closed")
+			}
 			require.Equal(t, tc.keptDone, cov.keptDone)
 			require.Equal(t, tc.keptJudged, cov.kept)
 			require.Equal(t, tc.keptJudged, cov.rows, "only judged rows are counted")

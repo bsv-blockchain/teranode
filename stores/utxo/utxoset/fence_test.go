@@ -2,6 +2,8 @@ package utxoset
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,10 +158,35 @@ func TestUnspendRepairsAZeroPairFromTheOneRowBelowTheFence(t *testing.T) {
 	require.False(t, identExists(t, s, ctx, parent))
 
 	before := testutil.ToFloat64(unspendRepaired)
-
-	require.NoError(t, s.Unspend(ctx, []*utxo.Spend{{
+	spends := []*utxo.Spend{{
 		TxID: parent.TxIDChainHash(), Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0),
-	}}))
+	}}
+	req, err := newUnspendRequest(spends, false)
+	require.NoError(t, err)
+	tx, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	fence, err := s.takeFenceShared(ctx, tx)
+	require.NoError(t, err)
+	stmt := inline(unspendSQL, lit{5, int64(fence.droppedFloor)}, lit{6, int64(fence.fence)}, lit{8, int64(s.lookupFloor())})
+	var raw []byte
+	require.NoError(t, tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+stmt,
+		req.ukeys, req.ptxids, req.stxids, req.extraFlags, FlagConflicting, FlagLocked).Scan(&raw))
+	var plans []struct {
+		Plan planNode `json:"Plan"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &plans))
+	require.Len(t, plans, 1)
+	probes := 0
+	walkPlan(plans[0].Plan, func(n planNode) {
+		if strings.HasPrefix(n.RelationName, "tx_mined_w") && strings.HasPrefix(n.Alias, "m") {
+			probes += n.ActualLoops
+		}
+	})
+	require.Equal(t, 2, probes, "one repair probe and one lock/flag probe per restored output")
+	require.NoError(t, tx.Rollback(ctx))
+
+	require.NoError(t, s.Unspend(ctx, spends))
 
 	require.Equal(t, [][2]int32{{100, 7}, {100, 7}}, pairsOf(t, s, ctx, parent), "the restored UTXO carries the winner, never the loser")
 	require.Equal(t, before+1, testutil.ToFloat64(unspendRepaired))
