@@ -805,35 +805,41 @@ func TestRunLaneConversionReportsAWorkDirectoryLeftBehind(t *testing.T) {
 	require.Contains(t, out, "could not remove the scratch database "+filepath.Join(work, "seen"))
 }
 
-// A lease hand-out in the coinbase or the conversion lane, which the lease service never grants,
-// stops the run before the scan. A seed's grant there is not a hand-out the run refuses.
+// A lease hand-out in the coinbase or the conversion lane, which the lease service never grants, or
+// one there that cannot be read, stops the run before the scan or a manifest. A seed's grant, or an
+// unreadable hand-out in another lane, does not.
 func TestRunLaneConversionRefusesAGrantInAReservedLane(t *testing.T) {
 	cases := []struct {
 		lane    uint8
+		first   int
 		holder  string
 		height  int
 		wantErr string
 	}{
-		{lane: lane.CoinbaseLane, holder: "node", height: 1, wantErr: "lane 254 holds a lease hand-out"},
-		{lane: lane.BackfillLane, holder: "node", height: 1, wantErr: "lane 255 holds a lease hand-out"},
-		{lane: lane.BackfillLane, holder: lane.SeedHolderPrefix + "x", height: 0},
-		{lane: 3, holder: "node", height: 1},
+		{lane: lane.CoinbaseLane, first: 1, holder: "node", height: 1, wantErr: "lane 254 holds a lease hand-out"},
+		{lane: lane.BackfillLane, first: 1, holder: "node", height: 1, wantErr: "lane 255 holds a lease hand-out"},
+		{lane: lane.CoinbaseLane, first: 0, holder: "node", height: 1, wantErr: "lane 254's lease hand-outs could not be read"},
+		{lane: lane.BackfillLane, first: 0, holder: "node", height: 1, wantErr: "lane 255's lease hand-outs could not be read"},
+		{lane: lane.BackfillLane, first: 1, holder: lane.SeedHolderPrefix + "x", height: 0},
+		{lane: 3, first: 1, holder: "node", height: 1},
+		{lane: 3, first: 0, holder: "node", height: 1},
 	}
 
 	for _, tc := range cases {
-		t.Run(fmt.Sprintf("lane %d %s", tc.lane, tc.holder), func(t *testing.T) {
+		t.Run(fmt.Sprintf("lane %d first %d %s", tc.lane, tc.first, tc.holder), func(t *testing.T) {
 			c := newLaneConversionHarness(t)
 
-			_, err := c.chain.GetDB().ExecContext(c.ctx, `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES ($1, 1, 10, $2, $3, CURRENT_TIMESTAMP)`, int(tc.lane), tc.holder, tc.height)
+			_, err := c.chain.GetDB().ExecContext(c.ctx, `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES ($1, $2, 10, $3, $4, CURRENT_TIMESTAMP)`, int(tc.lane), tc.first, tc.holder, tc.height)
 			require.NoError(t, err)
 
 			scanned := false
 			scan := c.scan()
 
+			manifest := filepath.Join(c.dir, "m")
 			out, err := c.runWith(c.chain, func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 				scanned = true
 				return scan(ctx, chain, numbering)
-			}, laneConversionOptions{manifest: filepath.Join(c.dir, "m"), countOnly: true})
+			}, laneConversionOptions{manifest: manifest, countOnly: true})
 
 			if tc.wantErr == "" {
 				require.NoError(t, err, out)
@@ -844,6 +850,7 @@ func TestRunLaneConversionRefusesAGrantInAReservedLane(t *testing.T) {
 
 			require.ErrorContains(t, err, tc.wantErr, out)
 			require.False(t, scanned)
+			require.NoFileExists(t, manifest)
 		})
 	}
 }
