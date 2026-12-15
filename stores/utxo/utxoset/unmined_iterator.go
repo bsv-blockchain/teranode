@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
@@ -220,9 +221,15 @@ func (it *unminedIterator) end() {
 	it.rows.Close()
 
 	if it.tx != nil {
-		_ = it.tx.Rollback(context.Background())
+		rollbackIteratorTx(it.tx)
 		it.tx = nil
 	}
+}
+
+func rollbackIteratorTx(tx pgx.Tx) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = tx.Rollback(ctx)
 }
 
 func (it *unminedIterator) Err() error { return it.err }
@@ -321,7 +328,7 @@ func (s *Store) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 
 	rows, err := dbTx.Query(context.Background(), conflictingSQL, FlagConflicting, FlagCoinbase)
 	if err != nil {
-		_ = dbTx.Rollback(context.Background())
+		rollbackIteratorTx(dbTx)
 
 		return nil, errors.NewStorageError("[utxoset][GetConflictingTxIterator]", err)
 	}

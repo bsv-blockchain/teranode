@@ -253,8 +253,8 @@ func TestDeleteLeavesOtherTransactionsAlone(t *testing.T) {
 }
 
 // TestDeleteBatchGoesLeafByLeafInKeyOrder: the delete statements carry one leaf in their text, so
-// a batch is split by leaf, leaves ascending and keys ascending without repeats, which is also
-// the order its rows are locked in.
+// a batch is split by leaf, leaves ascending and keys ascending without repeats. PostgreSQL
+// chooses the order in which rows are locked within each statement.
 func TestDeleteBatchGoesLeafByLeafInKeyOrder(t *testing.T) {
 	parallelOnOwnDatabase(t)
 

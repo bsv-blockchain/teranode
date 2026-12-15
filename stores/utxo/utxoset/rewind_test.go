@@ -6,8 +6,19 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
+
+type rollbackDeadlineTx struct {
+	pgx.Tx
+	bounded bool
+}
+
+func (tx *rollbackDeadlineTx) Rollback(ctx context.Context) error {
+	_, tx.bounded = ctx.Deadline()
+	return tx.Tx.Rollback(ctx)
+}
 
 func hashOf(b []byte) *chainhash.Hash {
 	var h chainhash.Hash
@@ -197,6 +208,9 @@ func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing
 	it, err := s.GetConflictingTxIterator()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, it.Close()) })
+	iterator := it.(*unminedIterator)
+	trackedTx := &rollbackDeadlineTx{Tx: iterator.tx}
+	iterator.tx = trackedTx
 
 	acquired := s.pool.Stat().AcquiredConns()
 	var got []*utxo.UnminedTransaction
@@ -209,6 +223,7 @@ func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing
 		got = append(got, batch...)
 	}
 	require.Equal(t, acquired-1, s.pool.Stat().AcquiredConns(), "exhaustion releases the scan connection")
+	require.True(t, trackedTx.bounded, "rollback must have a deadline")
 
 	names := make(map[string]bool, len(got))
 	for _, tx := range got {
