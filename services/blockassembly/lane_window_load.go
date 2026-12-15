@@ -291,6 +291,19 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				rec.Tx.Mined = true
 				out = append(out, rec.Tx)
 			}
+		case laneRecCapped:
+			if l.capActs {
+				// The cap skips and locks it without its parents, so a record whose parents could not
+				// be read (a Skip record) goes to the cap too, rather than being dropped unlocked.
+				rec.Tx.Skip = false
+				out = append(out, rec.Tx)
+
+				break
+			}
+
+			// Where the cap only counts, a capped record loads as one below the cap does: a Skip record
+			// stays one, and the reload's parent check needs its parents' positions.
+			fallthrough
 		case laneRecKeep:
 			if parentPositionsMissing(rec) {
 				lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
@@ -303,7 +316,7 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index cannot read a row that may take a parent of the lane window's record %s", rec.Hash.String())
 			}
 
-			if over {
+			if over && outcome == laneRecKeep {
 				outcome = laneRecCappedParent
 				// Where the cap acts it skips and locks it, so a Skip record goes to the cap too, as in
 				// laneRecCapped.
@@ -314,15 +327,6 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 
 			rec.Tx.ParentOverCap = over
 			rec.Tx.ParentLanePositions = rec.ParentLanePositions
-			out = append(out, rec.Tx)
-		case laneRecCapped:
-			// Where the cap acts it skips and locks it without its parents, so a record whose parents
-			// could not be read (a Skip record) goes to the cap too, rather than being dropped unlocked.
-			// Where it only counts, a Skip record stays one, as below the cap.
-			if l.capActs {
-				rec.Tx.Skip = false
-			}
-
 			out = append(out, rec.Tx)
 		}
 

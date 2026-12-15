@@ -351,8 +351,13 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 // its block IDs: the lane rows of the target's chain decide whether a parent the reload did not load
 // is mined. At rows the check reads unmined_since as before.
 func TestLaneWindowReloadParentCheck(t *testing.T) {
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
-		t.Run(string(step), func(t *testing.T) {
+	for _, tc := range []struct {
+		step     settings.LaneMigration
+		validate bool
+	}{{settings.LaneMigrationRows, false}, {settings.LaneMigrationLanes, false}, {settings.LaneMigrationRows, true}, {settings.LaneMigrationLanes, true}} {
+		step := tc.step
+
+		t.Run(string(step)+map[bool]string{false: "", true: "/validating inputs"}[tc.validate], func(t *testing.T) {
 			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20, 21}}})
 			ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
 			ba.settings.UtxoStore.LaneMigration = step
@@ -381,13 +386,24 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 			childOfPruned := store.add(t, prunedParent, 6, lane.Pack(1, 33), false, func(r *utxo.LaneWindowRecord) {
 				r.ParentLanePositions = []uint64{lane.Pack(1, 21)}
 			})
+			// Below lane 2's cap grant: where the cap only counts it loads, with its parent's position.
+			cappedChild := store.add(t, minedParent, 7, lane.Pack(2, 500), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 20)}
+			})
+			// Its block IDs name block 1003, but no row takes its position: the rows say unmined.
+			staleBlockIDs := store.add(t, minedParent, 8, lane.Pack(1, 34), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 20)}
+				r.Tx.BlockIDs = []uint32{laneWindowBlockID(1003)}
+			})
 
-			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false, tc.validate))
 
 			pool := ba.subtreeProcessor.GetCurrentTxMap()
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfMined), "a child of a parent a row takes loads at lanes")
 			require.False(t, pool.Exists(childOfUnmined), "a child of an unmined parent the reload did not load is dropped")
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfPruned), "a child of a pruned parent a row takes loads at lanes")
+			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(cappedChild), "a capped record loads where the cap only counts")
+			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(staleBlockIDs), "the rows, not its block IDs, say it is unmined")
 			require.False(t, pool.Exists(minedParent))
 
 			// A record without its parents' lane positions cannot be judged at lanes.
@@ -398,7 +414,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 					noPositions := *store.records[1].Tx
 					noPositions.ParentLanePositions = positions
 
-					_, err := ba.validateParentChainOn(t.Context(), []*utxo.UnminedTransaction{&noPositions}, nil, view)
+					_, err := ba.validateParentChainOn(t.Context(), []*utxo.UnminedTransaction{&noPositions}, nil, view, true)
 					require.ErrorContains(t, err, "carries no lane position for its parent 0")
 				}
 			}

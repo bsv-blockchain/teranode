@@ -3940,7 +3940,7 @@ func (b *BlockAssembler) validateParentChain(
 	unminedTxs []*utxo.UnminedTransaction,
 	bestBlockHeaderIDsMap map[uint32]bool,
 ) ([]*utxo.UnminedTransaction, error) {
-	return b.validateParentChainOn(ctx, unminedTxs, bestBlockHeaderIDsMap, nil)
+	return b.validateParentChainOn(ctx, unminedTxs, bestBlockHeaderIDsMap, nil, false)
 }
 
 // parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
@@ -3960,6 +3960,25 @@ func parentMinedByRows(rows *lane.ChainView, tx *utxo.UnminedTransaction, parent
 	return a.Mined, nil
 }
 
+// prunedParentByRows judges, for checkUnminedTxInputs, a parent of tx the store no longer holds by
+// the lane rows (rows) and the parent position tx carries; nil where the reload has no rows to judge
+// by, so such a parent's inputs count as invalid.
+func prunedParentByRows(rows *lane.ChainView, tx *utxo.UnminedTransaction) func(chainhash.Hash) (bool, error) {
+	if rows == nil {
+		return nil
+	}
+
+	return func(parent chainhash.Hash) (bool, error) {
+		for i, hash := range tx.TxInpoints.GetParentTxHashes() {
+			if hash == parent {
+				return parentMinedByRows(rows, tx, i)
+			}
+		}
+
+		return false, nil
+	}
+}
+
 // validateParentChainOn is validateParentChain judging whether a parent is mined by parentRows, the
 // lane rows of the reload target's chain, when not nil (the reload from the lane window at
 // utxostore_laneMigration lanes), from each transaction's ParentLanePositions. A parent position
@@ -3969,6 +3988,7 @@ func (b *BlockAssembler) validateParentChainOn(
 	unminedTxs []*utxo.UnminedTransaction,
 	bestBlockHeaderIDsMap map[uint32]bool,
 	parentRows *lane.ChainView,
+	byRows bool,
 ) ([]*utxo.UnminedTransaction, error) {
 
 	if len(unminedTxs) == 0 {
@@ -4101,7 +4121,9 @@ func (b *BlockAssembler) validateParentChainOn(
 		for batchIdx, tx := range batch {
 			// First check: Is this transaction already on the best chain?
 			// If yes, we filter it out (it shouldn't be in unmined list, but be defensive)
-			if len(tx.BlockIDs) > 0 {
+			// The lane window's reload (byRows) has judged it unmined by the lane rows, which its
+			// block IDs do not overrule.
+			if len(tx.BlockIDs) > 0 && !byRows {
 				onBestChain := false
 				for _, blockID := range tx.BlockIDs {
 					if bestBlockHeaderIDsMap[blockID] {
@@ -5059,7 +5081,9 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// What the parent check judges a parent's mined state by: the lane rows at lanes.
 	var parentRows *lane.ChainView
-	if window, ok := it.(*laneWindowLoad); ok {
+
+	window, byWindow := it.(*laneWindowLoad)
+	if byWindow {
 		parentRows = window.parentRows()
 	}
 
@@ -5245,7 +5269,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	if shouldValidateInputs {
 		unminedTransactions, lockedTransactions, err = b.validateLoadedUnminedTxs(ctx, unminedTransactions, lockedTransactions,
-			bestBlockHeaderIDsMap, undecided, numWorkers, &invalidInputCount)
+			bestBlockHeaderIDsMap, undecided, numWorkers, &invalidInputCount, parentRows)
 		if err != nil {
 			return err
 		}
@@ -5317,7 +5341,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		validateStart := time.Now()
 		beforeCount := len(unminedTransactions)
 
-		unminedTransactions, err = b.validateParentChainOn(ctx, unminedTransactions, bestBlockHeaderIDsMap, parentRows)
+		unminedTransactions, err = b.validateParentChainOn(ctx, unminedTransactions, bestBlockHeaderIDsMap, parentRows, byWindow)
 		if err != nil {
 			// Cancelled, or a parent the lane rows cannot judge
 			return err
@@ -5462,7 +5486,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 // child that was checked first. An input check the store could not answer fails the load, as an
 // iterator error does, unless it has stayed undecided long enough to be left out (undecidedLoad).
 func (b *BlockAssembler) validateLoadedUnminedTxs(ctx context.Context, txs []*utxo.UnminedTransaction, locked []chainhash.Hash,
-	bestBlockHeaderIDsMap map[uint32]bool, undecided *undecidedLoad, numWorkers int, invalidInputCount *atomic.Int64) ([]*utxo.UnminedTransaction, []chainhash.Hash, error) {
+	bestBlockHeaderIDsMap map[uint32]bool, undecided *undecidedLoad, numWorkers int, invalidInputCount *atomic.Int64,
+	parentRows *lane.ChainView) ([]*utxo.UnminedTransaction, []chainhash.Hash, error) {
 	type validationResult struct{ keep, conflicting bool }
 
 	results := make([]validationResult, len(txs))
@@ -5494,7 +5519,8 @@ func (b *BlockAssembler) validateLoadedUnminedTxs(ctx context.Context, txs []*ut
 
 				hash := txs[idx].Hash
 
-				valid, conflicting, validateErr := b.checkUnminedTxInputsRetrying(ctx, hash, bestBlockHeaderIDsMap, &undecided.failing)
+				valid, conflicting, validateErr := b.checkUnminedTxInputsRetrying(ctx, hash, bestBlockHeaderIDsMap, &undecided.failing,
+					prunedParentByRows(parentRows, txs[idx]))
 				results[idx].conflicting = conflicting
 
 				if validateErr != nil {
@@ -5618,7 +5644,7 @@ func (b *BlockAssembler) validateLoadedUnminedTxs(ctx context.Context, txs []*ut
 // on chain, so skipping it on a transient failure failed OPEN and let exactly that
 // transaction into the candidate.
 func (b *BlockAssembler) validateUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool, dryRun bool) (bool, error) {
-	valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap)
+	valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap, nil)
 	if conflicting && !dryRun {
 		b.markAsConflicting(ctx, txHash)
 	}
@@ -5653,8 +5679,10 @@ func isPermanentInputCheck(err error) bool {
 // wedged the reload for good.
 //
 // It returns (valid, conflicting, err); conflicting is true only together with
-// valid == false and a nil error.
-func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool) (bool, bool, error) {
+// valid == false and a nil error. prunedParentMined, when set, judges a parent the store no longer
+// holds; nil counts such a parent's inputs as invalid.
+func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool,
+	prunedParentMined func(chainhash.Hash) (bool, error)) (bool, bool, error) {
 	// TxInpoints, not the body: the parent hashes and their vouts are on the
 	// identity record, so this neither loads heavy output data nor depends on a
 	// body the store may no longer hold. spentOutpointsFromStore fetches the body
@@ -5718,6 +5746,20 @@ func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainh
 
 		parentMeta, err := b.utxoStore.Get(ctx, parentHash, fields.Utxos)
 		if err != nil {
+			if (errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound)) && prunedParentMined != nil {
+				// At lanes nothing preserves the parent of an unmined child, so the pruner may have
+				// deleted a parent a row of the chain takes. Its outputs can no longer be read, and the
+				// record is not marked conflicting, so the spend stands.
+				mined, judgeErr := prunedParentMined(*parentHash)
+				if judgeErr != nil {
+					return false, false, judgeErr
+				}
+
+				if mined {
+					continue
+				}
+			}
+
 			if errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound) {
 				// The parent is gone. That is the one classified outcome here: an
 				// input whose parent no longer exists cannot be validly spent, so
