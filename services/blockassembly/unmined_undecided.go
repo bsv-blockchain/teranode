@@ -182,11 +182,11 @@ func (b *BlockAssembler) undecidedExcludeAfterOrDefault() time.Duration {
 // store did not answer. It stops early when the check is permanent, the load is already failing,
 // or the context is done.
 func (b *BlockAssembler) checkUnminedTxInputsRetrying(ctx context.Context, txHash chainhash.Hash,
-	bestBlockIDsMap map[uint32]bool, failing *atomic.Bool, prunedParentMined func(chainhash.Hash) (bool, error)) (bool, bool, error) {
+	bestBlockIDsMap map[uint32]bool, failing *atomic.Bool) (bool, bool, error) {
 	backoff := unminedInputCheckBackoff
 
 	for attempt := 1; ; attempt++ {
-		valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap, prunedParentMined)
+		valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap)
 		if err == nil || isPermanentInputCheck(err) || attempt >= unminedInputCheckAttempts || failing.Load() {
 			return valid, conflicting, err
 		}

@@ -56,6 +56,20 @@ type laneWindowStore struct {
 	records []utxo.LaneWindowRecord
 	// window is the last read's.
 	window utxo.LaneWindow
+	// unreadable holds the records BatchDecorate fails to read, as against reporting them not found.
+	unreadable map[chainhash.Hash]bool
+}
+
+func (s *laneWindowStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, f ...fields.FieldName) error {
+	err := s.Store.BatchDecorate(ctx, items, f...)
+
+	for _, item := range items {
+		if s.unreadable[item.Hash] {
+			item.Data, item.Err = nil, errors.NewStorageError("read of %s failed", item.Hash.String())
+		}
+	}
+
+	return err
 }
 
 func (s *laneWindowStore) ReadLaneWindow(_ context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
@@ -358,7 +372,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 		step := tc.step
 
 		t.Run(string(step)+map[bool]string{false: "", true: "/validating inputs"}[tc.validate], func(t *testing.T) {
-			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20, 21}}})
+			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20, 21, 22}}})
 			ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
 			ba.settings.UtxoStore.LaneMigration = step
 			ba.settings.BlockAssembly.OnRestartValidateParentChain = true
@@ -396,12 +410,24 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 				r.Tx.BlockIDs = []uint32{laneWindowBlockID(1003)}
 			})
 
+			// Block 1003 took it, but the parent check's read of it fails: a read that fails is not a
+			// pruned parent.
+			unreadParent := store.add(t, p, 9, lane.Pack(1, 22), false, nil)
+			store.records = store.records[:len(store.records)-1]
+			store.unreadable = map[chainhash.Hash]bool{unreadParent: true}
+
+			childOfUnread := store.add(t, unreadParent, 10, lane.Pack(1, 36), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 22)}
+			})
+
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false, tc.validate))
 
 			pool := ba.subtreeProcessor.GetCurrentTxMap()
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfMined), "a child of a parent a row takes loads at lanes")
 			require.False(t, pool.Exists(childOfUnmined), "a child of an unmined parent the reload did not load is dropped")
-			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfPruned), "a child of a pruned parent a row takes loads at lanes")
+			// A reset that validates inputs cannot check a pruned parent's spender, so it leaves the child out.
+			require.Equal(t, step == settings.LaneMigrationLanes && !tc.validate, pool.Exists(childOfPruned), "a child of a pruned parent a row takes loads at lanes")
+			require.False(t, pool.Exists(childOfUnread), "a parent the store failed to read is not judged as pruned")
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(cappedChild), "a capped record loads where the cap only counts")
 			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(staleBlockIDs), "the rows, not its block IDs, say it is unmined")
 			require.False(t, pool.Exists(minedParent))
