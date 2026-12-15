@@ -485,10 +485,11 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   IDs or the `markOwed` stamp (see "Longest-chain stamp" below), is only completed: the sweep never
   rolls it back and never announces it to block assembly. A record whose finalize had begun and
   whose transaction lost an input, or is conflicting, is completed as conflicting: the sweep does
-  not announce it and does not unlock it (see "Finalizing mark" below). The query has no cursor, so a backlog
-  above `pruner_creatingTxSweepMaxPerPass` is taken a page at a time in no fixed order: the store
-  returns a different page on each pass, and a record whose parent is still creating heals in a
-  pass that takes it after its parent.
+  not announce it and does not unlock it (see "Finalizing mark" below). At `off` and `shadow` the query has no cursor, so a
+  backlog above `pruner_creatingTxSweepMaxPerPass` is taken a page at a time in no fixed order: the
+  store returns a different page on each pass. At `lanes` the sweep reads by height and keeps a list
+  of what it found. Either way a record whose parent is still creating heals in a pass that takes it
+  after its parent.
   The sweep announces a record it rolled forward to block assembly and then unlocks it. A hand-off
   that fails is kept in a list in memory and tried again on later passes. That list is lost when
   the pruner process stops, and above 10000 entries its oldest is dropped. Such a record is final
