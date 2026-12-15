@@ -798,7 +798,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		}
 
 		err := s.retryHandOff(ctx, pass, func() error {
-			_, storeErr := s.blockAssemblyClient.Store(ctx, &e.hash, e.fee, e.size, e.inpoints, e.validatedHeight, e.lanePosition)
+			_, storeErr := s.blockAssemblyClient.Store(ctx, &e.hash, e.fee, e.size, e.inpoints, e.validatedHeight, e.lanePosition, nil)
 
 			return storeErr
 		})

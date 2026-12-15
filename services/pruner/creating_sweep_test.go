@@ -1918,11 +1918,11 @@ type heightRecordingBlockAssembly struct {
 	lanePositions []uint64
 }
 
-func (h *heightRecordingBlockAssembly) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error) {
+func (h *heightRecordingBlockAssembly) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error) {
 	h.heights = append(h.heights, validatedHeight)
 	h.lanePositions = append(h.lanePositions, lanePosition)
 
-	return h.Mock.Store(ctx, hash, fee, size, txInpoints, validatedHeight, lanePosition)
+	return h.Mock.Store(ctx, hash, fee, size, txInpoints, validatedHeight, lanePosition, unminedParentLanePositions)
 }
 
 // The sweep tells block assembly the height the transaction was validated at, by the rule that block
@@ -2018,7 +2018,7 @@ type flakyBlockAssembly struct {
 	onStore  func()
 }
 
-func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error) {
+func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, _ []uint64) (bool, error) {
 	f.calls++
 	f.heights = append(f.heights, validatedHeight)
 	f.lanes = append(f.lanes, lanePosition)
