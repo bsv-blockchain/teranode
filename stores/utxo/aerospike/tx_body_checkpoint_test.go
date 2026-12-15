@@ -69,6 +69,58 @@ func bodyTestTx(t *testing.T) *bt.Tx {
 	return tx
 }
 
+func TestBatchDecorateBoundedCheckpointTx(t *testing.T) {
+	InitPrometheusMetrics()
+	s := &Store{settings: bodyTestSettings(t, true), namespace: "test-ns", setName: "test-set"}
+	s.settings.Aerospike.UseDefaultPolicies = true
+	tx := bodyTestTx(t)
+	hash := *tx.TxIDChainHash()
+	projection := []fields.FieldName{
+		fields.Tx, fields.BoundedTx, fields.SizeInBytes, fields.IsCoinbase, fields.BlockIDs, fields.BlockHeights,
+		fields.UnminedSince, fields.Conflicting, fields.Locked,
+	}
+	bins := aerospike.BinMap{
+		binBodySkipped:               true,
+		fields.SizeInBytes.String():  tx.Size(),
+		fields.Outputs.String():      []any{tx.Outputs[0].Bytes(), nil, tx.Outputs[2].Bytes()},
+		fields.IsCoinbase.String():   false,
+		fields.BlockIDs.String():     []any{8},
+		fields.BlockHeights.String(): []any{7},
+		fields.SubtreeIdxs.String():  []any{0},
+	}
+	s.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, rec := range records {
+			require.Contains(t, binNamesOf(t, rec), binBodySkipped)
+			require.Contains(t, binNamesOf(t, rec), fields.Outputs.String())
+			rec.BatchRec().Record = &aerospike.Record{Bins: bins}
+		}
+		return nil
+	}
+
+	items := []*utxo.UnresolvedMetaData{{Hash: hash, Fields: projection}, {Hash: hash, Fields: []fields.FieldName{fields.Tx}}}
+	require.NoError(t, s.BatchDecorate(t.Context(), items))
+	require.NoError(t, items[0].Err)
+	data := items[0].Data
+	require.Equal(t, []uint32{7}, data.BlockHeights)
+	require.False(t, data.BodyReadLimited)
+	require.False(t, data.TxIsSerializable())
+	require.NotNil(t, data.Tx)
+	require.Len(t, data.Tx.Outputs, 3)
+	require.Equal(t, tx.Outputs[0], data.Tx.Outputs[0])
+	require.Nil(t, data.Tx.Outputs[1])
+	require.Equal(t, tx.Outputs[2], data.Tx.Outputs[2])
+	require.NoError(t, items[1].Err)
+	require.Nil(t, items[1].Data.Tx)
+	require.False(t, items[1].Data.BodyReadLimited)
+
+	delete(bins, fields.Outputs.String())
+	items = []*utxo.UnresolvedMetaData{{Hash: hash, Fields: projection}}
+	require.NoError(t, s.BatchDecorate(t.Context(), items))
+	require.NoError(t, items[0].Err)
+	require.Nil(t, items[0].Data.Tx)
+	require.True(t, items[0].Data.BodyReadLimited)
+}
+
 func minedAt(heights ...uint32) utxo.CreateOption {
 	mined := minedAtUnproven(heights...)
 	proven := utxo.WithCheckpointProven()

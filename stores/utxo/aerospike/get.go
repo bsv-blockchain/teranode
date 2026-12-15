@@ -932,6 +932,11 @@ NEXT_BATCH_RECORD:
 		// A missing inputs bin without the marker reads as before: an inpoints read fails, and
 		// fields.Tx answers a transaction with no inputs.
 		bodyless := bodyNotRetained(bins)
+		// An inline checkpoint record keeps only the outputs that have a
+		// UTXO slot. A bounded read needs those holes: GetSpend alone can
+		// report OK for a nil slot. Decode the already requested outputs
+		// below, leaving ordinary fields.Tx reads unchanged.
+		keptOnly := bodyless && !external && slices.Contains(items[idx].Fields, fields.BoundedTx)
 
 		skipBody := false
 		if ok && external {
@@ -1007,8 +1012,7 @@ NEXT_BATCH_RECORD:
 				}
 
 			case fields.Outputs:
-				// check that we are not also getting the tx, as this will be handled above
-				if slices.Contains(items[idx].Fields, fields.Tx) {
+				if slices.Contains(items[idx].Fields, fields.Tx) && !keptOnly {
 					continue
 				}
 
@@ -1073,6 +1077,11 @@ NEXT_BATCH_RECORD:
 					// also carries them. Nothing reads either off a prefetched
 					// parent, and requesting the extra bins would defeat the point
 					// of the narrow projection.
+					if keptOnly && len(tx.Outputs) == 0 {
+						items[idx].Data.BodyReadLimited = true
+						continue
+					}
+
 					items[idx].Data.Tx = tx
 				}
 
