@@ -318,7 +318,8 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				if err := s.batchOperate(batchPolicy, batchRecords); err != nil && useNative && hasResultCode(err, types.PARAMETER_ERROR) {
 					disableNativeMark()
 
-					// A one-record batch goes out as a single operate, so the error is the record's.
+					// A one-record batch rejected as a whole has only that record to resend. A rejection the
+					// server returns for the record itself stays on the record and is handled below.
 					if n == 1 {
 						return append(rejected, batchHashes...)
 					}
