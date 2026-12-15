@@ -305,6 +305,7 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 			}
 
 			rec.Tx.ParentOverCap = over
+			rec.Tx.ParentLanePositions = rec.ParentLanePositions
 			out = append(out, rec.Tx)
 		case laneRecCapped:
 			// The cap skips and locks it without its parents, so a record whose parents could not be
@@ -317,6 +318,17 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 	}
 
 	return out, nil
+}
+
+// parentRows is the view the reload's parent check judges parents by: the target's chain at lanes,
+// where nothing clears a mined parent's unmined_since or writes its block IDs; nil otherwise, for the
+// check's own reading of those fields.
+func (l *laneWindowLoad) parentRows() *lane.ChainView {
+	if l.repairsUnminedSince {
+		return nil
+	}
+
+	return l.judge.view
 }
 
 // Next returns the next batch the reload loads, nil once the read has ended, or the read's error.

@@ -32,6 +32,9 @@ type UnminedTransaction struct {
 	// position the record carries reads unmined and is below its lane's cap grant.
 	Mined         bool
 	ParentOverCap bool
+	// ParentLanePositions is the record's copy of its parents' lane positions, in the order of
+	// TxInpoints.ParentTxHashes, set only by that reload, for its parent check at lanes.
+	ParentLanePositions []uint64
 }
 
 // InconsistentTxRecord is a lightweight record used by the consistency scan.

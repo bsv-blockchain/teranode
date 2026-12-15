@@ -3925,6 +3925,36 @@ func (b *BlockAssembler) validateParentChain(
 	unminedTxs []*utxo.UnminedTransaction,
 	bestBlockHeaderIDsMap map[uint32]bool,
 ) ([]*utxo.UnminedTransaction, error) {
+	return b.validateParentChainOn(ctx, unminedTxs, bestBlockHeaderIDsMap, nil)
+}
+
+// parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
+// TxInpoints.ParentTxHashes, by the lane position tx carries for it.
+func parentMinedByRows(rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
+	if parentIdx >= len(tx.ParentLanePositions) || !lane.Valid(tx.ParentLanePositions[parentIdx]) {
+		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+		return false, errors.NewProcessingError("[validateParentChain] transaction %s carries no lane position for its parent %d, so the reload cannot judge it", tx.Hash.String(), parentIdx)
+	}
+
+	a := rows.Lookup(tx.ParentLanePositions[parentIdx])
+	if a.Via == lane.ViaUnread {
+		return false, errors.NewProcessingError("[validateParentChain] the lane index cannot read a row that may take parent %d of transaction %s", parentIdx, tx.Hash.String())
+	}
+
+	return a.Mined, nil
+}
+
+// validateParentChainOn is validateParentChain judging whether a parent is mined by parentRows, the
+// lane rows of the reload target's chain, when not nil (the reload from the lane window at
+// utxostore_laneMigration lanes), from each transaction's ParentLanePositions. A parent position
+// the rows cannot judge fails it, as the window read does.
+func (b *BlockAssembler) validateParentChainOn(
+	ctx context.Context,
+	unminedTxs []*utxo.UnminedTransaction,
+	bestBlockHeaderIDsMap map[uint32]bool,
+	parentRows *lane.ChainView,
+) ([]*utxo.UnminedTransaction, error) {
 
 	if len(unminedTxs) == 0 {
 		return unminedTxs, nil
@@ -4102,7 +4132,7 @@ func (b *BlockAssembler) validateParentChain(
 				}
 			}
 
-			for _, parentTxID := range parentHashes {
+			for parentIdx, parentTxID := range parentHashes {
 				// Cascade: parent was filtered earlier in this run as conflicting (or
 				// descendant of conflicting). Reject this child too AND propagate the
 				// conflicting flag — the parent's store metadata may not yet reflect
@@ -4155,6 +4185,28 @@ func (b *BlockAssembler) validateParentChain(
 					allParentsValid = false
 					invalidReason = fmt.Sprintf("parent tx %s is still being created", parentTxID.String())
 					b.logger.Warnf("[BlockAssembler][validateParentChain] Transaction %s has invalid parent: %s", tx.Hash.String(), invalidReason)
+					break
+				}
+
+				if parentRows != nil {
+					mined, err := parentMinedByRows(parentRows, tx, parentIdx)
+					if err != nil {
+						return nil, err
+					}
+
+					switch _, isInUnminedList := parentIndexMap[parentTxID]; {
+					case mined:
+						continue
+					case isInUnminedList:
+						unminedParents = append(unminedParents, parentTxID)
+
+						continue
+					}
+
+					allParentsValid = false
+					invalidReason = fmt.Sprintf("parent tx %s is unmined but not in processing list", parentTxID.String())
+					b.logger.Warnf(logTxInvalidParent, tx.Hash.String(), invalidReason)
+
 					break
 				}
 
@@ -4968,6 +5020,13 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	}
 	prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "success").Observe(duration)
 	b.logger.Infof("[loadUnminedTransactions] successfully created unmined tx iterator, starting to process transactions")
+
+	// What the parent check judges a parent's mined state by: the lane rows at lanes.
+	var parentRows *lane.ChainView
+	if window, ok := it.(*laneWindowLoad); ok {
+		parentRows = window.parentRows()
+	}
+
 	iteratorClosed := false
 	defer func() {
 		if !iteratorClosed {
@@ -5222,9 +5281,9 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		validateStart := time.Now()
 		beforeCount := len(unminedTransactions)
 
-		unminedTransactions, err = b.validateParentChain(ctx, unminedTransactions, bestBlockHeaderIDsMap)
+		unminedTransactions, err = b.validateParentChainOn(ctx, unminedTransactions, bestBlockHeaderIDsMap, parentRows)
 		if err != nil {
-			// Context was cancelled during parent validation
+			// Cancelled, or a parent the lane rows cannot judge
 			return err
 		}
 

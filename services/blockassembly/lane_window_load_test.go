@@ -130,7 +130,12 @@ func laneWindowBlockID(height uint32) uint32 { return height + 10_000 }
 func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uint64, extra ...lane.IndexBlock) *lane.Index {
 	t.Helper()
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	return fillLaneWindowIndex(t, lane.NewIndex(lane.DefaultSettleDepth), from, takes, extra...)
+}
+
+// fillLaneWindowIndex adds laneWindowIndex's blocks to idx.
+func fillLaneWindowIndex(t *testing.T, idx *lane.Index, from uint32, takes map[uint32]map[uint8][]uint64, extra ...lane.IndexBlock) *lane.Index {
+	t.Helper()
 
 	rowsOf := func(h uint32) []lane.MapRow {
 		rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(h)))
@@ -314,6 +319,75 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			require.NotZero(t, laneWindowUnminedSince(t, store, lost))
 		})
 	}
+}
+
+// The reload's parent check at lanes, where nothing clears a mined parent's unmined_since or writes
+// its block IDs: the lane rows of the target's chain decide whether a parent the reload did not load
+// is mined. At rows the check reads unmined_since as before.
+func TestLaneWindowReloadParentCheck(t *testing.T) {
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}})
+			ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+			ba.settings.UtxoStore.LaneMigration = step
+			ba.settings.BlockAssembly.OnRestartValidateParentChain = true
+			ba.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = true
+			p := chainhash.HashH([]byte("window-parent"))
+
+			// Block 1003 took it, and it keeps unmined_since and no block IDs.
+			minedParent := store.add(t, p, 1, lane.Pack(1, 20), false, nil)
+			// No row takes it, and the window does not hold it, so the reload does not load it.
+			unminedParent := store.add(t, p, 2, lane.Pack(1, 31), false, nil)
+			store.records = store.records[:len(store.records)-1]
+
+			childOfMined := store.add(t, minedParent, 3, lane.Pack(1, 30), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 20)}
+			})
+			childOfUnmined := store.add(t, unminedParent, 4, lane.Pack(1, 32), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 31)}
+			})
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+			pool := ba.subtreeProcessor.GetCurrentTxMap()
+			require.Equal(t, step == settings.LaneMigrationLanes, pool.Exists(childOfMined), "a child of a parent a row takes loads at lanes")
+			require.False(t, pool.Exists(childOfUnmined), "a child of an unmined parent the reload did not load is dropped")
+			require.False(t, pool.Exists(minedParent))
+
+			// A record without its parents' lane positions cannot be judged at lanes.
+			if step == settings.LaneMigrationLanes {
+				view := idx.Snapshot().ViewOfIDs(map[uint32]bool{laneWindowBlockID(1003): true})
+
+				for _, positions := range [][]uint64{nil, {lane.None}} {
+					noPositions := *store.records[1].Tx
+					noPositions.ParentLanePositions = positions
+
+					_, err := ba.validateParentChainOn(t.Context(), []*utxo.UnminedTransaction{&noPositions}, nil, view)
+					require.ErrorContains(t, err, "carries no lane position for its parent 0")
+				}
+			}
+		})
+	}
+
+	// The index spills block 1003's row and cannot read it back, so it cannot judge position 41.
+	t.Run("a parent the index cannot judge fails the reload at lanes", func(t *testing.T) {
+		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+			return nil, context.DeadlineExceeded
+		}, time.Second)), 900, map[uint32]map[uint8][]uint64{1003: {1: {40, 42}}})
+
+		ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		ba.settings.BlockAssembly.OnRestartValidateParentChain = true
+
+		parent := store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 41), false, nil)
+		store.records = store.records[:len(store.records)-1]
+
+		store.add(t, parent, 2, lane.Pack(4, 5), false, func(r *utxo.LaneWindowRecord) {
+			r.ParentLanePositions = []uint64{lane.Pack(1, 41)}
+		})
+
+		require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "cannot read a row that may take parent")
+	})
 }
 
 // A first restart on an index that has never folded, so it has no floor: rows alone judge the
