@@ -210,6 +210,8 @@ export async function connectToP2PServer() {
               const newNode = {
                 ...miningNodeSet[nodeKey],
                 ...jsonData,
+                // A status without alert_sequence means the latest sequence is unknown now, so drop the old value.
+                alert_sequence: jsonData.alert_sequence,
                 receivedAt: new Date(),
                 isCurrentNode: isCurrentNode,
               }
