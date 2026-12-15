@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,15 +14,22 @@ import (
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -31,7 +39,7 @@ func roaringOf(positions ...uint64) *roaring64.Bitmap { return roaring64.BitmapO
 
 // scanOf is a store scan that finds one record mined in blockID at lane 3 position own.
 func scanOf(blockID uint32, own uint64) laneAuditScan {
-	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+	return func(_ context.Context, chain *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 		tally := audit.NewTally(chain)
 		tally.Scope = []string{"test store"}
 		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, own), BlockIDs: []uint32{blockID}, Parents: audit.ParentsPresent})
@@ -94,7 +102,7 @@ func TestRunLaneAudit(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+			scan := func(_ context.Context, chain *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 				for _, id := range blocks {
 					require.True(t, chain.OnMain(id))
 				}
@@ -116,9 +124,9 @@ func TestRunLaneAudit(t *testing.T) {
 			if tc.moved {
 				// A block stored while the scan runs moves the best block.
 				inner := scan
-				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+				scan = func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 					h.storeBlock(true, true)
-					return inner(ctx, chain)
+					return inner(ctx, chain, numbering)
 				}
 			}
 
@@ -184,14 +192,88 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 	require.Contains(t, out, "writes none of its records")
 }
 
-// The Aerospike scan reads with the store's configured read policy.
+// The command's Aerospike scan numbers into the conversion's index: a record without a position,
+// mined in a main-chain block, is numbered in that block.
+func TestLaneAuditScanForAerospikeNumbers(t *testing.T) {
+	containerURL, cleanup, err := aerospiketest.InitAerospikeContainer()
+	if err != nil {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+
+		t.Skipf("Aerospike container not available: %v", err)
+	}
+
+	t.Cleanup(func() { _ = cleanup() })
+
+	ctx := context.Background()
+
+	u, err := url.Parse(containerURL)
+	require.NoError(t, err)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoStore = u
+
+	store, err := utxoaerospike.New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From("4ff7de8f0b6d5c4a3e2f1d0c9b8a7968574635241302f1e0d9c8b7a695847362", 7, "51", 10_000))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 9_000))
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+
+	_, err = store.Create(ctx, tx, 100, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	f := registerLaneAuditFlags(flag.NewFlagSet("x", flag.ContinueOnError))
+
+	scan, release, err := laneAuditScanFor(ctx, ulogger.TestLogger{}, tSettings, f, func(string) {})
+	require.NoError(t, err)
+	t.Cleanup(release)
+
+	index, err := backfill.OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, index.Close()) })
+
+	chain := audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, Hash: chainhash.Hash{11}}}, 0)
+
+	tally, err := scan(ctx, chain, index)
+	require.NoError(t, err)
+	require.Positive(t, tally.Counts[audit.NumberInBlock], "counts %v", tally.Counts)
+
+	// The conversion numbers its manifest from the index, not the tally.
+	m, err := backfill.CreateManifest(filepath.Join(t.TempDir(), "manifest"), backfill.Header{Segment: 1, First: 2, SourceTipBlockID: 11, SourceTipHash: chainhash.Hash{11}})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = m.Close() })
+
+	_, err = index.Number(ctx, m, chain, backfill.MemorySeen{})
+	require.NoError(t, err)
+
+	inBlock, err := m.BlockTxIDs(0)
+	require.NoError(t, err)
+	require.Contains(t, inBlock, *tx.TxIDChainHash())
+}
+
+// The Aerospike scan reads with the store's configured read policy, and a conversion's scan numbers
+// into its index.
 func TestLaneAuditAerospikeOptions(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	f := registerLaneAuditFlags(flag.NewFlagSet("x", flag.ContinueOnError))
 
-	opts := laneAuditAerospikeOptions(tSettings, f, []int{0, 1}, nil)
+	opts := laneAuditAerospikeOptions(tSettings, f, []int{0, 1}, nil, nil)
 	require.Equal(t, util.GetAerospikeReadPolicy(tSettings), opts.ReadPolicy)
 	require.Equal(t, []int{0, 1}, opts.Partitions)
+	require.Nil(t, opts.Numbering, "the audit numbers nothing")
+
+	index, err := backfill.OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, index.Close()) })
+
+	opts = laneAuditAerospikeOptions(tSettings, f, []int{0, 1}, nil, index)
+	require.Same(t, index, opts.Numbering)
 }
 
 // The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.
@@ -333,14 +415,14 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	scanned := make(chan struct{})
 	released := false
 	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, func(), error) {
-		return func(ctx context.Context, c *audit.Chain) (*audit.Tally, error) {
+		return func(ctx context.Context, c *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 			for range laneAuditProgressQueue * 4 {
 				say("progress\n")
 			}
 
 			close(scanned)
 
-			return scanOf(blockID, 5)(ctx, c)
+			return scanOf(blockID, 5)(ctx, c, nil)
 		}, func() { released = true }, nil
 	}
 
