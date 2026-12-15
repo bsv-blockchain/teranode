@@ -235,6 +235,15 @@ func TestUnspendRefusesARestoreItCannotRepair(t *testing.T) {
 	var undoRows int
 	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM spend_journal WHERE txid = $1`, hashBytes(parent)).Scan(&undoRows))
 	require.Equal(t, 1, undoRows, "the undo copy was not consumed")
+
+	// At lanes the same coin is a settled transaction's, restored at (0,0) and not counted.
+	atLanes(t, s)
+
+	require.NoError(t, s.Unspend(ctx, undo, false))
+	require.Equal(t, noSourceBefore+1, testutil.ToFloat64(unspendRepairNoSource))
+	require.Equal(t, [][2]int32{{0, 0}}, pairsOf(t, s, ctx, parent))
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM spend_journal WHERE txid = $1`, hashBytes(parent)).Scan(&undoRows))
+	require.Zero(t, undoRows, "the undo copy was consumed")
 }
 
 // TestSecondTierAnswersAnUnstampedParentBelowTheLookupFloor is the stamp-backlog case: the

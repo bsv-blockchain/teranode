@@ -3,6 +3,7 @@ package utxoset
 import (
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -251,5 +252,40 @@ func TestSetMinedMultiAnswersForEveryLeafOfAMultiLeafBatch(t *testing.T) {
 
 	for _, h := range hashList {
 		require.Equal(t, []uint32{42}, got[*h], "%s", h.String())
+	}
+}
+
+// At lanes a settled transaction has no identity row and its coins, or their undo copies, stay at
+// (0,0): it answers with no block. Below lanes that state breaks invariant I1 and fails the read.
+func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	live := mkTx(t, 1, 5_000)
+	spent := mkTx(t, 1, 6_000)
+
+	for _, tx := range []*bt.Tx{live, spent} {
+		_, err := s.Create(ctx, tx, 700_100)
+		require.NoError(t, err)
+	}
+
+	spendOneOutput(t, s, ctx, spent, 0, 700_101)
+	require.Zero(t, utxoCount(t, s, ctx, spent), "fixture: fully spent")
+
+	for _, tx := range []*bt.Tx{live, spent} {
+		dropIdentityRow(t, s, ctx, tx)
+
+		_, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		require.ErrorIs(t, err, errors.ErrStorageError, "below lanes: invariant I1")
+	}
+
+	atLanes(t, s)
+
+	for _, tx := range []*bt.Tx{live, spent} {
+		got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.BlockHeights)
+		require.NoError(t, err)
+		require.Empty(t, got.BlockIDs)
+		require.Empty(t, got.BlockHeights)
 	}
 }
