@@ -59,6 +59,12 @@ func gatesOnLaneRule(m settings.LaneMigration) bool {
 	return m == settings.LaneMigrationRows || m == settings.LaneMigrationLanes
 }
 
+// stopsMinedWrite reports whether the stage is lanes, at which the mined write is to stop (a separate
+// change stops it), so a record's unminedSince is no longer cleared and no longer says it is unmined.
+func stopsMinedWrite(m settings.LaneMigration) bool {
+	return m == settings.LaneMigrationLanes
+}
+
 // waitLaneIndex waits until the process's lane index has a tip at or above height, the pass's wait
 // ends (startLanePass), or ctx ends.
 func (s *Service) waitLaneIndex(ctx context.Context, height uint32) {
