@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -568,6 +569,17 @@ func TestAuditLaneCoverageNumbersTheStore(t *testing.T) {
 	again, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, whole, again)
+
+	t.Run("final numbering commit failure", func(t *testing.T) {
+		failed, err := backfill.OpenSourceIndex(filepath.Join(dir, "failed-index"))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.Error(t, failed.Close()) })
+
+		failed.FailWritesForTest(syscall.ENOSPC)
+		_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, aerospikeNamespace, set, chain,
+			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, Numbering: failed})
+		require.ErrorContains(t, err, "no space left on device")
+	})
 }
 
 // failingBlobs is an external store whose every read fails: at the open, partWay through the

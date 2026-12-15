@@ -222,6 +222,11 @@ func (x *SourceIndex) Close() error {
 	return x.db.close()
 }
 
+// FailWritesForTest makes later index commits return err, including a writer's final close.
+func (x *SourceIndex) FailWritesForTest(err error) {
+	x.db.fault.Store(&err)
+}
+
 // IndexWriter writes to a SourceIndex in batches. One goroutine uses each writer; several writers
 // may write to one index at once.
 type IndexWriter struct {
