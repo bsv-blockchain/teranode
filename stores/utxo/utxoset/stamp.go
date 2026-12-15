@@ -980,16 +980,17 @@ func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chaina
 	stampWindows.Inc()
 	s.logger.Infof("[utxoset][stamp] partition %d-%d complete at tip %d, stamped_at %d", wLo, wHi-1, tip, stampedAt)
 
-	if statisticsDue(wLo, wHi) {
-		s.refreshStatistics(ctx, wLo)
+	if statisticsDue(wLo, wHi) || s.statisticsPending.Load() {
+		s.statisticsPending.Store(!s.refreshStatistics(ctx, wLo))
 	}
 
 	return nil
 }
 
 // statisticsDue reports whether the stamped partition [wLo, wHi) reaches a multiple of the reference
-// tx_mined width. The refresh then runs once per 288 blocks whatever the database's width, as it did
-// before the widths followed the retention, and once per partition when partitions are wider.
+// tx_mined width, so the refresh runs after the first partition to reach each multiple of 288 blocks.
+// Partitions narrower than 288 blocks refresh about as often as at the reference width, with gaps that
+// vary with the width; partitions 288 blocks or wider refresh after every one.
 func statisticsDue(wLo, wHi uint32) bool {
 	return wHi/TxMinedPartitionBlocks > wLo/TxMinedPartitionBlocks
 }
@@ -1001,7 +1002,7 @@ func statisticsDue(wLo, wHi uint32) bool {
 // It is skipped while the pruner is rebuilding a UTXO index. Run alongside that rebuild it
 // deadlocks, and PostgreSQL kills the rebuild: five times in three hours on mainnet on
 // 2026-09-26. Waiting instead would hold the stamp worker for the rebuild's fifteen
-// minutes, and the next stamped partition analyzes anyway.
+// minutes. A skipped refresh is left pending, and the next stamped partition runs it.
 func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 	if !s.indexMaintenance.TryLock() {
 		s.logger.Infof("[utxoset][stamp] statistics refresh after partition %d skipped: a UTXO index rebuild is running", window)

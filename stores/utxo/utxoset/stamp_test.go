@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -749,4 +750,79 @@ func TestStatisticsRefreshCadence(t *testing.T) {
 	} {
 		require.Equal(t, c.due, statisticsDue(c.lo, c.hi), "partition %d-%d", c.lo, c.hi-1)
 	}
+}
+
+// On a narrow database the stamp analyzes after the partition that reaches a multiple of 288 blocks,
+// not after the others, and a refresh an index rebuild made it skip runs after the next partition.
+func TestStampRefreshesStatisticsOnItsCadence(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+		withCheckpoints(ts, nil)
+		ts.GlobalBlockHeightRetention = 8
+		ts.UtxoStore.AllowRetentionBelowReorgDepth = true
+	})
+
+	analyzed := func() int64 {
+		_, err := s.pool.Exec(ctx, `SELECT pg_stat_clear_snapshot()`)
+		require.NoError(t, err)
+
+		var n int64
+		require.NoError(t, s.pool.QueryRow(ctx, `
+			SELECT coalesce(sum(st.analyze_count), 0)::bigint
+			  FROM pg_stat_all_tables st JOIN pg_inherits i ON i.inhrelid = st.relid
+			 WHERE i.inhparent = 'utxo'::regclass`).Scan(&n))
+
+		return n
+	}
+
+	// A partition with no table is skipped without completing, so mine one transaction into each.
+	ids := map[uint32]uint32{275: 1, 284: 2, 290: 3}
+
+	for h, id := range ids {
+		tx := mkTx(t, int(id)+1, 5_000)
+		_, err := s.Create(ctx, tx, h)
+		require.NoError(t, err)
+		_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: id, BlockHeight: h, OnLongestChain: true})
+		require.NoError(t, err)
+	}
+
+	before := analyzed()
+
+	stampThrough(t, s, ctx, 34, ids)
+
+	s.indexMaintenance.Lock()
+	stampThrough(t, s, ctx, 35, ids)
+	s.indexMaintenance.Unlock()
+	require.True(t, s.statisticsPending.Load(), "partition 280-287 reaches 288; its refresh was skipped for the rebuild")
+
+	stampThrough(t, s, ctx, 36, ids)
+	require.False(t, s.statisticsPending.Load())
+
+	// Statistics reach pg_stat_all_tables asynchronously, so wait for the one refresh, then make
+	// sure no other partition added a second.
+	require.Eventually(t, func() bool { return analyzed() > before }, 15*time.Second, 200*time.Millisecond)
+	time.Sleep(2 * time.Second)
+	require.Equal(t, before+int64(len(utxoLeaves(t, s, ctx))), analyzed(), "one refresh, after partition 288-295")
+}
+
+func utxoLeaves(t *testing.T, s *Store, ctx context.Context) []string {
+	t.Helper()
+
+	rows, err := s.pool.Query(ctx, `SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'utxo'::regclass`)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var leaves []string
+
+	for rows.Next() {
+		var l string
+		require.NoError(t, rows.Scan(&l))
+		leaves = append(leaves, l)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return leaves
 }
