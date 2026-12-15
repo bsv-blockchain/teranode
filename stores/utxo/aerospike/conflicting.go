@@ -173,24 +173,30 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 	// The client reports a record the server rejected on the record, not in the batch error.
 	// A missing record is skipped, as the Lua path's TX_NOT_FOUND status is below.
-	var recordErr error
+	// errors.Join keeps the first error's code only when that error is not nil, so the
+	// rejections are collected and joined once, storage error first.
+	var recordErrs []error
 
 	for i, record := range batchRecords {
 		if recErr := record.BatchRec().Err; recErr != nil {
 			s.demoteNativeOnUnsupported(recErr)
 
 			if !isKeyNotFound(recErr) {
-				recordErr = errors.Join(recordErr, errors.NewStorageError("could not write the conflicting flag of %s", batchTxHashes[i].String(), recErr))
+				recordErrs = append(recordErrs, errors.NewStorageError("could not write the conflicting flag of %s", batchTxHashes[i].String(), recErr))
 			}
 		}
 	}
 
 	if err := s.propagateConflictingDAHSignals(batchRecords, batchTxHashes, s.GetBlockHeight()); err != nil {
-		return nil, nil, errors.Join(recordErr, err)
+		if len(recordErrs) == 0 {
+			return nil, nil, err
+		}
+
+		return nil, nil, errors.Join(append(recordErrs, err)...)
 	}
 
-	if recordErr != nil {
-		return nil, nil, recordErr
+	if len(recordErrs) > 0 {
+		return nil, nil, errors.Join(recordErrs...)
 	}
 
 	return affectedParentSpends, spendingTxHashes, nil
