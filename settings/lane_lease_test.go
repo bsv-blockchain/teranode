@@ -104,21 +104,24 @@ func TestCheckNettedListWrite(t *testing.T) {
 }
 
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
-// node mid-conversion keeps counting what is missing instead of refusing it.
+// node mid-conversion keeps counting what is missing instead of refusing it. The running cap acts
+// under strict lane input except at lanes, where a block no longer clears the mark its lock reads.
 func TestLaneStrict(t *testing.T) {
 	tests := []struct {
 		name     string
 		step     LaneMigration
 		finished bool
 		want     bool
+		capActs  bool
 	}{
-		{"off", LaneMigrationOff, false, false},
-		{"off with the conversion finished", LaneMigrationOff, true, false},
-		{"shadow", LaneMigrationShadow, false, false},
-		{"shadow with the conversion finished", LaneMigrationShadow, true, true},
-		{"rows", LaneMigrationRows, false, true},
-		{"lanes", LaneMigrationLanes, false, true},
-		{"unknown value", LaneMigration("on"), true, false},
+		{"off", LaneMigrationOff, false, false, false},
+		{"off with the conversion finished", LaneMigrationOff, true, false, false},
+		{"shadow", LaneMigrationShadow, false, false, false},
+		{"shadow with the conversion finished", LaneMigrationShadow, true, true, true},
+		{"rows", LaneMigrationRows, false, true, true},
+		{"lanes", LaneMigrationLanes, false, true, false},
+		{"lanes with the conversion finished", LaneMigrationLanes, true, true, false},
+		{"unknown value", LaneMigration("on"), true, false, false},
 	}
 
 	for _, tt := range tests {
@@ -128,6 +131,7 @@ func TestLaneStrict(t *testing.T) {
 			s.UtxoStore.SetLaneConversionFinished(tt.finished)
 
 			require.Equal(t, tt.want, s.UtxoStore.LaneStrict())
+			require.Equal(t, tt.capActs, s.UtxoStore.RunningCapActs())
 		})
 	}
 }

@@ -117,8 +117,10 @@ type ClientI interface {
 	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
-	//     the longest chain, in TxInpoints parent order, 0 for the others; nil unless strict lane
-	//     input, where block assembly holds the transaction if such a parent is over the running cap
+	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
+	//     strict or no parent is still unmined. Where the running cap acts (not at lanes) block assembly
+	//     holds the transaction if such a parent is over the cap; the pruner's creating sweep passes
+	//     nil, so its records are not held
 	//
 	// Returns:
 	//   - bool: True if storage was successful
@@ -283,8 +285,10 @@ type Store interface {
 	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
-	//     the longest chain, in TxInpoints parent order, 0 for the others; nil unless strict lane
-	//     input, where block assembly holds the transaction if such a parent is over the running cap
+	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
+	//     strict or no parent is still unmined. Where the running cap acts (not at lanes) block assembly
+	//     holds the transaction if such a parent is over the cap; the pruner's creating sweep passes
+	//     nil, so its records are not held
 	//
 	// Returns:
 	//   - bool: True if storage was successful

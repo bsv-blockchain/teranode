@@ -1191,8 +1191,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// read with the parents at utxostore_laneMigration shadow; nil otherwise.
 		parentLanes []uint64
 		// unminedParentLanes is parentLanes for the parents still unmined on the longest chain, zero
-		// for the others, under strict lane input and when there is one; nil otherwise. Block
-		// assembly holds a child whose such parent is over the running cap.
+		// for the others, under strict lane input and when there is one; nil otherwise. Where the
+		// running cap acts (not at lanes) block assembly holds a child whose such parent is over it.
 		unminedParentLanes []uint64
 	)
 

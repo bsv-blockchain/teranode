@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -44,9 +47,19 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 type capPositionStore struct {
 	utxo.Store
 	positions map[chainhash.Hash]uint64
-	// mined are mined on the longest chain, so LockUnmined skips them; lockFail fails it
-	mined    map[chainhash.Hash]bool
+	// mined, conflicting and gone change in the store as LockUnmined starts, as a block, a conflict or
+	// a delete landing between the reload's read and its lock would, and it skips them; lockFail fails it
+	mined       map[chainhash.Hash]bool
+	conflicting map[chainhash.Hash]bool
+	gone        map[chainhash.Hash]bool
+	// cleared is conflicting with its unmined mark cleared too
+	cleared  map[chainhash.Hash]bool
 	lockFail error
+	// decorateFail, decorateItemFail and decorateHang act on a BatchDecorate that reads decorateTarget
+	decorateTarget   chainhash.Hash
+	decorateFail     error
+	decorateItemFail error
+	decorateHang     bool
 	// lockHang holds LockUnmined until the call's context ends, and so does lockHangOver for a call of
 	// more hashes than it, while set
 	lockHang     bool
@@ -68,7 +81,25 @@ func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.H
 	var unmined []chainhash.Hash
 
 	for _, hash := range hashes {
-		if !s.mined[hash] {
+		switch {
+		case s.mined[hash]:
+			if _, err := s.Store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 9, OnLongestChain: true}); err != nil {
+				return nil, nil, err
+			}
+		case s.conflicting[hash]:
+			// the SQL store's SetConflicting needs the parents' scripts, which these records lack
+			if _, err := s.Store.(*utxosql.Store).RawDB().ExecContext(ctx, "UPDATE transactions SET conflicting = ? WHERE hash = ?", true, hash[:]); err != nil {
+				return nil, nil, err
+			}
+		case s.cleared[hash]:
+			if _, err := s.Store.(*utxosql.Store).RawDB().ExecContext(ctx, "UPDATE transactions SET conflicting = ?, unmined_since = NULL WHERE hash = ?", true, hash[:]); err != nil {
+				return nil, nil, err
+			}
+		case s.gone[hash]:
+			if err := s.Store.Delete(ctx, &hash); err != nil {
+				return nil, nil, err
+			}
+		default:
 			unmined = append(unmined, hash)
 		}
 	}
@@ -78,6 +109,58 @@ func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.H
 	}
 
 	return unmined, nil, nil
+}
+
+// BatchDecorate fails, or hangs until its context ends (else for 2s, then reads), as set, on a read
+// that asks for decorateTarget; decorateFail also hands back a record that looks mined, as a failed
+// call's partial results may.
+func (s *capPositionStore) BatchDecorate(ctx context.Context, unresolved []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	targeted := false
+
+	for _, u := range unresolved {
+		if u.Hash == s.decorateTarget {
+			targeted = true
+		}
+	}
+
+	if targeted && s.decorateHang {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	if targeted && s.decorateFail != nil {
+		for _, u := range unresolved {
+			u.Data = &meta.Data{}
+		}
+
+		return s.decorateFail
+	}
+
+	if err := s.Store.BatchDecorate(ctx, unresolved, fieldNames...); err != nil {
+		return err
+	}
+
+	// Aerospike returns only the bins asked for; the SQL store reads conflicting on every read
+	if !slices.Contains(fieldNames, fields.Conflicting) {
+		for _, u := range unresolved {
+			if u.Data != nil {
+				u.Data.Conflicting = false
+			}
+		}
+	}
+
+	if targeted && s.decorateItemFail != nil {
+		for _, u := range unresolved {
+			if u.Hash == s.decorateTarget {
+				u.Err = s.decorateItemFail
+			}
+		}
+	}
+
+	return nil
 }
 
 func (s *capPositionStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
@@ -152,14 +235,19 @@ func capRecordLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
 
 // The validator-unlock race left S locked over the cap and its child C unlocked. Under strict lane
 // input the reload loads neither and locks C again; fresh and quiet-lane records load as today, and
-// at shadow before the conversion everything loads and is only counted.
+// at shadow before the conversion, and at lanes, everything loads and is only counted.
 func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	for _, diskSort := range []bool{false, true} {
-		for _, strict := range []bool{true, false} {
-			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + map[bool]string{true: ", strict", false: ", shadow count only"}[strict]
+		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
+			strict := step == "strict"
+			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
-				ba, utxoStore := newCapReloadTest(t, strict, diskSort, capReloadClient{})
+				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", diskSort, capReloadClient{})
+
+				if step == "lanes count only" {
+					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				}
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
 				child := createCapRecord(t, utxoStore, stuck, 2, lane.Pack(3, 150), false)
@@ -195,18 +283,23 @@ func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	}
 }
 
-// Under strict lane input a reload that cannot read the cap, or reads one with an unknown lane (which
-// caps nothing), fails and is retried; at shadow before the conversion it loads as today.
+// Where the cap acts a reload that cannot read the cap, or reads one with an unknown lane (which caps
+// nothing), fails and is retried; at shadow before the conversion, and at lanes, it loads as today.
 func TestRunningCapReloadCapReadFailure(t *testing.T) {
 	for _, failure := range []capReloadClient{
 		{err: errors.NewServiceError("blockchain unavailable")},
 		{unknown: []uint8{3}},
 	} {
-		for _, strict := range []bool{true, false} {
-			name := map[bool]string{true: "read fails", false: "unknown lane"}[failure.err != nil] + map[bool]string{true: ", strict", false: ", shadow count only"}[strict]
+		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
+			strict := step == "strict"
+			name := map[bool]string{true: "read fails", false: "unknown lane"}[failure.err != nil] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
-				ba, utxoStore := newCapReloadTest(t, strict, false, failure)
+				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", false, failure)
+
+				if step == "lanes count only" {
+					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				}
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
 				fresh := createCapRecord(t, utxoStore, chainhash.HashH([]byte("fresh-parent")), 3, lane.Pack(3, 200), false)
@@ -244,7 +337,7 @@ func TestRunningCapReloadLock(t *testing.T) {
 
 				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
-				require.Equal(t, readLocked, capRecordLocked(t, utxoStore, stuck), "the lock leaves a mined record as it is")
+				require.False(t, capRecordLocked(t, utxoStore, stuck), "the block's mine unlocked it, and the lock left it so")
 				require.True(t, capRecordLocked(t, utxoStore, other))
 				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
 				require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of the mined record loads")
@@ -253,6 +346,66 @@ func TestRunningCapReloadLock(t *testing.T) {
 				require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
 			})
 		}
+	}
+
+	// The store's lock also skips a record conflicting or deleted since the read; that is no mine, so its
+	// child stays out and is locked.
+	for _, diskSort := range []bool{false, true} {
+		for _, how := range []string{"conflicting", "deleted", "conflicting with its unmined mark cleared"} {
+			t.Run(fmt.Sprintf("a record the lock skips as %s keeps its child out, disk sort %t", how, diskSort), func(t *testing.T) {
+				ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
+
+				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+				child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
+
+				switch how {
+				case "conflicting":
+					utxoStore.conflicting = map[chainhash.Hash]bool{stuck: true}
+				case "deleted":
+					utxoStore.gone = map[chainhash.Hash]bool{stuck: true}
+				default:
+					utxoStore.cleared = map[chainhash.Hash]bool{stuck: true}
+				}
+
+				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of a record that was not mined stays out")
+				require.True(t, capRecordLocked(t, utxoStore, child), "and is locked")
+				require.InDelta(t, 2, capDroppedSet(t), 0, "both are kept as dropped")
+			})
+		}
+	}
+
+	// The second read of a record the lock skipped fails the load when it fails, when one record's read
+	// fails, or when it outlives its deadline; nothing it did not read is taken as mined.
+	for _, failure := range []string{"the read fails", "one record's read fails", "the read outlives its deadline"} {
+		t.Run(failure, func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+
+			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+			child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
+
+			utxoStore.conflicting = map[chainhash.Hash]bool{stuck: true}
+			utxoStore.decorateTarget = stuck
+
+			switch failure {
+			case "the read fails":
+				utxoStore.decorateFail = errors.NewStorageError("read refused")
+			case "one record's read fails":
+				utxoStore.decorateItemFail = errors.NewStorageError("record unreadable")
+			default:
+				old := reloadCapLockTimeout
+				reloadCapLockTimeout = 50 * time.Millisecond
+
+				t.Cleanup(func() { reloadCapLockTimeout = old })
+
+				utxoStore.decorateHang = true
+			}
+
+			require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child))
+		})
 	}
 
 	for _, hang := range []bool{false, true} {
@@ -314,7 +467,7 @@ func TestRunningCapReloadKeepsItsOwnCopyOfASkippedDescendant(t *testing.T) {
 	root, child := chainhash.HashH([]byte("root")), chainhash.HashH([]byte("child"))
 	parents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{root}, []uint32{1, 0})
 
-	r := &reloadCap{strict: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+	r := &reloadCap{acts: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
 	batch := []*utxo.UnminedTransaction{{Node: &subtreepkg.Node{Hash: child, Fee: 7}, TxInpoints: &parents, LanePosition: lane.Pack(3, 150)}}
 
 	kept, _ := r.filterDescendants(batch, nil)

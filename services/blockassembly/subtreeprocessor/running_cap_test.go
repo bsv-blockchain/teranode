@@ -118,7 +118,12 @@ func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.Unresolv
 			continue
 		}
 
-		read.Data.Conflicting = read.Data.Conflicting || s.conflicting[read.Hash]
+		// Aerospike returns only the bins asked for; the SQL store reads conflicting on every read
+		if slices.Contains(fieldNames, fields.Conflicting) {
+			read.Data.Conflicting = read.Data.Conflicting || s.conflicting[read.Hash]
+		} else {
+			read.Data.Conflicting = false
+		}
 
 		if s.mined[read.Hash] {
 			read.Data.UnminedSince = 0
@@ -281,6 +286,19 @@ type capFixture struct {
 	readErr  atomic.Pointer[error]
 	readGate atomic.Pointer[chan struct{}]
 	unknown  atomic.Bool
+}
+
+// newCapFixtureAt is newCapFixture at a named step: "strict" (shadow after the conversion), "lanes, count
+// only" (lanes after the conversion), or a count-only shadow before it.
+func newCapFixtureAt(t testing.TB, step string) *capFixture {
+	t.Helper()
+
+	f := newCapFixture(t, step != "shadow, count only")
+	if step == "lanes, count only" {
+		f.stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	}
+
+	return f
 }
 
 func newCapFixture(t testing.TB, strict bool) *capFixture {
@@ -522,12 +540,14 @@ func TestRunningCapWalkFindsTheTxsOverTheCap(t *testing.T) {
 }
 
 // After a block, under strict lane input, the pooled tx over the cap and its pooled descendants at
-// any depth are locked and then dropped; the rest stay. At shadow before the conversion the block only
-// counts what is over and locks nothing.
+// any depth are locked and then dropped; the rest stay. At shadow before the conversion, and at lanes,
+// the block only counts what is over and locks nothing.
 func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
-	for _, strict := range []bool{true, false} {
-		t.Run(map[bool]string{true: "strict", false: "shadow, count only"}[strict], func(t *testing.T) {
-			f := newCapFixture(t, strict)
+	for _, step := range []string{"strict", "shadow, count only", "lanes, count only"} {
+		strict := step == "strict"
+
+		t.Run(step, func(t *testing.T) {
+			f := newCapFixtureAt(t, step)
 
 			stuck, child, grandchild := capTxHash("stuck"), capTxHash("child"), capTxHash("grandchild")
 			fresh, quiet, none := capTxHash("fresh"), capTxHash("quiet"), capTxHash("none")
@@ -821,22 +841,23 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.False(t, f.store.isLocked(plainChild), "a not-mined arrival's pool is not walked")
 	})
 
-	t.Run("shadow, count only", func(t *testing.T) {
-		f := newCapFixture(t, false)
-		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+	for _, step := range []string{"shadow, count only", "lanes, count only"} {
+		t.Run(step, func(t *testing.T) {
+			f := newCapFixtureAt(t, step)
+			f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 
-		held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
-		require.NoError(t, err)
-		require.Nil(t, held,
-			"nothing is held below strict lane input")
+			held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "nothing is held where the cap only counts")
 
-		counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
-		late := capTxHash("late")
+			counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
+			late := capTxHash("late")
 
-		require.Equal(t, []chainhash.Hash{late}, f.filter(capTx{late, capTxHash("late-parent"), capOverPosition}))
-		require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))-counted, 0)
-		require.Zero(t, f.stp.capDroppedCount.Load())
-	})
+			require.Equal(t, []chainhash.Hash{late}, f.filter(capTx{late, capTxHash("late-parent"), capOverPosition}))
+			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))-counted, 0)
+			require.Zero(t, f.stp.capDroppedCount.Load())
+		})
+	}
 
 	t.Run("dequeue locks at once", func(t *testing.T) {
 		f := newCapFixture(t, true)
@@ -1308,10 +1329,13 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 }
 
 // At expiry a dropped child rejoins the pool once its parent is mined on the longest chain: a dropped
-// parent forgotten as mined, or a parent outside the dropped set mined while the child was kept.
+// parent forgotten as mined, or a parent outside the dropped set mined while the child was kept. A
+// parent in a conflict whose unmined mark is clear is not mined, so the child stays out.
 func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
-	for _, parentDropped := range []bool{true, false} {
-		t.Run(fmt.Sprintf("parent dropped %v", parentDropped), func(t *testing.T) {
+	for _, tc := range []struct{ parentDropped, conflicting bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		parentDropped := tc.parentDropped
+
+		t.Run(fmt.Sprintf("parent dropped %v, conflicting %v", parentDropped, tc.conflicting), func(t *testing.T) {
 			f := newCapFixture(t, true)
 			ctx := t.Context()
 
@@ -1334,8 +1358,21 @@ func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
 
 			f.store.setMined(parent)
 
+			if tc.conflicting {
+				f.store.mu.Lock()
+				f.store.conflicting = map[chainhash.Hash]bool{parent: true}
+				f.store.mu.Unlock()
+			}
+
 			f.stp.expireCapDrops(ctx, f.capView(expiry))
 			f.stp.readmitCapDrops(ctx, f.capView(expiry))
+
+			if tc.conflicting {
+				f.requireInPool(t, false, child)
+				require.Contains(t, f.stp.capDropped, child, "a child of a conflicting parent stays dropped")
+
+				return
+			}
 
 			f.requireInPool(t, true, child)
 			require.False(t, f.store.isLocked(child))
@@ -1453,9 +1490,9 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 	}
 }
 
-// The cap is read in the background after each block. A failed read, or under strict one with an
-// unknown lane, leaves the previous cap; a read a reorg or reset overtook, or one for a lower block
-// than the published cap, is discarded.
+// The cap is read in the background after each block. A failed read, or where the cap acts one with
+// an unknown lane, leaves the previous cap; at lanes, where it only counts, that read is published. A
+// read a reorg or reset overtook, or one for a lower block than the published cap, is discarded.
 func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -1500,6 +1537,14 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 
 	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 6})
 	require.Equal(t, uint32(capTestTip+4), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
+
+	atLanes := newCapFixtureAt(t, "lanes, count only")
+	failures = promtestutil.ToFloat64(prometheusRunningCapReadFailures)
+
+	atLanes.unknown.Store(true)
+	atLanes.moveForward(t, atLanes.block(t, capTestTip, 2, capTxHash("mined-unknown-at-lanes")))
+	require.Equal(t, uint32(capTestTip), atLanes.stp.laneCap.Load().tip, "at lanes a read with an unknown lane is published")
+	require.Zero(t, promtestutil.ToFloat64(prometheusRunningCapReadFailures)-failures)
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a

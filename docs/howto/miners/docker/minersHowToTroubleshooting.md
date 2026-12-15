@@ -164,11 +164,12 @@ the last 30 seconds. A check that panics is counted in
 `teranode_utxo_stuck_flag_check_panics_total` and logged at Error level with its
 stack.
 
-Under strict lane input (`utxostore_laneMigration` `rows` or `lanes`, or
-`shadow` once the historical lane conversion has finished), block assembly drops
-an unmined transaction whose lane position is older than the running cap
-(`utxostore_unminedTxRetention` blocks, default 144), along with every pooled
-transaction that spends it, and locks their records first. A spend of a dropped
+At `utxostore_laneMigration` `rows`, or `shadow` once the historical lane
+conversion has finished, block assembly drops an unmined transaction whose lane
+position is older than the running cap (`utxostore_unminedTxRetention` blocks,
+default 144), along with every pooled
+transaction that spends it, and locks their records first. At `lanes` it only
+counts them (`action="counted"`) and locks nothing. A spend of a dropped
 transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. On
 Aerospike the lock covers a transaction's first record only, so a spend of its
 output 128 or later (`utxostore_utxoBatchSize`) is accepted by the validator;
