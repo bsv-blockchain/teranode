@@ -944,29 +944,72 @@ func TestRepository_GetTxBlockRefs_requestsOnlyThePlacementFields(t *testing.T) 
 	mockUtxoStore.AssertExpectations(t)
 }
 
-// GetTxFundingRecord names its fields, because a store's default read leaves some out: Aerospike's
-// default read has no UnminedSince (measured on a real Aerospike: an unmined record read back 0 by
-// default and its height with the field named), so an unconfirmed funding transaction would have
-// read as "funding unknown".
+// Only a measured transaction within the wire budget may trigger a second,
+// body-bearing read. Flags and placement still matter without the body.
 func TestRepository_GetTxFundingRecord_requestsTheStatusFields(t *testing.T) {
-	repo, mockUtxoStore, _ := newRepoWithMockedUtxoStore(t)
-
-	hash, err := chainhash.NewHashFromStr("0303030303030303030303030303030303030303030303030303030303030303")
-	require.NoError(t, err)
-
-	want := []fields.FieldName{fields.Tx, fields.IsCoinbase, fields.BlockIDs, fields.BlockHeights,
+	hash := chainhash.HashH([]byte{3})
+	probe := []fields.FieldName{fields.SizeInBytes, fields.IsCoinbase, fields.BlockIDs, fields.BlockHeights,
 		fields.UnminedSince, fields.Conflicting, fields.Locked}
-	require.Equal(t, want, repository.TxFundingRecordFields)
+	body := append([]fields.FieldName{fields.Tx, fields.BoundedTx}, probe...)
+	require.Equal(t, body, repository.TxFundingRecordFields)
 
-	mockUtxoStore.On("Get", mock.Anything, hash, want).
-		Return(&meta.Data{IsCoinbase: true, UnminedSince: 800, Locked: true}, nil)
+	for _, tc := range []struct {
+		name     string
+		size     uint64
+		readBody bool
+	}{
+		{"unknown", 0, false},
+		{"small", 100, true},
+		{"at limit", fields.MaxBoundedTxBytes, true},
+		{"over limit", fields.MaxBoundedTxBytes + 1, false},
+		{"overflow", ^uint64(0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, store, _ := newRepoWithMockedUtxoStore(t)
+			data := &meta.Data{SizeInBytes: tc.size, IsCoinbase: true, UnminedSince: 800, Locked: true}
+			store.On("Get", mock.Anything, &hash, probe).Return(data, nil).Once()
+			if tc.readBody {
+				full := *data
+				full.Tx = bt.NewTx()
+				store.On("Get", mock.Anything, &hash, body).Return(&full, nil).Once()
+			}
+			got, err := repo.GetTxFundingRecord(t.Context(), &hash)
+			require.NoError(t, err)
+			require.Equal(t, tc.readBody, got.Tx != nil)
+			require.True(t, got.IsCoinbase)
+			require.True(t, got.Locked)
+			require.Equal(t, uint32(800), got.UnminedSince)
+			store.AssertExpectations(t)
+		})
+	}
+}
 
-	got, err := repo.GetTxFundingRecord(context.Background(), hash)
+// A stalled detached read must release its permit even if the store only
+// returns when its context expires.
+func TestRepository_GetTxFundingRecord_detachedReadTimeout(t *testing.T) {
+	repo, store, _ := newRepoWithMockedUtxoStoreWith(t, func(s *settings.Settings) {
+		s.Asset.ConcurrencyGetTransactionMeta = 1
+		s.Asset.FundingDetachedReadTimeout = 50 * time.Millisecond
+	})
+	hash := chainhash.HashH([]byte{4})
+	store.On("Get", mock.Anything, &hash, mock.Anything).Return(&meta.Data{SizeInBytes: 100}, nil).Once()
+	store.On("Get", mock.Anything, &hash, repository.TxFundingRecordFields).Run(func(args mock.Arguments) {
+		ctx := args.Get(0).(context.Context)
+		select {
+		case <-ctx.Done():
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing funding read deadline")
+		}
+	}).Return(nil, context.DeadlineExceeded).Once()
+	_, err := repo.GetTxFundingRecord(t.Context(), &hash)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	store.On("Get", mock.Anything, &hash, mock.Anything).Return(&meta.Data{}, nil).Once()
+	_, err = repo.GetTxFundingRecord(ctx, &hash)
 	require.NoError(t, err)
-	require.True(t, got.IsCoinbase)
-	require.True(t, got.Locked)
-	require.Equal(t, uint32(800), got.UnminedSince)
-	mockUtxoStore.AssertExpectations(t)
+	store.AssertExpectations(t)
 }
 
 // GetTxFundingRecord loads the transaction body, so it takes the GetTransactionMeta permit: with
@@ -1034,7 +1077,7 @@ func TestRepository_GetTxFundingRecord_holdsThePermitUntilTheStoreHasFinished(t 
 		case <-args.Get(0).(context.Context).Done():
 		case <-release:
 		}
-	}).Return(&meta.Data{}, nil)
+	}).Return(&meta.Data{SizeInBytes: 100}, nil).Once()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1057,7 +1100,8 @@ func TestRepository_GetTxFundingRecord_holdsThePermitUntilTheStoreHasFinished(t 
 	}
 
 	close(release)
-	require.NoError(t, <-done)
+	require.ErrorIs(t, <-done, context.Canceled)
+	mockUtxoStore.AssertExpectations(t)
 }
 
 // The wait for the permit honours the caller's context; only the read, once the permit is taken, is

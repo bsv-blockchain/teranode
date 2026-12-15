@@ -331,56 +331,51 @@ func (repo *Repository) GetTxBlockRefs(ctx context.Context, hash *chainhash.Hash
 	return repo.UtxoStore.Get(ctx, hash, fields.BlockIDs, fields.BlockHeights, fields.UnminedSince)
 }
 
-// TxFundingRecordFields are the fields GetTxFundingRecord reads.
-var TxFundingRecordFields = []fields.FieldName{
-	fields.Tx, fields.IsCoinbase, fields.BlockIDs, fields.BlockHeights, fields.UnminedSince,
-	fields.Conflicting, fields.Locked,
+// Read only the size and placement first. A zero size is common on
+// outputs-only snapshots and cannot be used to admit a body read.
+var fundingMetadataFields = []fields.FieldName{
+	fields.SizeInBytes, fields.IsCoinbase, fields.BlockIDs, fields.BlockHeights,
+	fields.UnminedSince, fields.Conflicting, fields.Locked,
 }
 
-// GetTxFundingRecord reads what an output-status answer needs from the transaction that created the
-// output: the body (for the output's value and script), whether it is a coinbase, the blocks it was
-// mined in, since when it is unmined, and the transaction-level conflicting and locked flags. The
-// fields are named because a store's default read does not include all of them: Aerospike's default
-// leaves out UnminedSince.
-//
-// Unlike GetTxMeta, the transaction is returned as the store holds it. A record seeded from a UTXO
-// snapshot holds an outputs-only reconstruction with a nil hole at each output that was already
-// spent, and the caller needs those positions: on Aerospike a hole is a nil UTXO slot, which GetSpend
-// reads as unspent. The caller must check the transaction (meta.Data.TxIsSerializable and its txid)
-// before trusting a value or script from it, and must never marshal it.
-//
-// The read loads the body, so it shares the GetTransactionMeta permit
-// (asset_concurrency_get_transaction_meta): the configured bound then covers these reads process-wide.
+// TxFundingRecordFields requests the bounded body and its current flags
+// together. The preflight and the body must never supply half a record each.
+var TxFundingRecordFields = append([]fields.FieldName{fields.Tx, fields.BoundedTx}, fundingMetadataFields...)
+
+// GetTxFundingRecord returns placement and flags even when the body cannot
+// be requested. A returned body may be a snapshot reconstruction. Check
+// TxIsSerializable and the txid before taking any values from it.
 func (repo *Repository) GetTxFundingRecord(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
 	if err := acquireSemaphorePermit(ctx, repo.semGetTransactionMeta, "GetTransactionMeta"); err != nil {
 		return nil, err
 	}
 	defer releaseSemaphorePermit(repo.semGetTransactionMeta)
 
-	// A store may return from a cancelled read while its batch and external
-	// blob work carries on under its own context. The permit is the
-	// process-wide bound, so the read is detached from the caller's
-	// cancellation: the permit is held until the store's read returns. How long
-	// that takes is bounded by the store itself only on Aerospike (its batch
-	// timeout and batch-completion guard). The SQL batched Get and the utxoset
-	// getBatched wait with no deadline, and pgx sets no statement timeout, so a
-	// stalled store or a swallowed batch panic would otherwise pin this permit
-	// and the caller's body slot until restart. A ceiling bounds that: on expiry
-	// the read is cancelled and the permit released, and the caller gets a store
-	// error rather than a wrong status. The ceiling is kept at least as long as
-	// Aerospike's own bound (asset_funding_detached_read_timeout, default 10m) so
-	// an Aerospike read is never cut short. The wait for the permit above still
-	// honours the caller's context.
-	readCtx := context.WithoutCancel(ctx)
+	// Hold the same process-wide permit across both reads. Each detached
+	// operation needs its own full store timeout. A slow metadata lookup
+	// must not shorten the batch guard on a subsequent external read.
+	read := func(projection []fields.FieldName) (*meta.Data, error) {
+		readCtx := context.WithoutCancel(ctx)
+		if d := repo.settings.Asset.FundingDetachedReadTimeout; d > 0 {
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(readCtx, d)
+			defer cancel()
+		}
 
-	if d := repo.settings.Asset.FundingDetachedReadTimeout; d > 0 {
-		var cancel context.CancelFunc
-
-		readCtx, cancel = context.WithTimeout(readCtx, d)
-		defer cancel()
+		return repo.UtxoStore.Get(readCtx, hash, projection...)
 	}
 
-	return repo.UtxoStore.Get(readCtx, hash, TxFundingRecordFields...)
+	data, err := read(fundingMetadataFields)
+	if err != nil || data == nil || data.SizeInBytes == 0 || data.SizeInBytes > fields.MaxBoundedTxBytes {
+		return data, err
+	}
+
+	// The caller may have left during the first read. Do not start another.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return read(TxFundingRecordFields)
 }
 
 // GetTransaction retrieves transaction data by its hash.
