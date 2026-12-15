@@ -4941,4 +4941,12 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 			require.Equal(t, tc.want, tc.v.lockedUnmined(context.Background(), &parent, tc.record))
 		})
 	}
+
+	// A record without its position whose position read fails counts unmined, whatever its list says.
+	storeURL, err := url.Parse("sqlitememory:///locked_unmined_read")
+	require.NoError(t, err)
+	store, err := sql.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+	require.NoError(t, err)
+	unread := &Validator{settings: tSettings, logger: ulogger.TestLogger{}, utxoStore: store}
+	require.True(t, unread.lockedUnmined(context.Background(), &chainhash.Hash{0xEE}, &meta.Data{Locked: true, BlockIDs: []uint32{1}}))
 }
