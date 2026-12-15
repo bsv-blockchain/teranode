@@ -8240,6 +8240,21 @@
 <td><code>--reopen</code> - Record an empty, unfinished segment so off may start</td>
 </tr>
 <tr>
+<td></td>
+<td></td>
+<td><code>--count-only</code> - Write the numbering's manifest, no segment</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td><code>--work-dir</code> - Scratch directory (default: the manifest's)</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td><code>--seen-cache-mib</code> - Placed-set block cache (default: 64)</td>
+</tr>
+<tr>
 <td><code>free-spent-output</code></td>
 <td>Free one output still spent by a transaction</td>
 <td><code>--parent</code> - Parent transaction id (required)</td>
@@ -8612,6 +8627,18 @@ record. A store with gaps is listed and no segment is recorded, but what the sca
 <code>--dry-run</code> fills nothing and writes no lane map row, manifest or segment; opening the stores
 still makes their normal startup writes (see <code>--help</code>). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.</p>
+<p>The same scan also numbers the store: each transaction without a lane position, other than a
+coinbase, is given a lane 255 position. <code>--count-only</code> writes that numbering to the assignment
+manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
+main-chain block's mined step is unfinished (<code>mined_set</code> false), since it would count that block's
+transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
+(<code>--help</code> lists them). A run without it that finds transactions to number lists them as gaps and
+writes no manifest.</p>
+<p>A run that scans builds a scratch index under <code>--work-dir</code>, by default the manifest's directory,
+and a run that numbers a manifest from that index also builds a set of placed transactions there.
+A dry run builds only the index. A run that stops before the scan, because the newest segment is
+already complete at the best block, and <code>--reopen</code> build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
+every table), so point <code>--work-dir</code> at a volume with room for it.</p>
 <p>At <code>off</code>, a process that creates records, a seeder run that imports UTXOs (any run without
 <code>-skipUTXOs</code>) and seedimport refuse to start while the conversion is complete. <code>--reopen</code> records an empty, unfinished segment above the complete one, so
 they may start; shadow is then not strict until a run without <code>--reopen</code> completes a segment again.</p>
@@ -8619,7 +8646,10 @@ they may start; shadow is then not strict until a run without <code>--reopen</co
 <ul>
 <li><code>--manifest</code>: Path of the assignment manifest to write, or to continue after a failed run (required unless <code>--dry-run</code>)</li>
 <li><code>--dry-run</code>: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment</li>
-<li><code>--reopen</code>: Record an empty, unfinished segment above a complete one, with no audit</li>
+<li><code>--reopen</code>: Record an empty, unfinished segment above a complete one, with no audit; refuses <code>--count-only</code></li>
+<li><code>--count-only</code>: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same <code>--manifest</code> to continue it</li>
+<li><code>--work-dir</code>: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a <code>--dry-run</code> without one)</li>
+<li><code>--seen-cache-mib</code>: Block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)</li>
 <li><code>--workers</code>, <code>--samples</code>, <code>--parent-samples</code>: as for <code>audit-lane-coverage</code></li>
 </ul>
 <p><code>teranode-cli convert-lane-history --help</code> has the full rules.</p>
