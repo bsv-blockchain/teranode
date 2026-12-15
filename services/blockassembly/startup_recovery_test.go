@@ -242,6 +242,62 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		mockStore.AssertExpectations(t)
 		mockStore.AssertNotCalled(t, "Get", mock.Anything, mock.Anything, mock.Anything)
 	})
+
+	for _, tc := range []struct {
+		name       string
+		position   uint64
+		index      bool
+		wantCount  int
+		wantError  bool
+		readInputs bool
+	}{
+		{"lanes: mined transaction with pruned parent", lane.Pack(1, 5), true, 0, false, false},
+		{"lanes: unmined transaction with unreadable inputs", lane.Pack(1, 9), true, 1, false, true},
+		{"lanes: position below index coverage", lane.Pack(1, 3), true, 0, true, false},
+		{"lanes: missing position", 0, true, 0, true, false},
+		{"lanes: index unavailable", lane.Pack(1, 5), false, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+			if tc.index {
+				rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5))
+				require.NoError(t, err)
+				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				best := model.GenesisBlockHeader
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: 1, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+				require.NoError(t, idx.SetTip(*best.Hash()))
+				lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+			}
+
+			mockStore := new(utxostore.MockUtxostore)
+			mockBC := &blockchain.Mock{}
+			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32{7}, nil).Once()
+			iter := new(utxostore.MockUnminedTxIterator)
+			txHash := chainhash.HashH([]byte(tc.name))
+			iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{Node: &subtreepkg.Node{Hash: txHash}, LanePosition: tc.position}}, nil).Once()
+			if !tc.wantError {
+				iter.On("Next", mock.Anything).Return(nil, nil).Once()
+			}
+			iter.On("Close").Return(nil).Once()
+			mockStore.On("GetUnminedTxIterator").Return(iter, nil).Once()
+			if tc.readInputs {
+				mockStore.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.NewProcessingError("missing parent")).Once()
+			}
+			t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t); iter.AssertExpectations(t) })
+			cfg := createTestSettings(t)
+			cfg.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: mockStore, blockchainClient: mockBC}
+			ba.setBestBlockHeader(model.GenesisBlockHeader, 1)
+			count, err := ba.CheckInputValidation(t.Context())
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.wantCount, count)
+			}
+		})
+	}
 }
 
 // CheckBlockAssemblyValidateInputs surfaces the invalid count as a gRPC error
