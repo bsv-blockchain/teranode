@@ -54,6 +54,7 @@ func TestCompareLaneMembership(t *testing.T) {
 	cases := []struct {
 		name              string
 		duplicateCoinbase bool
+		sampled           bool
 		members           uint64
 		taken             map[uint8][]uint64
 		answers           map[string]utxo.MinedLaneAnswers
@@ -87,6 +88,19 @@ func TestCompareLaneMembership(t *testing.T) {
 			answers:    map[string]utxo.MinedLaneAnswers{lua: answersOf(map[uint8][]uint64{9: {5}}, 0, 0)},
 			outcome:    lane.MembershipMismatch,
 			mismatches: []membershipMismatch{{kind: lane.MembershipUnder, lane: 9, route: lua, count: 1, positions: []uint64{5}}},
+		},
+		{
+			name: "a sample finds an under-claim", members: 2, sampled: true,
+			taken:      map[uint8][]uint64{3: {10, 11, 12}},
+			answers:    map[string]utxo.MinedLaneAnswers{lua: answersOf(map[uint8][]uint64{3: {10, 13}}, 0, 0)},
+			outcome:    lane.MembershipMismatch,
+			mismatches: []membershipMismatch{{kind: lane.MembershipUnder, lane: 3, route: lua, count: 1, positions: []uint64{13}}},
+		},
+		{
+			name: "a sample does not judge row positions outside it", members: 2, sampled: true,
+			taken:   map[uint8][]uint64{3: {10, 11, 14}, lane.CoinbaseLane: {blockID}},
+			answers: map[string]utxo.MinedLaneAnswers{lua: answersOf(map[uint8][]uint64{3: {10, 11}}, 0, 0)},
+			outcome: lane.MembershipMatch,
 		},
 		{
 			name: "over-claim", members: 2,
@@ -208,7 +222,7 @@ func TestCompareLaneMembership(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			res := compareLaneMembership(blockID, c.duplicateCoinbase, c.members, takenOf(c.taken), c.answers)
+			res := compareLaneMembership(blockID, c.duplicateCoinbase, c.members, takenOf(c.taken), c.answers, c.sampled)
 
 			require.Equal(t, c.outcome, res.outcome())
 			require.ElementsMatch(t, c.mismatches, res.mismatches)
@@ -469,7 +483,7 @@ func BenchmarkLaneMembership(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				if res := compareLaneMembership(7, false, uint64(members), taken, answers); res.outcome() != lane.MembershipMatch {
+				if res := compareLaneMembership(7, false, uint64(members), taken, answers, false); res.outcome() != lane.MembershipMatch {
 					b.Fatalf("%+v", res)
 				}
 			}
