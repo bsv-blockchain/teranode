@@ -113,6 +113,25 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 
 	// A rejection stamped on one record, in either batch SetConflicting sends: the parent's
 	// conflictingChildren update, or the transaction's own flag write.
+	// A parent that is gone has no conflictingChildren list to update; the transaction is still marked.
+	t.Run("a parent that is gone is skipped and the transaction is marked", func(t *testing.T) {
+		*fx = *newTxFixtures(t)
+
+		// tx spends a grandparent that is never created.
+		grandparent := uniqueTx(tests.ParentTx.Clone())
+		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+
+		_, err := store.Create(ctx, fx.tx, 1000)
+		require.NoError(t, err)
+
+		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
+		require.NoError(t, err)
+
+		meta, err := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Conflicting)
+		require.NoError(t, err)
+		require.True(t, meta.Conflicting)
+	})
+
 	// A missing flag record is skipped, and PARAMETER_ERROR on a native write turns native ops off.
 	parentOf := func(grandparent, _ *bt.Tx) *chainhash.Hash { return grandparent.TxIDChainHash() }
 	txOf := func(_, tx *bt.Tx) *chainhash.Hash { return tx.TxIDChainHash() }
