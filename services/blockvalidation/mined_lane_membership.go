@@ -101,9 +101,11 @@ func (r membershipResult) outcome() string {
 // answers, what its members' mined write returned by route. members is the number of the block's
 // transactions besides its coinbase; one the write returned nothing for has no record. blockID is
 // the block's ID, whose coinbase lane position its rows may list; duplicateCoinbase marks one of the
-// two blocks whose coinbase repeats an earlier block's.
+// two blocks whose coinbase repeats an earlier block's. sampled is set for the lanes sample check,
+// whose answers are a sample of the members: over-claims are not judged, since every row position
+// outside the sample would read as one, and only under-claims and shared positions are found.
 func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint64, taken map[uint8]*roaring64.Bitmap,
-	answers map[string]utxo.MinedLaneAnswers) membershipResult {
+	answers map[string]utxo.MinedLaneAnswers, sampled bool) membershipResult {
 	var (
 		res        membershipResult
 		answered   uint64
@@ -198,6 +200,10 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 
 	res.partial = unanswered > 0
 
+	if sampled {
+		return res
+	}
+
 	for _, l := range sortedLanes(taken) {
 		over := taken[l].Clone()
 		if u := union[l]; u != nil {
@@ -278,6 +284,14 @@ func sortedLanes(m map[uint8]*roaring64.Bitmap) []uint8 {
 	return out
 }
 
+// logMembershipMismatch counts mismatch m of block, stored as blockID, and logs it at error level
+// with the lane_membership_mismatch marker, the block, the lane and the first positions.
+func (u *BlockValidation) logMembershipMismatch(block *model.Block, blockID uint32, m membershipMismatch) {
+	lane.CountMembershipMismatch(m.kind, m.lane, m.route, m.count)
+	u.logger.Errorf("[laneMembership][%s] lane_membership_mismatch: block %s height %d id %d has %d %s in lane %d, route %s, first positions %v",
+		block.Hash().String(), block.Hash().String(), block.Height, blockID, m.count, membershipMismatchWords[m.kind], m.lane, m.route, m.positions)
+}
+
 // checkLaneMembership runs the membership check of block, stored as blockID, whose rows hold taken,
 // against members, what its mined write returned. It counts and logs, and returns the result, which
 // only strict lane input acts on (storeMinedLaneRows). members is nil when the run made no mined
@@ -296,12 +310,10 @@ func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32
 		nonCoinbase = block.TransactionCount - 1
 	}
 
-	res := compareLaneMembership(blockID, duplicateCoinbase, nonCoinbase, taken, members.Routes())
+	res := compareLaneMembership(blockID, duplicateCoinbase, nonCoinbase, taken, members.Routes(), false)
 
 	for _, m := range res.mismatches {
-		lane.CountMembershipMismatch(m.kind, m.lane, m.route, m.count)
-		u.logger.Errorf("[laneMembership][%s] lane_membership_mismatch: block %s height %d id %d has %d %s in lane %d, route %s, first positions %v",
-			block.Hash().String(), block.Hash().String(), block.Height, blockID, m.count, membershipMismatchWords[m.kind], m.lane, m.route, m.positions)
+		u.logMembershipMismatch(block, blockID, m)
 	}
 
 	for _, e := range res.exceptions {
