@@ -25,11 +25,11 @@ import (
 // TestAlertActsOnUnspentOutputsWhoseBodyHasAgedOut drives the alert node against the utxoset
 // store after its pruner has dropped the parent's transaction body.
 //
-// The utxoset store keeps a transaction's serialized bytes for 288 blocks and drops them with
+// The utxoset store keeps a transaction's serialized bytes for the block retention and drops them with
 // the pruner, but keeps every unspent output's satoshis and locking script on its coin row for
 // as long as the output is unspent. Those two values are all a freeze, an unfreeze or a
 // reassignment needs. Reading them through Get(fields.Tx) instead made every alert operation
-// on a coin older than 288 blocks fail, although the coin is still there and still spendable
+// on a coin older than the retention fail, although the coin is still there and still spendable
 // by its owner, which is exactly the coin a court order is about.
 //
 // The body is removed by the store's own pruner pass at a height past the retention, the path
@@ -60,7 +60,7 @@ func TestAlertActsOnUnspentOutputsWhoseBodyHasAgedOut(t *testing.T) {
 	const (
 		createdAt = uint32(1_000)
 		// Far enough past createdAt that the tx_body partition holding it is below the
-		// 288-block retention cutoff.
+		// retention cutoff.
 		prunedAt = createdAt + 1_000
 	)
 
