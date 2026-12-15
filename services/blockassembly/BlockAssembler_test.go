@@ -2675,6 +2675,23 @@ func TestFixUnminedSinceInconsistencies(t *testing.T) {
 		require.Contains(t, err.Error(), "no utxostore")
 	})
 
+	// At utxostore_laneMigration lanes nothing clears unminedSince, so there is nothing to make
+	// consistent and the whole-store scan does not run.
+	t.Run("at lanes nothing is scanned", func(t *testing.T) {
+		mockStore := new(utxoStore.MockUtxostore)
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		ba := &BlockAssembler{
+			utxoStore: mockStore,
+			logger:    ulogger.TestLogger{},
+			settings:  tSettings,
+		}
+
+		require.NoError(t, ba.fixUnminedSinceInconsistencies(context.Background()))
+		mockStore.AssertNotCalled(t, "ScanInconsistentUnminedTxs")
+	})
+
 	t.Run("store returns nil iterator (SQL path) skips gracefully", func(t *testing.T) {
 		ctx := context.Background()
 		mockStore := new(utxoStore.MockUtxostore)
@@ -3935,4 +3952,48 @@ func TestLowerProcessedBlockBelow(t *testing.T) {
 	firstProcessed, _ := first.ProcessedBlock()
 	secondProcessed, _ := second.ProcessedBlock()
 	require.NotEqual(t, firstProcessed.Generation, secondProcessed.Generation, "two starts drew the same generation")
+}
+
+// At utxostore_laneMigration lanes a recheck record that cannot be written holds back only the
+// recorded tip: block assembly keeps moving onto new blocks, and records both once the write works.
+func TestSetState_AFailingRecheckRecordHoldsBackOnlyTheRecordedTip(t *testing.T) {
+	initPrometheusMetrics()
+
+	items := setupBlockAssemblyTest(t)
+	ba := items.blockAssembler
+	genesis := genesisHeader(t, items)
+
+	startReplayAt(t, items, genesis, 0)
+	moves := recordMoves(t, items)
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	counting := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
+	ba.blockchainClient = counting
+
+	// A stamped record with no lane position cannot be judged, so it stays owed throughout.
+	owed := chainhash.HashH([]byte("owed"))
+	ba.utxoStore = &failingMarkStore{Store: items.utxoStore, stamped: []chainhash.Hash{owed}}
+	ba.addSkippedForkRecheck([]chainhash.Hash{owed})
+
+	chain := buildChain(genesis, 3, 5000)
+
+	for i, header := range chain[:2] {
+		addChain(t, items, []*model.BlockHeader{header})
+		ba.processNewBlockAnnouncement(t.Context())
+
+		requireBlockAssemblyTip(t, items, chain[i])
+	}
+
+	require.Len(t, *moves, 2, "the subtree processor moved onto both blocks")
+	require.Contains(t, ba.skippedForkRecheck, owed)
+	require.Zero(t, counting.tipWrites, "no tip is recorded while the record cannot be written")
+
+	counting.failRecheck = false
+
+	addChain(t, items, chain[2:])
+	ba.processNewBlockAnnouncement(t.Context())
+
+	requireBlockAssemblyTip(t, items, chain[2])
+	require.Positive(t, counting.tipWrites)
+	require.Equal(t, []chainhash.Hash{owed}, recordedLaneRecheck(t, ba))
 }

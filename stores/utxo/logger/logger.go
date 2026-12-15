@@ -180,6 +180,11 @@ func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore ui
 	return s.store.QueryStaleCreatingTxs(ctx, unminedSinceBefore, limit)
 }
 
+// QueryCreatingTxsInRange delegates to the wrapped store.
+func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return s.store.QueryCreatingTxsInRange(ctx, from, before)
+}
+
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	s.logger.Debugf("[UTXOStore][logger][Health] : %s", caller())
 	return s.store.Health(ctx, checkLiveness)
@@ -490,6 +495,13 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 	s.logger.Debugf("[UTXOStore][logger][SetLocked] txHashes %v setValue %v err %v : %s", txHashes, setValue, err, caller())
 
 	return err
+}
+
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	locked, forkMined, err := s.store.LockUnmined(ctx, txHashes)
+	s.logger.Debugf("[UTXOStore][logger][LockUnmined] txHashes %v locked %d forkMined %d err %v : %s", txHashes, len(locked), len(forkMined), err, caller())
+
+	return locked, forkMined, err
 }
 
 func (s *Store) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {

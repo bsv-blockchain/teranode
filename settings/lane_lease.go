@@ -67,6 +67,14 @@ func (u *UtxoStoreSettings) LaneStrict() bool {
 	}
 }
 
+// RunningCapActs reports whether block assembly's running cap locks and drops what is over it, rather
+// than only counting it: under strict lane input, except at lanes. The cap's lock takes a record whose
+// unmined mark is still set as unmined, and at lanes a block no longer clears that mark
+// (StopsMinedWrites), so the lock could take a transaction a block already mined.
+func (u *UtxoStoreSettings) RunningCapActs() bool {
+	return u.LaneStrict() && !u.LaneMigration.StopsMinedWrites()
+}
+
 // SetLaneConversionFinished records whether the newest historical lane conversion segment is
 // complete, for LaneStrict. The daemon sets it once at start, before any service runs.
 func (u *UtxoStoreSettings) SetLaneConversionFinished(finished bool) {
@@ -90,6 +98,24 @@ func CheckLaneMigration(m LaneMigration) error {
 	default:
 		return errors.NewConfigurationError("utxostore_laneMigration=%q is not a known step; use off, shadow or lanes", m)
 	}
+}
+
+// CheckLaneCap refuses, at rows and lanes, a running cap (utxostore_unminedTxRetention) not below the
+// retention (global_blockHeightRetention), which the lane design requires. At off and shadow it
+// refuses nothing. It runs before the conversion record is read, so it does not cover shadow once the
+// historical conversion has finished, where the cap also acts.
+func (s *Settings) CheckLaneCap() error {
+	switch s.UtxoStore.LaneMigration {
+	case LaneMigrationRows, LaneMigrationLanes:
+	default:
+		return nil
+	}
+
+	if s.UtxoStore.UnminedTxRetention >= s.GlobalBlockHeightRetention {
+		return errors.NewConfigurationError("utxostore_unminedTxRetention (%d) must be below global_blockHeightRetention (%d) at utxostore_laneMigration=%s", s.UtxoStore.UnminedTxRetention, s.GlobalBlockHeightRetention, s.UtxoStore.LaneMigration)
+	}
+
+	return nil
 }
 
 // CheckNettedListWrite refuses utxostore_nettedListWrite at utxostore_laneMigration=lanes, where

@@ -155,7 +155,7 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 	all, notLoaded := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindNotLoaded)
 	_, agree := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
 
-	heights, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
+	heights, _, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
 	require.NoError(t, err)
 
 	// The shadow never changes the read's result: the inputs are extended from the parents and the
@@ -184,7 +184,7 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 		prefetchAll, prefetchNotLoaded := laneReaderAnswers(t, lanereader.ReaderSubtreePrefetch, lanereader.KindNotLoaded)
 		validatorAll, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
 
-		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedOutputs: prefetched})
+		_, _, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedOutputs: prefetched})
 		require.NoError(t, err)
 
 		prefetchAll2, prefetchNotLoaded2 := laneReaderAnswers(t, lanereader.ReaderSubtreePrefetch, lanereader.KindNotLoaded)
@@ -197,7 +197,7 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 	t.Run("off", func(t *testing.T) {
 		before, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
 
-		_, _, _, err := parentOutputsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
+		_, _, _, _, err := parentOutputsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
 		require.NoError(t, err)
 
 		after, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
@@ -267,7 +267,7 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 
 		before := counts()
 
-		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedOutputs: prefetchedOutputs(tx, tc.prefetched)})
+		_, _, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedOutputs: prefetchedOutputs(tx, tc.prefetched)})
 		require.NoError(t, err)
 
 		require.Equal(t, [4]float64{before[0] + 4, before[1] + 1, before[2] + 1, before[3] + 2}, counts(),

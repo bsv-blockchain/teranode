@@ -1561,6 +1561,11 @@ func (t *TxMetaCache) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBef
 	return t.utxoStore.QueryStaleCreatingTxs(ctx, unminedSinceBefore, limit)
 }
 
+// QueryCreatingTxsInRange delegates to the wrapped store.
+func (t *TxMetaCache) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return t.utxoStore.QueryCreatingTxsInRange(ctx, from, before)
+}
+
 // Close delegates to the wrapped UTXO store so its in-flight batched writes
 // are drained on shutdown. The cache itself holds only in-memory state; no
 // extra teardown is required here beyond letting it be garbage-collected
@@ -1834,6 +1839,11 @@ func (t *TxMetaCache) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, 
 // - Error if the operation fails
 func (t *TxMetaCache) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {
 	return t.utxoStore.SetLocked(ctx, txHashes, setValue)
+}
+
+// LockUnmined delegates to the wrapped store.
+func (t *TxMetaCache) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return t.utxoStore.LockUnmined(ctx, txHashes)
 }
 
 // BeginConflictIntent delegates to the wrapped store. The conflict-resolution

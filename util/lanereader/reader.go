@@ -292,6 +292,60 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 	return true, ""
 }
 
+// JudgeTaken answers whether lane position pos is taken on view, a chain of snap, for a caller
+// that must not act on a guess. judged is false when the index cannot tell: no snapshot or view, an
+// invalid position, an unread spilled row, a view whose floors or older blocks are not known, a
+// view given as a set of block IDs, which its caller may have cut to a window, a position below
+// what the index holds, or a block of the view whose rows have not come.
+func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
+	if snap == nil || view == nil || !lane.Valid(pos) {
+		return false, false
+	}
+
+	a := view.Lookup(pos)
+
+	switch {
+	case a.Mined:
+		return true, true
+	case a.Via == lane.ViaUnread,
+		view.Disconnected(),
+		view.IDSet(),
+		view.HasBlocksWithoutRows(),
+		!view.FloorValid() && snap.AnchorHeight() > 0,
+		snap.BeforeStart(pos):
+		return false, false
+	}
+
+	return false, true
+}
+
+// judgeTakenFirst is JudgeTakenWait's first answer; a test replaces it to land a row between that
+// answer and the check of whether to wait.
+var judgeTakenFirst = JudgeTaken
+
+// JudgeTakenWait is JudgeTaken for a caller that may wait, such as a one-shot command: while pos
+// needs a spilled row the lookup queued (ViaUnread), it waits for the queued reads and asks again,
+// at most three times, and stops early when ctx ends. A row that landed since the first answer is
+// asked about once more, without a wait.
+func (r *Reader) JudgeTakenWait(ctx context.Context, snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
+	taken, judged = judgeTakenFirst(snap, view, pos)
+
+	for i := 0; i < 3 && !judged && r != nil && r.over != nil && view != nil; i++ {
+		unread := view.Lookup(pos).Via == lane.ViaUnread
+		if unread && r.over.Wait(ctx) != nil {
+			break
+		}
+
+		taken, judged = JudgeTaken(snap, view, pos)
+
+		if !unread {
+			break
+		}
+	}
+
+	return taken, judged
+}
+
 // MinedOnMainChainWait is MinedOnMainChain for a caller that may wait, such as a one-shot command
 // whose index starts with nothing cached: while pos answers "not_loaded", it waits for the reads the
 // lookup queued and asks again, at most three times, and stops early when ctx ends.

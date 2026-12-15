@@ -3,18 +3,25 @@ package subtreeprocessor
 import (
 	"context"
 	"net/url"
+	"slices"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -275,6 +282,76 @@ func TestCheckMarkNotOnLongestChain(t *testing.T) {
 	// Only the tx unique to the invalid block and the tx on a forked (non-current) chain
 	// should be marked as not on the longest chain.
 	require.ElementsMatch(t, []chainhash.Hash{txOnlyInvalid, txForked}, result)
+}
+
+// laneStore reports the lane positions it holds for the records the store reads.
+type laneStore struct {
+	utxostore.Store
+	positions map[chainhash.Hash]uint64
+}
+
+func (s *laneStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, f...)
+	if data != nil && slices.Contains(f, fields.LanePosition) {
+		data.LanePosition = s.positions[*hash]
+	}
+
+	return data, err
+}
+
+// At utxostore_laneMigration lanes no mined write fills block IDs, so a transaction a lane row of the
+// chain left after the invalid block takes stays on it, and one the lane index cannot judge, or one with
+// no lane position, is not marked: the check still returns, so the reorg goes on.
+func TestCheckMarkNotOnLongestChain_AtLanesJudgesByLaneRows(t *testing.T) {
+	ctx := context.Background()
+
+	const invalidBlockID = uint32(100)
+
+	lanereader.Start(ctx, nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(ctx, nil, test.CreateBaseTestSettings(t), nil) })
+
+	mockBC := &blockchain.Mock{}
+	mockBC.On("GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything).
+		Return([]*model.BlockHeader{}, []*model.BlockHeaderMeta{{ID: 1}}, nil)
+	mockBC.On("CheckBlockIsInCurrentChain", mock.Anything, mock.Anything).Return(false, nil)
+
+	stp, store := newCheckMarkTestProcessor(t, mockBC)
+	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	// Every tx is only in the invalid block by its block IDs, so without the lane rows each is marked.
+	taken := createMinedTx(t, ctx, store, 0, invalidBlockID)
+	notTaken := createMinedTx(t, ctx, store, 1, invalidBlockID)
+	unjudged := createMinedTx(t, ctx, store, 2, invalidBlockID)
+	noPosition := createMinedTx(t, ctx, store, 3, invalidBlockID)
+
+	stp.utxoStore = &laneStore{Store: store, positions: map[chainhash.Hash]uint64{
+		taken:    lane.Pack(1, 5), // a row of the parent block took it
+		notTaken: lane.Pack(1, 9), // no row takes it
+		unjudged: lane.Pack(2, 1), // a lane the index holds nothing of
+	}}
+
+	parent := h("lanes-invalid-parent")
+
+	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5, 6))
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 99, Height: 1, Hash: parent, Parent: h("lanes-invalid-grandparent"), TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(parent))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	invalidBlock := &model.Block{
+		ID:     invalidBlockID,
+		Height: 2,
+		Header: &model.BlockHeader{Version: 1, HashPrevBlock: &parent, HashMerkleRoot: &chainhash.Hash{}},
+	}
+
+	result, err := stp.checkMarkNotOnLongestChain(ctx, invalidBlock, []chainhash.Hash{taken, notTaken, unjudged, noPosition})
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{notTaken}, result)
+
+	require.ElementsMatch(t, []chainhash.Hash{unjudged, noPosition}, stp.TakeDeferredMarkOffs(), "the ones the index cannot judge are kept for block assembly's recheck")
+	require.Empty(t, stp.TakeDeferredMarkOffs())
 }
 
 // TestCheckMarkNotOnLongestChain_TxNotFound verifies the error path when a candidate tx is
