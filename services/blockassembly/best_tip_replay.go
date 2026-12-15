@@ -632,7 +632,7 @@ func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) (judged bo
 
 	defer func() {
 		b.skippedForkRechecking = nil
-		b.saveLaneRecheck(ctx)
+		_ = b.saveLaneRecheck(ctx) // SetState writes it again before the tip
 	}()
 
 	// At utxostore_laneMigration lanes a hash may be owed because the lane index could not judge it
@@ -658,7 +658,7 @@ func (b *BlockAssembler) takeDeferredMarkOffs(ctx context.Context) {
 	if d, ok := b.subtreeProcessor.(interface{ TakeDeferredMarkOffs() []chainhash.Hash }); ok {
 		if hashes := d.TakeDeferredMarkOffs(); len(hashes) > 0 {
 			b.addSkippedForkRecheck(hashes)
-			b.saveLaneRecheck(ctx)
+			_ = b.saveLaneRecheck(ctx) // SetState writes it again before the tip
 		}
 	}
 }
@@ -666,10 +666,11 @@ func (b *BlockAssembler) takeDeferredMarkOffs(ctx context.Context) {
 // saveLaneRecheck records, at utxostore_laneMigration lanes, the transactions skippedForkRecheck
 // owes and those a recheck is checking (SkippedForkRecheckStateKey). Below lanes a hash there
 // already had its stamp taken by the mark that failed after, as on main, so nothing is recorded. A
-// record that cannot be written leaves them in memory for this process, and is logged.
-func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) {
+// record that cannot be written is logged and returned; SetState writes it again before the tip, and
+// does not write the tip while it fails.
+func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) error {
 	if b.settings == nil || b.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
-		return
+		return nil
 	}
 
 	list := make(map[chainhash.Hash]struct{}, len(b.skippedForkRecheck)+len(b.skippedForkRechecking))
@@ -683,7 +684,7 @@ func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) {
 
 	// A list the record already holds is not written again, so a recheck that judges nothing, which
 	// runs on every pass while one is owed, writes nothing.
-	if b.skippedForkRecorded != nil && len(list) == len(b.skippedForkRecorded) {
+	if len(list) == len(b.skippedForkRecorded) {
 		same := true
 
 		for hash := range list {
@@ -694,7 +695,7 @@ func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) {
 		}
 
 		if same {
-			return
+			return nil
 		}
 	}
 
@@ -704,11 +705,13 @@ func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) {
 	}
 
 	if err := b.blockchainClient.SetState(ctx, SkippedForkRecheckStateKey, value); err != nil {
-		b.logger.Errorf("[BlockAssembler] error recording %d transactions whose mark off waits for the lane index, keeping them in memory only: %v", len(list), err)
-		return
+		b.logger.Errorf("[BlockAssembler] error recording %d transactions whose mark off waits for the lane index; the tip is not recorded until they are: %v", len(list), err)
+		return errors.NewStorageError("[BlockAssembler] error writing state[%s]", SkippedForkRecheckStateKey, err)
 	}
 
 	b.skippedForkRecorded = list
+
+	return nil
 }
 
 // loadLaneRecheck puts back on skippedForkRecheck, at utxostore_laneMigration lanes, the
@@ -2050,7 +2053,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 	if len(undecided) > 0 {
 		b.logger.Warnf("[branchOnlyMeta] the lane index cannot judge %d of %d transactions against the best chain %s, first %s: left for the recheck", len(undecided), len(hashes), best.Hash(), undecided[0])
 		b.addSkippedForkRecheck(undecided)
-		b.saveLaneRecheck(ctx)
+		_ = b.saveLaneRecheck(ctx) // SetState writes it again before the tip
 	}
 
 	return kept, mined, nil

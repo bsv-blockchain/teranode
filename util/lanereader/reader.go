@@ -321,16 +321,22 @@ func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (tak
 
 // JudgeTakenWait is JudgeTaken for a caller that may wait, such as a one-shot command: while pos
 // needs a spilled row the lookup queued (ViaUnread), it waits for the queued reads and asks again,
-// at most three times, and stops early when ctx ends.
+// at most three times, and stops early when ctx ends. A row that landed since the first answer is
+// asked about once more, without a wait.
 func (r *Reader) JudgeTakenWait(ctx context.Context, snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
 	taken, judged = JudgeTaken(snap, view, pos)
 
-	for i := 0; i < 3 && !judged && r != nil && r.over != nil && view != nil && view.Lookup(pos).Via == lane.ViaUnread; i++ {
-		if r.over.Wait(ctx) != nil {
+	for i := 0; i < 3 && !judged && r != nil && r.over != nil && view != nil; i++ {
+		unread := view.Lookup(pos).Via == lane.ViaUnread
+		if unread && r.over.Wait(ctx) != nil {
 			break
 		}
 
 		taken, judged = JudgeTaken(snap, view, pos)
+
+		if !unread {
+			break
+		}
 	}
 
 	return taken, judged

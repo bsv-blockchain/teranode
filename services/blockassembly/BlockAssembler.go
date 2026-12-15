@@ -2883,6 +2883,12 @@ func (b *BlockAssembler) SetState(ctx context.Context) error {
 		return errors.NewError("bestBlockHeader is nil")
 	}
 
+	// A restart replays from the recorded tip, which redoes any deferral past it; one before it must
+	// already be in the recheck record, since nothing would redo it.
+	if err := b.saveLaneRecheck(ctx); err != nil {
+		return err
+	}
+
 	b.logger.Debugf("[BlockAssembler] setting state: %d: %s", blockHeight, blockHeader.Hash())
 
 	return b.blockchainClient.SetState(ctx, StateKey, EncodeState(blockHeader, blockHeight))

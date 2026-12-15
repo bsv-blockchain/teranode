@@ -485,18 +485,32 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.Equal(t, map[chainhash.Hash]struct{}{still: {}}, ba.skippedForkRecheck)
 	require.ElementsMatch(t, []chainhash.Hash{txs[2], still}, duringMark, "the record keeps it until its mark off is written")
 	require.Equal(t, []chainhash.Hash{still}, recordedLaneRecheck(t, ba), "and drops it after")
+
+	// A record that is not a list of 32-byte hashes fails the start.
+	require.NoError(t, ba.blockchainClient.SetState(t.Context(), SkippedForkRecheckStateKey, make([]byte, chainhash.HashSize+1)))
+	require.Error(t, ba.finishSkippedForkMarkAtStart(t.Context()))
 }
 
-// countingStateClient counts the writes of SkippedForkRecheckStateKey.
+// countingStateClient counts the writes of SkippedForkRecheckStateKey and of the tip, and fails the
+// first while failRecheck is set.
 type countingStateClient struct {
 	blockchain.ClientI
 
 	recheckWrites int
+	tipWrites     int
+	failRecheck   bool
 }
 
 func (c *countingStateClient) SetState(ctx context.Context, key string, data []byte) error {
-	if key == SkippedForkRecheckStateKey {
+	switch key {
+	case SkippedForkRecheckStateKey:
+		if c.failRecheck {
+			return errors.NewServiceError("blockchain service unavailable")
+		}
+
 		c.recheckWrites++
+	case StateKey:
+		c.tipWrites++
 	}
 
 	return c.ClientI.SetState(ctx, key, data)
@@ -671,10 +685,26 @@ func TestTakeDeferredMarkOffs_MovesThemOntoTheRecheck(t *testing.T) {
 
 	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
+	best, bestMeta, err := ba.blockchainClient.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+	ba.setBestBlockHeader(best, bestMeta.Height)
+
+	counting := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
+	ba.blockchainClient = counting
+
 	ba.takeDeferredMarkOffs(t.Context())
 	ba.takeDeferredMarkOffs(t.Context())
 
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}, txs[1]: {}}, ba.skippedForkRecheck)
+
+	// A restart replays from the recorded tip, so the tip waits for the record.
+	require.ErrorContains(t, ba.SetState(t.Context()), SkippedForkRecheckStateKey)
+	require.Zero(t, counting.tipWrites, "no tip is recorded past deferrals the record does not hold")
+
+	counting.failRecheck = false
+
+	require.NoError(t, ba.SetState(t.Context()))
+	require.Equal(t, 1, counting.tipWrites)
 	require.ElementsMatch(t, txs, recordedLaneRecheck(t, ba), "they keep their stamps, so a restart must find them")
 }
 
