@@ -31,7 +31,7 @@ type partitionSpec struct {
 	// its sub-partitions with it in the same statement.
 	hashKey     string
 	hashWays    int
-	minedWindow *uint32 // when set, skip creation below the durable mined floor
+	minedWindow *uint32 // when set, skip creation at or below the stamp-complete floor
 }
 
 // partitionStateSQL reports whether the named table exists and, if so, whether it is an
@@ -49,7 +49,7 @@ SELECT c.relispartition,
  WHERE c.oid = to_regclass($2)`
 
 // createPartitionsAhead attempts to prepare range N+1 while height is in range N. It skips a
-// tx_mined range below the durable floor; previously prepared higher ranges can remain after a
+// tx_mined range already passed by the stamp; previously prepared higher ranges can remain after a
 // rewind. It returns the number of tables prepared or safely skipped.
 //
 // Without it the first write at a height in a new range creates the range, on the write path. That
@@ -82,7 +82,7 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 		done++
 	}
 
-	// A rewind can put this height behind the durable mined floor.
+	// A rewind can put this height behind the stamp-complete floor.
 	if window := height/TxMinedPartitionBlocks + 1; s.aheadMined.Load() != window+1 {
 		if err := s.ensureTxMinedWindowAhead(ctx, window); err != nil {
 			return done, err
@@ -154,11 +154,11 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 	}
 
 	if spec.minedWindow != nil {
-		var floor uint32
-		if err := tx.QueryRow(ctx, `SELECT floor FROM tx_mined_floor WHERE id = 0`).Scan(&floor); err != nil {
-			return errors.NewStorageError("[utxoset] read tx_mined floor", err)
+		var complete uint32
+		if err := tx.QueryRow(ctx, `SELECT stamp_complete_floor FROM tx_mined_floor WHERE id = 0`).Scan(&complete); err != nil {
+			return errors.NewStorageError("[utxoset] read tx_mined stamp-complete floor", err)
 		}
-		if *spec.minedWindow < floor {
+		if spec.hi <= complete {
 			return nil
 		}
 	}
@@ -241,13 +241,23 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 	}
 
 	if spec.minedWindow != nil {
-		// Older pruners do not take the floor advisory lock. Recheck under a row lock
-		// after the DDL, so their floor advance cannot commit before this attach does.
-		var floor uint32
-		if err := tx.QueryRow(ctx, `SELECT floor FROM tx_mined_floor WHERE id = 0 FOR SHARE`).Scan(&floor); err != nil {
-			return errors.NewStorageError("[utxoset] recheck tx_mined floor", err)
+		// Every stamper, including an older binary, holds this lock while deciding whether
+		// a window is missing. Do not wait with the partition DDL locks held.
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1, $2)`, int32(stampSessionLockKey1), int32(stampSessionLockKey2)).Scan(&locked); err != nil {
+			return errors.NewStorageError("[utxoset] lock tx_mined stamp session", err)
 		}
-		if *spec.minedWindow < floor {
+		if !locked {
+			return errors.NewProcessingError("[utxoset] stamp is active; retry partition %s next pass", spec.child)
+		}
+
+		// Recheck after DDL: old pruners do not take the floor advisory lock. The
+		// stamp-complete floor also bounds the dropped floor by a schema constraint.
+		var complete uint32
+		if err := tx.QueryRow(ctx, `SELECT stamp_complete_floor FROM tx_mined_floor WHERE id = 0 FOR SHARE NOWAIT`).Scan(&complete); err != nil {
+			return errors.NewStorageError("[utxoset] recheck tx_mined stamp-complete floor", err)
+		}
+		if spec.hi <= complete {
 			return nil // rollback removes the partition created above
 		}
 	}
