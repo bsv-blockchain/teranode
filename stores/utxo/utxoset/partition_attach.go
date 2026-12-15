@@ -55,7 +55,7 @@ SELECT c.relispartition,
 // Without it the first write at a height in a new range creates the range, on the write path. That
 // write holds its store's mutex for the DDL while every other write into the range waits behind it,
 // and the other stores wait on the advisory lock for it. MEASURED on developers-env at height 288
-// with 27 stores: the creating store's DDL took 0.26 to 0.51 s.
+// with 27 stores: the creating store's partition creation took 0.26 to 0.51 s.
 //
 // It runs from the prune pass, so the stores do not each do it. A range is created once per
 // process; an attempt that fails is retried on the next pass. The write paths keep
@@ -266,7 +266,7 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 		return errors.NewStorageError("[utxoset] commit partition attach of %s", spec.child, err)
 	}
 
-	s.logger.Infof("[utxoset] created and attached partition %s of %s (%d hash sub-partitions) in %s",
+	s.logger.Infof("[utxoset] created and attached partition %s of %s (%d hash sub-partitions) in %s, including pool and lock waits",
 		spec.child, spec.parent, max(spec.hashWays, 1), time.Since(started).Round(time.Microsecond))
 
 	return nil
