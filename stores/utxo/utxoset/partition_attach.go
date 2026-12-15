@@ -266,7 +266,7 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 		return errors.NewStorageError("[utxoset] commit partition attach of %s", spec.child, err)
 	}
 
-	s.logger.Infof("[utxoset] created and attached partition %s of %s (%d hash sub-partitions) in %s, including pool and lock waits",
+	s.logger.Infof("[utxoset] created and attached partition %s of %s (%d leaf relations) in %s, including pool and lock waits",
 		spec.child, spec.parent, max(spec.hashWays, 1), time.Since(started).Round(time.Microsecond))
 
 	return nil
