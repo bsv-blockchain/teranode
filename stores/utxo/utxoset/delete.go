@@ -192,7 +192,8 @@ SELECT (SELECT count(*) FROM (
 
 // deleteOnce is one attempt of Delete: the rows taken first, then the delete, in one database
 // transaction. Each leaf's transactions go through the two statements together, leaves in
-// ascending order and transactions in key order, so two batches take their rows in one order.
+// ascending order and transactions in key order. PostgreSQL chooses the row-lock order within
+// each statement.
 func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {

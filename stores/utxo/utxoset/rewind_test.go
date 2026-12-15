@@ -197,7 +197,18 @@ func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing
 	it, err := s.GetConflictingTxIterator()
 	require.NoError(t, err)
 
-	got := drain(t, it, ctx)
+	acquired := s.pool.Stat().AcquiredConns()
+	var got []*utxo.UnminedTransaction
+	for {
+		batch, nextErr := it.Next(ctx)
+		require.NoError(t, nextErr)
+		if batch == nil {
+			break
+		}
+		got = append(got, batch...)
+	}
+	require.Equal(t, acquired-1, s.pool.Stat().AcquiredConns(), "exhaustion releases the scan connection")
+	require.NoError(t, it.Close())
 
 	names := make(map[string]bool, len(got))
 	for _, tx := range got {
