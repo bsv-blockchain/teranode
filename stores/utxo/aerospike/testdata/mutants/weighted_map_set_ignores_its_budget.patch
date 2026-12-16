@@ -1,0 +1,25 @@
+Undoes bsv-blockchain/teranode#2471 at util/expiringmap makeRoomLocked: setting an entry no longer
+evicts until the summed weight fits the budget.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^the_outputs_cache_keeps_to_its_byte_budget$
+Mutant-Tags: testtxmetacache
+Mutant-Timeout: 15m
+
+diff --git a/util/expiringmap/expiringmap.go b/util/expiringmap/expiringmap.go
+index 94a32d1531..74a88d8f2b 100644
+--- a/util/expiringmap/expiringmap.go
++++ b/util/expiringmap/expiringmap.go
+@@ -241,12 +241,7 @@ func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
+ 		}
+ 	}
+
+-	// The entry value replaces does not count against its room, and may itself be evicted.
+-	for m.maxWeight > 0 && m.weight-m.weightOfLocked(key)+weight > m.maxWeight {
+-		if !m.evictStepLocked() {
+-			return 0, false
+-		}
+-	}
++	// mutant: no eviction to fit the weight budget
+
+ 	if _, exists := m.items[key]; exists {
+ 		m.deleteLocked(key)

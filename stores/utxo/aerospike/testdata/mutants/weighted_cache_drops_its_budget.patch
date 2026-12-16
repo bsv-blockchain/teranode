@@ -1,0 +1,20 @@
+Undoes bsv-blockchain/teranode#2471 at util NewExpiringConcurrentCacheWithMaxWeight: the cache it
+builds carries no weight bound.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^the_outputs_cache_keeps_to_its_byte_budget$
+Mutant-Tags: testtxmetacache
+Mutant-Timeout: 15m
+
+diff --git a/util/expiring_concurrent_cache.go b/util/expiring_concurrent_cache.go
+index ad8c8ccdd1..820a7a3cbd 100644
+--- a/util/expiring_concurrent_cache.go
++++ b/util/expiring_concurrent_cache.go
+@@ -63,7 +63,7 @@ func NewExpiringConcurrentCacheWithMaxSize[K comparable, V any](expiration time.
+ // returned to its caller and its waiters but not kept. A maxWeight of 0 disables the bound.
+ func NewExpiringConcurrentCacheWithMaxWeight[K comparable, V any](expiration time.Duration, maxWeight int64, weigh func(V) int64) *ExpiringConcurrentCache[K, V] {
+ 	return &ExpiringConcurrentCache[K, V]{
+-		cache: expiringmap.New[K, V](expiration).WithMaxWeight(maxWeight, weigh),
++		cache: expiringmap.New[K, V](expiration), // mutant: maxWeight and weigh dropped
+ 		wg:    make(map[K]*expiringConcurrentCacheWait[V]),
+ 	}
+ }

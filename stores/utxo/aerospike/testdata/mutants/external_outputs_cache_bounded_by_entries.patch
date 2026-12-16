@@ -1,0 +1,21 @@
+Undoes bsv-blockchain/teranode#2471 at aerospike.go New: the cache of external parents' outputs is
+bounded by entry count (utxostore_externalTxCacheMaxItems) again, not by bytes.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^the_outputs_cache_keeps_to_its_byte_budget$
+Mutant-Tags: testtxmetacache
+Mutant-Timeout: 15m
+
+diff --git a/stores/utxo/aerospike/aerospike.go b/stores/utxo/aerospike/aerospike.go
+index f69893d303..db4c489b76 100644
+--- a/stores/utxo/aerospike/aerospike.go
++++ b/stores/utxo/aerospike/aerospike.go
+@@ -491,8 +491,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
+ 	if tSettings.UtxoStore.UseExternalTxCache {
+ 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
+ 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
+-		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
+-			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
++		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *externalOutputs](10*time.Second, maxItems) // mutant
+ 	}
+
+ 	externalIndexCache := util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,

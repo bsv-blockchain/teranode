@@ -1,0 +1,26 @@
+Undoes bsv-blockchain/teranode#2471 at get.go decorateItems: one batch item per input again, so a
+consolidation's inputs spread over many batches and each batch reads the parent whole.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^a_consolidation_reads_its_parent_once$
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
+index f9d7fa887d..b333ea53e2 100644
+--- a/stores/utxo/aerospike/get.go
++++ b/stores/utxo/aerospike/get.go
+@@ -1797,14 +1797,5 @@ func decorateItems(tx *bt.Tx) ([]*batchOutpoint, error) {
+ 		parent := *parentHash
+
+-		if n := len(items); n > 0 && items[n-1].parentTxID() == parent {
+-			items[n-1].outpoints = append(items[n-1].outpoints, input)
+-			continue
+-		}
+-
+-		if item, ok := byParent[parent]; ok {
+-			item.outpoints = append(item.outpoints, input)
+-			continue
+-		}
+-
++		// mutant: no grouping, one item per input
+ 		item := &batchOutpoint{outpoints: []*bt.Input{input}}
+ 		items = append(items, item)

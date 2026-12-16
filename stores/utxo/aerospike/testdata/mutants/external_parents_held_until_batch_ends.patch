@@ -1,0 +1,43 @@
+Undoes bsv-blockchain/teranode#2471 at get.go sendOutpointBatch: every external parent read whole is
+kept until the whole batch has been read, and only then are its items answered.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^a_batch_holds_one_uncached_parent$
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
+index f9d7fa887d..73d0820d65 100644
+--- a/stores/utxo/aerospike/get.go
++++ b/stores/utxo/aerospike/get.go
+@@ -1979,6 +1979,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+ 	// External parents whose 2.0 files were read by position, answered after the loop.
+ 	var indexed []*indexedParent
+
++	var heldUntilEnd []func() // mutant: external parents answered after the loop
++
+ 	// Process the batch records
+ 	for idx, batchRecordIfc := range batchRecords {
+ 		previousTxHash := batchRecordHashes[idx]
+@@ -2103,8 +2105,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+ 			// long as the input holding it). Held until the batch ended, every parent the cache had
+ 			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
+ 			// parents on mainnet-aero at block 823,236.
+-			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
+-				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash])
++			heldUntilEnd = append(heldUntilEnd, func() {
++				completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
++					blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash])
++			})
+
+ 			continue
+ 		} else {
+@@ -2119,6 +2123,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+ 		txs[previousTxHash] = previousTx
+ 	}
+
++	for _, complete := range heldUntilEnd {
++		complete()
++	}
++
+ 	s.completeIndexedParents(batchPolicy, indexed)
+
+ 	// Now we have all the txs, we can decorate the outpoints. An external parent's items were

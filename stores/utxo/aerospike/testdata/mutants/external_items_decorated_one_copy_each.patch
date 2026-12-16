@@ -1,0 +1,30 @@
+Undoes bsv-blockchain/teranode#2484 at get.go completeExternalItems: inputs are decorated straight
+from output, not from oncePerIndex, so each input gets its own script copy.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^inputs_on_one_output_share_its_script$
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
+index f9d7fa887d..808e4e9098 100644
+--- a/stores/utxo/aerospike/get.go
++++ b/stores/utxo/aerospike/get.go
+@@ -2192,10 +2192,6 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
+ 	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool) {
+ 	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
+ 	// share one copy of its script (see oncePerIndex for which scripts).
+-	var outputAt func(vout uint32) *bt.Output
+-	if outputs != nil {
+-		outputAt = outputs.oncePerIndex()
+-	}
+
+ 	for _, item := range items {
+ 		if item.parent != nil {
+@@ -2221,7 +2217,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
+ 			// blob was re-hashed against its key; an outputs-only blob was checked only for the
+ 			// txid it declares, so a corrupt one that drops an output is still reported here as
+ 			// a missing index.
+-			item.complete(decorateInputs(item.outpoints, parentTxID, outputAt))
++			item.complete(decorateInputs(item.outpoints, parentTxID, outputs.output)) // mutant
+ 		}
+ 	}
+ }
