@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2478 at quick_validate.go:spendGroupedFirst: each
 detached from the cancel with no deadline (detachedStoreCallBound) in its place.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: neither the cancel nor a deadline
 Mutant-Timeout: 15m
 diff --git a/services/blockvalidation/quick_validate.go b/services/blockvalidation/quick_validate.go
 index 75756ac140..63b6334a83 100644

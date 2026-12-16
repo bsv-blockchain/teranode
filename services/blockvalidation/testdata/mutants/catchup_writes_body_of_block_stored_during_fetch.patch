@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2444: Server.fetchAndStoreSubtreeData finds the block stored during the fetch and writes its body anyway.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: files on disk with no deletion row
 
 diff --git a/services/blockvalidation/get_blocks.go b/services/blockvalidation/get_blocks.go
 index d49f21f716..4ad9085c70 100644

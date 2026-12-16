@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2467 at external_outputs.go output: an answered o
 script out of the parent's script slab instead of copying it, so each answer keeps the whole slab.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^answers_for_a_level_hold_only_the_outputs_spent$
+Mutant-Expect: held more than the outputs they answer
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go

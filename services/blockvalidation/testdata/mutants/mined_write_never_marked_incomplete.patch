@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2495 at model/update-tx-mined.go:updateTxMinedSta
 mined write is never marked as leaving only missing records unmarked (MinedWriteIncompleteKey).
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: the retry failed
 Mutant-Timeout: 15m
 diff --git a/model/update-tx-mined.go b/model/update-tx-mined.go
 index 7c1ed7896a..f3e602d5a0 100644

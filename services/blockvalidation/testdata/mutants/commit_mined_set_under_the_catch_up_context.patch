@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2495 at quick_lane_rows.go:commitMinedLaneRows: m
 written under the catch-up run's cancellable context, so a cancel after the rows leaves them unmarked.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: rows stored without mined_set
 Mutant-Timeout: 15m
 diff --git a/services/blockvalidation/quick_lane_rows.go b/services/blockvalidation/quick_lane_rows.go
 index 8e8970ba45..a43eea33e3 100644

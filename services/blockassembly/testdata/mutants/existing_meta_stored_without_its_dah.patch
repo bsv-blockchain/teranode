@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2547: BlockAssembly.storeSubtreeData reports an existing subtree's meta as stored although its delete-at height update failed, leaving the meta due at its old height.
 Mutant-Package: ./services/blockassembly
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: while a block still needs it
 
 diff --git a/services/blockassembly/Server.go b/services/blockassembly/Server.go
 index a3f8e42e1c..6d3545afff 100644

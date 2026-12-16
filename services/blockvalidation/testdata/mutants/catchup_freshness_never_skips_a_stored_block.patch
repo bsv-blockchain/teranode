@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2444: subtreeFreshness.skipsStoredBlock reports false, so catch-up writes the body of a block stored during its fetch.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: files on disk with no deletion row
 
 diff --git a/services/blockvalidation/catchup.go b/services/blockvalidation/catchup.go
 index 97cbdc32cb..bfaef80d75 100644

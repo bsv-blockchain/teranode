@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2467 at get.go sendOutpointBatch: an external par
 through the decoding reader, every output its own objects, instead of externalParentOutputs.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$
+Mutant-Expect: allocated objects by the parent's outputs
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go

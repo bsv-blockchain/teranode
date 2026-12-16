@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2484 at external_outputs.go oncePerIndex: every l
 copies its script again, so inputs on one output each hold a copy.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^inputs_on_one_output_share_its_script$
+Mutant-Expect: each hold a copy of its script
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go

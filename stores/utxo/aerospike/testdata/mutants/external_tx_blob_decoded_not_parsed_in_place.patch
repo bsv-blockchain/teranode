@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2467 at external_outputs.go readExternalOutputsFr
 decoded into a transaction instead of parsed in place (txBlobOutputs).
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$/^tx_file$
+Mutant-Expect: allocated objects by the parent's outputs
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go

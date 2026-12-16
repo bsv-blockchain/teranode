@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2471 at aerospike.go New: the cache of external p
 bounded by entry count (utxostore_externalTxCacheMaxItems) again, not by bytes.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^the_outputs_cache_keeps_to_its_byte_budget$
+Mutant-Expect: more parents than its byte budget holds
 Mutant-Tags: testtxmetacache
 Mutant-Timeout: 15m
 

@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2495 at BlockValidation.go:setTxMinedStatus: a mi
 only left missing records unmarked no longer marks a block whose lane rows are already stored.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: the retry failed
 Mutant-Timeout: 15m
 diff --git a/services/blockvalidation/BlockValidation.go b/services/blockvalidation/BlockValidation.go
 index a80a0af154..0871e615c9 100644

@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2495 at stores/utxo/utxoset/set_mined.go:answerMi
 error whose only failures are missing records is not marked as such (MarkSetMinedOnlyMissing).
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: the retry failed
 Mutant-Timeout: 15m
 diff --git a/stores/utxo/utxoset/set_mined.go b/stores/utxo/utxoset/set_mined.go
 index 2a34b96bb2..cc628518c5 100644

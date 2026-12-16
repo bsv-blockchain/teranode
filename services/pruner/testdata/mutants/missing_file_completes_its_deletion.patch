@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2444: the pruner's blob deletion worker counts a file not on disk yet as deleted and drops its row, so a body published after that pass has no deletion row.
 Mutant-Package: ./services/pruner
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: files on disk with no deletion row
 
 diff --git a/services/pruner/blob_deletion_worker.go b/services/pruner/blob_deletion_worker.go
 index 11526c316c..a45ac2df84 100644

@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2495 at quick_lane_rows.go:commitMinedLaneRows: t
 write runs under the catch-up run's cancellable context instead of the detached step context.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: rows stored without mined_set
 Mutant-Timeout: 15m
 diff --git a/services/blockvalidation/quick_lane_rows.go b/services/blockvalidation/quick_lane_rows.go
 index 8e8970ba45..a1a0d86d17 100644

@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2371: the file store's scheduleDAH no longer keeps a deletion already due later, so writing a subtree file again moves a failed setMined attempt's extension back.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: while a block still needs it
 
 diff --git a/stores/blob/file/file.go b/stores/blob/file/file.go
 index b17510500d..c1ed2f3631 100644

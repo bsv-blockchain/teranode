@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2471 at external_outputs.go heldBytes: the output
 parent as one, so its byte budget becomes an entry count.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^the_outputs_cache_keeps_to_its_byte_budget$
+Mutant-Expect: more parents than its byte budget holds
 Mutant-Tags: testtxmetacache
 Mutant-Timeout: 15m
 

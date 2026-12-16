@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2389 at get.go BatchDecorate: an outputs-only rea
 parent takes the whole transaction again, its data-carrier payload included.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^outputs_read_through_BatchDecorate$
+Mutant-Expect: keeps the data carrier's payload
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go

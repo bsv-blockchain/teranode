@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2478 at quick_validate.go:spendGroupedFirst, the 
 grouped spend of the batch goes in one SpendMulti call, detached from the cancel with no deadline.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: neither the cancel nor a deadline
 Mutant-Timeout: 15m
 diff --git a/services/blockvalidation/quick_validate.go b/services/blockvalidation/quick_validate.go
 index 75756ac140..96d1164fb8 100644

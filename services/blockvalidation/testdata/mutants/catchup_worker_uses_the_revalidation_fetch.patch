@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2444: Server.blockWorker sends catch-up back to fetchSubtreeDataForBlock, which writes the body of a block stored during its fetch, after the body's delete height has passed.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: files on disk with no deletion row
 
 diff --git a/services/blockvalidation/get_blocks.go b/services/blockvalidation/get_blocks.go
 index d49f21f716..20f2c82a4b 100644

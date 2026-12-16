@@ -1,6 +1,7 @@
 Undoes bsv-blockchain/teranode#2534: Server.queueFetchedBlock no longer keeps a queued block's subtree files, so they keep the lagging tip's delete-at height.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: while a block still needs it
 
 diff --git a/services/blockvalidation/Server.go b/services/blockvalidation/Server.go
 index 25f541f25f..aa4847f804 100644

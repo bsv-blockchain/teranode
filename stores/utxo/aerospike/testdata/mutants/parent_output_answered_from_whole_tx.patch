@@ -2,6 +2,7 @@ Undoes bsv-blockchain/teranode#2467 at parent_outputs.go externalParentOutputAns
 parent is rebuilt as a whole transaction to answer one of its outputs.
 Mutant-Package: ./stores/utxo/aerospike
 Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$/^tx_file$
+Mutant-Expect: allocated objects by the parent's outputs
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/parent_outputs.go b/stores/utxo/aerospike/parent_outputs.go
