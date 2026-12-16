@@ -702,9 +702,10 @@ type laneRetirement struct {
 // the rest. ok is false when the lane rule cannot run here (no lane_position on tx_ident, no
 // Reader, or an index not ready), and then it has read nothing and the caller carries as today.
 //
-// The judge's depth is min(settle depth, journal retention), 100 with any journal retention the
-// store accepts: retiring a spender ends the carry of its undo copies, which today live the journal
-// retention.
+// The judge's depth is min(settle depth, journal retention). The settle depth is the network's
+// coinbase maturity, and the journal retention goes below it only with
+// utxostore_allowRetentionBelowReorgDepth. Retiring a spender ends the carry of its undo copies,
+// which today live the journal retention, so the depth is never longer than that.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
 		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
