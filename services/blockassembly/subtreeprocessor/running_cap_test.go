@@ -1949,7 +1949,8 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
-// reset always drops it, and its reload publishes its own.
+// reset always drops it, and its reload publishes its own. Neither trusts a note that a block mined a
+// parent, as the block may be moved back.
 func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	for _, c := range []struct {
 		name     string
@@ -1963,6 +1964,14 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
+
+			parent := createCapRecord(t, f.store.Store, 0x85, capFreshPosition)
+			child := createCapRecord(t, f.store.Store, 0x86, capFreshPosition+1)
+			childDrop := capDropsAt(capFreshPosition+1, child)
+			childDrop[child].TxInpoints = capInpoints(parent)
+			f.stp.RecordReloadCap(f.stp.laneCap.Load().tip, f.testCap(), childDrop)
+			f.stp.capReadmitFrom = map[chainhash.Hash]bool{parent: true}
+
 			f.stp.capRoots = []chainhash.Hash{capTxHash("stale")}
 			f.stp.capRootsReady = true
 			gen := f.stp.capGen.Load()
@@ -1980,6 +1989,11 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 			require.Equal(t, c.kept, f.stp.laneCap.Load() != nil)
 			require.False(t, f.stp.capRootsReady, "the last walk's findings are dropped")
 			require.Equal(t, gen+1, f.stp.capGen.Load(), "a read in flight is discarded")
+
+			// the store still holds the parent unmined, so its dropped child stays out
+			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
+			f.requireInPool(t, false, child)
+			require.Contains(t, f.stp.capDropped, child)
 		})
 	}
 }
