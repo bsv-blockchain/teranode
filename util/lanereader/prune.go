@@ -472,8 +472,8 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 // height. Every other answer keeps the row, the parent reasons naming the transaction's own
 // position.
 //
-// The verdict is counted with today=keep, since nothing else ever deletes such a row at lanes, and
-// is never logged as a disagreement: here the lane rule decides alone.
+// The verdict is counted with today=keep, since today's body carry keeps every waiting row it reads,
+// and is never logged as a disagreement: here the lane rule decides alone.
 func (j *PruneJudge) Retire(pos uint64, coinbase bool, height uint32) PruneVerdict {
 	if j == nil {
 		return PruneVerdict{}
