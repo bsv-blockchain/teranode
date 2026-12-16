@@ -186,6 +186,7 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.NotNil(t, p)
 	require.True(t, p.Locked)
 	require.Positive(t, p.UnminedSince, "unmined")
+	require.Equal(t, uint64(87_998), p.Node.Fee, "100,000 in, two outputs of 6,001")
 	require.Positive(t, p.Node.SizeInBytes)
 	require.Equal(t, lane.Pack(3, 1), p.LanePosition)
 	require.NotNil(t, p.TxInpoints)
