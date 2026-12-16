@@ -288,7 +288,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
 		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
 		require.Zero(t, tally.Counts[audit.ParentsSampleWrong], "the orphan's pruned parent is sampled unchecked, not wrong")
-		require.Positive(t, tally.Counts[audit.ParentsSampleUnchecked])
+		require.Equal(t, int64(11), tally.Counts[audit.ParentsSampleUnchecked], "the orphan's pruned parent among them")
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 	})
 
@@ -323,7 +323,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
 		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
 		require.Zero(t, tally.Counts[audit.ParentsSampleWrong], "the orphan's pruned parent is sampled unchecked, not wrong")
-		require.Positive(t, tally.Counts[audit.ParentsSampleUnchecked])
+		require.Equal(t, int64(11), tally.Counts[audit.ParentsSampleUnchecked], "the orphan's pruned parent among them")
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 
 		slots := func(tx *bt.Tx, record uint32) []uint64 {
