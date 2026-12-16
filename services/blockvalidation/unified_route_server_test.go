@@ -304,6 +304,8 @@ func TestProcessBlockFound_UnifiedRouteBlockWithAStoredParentIsCommitted(t *test
 // eligibility, because an unproven legacy orphan is still a legacy orphan, and diverting it
 // to catch-up would report it accepted.
 func TestProcessBlockFound_UnifiedRouteBlockWithNoStoredParentIsALocalFault(t *testing.T) {
+	t.Parallel()
+
 	for _, headerProven := range []bool{true, false} {
 		t.Run(map[bool]string{true: "proven", false: "unproven"}[headerProven], func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_unknown_parent")
@@ -438,6 +440,8 @@ func TestProcessBlockFound_NonLegacyBlockKeepsTheCatchupDivert(t *testing.T) {
 // validation's block-assembly wait, ended by a deadline or given up on fake time, is a ServiceError
 // for every legacy block. The bare give-up makes legacy sync's park delete its only copy.
 func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name            string
 		headerProven    bool
@@ -807,6 +811,8 @@ func TestQuickValidateBlock_AFailedAttemptRemovesTheZeroFeeSubtreeFileItWrote(t 
 // A proven legacy block whose failed quick attempt left fee-0 records must pass full validation on
 // the header proof; without the proof the coinbase check rejects it.
 func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptIsValid(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name         string
 		headerProven bool

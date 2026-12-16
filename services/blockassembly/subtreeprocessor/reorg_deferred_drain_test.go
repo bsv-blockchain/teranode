@@ -143,6 +143,8 @@ func newDeferredDrainScenarioWith(t *testing.T, cfg reorgScenarioConfig) (*reorg
 
 // The reorg answers after the marks with the queue untouched, and the drain runs after it.
 func TestReorgScenario_FastPathPublishesTheTemplateBeforeTheDrain(t *testing.T) {
+	t.Parallel()
+
 	sc, logger := newDeferredDrainScenario(t)
 
 	var arrivals, winners []scenarioID
@@ -185,6 +187,8 @@ func TestReorgScenario_FastPathPublishesTheTemplateBeforeTheDrain(t *testing.T) 
 // The set of transactions to mark off the longest chain is read before the drain, and what the drain
 // adds changes neither marks nor the set.
 func TestReorgScenario_FastPathMarksAreSettledBeforeTheDrain(t *testing.T) {
+	t.Parallel()
+
 	sc, _ := newDeferredDrainScenario(t)
 
 	onFirstFastBeat(sc, func() {
@@ -208,6 +212,8 @@ func TestReorgScenario_FastPathMarksAreSettledBeforeTheDrain(t *testing.T) {
 // A failure of the drain after the reorg answered is not a failed reorg: the committed state stays, a
 // reset is requested, and the reset releases the filter.
 func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testing.T) {
+	t.Parallel()
+
 	sc, logger := newDeferredDrainScenario(t)
 
 	onFirstFastBeat(sc, func() { queueIntake(t, sc, 0, 30) })
@@ -247,6 +253,8 @@ func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testi
 
 // A batch queued before the winners' set was kept stays protected when a long drain leaves it behind.
 func TestReorgScenario_FastPathKeepsWindowHeldWinnersAfterALongDrain(t *testing.T) {
+	t.Parallel()
+
 	sc, _ := newDeferredDrainScenario(t)
 	sc.stp.settings.BlockAssembly.DoubleSpendWindow = 5 * time.Second
 	sc.stp.settings.BlockAssembly.MinedTxSetRetention = 10 * time.Second
@@ -293,6 +301,8 @@ func TestReorgScenario_FastPathKeepsWindowHeldWinnersAfterALongDrain(t *testing.
 
 // A reorg that fails leaves no drain behind.
 func TestReorgScenario_FastPathFailedReorgLeavesNoDeferredDrain(t *testing.T) {
+	t.Parallel()
+
 	sc, r, _ := newAwaitedStoreScenario(t, 5*time.Second, failAwaited)
 	_ = r
 
@@ -310,6 +320,8 @@ func TestReorgScenario_FastPathFailedReorgLeavesNoDeferredDrain(t *testing.T) {
 // double-spend window holds its batch back, and reach an ordinary dequeue later. It is classified against
 // the winners' set the reorg kept, which is still within its retention.
 func TestReorgScenario_FastPathFiltersALateBatchAgainstTheKeptSet(t *testing.T) {
+	t.Parallel()
+
 	sc, _ := newDeferredDrainScenario(t)
 	sc.stp.settings.BlockAssembly.DoubleSpendWindow = 5 * time.Second
 	sc.stp.settings.BlockAssembly.MinedTxSetRetention = 10 * time.Second

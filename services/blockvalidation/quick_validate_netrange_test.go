@@ -87,6 +87,8 @@ func txidsOf(txs []*bt.Tx) []chainhash.Hash {
 // size the block arrived with: a repeat through another route, with another subtree size, hands
 // the store exactly the same lists.
 func TestNetRange_ListsAreTheSameForAnySubtreeSize(t *testing.T) {
+	t.Parallel()
+
 	for _, skipLock := range []bool{true, false} {
 		t.Run(fmt.Sprintf("skip utxo lock %v", skipLock), func(t *testing.T) {
 			netRangeListsAreTheSameForAnySubtreeSize(t, skipLock)
@@ -233,6 +235,8 @@ func TestNetRange_BatchIsCutToWholeRanges(t *testing.T) {
 // once per attempt. A retry starts again at the first batch, and that batch succeeds, so a count
 // cleared per batch never reached netFailureLimit.
 func TestNetRange_FailureCountSurvivesAnEarlierBatchThatSucceeds(t *testing.T) {
+	t.Parallel()
+
 	bv, recorder, cleanup := newNetRangeHarness(t, "net_range_fail_count", 65536)
 	bv.spendRetryBackoff = time.Millisecond
 	defer cleanup()
@@ -296,6 +300,8 @@ func TestNetRange_FailureCountIsAtomic(t *testing.T) {
 // driven end to end, quickValidateBlock and the catch-up loop's quickValidateBlockAsync, over a
 // real UTXO store whose list write is made to fail.
 func TestNetRange_QuickValidationClearsTheFailureCountOnceTheBlockIsWritten(t *testing.T) {
+	t.Parallel()
+
 	routes := map[string]func(h *preBindHarness, block *model.Block) error{
 		"quickValidateBlock": func(h *preBindHarness, block *model.Block) error {
 			return h.bv.quickValidateBlock(h.ctx, block, "peer", "")

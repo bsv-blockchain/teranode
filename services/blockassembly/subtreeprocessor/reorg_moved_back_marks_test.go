@@ -85,6 +85,8 @@ func TestMovedBackMarks_SplitsForwardBlocksAndLeavesTheUnmined(t *testing.T) {
 }
 
 func TestMovedBackMarks_MatchesGoMapOnRandomSets(t *testing.T) {
+	t.Parallel()
+
 	hashes := randHashes(40_000, 11)
 	lost, winners := hashes[:25_000], hashes[10_000:] // 15,000 in both
 
@@ -146,6 +148,8 @@ func (m *movedBackMarks) retainedBytes() uint64 {
 // slots plus a control byte, grown before 7/8 full). Sizes come from the slices' caps, not the heap,
 // which other tests' garbage skews.
 func TestMovedBackMarks_HoldsFewerBytesThanAGoMap(t *testing.T) {
+	t.Parallel()
+
 	const (
 		n             = 400_000
 		goMapMinBytes = 38 // per entry, see above

@@ -324,6 +324,8 @@ func TestPoolKeepsNoLanePositionAtOff(t *testing.T) {
 // one at a time, on our own block's path and on the remainder path of a peer's block. Each keeps
 // its lane position, on both maps; at off none is copied.
 func TestPoolKeepsLanePositionThroughTheSequentialCopyAfterABlock(t *testing.T) {
+	t.Parallel()
+
 	for _, disk := range []bool{false, true} {
 		for _, shadow := range []bool{true, false} {
 			name := map[bool]string{false: "in-memory map", true: "disk map"}[disk] + map[bool]string{true: ", shadow", false: ", off"}[shadow]

@@ -6423,6 +6423,8 @@ var crashTargets = []struct{ method, store string }{
 // of the commit sequence, restarts it over the same stores after a crash, and checks that the
 // sweeps bring the stores back to spec_test_plan.md section 8 (backlog 20; BV-COMMIT-*, BV-NFR-004).
 func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
+	t.Parallel()
+
 	// A fault-free run counts each write, so every case targets a call the workload makes.
 	dry := fault.NewPlan()
 	require.Zero(t, newCrashFixture(t).run(t, dry), "the fault-free run restarted")
@@ -6626,6 +6628,8 @@ func (r *outageRun) settle(t *testing.T) {
 // is LOCAL. The block is never stored invalid, no peer is struck, nothing is published as
 // invalid, and validating it again succeeds.
 func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
+	t.Parallel()
+
 	var cases []outageCase
 
 	for _, optimistic := range []bool{false, true} {
@@ -6829,6 +6833,8 @@ func (e *inheritedInvalidEnv) storeInvalid(t *testing.T, block *model.Block, pee
 // TestValidateBlock_InheritedInvalidVerdicts drives ValidateBlockWithOptions against a
 // sqlitememory blockchain store and checks which invalid verdicts carry the inherited mark.
 func TestValidateBlock_InheritedInvalidVerdicts(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	validate := func(env *inheritedInvalidEnv, block *model.Block, opts *ValidateBlockOptions) error {

@@ -469,6 +469,8 @@ func BenchmarkMinedProofFile(b *testing.B) {
 // only under a first subtree file due for deletion or not yet validated, and made permanent again
 // when a step after the first check fails.
 func TestMinedProofFileLivesAsLongAsItsSubtreeFiles(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	const scheduledAt, tip = uint32(5), uint32(50)
