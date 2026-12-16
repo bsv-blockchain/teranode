@@ -289,8 +289,20 @@ lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && git apply "$tmp/mutant.pat
 lock_case "a mutant a killed run left applied is reversed" 0 good no
 lock_repo && cp "$tmp/mutant.patch" "$(lock_left)"
 lock_case "a saved copy whose patch was never applied is forgotten" 0 good no
-lock_repo && head -c 20 "$tmp/mutant.patch" >"$(lock_left).tmp"
-lock_case "a copy cut short before its rename is discarded" 0 good no
+# A cp that writes part of the patch, then kills its shell, stands in for a run killed mid-copy.
+lock_repo
+(
+  cp() { head -c 20 "$1" >"$2"; kill -9 "$BASHPID"; }
+  source "$root/scripts/patch-mutants-lock.sh" && apply_mutant "$tmp/mutant.patch"
+) 2>/dev/null || true
+lock_case "a run killed while saving its copy leaves nothing the next run refuses" 0 good no
+lock_repo
+(source "$root/scripts/patch-mutants-lock.sh" && apply_mutant "$tmp/mutant.patch") && got=0 || got=1
+[ "$(cat code.txt)" = bad ] && [ -f "$(lock_left)" ] || got="$got, but the mutant or its saved copy is missing"
+(source "$root/scripts/patch-mutants-lock.sh" && revert_mutant) || got="$got, and revert_mutant failed"
+[ "$(cat code.txt)" = good ] && [ ! -f "$(lock_left)" ] || got="$got, but the revert left the mutant or its copy"
+report "patch-mutants-lock: apply_mutant saves a copy that revert_mutant removes with the mutant" 0 "$got"
+cd "$root"
 lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && printf 'other\n' >code.txt
 lock_case "a tree that matches neither side of the saved copy is refused" 1 other yes
 lock_repo
