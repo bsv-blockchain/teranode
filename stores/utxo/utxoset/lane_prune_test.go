@@ -1119,6 +1119,18 @@ func TestLanesRetirementReadsEveryLeafInPages(t *testing.T) {
 func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	s, ctx, f := newLanesRetireStore(t)
 
+	// A read that fails ends the pass with its error and retires nothing.
+	idents := laneIdentsQuery
+	t.Cleanup(func() { laneIdentsQuery = idents })
+
+	laneIdentsQuery = "SELECT broken"
+	_, readOK, readErr := s.retireAndCarry(ctx, 1_728, 1_728)
+	require.Error(t, readErr)
+	require.True(t, readOK)
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.parent), "a failed read retires nothing")
+
+	laneIdentsQuery = idents
+
 	retire := laneRetireQuery
 	t.Cleanup(func() { laneRetireQuery = retire })
 
@@ -1187,35 +1199,62 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 
 	laneRetireLockTimeout = 10 * time.Second
 
-	locker, err := s.pool.Begin(ctx)
-	require.NoError(t, err)
+	// A write that commits while the delete waits for the row: the delete checks the row again.
+	var since int64
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT off_chain_since FROM tx_ident WHERE txid = $1`, hashBytes(f.settled)).Scan(&since))
 
-	t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
-	setLocked(t, locker, true)
+	for _, w := range []struct {
+		name  string
+		write func(q interface {
+			Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+		})
+		undo func()
+	}{
+		{"locked while the delete waited", func(q interface {
+			Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+		}) {
+			setLocked(t, q, true)
+		}, func() { setLocked(t, s.pool, false) }},
+		{"no longer waiting once the delete waited", func(q interface {
+			Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+		}) {
+			_, err := q.Exec(ctx, `UPDATE tx_ident SET off_chain_since = NULL WHERE txid = $1`, hashBytes(f.settled))
+			require.NoError(t, err)
+		}, func() {
+			_, err := s.pool.Exec(ctx, `UPDATE tx_ident SET off_chain_since = $2 WHERE txid = $1`, hashBytes(f.settled), since)
+			require.NoError(t, err)
+		}},
+	} {
+		locker, err := s.pool.Begin(ctx)
+		require.NoError(t, err)
 
-	waited := make(chan map[string]struct{}, 1)
+		t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
+		w.write(locker)
 
-	go func() {
-		g, err := s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
-		if err != nil {
-			g = map[string]struct{}{"error: " + err.Error(): {}}
-		}
+		waited := make(chan map[string]struct{}, 1)
 
-		waited <- g
-	}()
+		go func() {
+			g, err := s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
+			if err != nil {
+				g = map[string]struct{}{"error: " + err.Error(): {}}
+			}
 
-	require.Eventually(t, func() bool {
-		var n int
-		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM tx_ident%'`).Scan(&n))
+			waited <- g
+		}()
 
-		return n > 0
-	}, 5*time.Second, 10*time.Millisecond, "the delete waits for the locker's row lock")
-	require.NoError(t, locker.Commit(ctx))
-	require.Empty(t, <-waited, "locked while the delete waited")
-	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled))
+		require.Eventually(t, func() bool {
+			var n int
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM tx_ident%'`).Scan(&n))
 
-	setLocked(t, s.pool, false)
+			return n > 0
+		}, 5*time.Second, 10*time.Millisecond, "%s: the delete waits for the writer's row lock", w.name)
+		require.NoError(t, locker.Commit(ctx))
+		require.Empty(t, <-waited, w.name)
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), w.name)
+
+		w.undo()
+	}
 
 	laneRetireLockTimeout = 50 * time.Millisecond
 
