@@ -12,7 +12,9 @@ import (
 // SpendAndCreate implements utxo.Store. It delegates to the shared sequential
 // implementation; an atomic implementation using a database transaction is a
 // followup.
-func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (_ *meta.Data, _ []*utxo.Spend, err error) {
+	defer wrapDriverFault(&err)
+
 	// SQL does not support create-first (SupportsCreateFirst()==false), so this is always
 	// spend-first; the flag is honoured uniformly so a capable backend can opt in.
 	createFirst := s.SupportsCreateFirst() && s.settings.UtxoStore.UseCreateFirstOrder
@@ -29,7 +31,9 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 // its own: 300 independent transactions took 3.1s against 56ms concurrently.
 // A WithBelowCheckpoint list goes in two waves, as wide as quick validation's
 // create and spend phases were; see utxo.DefaultSpendAndCreateMulti.
-func (s *Store) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
+func (s *Store) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (_ []utxo.SpendAndCreateMultiResult, err error) {
+	defer wrapDriverFault(&err)
+
 	return utxo.DefaultSpendAndCreateMulti(ctx, s, utxo.SpendAndCreateMultiWidthsFor(s.settings), txs, blockHeight, opts...)
 }
 
