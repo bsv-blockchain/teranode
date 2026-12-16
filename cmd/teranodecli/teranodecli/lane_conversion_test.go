@@ -309,8 +309,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 	cases := []struct {
 		name      string
 		extra     func(first uint32) []audit.Record
-		markers   int64
-		marker    audit.Count
+		markers   map[audit.Count]int64
 		failRead  bool
 		dryRun    bool
 		countOnly bool
@@ -335,10 +334,12 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
 		},
 			wantErr: "found 1 faults", wantOut: string(audit.OwnConversionUnknown)},
-		{name: "a conversion marker with no genesis row", markers: 2, marker: audit.SlotConversionMarker,
-			wantErr: "numbered or filled", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
-		{name: "a parent copy's conversion marker with no genesis row", markers: 3, marker: audit.ParentsConversionMarker,
-			wantErr: "numbered or filled", wantOut: "gap: " + string(copyMarkerWithoutRow) + ": 3\n  what to do: parent copies hold lane 255 position 1"},
+		{name: "a conversion marker with no genesis row", markers: map[audit.Count]int64{audit.SlotConversionMarker: 2},
+			wantErr: "needs 1 kinds", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
+		{name: "a parent copy's conversion marker with no genesis row", markers: map[audit.Count]int64{audit.ParentsConversionMarker: 3},
+			wantErr: "needs 1 kinds", wantOut: "gap: " + string(copyMarkerWithoutRow) + ": 3\n  what to do: parent copies hold lane 255 position 1"},
+		{name: "both markers with no genesis row", markers: map[audit.Count]int64{audit.SlotConversionMarker: 2, audit.ParentsConversionMarker: 3},
+			wantErr: "needs 2 kinds", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
@@ -361,7 +362,10 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 				extra = tc.extra(c.first)
 			}
 
-			scan := withMarkers(c.scan(extra...), tc.marker, tc.markers)
+			scan := c.scan(extra...)
+			for marker, n := range tc.markers {
+				scan = withMarkers(scan, marker, n)
+			}
 			if tc.failRead {
 				marked := scan
 				scan = func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
