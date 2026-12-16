@@ -8,6 +8,8 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -262,6 +264,14 @@ func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 
 	s, ctx := newLaneCopyStore(t)
 
+	positions := make([]uint64, 8)
+	for i := range positions {
+		positions[i] = lane.Pack(11, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	s.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	t.Cleanup(func() { s.SetLanePositionSource(nil) })
+
 	live := mkTx(t, 1, 5_000)
 	spent := mkTx(t, 1, 6_000)
 
@@ -273,22 +283,35 @@ func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 	spendOneOutput(t, s, ctx, spent, 0, 700_101)
 	require.Zero(t, utxoCount(t, s, ctx, spent), "fixture: fully spent")
 
+	want := map[*bt.Tx]uint64{}
+
 	for _, tx := range []*bt.Tx{live, spent} {
+		md, err := s.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.True(t, lane.Valid(md.LanePosition), "fixture: a lane position")
+
+		want[tx] = md.LanePosition
+
 		dropIdentityRow(t, s, ctx, tx)
 
-		_, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		_, err = s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
 		require.ErrorIs(t, err, errors.ErrStorageError, "below lanes: invariant I1")
 	}
+
+	require.NotEqual(t, want[live], want[spent])
 
 	atLanes(t, s)
 
 	for _, tx := range []*bt.Tx{live, spent} {
-		// With and without the lane position, which reads through the lane forms of each step.
-		for _, extra := range []fields.FieldName{fields.BlockHeights, fields.LanePosition} {
-			got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, extra)
-			require.NoError(t, err, "with %s", extra)
-			require.Empty(t, got.BlockIDs, "with %s", extra)
-			require.Empty(t, got.BlockHeights, "with %s", extra)
-		}
+		got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.BlockHeights)
+		require.NoError(t, err)
+		require.Empty(t, got.BlockIDs)
+		require.Empty(t, got.BlockHeights)
+
+		// The lane forms of each step, from the coin or its undo copy.
+		got, err = s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.LanePosition)
+		require.NoError(t, err)
+		require.Empty(t, got.BlockIDs)
+		require.Equal(t, want[tx], got.LanePosition)
 	}
 }
