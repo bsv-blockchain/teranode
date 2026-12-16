@@ -13,7 +13,9 @@ import (
 // only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
 // says. At rows and lanes the Aerospike store makes it a second gate: a record today deletes goes
 // only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides;
-// PruneVerdict.Fate says what it does with each. The utxoset store still only counts it there.
+// PruneVerdict.Fate says what it does with each. The utxoset store counts it on its journal rows at
+// shadow; at lanes it deletes an identity row on the rule alone, judging the transaction's own
+// position (Retire).
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
 // settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
@@ -30,10 +32,13 @@ import (
 // the index's first loaded block took, inside the range of a loaded row that left it untaken. It
 // still means keep, but spender_unmined near the index's start can be such a load artefact.
 
-// The stores the pruner judges, the store label.
+// The stores the pruner judges, the store label. PruneStoreUtxosetIdentity is the utxoset store's
+// retirement of its identity rows at utxostore_laneMigration lanes (PruneJudge.Retire), counted
+// apart from its journal rows, which it judges only at shadow.
 const (
-	PruneStoreUtxoset   = "utxoset"
-	PruneStoreAerospike = "aerospike"
+	PruneStoreUtxoset         = "utxoset"
+	PruneStoreAerospike       = "aerospike"
+	PruneStoreUtxosetIdentity = "utxoset_identity"
 )
 
 // Today's decision, the today label. PruneKeepUndo is a utxoset journal row today carries forward
@@ -84,6 +89,10 @@ const (
 	// seeder imported. The mined step does not list such a position, so the rule cannot say it is
 	// unmined. It keeps, as any cannot_judge does.
 	ReasonCoinbase = "coinbase"
+	// ReasonUnarchived, with lanes=keep, is a transaction whose own position is settled but whose
+	// block is above the height the pruner prunes at, which with the default pruner trigger means
+	// the block persister may not have archived it yet (PruneJudge.Retire).
+	ReasonUnarchived = "unarchived"
 )
 
 // Disagreement directions, for the log.
@@ -209,6 +218,7 @@ const (
 	reasonSpenderOffChain
 	reasonSpenderShallow
 	reasonConflicting
+	reasonUnarchived
 	reasonNoPosition
 	reasonNotReady
 	reasonNotLoaded
@@ -222,7 +232,7 @@ const (
 
 var reasonNames = [numReasons]string{
 	ReasonSettled, ReasonParentUnmined, ReasonParentOffChain, ReasonParentShallow, ReasonSpenderUnmined,
-	ReasonSpenderOffChain, ReasonSpenderShallow, ReasonConflicting, ReasonNoPosition, ReasonNotReady,
+	ReasonSpenderOffChain, ReasonSpenderShallow, ReasonConflicting, ReasonUnarchived, ReasonNoPosition, ReasonNotReady,
 	ReasonNotLoaded, ReasonNoRows, ReasonSpenderUnread, ReasonCoinbase,
 }
 
@@ -449,6 +459,62 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 	default:
 		return lanesDelete, reasonSettled, pruneDecider{}
 	}
+}
+
+// Retire judges whether the utxoset store may delete a transaction's identity row at
+// utxostore_laneMigration lanes, where nothing marks the row mined. pos is the transaction's own
+// position, coinbase its coinbase flag, height the height the pruner prunes at. The row may go when
+// pos is settled, as the rule judges a parent's own position, and the block that took it is at or
+// below height. With pruner_block_trigger=OnBlockPersisted, the default, that height follows the
+// blocks the block persister has archived; with OnBlockMined it follows mined blocks and promises no
+// archive. A row's block is its height, and a floor
+// holds only blocks at or below the index's anchor, so a floor answer needs the anchor at or below
+// height. Every other answer keeps the row, the parent reasons naming the transaction's own
+// position.
+//
+// The verdict is counted with today=keep, since today's body carry keeps every waiting row it reads,
+// and is never logged as a disagreement: here the lane rule decides alone.
+func (j *PruneJudge) Retire(pos uint64, coinbase bool, height uint32) PruneVerdict {
+	if j == nil {
+		return PruneVerdict{}
+	}
+
+	lanes, reason := j.retire(pos, coinbase, height)
+
+	j.verdicts[TodayKeep][lanes][reason]++
+
+	return PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+}
+
+// retire is Retire's rule: the lanes index and the reason.
+func (j *PruneJudge) retire(pos uint64, coinbase bool, height uint32) (int, pruneReason) {
+	if j.snap == nil {
+		return lanesCannot, reasonNotReady
+	}
+
+	reason, a := j.position(false, pos, coinbase)
+
+	switch {
+	case reason == reasonNone:
+	case reason.cannotJudge():
+		return lanesCannot, reason
+	default:
+		return lanesKeep, reason
+	}
+
+	switch a.Via {
+	case lane.ViaRow:
+		if a.Height > height {
+			return lanesKeep, reasonUnarchived
+		}
+	case lane.ViaFloor:
+		// An index that has folded nothing has no anchor to bound its floors by.
+		if anchor := j.snap.AnchorHeight(); anchor == 0 || anchor > height {
+			return lanesKeep, reasonUnarchived
+		}
+	}
+
+	return lanesDelete, reasonSettled
 }
 
 func whoName(spender bool) string {

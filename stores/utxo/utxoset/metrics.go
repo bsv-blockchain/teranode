@@ -143,6 +143,10 @@ var (
 		Name: "utxoset_prune_bodies_carried_total",
 		Help: "Transaction bodies copied into tx_body_carry ahead of their partition's drop, by why they are still needed",
 	}, []string{"reason"})
+	identitiesRetired = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_identities_retired_total",
+		Help: "Identity rows the prune pass deleted at utxostore_laneMigration lanes because the lane index says their transaction is settled on the main chain",
+	})
 	carriedBodiesReclaimed = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "utxoset_prune_carried_bodies_reclaimed_total",
 		Help: "Bodies deleted from tx_body_carry once their transaction was mined past the body horizon",

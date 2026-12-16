@@ -4,18 +4,21 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -743,4 +746,502 @@ func TestJournalDropReadsNothingBeforeTheIndexIsReady(t *testing.T) {
 	require.Equal(t, notReady+1, journalUnjudged(t, "not_ready"))
 	require.Equal(t, rows, journalReads(t, "journal_row"), "no row read")
 	require.Zero(t, judgedLeaves(s), "a partition judged before the index was ready can be judged on a retry")
+}
+
+// retirePositions are the own positions of the identity-retirement tests, in lane 7: block 150 takes
+// the parent's and the settled child's, below the floor of an index whose tip is 300; block 250, 50
+// deep, takes the shallow child's; only fork block 5000 takes the fork child's; no block takes the
+// unmined child's.
+var (
+	retireParentPos  = lane.Pack(7, 400)
+	retireSettledPos = lane.Pack(7, 401)
+	retireShallowPos = lane.Pack(7, 402)
+	retireForkPos    = lane.Pack(7, 403)
+	retireUnminedPos = lane.Pack(7, 404)
+	// retireCoinbasePos is a coinbase's position outside the coinbase lane that no block takes.
+	retireCoinbasePos = lane.Pack(7, 405)
+)
+
+// installRetireLaneIndex installs a lane index of a main chain of heights 1 to 300, block ID = height,
+// settle depth 100, holding retirePositions, with fork block 5000 at height 260 off block 259.
+func installRetireLaneIndex(t *testing.T) {
+	t.Helper()
+
+	hash := func(id uint32) chainhash.Hash {
+		var h chainhash.Hash
+		binary.LittleEndian.PutUint32(h[:], id)
+		h[31] = 5
+
+		return h
+	}
+
+	rowsOf := func(positions ...uint64) []lane.MapRow {
+		byLane := map[uint8]*roaring64.Bitmap{}
+
+		for _, p := range positions {
+			l, pos := lane.Unpack(p)
+			if byLane[l] == nil {
+				byLane[l] = roaring64.New()
+			}
+
+			byLane[l].Add(pos)
+		}
+
+		var rows []lane.MapRow
+
+		for l, bm := range byLane {
+			r, err := lane.BuildMapRows(l, bm)
+			require.NoError(t, err)
+
+			rows = append(rows, r...)
+		}
+
+		return rows
+	}
+
+	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos}, 250: {retireShallowPos}}
+
+	idx := lane.NewIndex(100)
+
+	for h := uint32(1); h <= 300; h++ {
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: hash(h), Parent: hash(h - 1)},
+			rowsOf(append([]uint64{lane.Pack(250, uint64(h))}, took[h]...)...)))
+	}
+
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 5_000, Height: 260, Hash: hash(5_000), Parent: hash(259)},
+		rowsOf(lane.Pack(250, 5_000), retireForkPos)))
+	require.NoError(t, idx.SetTip(hash(300)))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+}
+
+// retireFixture is a waiting parent created at 1,000 and five waiting children, each spending one of
+// its outputs at 1,010: settled, shallow, fork-only, unmined, and one with no position. Nothing is
+// mined by a write, only by the lane index, as at lanes.
+type retireFixture struct {
+	parent                                     *bt.Tx
+	settled, shallow, forkOnly, unmined, noPos *bt.Tx
+	// coinbase is a waiting coinbase whose position no block takes, which the rule cannot judge.
+	coinbase *bt.Tx
+}
+
+func newRetireFixture(t *testing.T, s *Store, ctx context.Context) retireFixture {
+	t.Helper()
+
+	f := retireFixture{parent: mkTx(t, 5, 5_000)}
+
+	_, err := s.Create(ctx, f.parent, 1_000, utxo.WithLanePosition(retireParentPos))
+	require.NoError(t, err)
+
+	f.settled = spendWith(t, s, ctx, f.parent, 0, 1_010, utxo.WithLanePosition(retireSettledPos))
+	f.shallow = spendWith(t, s, ctx, f.parent, 1, 1_010, utxo.WithLanePosition(retireShallowPos))
+	f.forkOnly = spendWith(t, s, ctx, f.parent, 2, 1_010, utxo.WithLanePosition(retireForkPos))
+	f.unmined = spendWith(t, s, ctx, f.parent, 3, 1_010, utxo.WithLanePosition(retireUnminedPos))
+	f.noPos = spendWith(t, s, ctx, f.parent, 4, 1_010)
+
+	f.coinbase = mkTx(t, 1, 5_000)
+	_, err = s.Create(ctx, f.coinbase, 1_000, utxo.WithSetCoinbase(true), utxo.WithLanePosition(retireCoinbasePos))
+	require.NoError(t, err)
+
+	return f
+}
+
+// all is every transaction of the fixture, the parent first.
+func (f retireFixture) all() []*bt.Tx {
+	return []*bt.Tx{f.parent, f.settled, f.shallow, f.forkOnly, f.unmined, f.noPos, f.coinbase}
+}
+
+// newLanesRetireStore is a store at lanes with the retirement fixture and lane index, at height 1,728.
+func newLanesRetireStore(t *testing.T) (*Store, context.Context, retireFixture) {
+	t.Helper()
+
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	f := newRetireFixture(t, s, ctx)
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	return s, ctx, f
+}
+
+// moveToLanes moves an open store to utxostore_laneMigration lanes, which New still refuses.
+func moveToLanes(s *Store) {
+	ts := *s.settings
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	s.settings = &ts
+}
+
+// rowCount counts the rows of table holding tx's txid.
+func rowCount(t *testing.T, s *Store, ctx context.Context, table string, tx *bt.Tx) int {
+	t.Helper()
+
+	var n int
+
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT count(*) FROM "+table+" WHERE txid = $1", hashBytes(tx)).Scan(&n))
+
+	return n
+}
+
+// identityMetric reads one series of a lane pruner counter for the identity retirement.
+func identityMetric(t *testing.T, name, label, value string) float64 {
+	return lanePrunerMetric(t, name, map[string]string{"store": lanereader.PruneStoreUtxosetIdentity, label: value})
+}
+
+func retiredTotal(t *testing.T) float64 {
+	return lanePrunerMetric(t, "utxoset_prune_identities_retired_total", nil)
+}
+
+func identityVerdicts(t *testing.T, lanes, reason string) float64 {
+	return lanePrunerMetric(t, "teranode_lane_pruner_verdicts_total", map[string]string{
+		"store": lanereader.PruneStoreUtxosetIdentity, "today": lanereader.PruneKeep, "lanes": lanes, "reason": reason})
+}
+
+// warnRecorder keeps every warning a store logs, for the passes that must say why they retired nothing.
+type warnRecorder struct {
+	ulogger.TestLogger
+	warns []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.warns = append(w.warns, fmt.Sprintf(format, args...))
+}
+
+// TestLanesRetireIdentityRowsInTheBodyCarry: at lanes the carry before a body drop deletes settled
+// identity rows and carries the rest, and the journal carries exactly the survivors' spends. Without
+// the lane rule (shadow, no reader, no column, index not ready) it carries every body and says why.
+func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
+	cases := []struct {
+		name    string
+		lanes   bool
+		install func(t *testing.T)
+		retires bool
+		// notReady is an index with no tip: the pass reads no row for the rule and says so.
+		notReady bool
+		// noColumn is a store whose tx_ident has no lane_position, which carries as before.
+		noColumn bool
+		// warns is part of the warning a pass at lanes logs when the lane rule cannot run.
+		warns string
+	}{
+		{name: "lanes", lanes: true, install: installRetireLaneIndex, retires: true},
+		{name: "lanes, index not ready", lanes: true, notReady: true, warns: "lane index is not ready", install: func(t *testing.T) {
+			lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+		}},
+		{name: "lanes, no reader", lanes: true, warns: "no lane reader runs", install: func(t *testing.T) {
+			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+		}},
+		{name: "lanes, no lane column", lanes: true, noColumn: true, warns: "no lane_position column", install: installRetireLaneIndex},
+		{name: "shadow", install: installRetireLaneIndex},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedLaneCopyStore(t)
+			tc.install(t)
+
+			f := newRetireFixture(t, s, ctx)
+
+			if tc.lanes {
+				moveToLanes(s)
+			}
+
+			if tc.noColumn {
+				s.laneColumn = false
+			}
+
+			warns := &warnRecorder{}
+			s.logger = warns
+
+			require.NoError(t, s.SetBlockHeight(1_728))
+
+			retired := retiredTotal(t)
+			settled := identityVerdicts(t, lanereader.PruneDelete, lanereader.ReasonSettled)
+			shallow := identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentShallow)
+			offChain := identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentOffChain)
+			unmined := identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentUnmined)
+			noPos := identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonNoPosition)
+			coinbase := identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase)
+			journalRows := journalReads(t, "journal_row")
+			identityRows := identityMetric(t, "teranode_lane_pruner_extra_reads_total", "kind", "identity_row")
+			notReady := identityMetric(t, "teranode_lane_pruner_unjudged_total", "reason", lanereader.ReasonNotReady)
+
+			dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+			require.NoError(t, err)
+			require.Positive(t, dropped)
+
+			if tc.warns != "" {
+				require.Condition(t, func() bool {
+					for _, w := range warns.warns {
+						if strings.Contains(w, tc.warns) {
+							return true
+						}
+					}
+
+					return false
+				}, "a warning containing %q in %q", tc.warns, warns.warns)
+			}
+
+			gone := map[*bt.Tx]bool{}
+			if tc.retires {
+				gone[f.parent], gone[f.settled] = true, true
+			}
+
+			for i, tx := range f.all() {
+				require.Equal(t, !gone[tx], rowCount(t, s, ctx, "tx_ident", tx) == 1, "identity row of transaction %d", i)
+				require.Equal(t, !gone[tx], rowCount(t, s, ctx, "tx_body_carry", tx) == 1, "carried body of transaction %d", i)
+			}
+
+			if tc.retires {
+				require.Equal(t, retired+2, retiredTotal(t))
+				require.Equal(t, settled+2, identityVerdicts(t, lanereader.PruneDelete, lanereader.ReasonSettled))
+				require.Equal(t, shallow+1, identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentShallow))
+				require.Equal(t, offChain+1, identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentOffChain))
+				require.Equal(t, unmined+1, identityVerdicts(t, lanereader.PruneKeep, lanereader.ReasonParentUnmined))
+				require.Equal(t, noPos+1, identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonNoPosition))
+				require.Equal(t, coinbase+1, identityVerdicts(t, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
+			} else {
+				require.Equal(t, retired, retiredTotal(t))
+			}
+
+			if tc.notReady {
+				require.Equal(t, notReady+1, identityMetric(t, "teranode_lane_pruner_unjudged_total", "reason", lanereader.ReasonNotReady))
+				require.Equal(t, identityRows, identityMetric(t, "teranode_lane_pruner_extra_reads_total", "kind", "identity_row"), "no row read for the rule")
+			}
+
+			// The journal's copy-forward carries the spends of the surviving identity rows only.
+			_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+			require.NoError(t, err)
+
+			for vout, spender := range []*bt.Tx{f.settled, f.shallow, f.forkOnly, f.unmined, f.noPos} {
+				_, carried := journalLane(t, s, ctx, f.parent, uint32(vout)) //nolint:gosec // five outputs
+				require.Equal(t, !gone[spender], carried, "spend of output %d", vout)
+			}
+
+			if tc.lanes {
+				require.Equal(t, journalRows, journalReads(t, "journal_row"), "the counting judge runs at shadow only")
+			}
+		})
+	}
+}
+
+// TestLanesRetirementKilledBeforeTheCarryIsRerunSafely: a carry failing after a committed retirement
+// stops the pass before any drop while the fault lasts; the rerun carries every survivor. One-row
+// pages also cover a leaf read across several pages.
+func TestLanesRetirementKilledBeforeTheCarryIsRerunSafely(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	batch, carry := laneRetireBatch, laneCarryQuery
+	t.Cleanup(func() { laneRetireBatch, laneCarryQuery = batch, carry })
+
+	laneRetireBatch = 1
+	laneCarryQuery = "SELECT broken"
+
+	retired := retiredTotal(t)
+
+	for range 2 {
+		_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+		require.Error(t, err)
+		require.Positive(t, rowCount(t, s, ctx, "tx_body", f.shallow), "no partition dropped")
+	}
+
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.parent), "the retirement committed before the carry failed")
+	require.Equal(t, retired+1, retiredTotal(t), "the first batch only: the pass stopped at its carry")
+
+	laneCarryQuery = carry
+
+	dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Positive(t, dropped)
+	require.Equal(t, retired+2, retiredTotal(t))
+
+	for _, tx := range []*bt.Tx{f.shallow, f.forkOnly, f.unmined, f.noPos} {
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", tx))
+		require.Zero(t, rowCount(t, s, ctx, "tx_body", tx), "its partition dropped")
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx), "its body was carried")
+	}
+
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
+}
+
+// TestLanesRetirementReadsEveryLeafInPages: the retirement read visits all eight leaves and pages
+// through each, so every waiting row below the bound is judged exactly once per pass.
+func TestLanesRetirementReadsEveryLeafInPages(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+
+	batch := laneRetireBatch
+	t.Cleanup(func() { laneRetireBatch = batch })
+
+	laneRetireBatch = 1
+
+	want := map[string]int{}
+	perLeaf := [NumLeaves]int{}
+
+	for sats := uint64(1_000); ; sats++ {
+		full := true
+		for _, n := range perLeaf {
+			full = full && n >= 2
+		}
+
+		if full {
+			break
+		}
+
+		tx := mkTx(t, 1, sats)
+		txid := hashBytes(tx)
+
+		if perLeaf[LeafFor(txid)] >= 2 {
+			continue
+		}
+
+		_, err := s.Create(ctx, tx, 1_000)
+		require.NoError(t, err)
+
+		perLeaf[LeafFor(txid)]++
+		want[string(txid)] = 0
+	}
+
+	require.NoError(t, s.readLaneIdents(ctx, 1_728, func(rows []laneIdentRow) error {
+		require.Len(t, rows, 1)
+		want[string(rows[0].txid)]++
+
+		return nil
+	}))
+
+	for txid, n := range want {
+		require.Equal(t, 1, n, "txid %x", txid)
+	}
+}
+
+// TestLanesRetirementDeleteFailureCarriesTheRows: a retirement delete that fails keeps its rows and
+// carries their bodies, so the pass goes on and the next one judges them again.
+func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	retire := laneRetireQuery
+	t.Cleanup(func() { laneRetireQuery = retire })
+
+	laneRetireQuery = "SELECT broken"
+
+	retired := retiredTotal(t)
+
+	dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Positive(t, dropped)
+	require.Equal(t, retired, retiredTotal(t))
+
+	for i, tx := range f.all() {
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", tx), "identity row of transaction %d", i)
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx), "carried body of transaction %d", i)
+	}
+
+	// The delete restates what was judged: a row at another position, or no longer waiting, stays.
+	laneRetireQuery = retire
+
+	shallow := hashBytes(f.shallow)
+	gone, err := s.retireLeaf(ctx, LeafFor(shallow), [][]byte{shallow}, []int64{lane.ToSigned(retireSettledPos)})
+	require.NoError(t, err)
+	require.Empty(t, gone, "another position")
+
+	unmined := hashBytes(f.unmined)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET off_chain_since = NULL WHERE txid = $1`, unmined)
+	require.NoError(t, err)
+
+	gone, err = s.retireLeaf(ctx, LeafFor(unmined), [][]byte{unmined}, []int64{lane.ToSigned(retireUnminedPos)})
+	require.NoError(t, err)
+	require.Empty(t, gone, "no longer waiting")
+
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.unmined))
+
+	// A row another writer holds past the lock timeout stays for this pass and retires on the next.
+	lockWait := laneRetireLockTimeout
+	t.Cleanup(func() { laneRetireLockTimeout = lockWait })
+	require.Equal(t, time.Second, lockWait, "the production delete waits at most a second for a held row")
+
+	// A locked row stays, so the release can still find its outputs: one locked before the read, and
+	// one whose lock commits while the delete waits for it.
+	settledPos := []int64{lane.ToSigned(retireSettledPos)}
+	setLocked := func(t *testing.T, q interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	}, on bool) {
+		t.Helper()
+
+		op := "flags | $3::smallint"
+		if !on {
+			op = "flags & ~$3::smallint"
+		}
+
+		_, err := q.Exec(ctx, "UPDATE tx_ident SET flags = "+op+" WHERE leaf = $1 AND txid = $2", LeafFor(hashBytes(f.settled)), hashBytes(f.settled), FlagLocked)
+		require.NoError(t, err)
+	}
+
+	setLocked(t, s.pool, true)
+
+	gone, err = s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
+	require.NoError(t, err)
+	require.Empty(t, gone, "locked before the read")
+
+	setLocked(t, s.pool, false)
+
+	laneRetireLockTimeout = 10 * time.Second
+
+	locker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
+	setLocked(t, locker, true)
+
+	waited := make(chan map[string]struct{}, 1)
+
+	go func() {
+		g, err := s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
+		if err != nil {
+			g = map[string]struct{}{"error: " + err.Error(): {}}
+		}
+
+		waited <- g
+	}()
+
+	require.Eventually(t, func() bool {
+		var n int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM tx_ident%'`).Scan(&n))
+
+		return n > 0
+	}, 5*time.Second, 10*time.Millisecond, "the delete waits for the locker's row lock")
+	require.NoError(t, locker.Commit(ctx))
+	require.Empty(t, <-waited, "locked while the delete waited")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled))
+
+	setLocked(t, s.pool, false)
+
+	laneRetireLockTimeout = 50 * time.Millisecond
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = holder.Rollback(context.Background()) })
+
+	settled := hashBytes(f.settled)
+	_, err = holder.Exec(ctx, `SELECT 1 FROM tx_ident WHERE leaf = $1 AND txid = $2 FOR UPDATE`, LeafFor(settled), settled)
+	require.NoError(t, err)
+
+	retired = retiredTotal(t)
+
+	_, ok, err := s.retireAndCarry(ctx, 1_728, 1_728)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, retired+1, retiredTotal(t), "the parent only")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.parent))
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "held past the timeout")
+
+	require.NoError(t, holder.Rollback(ctx))
+
+	_, ok, err = s.retireAndCarry(ctx, 1_728, 1_728)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, retired+2, retiredTotal(t))
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
 }
