@@ -996,14 +996,14 @@ func statisticsDue(wLo, wHi uint32) bool {
 }
 
 // refreshStatistics analyzes tx_ident and utxo after a stamped partition, and reports whether
-// it ran. Stale statistics flipped the UTXO probe to a bitmap plan 5.7x slower in the bench.
+// the analyze ran and succeeded. Stale statistics flipped the UTXO probe to a bitmap plan 5.7x slower in the bench.
 // ANALYZE samples, so it is cheap on any size.
 //
 // It is skipped while the pruner is rebuilding a UTXO index. Run alongside that rebuild it
 // deadlocks, and PostgreSQL kills the rebuild: five times in three hours on mainnet on
 // 2026-09-26. Waiting instead would hold the stamp worker for the rebuild's fifteen
-// minutes. A skipped refresh stays pending in this process, and each later stamped partition
-// tries it again until it runs. A restart forgets it, and the next partition to reach a multiple
+// minutes. A skipped or failed refresh stays pending in this process, and each later stamped
+// partition tries it again until one succeeds. A restart forgets it, and the next partition to reach a multiple
 // of 288 blocks refreshes anyway.
 func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 	if !s.indexMaintenance.TryLock() {
@@ -1016,6 +1016,8 @@ func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 
 	if _, err := s.pool.Exec(ctx, `ANALYZE tx_ident; ANALYZE utxo`); err != nil {
 		s.logger.Warnf("[utxoset][stamp] analyze after partition %d: %v", window, err)
+
+		return false
 	}
 
 	return true

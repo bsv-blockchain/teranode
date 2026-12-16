@@ -799,6 +799,10 @@ func TestStampRefreshesStatisticsOnItsCadence(t *testing.T) {
 	stampThrough(t, s, ctx, 36, ids)
 	require.False(t, s.statisticsPending.Load())
 
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.False(t, s.refreshStatistics(cancelled, 36), "a failed analyze is not a refresh that ran")
+
 	// Statistics reach pg_stat_all_tables asynchronously, so wait for the one refresh, then make
 	// sure no other partition added a second.
 	require.Eventually(t, func() bool { return analyzed() > before }, 15*time.Second, 200*time.Millisecond)
