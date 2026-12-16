@@ -160,9 +160,10 @@ func (stp *SubtreeProcessor) pooledPosition(hash chainhash.Hash) uint64 {
 }
 
 // undoCapLock queues, at lanes, an unlock of hashes a lock that failed may have locked, which stay in
-// the pool, where nothing else would unlock them. The unlock waits for the next block's re-admission:
-// Aerospike's lock returns at its first failed write while the others are still in flight, so an
-// unlock sent at once could land before one of them. A hash dropped by then keeps its lock.
+// the pool, where nothing else would unlock them. The unlock waits for the next block's re-admission.
+// A failed Aerospike LockUnmined returns once its writes have finished, but a call cut short by its
+// deadline may still have writes in flight, and the wait for the next block gives those time to land.
+// A hash dropped by then keeps its lock.
 func (stp *SubtreeProcessor) undoCapLock(hashes []chainhash.Hash) {
 	stp.droppedMu.Lock()
 	stp.capUndoNext = append(stp.capUndoNext, hashes...)

@@ -60,7 +60,8 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 // them. setMined on the longest chain removes the bin and unlocks the master in one write, so
 // whichever lands second sees the other. A record filtered out or not stored is skipped; a
 // conflicting one is skipped because the lock would clear the deleteAtHeight it must keep. Its
-// pagination records are not locked.
+// pagination records are not locked. On an error it returns only once every write it sent has
+// finished, or ctx or the batcher wait has ended.
 //
 // It reports which locked ones a fork block contains (forkMinedOf), from a second read.
 func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
@@ -164,11 +165,16 @@ func (s *Store) setLockedItems(ctx context.Context, txHashes []chainhash.Hash, s
 		firstErr error
 	)
 
+	// LockUnmined waits for every write it dispatched even after one fails: its caller undoes a
+	// failed lock (subtreeprocessor.undoCapLock), and an unlock must not land before a late lock.
 	failFast := func(err error) {
 		mu.Lock()
 		if firstErr == nil {
 			firstErr = err
-			cancel()
+
+			if !unminedOnly {
+				cancel()
+			}
 		}
 		mu.Unlock()
 	}
