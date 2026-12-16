@@ -15,13 +15,9 @@ package deletesafety
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"io"
-	"io/fs"
 	"net/url"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 
@@ -33,6 +29,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety/disk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,7 +46,7 @@ type Blob struct {
 }
 
 func (b Blob) String() string {
-	return reverseHex(b.Key) + "." + b.FileType.String()
+	return disk.Name(b.Key, b.FileType)
 }
 
 // Harness is a file blob store, its deletion rows and a pruner pass over them.
@@ -180,33 +177,14 @@ func (h *Harness) RequireSafe(t testing.TB) {
 		scheduled[Blob{Key: row.BlobKey, FileType: fileformat.FileType(row.FileType)}.String()] = true
 	}
 
-	for _, name := range h.filesOnDisk(t) {
-		require.Truef(t, scheduled[name] || permanent[name], "%s is on disk with no deletion row", name)
+	for name := range permanent {
+		scheduled[name] = true
 	}
-}
 
-// filesOnDisk names every file in the store's directory as Blob.String does. A checksum sidecar is
-// left out; an unfinished write's temp file keeps its own name, which no row can match.
-func (h *Harness) filesOnDisk(t testing.TB) []string {
-	t.Helper()
+	orphans, err := disk.WithoutRow(h.dir, scheduled)
+	require.NoError(t, err)
 
-	var names []string
-
-	require.NoError(t, filepath.WalkDir(h.dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		if entry.IsDir() || strings.HasSuffix(entry.Name(), ".sha256") {
-			return nil
-		}
-
-		names = append(names, entry.Name())
-
-		return nil
-	}))
-
-	return names
+	require.Emptyf(t, orphans, "files on disk with no deletion row: %v", orphans)
 }
 
 // standInPass makes the pruner worker's calls for one pass at height: each due row is tried once,
@@ -316,14 +294,4 @@ func (s scheduler) CancelBlobDeletion(ctx context.Context, key []byte, fileType 
 
 func (s scheduler) ExtendBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (bool, error) {
 	return s.store.ExtendBlobDeletion(ctx, key, fileType, int32(storeType), dah)
-}
-
-// reverseHex is a key as the file store names it: its bytes reversed, in hex.
-func reverseHex(key []byte) string {
-	reversed := bytes.Clone(key)
-	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
-		reversed[i], reversed[j] = reversed[j], reversed[i]
-	}
-
-	return hex.EncodeToString(reversed)
 }

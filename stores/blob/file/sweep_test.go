@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety/disk"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -212,4 +213,30 @@ func TestSweepStaleTempFiles_UnreadableEntries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNoDeleteBeforeLastReader pins that opening a store removes an hour-old temp file left by a
+// killed write: it has no deletion row, so nothing else would ever remove it.
+func TestNoDeleteBeforeLastReader(t *testing.T) {
+	dir := t.TempDir()
+	leftover := filepath.Join(dir, "00", ".abcd.subtreeData.4693185154562657841.tmp")
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(leftover), 0o755))
+	require.NoError(t, os.WriteFile(leftover, []byte("partial body"), 0o600))
+
+	old := time.Now().Add(-2 * staleTempAge)
+	require.NoError(t, os.Chtimes(leftover, old, old))
+
+	storeURL, err := url.Parse("file://" + dir)
+	require.NoError(t, err)
+
+	store, err := New(ulogger.TestLogger{}, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(t.Context()) })
+
+	require.Eventually(t, func() bool {
+		orphans, err := disk.WithoutRow(dir, nil)
+
+		return err == nil && len(orphans) == 0
+	}, 5*time.Second, 10*time.Millisecond, "a killed write's temp file is on disk with no deletion row")
 }
