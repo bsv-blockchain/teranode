@@ -2744,10 +2744,9 @@ func chainSpending(t *testing.T, parent *bt.Tx) *bt.Tx {
 	return tx
 }
 
-// A netted list that stopped after its spends leaves a chain of four tentative records, each spending
-// the one before. The sweep heals the chain in one pass even when its page lists children first. At
-// lanes, where no record of a netted list carries its block, the sweep finds them through its window
-// and heals them.
+// A netted list stopped after its spends leaves a chain of four tentative records, each spending the
+// one before. The sweep heals the chain in one pass even when its page lists children first; at lanes,
+// where no record of a netted list carries its block, it finds them through its window.
 func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
 		t.Run(string(step), func(t *testing.T) {
