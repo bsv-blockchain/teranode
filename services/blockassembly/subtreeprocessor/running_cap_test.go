@@ -1949,18 +1949,20 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
-// reset always drops it, and its reload publishes its own. Neither trusts a note that a block mined a
-// parent, as the block may be moved back.
+// reset always drops it, and its reload publishes its own. One that moves a block back no longer trusts
+// a note that a block mined a parent, as the block may be that one.
 func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		keepUpTo uint32
 		kept     bool
+		moveBack bool
 	}{
-		{"reorg onto a higher block", capTestTip, true},
-		{"reorg onto the same height", capTestTip - 1, true},
-		{"reorg onto a lower block", capTestTip - 2, false},
-		{"reset, or a reorg with no known height", 0, false},
+		{"reorg onto a higher block", capTestTip, true, false},
+		{"reorg onto the same height", capTestTip - 1, true, false},
+		{"reorg onto a lower block", capTestTip - 2, false, false},
+		{"reset, or a reorg with no known height", 0, false, false},
+		{"reorg moving a block back", 0, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -1984,16 +1986,23 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 				forward = []*model.Block{{Height: c.keepUpTo, CoinbaseTx: coinbaseTx3, Header: childHeader(prevBlockHeader, 9001), Subtrees: []*chainhash.Hash{&missing}}}
 			}
 
-			_ = f.stp.reorgBlocks(t.Context(), nil, forward)
+			var back []*model.Block
+			if c.moveBack {
+				missing := capTxHash("missing-back-subtree")
+				back = []*model.Block{{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9002), Subtrees: []*chainhash.Hash{&missing}}}
+			}
+
+			_ = f.stp.reorgBlocks(t.Context(), back, forward)
 
 			require.Equal(t, c.kept, f.stp.laneCap.Load() != nil)
 			require.False(t, f.stp.capRootsReady, "the last walk's findings are dropped")
 			require.Equal(t, gen+1, f.stp.capGen.Load(), "a read in flight is discarded")
 
-			// the store still holds the parent unmined, so its dropped child stays out
+			// a note kept trusts the block, though the store has not marked the parent mined yet; once a
+			// block is moved back the store is asked, and still holds the parent unmined
 			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
-			f.requireInPool(t, false, child)
-			require.Contains(t, f.stp.capDropped, child)
+			f.requireInPool(t, !c.moveBack, child)
+			require.Equal(t, c.moveBack, f.stp.capDropped[child].inpoints != nil)
 		})
 	}
 }

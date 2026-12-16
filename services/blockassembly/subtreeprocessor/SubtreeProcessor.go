@@ -2043,6 +2043,10 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	// the cap read for the old tip; the reload publishes the new one
 	stp.clearLaneCap(0)
 
+	if len(moveBackBlocks) > 0 {
+		stp.distrustMinedCapNotes()
+	}
+
 	// reset has no rollback: it commits to a new state (clearing currentTxMap
 	// below, then reloading) unconditionally, unlike moveForwardBlock/
 	// reorgBlocks which can still swap back before their own commit point. A
@@ -6204,6 +6208,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	}
 
 	stp.clearLaneCap(newTip)
+
+	if len(moveBackBlocks) > 0 {
+		stp.distrustMinedCapNotes()
+	}
 
 	// A failed step puts back the map it captured, and a failed catch-up the
 	// map from before it, so a captured map must stay unchanged after the next

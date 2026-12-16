@@ -1868,19 +1868,10 @@ func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, dropped ma
 // clearLaneCap starts a reorg or reset: it discards any cap read in flight and the last walk's
 // findings, and keeps the published cap only when it was read for a block no higher than keepUpTo,
 // the reorg's last forward block (0 when unknown, and for a reset, whose reload publishes its own
-// cap, RecordReloadCap). A re-admission note that a block mined its hash may name a block the reorg
-// moves back, so re-admission asks the store, or at lanes the lane index, instead.
+// cap, RecordReloadCap).
 func (stp *SubtreeProcessor) clearLaneCap(keepUpTo uint32) {
 	stp.capRoots = stp.capRoots[:0]
 	stp.capRootsReady = false
-
-	stp.droppedMu.Lock()
-	for hash, mined := range stp.capReadmitFrom {
-		if mined {
-			stp.capReadmitFrom[hash] = false
-		}
-	}
-	stp.droppedMu.Unlock()
 
 	stp.capMu.Lock()
 	defer stp.capMu.Unlock()
@@ -1890,6 +1881,20 @@ func (stp *SubtreeProcessor) clearLaneCap(keepUpTo uint32) {
 
 	if cur := stp.laneCap.Load(); cur != nil && (keepUpTo == 0 || cur.tip > keepUpTo) {
 		stp.laneCap.Store(nil)
+	}
+}
+
+// distrustMinedCapNotes starts a reorg or reset that moves blocks back. A re-admission note that a
+// block mined its hash may name one of them, so re-admission asks the store, or at lanes the lane
+// index, instead. The notes stay.
+func (stp *SubtreeProcessor) distrustMinedCapNotes() {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	for hash, mined := range stp.capReadmitFrom {
+		if mined {
+			stp.capReadmitFrom[hash] = false
+		}
 	}
 }
 
