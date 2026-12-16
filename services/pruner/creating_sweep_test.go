@@ -2122,6 +2122,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		require.True(t, s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second}))
 
 		require.LessOrEqual(t, store.largestDecorate, creatingListReadBatch, "the parents are read in bounded batches")
+		require.LessOrEqual(t, creatingListReadBatch, 5000, "one batch stays within Aerospike's default 5,000 keys a server")
 
 		want := make([]uint64, len(parents))
 		want[0], want[len(want)-1] = posA, posC

@@ -187,10 +187,8 @@ record by its lane position, locks each one over the cap that the longest chain
 has not mined, and leaves them out of the template
 (`teranode_blockassembly_reload_running_cap_total{kind="locked"}` counts them).
 If that lock fails, block assembly does not start and retries the reload. At
-`lanes` the reload judges those records from the lane index, which loads in the
-background after a restart, so it can wait for the index and logs one warning ("waiting for the lane index to
-judge"). At startup that wait has no time limit; a reset's reload gives up
-after 30 seconds and retries.
+`lanes`, where no block unlocks the records it mines, the reload also unlocks a
+transaction a block has mined that it finds still locked.
 
 ## Grafana Shows No Data
 

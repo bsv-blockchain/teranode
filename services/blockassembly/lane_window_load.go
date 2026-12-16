@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -166,6 +167,13 @@ type laneWindowLoad struct {
 	repairsUnminedSince bool
 	// capActs is reloadCap.acts: the cap skips and locks what is over it, and does not only count it.
 	capActs bool
+	// rc is the reload's cap, given minedLocked once the read ends.
+	rc *reloadCap
+	// minedLocked holds, at lanes where the cap acts, the records the rows call mined that were read
+	// locked. No block unlocks a record at lanes, so the cap's lock of one mined since (a crash after
+	// block assembly's move onto that block, before its queued unlock) is undone by the reload.
+	minedLocked []chainhash.Hash
+	handedOver  bool
 
 	batches chan []*utxo.UnminedTransaction
 	cancel  context.CancelFunc
@@ -212,6 +220,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		judge:               laneWindowJudge{view: view, caps: laneCapGrants(rc.laneCap)},
 		repairsUnminedSince: !b.settings.UtxoStore.LaneMigration.StopsMinedWrites(),
 		capActs:             rc.acts,
+		rc:                  rc,
 		batches:             make(chan []*utxo.UnminedTransaction, 4),
 		done:                make(chan struct{}),
 		counts:              map[string]uint64{},
@@ -291,6 +300,10 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				rec.Tx.Mined = true
 				out = append(out, rec.Tx)
 			}
+
+			if rec.Tx.Locked && l.capActs && !l.repairsUnminedSince {
+				l.minedLocked = append(l.minedLocked, rec.Hash)
+			}
 		case laneRecCapped:
 			if l.capActs {
 				// The cap skips and locks it without its parents, so a record whose parents could not
@@ -362,6 +375,11 @@ func (l *laneWindowLoad) Next(ctx context.Context) ([]*utxo.UnminedTransaction, 
 
 	if l.err != nil {
 		return nil, errors.NewProcessingError("[loadUnminedTransactions] reading the lane window from %s (height %d)", l.window.From.UTC().Format(time.RFC3339Nano), l.window.FromHeight, l.err)
+	}
+
+	if !l.handedOver {
+		l.handedOver = true
+		l.rc.minedLocked = append(l.rc.minedLocked, l.minedLocked...)
 	}
 
 	return nil, nil

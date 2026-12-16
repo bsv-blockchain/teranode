@@ -5057,10 +5057,6 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		return err
 	}
 
-	if reloadCap != nil {
-		reloadCap.atStartup = !isReload
-	}
-
 	b.logger.Infof("[loadUnminedTransactions] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
 	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap)
@@ -6252,10 +6248,6 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 // cap the window it reads (it) starts from.
 func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool,
 	reloadCap *reloadCap) error {
-	if reloadCap != nil {
-		reloadCap.atStartup = !isReload
-	}
-
 	byRows := b.settings.UtxoStore.LaneMigration.ReadsRows()
 
 	// the inpoints go through the sort in every mode: block assembly keeps each tx's parent links
