@@ -251,14 +251,24 @@ func (s *Store) txMinedWindowState(ctx context.Context, window uint32) (*windowS
 }
 
 // preDropCheckSQL is the last of the four drop conditions: no identity row may still be joined to
-// a containment row of the partition. After the stamp every row of the partition with a non-zero block
-// id is a winner, so any row is the right test, and a loser that survived the stamp's step 1 also blocks the
-// drop, loudly. The partition is addressed by name so the answer is the same whether it is
-// attached, pending detach or already detached.
+// a containment row of the partition. The join is the transaction id alone, tx_ident.txid =
+// tx_mined.txid, over the partition's rows with a non-zero block id. After the stamp every such row
+// is a winner, so any hit is the right test, and a loser that survived the stamp's step 1 also blocks
+// the drop, loudly.
+//
+// It reads the partition and probes tx_ident by its primary key, (leaf, txid). The leaf is a function
+// of the txid (tx_ident_ck), so the probe finds exactly the identity rows a match on the txid alone
+// finds, and the cost follows the partition's size rather than tx_ident's. The partition is
+// addressed by name so the answer is the same whether it is attached, pending detach or already
+// detached.
 const preDropCheckSQL = `
 SELECT 1
-  FROM tx_ident i
- WHERE EXISTS (SELECT 1 FROM %s m WHERE m.txid = i.txid AND m.block_id <> 0 OFFSET 0)
+  FROM %s m
+ WHERE m.block_id <> 0
+   AND EXISTS (SELECT 1 FROM tx_ident i
+                WHERE i.leaf = (get_byte(m.txid, 0) & 7)::smallint
+                  AND i.txid = m.txid
+               OFFSET 0)
  LIMIT 1`
 
 // detachTimeout bounds the wait for DETACH CONCURRENTLY, which waits for every open transaction
@@ -411,7 +421,7 @@ UPDATE tx_mined_floor SET floor = GREATEST(floor, %[2]d) WHERE id = 0;`, wLo, w.
 // preDropCheck reports whether any identity row is still joined to a containment row of the
 // named partition.
 func (s *Store) preDropCheck(ctx context.Context, window string) (bool, error) {
-	// It reads every identity row by design, so it runs with the planner's scans on.
+	// It reads every row of the partition by design, so it runs with the planner's scans on.
 	dbTx, err := scanByDesign(ctx, s.pool)
 	if err != nil {
 		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)

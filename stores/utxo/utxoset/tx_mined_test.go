@@ -48,6 +48,103 @@ func TestPreDropCheckCancelsScanBeforeClosingRows(t *testing.T) {
 	require.True(t, tracer.cancelled, "the scan must be cancelled before rows are closed")
 }
 
+// preDropCheckByIdentitySQL is the drop check as it was before it read the partition: every identity
+// row, probing the partition by txid.
+const preDropCheckByIdentitySQL = `
+SELECT 1
+  FROM tx_ident i
+ WHERE EXISTS (SELECT 1 FROM %s m WHERE m.txid = i.txid AND m.block_id <> 0 OFFSET 0)
+ LIMIT 1`
+
+func runPreDropCheckSQL(tb testing.TB, s *Store, ctx context.Context, query, window string) bool {
+	tb.Helper()
+
+	dbTx, err := scanByDesign(ctx, s.pool)
+	require.NoError(tb, err)
+
+	defer rollbackScanTx(dbTx)
+
+	rows, err := dbTx.Query(ctx, fmt.Sprintf(query, window))
+	require.NoError(tb, err)
+
+	defer rows.Close()
+
+	found := rows.Next()
+	require.NoError(tb, rows.Err())
+
+	return found
+}
+
+// TestPreDropCheckAgreesWithTheIdentityScan pins that the partition-driven drop check answers as the
+// identity scan it replaced did, on the rows where another key, filter or partition would differ.
+func TestPreDropCheckAgreesWithTheIdentityScan(t *testing.T) {
+	// Leaf 1 from byte 0, as tx_ident_ck sets it; a leaf taken from byte 1 would be 6.
+	split := idBytes(0x41)
+	split[1] = 0x06
+
+	cases := []struct {
+		name  string
+		plant func(t *testing.T, s *Store, ctx context.Context)
+		want  bool
+	}{
+		{"an identity row joined to a mined row", func(t *testing.T, s *Store, ctx context.Context) {
+			plantIdent(t, s, ctx, split, nil)
+			plantMined(t, s, ctx, split, 5, 100, 0)
+		}, true},
+		{"identity and mined rows on the same leaf, not joined", func(t *testing.T, s *Store, ctx context.Context) {
+			plantIdent(t, s, ctx, idBytes(0x49), nil)
+			plantMined(t, s, ctx, split, 5, 100, 0)
+		}, false},
+		{"the joined row has block id 0", func(t *testing.T, s *Store, ctx context.Context) {
+			plantIdent(t, s, ctx, split, nil)
+			plantMined(t, s, ctx, split, 0, 100, 0)
+		}, false},
+		{"the joined row is in the next partition", func(t *testing.T, s *Store, ctx context.Context) {
+			plantIdent(t, s, ctx, split, nil)
+			plantMined(t, s, ctx, idBytes(0x45), 5, 100, 0)
+			plantMined(t, s, ctx, split, 5, s.widths.TxMined+100, 0)
+		}, false},
+		{"one joined row among unjoined ones", func(t *testing.T, s *Store, ctx context.Context) {
+			plantIdent(t, s, ctx, split, nil)
+			plantMined(t, s, ctx, idBytes(0x45), 5, 100, 0)
+			plantMined(t, s, ctx, idBytes(0x46), 5, 101, 0)
+			plantMined(t, s, ctx, split, 5, 102, 0)
+		}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+			tc.plant(t, s, ctx)
+
+			require.Equal(t, tc.want, runPreDropCheckSQL(t, s, ctx, preDropCheckByIdentitySQL, "tx_mined_w0"), "identity scan")
+
+			found, err := s.preDropCheck(ctx, "tx_mined_w0")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, found, "partition probe")
+		})
+	}
+
+	t.Run("a txid cannot sit under another leaf, so the leaf probe misses nothing", func(t *testing.T) {
+		s, ctx := newTestStore(t)
+
+		_, err := s.pool.Exec(ctx, `INSERT INTO tx_ident (leaf, txid, created_height) VALUES ($1, $2, 100)`,
+			(LeafFor(split)+1)%8, split)
+		require.ErrorContains(t, err, "tx_ident_ck")
+	})
+
+	t.Run("a failed probe refuses the drop", func(t *testing.T) {
+		s, ctx := newTestStore(t)
+		plantMined(t, s, ctx, split, 5, 100, 0)
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		_, err := s.preDropCheck(cancelled, "tx_mined_w0")
+		require.Error(t, err)
+	})
+}
+
 func TestOverlappingPrunerDoesNotCountAPeersPartitionDrop(t *testing.T) {
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.ensureTxMinedPartition(ctx, 100))
@@ -243,9 +340,9 @@ func TestADeepForkBlockInADroppedPartitionSettles(t *testing.T) {
 	require.Error(t, err, "a block on the longest chain in a dropped partition is still refused")
 }
 
-// BenchmarkPreDropCheck times the last check before a tx_mined partition drops, which reads every
-// identity row, against identity tables of 1M and 5M rows, at retention 8 (partitions 8 blocks
-// wide) and 288 (288 wide), each partition holding 2,000 transactions a block.
+// BenchmarkPreDropCheck times the last check before a tx_mined partition drops, which reads the
+// partition, beside the identity scan it replaced, against identity tables of 1M and 5M rows, at
+// retention 8 (partitions 8 blocks wide) and 288 (288 wide), each holding 2,000 transactions a block.
 //
 //	go test -run '^$' -bench BenchmarkPreDropCheck -benchtime 1x -timeout 60m ./stores/utxo/utxoset/
 func BenchmarkPreDropCheck(b *testing.B) {
@@ -290,6 +387,10 @@ SELECT decode(md5('c' || i) || md5('d' || i), 'hex'), $1 + (i % $3), 7, 0, $1, 0
 		require.False(b, refused)
 	})
 
+	scanTook := carryBenchMedian(b, 3, func() {
+		require.False(b, runPreDropCheckSQL(b, s, ctx, preDropCheckByIdentitySQL, name))
+	})
+
 	b.StopTimer()
 
 	dbTx, err := scanByDesign(ctx, s.pool)
@@ -312,8 +413,12 @@ SELECT decode(md5('c' || i) || md5('d' || i), 'hex'), $1 + (i % $3), 7, 0, $1, 0
 
 	amortised := took / time.Duration(width)
 
+	scanAmortised := scanTook / time.Duration(width)
+
 	b.ReportMetric(took.Seconds(), "check_s")
 	b.ReportMetric(float64(amortised.Microseconds())/1000, "per_block_ms")
-	b.Logf("%d identity rows, partition %d blocks wide (%d rows): check %s, per block %s",
-		idents, width, perBlock*int(width), took, amortised)
+	b.ReportMetric(scanTook.Seconds(), "identity_scan_s")
+	b.ReportMetric(float64(scanAmortised.Microseconds())/1000, "identity_scan_per_block_ms")
+	b.Logf("%d identity rows, partition %d blocks wide (%d rows): check %s, per block %s; identity scan %s, per block %s",
+		idents, width, perBlock*int(width), took, amortised, scanTook, scanAmortised)
 }
