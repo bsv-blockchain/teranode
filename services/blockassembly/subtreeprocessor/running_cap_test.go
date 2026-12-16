@@ -1277,9 +1277,9 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 	}
 }
 
-// At lanes a lock that failed part way is undone at the next block, not at once: Aerospike's lock
-// returns at its first failed write while the others are still in flight. A hash that block drops
-// again keeps its lock.
+// At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can
+// still have writes in flight when its deadline or the store's batcher wait ends. A hash that block
+// drops again keeps its lock.
 func TestRunningCapAtLanesUndoesAFailedLockAtTheNextBlock(t *testing.T) {
 	shortCapStoreTimeout(t)
 
