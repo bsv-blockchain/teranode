@@ -32,6 +32,7 @@ import (
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
@@ -48,7 +49,8 @@ import (
 // minedKill stands for a process that dies at one write of the mined step: each mined write to
 // the UTXO store, lane bitmaps file write and blockchain write counts, the write numbered at fails,
 // and every write after it fails too. With lostReply the write at lands and only its reply is lost.
-// at 0 counts the writes of a clean run.
+// at 0 counts the writes of a clean run. With cancel set it stands for a cancel instead: the write
+// numbered at runs cancel as it starts, or with lostReply once it has landed, and every write runs.
 type minedKill struct {
 	mu        sync.Mutex
 	at        int
@@ -56,10 +58,20 @@ type minedKill struct {
 	calls     int
 	dead      bool
 	names     []string
+	cancel    func()
+	// cancelled is set once cancel has run. unbounded names each write that started after it under a
+	// context neither cancelled nor given a deadline, and groupedSpends counts the spends of the
+	// grouped spend calls that started after it.
+	cancelled     bool
+	unbounded     []string
+	groupedSpends int
 }
 
+// errCancelOnReply is gate's answer for the write the cancel lands on once it has run: reply cancels.
+var errCancelOnReply = errors.NewProcessingError("the cancel lands as the write's reply comes back")
+
 // gate reports whether the write runs, and the error it returns after running, or instead.
-func (k *minedKill) gate(name string) (run bool, err error) {
+func (k *minedKill) gate(ctx context.Context, name string) (run bool, err error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -70,6 +82,23 @@ func (k *minedKill) gate(name string) (run bool, err error) {
 	k.calls++
 	k.names = append(k.names, name)
 
+	if k.cancel != nil {
+		if k.calls == k.at {
+			if k.lostReply {
+				return true, errCancelOnReply
+			}
+
+			k.cancel()
+			k.cancelled = true
+		}
+
+		if _, bounded := ctx.Deadline(); k.cancelled && ctx.Err() == nil && !bounded {
+			k.unbounded = append(k.unbounded, name)
+		}
+
+		return true, nil
+	}
+
 	if k.at == 0 || k.calls != k.at {
 		return true, nil
 	}
@@ -77,6 +106,44 @@ func (k *minedKill) gate(name string) (run bool, err error) {
 	k.dead = true
 
 	return k.lostReply, errors.NewProcessingError("the node died at write %d (%s)", k.calls, name)
+}
+
+// reply is what a write gate answered gateErr returns once it ran and returned callErr. On the
+// write the cancel lands on as its reply comes back, a caller whose context the cancel reached gets
+// the cancel, as from a client whose call was cancelled in flight.
+func (k *minedKill) reply(ctx context.Context, gateErr, callErr error) error {
+	if gateErr == nil {
+		return callErr
+	}
+
+	if gateErr != errCancelOnReply { //nolint:errorlint // the sentinel itself: errors.Is matches any processing error
+		return gateErr
+	}
+
+	k.mu.Lock()
+	k.cancel()
+	k.cancelled = true
+	k.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return errors.NewContextCanceledError("the write landed and its caller was cancelled before the reply", err)
+	}
+
+	return callErr
+}
+
+// countGroupedSpends counts the spends of a grouped spend call of txs that starts after the cancel.
+func (k *minedKill) countGroupedSpends(txs []*bt.Tx) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if !k.cancelled {
+		return
+	}
+
+	for _, tx := range txs {
+		k.groupedSpends += len(tx.Inputs)
+	}
 }
 
 type minedKillUtxoStore struct {
@@ -89,13 +156,13 @@ type minedKillUtxoStore struct {
 func (s *minedKillUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
 
 func (s *minedKillUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
-	run, err := s.k.gate("SetMinedMulti")
+	run, err := s.k.gate(ctx, "SetMinedMulti")
 	if !run {
 		return nil, err
 	}
 
 	ids, setErr := s.Store.SetMinedMulti(ctx, hashes, info)
-	if err != nil {
+	if err = s.k.reply(ctx, err, setErr); err != setErr { //nolint:errorlint // whether reply replaced the call's own result
 		return nil, err
 	}
 
@@ -392,11 +459,9 @@ type minedKillBlobStore struct {
 }
 
 func (s *minedKillBlobStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
-	run, err := s.k.gate("Set " + string(fileType))
+	run, err := s.k.gate(ctx, "Set "+string(fileType))
 	if run {
-		if setErr := s.Store.Set(ctx, key, fileType, value, opts...); err == nil {
-			return setErr
-		}
+		err = s.k.reply(ctx, err, s.Store.Set(ctx, key, fileType, value, opts...))
 	}
 
 	return err
@@ -408,33 +473,27 @@ type minedKillChain struct {
 }
 
 func (c *minedKillChain) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) error {
-	run, err := c.k.gate("AddBlock")
+	run, err := c.k.gate(ctx, "AddBlock")
 	if run {
-		if addErr := c.ClientI.AddBlock(ctx, block, peerID, opts...); err == nil {
-			return addErr
-		}
+		err = c.k.reply(ctx, err, c.ClientI.AddBlock(ctx, block, peerID, opts...))
 	}
 
 	return err
 }
 
 func (c *minedKillChain) InsertLaneMapRows(ctx context.Context, hash *chainhash.Hash, rows []lane.MapRow) error {
-	run, err := c.k.gate("InsertLaneMapRows")
+	run, err := c.k.gate(ctx, "InsertLaneMapRows")
 	if run {
-		if insertErr := c.ClientI.InsertLaneMapRows(ctx, hash, rows); err == nil {
-			return insertErr
-		}
+		err = c.k.reply(ctx, err, c.ClientI.InsertLaneMapRows(ctx, hash, rows))
 	}
 
 	return err
 }
 
 func (c *minedKillChain) SetBlockMinedSet(ctx context.Context, hash *chainhash.Hash, generation uint64) error {
-	run, err := c.k.gate("SetBlockMinedSet")
+	run, err := c.k.gate(ctx, "SetBlockMinedSet")
 	if run {
-		if setErr := c.ClientI.SetBlockMinedSet(ctx, hash, generation); err == nil {
-			return setErr
-		}
+		err = c.k.reply(ctx, err, c.ClientI.SetBlockMinedSet(ctx, hash, generation))
 	}
 
 	return err
@@ -1004,6 +1063,344 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 	}
 
 	return minedKillResult{names: names, firstErr: firstErr, died: died}
+}
+
+// cancelSweepUtxoStore is minedKillUtxoStore over a store that spends many transactions in one call,
+// with quick validation's spend, create and unlock calls also counted as writes.
+type cancelSweepUtxoStore struct {
+	*minedKillUtxoStore
+	multi utxo.MultiSpender
+}
+
+func (s *cancelSweepUtxoStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *cancelSweepUtxoStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, positions []uint64, opts ...utxo.CreateOption) []utxo.SpendMultiResult {
+	run, err := s.k.gate(ctx, "SpendMulti")
+	if run {
+		s.k.countGroupedSpends(txs)
+
+		results := s.multi.SpendMulti(ctx, txs, blockHeight, positions, opts...)
+		if err = s.k.reply(ctx, err, nil); err == nil {
+			return results
+		}
+	}
+
+	results := make([]utxo.SpendMultiResult, len(txs))
+	for i := range results {
+		results[i].Err = err
+	}
+
+	return results
+}
+
+func (s *cancelSweepUtxoStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
+	run, err := s.k.gate(ctx, "SpendAndCreateMulti")
+	if !run {
+		return nil, err
+	}
+
+	results, callErr := s.Store.SpendAndCreateMulti(ctx, txs, blockHeight, opts...)
+	if err = s.k.reply(ctx, err, callErr); err != callErr { //nolint:errorlint // whether reply replaced the call's own result
+		return nil, err
+	}
+
+	return results, callErr
+}
+
+func (s *cancelSweepUtxoStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	run, err := s.k.gate(ctx, "SpendAndCreate")
+	if !run {
+		return nil, nil, err
+	}
+
+	md, spends, callErr := s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
+	if err = s.k.reply(ctx, err, callErr); err != callErr { //nolint:errorlint // whether reply replaced the call's own result
+		return nil, nil, err
+	}
+
+	return md, spends, callErr
+}
+
+func (s *cancelSweepUtxoStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error {
+	run, err := s.k.gate(ctx, "SetLocked")
+	if run {
+		err = s.k.reply(ctx, err, s.Store.SetLocked(ctx, txHashes, value))
+	}
+
+	return err
+}
+
+// A cancel landing at any write of quick validation, its commit or the mined step, as the write
+// starts or as its reply comes back, starts no further grouped spend, leaves nothing detached
+// without a bound or the commit's rows without mined_set, and the retry ends as a clean run does.
+func TestQuickValidateCancelledAtEveryStoreCall(t *testing.T) {
+	// One spend per grouped call, so the block's two data-only transactions take two calls.
+	chunk := groupedSpendChunkSpends
+	groupedSpendChunkSpends = 1
+
+	t.Cleanup(func() { groupedSpendChunkSpends = chunk })
+
+	type stage struct {
+		name  string
+		needs []string
+		run   func(t *testing.T, k *minedKill) minedKillResult
+	}
+
+	stages := make([]stage, 0, 5)
+	stages = append(stages, stage{
+		name:  "quick validation and commit/aerospike udf",
+		needs: []string{"SpendAndCreateMulti", "SpendMulti", "SpendMulti", "AddBlock", "InsertLaneMapRows", "SetBlockMinedSet"},
+		run: func(t *testing.T, k *minedKill) minedKillResult {
+			return quickCancelRun(t, quickLaneStores()[1], k)
+		},
+	})
+
+	for _, kind := range quickLaneStores()[:2] {
+		for _, recordGone := range []bool{false, true} {
+			stages = append(stages, stage{
+				name:  fmt.Sprintf("mined step/%s/record gone after the rows=%t", kind.name, recordGone),
+				needs: []string{"SetMinedMulti", "InsertLaneMapRows", "SetBlockMinedSet"},
+				run: func(t *testing.T, k *minedKill) minedKillResult {
+					return minedCancelRun(t, kind, recordGone, k)
+				},
+			})
+		}
+	}
+
+	for _, s := range stages {
+		t.Run(s.name, func(t *testing.T) {
+			clean := s.run(t, &minedKill{})
+			require.Empty(t, clean.failure, "the clean run")
+			require.NoError(t, clean.firstErr, "the clean run")
+
+			left := slices.Clone(clean.names)
+			for _, name := range s.needs {
+				i := slices.Index(left, name)
+				require.GreaterOrEqual(t, i, 0, "the clean run makes a %s write: %v", name, clean.names)
+				left = slices.Delete(left, i, i+1)
+			}
+
+			t.Logf("a clean run makes %d writes: %v", len(clean.names), clean.names)
+
+			for at := 1; at <= len(clean.names); at++ {
+				for _, onReply := range []bool{false, true} {
+					t.Run(fmt.Sprintf("cancel at write %d %s on its reply %t", at, clean.names[at-1], onReply), func(t *testing.T) {
+						t.Parallel() // each run has stores of its own
+
+						run := s.run(t, &minedKill{at: at, lostReply: onReply})
+						require.Empty(t, run.failure)
+						require.True(t, run.died, "the cancel never landed at write %d", at)
+					})
+				}
+			}
+		})
+	}
+}
+
+// cancelOutcome is what k saw: the writes, and the first fault a cancel must not cause, "" for none.
+func cancelOutcome(k *minedKill) (names []string, cancelled bool, fault string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	switch {
+	case k.groupedSpends > groupedSpendChunkSpends:
+		fault = fmt.Sprintf("grouped spend calls started after the cancel sent %d spends", k.groupedSpends)
+	case len(k.unbounded) > 0:
+		fault = fmt.Sprintf("writes ran after the cancel with neither the cancel nor a deadline: %v", k.unbounded)
+	}
+
+	return slices.Clone(k.names), k.cancelled, fault
+}
+
+// quickCancelRun quick-validates and commits a block whose last batch holds two data-only
+// transactions, on stores that cancel as k says, checks what the cancel left, and finishes the block
+// as the next process would.
+func quickCancelRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKillResult {
+	t.Helper()
+
+	f := newQuickLaneCommitFixtureOn(t, kind, fmt.Sprintf("QUICK_CANCEL_%d_%t", k.at, k.lostReply), dataOnlyPair()...)
+	f.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+	f.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+	withSubtreeFiles(t, f)
+
+	fan, dataOnly := f.txs[len(f.txs)-3], f.txs[len(f.txs)-2:]
+	withRecord := f.txs[:len(f.txs)-2]
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	k.cancel = cancel
+
+	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
+	multi, ok := utxo.As[utxo.MultiSpender](utxoStore)
+	require.True(t, ok, "the store spends many transactions in one call")
+
+	f.bv.utxoStore = &cancelSweepUtxoStore{minedKillUtxoStore: &minedKillUtxoStore{Store: utxoStore, k: k}, multi: multi}
+	f.bv.subtreeStore = &minedKillBlobStore{Store: subtreeStore, k: k}
+	f.bv.blockchainClient = &minedKillChain{ClientI: chain, k: k}
+
+	attempt := f.bv.withQuickLanePositions(ctx)
+
+	var firstErr error
+	for i := 0; i < len(f.layout) && firstErr == nil; i++ {
+		firstErr = f.bv.createAndSpendUTXOsForBatch(attempt, f.block, quickLaneBatch(t, f.bv, f.block, f.layout, i, i+1, kind.outpointOnly))
+	}
+
+	if firstErr == nil {
+		firstErr = f.bv.commitBlock(attempt, f.block, "", "test")
+	}
+
+	names, cancelled, fault := cancelOutcome(k)
+	result := minedKillResult{names: names, firstErr: firstErr, died: cancelled}
+
+	if fault != "" {
+		result.failure = fault
+		return result
+	}
+
+	bg := context.Background()
+
+	stored, err := chain.GetBlockExists(bg, f.block.Hash())
+	require.NoError(t, err)
+
+	if stored && len(storedRows(t, f)) > 0 && !blockMined(t, f) {
+		result.failure = "the cancel left the block's rows stored without mined_set"
+		return result
+	}
+
+	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
+
+	if !stored {
+		redo := quickValidateAttempt(t, next, f.block, f.layout, f.kind, 0, len(f.layout))
+		if err = next.commitBlock(redo, f.block, "", "test"); err != nil {
+			result.failure = "the redo failed: " + err.Error()
+			return result
+		}
+	} else {
+		notMined, err := chain.GetBlocksMinedNotSet(bg)
+		require.NoError(t, err)
+
+		for _, b := range notMined {
+			if err = next.setTxMinedStatus(bg, b.Hash()); err != nil {
+				result.failure = "the retry failed: " + err.Error()
+				return result
+			}
+		}
+	}
+
+	if !blockMined(t, f) {
+		result.failure = "the block is not mined after the restart"
+		return result
+	}
+
+	if got, want := storedRows(t, f), storedRowsWant(t, f, storedLanePositions(t, utxoStore, withRecord)); !reflect.DeepEqual(got, want) {
+		result.failure = fmt.Sprintf("rows %v, want %v", got, want)
+		return result
+	}
+
+	positions := make([][]uint64, len(f.layout))
+	for i, txs := range f.layout {
+		positions[i] = storedLanePositions(t, utxoStore, slices.DeleteFunc(slices.Clone(txs), func(tx *bt.Tx) bool { return slices.Contains(dataOnly, tx) }))
+	}
+
+	if fault := proofFileFaultFor(t, f, subtreeStore, positions); fault != "" {
+		result.failure = "after the restart the block is mined with " + fault
+		return result
+	}
+
+	for i, tx := range dataOnly {
+		requireSpentBy(t, utxoStore, fan, uint32(i), tx) //nolint:gosec // i is 0 or 1
+	}
+
+	return result
+}
+
+// minedCancelRun stores a quick-validated block under its reserved id, not yet mined and with its
+// lane bitmaps files, runs the mined step on stores that cancel as k says, deletes a record when
+// recordGone and the cancel left the rows without mined_set, and runs the mined-not-set retry.
+func minedCancelRun(t *testing.T, kind quickLaneStore, recordGone bool, k *minedKill) minedKillResult {
+	t.Helper()
+
+	f := newQuickLaneCommitFixtureOn(t, kind, fmt.Sprintf("MINED_CANCEL_%s_%t_%d_%t", kind.name, recordGone, k.at, k.lostReply))
+	withSubtreeFiles(t, f)
+
+	bg := context.Background()
+	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+	require.NoError(t, f.bv.storeQuickLaneBitmaps(bg, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+	storeUnderReservedID(t, f)
+
+	want := storedRowsWant(t, f, distinctPositions(t, f))
+	// Read now: a record deleted below no longer gives its position.
+	positions := subtreePositions(t, f)
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+
+	k.cancel = cancel
+
+	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
+	run := restartedBlockValidation(t, f, &minedKillUtxoStore{Store: utxoStore, k: k}, &minedKillBlobStore{Store: subtreeStore, k: k}, &minedKillChain{ClientI: chain, k: k})
+	firstErr := run.setTxMinedStatus(ctx, f.block.Hash())
+
+	names, cancelled, fault := cancelOutcome(k)
+	result := minedKillResult{names: names, firstErr: firstErr, died: cancelled}
+
+	if fault != "" {
+		result.failure = fault
+		return result
+	}
+
+	if blockMined(t, f) && !reflect.DeepEqual(storedRows(t, f), want) {
+		result.failure = "the block is mined without its rows"
+		return result
+	}
+
+	// a4 spends the root, so every store holds a record for it.
+	gone := f.txs[4].TxIDChainHash()
+	deleted := recordGone && !blockMined(t, f) && len(storedRows(t, f)) > 0
+
+	if recordGone && !deleted && k.at > 0 {
+		t.Skip("nothing was deleted at this cancel point, so the run without a deleted record covers it")
+	}
+
+	if deleted {
+		require.NoError(t, utxoStore.Delete(bg, gone))
+	}
+
+	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
+
+	notMined, err := chain.GetBlocksMinedNotSet(bg)
+	require.NoError(t, err)
+
+	for _, b := range notMined {
+		if err = next.setTxMinedStatus(bg, b.Hash()); err != nil {
+			result.failure = "the retry failed: " + err.Error()
+			return result
+		}
+	}
+
+	if !blockMined(t, f) {
+		result.failure = "the block is not mined after the retry"
+		return result
+	}
+
+	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
+		result.failure = fmt.Sprintf("rows %v, want %v", got, want)
+		return result
+	}
+
+	if fault := proofFileFaultFor(t, f, subtreeStore, positions); fault != "" {
+		result.failure = "after the retry the block is mined with " + fault
+		return result
+	}
+
+	if deleted {
+		if _, err = utxoStore.Get(bg, gone); !errors.Is(err, errors.ErrTxNotFound) {
+			result.failure = fmt.Sprintf("the gone record was written again: %v", err)
+		}
+	}
+
+	return result
 }
 
 // A page lock clear left unfinished on one run, then a batch that fails whole on the next, must not let
@@ -2442,8 +2839,39 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 func dataOnlyOf(t *testing.T, root *bt.Tx) *bt.Tx {
 	t.Helper()
 
+	return dataOnlySpending(t, root, 3)
+}
+
+// dataOnlyPair builds, over root's output 3, a transaction with two outputs and a data-only
+// transaction spending each, so the block's last batch has two unspendable transactions to spend.
+func dataOnlyPair() []func(t *testing.T, root *bt.Tx) *bt.Tx {
+	var fan *bt.Tx
+
+	return []func(t *testing.T, root *bt.Tx) *bt.Tx{
+		func(t *testing.T, root *bt.Tx) *bt.Tx {
+			t.Helper()
+
+			fan = bt.NewTx()
+			require.NoError(t, fan.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: 3, LockingScript: root.Outputs[3].LockingScript, Satoshis: root.Outputs[3].Satoshis}))
+			fan.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+
+			for range 2 {
+				fan.AddOutput(&bt.Output{Satoshis: 40_000, LockingScript: root.Outputs[3].LockingScript})
+			}
+
+			return fan
+		},
+		func(t *testing.T, _ *bt.Tx) *bt.Tx { return dataOnlySpending(t, fan, 0) },
+		func(t *testing.T, _ *bt.Tx) *bt.Tx { return dataOnlySpending(t, fan, 1) },
+	}
+}
+
+// dataOnlySpending is a data-only transaction spending output vout of parent.
+func dataOnlySpending(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
+	t.Helper()
+
 	tx := bt.NewTx()
-	require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: 3, LockingScript: root.Outputs[3].LockingScript, Satoshis: root.Outputs[3].Satoshis}))
+	require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: vout, LockingScript: parent.Outputs[vout].LockingScript, Satoshis: parent.Outputs[vout].Satoshis}))
 	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
 	require.NoError(t, tx.AddOpReturnOutput([]byte("strict-gate-data-only")))
 
