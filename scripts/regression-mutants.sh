@@ -71,9 +71,13 @@ take_patch_lock || exit 1
 put_back_left_mutant || exit 1
 
 applied=""
+snap=""
 cleanup() {
 	if [[ -n "$applied" ]]; then
 		revert_mutant
+	fi
+	if [[ -n $snap ]]; then
+		rm -rf "$snap"
 	fi
 }
 trap cleanup EXIT
@@ -97,9 +101,21 @@ if [[ ${#patches[@]} -eq 0 ]]; then
 	exit 1
 fi
 
-for p in "${patches[@]}"; do
+# Every later step reads a copy of each patch taken here, so an edit to a patch file during the
+# run cannot change which test its mutant is checked by after that test's clean run.
+snap=$(mktemp -d)
+names=()
+copies=()
+for i in "${!patches[@]}"; do
+	cp "${patches[$i]}" "$snap/$i.patch"
+	names+=("${patches[$i]%.patch}")
+	copies+=("$snap/$i.patch")
+done
+
+for i in "${!copies[@]}"; do
+	p=${copies[$i]}
 	if [[ -z $(header "$p" Mutant-Package) || -z $(header "$p" Mutant-Run) ]]; then
-		echo "$p: needs a Mutant-Package and a Mutant-Run line before its first diff" >&2
+		echo "${names[$i]}.patch: needs a Mutant-Package and a Mutant-Run line before its first diff" >&2
 		exit 1
 	fi
 
@@ -163,7 +179,7 @@ settings() {
 
 # The clean tree, once per distinct test.
 checked=""
-for p in "${patches[@]}"; do
+for p in "${copies[@]}"; do
 	settings "$p"
 	key="$pkg|$run|$tags"
 	case "$checked" in *"<$key>"*) continue ;; esac
@@ -181,8 +197,9 @@ killed=0
 survived=()
 stale=()
 
-for patch in "${patches[@]}"; do
-	name=${patch%.patch}
+for i in "${!copies[@]}"; do
+	patch=${copies[$i]}
+	name=${names[$i]}
 	settings "$patch"
 
 	if ! git apply --check "$patch" 2>/dev/null; then

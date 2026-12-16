@@ -368,4 +368,24 @@ RUNNER_PATH="$tmp/gobin:$PATH" runner_case "a test edited during the clean run" 
 stub_go 'git -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved'
 RUNNER_PATH="$tmp/gobin:$PATH" runner_case "a commit made during the clean run" refused ':'
 
+# A stub go that records its -run argument, and rewrites the patch's Mutant-Run during the clean
+# run, stands in for a patch edited while the proof runs: the mutant must still be run against
+# the test its clean run passed.
+r="$tmp/snaprepo"
+rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
+cp "$root/scripts/regression-mutants.sh" "$root/scripts/patch-mutants-lock.sh" scripts/
+printf 'package pkg\n' >pkg/pkg.go
+git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+printf '// mutant\n' >>pkg/pkg.go
+{ printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestA$\n'; git diff; } >pkg/testdata/mutants/m.patch
+git checkout -q pkg/pkg.go
+stub_go 'printf "%s\n" "$*" >>"'"$tmp"'/go-args"; sed -i.bak "s/TestA/TestB/" pkg/testdata/mutants/m.patch; rm -f pkg/testdata/mutants/m.patch.bak'
+rm -f "$tmp/go-args"
+PATH="$tmp/gobin:$PATH" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+got=0
+grep -q 'TestB' "$tmp/go-args" && got="1 ($(tr '\n' ';' <"$tmp/go-args"))"
+grep -q 'SURVIVED' "$tmp/out" || got="$got, but the mutant was not run: $(tail -3 "$tmp/out" | tr '\n' ' ')"
+report "regression-mutants: a patch edited during the run keeps the test of its clean run" 0 "$got"
+cd "$root"
+
 exit "$fails"
