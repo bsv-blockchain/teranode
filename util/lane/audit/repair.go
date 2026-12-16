@@ -6,9 +6,10 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// CoinRepairDepth is how deep a block must be below the best block before a coin's stored block is
-// trusted as where its creator was mined: utxoset's stamp writes the block onto a coin only once its
-// containment partition, 1,440 blocks, retires.
+// CoinRepairDepth is the conversion's fixed minimum depth below the best block before a coin's
+// stored block is trusted as where its creator was mined. A coin's block is written at its create or
+// by utxoset's stamp, and the stamp completes before the containment rows naming the block are
+// dropped. The containment partition width is the database's own, set from its retention.
 const CoinRepairDepth = 1_440
 
 // repairSet gathers the positions the conversion's repair may add to a main-chain block's rows. A
