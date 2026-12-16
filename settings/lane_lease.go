@@ -118,17 +118,6 @@ func (s *Settings) CheckLaneCap() error {
 	return nil
 }
 
-// CheckNettedListWrite refuses utxostore_nettedListWrite at utxostore_laneMigration=lanes, where
-// create-first's recovery is not designed yet. CheckLaneMigration refuses lanes in this build too;
-// this check keeps the pair refused once a build accepts lanes.
-func (u *UtxoStoreSettings) CheckNettedListWrite() error {
-	if u.NettedListWrite && u.LaneMigration == LaneMigrationLanes {
-		return errors.NewConfigurationError("utxostore_nettedListWrite is not supported at utxostore_laneMigration=lanes; set it to false")
-	}
-
-	return nil
-}
-
 // CheckLaneLease refuses lease timings that would let two processes hand out positions in one lane
 // at once. A process stops handing out positions LaneLeaseStopAfter after its last successful
 // renewal was sent, and the blockchain service closes the lease LaneLeaseCloseAfter after it
