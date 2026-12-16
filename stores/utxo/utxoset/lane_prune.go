@@ -830,9 +830,9 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 }
 
 // retireBatch judges one batch of identity rows, deletes the retired ones leaf by leaf, each leaf's
-// delete its own commit, and carries the bodies of the rest. A delete that fails is logged and its
-// rows are carried as survivors, judged again when a later retirement read runs; only a failed carry
-// fails the batch, as a failed carry fails the pass today.
+// delete its own commit, and carries the bodies of the rest. A delete that reports an error is logged
+// and its rows are carried as survivors; only a failed carry fails the batch, as a failed carry fails
+// the pass today.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, carried int64, err error) {
 	start := time.Now()
 
