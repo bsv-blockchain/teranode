@@ -1203,7 +1203,13 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 		waited <- g
 	}()
 
-	time.Sleep(300 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		var n int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM tx_ident%'`).Scan(&n))
+
+		return n > 0
+	}, 5*time.Second, 10*time.Millisecond, "the delete waits for the locker's row lock")
 	require.NoError(t, locker.Commit(ctx))
 	require.Empty(t, <-waited, "locked while the delete waited")
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled))

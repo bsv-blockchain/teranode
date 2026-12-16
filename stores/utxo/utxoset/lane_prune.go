@@ -126,7 +126,7 @@ func retiringJournalLeaves(leaves []leafState, cutoff uint32) int {
 func (s *Store) newLaneJournalJudge(carry *copyForwardSet, retiring int) *laneJournalJudge {
 	// At lanes the identity rows' retirement decides what the copy-forward carries, so there is no
 	// today's rule to count the lane rule beside.
-	if s.stopsMinedWrites() {
+	if s.laneRuleDecides() {
 		return nil
 	}
 
@@ -573,9 +573,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 
 // The lane rule decides, at utxostore_laneMigration lanes.
 //
-// At lanes nothing writes tx_mined above the checkpoint and nothing clears an identity row's marker
-// (off_chain_since), so the stamp, which deletes the identity rows of mined transactions, never
-// matches one. Every identity row then stays waiting for good, and so does everything that follows
+// At lanes nothing writes tx_mined above the checkpoint, so the stamp, which deletes the identity
+// rows of mined transactions, never matches one. The rule below reads only rows whose marker
+// (off_chain_since) is set, so it relies on nothing clearing the marker at lanes: a mark-on that
+// cleared it would leave that row to neither the stamp nor the rule. Every identity row then stays waiting for good, and so does everything that follows
 // the waiting set: the journal's copy-forward carries the spends of every waiting spender, and the
 // body carry copies the body of every waiting transaction.
 //
@@ -673,9 +674,9 @@ ON CONFLICT (txid) DO NOTHING`
 // the pass between the retirement and the carry.
 var laneCarryQuery = laneCarrySQL
 
-// stopsMinedWrites reports whether the store runs at utxostore_laneMigration lanes, read at the call
+// laneRuleDecides reports whether the store runs at utxostore_laneMigration lanes, read at the call
 // so a test can move an open store there.
-func (s *Store) stopsMinedWrites() bool {
+func (s *Store) laneRuleDecides() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StopsMinedWrites()
 }
 

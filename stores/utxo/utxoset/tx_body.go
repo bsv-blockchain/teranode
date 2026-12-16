@@ -333,7 +333,7 @@ ON CONFLICT (txid) DO NOTHING`
 // utxostore_laneMigration lanes the same read first retires the identity rows the lane index says
 // are settled at or below height, the pruner's height, and carries only the rest (retireAndCarry).
 func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (int64, error) {
-	if s.stopsMinedWrites() {
+	if s.laneRuleDecides() {
 		if n, ok, err := s.retireAndCarry(ctx, bound, height); ok || err != nil {
 			return n, err
 		}
