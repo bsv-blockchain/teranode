@@ -613,7 +613,8 @@ func (s *Store) Health(ctx context.Context, _ bool) (int, string, error) {
 // openRetention derives the store's horizons from global_blockHeightRetention against this
 // database's partition widths, refuses a value below its floor unless the override is on, and
 // records the widths on a database that has none. It reads before it writes, so a refusal leaves
-// nothing behind.
+// nothing behind. An opener that loses the race to record writes nothing and re-derives on the
+// winner's widths, which cannot refuse a retention its own widths passed (TestRetentionDerivation).
 func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
 	cfg := retentionConfig{
 		retention:      s.settings.GlobalBlockHeightRetention,

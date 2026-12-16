@@ -95,6 +95,28 @@ func TestRetentionDerivation(t *testing.T) {
 				"the create claim reaches past every undo copy at the largest journal retention allowed")
 		})
 	}
+
+	// An opener that loses the width race re-derives on the winner's widths (openRetention). A
+	// retention that passes on its own fresh widths must pass on any other, so the loser never
+	// refuses after the record exists.
+	t.Run("a retention that passes on fresh widths passes on any recorded widths", func(t *testing.T) {
+		for _, maturity := range []uint32{100, 150} {
+			for r := uint32(MinRetentionBlocks); r <= 1000; r++ {
+				cfg := retentionConfig{retention: r, maturity: maturity}
+
+				fresh, _, err := deriveHorizons(cfg, WidthsFor(r))
+				if err != nil {
+					continue
+				}
+
+				for other := uint32(MinRetentionBlocks); other <= 1000; other += 7 {
+					h, _, err := deriveHorizons(cfg, WidthsFor(other))
+					require.NoError(t, err, "retention %d, maturity %d, recorded widths of %d", r, maturity, other)
+					require.GreaterOrEqual(t, h.stampDepth, fresh.stampDepth)
+				}
+			}
+		}
+	})
 }
 
 // Widths scale by today's width x R / 288, rounded up, never below one block.

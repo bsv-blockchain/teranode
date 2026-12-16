@@ -346,20 +346,33 @@ func TestADeepForkBlockInADroppedPartitionSettles(t *testing.T) {
 //
 //	go test -run '^$' -bench BenchmarkPreDropCheck -benchtime 1x -timeout 60m ./stores/utxo/utxoset/
 func BenchmarkPreDropCheck(b *testing.B) {
+	type size struct {
+		idents    int
+		retention uint32
+		perBlock  int
+	}
+
+	sizes := make([]size, 0, 6)
+
 	for _, idents := range []int{1_000_000, 5_000_000} {
 		for _, retention := range []uint32{8, 288} {
-			b.Run(fmt.Sprintf("idents_%d/retention_%d", idents, retention), func(b *testing.B) {
-				benchPreDropCheck(b, idents, retention)
-			})
+			sizes = append(sizes, size{idents, retention, 2_000})
 		}
+	}
+
+	// A 288-block partition at about 55,000 transactions a block, mainnet's size: 15.8M rows.
+	// The old identity scan follows tx_ident instead, so it runs at two identity counts.
+	sizes = append(sizes, size{16_000_000, 288, 55_000}, size{64_000_000, 288, 55_000})
+
+	for _, sz := range sizes {
+		b.Run(fmt.Sprintf("idents_%d/retention_%d/per_block_%d", sz.idents, sz.retention, sz.perBlock), func(b *testing.B) {
+			benchPreDropCheck(b, sz.idents, sz.retention, sz.perBlock)
+		})
 	}
 }
 
-func benchPreDropCheck(b *testing.B, idents int, retention uint32) {
-	const (
-		perBlock = 2_000
-		height   = 100_000
-	)
+func benchPreDropCheck(b *testing.B, idents int, retention uint32, perBlock int) {
+	const height = 100_000
 
 	s, ctx := carryBenchStore(b, retention)
 	width := s.widths.TxMined
