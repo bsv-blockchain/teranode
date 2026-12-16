@@ -1746,7 +1746,7 @@ func (f *capForgotten) noteLocked(stp *SubtreeProcessor, hash chainhash.Hash, he
 }
 
 // forgetMinedCapDrops forgets the dropped hashes a block mines and notes them, and every parent of a
-// dropped hash that the block mines, for re-admission, as mined at height (the lowest, for several
+// dropped hash that the block mines, for re-admission, as mined at height (the highest, for several
 // blocks). It returns what it changed, nil for nothing, for a move that fails afterwards to put back
 // (restoreForgottenCapDrops).
 func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, height uint32) *capForgotten {

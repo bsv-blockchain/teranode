@@ -2,7 +2,6 @@ package subtreeprocessor
 
 import (
 	"context"
-	"math"
 	"runtime/debug"
 	"runtime/metrics"
 	"slices"
@@ -659,14 +658,14 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	}
 
 	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten.
-	// the winners' notes take the lowest forward block's height, so a later reorg moving any of
-	// them back distrusts the notes
-	lowestForward := uint32(math.MaxUint32)
+	// The winners' notes take the highest forward block's height. A reorg moves back every block
+	// above the lowest it moves back, so one that moves back any winner distrusts them all.
+	var highestForward uint32
 	for _, block := range moveForwardBlocks {
-		lowestForward = min(lowestForward, block.Height)
+		highestForward = max(highestForward, block.Height)
 	}
 
-	if forgotten := stp.forgetMinedCapDrops(plan.winners, lowestForward); forgotten != nil {
+	if forgotten := stp.forgetMinedCapDrops(plan.winners, highestForward); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
