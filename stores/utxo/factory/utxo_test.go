@@ -76,6 +76,12 @@ func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 	}
 	t.Cleanup(func() { delete(availableDatabases, "null-lane-test") })
 
+	// An "aerospike" store that opens without a server, so a row can pass the lanes checks; it takes no
+	// lane positions, so the next check refuses it.
+	aerospikeInit := availableDatabases["aerospike"]
+	availableDatabases["aerospike"] = availableDatabases["null-lane-test"]
+	t.Cleanup(func() { availableDatabases["aerospike"] = aerospikeInit })
+
 	tests := []struct {
 		name        string
 		scheme      string
@@ -89,6 +95,7 @@ func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 		{name: "SQL, lanes", scheme: "sqlitememory", step: settings.LaneMigrationLanes, message: "Aerospike"},
 		{name: "Aerospike with create-first, lanes", scheme: "aerospike", step: settings.LaneMigrationLanes, createFirst: true, message: "utxostore_useCreateFirstOrder"},
 		{name: "netted list write, lanes: only the store is refused", scheme: "null-lane-test", step: settings.LaneMigrationLanes, netted: true, message: "Aerospike"},
+		{name: "Aerospike with the netted list write, lanes: past both lanes checks", scheme: "aerospike", step: settings.LaneMigrationLanes, netted: true, message: "can write lane positions"},
 	}
 
 	for _, tt := range tests {
