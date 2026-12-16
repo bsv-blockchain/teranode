@@ -242,6 +242,8 @@ func TestProcessBlockSubtrees(t *testing.T) {
 // This is critical for crash recovery scenarios where UTXOs may have been created with
 // a different BlockID in a previous failed attempt.
 func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
+	t.Parallel()
+
 	t.Run("all new transactions - no SetMinedMulti call", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()
@@ -686,6 +688,8 @@ func setCheckpoints(t *testing.T, s *CatchupTestSuite, height uint32) {
 }
 
 func TestQuickValidateSkipsUtxoLock(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name             string
 		settingOn        bool
@@ -873,6 +877,8 @@ func setupQuickValidateMocksBodyRejected(s *CatchupTestSuite) {
 }
 
 func TestQuickValidateBlock_UtxoLockGating(t *testing.T) {
+	t.Parallel()
+
 	t.Run("setting off: UTXOs locked then unlocked", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()
@@ -1075,6 +1081,8 @@ func startTestSubtreeWriteWorker(t *testing.T, bv *BlockValidation) chan<- *Subt
 }
 
 func TestQuickValidateBlockAsync_UtxoLockGating(t *testing.T) {
+	t.Parallel()
+
 	t.Run("setting off: UTXOs locked then unlocked", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()
@@ -1386,6 +1394,8 @@ func TestOutpointOnly_MetricIncrementsBelowOnly(t *testing.T) {
 // Both quick-validation entry points, over a real utxoset store and a real blockchain store, store
 // the block with rows holding its transactions' positions at shadow, and with none at off.
 func TestQuickValidateBlock_StoresLaneRowsOnRealStores(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		mode settings.LaneMigration

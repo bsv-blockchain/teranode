@@ -386,6 +386,8 @@ func TestCheckOldBlockIDs_RejectsForkBlockSpendingParentMinedOnlyOnOtherBranch(t
 // ValidateBlock with optimistic mining off, so the verdict returns synchronously. Subtree validation
 // is mocked to succeed, so the validator's spend of T's output never runs here.
 func TestValidateBlock_RejectsForkBlockSpendingParentMinedOnlyOnOtherBranch(t *testing.T) {
+	t.Parallel()
+
 	for _, route := range forkParentRoutes {
 		t.Run(route.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -407,6 +409,8 @@ func TestValidateBlock_RejectsForkBlockSpendingParentMinedOnlyOnOtherBranch(t *t
 // two tests above: the same F, with T mined in P0, F's own parent, must be accepted. It shows the
 // fixture can produce an accepted block, so a rejection above comes from the parent check.
 func TestValidateBlock_AcceptsForkBlockSpendingParentMinedInOwnHistory(t *testing.T) {
+	t.Parallel()
+
 	for _, route := range forkParentRoutes {
 		t.Run(route.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -432,6 +436,8 @@ func TestValidateBlock_AcceptsForkBlockSpendingParentMinedInOwnHistory(t *testin
 // longer main chain has moved off the main chain. F1 is past the 11-header window, so block.Valid
 // hands it to checkOldBlockIDs. The newAncestorVerdictFixture deepFork variant builds this chain.
 func TestValidateBlock_AcceptsBlockSpendingParentMinedDeepOnItsOwnFork(t *testing.T) {
+	t.Parallel()
+
 	for _, route := range forkParentRoutes {
 		t.Run(route.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -462,6 +468,8 @@ func TestValidateBlock_AcceptsBlockSpendingParentMinedDeepOnItsOwnFork(t *testin
 // outside both the 100-header window block.Valid checks and the prefetch window, so both routes must
 // resolve it with the ancestor lookup and accept C.
 func TestValidateBlock_AcceptsMainChainBlockSpendingParentMinedPastThePrefetchWindow(t *testing.T) {
+	t.Parallel()
+
 	const (
 		prefetchWindow = uint64(200)
 		chainLength    = uint32(prefetchWindow) + 2
@@ -528,6 +536,8 @@ func TestValidateBlock_AcceptsMainChainBlockSpendingParentMinedPastThePrefetchWi
 // built on B13. F must be rejected for T2 however
 // the parent checks are scheduled: every parent is checked on its own.
 func TestValidateBlock_RejectsForkBlockWhoseTxHasOneParentOffItsHistory(t *testing.T) {
+	t.Parallel()
+
 	const (
 		chainLength  = uint32(14)
 		headerWindow = uint64(11)
