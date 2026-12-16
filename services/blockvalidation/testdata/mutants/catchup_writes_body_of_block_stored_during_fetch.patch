@@ -6,8 +6,7 @@ diff --git a/services/blockvalidation/get_blocks.go b/services/blockvalidation/g
 index d49f21f716..4ad9085c70 100644
 --- a/services/blockvalidation/get_blocks.go
 +++ b/services/blockvalidation/get_blocks.go
-@@ -1180,8 +1180,6 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
- 			u.logger.Warnf("[catchup:fetchAndStoreSubtreeData][%s] could not check whether the block was stored while subtree data %s was fetched, writing it: %v", block.Hash().String(), subtreeHash.String(), storedErr)
+@@ -1181,6 +1181,4 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
  		case stored:
  			u.logger.Infof("[catchup:fetchAndStoreSubtreeData][%s] block was stored while subtree data %s was fetched, not writing it", block.Hash().String(), subtreeHash.String())
 -
