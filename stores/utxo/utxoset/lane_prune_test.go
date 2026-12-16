@@ -977,10 +977,9 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 	}
 }
 
-// TestLanesRetirementKilledBeforeTheCarryIsRerunSafely: a carry that fails after the retirement
-// committed stops the pass before any partition drops, and keeps failing while the fault lasts; the
-// rerun once it clears judges what is left and carries the survivors, and every survivor's body
-// outlives the drop.
+// TestLanesRetirementKilledBeforeTheCarryIsRerunSafely: a carry failing after a committed retirement
+// stops the pass before any drop while the fault lasts; the rerun carries every survivor. One-row
+// pages also cover a leaf read across several pages.
 func TestLanesRetirementKilledBeforeTheCarryIsRerunSafely(t *testing.T) {
 	s, ctx := newUncheckpointedLaneCopyStore(t)
 	installRetireLaneIndex(t)
@@ -1067,4 +1066,36 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.unmined))
+
+	// A row another writer holds past the lock timeout stays for this pass and retires on the next.
+	lockWait := laneRetireLockTimeout
+	t.Cleanup(func() { laneRetireLockTimeout = lockWait })
+
+	laneRetireLockTimeout = 50 * time.Millisecond
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = holder.Rollback(context.Background()) })
+
+	settled := hashBytes(f.settled)
+	_, err = holder.Exec(ctx, `SELECT 1 FROM tx_ident WHERE leaf = $1 AND txid = $2 FOR UPDATE`, LeafFor(settled), settled)
+	require.NoError(t, err)
+
+	retired = retiredTotal(t)
+
+	_, ok, err := s.retireAndCarry(ctx, 1_728, 1_728)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, retired+1, retiredTotal(t), "the parent only")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.parent))
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "held past the timeout")
+
+	require.NoError(t, holder.Rollback(ctx))
+
+	_, ok, err = s.retireAndCarry(ctx, 1_728, 1_728)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, retired+2, retiredTotal(t))
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
 }

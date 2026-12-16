@@ -363,7 +363,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "laneAuditOwnPositionsSQL", sql: inline(laneAuditOwnPositionsSQL, lit{2, pinLeaf}), leaf: true},
 		{name: "laneAuditTxBlocksSQL", sql: laneAuditTxBlocksSQL},
 		{name: "laneCarrySQL", sql: laneCarrySQL},
-		{name: "laneIdentsSQL", sql: laneIdentsSQL},
+		{name: "laneIdentsSQL", sql: inline(laneIdentsSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneRetireSQL", sql: inline(laneRetireSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneJournalKeptSQL", sql: fmt.Sprintf(laneJournalKeptSQL, ", lane_position", parts.journal)},
 		{name: "laneJournalRowsSQL", sql: laneJournalRowsSQL},

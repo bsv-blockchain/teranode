@@ -603,13 +603,19 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // test lowers it to reach the full-batch flush.
 var laneRetireBatch = 10_000
 
-// laneIdentsSQL is the carry's read at lanes: every waiting identity row created below $1, on the
-// marker's index as carryUnminedBodySQL reads them, with its lane position and flags.
+// laneIdentsSQL is one page of the carry's read at lanes: the waiting identity rows of leaf $1
+// created below $3, in txid order after $2, at most $4 of them, with each one's lane position and
+// flags. A page is read whole before its rows are judged, so the read holds no connection while
+// they are deleted and carried.
 const laneIdentsSQL = `
-SELECT i.leaf, i.txid, i.created_height, i.lane_position, i.flags
+SELECT i.txid, i.created_height, i.lane_position, i.flags
   FROM tx_ident i
- WHERE i.off_chain_since IS NOT NULL
-   AND i.created_height < $1::int`
+ WHERE i.leaf = $1::smallint
+   AND i.txid > $2::bytea
+   AND i.off_chain_since IS NOT NULL
+   AND i.created_height < $3::int
+ ORDER BY i.txid
+ LIMIT $4::int`
 
 // laneIdentsQuery is the statement the read runs, laneIdentsSQL; a test swaps it to make the read
 // fail.
@@ -739,32 +745,62 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	return r.carried, true, nil
 }
 
-// readLaneIdents streams the waiting identity rows created below bound to fn, laneRetireBatch at a
-// time. The read holds one connection; fn's deletes and carries take others.
+// readLaneIdents passes fn the waiting identity rows created below bound, leaf by leaf, one page of
+// at most laneRetireBatch rows at a time. Each page starts after the last txid of the one before,
+// so the rows a page keeps are never read again in the pass.
 func (s *Store) readLaneIdents(ctx context.Context, bound uint32, fn func([]laneIdentRow) error) error {
-	const readErr = "[utxoset] lane rule: read the identity rows created below height %d"
+	batch := make([]laneIdentRow, 0, laneRetireBatch)
 
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	for leaf := range int16(NumLeaves) {
+		after := []byte{}
 
-	q, err := s.pool.Query(readCtx, laneIdentsQuery, int32(bound)) //nolint:gosec // a height fits int32
-	if err != nil {
-		return errors.NewStorageError(readErr, bound, err)
+		for {
+			var err error
+
+			batch, err = s.readLaneIdentPage(ctx, leaf, after, bound, batch[:0])
+			if err != nil {
+				return err
+			}
+
+			if len(batch) == 0 {
+				break
+			}
+
+			after = batch[len(batch)-1].txid
+
+			if err := fn(batch); err != nil {
+				return err
+			}
+
+			if len(batch) < laneRetireBatch {
+				break
+			}
+		}
 	}
 
-	defer func() { cancel(); q.Close() }()
+	return nil
+}
 
-	batch := make([]laneIdentRow, 0, laneRetireBatch)
+// readLaneIdentPage reads one page of laneIdentsSQL into batch and closes it before returning.
+func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte, bound uint32, batch []laneIdentRow) ([]laneIdentRow, error) {
+	const readErr = "[utxoset] lane rule: read the identity rows of leaf %d created below height %d"
+
+	q, err := s.pool.Query(ctx, laneIdentsQuery, leaf, after, int32(bound), int32(laneRetireBatch)) //nolint:gosec // a height and the batch fit int32
+	if err != nil {
+		return batch, errors.NewStorageError(readErr, leaf, bound, err)
+	}
+
+	defer q.Close()
 
 	for q.Next() {
 		var (
-			r     laneIdentRow
+			r     = laneIdentRow{leaf: leaf}
 			pos   *int64
 			flags int16
 		)
 
-		if err := q.Scan(&r.leaf, &r.txid, &r.createdHeight, &pos, &flags); err != nil {
-			return errors.NewStorageError("[utxoset] lane rule: scan an identity row", err)
+		if err := q.Scan(&r.txid, &r.createdHeight, &pos, &flags); err != nil {
+			return batch, errors.NewStorageError("[utxoset] lane rule: scan an identity row", err)
 		}
 
 		r.coinbase = flags&FlagCoinbase != 0
@@ -775,25 +811,13 @@ func (s *Store) readLaneIdents(ctx context.Context, bound uint32, fn func([]lane
 		}
 
 		batch = append(batch, r)
-
-		if len(batch) == laneRetireBatch {
-			if err := fn(batch); err != nil {
-				return err
-			}
-
-			batch = batch[:0]
-		}
 	}
 
 	if err := q.Err(); err != nil {
-		return errors.NewStorageError(readErr, bound, err)
+		return batch, errors.NewStorageError(readErr, leaf, bound, err)
 	}
 
-	if len(batch) > 0 {
-		return fn(batch)
-	}
-
-	return nil
+	return batch, nil
 }
 
 // retireBatch judges one batch of identity rows, deletes the retired ones leaf by leaf, each leaf's
@@ -872,6 +896,10 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 	return retired, tag.RowsAffected(), nil
 }
 
+// laneRetireLockTimeout bounds how long a retirement delete waits for an identity row another
+// writer holds. A delete that times out keeps its rows, and their bodies are carried; a test lowers it.
+var laneRetireLockTimeout = time.Second
+
 // retireLeaf deletes the named identity rows of one leaf, as laneRetireSQL restates them, and
 // returns the txids it deleted. A deadlock with a reader that locks identity rows runs it again.
 func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos []int64) (map[string]struct{}, error) {
@@ -880,23 +908,40 @@ func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos 
 	err := withDeadlockRetry(ctx, "lane_retire", func() error {
 		gone = make(map[string]struct{}, len(txids))
 
-		q, err := s.pool.Query(ctx, laneRetireQuery, leaf, txids, pos)
+		dbTx, err := s.pool.Begin(ctx)
 		if err != nil {
 			return err
 		}
 
-		defer q.Close()
+		defer func() { _ = dbTx.Rollback(ctx) }()
+
+		if _, err := dbTx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, laneRetireLockTimeout.Milliseconds())); err != nil {
+			return err
+		}
+
+		q, err := dbTx.Query(ctx, laneRetireQuery, leaf, txids, pos)
+		if err != nil {
+			return err
+		}
 
 		for q.Next() {
 			var txid []byte
 			if err := q.Scan(&txid); err != nil {
+				q.Close()
+
 				return err
 			}
 
 			gone[string(txid)] = struct{}{}
 		}
 
-		return q.Err()
+		q.Close()
+
+		if err := q.Err(); err != nil {
+			return err
+		}
+
+		return dbTx.Commit(ctx)
 	})
 	if err != nil {
 		return map[string]struct{}{}, errors.NewStorageError("[utxoset] lane rule: delete %d identity rows of leaf %d", len(txids), leaf, err)
