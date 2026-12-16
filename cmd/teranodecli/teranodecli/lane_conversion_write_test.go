@@ -182,6 +182,16 @@ type killChain struct {
 	adds       int
 	failAdd    int
 	waitAdd    int // the addition that waits, as on a lock another session holds, until its deadline
+
+	badRows uint32 // a block whose rows fail their check
+}
+
+func (k *killChain) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	if k.badRows != 0 && blockID == k.badRows {
+		return nil, errors.NewProcessingError("block %d's rows fail their check", blockID)
+	}
+
+	return k.SQL.LaneMapRows(ctx, blockID)
 }
 
 func (k *killChain) InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error {
@@ -393,6 +403,18 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
 		require.NoError(t, err)
 		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing repaired")
+	})
+
+	t.Run("a block whose rows fail their check", func(t *testing.T) {
+		c, store := setup(t)
+
+		out, err := c.runWriting(&killChain{SQL: c.chain, badRows: c.second}, store, "m")
+		require.Error(t, err, out)
+		require.Contains(t, out, repairLine, "the repair is listed")
+
+		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
+		require.NoError(t, err)
+		require.Equal(t, holedOrWhole(t, 3, 5), rows, "and not written")
 	})
 
 	t.Run("a scan with a fault", func(t *testing.T) {

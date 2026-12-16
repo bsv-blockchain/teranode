@@ -103,14 +103,18 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 		}
 	}
 
-	// Every walked block's rows in the repaired lanes, and those of the repaired blocks by block.
+	// Every walked block's rows in the repaired lanes, and those of the repaired blocks by block. A
+	// block whose rows fail their check may list a position a repair would add elsewhere, so with any
+	// such block the repairs are only listed, and the audit's fault for those rows stops the run.
 	listed := map[uint8]*roaring64.Bitmap{}
+	unchecked := 0
 	taken := map[uint32]map[uint8]*roaring64.Bitmap{}
 
 	for _, b := range chain.Blocks {
 		rows, err := src.LaneMapRows(ctx, b.ID)
 		if err != nil {
 			if errors.Is(err, errors.ErrProcessing) {
+				unchecked++
 				continue
 			}
 
@@ -191,6 +195,10 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 
 			plan = append(plan, repair{block: b, lane: l, missing: missing, before: before})
 		}
+	}
+
+	if unchecked > 0 {
+		write = false
 	}
 
 	for i, r := range plan {
@@ -470,7 +478,7 @@ func conversionManifest(ctx context.Context, src laneConversionChain, plan segme
 }
 
 // writeManifest records the manifest's blocks with the segment, then writes its positions, a run of
-// blocks at a time, each run's lane 255 rows after its positions, and then the suffix's positions.
+// blocks at a time, each run's lane 255 rows before its positions, and then the suffix's positions.
 func writeManifest(ctx context.Context, src laneConversionChain, w laneConversionWriter, m *backfill.Manifest, out io.Writer) (int64, error) {
 	blocks := m.Blocks()
 	seg, err := m.Segment()

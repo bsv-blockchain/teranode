@@ -1009,6 +1009,37 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, execute(nil), out.String())
 	require.Contains(t, out.String(), "dry run: would record conversion segment 2")
 	require.Len(t, c.segments(), 1)
+
+	// A utxoset store runs the conversion that writes: its dry run says what a run would write.
+	w := newLaneConversionHarness(t)
+	store := newFakeConversionStore(w)
+	store.add("a", w.first, false)
+
+	openLaneConversionChain = func(ulogger.Logger, *settings.Settings) (laneConversionChain, error) {
+		return noCloseChain{w.chain}, nil
+	}
+
+	restoreConversionScan := pickLaneConversionScan
+	t.Cleanup(func() { pickLaneConversionScan = restoreConversionScan })
+
+	pickLaneConversionScan = func(context.Context, ulogger.Logger, *settings.Settings, *laneConversionFlags, func(string)) (laneConversionScan, func(), error) {
+		return func(ctx context.Context, chain *audit.Chain, _ laneMapRowInserter, numbering *backfill.SourceIndex) (*audit.Tally, *aerospike.LaneFillReport, error) {
+			tally, err := store.scan()(ctx, chain, numbering)
+			return tally, nil, err
+		}, func() {}, nil
+	}
+
+	utxosetURL, err := url.Parse("utxoset://localhost/teranode")
+	require.NoError(t, err)
+
+	out.Reset()
+
+	execute = laneConversionExecute(ulogger.TestLogger{}, &settings.Settings{UtxoStore: settings.UtxoStoreSettings{UtxoStore: utxosetURL}}, f, &out)
+
+	require.NoError(t, fs.Parse([]string{"--reopen=false", "--dry-run", "--manifest", filepath.Join(w.dir, "m")}))
+	require.NoError(t, execute(nil), out.String())
+	require.Contains(t, out.String(), "dry run: a run would number 1 transactions")
+	require.Empty(t, w.segments())
 }
 
 // The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store

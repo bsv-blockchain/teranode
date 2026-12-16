@@ -38,8 +38,8 @@ var conversionWritesAccepts = map[Count]bool{
 	// A record whose own position is in lane 255 holds one a recorded segment assigned: the run
 	// checks the namespace, so one outside every segment counts OwnConversionUnknown, a fault.
 	OwnConversionLane: true,
-	// A coinbase stored before coinbases took lane 254: it is checked against its block's rows like
-	// any position, and the repair adds it there.
+	// A coinbase record stored before coinbases took lane 254: its position is checked against its
+	// block's rows like any record's, and the repair adds it there. Its coin is counted as skipped.
 	OwnCoinbaseElsewhere: true,
 	// A utxoset record written below the checkpoint stores no inpoints, so no copy can be built. At
 	// lanes nothing reads a child's copy (orchestrator, 15 Dec; bsv-blockchain/teranode#2563).
