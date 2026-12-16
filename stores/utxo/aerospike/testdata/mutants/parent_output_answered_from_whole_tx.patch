@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2467 at parent_outputs.go externalParentOutputAnswer: an external
+parent is rebuilt as a whole transaction to answer one of its outputs.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$/^tx_file$
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/parent_outputs.go b/stores/utxo/aerospike/parent_outputs.go
+index afb436083e..2ca2c12f01 100644
+--- a/stores/utxo/aerospike/parent_outputs.go
++++ b/stores/utxo/aerospike/parent_outputs.go
+@@ -134,4 +134,8 @@ func externalParentOutputAnswer(vout uint32, parent externalOutputSource, readEr
+ 	}
+
++	if whole, ok := parent.(*externalOutputs); ok {
++		return parentOutputAnswer(vout, whole.tx(), readErr, true, heights, heightsErr) // mutant: whole tx
++	}
++
+ 	return outputAnswer(parent.output(vout), heights)
+ }

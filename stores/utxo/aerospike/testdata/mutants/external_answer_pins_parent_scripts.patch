@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2467 at external_outputs.go output: an answered output slices its
+script out of the parent's script slab instead of copying it, so each answer keeps the whole slab.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^answers_for_a_level_hold_only_the_outputs_spent$
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go
+index 5a9070472a..38d94fc3b3 100644
+--- a/stores/utxo/aerospike/external_outputs.go
++++ b/stores/utxo/aerospike/external_outputs.go
+@@ -78,7 +78,7 @@ func (e *externalOutputs) output(vout uint32) *bt.Output {
+ 		shared := e.large[int(vout)]
+ 		script = shared[:len(shared):len(shared)]
+ 	} else {
+-		script = bytes.Clone(e.scripts[slot.start : slot.start+slot.length])
++		script = e.scripts[slot.start : slot.start+slot.length : slot.start+slot.length] // mutant: no copy
+ 	}
+
+ 	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
