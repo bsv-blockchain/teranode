@@ -2776,7 +2776,7 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			page := make([]chainhash.Hash, 0, len(tentative))
 
 			for i := len(tentative) - 1; i >= 0; i-- {
-				require.Equal(t, utxo.MultiTxFailed, results[i+1].Status)
+				require.Equal(t, utxo.MultiTxFailed, results[i+1].Status, "a list never answers created for a record it left creating")
 
 				md, err := store.Get(ctx, tentative[i].TxIDChainHash(), fields.Creating, fields.BlockIDs, fields.LanePosition)
 				require.NoError(t, err)
