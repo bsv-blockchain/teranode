@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh,
-# mirror-ci-images.sh and scripts/patch-mutants-lock.sh.
+# mirror-ci-images.sh, scripts/patch-mutants-lock.sh and scripts/regression-mutants.sh.
 # Each exists only to fail on drift, so each must pass on good input and fail on every case
 # it targets.
 #
@@ -313,5 +313,47 @@ lock_case "a second run while the first holds the lock is refused" 1 good no
 wait "$holder"
 lock_repo
 lock_case "a run after the first has exited takes the lock" 0 good no
+
+# scripts/regression-mutants.sh credits a kill to Mutant-Expect only from a failed testify
+# assertion's Error or Messages text, never from a test's log lines.
+cat >"$tmp/go-test.out" <<'EOF'
+=== RUN   TestCheck
+    check_test.go:10: progress: the retry failed once and was retried
+    check_test.go:12:
+        	Error Trace:	/repo/check_test.go:12
+        	Error:      	Should be true
+        	Test:       	TestCheck
+        	Messages:   	setup needs two grouped calls
+--- FAIL: TestCheck (0.01s)
+EOF
+expect_case() { # <case> <want status> <Mutant-Expect>
+  local got=0
+  bash "$root/scripts/regression-mutants.sh" --assertions <"$tmp/go-test.out" >"$tmp/assertions"
+  grep -Eq -- "$3" "$tmp/assertions" || got=1
+  report "regression-mutants: $1" "$2" "$got"
+}
+expect_case "a phrase in a failed assertion's Messages" 0 'setup needs two grouped calls'
+expect_case "a phrase in a failed assertion's Error" 0 'Should be true'
+expect_case "a phrase only in a log line of the failing test" 1 'the retry failed'
+
+# It also refuses a checkout with uncommitted changes, which the clean run would test in place
+# of the committed check, but not one whose only change is an untracked mutant patch.
+runner_case() { # <case> <want: refused|accepted> <setup command>
+  local r="$tmp/runnerrepo" got
+  rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
+  cp "$root/scripts/regression-mutants.sh" "$root/scripts/patch-mutants-lock.sh" scripts/
+  printf 'package pkg\n' >pkg/pkg.go
+  git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+  printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestNone$\n' >pkg/testdata/mutants/m.patch
+  eval "$3"
+  bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+  if grep -q 'uncommitted changes' "$tmp/out"; then got=refused; else got=accepted; fi
+  report "regression-mutants: $1" "$2" "$got"
+  cd "$root"
+}
+runner_case "a checkout whose only change is an untracked mutant patch" accepted ':'
+runner_case "an edited tracked file" refused 'printf "// edited\n" >>pkg/pkg.go'
+runner_case "a staged edit" refused 'printf "// edited\n" >>pkg/pkg.go && git add pkg/pkg.go'
+runner_case "an untracked test file" refused 'printf "package pkg\n" >pkg/extra_test.go'
 
 exit "$fails"

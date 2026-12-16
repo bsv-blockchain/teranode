@@ -9,9 +9,10 @@
 #   Mutant-Run:     ^TestQuickValidateCancelledAtEveryStoreCall$   (required) go test -run
 #   Mutant-Tags:    testtxmetacache               (optional, the default) go test -tags
 #   Mutant-Timeout: 10m                           (optional, the default) go test -timeout
-#   Mutant-Expect:  no grouped call may start     (optional) an extended regex the failing
-#                   test's output must match, so a kill by some other assertion, a setup
-#                   check for one, is not counted
+#   Mutant-Expect:  no grouped call may start     (optional) an extended regex that a
+#                   failed testify assertion's Error or Messages text must match, so a kill
+#                   by some other assertion, a setup check for one, is not counted; test
+#                   logs and other output are not searched
 #
 # Only patches with a Mutant-Package line are run, so the reorg mutants, which
 # scripts/reorg-mutants.sh runs, are left alone. For each distinct test the script
@@ -28,13 +29,35 @@
 # would test with both runs' patches in place. scripts/patch-mutants-lock.sh, which
 # scripts/reorg-mutants.sh uses too, refuses a second run while the first is alive.
 #
+# The proof is against the committed tests, so the script refuses a checkout with any staged,
+# unstaged or untracked change other than an untracked mutant patch.
+#
 # Exit status: 0 when every mutant is killed, 1 otherwise.
 #
 # Usage: scripts/regression-mutants.sh [patch ...]
 #   With no arguments it runs every tracked or untracked */testdata/mutants/*.patch
 #   that has a Mutant-Package line.
+#   scripts/regression-mutants.sh --assertions prints the testify assertion text that
+#   Mutant-Expect is matched against, read from go test output on stdin.
 set -euo pipefail
 shopt -s nullglob
+
+# assertions prints the Error and Messages text of each failed testify assertion in go test
+# output: the lines under an "Error Trace:" block, which testify indents with a tab, from an
+# Error or Messages label up to the next label. A t.Log line has no tab before its text, so a
+# test that logs the expected phrase and then fails another assertion does not match.
+assertions() {
+	awk '
+		!/^ *\t/ { sec = 0; next }
+		/^ *\t[A-Z][A-Za-z ]*:/ { sec = ($0 ~ /^ *\t(Error|Messages):/) }
+		sec { print }
+	'
+}
+
+if [[ ${1:-} == --assertions ]]; then
+	assertions
+	exit 0
+fi
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
@@ -77,14 +100,16 @@ for p in "${patches[@]}"; do
 		exit 1
 	fi
 
-	# The patch is reverted with git apply -R, so the files it touches must match HEAD.
-	while IFS= read -r touched; do
-		if ! git diff --quiet HEAD -- "$touched"; then
-			echo "$touched has uncommitted changes and $p patches it; commit or stash them first" >&2
-			exit 1
-		fi
-	done < <(git apply --numstat "$p" 2>/dev/null | cut -f3)
 done
+
+# The clean run and every kill must be against the committed code and tests: an edited test
+# could pass clean and fail only with a mutant in place.
+dirty=$(git status --porcelain --untracked-files=all | grep -Ev '^\?\? .*/testdata/mutants/[^/]*\.patch$' || true)
+if [[ -n $dirty ]]; then
+	printf '%s\n' "$dirty" | head -20 >&2
+	echo "the checkout has uncommitted changes besides untracked mutant patches; commit or stash them first" >&2
+	exit 1
+fi
 
 # run_tests returns 0 when the tests pass, 1 when a test failed by assertion and 2 when the
 # run broke (timeout, any panic, build error): only 1 is a kill. A test that panics also
@@ -164,7 +189,7 @@ for patch in "${patches[@]}"; do
 			echo "SURVIVED  $name"
 			;;
 		1)
-			if [[ -n $expect ]] && ! grep -Eq -- "$expect" <<<"$out"; then
+			if [[ -n $expect ]] && ! grep -Eq -- "$expect" < <(assertions <<<"$out"); then
 				stale+=("$name (killed, but not by the assertion its Mutant-Expect names)")
 				echo "UNEXPECTED $name"
 			else
