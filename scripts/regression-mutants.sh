@@ -42,11 +42,12 @@ cd "$repo_root"
 # shellcheck source=scripts/patch-mutants-lock.sh
 source "$repo_root/scripts/patch-mutants-lock.sh"
 take_patch_lock || exit 1
+put_back_left_mutant || exit 1
 
 applied=""
 cleanup() {
 	if [[ -n "$applied" ]]; then
-		git apply -R "$applied"
+		revert_mutant
 	fi
 }
 trap cleanup EXIT
@@ -149,7 +150,7 @@ for patch in "${patches[@]}"; do
 	fi
 
 	applied=$patch
-	git apply "$patch"
+	apply_mutant "$patch"
 
 	if ! compiles "$pkg" "$tags"; then
 		stale+=("$name (does not compile)")
@@ -178,7 +179,7 @@ for patch in "${patches[@]}"; do
 		esac
 	fi
 
-	git apply -R "$patch"
+	revert_mutant
 	applied=""
 done
 

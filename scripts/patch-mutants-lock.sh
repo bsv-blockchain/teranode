@@ -4,8 +4,8 @@
 
 # take_patch_lock takes an exclusive flock(2) on a file in this checkout's git directory and holds
 # it on file descriptor 9 for the rest of the calling shell's life. The kernel grants it to one
-# process at a time and releases it when the last process holding descriptor 9 exits, however it
-# exits, so there is no stale lock to recover. It fails when another run holds the lock.
+# process at a time and releases it when the runner and every child that inherited descriptor 9,
+# such as a go test still running, have exited. It fails when another run holds the lock.
 take_patch_lock() {
 	local lock
 	lock="$(git rev-parse --absolute-git-dir)/patch-mutants.lock"
@@ -19,6 +19,42 @@ take_patch_lock() {
 
 	if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
 		echo "another mutant run holds $lock and is applying patches in this checkout; wait for it to end" >&2
+		return 1
+	fi
+}
+
+# A run killed outright (SIGKILL skips the EXIT trap) leaves its mutant applied. apply_mutant saves
+# a copy of the patch in the git directory before applying it, and revert_mutant removes the copy
+# after reversing it, so the next run, holding the lock, finds the copy and puts the code back.
+left_mutant() {
+	echo "$(git rev-parse --absolute-git-dir)/patch-mutants.applied.patch"
+}
+
+apply_mutant() {
+	cp "$1" "$(left_mutant)"
+	git apply "$1"
+}
+
+revert_mutant() {
+	git apply -R "$(left_mutant)"
+	rm -f "$(left_mutant)"
+}
+
+# put_back_left_mutant runs after take_patch_lock. It reverses a mutant a killed run left applied,
+# forgets a copy whose patch never got applied, and refuses when the tree matches neither.
+put_back_left_mutant() {
+	local left
+	left=$(left_mutant)
+	[[ -f $left ]] || return 0
+
+	if git apply -R --check "$left" 2>/dev/null; then
+		echo "reversing the mutant a killed run left applied: $(git apply --numstat "$left" | cut -f3 | tr '\n' ' ')" >&2
+		revert_mutant
+	elif git apply --check "$left" 2>/dev/null; then
+		rm -f "$left"
+	else
+		echo "a killed run may have left a mutant applied, but $left neither applies nor reverses on this tree;" >&2
+		echo "compare it with git diff, put the code back by hand, then delete it" >&2
 		return 1
 	fi
 }
