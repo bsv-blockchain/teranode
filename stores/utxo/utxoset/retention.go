@@ -136,7 +136,7 @@ func deriveHorizons(cfg retentionConfig, w PartitionWidths) (horizons, []string,
 
 	if cfg.adjustment != 0 {
 		warnings = append(warnings, fmt.Sprintf(
-			"utxostore_blockHeightRetentionAdjustment=%d is not applied by this store: its horizons follow global_blockHeightRetention=%d alone",
+			"utxostore_blockHeightRetentionAdjustment=%d is not applied by this store: it reads global_blockHeightRetention=%d without the adjustment",
 			cfg.adjustment, r))
 	}
 
