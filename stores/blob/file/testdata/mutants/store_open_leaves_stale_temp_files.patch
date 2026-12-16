@@ -1,6 +1,6 @@
 Undoes bsv-blockchain/teranode#2444: newStore no longer sweeps temp files left by a killed write, so they stay on disk with no deletion row.
 Mutant-Package: ./stores/blob/file
-Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Run: ^TestNewSweepsStaleTempFiles$
 
 diff --git a/stores/blob/file/file.go b/stores/blob/file/file.go
 index b17510500d..d2ce5fd56d 100644

@@ -20,6 +20,30 @@ shopt -s nullglob
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
+# One patch-applying run at a time per checkout, shared with scripts/regression-mutants.sh: a
+# second run would test with both runs' patches in place.
+lock_dir="$(git rev-parse --absolute-git-dir)/patch-mutants.lock"
+if ! mkdir "$lock_dir" 2>/dev/null; then
+	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+	if [[ -n $holder ]] && kill -0 "$holder" 2>/dev/null; then
+		echo "another mutant run (pid $holder) is applying patches in this checkout; wait for it to end" >&2
+		exit 1
+	fi
+	echo "taking over the lock left by pid ${holder:-unknown}, which is no longer running" >&2
+	rm -rf "$lock_dir"
+	mkdir "$lock_dir"
+fi
+echo $ >"$lock_dir/pid"
+
+applied=""
+cleanup() {
+	if [[ -n "$applied" ]]; then
+		git apply -R "$applied"
+	fi
+	rm -rf "$lock_dir"
+}
+trap cleanup EXIT
+
 pkg=./services/blockassembly/subtreeprocessor
 mutant_dir=services/blockassembly/subtreeprocessor/testdata/mutants
 tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestMovedBackMarks|TestStreamBuildSubtrees|TestMoveBackBulkBuild|TestReorgParallelDrain|TestTxEra_MoveBack|TestPrepareForkBlock_(LetGoSets|UnfinishedSet|UnmatchedSet|NotBuiltWhenTheMemoryGateFails|BuildCancelledInItsTailEnds)|TestSortedHashSet_FreezeContextEndsBetweenPartitions|TestForkAndReorgGates|TestReorgFastPath_RetiredBuilderBoundsTheWait|TestForkLostDelta_ARunningProbe|TestPrepareForkBlock_ABindThatGoesStale|TestPrepareBlock_LastSubtreeBodyBoundToItsKey|TestResetSupersedes)}}
@@ -60,14 +84,6 @@ if run_tests; then :; else
 	echo "the tests fail on the clean tree; fix them before running mutants" >&2
 	exit 1
 fi
-
-applied=""
-cleanup() {
-	if [[ -n "$applied" ]]; then
-		git apply -R "$applied"
-	fi
-}
-trap cleanup EXIT
 
 killed=0
 survived=()

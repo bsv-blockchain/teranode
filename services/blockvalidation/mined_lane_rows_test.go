@@ -1150,7 +1150,9 @@ func (s *cancelSweepUtxoStore) SetLocked(ctx context.Context, txHashes []chainha
 // starts or as its reply comes back, starts no further grouped spend, leaves nothing detached
 // without a bound or the commit's rows without mined_set, and the retry ends as a clean run does.
 func TestQuickValidateCancelledAtEveryStoreCall(t *testing.T) {
-	// One spend per grouped call, so the block's two data-only transactions take two calls.
+	// One spend per grouped call, so the block's two data-only transactions take two calls. The
+	// stage below needs only one grouped call, so a mutant that sends the block in one call is
+	// caught by the cancel assertions, not by this setup.
 	chunk := groupedSpendChunkSpends
 	groupedSpendChunkSpends = 1
 
@@ -1165,7 +1167,7 @@ func TestQuickValidateCancelledAtEveryStoreCall(t *testing.T) {
 	stages := make([]stage, 0, 5)
 	stages = append(stages, stage{
 		name:  "quick validation and commit/aerospike udf",
-		needs: []string{"SpendAndCreateMulti", "SpendMulti", "SpendMulti", "AddBlock", "InsertLaneMapRows", "SetBlockMinedSet"},
+		needs: []string{"SpendAndCreateMulti", "SpendMulti", "AddBlock", "InsertLaneMapRows", "SetBlockMinedSet"},
 		run: func(t *testing.T, k *minedKill) minedKillResult {
 			return quickCancelRun(t, quickLaneStores()[1], k)
 		},

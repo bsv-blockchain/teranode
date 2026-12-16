@@ -9,14 +9,24 @@
 #   Mutant-Run:     ^TestQuickValidateCancelledAtEveryStoreCall$   (required) go test -run
 #   Mutant-Tags:    testtxmetacache               (optional, the default) go test -tags
 #   Mutant-Timeout: 10m                           (optional, the default) go test -timeout
+#   Mutant-Expect:  no grouped call may start     (optional) an extended regex the failing
+#                   test's output must match, so a kill by some other assertion, a setup
+#                   check for one, is not counted
 #
 # Only patches with a Mutant-Package line are run, so the reorg mutants, which
 # scripts/reorg-mutants.sh runs, are left alone. For each distinct test the script
 # first runs it on the clean tree, which must pass. Then for each mutant it applies the
 # patch, checks the package still compiles, runs the named test and expects it to fail
-# by assertion. A mutant the test does not kill is a gap in the check. A patch that no
+# by assertion, and by the Mutant-Expect assertion when there is one. Each kill prints the
+# failing tests and assertion messages, so a reader can see what caught it. A mutant the
+# test does not kill is a gap in the check. A patch that no
 # longer applies or compiles, or whose run times out or panics, is reported as stale:
-# regenerate it against the current code.
+# regenerate it against the current code. A kill whose output does not match Mutant-Expect is
+# reported as stale too.
+#
+# One run at a time per checkout: patches are applied to the working tree, so a second run
+# would test with both runs' patches in place. A lock in the checkout's git directory, which
+# scripts/reorg-mutants.sh takes too, refuses a second run while the first is alive.
 #
 # Exit status: 0 when every mutant is killed, 1 otherwise.
 #
@@ -28,6 +38,28 @@ shopt -s nullglob
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
+
+lock_dir="$(git rev-parse --absolute-git-dir)/patch-mutants.lock"
+if ! mkdir "$lock_dir" 2>/dev/null; then
+	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+	if [[ -n $holder ]] && kill -0 "$holder" 2>/dev/null; then
+		echo "another mutant run (pid $holder) is applying patches in this checkout; wait for it to end" >&2
+		exit 1
+	fi
+	echo "taking over the lock left by pid ${holder:-unknown}, which is no longer running" >&2
+	rm -rf "$lock_dir"
+	mkdir "$lock_dir"
+fi
+echo $ >"$lock_dir/pid"
+
+applied=""
+cleanup() {
+	if [[ -n "$applied" ]]; then
+		git apply -R "$applied"
+	fi
+	rm -rf "$lock_dir"
+}
+trap cleanup EXIT
 
 header() {
 	# header <patch> <name>: the value of one preamble line, empty when absent.
@@ -67,7 +99,7 @@ done
 # run broke (timeout, any panic, build error): only 1 is a kill. A test that panics also
 # prints "--- FAIL", so a panic anywhere in the output makes the run broken, not killed.
 run_tests() {
-	local pkg=$1 run=$2 tags=$3 timeout=$4 out status=0
+	local pkg=$1 run=$2 tags=$3 timeout=$4 status=0
 	out=$(go test -count=1 -timeout "$timeout" -tags "$tags" -run "$run" "$pkg" 2>&1) || status=$?
 	[[ $status -eq 0 ]] && return 0
 
@@ -83,6 +115,11 @@ compiles() {
 	go test -count=1 -tags "$2" -run '^$' "$1" >/dev/null 2>&1
 }
 
+# failures prints the failing tests and testify's assertion lines from the last run.
+failures() {
+	grep -E -- '--- FAIL|Error:|Messages:' <<<"$out" | head -n 16 | sed 's/^/          /'
+}
+
 settings() {
 	pkg=$(header "$1" Mutant-Package)
 	run=$(header "$1" Mutant-Run)
@@ -90,6 +127,7 @@ settings() {
 	tags=${tags:-testtxmetacache}
 	timeout=$(header "$1" Mutant-Timeout)
 	timeout=${timeout:-10m}
+	expect=$(header "$1" Mutant-Expect)
 }
 
 # The clean tree, once per distinct test.
@@ -106,14 +144,6 @@ for p in "${patches[@]}"; do
 	fi
 	echo "clean     $pkg $run"
 done
-
-applied=""
-cleanup() {
-	if [[ -n "$applied" ]]; then
-		git apply -R "$applied"
-	fi
-}
-trap cleanup EXIT
 
 killed=0
 survived=()
@@ -143,8 +173,14 @@ for patch in "${patches[@]}"; do
 			echo "SURVIVED  $name"
 			;;
 		1)
-			killed=$((killed + 1))
-			echo "killed    $name"
+			if [[ -n $expect ]] && ! grep -Eq -- "$expect" <<<"$out"; then
+				stale+=("$name (killed, but not by the assertion its Mutant-Expect names)")
+				echo "UNEXPECTED $name"
+			else
+				killed=$((killed + 1))
+				echo "killed    $name"
+			fi
+			failures
 			;;
 		*)
 			stale+=("$name (the run timed out, panicked or did not build)")
