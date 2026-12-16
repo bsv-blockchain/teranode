@@ -53,7 +53,7 @@ func (s *Store) takeFenceShared(ctx context.Context, dbTx pgx.Tx) (fenceState, e
 		return fenceState{}, errors.NewStorageError("[utxoset][fence] take shared", err)
 	}
 
-	floors, err := readFloors(ctx, dbTx)
+	floors, err := readFloors(ctx, dbTx, s.widths.TxMined)
 	if err != nil {
 		return fenceState{}, err
 	}
