@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -866,7 +868,7 @@ func newLanesRetireStore(t *testing.T) (*Store, context.Context, retireFixture) 
 	return s, ctx, f
 }
 
-// moveToLanes moves an open store to utxostore_laneMigration lanes, which New still refuses.
+// moveToLanes moves an open store to utxostore_laneMigration lanes without opening it again.
 func moveToLanes(s *Store) {
 	ts := *s.settings
 	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
@@ -1244,4 +1246,88 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, retired+2, retiredTotal(t))
 	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
+}
+
+// TestUtxosetRunsAtLanes: New opens the store at lanes, and a settled parent and spender, mined only
+// by the lane rows, retire in the body carry, still answer with no block, restore a coin at (0,0)
+// on unspend, and leave the journal carrying only the surviving spender's spend.
+func TestUtxosetRunsAtLanes(t *testing.T) {
+	shadow, ctx := newUncheckpointedLaneStore(t)
+	require.NoError(t, shadow.PrepareLaneSchema(ctx))
+
+	ts := *shadow.settings
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	dsn := storeDSN(t, shadow)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	s, err := New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.NoError(t, err, "New opens utxoset at lanes")
+	closeOnCleanup(t, s)
+	rememberDSN(t, s, dsn)
+	require.True(t, s.stopsMinedWrites())
+	require.True(t, s.laneCoinColumn)
+
+	installRetireLaneIndex(t)
+
+	// Block 150 takes the parent's and the settled spender's positions, block 250 (50 deep) the
+	// waiting spender's, and no block the unmined one's.
+	parent := mkTx(t, 3, 5_000)
+	_, err = s.Create(ctx, parent, 1_000, utxo.WithLanePosition(retireParentPos))
+	require.NoError(t, err)
+
+	settled := spendWith(t, s, ctx, parent, 0, 1_010, utxo.WithLanePosition(retireSettledPos))
+	unmined := spendWith(t, s, ctx, parent, 1, 1_010, utxo.WithLanePosition(retireUnminedPos))
+	shallow := spendWith(t, s, ctx, parent, 2, 1_010, utxo.WithLanePosition(retireShallowPos))
+
+	_, err = s.SetMinedMulti(ctx, hashes(settled), utxo.MinedBlockInfo{BlockID: 150, BlockHeight: 150, OnLongestChain: true})
+	require.Error(t, err, "lanes stops the mined write")
+	require.Zero(t, rowCount(t, s, ctx, "tx_mined", settled))
+
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Positive(t, dropped)
+
+	for _, tx := range []*bt.Tx{parent, settled} {
+		require.Zero(t, rowCount(t, s, ctx, "tx_ident", tx), "settled: retired")
+	}
+
+	for _, tx := range []*bt.Tx{unmined, shallow} {
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", tx), "not settled: kept")
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx), "not settled: body carried")
+	}
+
+	for _, tx := range []*bt.Tx{parent, settled} {
+		got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.LanePosition)
+		require.NoError(t, err, "a retired transaction answers")
+		require.Empty(t, got.BlockIDs)
+	}
+
+	// Unspending the unmined spender restores the retired parent's coin at (0,0).
+	spends, err := utxo.GetSpends(unmined)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, spends))
+
+	require.Equal(t, 1, utxoCount(t, s, ctx, parent))
+	height, block := utxoFacts(t, s, ctx, parent)
+	require.Zero(t, height)
+	require.Zero(t, block)
+
+	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.BlockIDs, fields.LanePosition)
+	require.NoError(t, err)
+	require.Empty(t, got.BlockIDs)
+	require.Equal(t, retireParentPos, got.LanePosition)
+
+	// The journal drop carries the waiting spender's spend and drops the retired one's.
+	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+	require.NoError(t, err)
+
+	_, carried := journalLane(t, s, ctx, parent, 0)
+	require.False(t, carried, "a retired spender's spend drops with its partition")
+
+	_, carried = journalLane(t, s, ctx, parent, 2)
+	require.True(t, carried, "a waiting spender's spend is carried")
 }

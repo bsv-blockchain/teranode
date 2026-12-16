@@ -116,10 +116,10 @@ func NewStore(ctx context.Context, logger ulogger.Logger, tSettings *settings.Se
 		}
 	}
 
-	// lanes runs on Aerospike only, the one store this build's lanes checks are built and tested
-	// on, so any other store is refused before it opens.
-	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && storeURL.Scheme != "aerospike" {
-		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes runs on the Aerospike UTXO store only, not %q", storeURL.Scheme)
+	// lanes runs on Aerospike and utxoset only, the stores this build's lanes checks are built and
+	// tested on, so any other store is refused before it opens.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && storeURL.Scheme != "aerospike" && storeURL.Scheme != "utxoset" {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes runs on the Aerospike and utxoset UTXO stores only, not %q", storeURL.Scheme)
 	}
 
 	// The pruner's creating sweep takes a creating record as one of a block's transactions only from its

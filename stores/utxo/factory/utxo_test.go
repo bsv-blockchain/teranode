@@ -67,13 +67,29 @@ func TestNewStoreRequiresLaneSourceForEnabledCreates(t *testing.T) {
 	}
 }
 
-// A store that cannot write lane positions is refused at shadow, and at lanes, which runs on
-// Aerospike only, so is every store other than Aerospike, and Aerospike with create-first on, before it is opened.
+// A store that cannot write lane positions is refused at shadow. lanes runs on Aerospike and utxoset
+// only, so every other store, and either one with create-first on, is refused before it is opened.
 func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 	availableDatabases["null-lane-test"] = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (utxo.Store, error) {
 		return nullstore.NewNullStore()
 	}
 	t.Cleanup(func() { delete(availableDatabases, "null-lane-test") })
+
+	// utxoset's opener is replaced by one that only records the call, so a case can show the checks
+	// before it let the store through.
+	realUtxoset, hadUtxoset := availableDatabases["utxoset"]
+	utxosetOpened := false
+	availableDatabases["utxoset"] = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (utxo.Store, error) {
+		utxosetOpened = true
+		return nil, errors.NewConfigurationError("utxoset opener reached")
+	}
+	t.Cleanup(func() {
+		if hadUtxoset {
+			availableDatabases["utxoset"] = realUtxoset
+		} else {
+			delete(availableDatabases, "utxoset")
+		}
+	})
 
 	tests := []struct {
 		name        string
@@ -86,10 +102,13 @@ func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 		{name: "no lane positions, lanes", scheme: "null-lane-test", step: settings.LaneMigrationLanes, message: "Aerospike"},
 		{name: "SQL, lanes", scheme: "sqlitememory", step: settings.LaneMigrationLanes, message: "Aerospike"},
 		{name: "Aerospike with create-first, lanes", scheme: "aerospike", step: settings.LaneMigrationLanes, createFirst: true, message: "utxostore_useCreateFirstOrder"},
+		{name: "utxoset with create-first, lanes", scheme: "utxoset", step: settings.LaneMigrationLanes, createFirst: true, message: "utxostore_useCreateFirstOrder"},
+		{name: "utxoset, lanes", scheme: "utxoset", step: settings.LaneMigrationLanes, message: "utxoset opener reached"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			utxosetOpened = false
 			s := test.CreateBaseTestSettings(t)
 			s.UtxoStore.UtxoStore = &url.URL{Scheme: tt.scheme}
 			s.UtxoStore.LaneMigration = tt.step
@@ -98,6 +117,7 @@ func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 			require.ErrorIs(t, err, errors.ErrConfiguration)
 			require.ErrorContains(t, err, tt.message)
 			require.Nil(t, store)
+			require.Equal(t, tt.message == "utxoset opener reached", utxosetOpened, "the utxoset opener is reached only when every check passes")
 		})
 	}
 }
