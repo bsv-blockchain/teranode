@@ -185,6 +185,8 @@ func TestReleaseCatchupLock_LocalErrorSkipsReputationRPC(t *testing.T) {
 // matching that includes "eof", so it was actively labelled a network error
 // against the peer — which is why the new case has to sit above IsNetworkError.
 func TestReleaseCatchupLock_StorageErrorIsLocalNotPeer(t *testing.T) {
+	t.Parallel()
+
 	header := testhelpers.CreateTestHeaders(t, 1)[0]
 
 	cases := []struct {

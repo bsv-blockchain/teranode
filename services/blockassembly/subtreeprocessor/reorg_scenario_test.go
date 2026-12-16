@@ -43,6 +43,8 @@ func smallScenarioConfig() reorgScenarioConfig {
 }
 
 func TestReorgScenario_SetsMatchTheConfig(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	require.Len(t, sc.pendingOrder(), 2000)
@@ -62,6 +64,8 @@ func TestReorgScenario_SetsMatchTheConfig(t *testing.T) {
 }
 
 func TestReorgScenario_StartsValid(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	requireAssemblyValid(t, sc.stp, sc.onChainBefore)
@@ -80,6 +84,8 @@ func configuredWinners(cfg reorgScenarioConfig) int {
 // blocks the winner has, where the hits sit, or which remainder branch runs (node by node below the
 // parallel threshold, parallel insert and compaction at or above it).
 func TestReorgScenario_SlowPathKeepsTheOrder(t *testing.T) {
+	t.Parallel()
+
 	type shape struct {
 		name          string
 		diskTxMap     bool
@@ -149,6 +155,8 @@ func TestReorgScenario_SlowPathKeepsTheOrder(t *testing.T) {
 }
 
 func TestReorgScenario_SlowPathMarks(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	require.NoError(t, sc.run(t))
@@ -158,6 +166,8 @@ func TestReorgScenario_SlowPathMarks(t *testing.T) {
 }
 
 func TestReorgScenario_IsDeterministic(t *testing.T) {
+	t.Parallel()
+
 	a := newReorgScenario(t, smallScenarioConfig())
 	b := newReorgScenario(t, smallScenarioConfig())
 
@@ -181,6 +191,8 @@ func txHashes(nodes []subtreepkg.Node) []chainhash.Hash {
 }
 
 func TestReorgScenario_IntakeFeedsTheQueueAtItsRate(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	const tps = 100_000
@@ -200,6 +212,8 @@ func TestReorgScenario_IntakeFeedsTheQueueAtItsRate(t *testing.T) {
 }
 
 func TestReorgScenario_SkipStoreMarksCountsThem(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.skipStoreMarks = true
 	sc := newReorgScenario(t, cfg)
@@ -241,6 +255,8 @@ func inAssemblyParentEdges(stp *SubtreeProcessor) int {
 // The order oracle can only catch an ordering bug if some transactions in assembly have parents in
 // assembly: pending chains, and pending children of lost-block transactions (D1 must come first).
 func TestReorgScenario_HasParentEdgesInsideTheAssembly(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.Positive(t, inAssemblyParentEdges(sc.stp), "before the reorg")
 
@@ -251,6 +267,8 @@ func TestReorgScenario_HasParentEdgesInsideTheAssembly(t *testing.T) {
 // The winning blocks are what the network accepted, so a chain child is never before its parent,
 // in the same block or in an earlier one. The blocks are consecutive slices of the winners.
 func TestReorgScenario_WinningBlocksPutEachChainChildAfterItsParent(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.hitsAtFront = true
 	cfg.forwardBlocks = 4
@@ -288,6 +306,8 @@ func TestReorgScenario_WinningBlocksPutEachChainChildAfterItsParent(t *testing.T
 }
 
 func TestReorgScenario_OracleCatchesAParentMovedAfterItsChild(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.NoError(t, sc.run(t))
 
@@ -342,6 +362,8 @@ func removeMapScenarioConfig() reorgScenarioConfig {
 // A transaction in the removeMap (pending, a hit, X or lost-block only) is absent from the assembly
 // and the tx map afterwards, and its removeMap entry is consumed.
 func TestReorgScenario_SlowPathConsumesRemoveMapEntries(t *testing.T) {
+	t.Parallel()
+
 	for _, parallel := range []bool{false, true} {
 		name := map[bool]string{false: "sequential remainder", true: "parallel remainder"}[parallel]
 
@@ -381,6 +403,8 @@ func TestReorgScenario_SlowPathConsumesRemoveMapEntries(t *testing.T) {
 // transaction keeps its order. Their removeMap entries stay: removeCoinbaseUtxos adds them and then
 // takes the children out of the subtrees itself, so no remainder pass meets them.
 func TestReorgScenario_SlowPathRemovesCoinbaseChildren(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.coinbaseChildren = 4
 	sc := newReorgScenario(t, cfg)
@@ -418,6 +442,8 @@ func TestReorgScenario_SlowPathRemovesCoinbaseChildren(t *testing.T) {
 // A pending hash sitting twice in the subtrees is built once, at its first position, and both
 // copies of a hit are dropped, below and above the parallel threshold alike.
 func TestReorgScenario_SlowPathLeavesADuplicatePendingHashOnce(t *testing.T) {
+	t.Parallel()
+
 	for _, parallel := range []bool{false, true} {
 		name := map[bool]string{false: "sequential remainder", true: "parallel remainder"}[parallel]
 
@@ -479,6 +505,8 @@ func countHash(hashes []chainhash.Hash, h chainhash.Hash) int {
 // An empty forward block returns before resetSubtreeState, so the last forward block with subtrees
 // resizes, or the last move-back when none has any; every earlier step stays at 1M leaves.
 func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name          string
 		first, last   bool
@@ -637,6 +665,8 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 // A nil forward block is rejected before the move-back changes anything: an error, not a panic,
 // and the lost block's coinbase is still in the UTXO store.
 func TestReorgScenario_SlowPathRejectsNilForwardBlock(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	require.NotPanics(t, func() {
@@ -662,6 +692,8 @@ func btoi(b bool) int {
 // drains the queue after its remainder pass, filtering what its block mined. The mid-reorg arrival
 // is injected at the progress beat before the second forward block, so it is deterministic.
 func TestReorgScenario_SlowPathDrainsTheQueueAroundTheReorg(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.Zero(t, sc.stp.settings.BlockAssembly.DoubleSpendWindow, "with a window the drains would hold recent batches back")
 
@@ -770,6 +802,8 @@ func TestReorgScenario_SlowPathDrainsTheQueueAroundTheReorg(t *testing.T) {
 // Transactions that arrive during the reorg are never lost or placed twice: what the drains took
 // follows the remainder in send order, and the rest is still queued, in send order too.
 func TestReorgScenario_SlowPathKeepsEveryTransactionSentDuringTheReorg(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.Zero(t, sc.stp.settings.BlockAssembly.DoubleSpendWindow)
 
@@ -811,6 +845,8 @@ func TestReorgScenario_SlowPathKeepsEveryTransactionSentDuringTheReorg(t *testin
 // and the assembly's own parent links drop its pending child (dropConflictingDescendants), not the
 // store's cascade. The fast path declines these, so the slow path is the reference.
 func TestReorgScenario_SlowPathDemotesPendingLosersOfAWinnerConflict(t *testing.T) {
+	t.Parallel()
+
 	for _, parallel := range []bool{false, true} {
 		name := map[bool]string{false: "sequential remainder", true: "parallel remainder"}[parallel]
 
@@ -860,6 +896,8 @@ func TestReorgScenario_SlowPathDemotesPendingLosersOfAWinnerConflict(t *testing.
 // (entry consumed, not marked) and the loser it displaced is not re-added to the assembly, the
 // documented gap in reorgBlocks.
 func TestReorgScenario_SlowPathReversesAConflictWonInTheLostBlock(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.conflictsInLost = 2
 	sc := newReorgScenario(t, cfg)
@@ -990,6 +1028,8 @@ func TestReorgScenario_SlowPathDropsStrandedLostChildOfAParentThatIsNotEmitted(t
 // C is in the moved-back block and spends X, which is in the tx map but in no subtree, so C is dropped
 // from the template. Its record must still leave the longest chain, unless a winning block mines C.
 func TestReorgScenario_SlowPathMarksDroppedLostChildNotOnLongestChain(t *testing.T) {
+	t.Parallel()
+
 	for _, minedByWinner := range []bool{false, true} {
 		t.Run(fmt.Sprintf("minedByWinner=%v", minedByWinner), func(t *testing.T) {
 			cfg := smallScenarioConfig()
@@ -1052,6 +1092,8 @@ func TestReorgScenario_SlowPathMarksDroppedLostChildNotOnLongestChain(t *testing
 // A pending Q that spends the lost-block child C sits ahead of C's parent X, so C waits for X and Q
 // for C. With X also in the winning blocks, X leaves the assembly and C and Q keep X's place.
 func TestReorgScenario_SlowPathKeepsPendingSpenderBehindLostChild(t *testing.T) {
+	t.Parallel()
+
 	for _, xInWinners := range []bool{false, true} {
 		t.Run(fmt.Sprintf("xInWinners=%v", xInWinners), func(t *testing.T) {
 			cfg := smallScenarioConfig()
@@ -1097,6 +1139,8 @@ func TestReorgScenario_SlowPathKeepsPendingSpenderBehindLostChild(t *testing.T) 
 // pending X is emitted after its last pending parent, not into the prefix ahead of X, so no subtree
 // boundary gives a miner C without its parent.
 func TestReorgScenario_SlowPathPublishesLostChildAfterItsPendingParents(t *testing.T) {
+	t.Parallel()
+
 	// childID is the scenario id of lost-block child j.
 	childID := func(cfg reorgScenarioConfig, j int) scenarioID {
 		return scenarioID(cfg.lostAlsoPending + cfg.pendingSpendsLost + j)
@@ -1291,6 +1335,8 @@ func failAwaited(req NewSubtreeRequest) {
 }
 
 func TestReorgScenario_AwaitedStore_StoresBeforeTheMarksAndAnnouncesAfter(t *testing.T) {
+	t.Parallel()
+
 	sc, r, _ := newAwaitedStoreScenario(t, 5*time.Second, answerStored)
 
 	require.NoError(t, sc.run(t))
@@ -1321,6 +1367,8 @@ func TestReorgScenario_AwaitedStore_StoresBeforeTheMarksAndAnnouncesAfter(t *tes
 }
 
 func TestReorgScenario_AwaitedStore_FailedStoreFailsTheReorgBeforeTheMarks(t *testing.T) {
+	t.Parallel()
+
 	sc, r, logger := newAwaitedStoreScenario(t, 5*time.Second, failAwaited)
 
 	require.Error(t, sc.run(t))
@@ -1336,6 +1384,8 @@ func TestReorgScenario_AwaitedStore_FailedStoreFailsTheReorgBeforeTheMarks(t *te
 }
 
 func TestReorgScenario_AwaitedStore_StoreThatDoesNotFinishInTimeFailsTheReorg(t *testing.T) {
+	t.Parallel()
+
 	never := func(req NewSubtreeRequest) {
 		if req.Result != nil {
 			// the write never settles: answer ErrChan only, as a store whose write hangs does not
@@ -1359,6 +1409,8 @@ func TestReorgScenario_AwaitedStore_StoreThatDoesNotFinishInTimeFailsTheReorg(t 
 // At deadline 0 no request carries a Result, so a write that failed and went to the retry path is
 // invisible to the reorg, as on main: the wait is on ErrChan, which such a write answers with nil.
 func TestReorgScenario_AwaitedStore_NoDeadlineWaitsOnErrChanAsBefore(t *testing.T) {
+	t.Parallel()
+
 	sc, r, _ := newAwaitedStoreScenario(t, 0, failAwaited)
 
 	require.NoError(t, sc.run(t))
@@ -1629,6 +1681,8 @@ func requireDone(t *testing.T, done <-chan error) error {
 // With the cut off the reorg waits for every subtree whatever the setting says: a template published
 // over subtrees that are not stored would name files nothing can read.
 func TestReorgScenario_AwaitedSubtrees_CutOffWaitsForEverySubtree(t *testing.T) {
+	t.Parallel()
+
 	a := newAwaitedScenario(t, awaitedK0, 0, false)
 
 	done, g := a.start(t, 4, nil)
@@ -1709,6 +1763,7 @@ func requireK0WaitAndGrowth(t *testing.T, fast bool) {
 	a := newAwaitedScenario(t, awaitedK0, 0, true)
 	a.sc.stp.settings.BlockAssembly.ReorgFastPath = fast
 
+	watch := watchFastPath(a.sc.stp)
 	before := readFastPathCounts()
 
 	done, g := a.start(t, 1, nil)
@@ -1717,6 +1772,7 @@ func requireK0WaitAndGrowth(t *testing.T, fast bool) {
 	if fast {
 		after := readFastPathCounts()
 		require.Greater(t, after.applied, before.applied, "the fast path applied: %v", after.declinedSince(before))
+		require.Equal(t, float64(1), watch.counts().applied, "the hook saw the apply the counter counted")
 	}
 
 	chain := a.sc.stp.chainedSubtrees
@@ -1756,6 +1812,8 @@ func requireK0WaitAndGrowth(t *testing.T, fast bool) {
 
 // An awaited store that fails fails the reorg before any mark, as it does for the full wait.
 func TestReorgScenario_AwaitedSubtrees_AFailureWithinK0FailsTheReorg(t *testing.T) {
+	t.Parallel()
+
 	a := newAwaitedScenario(t, awaitedK0, 30*time.Second, true)
 
 	done, _ := a.start(t, 1, func(i, _ int) StoreResult {
@@ -1775,6 +1833,8 @@ func TestReorgScenario_AwaitedSubtrees_AFailureWithinK0FailsTheReorg(t *testing.
 // stays, the template stays at the stored prefix, and the watch sends the subtree to the store again,
 // as many times as it fails, and the store that succeeds announces it once.
 func TestReorgScenario_AwaitedSubtrees_AFailureBeyondK0ReEnqueuesAndNeverResets(t *testing.T) {
+	t.Parallel()
+
 	for _, failures := range []int{1, 2} {
 		t.Run(fmt.Sprintf("fails %d times", failures), func(t *testing.T) {
 			a := newAwaitedScenario(t, awaitedK0, 30*time.Second, true)
@@ -1830,6 +1890,8 @@ func TestReorgScenario_AwaitedSubtrees_AFailureBeyondK0ReEnqueuesAndNeverResets(
 // stale requests: its subtrees are what the template needs, and nothing of the old chain's tail is
 // stored for it.
 func TestReorgScenario_AwaitedSubtrees_TheNextBlockIsNotStarvedByTheBacklog(t *testing.T) {
+	t.Parallel()
+
 	a := newAwaitedScenario(t, awaitedK0, 0, true, func(cfg *reorgScenarioConfig) {
 		cfg.forwardBlocks, cfg.hitsAtFront = 3, true
 	})
@@ -1882,6 +1944,8 @@ func TestReorgScenario_AwaitedSubtrees_TheNextBlockIsNotStarvedByTheBacklog(t *t
 // In mmap mode a fork reorg whose wait for the stores times out leaves requests in flight, and the
 // reset that follows must not unmap a subtree one of them still reads before its Done.
 func TestReorgScenario_AwaitedStore_ATimedOutWaitKeepsInFlightSubtreesMappedThroughTheReset(t *testing.T) {
+	t.Parallel()
+
 	var (
 		mu       sync.Mutex
 		inFlight []NewSubtreeRequest

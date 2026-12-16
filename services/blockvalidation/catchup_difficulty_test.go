@@ -156,6 +156,8 @@ func validateFixtureRun(t *testing.T, tSettings *settings.Settings, trunk blockc
 // adjustment windows lie almost entirely in the store: every header gets the bits the store-backed
 // calculator gave it.
 func TestValidateHeaderChainDifficulty_HonestRunAcrossTheStoredWindowPasses(t *testing.T) {
+	t.Parallel()
+
 	tSettings, trunk, chain := daaFixture(t)
 
 	require.NoError(t, validateFixtureRun(t, tSettings, trunk, chain[160], chain[161:]))
@@ -165,6 +167,8 @@ func TestValidateHeaderChainDifficulty_HonestRunAcrossTheStoredWindowPasses(t *t
 // #2084 closes: a single header on top of our tip, mined against a target the peer
 // chose. Its whole adjustment window is in the store, which the check used to skip.
 func TestValidateHeaderChainDifficulty_HeaderExtendingTheTipWithEasyBitsIsRejected(t *testing.T) {
+	t.Parallel()
+
 	tSettings, trunk, chain := daaFixture(t)
 
 	err := validateFixtureRun(t, tSettings, trunk, chain[160], []*model.BlockHeader{withTamperedBits(t, chain[161], "207fffff")})
@@ -176,6 +180,8 @@ func TestValidateHeaderChainDifficulty_HeaderExtendingTheTipWithEasyBitsIsReject
 // TestValidateHeaderChainDifficulty_ShortForkWithEasyBitsIsRejected offers a three-header fork
 // rooted three blocks below the tip whose last header declares the pow limit.
 func TestValidateHeaderChainDifficulty_ShortForkWithEasyBitsIsRejected(t *testing.T) {
+	t.Parallel()
+
 	tSettings, trunk, chain := daaFixture(t)
 
 	fork := []*model.BlockHeader{chain[158], chain[159], withTamperedBits(t, chain[160], chain[0].Bits.String())}
@@ -189,6 +195,8 @@ func TestValidateHeaderChainDifficulty_ShortForkWithEasyBitsIsRejected(t *testin
 // cannot judge is refused without blaming the peer: an anchor the store does not hold, and a run
 // that does not link to its anchor.
 func TestValidateHeaderChainDifficulty_UnjudgeableRunFailsClosed(t *testing.T) {
+	t.Parallel()
+
 	tSettings, trunk, chain := daaFixture(t)
 
 	err := validateFixtureRun(t, tSettings, trunk, chain[165], chain[166:])
