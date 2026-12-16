@@ -4371,10 +4371,12 @@ func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
 
 			retryChan := make(chan *subtreeRetrySend, 10)
 
-			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+			subtreeRequest := subtreeprocessor.NewSubtreeRequest{
 				Subtree:     subtree,
 				ParentTxMap: txMap,
-			}, retryChan)
+			}
+
+			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeRequest, retryChan)
 			require.NoError(t, err)
 
 			<-entered
@@ -4388,14 +4390,22 @@ func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
 			// each failed write (subtree, meta) is handed to the retry path with its own bytes, a good one is not
 			require.Len(t, retryChan, 2*tt.failTimes)
 
+			wantSubtreeBytes, err := subtree.Serialize()
+			require.NoError(t, err)
+
+			wantMetaBytes, ok := server.buildSubtreeMeta(subtreeRequest)
+			require.True(t, ok)
+
 			var subtreeRetries, metaRetries int
 
 			for range len(retryChan) {
 				entry := <-retryChan
 				switch {
-				case len(entry.subtreeBytes) > 0 && len(entry.subtreeMetaBytes) == 0:
+				case len(entry.subtreeMetaBytes) == 0:
+					require.Equal(t, wantSubtreeBytes, entry.subtreeBytes, "the subtree write's retry carries the subtree bytes")
 					subtreeRetries++
-				case len(entry.subtreeMetaBytes) > 0 && len(entry.subtreeBytes) == 0:
+				case len(entry.subtreeBytes) == 0:
+					require.Equal(t, wantMetaBytes, entry.subtreeMetaBytes, "the meta write's retry carries the meta bytes")
 					metaRetries++
 				}
 			}
