@@ -16,18 +16,17 @@
 #
 # Only patches with a Mutant-Package line are run, so the reorg mutants, which
 # scripts/reorg-mutants.sh runs, are left alone. For each distinct test the script
-# first runs it on the clean tree, which must pass. Then for each mutant it applies the
-# patch, checks the package still compiles, runs the named test and expects it to fail
-# by assertion, and by the Mutant-Expect assertion when there is one. Each kill prints the
-# failing tests and assertion messages, so a reader can see what caught it. A mutant the
-# test does not kill is a gap in the check. A patch that no
-# longer applies or compiles, or whose run times out or panics, is reported as stale:
-# regenerate it against the current code. A kill whose output does not match Mutant-Expect is
-# reported as stale too.
-#
-# One run at a time per checkout: patches are applied to the working tree, so a second run
-# would test with both runs' patches in place. scripts/patch-mutants-lock.sh, which
-# scripts/reorg-mutants.sh uses too, refuses a second run while the first is alive.
+# first runs it on the clean tree, which must pass. Then for each mutant it writes the
+# files the patch touches, patched, to a temporary directory and builds with go's -overlay
+# flag, which compiles those copies in place of the originals. The checkout itself is never
+# changed, so runs need no lock and leave nothing to put back. It checks the package still
+# compiles, runs the named test and expects it to fail by assertion, and by the
+# Mutant-Expect assertion when there is one. Each kill prints the failing tests and
+# assertion messages, so a reader can see what caught it. A mutant the test does not kill
+# is a gap in the check. A patch that no longer applies or compiles, or whose run times
+# out or panics, is reported as stale: regenerate it against the current code. A kill whose
+# failure does not match Mutant-Expect is reported as stale too. A patch must only change
+# existing Go files, since -overlay replaces compiled files, not files a test reads.
 #
 # The proof is against the committed tests, so the script refuses a checkout with any staged,
 # unstaged or untracked change other than an untracked mutant patch.
@@ -65,23 +64,6 @@ fi
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-# shellcheck source=scripts/patch-mutants-lock.sh
-source "$repo_root/scripts/patch-mutants-lock.sh"
-take_patch_lock || exit 1
-put_back_left_mutant || exit 1
-
-applied=""
-snap=""
-cleanup() {
-	if [[ -n "$applied" ]]; then
-		revert_mutant
-	fi
-	if [[ -n $snap ]]; then
-		rm -rf "$snap"
-	fi
-}
-trap cleanup EXIT
-
 header() {
 	# header <patch> <name>: the value of one preamble line, empty when absent.
 	sed -n '/^diff --git /q; /^'"$2"':/{s/^'"$2"':[[:space:]]*//p;q;}' "$1"
@@ -101,15 +83,26 @@ if [[ ${#patches[@]} -eq 0 ]]; then
 	exit 1
 fi
 
+# The clean run and every kill must be against the committed code and tests: an edited test
+# could pass clean and fail only with a mutant in place.
+dirty=$(git status --porcelain --untracked-files=all | grep -Ev '^\?\? .*/testdata/mutants/[^/]*\.patch$' || true)
+if [[ -n $dirty ]]; then
+	printf '%s\n' "$dirty" | head -20 >&2
+	echo "the checkout has uncommitted changes besides untracked mutant patches; commit or stash them first" >&2
+	exit 1
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
 # Every later step reads a copy of each patch taken here, so an edit to a patch file during the
 # run cannot change which test its mutant is checked by after that test's clean run.
-snap=$(mktemp -d)
 names=()
 copies=()
 for i in "${!patches[@]}"; do
-	cp "${patches[$i]}" "$snap/$i.patch"
+	cp "${patches[$i]}" "$work/$i.patch"
 	names+=("${patches[$i]%.patch}")
-	copies+=("$snap/$i.patch")
+	copies+=("$work/$i.patch")
 done
 
 for i in "${!copies[@]}"; do
@@ -118,36 +111,15 @@ for i in "${!copies[@]}"; do
 		echo "${names[$i]}.patch: needs a Mutant-Package and a Mutant-Run line before its first diff" >&2
 		exit 1
 	fi
-
 done
-
-# The clean run and every kill must be against the committed code and tests: an edited test
-# could pass clean and fail only with a mutant in place.
-# unchanged exits the run when the checkout has moved off the commit it started on, or holds
-# any change but an untracked mutant patch. It runs before the clean runs, after them and after
-# each mutant is reversed, so an edit or commit made during the run voids it.
-start_head=$(git rev-parse HEAD)
-unchanged() {
-	local dirty
-	dirty=$(git status --porcelain --untracked-files=all | grep -Ev '^\?\? .*/testdata/mutants/[^/]*\.patch$' || true)
-	if [[ $(git rev-parse HEAD) != "$start_head" ]]; then
-		echo "HEAD moved from $start_head during the run $1; the results are void" >&2
-		exit 1
-	fi
-	if [[ -n $dirty ]]; then
-		printf '%s\n' "$dirty" | head -20 >&2
-		echo "the checkout has uncommitted changes besides untracked mutant patches $1; commit or stash them first" >&2
-		exit 1
-	fi
-}
-unchanged "before it starts"
 
 # run_tests returns 0 when the tests pass, 1 when a test failed by assertion and 2 when the
 # run broke (timeout, any panic, build error): only 1 is a kill. A test that panics also
 # prints "--- FAIL", so a panic anywhere in the output makes the run broken, not killed.
+# The fifth argument, when set, is an -overlay file.
 run_tests() {
-	local pkg=$1 run=$2 tags=$3 timeout=$4 status=0
-	out=$(go test -count=1 -timeout "$timeout" -tags "$tags" -run "$run" "$pkg" 2>&1) || status=$?
+	local pkg=$1 run=$2 tags=$3 timeout=$4 overlay=${5:-} status=0
+	out=$(go test ${overlay:+-overlay "$overlay"} -count=1 -timeout "$timeout" -tags "$tags" -run "$run" "$pkg" 2>&1) || status=$?
 	[[ $status -eq 0 ]] && return 0
 
 	if grep -q -- '--- FAIL' <<<"$out" && ! grep -Eq 'panic: |\[recovered\]|^goroutine [0-9]+ |test timed out after' <<<"$out"; then
@@ -159,7 +131,32 @@ run_tests() {
 }
 
 compiles() {
-	go test -count=1 -tags "$2" -run '^$' "$1" >/dev/null 2>&1
+	go test -overlay "$3" -count=1 -tags "$2" -run '^$' "$1" >/dev/null 2>&1
+}
+
+# overlay writes the files a patch touches, patched, under its own directory and an -overlay
+# file mapping each original to its patched copy, and prints that file's path. It fails when
+# the patch creates, deletes or renames a file, or does not apply to the committed files.
+overlay() {
+	local patch=$1 dir=$2 f first=1
+	[[ -z $(git apply --summary "$patch") ]] || return 1
+	mkdir -p "$dir/tree"
+	while IFS= read -r f; do
+		mkdir -p "$dir/tree/$(dirname "$f")"
+		cp "$repo_root/$f" "$dir/tree/$f"
+	done < <(git apply --numstat "$patch" | cut -f3)
+	(cd "$dir/tree" && GIT_CEILING_DIRECTORIES="$dir" git apply "$patch") 2>/dev/null || return 1
+
+	{
+		printf '{"Replace": {'
+		while IFS= read -r f; do
+			[[ $first -eq 1 ]] || printf ','
+			first=0
+			printf '"%s": "%s"' "$repo_root/$f" "$dir/tree/$f"
+		done < <(git apply --numstat "$patch" | cut -f3)
+		printf '}}\n'
+	} >"$dir/overlay.json"
+	echo "$dir/overlay.json"
 }
 
 # failures prints the failing tests and testify's assertion lines from the last run.
@@ -191,7 +188,6 @@ for p in "${copies[@]}"; do
 	fi
 	echo "clean     $pkg $run"
 done
-unchanged "after the clean runs"
 
 killed=0
 survived=()
@@ -202,44 +198,38 @@ for i in "${!copies[@]}"; do
 	name=${names[$i]}
 	settings "$patch"
 
-	if ! git apply --check "$patch" 2>/dev/null; then
-		stale+=("$name (does not apply)")
+	if ! ov=$(overlay "$patch" "$work/m$i"); then
+		stale+=("$name (does not apply, or adds, removes or renames a file)")
 		continue
 	fi
 
-	applied=$patch
-	apply_mutant "$patch"
-
-	if ! compiles "$pkg" "$tags"; then
+	if ! compiles "$pkg" "$tags" "$ov"; then
 		stale+=("$name (does not compile)")
-	else
-		status=0
-		run_tests "$pkg" "$run" "$tags" "$timeout" || status=$?
-
-		case $status in
-		0)
-			survived+=("$name")
-			echo "SURVIVED  $name"
-			;;
-		1)
-			if [[ -n $expect ]] && ! grep -Eq -- "$expect" < <(assertions <<<"$out"); then
-				stale+=("$name (killed, but not by the assertion its Mutant-Expect names)")
-				echo "UNEXPECTED $name"
-			else
-				killed=$((killed + 1))
-				echo "killed    $name"
-			fi
-			failures
-			;;
-		*)
-			stale+=("$name (the run timed out, panicked or did not build)")
-			;;
-		esac
+		continue
 	fi
 
-	revert_mutant
-	applied=""
-	unchanged "after $name"
+	status=0
+	run_tests "$pkg" "$run" "$tags" "$timeout" "$ov" || status=$?
+
+	case $status in
+	0)
+		survived+=("$name")
+		echo "SURVIVED  $name"
+		;;
+	1)
+		if [[ -n $expect ]] && ! grep -Eq -- "$expect" < <(assertions <<<"$out"); then
+			stale+=("$name (killed, but not by the assertion its Mutant-Expect names)")
+			echo "UNEXPECTED $name"
+		else
+			killed=$((killed + 1))
+			echo "killed    $name"
+		fi
+		failures
+		;;
+	*)
+		stale+=("$name (the run timed out, panicked or did not build)")
+		;;
+	esac
 done
 
 echo

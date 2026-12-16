@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh,
-# mirror-ci-images.sh, scripts/patch-mutants-lock.sh and scripts/regression-mutants.sh.
+# mirror-ci-images.sh and scripts/regression-mutants.sh.
 # Each exists only to fail on drift, so each must pass on good input and fail on every case
 # it targets.
 #
@@ -264,70 +264,6 @@ report "mirror-ci-images: --packages on a list with no image" 1 "$got"
 CI_IMAGES_LIST="$tmp/list" mirror_case "a list with no image, and an extra image" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
 CI_IMAGES_LIST="$tmp/no-such-list" mirror_case "a list that cannot be read, with an extra image that can" 1 "cannot read $tmp/no-such-list" postgres:17-alpine
 
-# scripts/patch-mutants-lock.sh keeps mutant runs from overlapping and puts back a mutant that a
-# killed run left applied. Each case runs in its own repository holding one committed file.
-lock_repo() {
-  local r="$tmp/lockrepo"
-  rm -rf "$r" && mkdir -p "$r" && cd "$r"
-  git init -q && printf 'good\n' >code.txt && git add code.txt
-  git -c user.name=t -c user.email=t@t commit -qm init
-  printf 'bad\n' >code.txt && git diff >"$tmp/mutant.patch" && git checkout -q code.txt
-}
-lock_case() { # <case> <want status> <want code.txt> <want saved copy left: yes|no>
-  local got=0 left
-  # shellcheck source=scripts/patch-mutants-lock.sh
-  (source "$root/scripts/patch-mutants-lock.sh" && take_patch_lock && put_back_left_mutant) >"$tmp/out" 2>&1 || got=1
-  left="$(git rev-parse --absolute-git-dir)/patch-mutants.applied.patch"
-  [ "$(cat code.txt)" = "$3" ] || got="$got, but code.txt holds $(cat code.txt)"
-  if [ -f "$left" ]; then [ "$4" = yes ] || got="$got, but the saved copy is still there"; else [ "$4" = no ] || got="$got, but the saved copy is gone"; fi
-  [ ! -f "$left.tmp" ] || got="$got, but the temporary copy is still there"
-  report "patch-mutants-lock: $1" "$2" "$got"
-  cd "$root"
-}
-lock_left() { echo "$(git rev-parse --absolute-git-dir)/patch-mutants.applied.patch"; }
-lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && git apply "$tmp/mutant.patch"
-lock_case "a mutant a killed run left applied is reversed" 0 good no
-lock_repo && cp "$tmp/mutant.patch" "$(lock_left)"
-lock_case "a saved copy whose patch was never applied is forgotten" 0 good no
-# A cp that writes part of the patch, then kills its shell, stands in for a run killed mid-copy.
-lock_repo
-(
-  cp() { head -c 20 "$1" >"$2"; kill -9 "$BASHPID"; }
-  source "$root/scripts/patch-mutants-lock.sh" && apply_mutant "$tmp/mutant.patch"
-) 2>/dev/null || true
-lock_case "a run killed while saving its copy leaves nothing the next run refuses" 0 good no
-lock_repo
-(source "$root/scripts/patch-mutants-lock.sh" && apply_mutant "$tmp/mutant.patch") && got=0 || got=1
-[ "$(cat code.txt)" = bad ] && [ -f "$(lock_left)" ] || got="$got, but the mutant or its saved copy is missing"
-(source "$root/scripts/patch-mutants-lock.sh" && revert_mutant) || got="$got, and revert_mutant failed"
-[ "$(cat code.txt)" = good ] && [ ! -f "$(lock_left)" ] || got="$got, but the revert left the mutant or its copy"
-report "patch-mutants-lock: apply_mutant saves a copy that revert_mutant removes with the mutant" 0 "$got"
-cd "$root"
-# An mv that replaces the source patch once the copy is in place stands in for a patch file
-# edited between the copy and the apply: the mutant applied must be the one saved.
-lock_repo
-printf 'other\n' >code.txt && git diff >"$tmp/other.patch" && git checkout -q code.txt
-cp "$tmp/mutant.patch" "$tmp/source.patch"
-(
-  mv() { command mv "$@" && cp "$tmp/other.patch" "$tmp/source.patch"; }
-  source "$root/scripts/patch-mutants-lock.sh" && apply_mutant "$tmp/source.patch"
-) && got=0 || got=1
-[ "$(cat code.txt)" = bad ] || got="$got, but code.txt holds $(cat code.txt), not the saved mutant"
-(source "$root/scripts/patch-mutants-lock.sh" && revert_mutant) 2>/dev/null || got="$got, and revert_mutant failed"
-[ "$(cat code.txt)" = good ] || got="$got, and the revert left $(cat code.txt)"
-report "patch-mutants-lock: a source patch changed after the copy does not change the mutant applied" 0 "$got"
-cd "$root"
-lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && printf 'other\n' >code.txt
-lock_case "a tree that matches neither side of the saved copy is refused" 1 other yes
-lock_repo
-(source "$root/scripts/patch-mutants-lock.sh" && take_patch_lock && sleep 5) &
-holder=$!
-sleep 1
-lock_case "a second run while the first holds the lock is refused" 1 good no
-wait "$holder"
-lock_repo
-lock_case "a run after the first has exited takes the lock" 0 good no
-
 # scripts/regression-mutants.sh credits a kill to Mutant-Expect only from a failed testify
 # assertion's Error or Messages text, never from a test's log lines.
 cat >"$tmp/go-test.out" <<'EOF'
@@ -359,13 +295,13 @@ expect_case "a phrase in a multi-line log laid out like an assertion" 1 'the sto
 runner_case() { # <case> <want: refused|accepted> <setup command>
   local r="$tmp/runnerrepo" got
   rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
-  cp "$root/scripts/regression-mutants.sh" "$root/scripts/patch-mutants-lock.sh" scripts/
+  cp "$root/scripts/regression-mutants.sh" scripts/
   printf 'package pkg\n' >pkg/pkg.go
   git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
   printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestNone$\n' >pkg/testdata/mutants/m.patch
   eval "$3"
-  PATH="${RUNNER_PATH:-$PATH}" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
-  if grep -Eq 'uncommitted changes|HEAD moved' "$tmp/out"; then got=refused; else got=accepted; fi
+  bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+  if grep -q 'uncommitted changes' "$tmp/out"; then got=refused; else got=accepted; fi
   report "regression-mutants: $1" "$2" "$got"
   cd "$root"
 }
@@ -373,21 +309,15 @@ runner_case "a checkout whose only change is an untracked mutant patch" accepted
 runner_case "an edited tracked file" refused 'printf "// edited\n" >>pkg/pkg.go'
 runner_case "a staged edit" refused 'printf "// edited\n" >>pkg/pkg.go && git add pkg/pkg.go'
 runner_case "an untracked test file" refused 'printf "package pkg\n" >pkg/extra_test.go'
-# A stub go that passes, and edits or commits as the clean run goes, stands in for a change
-# made while the proof runs.
 mkdir -p "$tmp/gobin"
 stub_go() { printf '#!/bin/sh\n%s\nexit 0\n' "$1" >"$tmp/gobin/go" && chmod +x "$tmp/gobin/go"; }
-stub_go 'printf "// edited\n" >>pkg/pkg.go'
-RUNNER_PATH="$tmp/gobin:$PATH" runner_case "a test edited during the clean run" refused ':'
-stub_go 'git -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved'
-RUNNER_PATH="$tmp/gobin:$PATH" runner_case "a commit made during the clean run" refused ':'
 
 # A stub go that records its -run argument, and rewrites the patch's Mutant-Run during the clean
 # run, stands in for a patch edited while the proof runs: the mutant must still be run against
 # the test its clean run passed.
 r="$tmp/snaprepo"
 rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
-cp "$root/scripts/regression-mutants.sh" "$root/scripts/patch-mutants-lock.sh" scripts/
+cp "$root/scripts/regression-mutants.sh" scripts/
 printf 'package pkg\n' >pkg/pkg.go
 git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
 printf '// mutant\n' >>pkg/pkg.go
@@ -401,5 +331,28 @@ grep -q 'TestB' "$tmp/go-args" && got="1 ($(tr '\n' ';' <"$tmp/go-args"))"
 grep -q 'SURVIVED' "$tmp/out" || got="$got, but the mutant was not run: $(tail -3 "$tmp/out" | tr '\n' ' ')"
 report "regression-mutants: a patch edited during the run keeps the test of its clean run" 0 "$got"
 cd "$root"
+
+# With a real go, a mutant is compiled through -overlay: the test must see the patched code,
+# and the checkout must be left exactly as committed.
+overlay_case() { # <case> <want: killed|survived|stale> <new body of F>
+  local r="$tmp/overlayrepo" got
+  rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
+  cp "$root/scripts/regression-mutants.sh" scripts/
+  printf 'module example.com/m\n\ngo 1.22\n' >go.mod
+  printf 'package pkg\n\nfunc F() int { return 1 }\n' >pkg/pkg.go
+  printf 'package pkg\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tif F() != 1 {\n\t\tt.Fatal("F changed")\n\t}\n}\n' >pkg/pkg_test.go
+  git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+  printf 'package pkg\n\nfunc F() int { %s }\n' "$3" >pkg/pkg.go
+  { printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestF$\nMutant-Tags: none\n'; git diff; } >pkg/testdata/mutants/m.patch
+  git checkout -q pkg/pkg.go
+  bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+  got=$(awk '/^(killed|SURVIVED|STALE) /{print tolower($1); exit}' "$tmp/out")
+  [ -z "$(git status --porcelain --untracked-files=no)" ] || got="$got, but the checkout changed"
+  report "regression-mutants: $1" "$2" "${got:-none ($(tail -2 "$tmp/out" | tr '\n' ' '))}"
+  cd "$root"
+}
+overlay_case "a mutant its test catches, built through -overlay" killed 'return 2'
+overlay_case "a mutant its test misses" survived 'return 0 + 1'
+overlay_case "a mutant that does not compile" stale 'return "x"'
 
 exit "$fails"

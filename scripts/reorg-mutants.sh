@@ -20,20 +20,6 @@ shopt -s nullglob
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-# One patch-applying run at a time per checkout, shared with scripts/regression-mutants.sh.
-# shellcheck source=scripts/patch-mutants-lock.sh
-source "$repo_root/scripts/patch-mutants-lock.sh"
-take_patch_lock || exit 1
-put_back_left_mutant || exit 1
-
-applied=""
-cleanup() {
-	if [[ -n "$applied" ]]; then
-		revert_mutant
-	fi
-}
-trap cleanup EXIT
-
 pkg=./services/blockassembly/subtreeprocessor
 mutant_dir=services/blockassembly/subtreeprocessor/testdata/mutants
 tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestMovedBackMarks|TestStreamBuildSubtrees|TestMoveBackBulkBuild|TestReorgParallelDrain|TestTxEra_MoveBack|TestPrepareForkBlock_(LetGoSets|UnfinishedSet|UnmatchedSet|NotBuiltWhenTheMemoryGateFails|BuildCancelledInItsTailEnds)|TestSortedHashSet_FreezeContextEndsBetweenPartitions|TestForkAndReorgGates|TestReorgFastPath_RetiredBuilderBoundsTheWait|TestForkLostDelta_ARunningProbe|TestPrepareForkBlock_ABindThatGoesStale|TestPrepareBlock_LastSubtreeBodyBoundToItsKey|TestResetSupersedes)}}
@@ -75,6 +61,14 @@ if run_tests; then :; else
 	exit 1
 fi
 
+applied=""
+cleanup() {
+	if [[ -n "$applied" ]]; then
+		git apply -R "$applied"
+	fi
+}
+trap cleanup EXIT
+
 killed=0
 survived=()
 stale=()
@@ -88,7 +82,7 @@ for patch in "${patches[@]}"; do
 	fi
 
 	applied=$patch
-	apply_mutant "$patch"
+	git apply "$patch"
 
 	if ! compiles; then
 		stale+=("$name (does not compile)")
@@ -111,7 +105,7 @@ for patch in "${patches[@]}"; do
 		esac
 	fi
 
-	revert_mutant
+	git apply -R "$patch"
 	applied=""
 done
 
