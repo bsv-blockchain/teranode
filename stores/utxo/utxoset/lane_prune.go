@@ -576,9 +576,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // At lanes nothing writes tx_mined above the checkpoint, so the stamp, which deletes the identity
 // rows of mined transactions, never matches one. The rule below reads only rows whose marker
 // (off_chain_since) is set, so it relies on nothing clearing the marker at lanes: a mark-on that
-// cleared it would leave that row to neither the stamp nor the rule. Every identity row then stays waiting for good, and so does everything that follows
-// the waiting set: the journal's copy-forward carries the spends of every waiting spender, and the
-// body carry copies the body of every waiting transaction.
+// cleared it would leave that row to neither the stamp nor the rule. Every identity row then stays
+// waiting for good, and so does everything that follows the waiting set: the journal's copy-forward
+// carries the spends of every waiting spender, and the body carry copies the body of every waiting
+// transaction.
 //
 // So the identity rows retire by the lane rule, in the body carry's own read. Before a tx_body
 // partition drops, the carry reads the waiting identity rows created below the drop bound
@@ -627,8 +628,9 @@ var laneIdentsQuery = laneIdentsSQL
 // was judged: the txid ($2) at the position ($3), still waiting, and not locked ($4 is FlagLocked).
 // A row that changed since the read is not deleted and is carried as a survivor. A locked row stays
 // because only its identity row lets the later release find and unlock its outputs; the outer
-// conditions are the ones PostgreSQL checks again on a row whose lock the delete waited for. Each key is a fenced probe of the identity primary
-// key, the shape every by-txid read here has, and the delete names the rows found by key.
+// conditions are the ones PostgreSQL checks again on a row whose lock the delete waited for. Each
+// key is a fenced probe of the identity primary key, the shape every by-txid read here has, and the
+// delete names the rows found by key.
 const laneRetireSQL = `
 DELETE FROM tx_ident i
  WHERE i.leaf = $1::smallint

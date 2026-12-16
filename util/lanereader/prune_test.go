@@ -53,6 +53,8 @@ type pruneIndex struct {
 	coinbaseOnlyAt uint32
 	// over, when set, is the index's budget and the reads of its spilled rows.
 	over *lane.Overflow
+	// idBase is added to each main-chain block's height to give its ID, so the two can differ.
+	idBase uint32
 }
 
 type forkBlock struct {
@@ -96,7 +98,7 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 			}
 		}
 
-		b := lane.IndexBlock{ID: h, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)}
+		b := lane.IndexBlock{ID: h + p.idBase, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)}
 		if h == p.coinbaseOnlyAt {
 			b.TxCount = 1
 		}
@@ -721,7 +723,10 @@ func TestPruneJudgeRetire(t *testing.T) {
 				settle = 150
 			}
 
-			r := tc.chain(newPruneIndex(t, settle)).build(300)
+			// Block IDs run 1,000 ahead of heights, so the archive bound must compare a height.
+			p := newPruneIndex(t, settle)
+			p.idBase = 1_000
+			r := tc.chain(p).build(300)
 			j := r.PruneJudge(PruneStoreUtxosetIdentity, 100)
 			require.Equal(t, tc.want, j.Retire(tc.pos, tc.coinbase, tc.height))
 		})
