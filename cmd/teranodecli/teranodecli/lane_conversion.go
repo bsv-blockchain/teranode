@@ -49,7 +49,8 @@ On Aerospike a run without --dry-run or --count-only also fills what a store syn
 still lack, on each record as it reads it: an empty spent slot takes its spender's position, or
 lane 255 position 1 when legacy pruning deleted the spender's record (the run first writes the lane
 255 row at genesis that lists that position); a master record without a copy of its parents'
-positions gets one when every parent's record holds a position; and each slot move a record lists
+positions gets one when every parent's record holds a position, with lane 255 position 1 for a
+parent whose record legacy pruning deleted; and each slot move a record lists
 as owed is made, as the pruner makes it, and settled. A record's changes are one write, made only
 if the record is unchanged since it was read, so a run stopped at any point can be run again and
 does not write a change twice. Lines starting "fill:" count what was filled and why anything was
@@ -470,7 +471,8 @@ func sentinelMapRows() ([]lane.MapRow, error) {
 }
 
 // backfillSentinelRow records the map row that lists lane 255 position 1 at the genesis block, the
-// position the fill gives a spent slot whose spender has no record. The row is insert-only, so a
+// position the fill gives a spent slot whose spender has no record, or a parent copy entry whose
+// parent has no record. The row is insert-only, so a
 // run after one that wrote it writes nothing.
 func backfillSentinelRow(rows laneMapRowInserter, chain *audit.Chain) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
