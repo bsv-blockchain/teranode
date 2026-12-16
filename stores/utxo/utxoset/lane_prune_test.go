@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -882,10 +883,19 @@ func identityVerdicts(t *testing.T, lanes, reason string) float64 {
 		"store": lanereader.PruneStoreUtxosetIdentity, "today": lanereader.PruneKeep, "lanes": lanes, "reason": reason})
 }
 
-// TestLanesRetireIdentityRowsInTheBodyCarry: at lanes the body carry before a tx_body partition drops
-// deletes the identity rows of transactions the lane index says are settled, carries the bodies of
-// the rest, and the journal's copy-forward then carries exactly the survivors' spends. At shadow,
-// with no Reader or with an index not ready, nothing retires and every body is carried as today.
+// warnRecorder keeps every warning a store logs, for the passes that must say why they retired nothing.
+type warnRecorder struct {
+	ulogger.TestLogger
+	warns []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.warns = append(w.warns, fmt.Sprintf(format, args...))
+}
+
+// TestLanesRetireIdentityRowsInTheBodyCarry: at lanes the carry before a body drop deletes settled
+// identity rows and carries the rest, and the journal carries exactly the survivors' spends. Without
+// the lane rule (shadow, no reader, no column, index not ready) it carries every body and says why.
 func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -896,16 +906,18 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		notReady bool
 		// noColumn is a store whose tx_ident has no lane_position, which carries as before.
 		noColumn bool
+		// warns is part of the warning a pass at lanes logs when the lane rule cannot run.
+		warns string
 	}{
 		{name: "lanes", lanes: true, install: installRetireLaneIndex, retires: true},
-		{name: "lanes, index not ready", lanes: true, notReady: true, install: func(t *testing.T) {
+		{name: "lanes, index not ready", lanes: true, notReady: true, warns: "lane index is not ready", install: func(t *testing.T) {
 			lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
 			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 		}},
-		{name: "lanes, no reader", lanes: true, install: func(t *testing.T) {
+		{name: "lanes, no reader", lanes: true, warns: "no lane reader runs", install: func(t *testing.T) {
 			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 		}},
-		{name: "lanes, no lane column", lanes: true, noColumn: true, install: installRetireLaneIndex},
+		{name: "lanes, no lane column", lanes: true, noColumn: true, warns: "no lane_position column", install: installRetireLaneIndex},
 		{name: "shadow", install: installRetireLaneIndex},
 	}
 
@@ -924,6 +936,9 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 				s.laneColumn = false
 			}
 
+			warns := &warnRecorder{}
+			s.logger = warns
+
 			require.NoError(t, s.SetBlockHeight(1_728))
 
 			retired := retiredTotal(t)
@@ -940,6 +955,18 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 			dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
 			require.NoError(t, err)
 			require.Positive(t, dropped)
+
+			if tc.warns != "" {
+				require.Condition(t, func() bool {
+					for _, w := range warns.warns {
+						if strings.Contains(w, tc.warns) {
+							return true
+						}
+					}
+
+					return false
+				}, "a warning containing %q in %q", tc.warns, warns.warns)
+			}
 
 			gone := map[*bt.Tx]bool{}
 			if tc.retires {
