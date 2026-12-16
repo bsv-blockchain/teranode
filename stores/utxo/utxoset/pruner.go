@@ -300,7 +300,7 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 
 	defer rollbackScanTx(dbTx)
 
-	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
+	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(s.widths.TxMined))
 	if err != nil {
 		return errors.NewStorageError(readHorizonsErr, err)
 	}
@@ -360,12 +360,12 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (from, overdue uint32) {
 	switch table {
 	case "tx_body":
-		from = h.oldest * TxBodyPartitionBlocks
+		from = h.oldest * s.widths.TxBody
 
-		return from, overdueBlocks(heightLess(height, s.bodyRetention), from+TxBodyPartitionBlocks)
+		return from, overdueBlocks(heightLess(height, s.bodyRetention), from+s.widths.TxBody)
 
 	case "tx_mined":
-		from = h.oldest * TxMinedPartitionBlocks
+		from = h.oldest * s.widths.TxMined
 		if s.retainIndefinitely || !h.stamped {
 			return from, 0
 		}
@@ -373,12 +373,12 @@ func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (fr
 		return from, overdueBlocks(height, h.stampedAt+s.undoMaxLife())
 
 	default:
-		from = h.oldest * SpendJournalPartitionBlocks
+		from = h.oldest * s.widths.SpendJournal
 		if s.retainIndefinitely {
 			return from, 0
 		}
 
-		return from, overdueBlocks(heightLess(height, s.journalRetention), from+SpendJournalPartitionBlocks)
+		return from, overdueBlocks(heightLess(height, s.journalRetention), from+s.widths.SpendJournal)
 	}
 }
 

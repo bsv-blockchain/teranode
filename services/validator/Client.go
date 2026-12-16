@@ -331,6 +331,15 @@ func candidateBaseIDPtr(opts *Options) *uint32 {
 	return &opts.CandidateBaseID
 }
 
+// candidateParentHashBytes returns the candidate's parent hash only when the options name one.
+func candidateParentHashBytes(opts *Options) []byte {
+	if opts.CandidateParent == nil {
+		return nil
+	}
+
+	return opts.CandidateParent.CloneBytes()
+}
+
 // buildValidateTxRequest constructs the gRPC ValidateTransactionRequest from
 // raw transaction bytes, block height, and validation options. Shared by the
 // client's non-batch / batch send paths AND by the server's HTTP /tx, /txs
@@ -355,6 +364,7 @@ func buildValidateTxRequest(transactionData []byte, blockHeight uint32, opts *Op
 		CandidateForkStartHeight:            candidateForkStartHeightPtr(opts),
 		CandidateForkMtps:                   opts.CandidateForkMTPs,
 		CandidateBaseId:                     candidateBaseIDPtr(opts),
+		CandidateParentHash:                 candidateParentHashBytes(opts),
 	}
 }
 

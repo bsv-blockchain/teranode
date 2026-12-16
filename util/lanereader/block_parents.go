@@ -134,13 +134,42 @@ type ParentJudge struct {
 	parent chainhash.Hash
 
 	once    sync.Once
+	loaded  atomic.Bool
 	view    *lane.ChainView
 	noView  string
 	rowless int
 }
 
+// LoadFailed reports whether the judge tried to load its chain's view and could not. It never loads.
+// The failure is kept for the judge's life, so a caller that shares a judge replaces a failed one to
+// try the load again.
+func (j *ParentJudge) LoadFailed() bool {
+	return j.loaded.Load() && j.view == nil
+}
+
+// Parent is the block hash whose chain the judge holds.
+func (j *ParentJudge) Parent() chainhash.Hash { return j.parent }
+
+// Place answers where the chain ending at the parent mined lane position pos, as PlaceOnChain does,
+// on the view the judge loads once: a caller placing many positions on one chain, such as subtree
+// validation's already-mined checks, loads it and counts its blocks without rows once.
+func (j *ParentJudge) Place(pos uint64) Placement {
+	j.load()
+
+	if j.view == nil {
+		return Placement{Unjudged: j.noView}
+	}
+
+	p := j.r.place(j.view, pos)
+	p.Rowless = !p.Mined && p.Unjudged == "" && j.rowless > 0
+
+	return p
+}
+
 func (j *ParentJudge) load() {
 	j.once.Do(func() {
+		defer j.loaded.Store(true)
+
 		if j.r == nil {
 			j.noView = KindNotReady
 

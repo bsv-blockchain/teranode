@@ -45,7 +45,15 @@ const (
 	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
 	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
 	ParentsConversionOut Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
+
+	// ParentsNotNeededBodyless is a missing copy on a record stored without its inputs, which only
+	// a record mined below the checkpoint is, so it has no parent list to build one from.
+	ParentsNotNeededBodyless Count = "parent copy: none needed (stored without its inputs, mined below the checkpoint)"
 )
+
+// ParentsConversionMarker counts the copies, each also counted present, that hold the
+// conversion's marker (lane 255 position 1) for a parent pruned before the conversion.
+const ParentsConversionMarker Count = "parent copy: holds the conversion marker for a parent pruned before the conversion"
 
 // What a sampled parent copy holds against each parent's own position, read from the parent's
 // records. Only the first records with a counted copy are sampled.
@@ -257,19 +265,31 @@ func (t *Tally) SpenderCount(v uint64) Count {
 }
 
 // ParentCopyCount judges a parent copy whose entries are valid positions by its lane 255 entries:
-// one outside every recorded segment is a fault when the run checks the namespace. A lane 254
-// entry is a coinbase parent's own position.
+// one outside every recorded segment is a fault when the run checks the namespace, except the
+// conversion's marker, which the fill writes for a parent pruned before the conversion and which
+// is counted as ParentsConversionMarker. A lane 254 entry is a coinbase parent's own position.
 func (t *Tally) ParentCopyCount(entries []uint64) Count {
-	if ns := t.namespace(); ns != nil {
-		for _, e := range entries {
-			if lane.Lane(e) == lane.BackfillLane && !ns.holds(e) {
-				return ParentsConversionOut
-			}
+	ns := t.namespace()
+	marked := false
+
+	for _, e := range entries {
+		switch {
+		case e == conversionMarker:
+			marked = true
+		case ns != nil && lane.Lane(e) == lane.BackfillLane && !ns.holds(e):
+			return ParentsConversionOut
 		}
+	}
+
+	if marked {
+		t.Counts[ParentsConversionMarker]++
 	}
 
 	return ParentsPresent
 }
+
+// conversionMarker is lane 255 position 1, which the conversion's fill writes where a record is gone.
+var conversionMarker = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
 
 // OnMain reports whether the block with this ID is on the walked main chain.
 func (c *Chain) OnMain(id uint32) bool { return c.main.Contains(id) }
@@ -673,7 +693,7 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane, OwnConversionUnknown,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted, ParentsConversionOut,
-	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
+	ParentsNotNeededBodyless, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,

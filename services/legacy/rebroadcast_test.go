@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -272,7 +273,7 @@ func TestPruneRebroadcastQueue(t *testing.T) {
 		mustAdd(t, q, iv, nil)
 	}
 
-	lookup, err := lookupRebroadcasts(ctx, store, q.ivs())
+	lookup, err := lookupRebroadcasts(ctx, store, q.ivs(), false)
 	require.NoError(t, err)
 	require.Equal(t, 6, q.len(), "the lookup must not touch the queue")
 
@@ -294,7 +295,7 @@ func TestPruneRebroadcastQueue(t *testing.T) {
 		"the lookup must record the parents retry orders by")
 
 	t.Run("nil store keeps every entry", func(t *testing.T) {
-		lookup, err := lookupRebroadcasts(ctx, nil, q.ivs())
+		lookup, err := lookupRebroadcasts(ctx, nil, q.ivs(), false)
 		require.NoError(t, err)
 		require.Zero(t, q.applyLookup(lookup))
 		require.Equal(t, 3, q.len())
@@ -468,7 +469,7 @@ func TestLookupRebroadcasts_ParentsReadFailureKeepsMinedCheck(t *testing.T) {
 		}
 	}).Return(nil)
 
-	results, err := lookupRebroadcasts(context.Background(), store, []wire.InvVect{mined, unmined})
+	results, err := lookupRebroadcasts(context.Background(), store, []wire.InvVect{mined, unmined}, false)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 
@@ -482,6 +483,52 @@ func TestLookupRebroadcasts_ParentsReadFailureKeepsMinedCheck(t *testing.T) {
 	parentsCall := store.Calls[1].Arguments.Get(1).([]*utxo.UnresolvedMetaData)
 	require.Len(t, parentsCall, 1)
 	require.Equal(t, unmined.Hash, parentsCall[0].Hash)
+}
+
+// At utxostore_laneMigration lanes a tx mined since the switch lists no block: it counts as mined
+// when the main chain's lane rows or floor took its own lane position. A position the index cannot
+// judge, or one only a fork block took, keeps the tx queued. Off and shadow read the list alone.
+func TestLookupRebroadcasts_ByLanes(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{})
+
+	positions := map[chainhash.Hash]uint64{}
+	invs := []wire.InvVect{testTxInv(1), testTxInv(2), testTxInv(3), testTxInv(4), testTxInv(5)}
+
+	for i, pos := range []uint64{lanetest.RowPos, lanetest.FloorPos, lanetest.UnminedPos, lanetest.ForkPos, lanetest.UnloadedPos} {
+		positions[invs[i].Hash] = pos
+	}
+
+	store := &utxo.MockUtxostore{}
+	store.On("BatchDecorate", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		for _, item := range args.Get(1).([]*utxo.UnresolvedMetaData) {
+			item.Data = &meta.Data{}
+
+			if slices.Contains(args.Get(2).([]fields.FieldName), fields.LanePosition) {
+				item.Data.LanePosition = positions[item.Hash]
+			}
+		}
+	}).Return(nil)
+
+	for _, tc := range []struct {
+		name    string
+		byLanes bool
+		want    []rebroadcastStatus
+	}{
+		{"lanes", true, []rebroadcastStatus{rebroadcastMined, rebroadcastMined, rebroadcastKeep, rebroadcastKeep, rebroadcastKeep}},
+		{"off and shadow", false, []rebroadcastStatus{rebroadcastKeep, rebroadcastKeep, rebroadcastKeep, rebroadcastKeep, rebroadcastKeep}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results, err := lookupRebroadcasts(context.Background(), store, invs, tc.byLanes)
+			require.NoError(t, err)
+
+			got := make([]rebroadcastStatus, len(results))
+			for i, r := range results {
+				got[i] = r.status
+			}
+
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // newBlockingLookupServer returns a server whose UTXO lookups block until

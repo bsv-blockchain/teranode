@@ -302,6 +302,10 @@ var notPlannedStatements = map[string]string{
 	"partitionSQL":           "DDL",
 	"txIdentIndexSQL":        "DDL",
 	"scanByDesignSQL":        "sets the planner switches and reads no table",
+	"widthsTableSQL":         "DDL",
+	"widthsPresentSQL":       "reads the catalog once at startup",
+	"readWidthsSQL":          "reads the one-row width record at startup",
+	"writeWidthsSQL":         "writes the one-row width record at startup",
 }
 
 func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
@@ -368,6 +372,8 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "lanePositionsSQL", sql: lanePositionsSQL},
 		{name: "laneWindowCarrySQL", sql: laneWindowCarrySQL},
 		{name: "laneWindowFirstSQL", sql: laneWindowFirstSQL},
+		{name: "laneWindowBlockIDsSQL", sql: laneWindowBlockIDsSQL},
+		{name: "laneWindowIdentParentSQL", sql: inline(laneWindowIdentParentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowIdentSQL", sql: inline(laneWindowIdentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowNextSQL", sql: laneWindowNextSQL},
 		{name: "lockUnminedIdentSQL", sql: inline(lockUnminedIdentSQL, lit{1, pinLeaf}), leaf: true},

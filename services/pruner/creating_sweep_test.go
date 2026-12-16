@@ -118,6 +118,8 @@ type fakeSweepStore struct {
 	parentReads    map[chainhash.Hash]*meta.Data
 	parentReadErrs map[chainhash.Hash]error
 	decorateErr    error
+	// largestDecorate is the most items one BatchDecorate call was given.
+	largestDecorate int
 }
 
 // scriptedSpend is one SpendAndCreate answer of fakeSweepStore.spendScript.
@@ -208,6 +210,8 @@ func (f *fakeSweepStore) BatchDecorate(ctx context.Context, items []*utxo.Unreso
 	if f.parentReads == nil && f.parentReadErrs == nil && f.decorateErr == nil {
 		return f.NullStore.BatchDecorate(ctx, items, requested...)
 	}
+
+	f.largestDecorate = max(f.largestDecorate, len(items))
 
 	if f.decorateErr != nil {
 		return f.decorateErr
@@ -2096,6 +2100,33 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			}
 		})
 	}
+
+	t.Run("more parents than one batch read takes", func(t *testing.T) {
+		parents := make([]chainhash.Hash, 2*creatingListReadBatch+5)
+		for i := range parents {
+			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
+		}
+
+		first, last := parents[0], parents[len(parents)-1]
+		store := &fakeSweepStore{NullStore: ns, parentReads: map[chainhash.Hash]*meta.Data{
+			first: {UnminedSince: 90, LanePosition: posA},
+			last:  {UnminedSince: 90, LanePosition: posC},
+		}}
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+		s := newSweepServer(t, store)
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+
+		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}}
+		require.True(t, s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second}))
+
+		require.LessOrEqual(t, store.largestDecorate, creatingListReadBatch, "the parents are read in bounded batches")
+
+		want := make([]uint64, len(parents))
+		want[0], want[len(want)-1] = posA, posC
+		require.Equal(t, [][]uint64{want}, ba.parents, "each parent keeps its place across the batches")
+	})
 }
 
 // flakyBlockAssembly fails the first failures Store calls, or all of them when failures is negative,
