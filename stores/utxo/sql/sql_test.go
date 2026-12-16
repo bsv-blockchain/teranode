@@ -4852,6 +4852,9 @@ func driverFaultRows() []driverFaultRow {
 		{name: "SetConflictLocks", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
 			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true)
 		}},
+		{name: "SetConflictLocks unlock", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
 		{name: "ReleaseConflictLocks", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
 			require.NoError(t, s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true))
 		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {

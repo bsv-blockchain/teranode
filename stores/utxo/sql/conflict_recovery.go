@@ -120,7 +120,8 @@ func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents
 						return errors.NewProcessingError("conflict operation %s cannot unlock parent %s: no transaction row", id.String(), h.String(), e)
 					}
 
-					return errors.NewStorageError("reading the lock of parent %s", h.String(), e)
+					// The exit wrap keeps a context error and makes a driver fault a storage error.
+					return e
 				}
 				if alreadyUnlocked {
 					continue
@@ -131,7 +132,7 @@ func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents
 			return errors.NewProcessingError("conflict operation %s does not own parent lock %s", id.String(), h.String(), err)
 		}
 		if err != nil {
-			return errors.NewStorageError("setting conflict operation %s lock on parent %s", id.String(), h.String(), err)
+			return err // the exit wrap keeps a context error and makes a driver fault a storage error
 		}
 		if !locked {
 			if err := s.setDAH(ctx, txn, rowID); err != nil {
