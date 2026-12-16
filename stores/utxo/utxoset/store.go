@@ -129,7 +129,7 @@ type Store struct {
 	indexMaintenance sync.Mutex
 
 	// statisticsPending is set when a due statistics refresh was skipped for an index rebuild, so
-	// the next stamped partition runs it.
+	// each later stamped partition tries it again until it runs. It is not kept across a restart.
 	statisticsPending atomic.Bool
 
 	// bodyRetention is how long the serialized transaction bytes are kept, in blocks.

@@ -1002,7 +1002,9 @@ func statisticsDue(wLo, wHi uint32) bool {
 // It is skipped while the pruner is rebuilding a UTXO index. Run alongside that rebuild it
 // deadlocks, and PostgreSQL kills the rebuild: five times in three hours on mainnet on
 // 2026-09-26. Waiting instead would hold the stamp worker for the rebuild's fifteen
-// minutes. A skipped refresh is left pending, and the next stamped partition runs it.
+// minutes. A skipped refresh stays pending in this process, and each later stamped partition
+// tries it again until it runs. A restart forgets it, and the next partition to reach a multiple
+// of 288 blocks refreshes anyway.
 func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 	if !s.indexMaintenance.TryLock() {
 		s.logger.Infof("[utxoset][stamp] statistics refresh after partition %d skipped: a UTXO index rebuild is running", window)
