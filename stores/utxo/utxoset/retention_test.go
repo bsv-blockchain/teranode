@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ func TestRetentionDerivation(t *testing.T) {
 		want     horizons
 		warnings int
 		refused  []string
+		warned   []string
 	}{
 		{name: "reference retention keeps today's numbers",
 			cfg: retentionConfig{retention: 288, maturity: 100}, widths: WidthsFor(288),
@@ -44,7 +46,7 @@ func TestRetentionDerivation(t *testing.T) {
 		{name: "the UTXO store retention adjustment is not applied, and a warning says so",
 			cfg: retentionConfig{retention: 288, maturity: 100, adjustment: 100}, widths: WidthsFor(288),
 			want:     horizons{retention: 288, bodyRetention: 288, journalRetention: 288, journalCap: 1440, stampDepth: 288, claimReach: 2016},
-			warnings: 1},
+			warnings: 1, warned: []string{"utxostore_blockHeightRetentionAdjustment=100 is not applied", "global_blockHeightRetention=288 alone"}},
 		{name: "retention 8 with the override scales everything down",
 			cfg: retentionConfig{retention: 8, maturity: 100, allowLow: true}, widths: fresh8,
 			want:     horizons{retention: 8, bodyRetention: 8, journalRetention: 8, journalCap: 40, stampDepth: 8, claimReach: 56},
@@ -95,6 +97,10 @@ func TestRetentionDerivation(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, c.want, h)
 			require.Len(t, warnings, c.warnings, "%q", warnings)
+
+			for _, w := range c.warned {
+				require.Contains(t, strings.Join(warnings, "\n"), w)
+			}
 			require.GreaterOrEqual(t, h.claimReach, h.journalCap+c.widths.SpendJournal+c.widths.TxMined,
 				"the create claim reaches past every undo copy at the largest journal retention allowed")
 		})

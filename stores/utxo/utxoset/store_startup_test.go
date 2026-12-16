@@ -2,7 +2,10 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -74,9 +77,41 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	require.False(t, written, "the refusal wrote nothing")
 
 	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 50
 
-	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	logs := &warnRecorder{}
+
+	s, err = New(ctx, logs, tSettings, u)
 	require.NoError(t, err)
 	require.Equal(t, WidthsFor(8), s.widths, "the first start records the widths of its retention")
+	require.True(t, logs.has("utxostore_blockHeightRetentionAdjustment=50 is not applied"), "%q", logs.warns)
 	require.NoError(t, s.Close(ctx))
+}
+
+// warnRecorder keeps the warnings a store logs.
+type warnRecorder struct {
+	ulogger.TestLogger
+
+	mu    sync.Mutex
+	warns []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.warns = append(w.warns, fmt.Sprintf(format, args...))
+}
+
+func (w *warnRecorder) has(s string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for _, m := range w.warns {
+		if strings.Contains(m, s) {
+			return true
+		}
+	}
+
+	return false
 }
