@@ -580,9 +580,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // body carry copies the body of every waiting transaction.
 //
 // So the identity rows retire by the lane rule, in the body carry's own read. Before a tx_body
-// partition drops, the carry reads the waiting identity rows created below the drop bound on the
-// marker's index (carryUnminedBodySQL). At lanes that read also takes each row's lane position, and
-// the lane index judges it (lanereader.PruneJudge.Retire). Take transaction T created at height
+// partition drops, the carry reads the waiting identity rows created below the drop bound
+// (carryUnminedBodySQL). At lanes that read is laneIdentsSQL: it walks each leaf's primary key in
+// txid order, with the marker and the height as filters, takes each row's lane position, and the
+// lane index judges it (lanereader.PruneJudge.Retire). Take transaction T created at height
 // 1,000 at lane 7 position 500, with the pruner at 1,400 and the index tip at 1,420. If block 1,300
 // took position 500, it is 120 deep and at or below the pruner's height, so T's identity row is
 // deleted. Had block 1,350 taken it, T would be 70 deep and its row would stay, its body carried as
@@ -622,8 +623,10 @@ SELECT i.txid, i.created_height, i.lane_position, i.flags
 var laneIdentsQuery = laneIdentsSQL
 
 // laneRetireSQL deletes the identity rows of leaf $1 that the lane rule retired, each restated as it
-// was judged: the txid ($2) at the position ($3), still waiting. A row that changed since the read
-// is not deleted and is carried as a survivor. Each key is a fenced probe of the identity primary
+// was judged: the txid ($2) at the position ($3), still waiting, and not locked ($4 is FlagLocked).
+// A row that changed since the read is not deleted and is carried as a survivor. A locked row stays
+// because only its identity row lets the later release find and unlock its outputs; the outer
+// conditions are the ones PostgreSQL checks again on a row whose lock the delete waited for. Each key is a fenced probe of the identity primary
 // key, the shape every by-txid read here has, and the delete names the rows found by key.
 const laneRetireSQL = `
 DELETE FROM tx_ident i
@@ -641,6 +644,7 @@ DELETE FROM tx_ident i
             OFFSET 0
           ) AS x))
    AND i.off_chain_since IS NOT NULL
+   AND (i.flags & $4::smallint) = 0
 RETURNING i.txid`
 
 // laneRetireQuery is the statement the delete runs, laneRetireSQL; a test swaps it to make the
@@ -923,7 +927,7 @@ func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos 
 			return err
 		}
 
-		q, err := dbTx.Query(ctx, laneRetireQuery, leaf, txids, pos)
+		q, err := dbTx.Query(ctx, laneRetireQuery, leaf, txids, pos, FlagLocked)
 		if err != nil {
 			return err
 		}

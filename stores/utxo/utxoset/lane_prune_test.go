@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -851,6 +852,20 @@ func (f retireFixture) all() []*bt.Tx {
 	return []*bt.Tx{f.parent, f.settled, f.shallow, f.forkOnly, f.unmined, f.noPos, f.coinbase}
 }
 
+// newLanesRetireStore is a store at lanes with the retirement fixture and lane index, at height 1,728.
+func newLanesRetireStore(t *testing.T) (*Store, context.Context, retireFixture) {
+	t.Helper()
+
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	f := newRetireFixture(t, s, ctx)
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	return s, ctx, f
+}
+
 // moveToLanes moves an open store to utxostore_laneMigration lanes, which New still refuses.
 func moveToLanes(s *Store) {
 	ts := *s.settings
@@ -1015,12 +1030,7 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 // stops the pass before any drop while the fault lasts; the rerun carries every survivor. One-row
 // pages also cover a leaf read across several pages.
 func TestLanesRetirementKilledBeforeTheCarryIsRerunSafely(t *testing.T) {
-	s, ctx := newUncheckpointedLaneCopyStore(t)
-	installRetireLaneIndex(t)
-
-	f := newRetireFixture(t, s, ctx)
-	moveToLanes(s)
-	require.NoError(t, s.SetBlockHeight(1_728))
+	s, ctx, f := newLanesRetireStore(t)
 
 	batch, carry := laneRetireBatch, laneCarryQuery
 	t.Cleanup(func() { laneRetireBatch, laneCarryQuery = batch, carry })
@@ -1107,12 +1117,7 @@ func TestLanesRetirementReadsEveryLeafInPages(t *testing.T) {
 // TestLanesRetirementDeleteFailureCarriesTheRows: a retirement delete that fails keeps its rows and
 // carries their bodies, so the pass goes on and the next one judges them again.
 func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
-	s, ctx := newUncheckpointedLaneCopyStore(t)
-	installRetireLaneIndex(t)
-
-	f := newRetireFixture(t, s, ctx)
-	moveToLanes(s)
-	require.NoError(t, s.SetBlockHeight(1_728))
+	s, ctx, f := newLanesRetireStore(t)
 
 	retire := laneRetireQuery
 	t.Cleanup(func() { laneRetireQuery = retire })
@@ -1153,6 +1158,57 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	// A row another writer holds past the lock timeout stays for this pass and retires on the next.
 	lockWait := laneRetireLockTimeout
 	t.Cleanup(func() { laneRetireLockTimeout = lockWait })
+
+	// A locked row stays, so the release can still find its outputs: one locked before the read, and
+	// one whose lock commits while the delete waits for it.
+	settledPos := []int64{lane.ToSigned(retireSettledPos)}
+	setLocked := func(t *testing.T, q interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	}, on bool) {
+		t.Helper()
+
+		op := "flags | $3::smallint"
+		if !on {
+			op = "flags & ~$3::smallint"
+		}
+
+		_, err := q.Exec(ctx, "UPDATE tx_ident SET flags = "+op+" WHERE leaf = $1 AND txid = $2", LeafFor(hashBytes(f.settled)), hashBytes(f.settled), FlagLocked)
+		require.NoError(t, err)
+	}
+
+	setLocked(t, s.pool, true)
+
+	gone, err = s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
+	require.NoError(t, err)
+	require.Empty(t, gone, "locked before the read")
+
+	setLocked(t, s.pool, false)
+
+	laneRetireLockTimeout = 10 * time.Second
+
+	locker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
+	setLocked(t, locker, true)
+
+	waited := make(chan map[string]struct{}, 1)
+
+	go func() {
+		g, err := s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
+		if err != nil {
+			g = map[string]struct{}{"error: " + err.Error(): {}}
+		}
+
+		waited <- g
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	require.NoError(t, locker.Commit(ctx))
+	require.Empty(t, <-waited, "locked while the delete waited")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled))
+
+	setLocked(t, s.pool, false)
 
 	laneRetireLockTimeout = 50 * time.Millisecond
 
