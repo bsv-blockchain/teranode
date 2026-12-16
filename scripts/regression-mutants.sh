@@ -15,11 +15,13 @@
 #                   logs and other output are not searched
 #
 # Only patches with a Mutant-Package line are run, so the reorg mutants, which
-# scripts/reorg-mutants.sh runs, are left alone. For each distinct test the script
-# first runs it on the clean tree, which must pass. Then for each mutant it writes the
+# scripts/reorg-mutants.sh runs, are left alone. Every test runs in a snapshot of the HEAD
+# commit written to a temporary directory, so the proof is of the committed code and tests, and
+# an edit or commit in the checkout while it runs changes nothing. For each distinct test the
+# script first runs it on the clean snapshot, which must pass. Then for each mutant it writes the
 # files the patch touches, patched, to a temporary directory and builds with go's -overlay
-# flag, which compiles those copies in place of the originals. The checkout itself is never
-# changed, so runs need no lock and leave nothing to put back. It checks the package still
+# flag, which compiles those copies in place of the originals. Neither the checkout nor the
+# snapshot is changed, so runs need no lock and leave nothing to put back. It checks the package still
 # compiles, runs the named test and expects it to fail by assertion, and by the
 # Mutant-Expect assertion when there is one. Each kill prints the failing tests and
 # assertion messages, so a reader can see what caught it. A mutant the test does not kill
@@ -27,9 +29,6 @@
 # out or panics, is reported as stale: regenerate it against the current code. A kill whose
 # failure does not match Mutant-Expect is reported as stale too. A patch must only change
 # existing Go files, since -overlay replaces compiled files, not files a test reads.
-#
-# The proof is against the committed tests, so the script refuses a checkout with any staged,
-# unstaged or untracked change other than an untracked mutant patch.
 #
 # Exit status: 0 when every mutant is killed, 1 otherwise.
 #
@@ -83,17 +82,15 @@ if [[ ${#patches[@]} -eq 0 ]]; then
 	exit 1
 fi
 
-# The clean run and every kill must be against the committed code and tests: an edited test
-# could pass clean and fail only with a mutant in place.
-dirty=$(git status --porcelain --untracked-files=all | grep -Ev '^\?\? .*/testdata/mutants/[^/]*\.patch$' || true)
-if [[ -n $dirty ]]; then
-	printf '%s\n' "$dirty" | head -20 >&2
-	echo "the checkout has uncommitted changes besides untracked mutant patches; commit or stash them first" >&2
-	exit 1
-fi
-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# The snapshot is written through a throwaway index, so the checkout's own index is untouched and
+# every file of the commit is there (git archive would drop the export-ignore paths tests import).
+snap="$work/snapshot"
+GIT_INDEX_FILE="$work/index" git read-tree HEAD
+GIT_INDEX_FILE="$work/index" git checkout-index -a --prefix="$snap/"
+echo "snapshot  $(git rev-parse --short HEAD)"
 
 # Every later step reads a copy of each patch taken here, so an edit to a patch file during the
 # run cannot change which test its mutant is checked by after that test's clean run.
@@ -119,7 +116,7 @@ done
 # The fifth argument, when set, is an -overlay file.
 run_tests() {
 	local pkg=$1 run=$2 tags=$3 timeout=$4 overlay=${5:-} status=0
-	out=$(go test ${overlay:+-overlay "$overlay"} -count=1 -timeout "$timeout" -tags "$tags" -run "$run" "$pkg" 2>&1) || status=$?
+	out=$(cd "$snap" && go test ${overlay:+-overlay "$overlay"} -count=1 -timeout "$timeout" -tags "$tags" -run "$run" "$pkg" 2>&1) || status=$?
 	[[ $status -eq 0 ]] && return 0
 
 	if grep -q -- '--- FAIL' <<<"$out" && ! grep -Eq 'panic: |\[recovered\]|^goroutine [0-9]+ |test timed out after' <<<"$out"; then
@@ -131,19 +128,19 @@ run_tests() {
 }
 
 compiles() {
-	go test -overlay "$3" -count=1 -tags "$2" -run '^$' "$1" >/dev/null 2>&1
+	(cd "$snap" && go test -overlay "$3" -count=1 -tags "$2" -run '^$' "$1") >/dev/null 2>&1
 }
 
 # overlay writes the files a patch touches, patched, under its own directory and an -overlay
-# file mapping each original to its patched copy, and prints that file's path. It fails when
-# the patch creates, deletes or renames a file, or does not apply to the committed files.
+# file mapping each snapshot file to its patched copy, and prints that file's path. It fails
+# when the patch creates, deletes or renames a file, or does not apply to the committed files.
 overlay() {
 	local patch=$1 dir=$2 f first=1
 	[[ -z $(git apply --summary "$patch") ]] || return 1
 	mkdir -p "$dir/tree"
 	while IFS= read -r f; do
 		mkdir -p "$dir/tree/$(dirname "$f")"
-		cp "$repo_root/$f" "$dir/tree/$f"
+		cp "$snap/$f" "$dir/tree/$f"
 	done < <(git apply --numstat "$patch" | cut -f3)
 	(cd "$dir/tree" && GIT_CEILING_DIRECTORIES="$dir" git apply "$patch") 2>/dev/null || return 1
 
@@ -152,7 +149,7 @@ overlay() {
 		while IFS= read -r f; do
 			[[ $first -eq 1 ]] || printf ','
 			first=0
-			printf '"%s": "%s"' "$repo_root/$f" "$dir/tree/$f"
+			printf '"%s": "%s"' "$snap/$f" "$dir/tree/$f"
 		done < <(git apply --numstat "$patch" | cut -f3)
 		printf '}}\n'
 	} >"$dir/overlay.json"

@@ -1,6 +1,8 @@
 package deletesafety
 
 import (
+	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -95,4 +97,84 @@ func TestStandInPass(t *testing.T) {
 			}
 		})
 	}
+}
+
+// RequireSafe is the assertion every TestNoDeleteBeforeLastReader relies on, so it must fail on
+// each half of the rule: a needed file gone, and a file left on disk with no deletion row.
+func TestRequireSafe(t *testing.T) {
+	const dah = uint32(10)
+
+	for _, tt := range []struct {
+		name    string
+		arrange func(t *testing.T, h *Harness, key []byte)
+		want    string
+	}{
+		{
+			name: "a needed file with its row",
+			arrange: func(t *testing.T, h *Harness, key []byte) {
+				require.NoError(t, h.Store.Set(t.Context(), key, fileformat.FileTypeSubtree, []byte("subtree"), options.WithDeleteAt(dah)))
+				h.Need(key, fileformat.FileTypeSubtree)
+			},
+		},
+		{
+			name: "a needed file removed",
+			arrange: func(t *testing.T, h *Harness, key []byte) {
+				require.NoError(t, h.Store.Set(t.Context(), key, fileformat.FileTypeSubtree, []byte("subtree"), options.WithDeleteAt(dah)))
+				h.Need(key, fileformat.FileTypeSubtree)
+				require.NoError(t, h.Inner.Del(t.Context(), key, fileformat.FileTypeSubtree))
+			},
+			want: "pruner removed",
+		},
+		{
+			name: "a file on disk with no deletion row",
+			arrange: func(t *testing.T, h *Harness, key []byte) {
+				require.NoError(t, h.Inner.Set(t.Context(), key, fileformat.FileTypeSubtree, []byte("subtree")))
+			},
+			want: "files on disk with no deletion row",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := New(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t))
+			key := chainhash.HashH([]byte(tt.name))
+			tt.arrange(t, h, key[:])
+
+			rec := &failRecorder{TB: t}
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+				h.RequireSafe(rec)
+			}()
+			<-done
+
+			if tt.want == "" {
+				require.False(t, rec.failed, "RequireSafe failed a safe store: %v", rec.msgs)
+
+				return
+			}
+
+			require.True(t, rec.failed, "RequireSafe passed a store that breaks the rule")
+			require.Contains(t, fmt.Sprint(rec.msgs), tt.want)
+		})
+	}
+}
+
+// failRecorder stands in for a test so RequireSafe's failures can be read back. FailNow ends
+// the goroutine RequireSafe runs in, as testing.T's does.
+type failRecorder struct {
+	testing.TB
+	failed bool
+	msgs   []string
+}
+
+func (r *failRecorder) Helper() {}
+
+func (r *failRecorder) Errorf(format string, args ...any) {
+	r.failed = true
+	r.msgs = append(r.msgs, fmt.Sprintf(format, args...))
+}
+
+func (r *failRecorder) FailNow() {
+	r.failed = true
+	runtime.Goexit()
 }

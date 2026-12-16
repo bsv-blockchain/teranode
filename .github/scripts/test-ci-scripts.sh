@@ -290,25 +290,6 @@ expect_case "a phrase in a failed assertion's Error" 0 'Should be true'
 expect_case "a phrase only in a log line of the failing test" 1 'the retry failed'
 expect_case "a phrase in a multi-line log laid out like an assertion" 1 'the store gave up'
 
-# It also refuses a checkout with uncommitted changes, which the clean run would test in place
-# of the committed check, but not one whose only change is an untracked mutant patch.
-runner_case() { # <case> <want: refused|accepted> <setup command>
-  local r="$tmp/runnerrepo" got
-  rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
-  cp "$root/scripts/regression-mutants.sh" scripts/
-  printf 'package pkg\n' >pkg/pkg.go
-  git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
-  printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestNone$\n' >pkg/testdata/mutants/m.patch
-  eval "$3"
-  bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
-  if grep -q 'uncommitted changes' "$tmp/out"; then got=refused; else got=accepted; fi
-  report "regression-mutants: $1" "$2" "$got"
-  cd "$root"
-}
-runner_case "a checkout whose only change is an untracked mutant patch" accepted ':'
-runner_case "an edited tracked file" refused 'printf "// edited\n" >>pkg/pkg.go'
-runner_case "a staged edit" refused 'printf "// edited\n" >>pkg/pkg.go && git add pkg/pkg.go'
-runner_case "an untracked test file" refused 'printf "package pkg\n" >pkg/extra_test.go'
 mkdir -p "$tmp/gobin"
 stub_go() { printf '#!/bin/sh\n%s\nexit 0\n' "$1" >"$tmp/gobin/go" && chmod +x "$tmp/gobin/go"; }
 
@@ -323,7 +304,7 @@ git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
 printf '// mutant\n' >>pkg/pkg.go
 { printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestA$\n'; git diff; } >pkg/testdata/mutants/m.patch
 git checkout -q pkg/pkg.go
-stub_go 'printf "%s\n" "$*" >>"'"$tmp"'/go-args"; sed -i.bak "s/TestA/TestB/" pkg/testdata/mutants/m.patch; rm -f pkg/testdata/mutants/m.patch.bak'
+stub_go 'printf "%s\n" "$*" >>"'"$tmp"'/go-args"; sed -i.bak "s/TestA/TestB/" "'"$r"'/pkg/testdata/mutants/m.patch"; rm -f "'"$r"'/pkg/testdata/mutants/m.patch.bak"'
 rm -f "$tmp/go-args"
 PATH="$tmp/gobin:$PATH" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
 got=0
@@ -332,9 +313,9 @@ grep -q 'SURVIVED' "$tmp/out" || got="$got, but the mutant was not run: $(tail -
 report "regression-mutants: a patch edited during the run keeps the test of its clean run" 0 "$got"
 cd "$root"
 
-# With a real go, a mutant is compiled through -overlay: the test must see the patched code,
-# and the checkout must be left exactly as committed.
-overlay_case() { # <case> <want: killed|survived|stale> <new body of F>
+# With a real go, a mutant is compiled through -overlay in a snapshot of HEAD: the test must see
+# the patched code, and the checkout must be left exactly as it was.
+overlay_case() { # <case> <want: killed|survived|stale> <new body of F> [command run before the runner]
   local r="$tmp/overlayrepo" got
   rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
   cp "$root/scripts/regression-mutants.sh" scripts/
@@ -345,14 +326,20 @@ overlay_case() { # <case> <want: killed|survived|stale> <new body of F>
   printf 'package pkg\n\nfunc F() int { %s }\n' "$3" >pkg/pkg.go
   { printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestF$\nMutant-Tags: none\n'; git diff; } >pkg/testdata/mutants/m.patch
   git checkout -q pkg/pkg.go
+  eval "${4:-:}"
+  local before
+  before=$(git status --porcelain --untracked-files=no)
   bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
   got=$(awk '/^(killed|SURVIVED|STALE) /{print tolower($1); exit}' "$tmp/out")
-  [ -z "$(git status --porcelain --untracked-files=no)" ] || got="$got, but the checkout changed"
+  [ "$(git status --porcelain --untracked-files=no)" = "$before" ] || got="$got, but the checkout changed"
   report "regression-mutants: $1" "$2" "${got:-none ($(tail -2 "$tmp/out" | tr '\n' ' '))}"
   cd "$root"
 }
 overlay_case "a mutant its test catches, built through -overlay" killed 'return 2'
 overlay_case "a mutant its test misses" survived 'return 0 + 1'
 overlay_case "a mutant that does not compile" stale 'return "x"'
+# The proof is of HEAD: an uncommitted test that fails on everything is not what the runner tests.
+overlay_case "an uncommitted edit to the test is not tested" survived 'return 0 + 1' \
+  'printf "package pkg\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) { t.Fatal(\"edited\") }\n" >pkg/pkg_test.go'
 
 exit "$fails"
