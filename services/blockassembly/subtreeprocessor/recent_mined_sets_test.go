@@ -361,6 +361,8 @@ func TestNewSubtreeProcessor_WarnsMinedSetRetentionOff(t *testing.T) {
 // arrives before the block instead, the drain leaves it queued, and the kept set must still drop
 // it when the window has passed and the dequeue loop places it.
 func TestMoveForwardBlock_LateHandOffOfMinedTxStaysOut(t *testing.T) {
+	t.Parallel()
+
 	cases := map[string]struct {
 		window, retention time.Duration
 		reEnters          bool

@@ -14,6 +14,8 @@ import (
 // divergence says the difference is intended.
 
 func TestReorgDifferential_SlowPathMatchesItself(t *testing.T) {
+	t.Parallel()
+
 	for _, disk := range []bool{false, true} {
 		cfg := smallScenarioConfig()
 		cfg.diskTxMap = disk
@@ -24,6 +26,8 @@ func TestReorgDifferential_SlowPathMatchesItself(t *testing.T) {
 
 // Two paths that fail the same way agree, but not on a scenario meant to succeed.
 func TestReorgDifferential_ErrorMustMatchTheScenarioIntent(t *testing.T) {
+	t.Parallel()
+
 	failing := func(testing.TB, *reorgScenario) error { return errors.NewProcessingError("boom") }
 
 	require.NotEmpty(t, runReorgDifferential(t, smallScenarioConfig(), failing, failing), "a matching error on a scenario meant to succeed")
@@ -36,6 +40,8 @@ func TestReorgDifferential_ErrorMustMatchTheScenarioIntent(t *testing.T) {
 }
 
 func TestReorgDifferential_ReportsEachDifference(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.NoError(t, sc.run(t))
 
@@ -69,6 +75,8 @@ func TestReorgDifferential_ReportsEachDifference(t *testing.T) {
 }
 
 func TestReorgDifferential_NamedDivergenceIsApplied(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.NoError(t, sc.run(t))
 

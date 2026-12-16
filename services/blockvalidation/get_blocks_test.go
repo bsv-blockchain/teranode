@@ -5702,8 +5702,9 @@ func TestBoundSubtreeConcurrencyByBudget_CounterBranches(t *testing.T) {
 // initPrometheusMetrics is not enough: it is a package-level sync.Once and any earlier test in
 // the binary may already have fired it, which would make the arrangement silently vacuous.
 //
-// Safe because this package adds no t.Parallel() anywhere, so Go runs its tests one at a time,
-// and these three globals are read from exactly two functions — acquireCatchupPrefetch and
+// Safe because its only caller, TestCatchupPrefetchMetrics_NilCollectorsDoNotPanic, does not
+// call t.Parallel(): Go holds every parallel test until the serial ones and their cleanups have
+// finished, so none runs during the swap. These three globals are read from exactly two functions — acquireCatchupPrefetch and
 // boundSubtreeConcurrencyByBudget — which the caller below drives synchronously on the test
 // goroutine. The only way a concurrent read could reach them during the swap is a catch-up
 // goroutine leaked by an earlier test, which is a defect in that test rather than a hazard
@@ -6765,6 +6766,8 @@ func (s *subtreeListSetFailingStore) Set(ctx context.Context, key []byte, fileTy
 // to validation first, and nothing past it is handed out. Any other worker error still ends
 // delivery at once, past the gone block too.
 func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
+	t.Parallel()
+
 	goneErr := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
 	goneErr.SetData(blockDataGoneKey, &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), height: 3, peers: 2})
 	localErr := errors.NewStorageError("subtree store unavailable")

@@ -123,6 +123,8 @@ func TestDequeueDuringBlockMovement_RejectsChildOfConflictingParent(t *testing.T
 // SubtreeProcessor clock has advanced past the enqueue clock; the
 // batch passes the cutoff and drains.
 func TestDequeueDuringBlockMovement_DrainCutoffAtClockNow(t *testing.T) {
+	t.Parallel()
+
 	t.Run("same_millisecond_batch_drains", func(t *testing.T) {
 		stp := newTestProcessorNoStart(t)
 		require.Zero(t, stp.settings.BlockAssembly.DoubleSpendWindow,

@@ -2091,9 +2091,8 @@ func TestMarkSkippedForkTxs_FailuresKeepItPending(t *testing.T) {
 	}
 
 	t.Run("deferred lane mark cannot be recorded", func(t *testing.T) {
-		items, _, _, y := skippedForkSetup(t, true, true)
+		items, _, _, y := skippedForkSetup(t, true, true, withLaneMigration(settings.LaneMigrationLanes))
 		ba := items.blockAssembler
-		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 		t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
@@ -3069,12 +3068,12 @@ func (s *stampingStore) BatchDecorate(ctx context.Context, items []*utxo.Unresol
 // looked. Following the best header is a reorg from A2 to C3 over a moved-back block, A2, whose
 // transactions do not include Y, so the reorg's mark leaves Y marked mined. F2 is returned with
 // the block assembler's client, which does not serve the best-tip order.
-func heldTxReorgSetup(t *testing.T) (*baTestItems, *noBestTipOrderClient, *model.BlockHeader, *model.BlockHeader, *bt.Tx) {
+func heldTxReorgSetup(t *testing.T, opts ...func(*settings.Settings)) (*baTestItems, *noBestTipOrderClient, *model.BlockHeader, *model.BlockHeader, *bt.Tx) {
 	t.Helper()
 	initPrometheusMetrics()
 	ctx := t.Context()
 
-	items := setupBlockAssemblyTest(t, withCoinbaseMaturity(testCoinbaseMaturity))
+	items := setupBlockAssemblyTest(t, append([]func(*settings.Settings){withCoinbaseMaturity(testCoinbaseMaturity)}, opts...)...)
 	ba := items.blockAssembler
 	ba.subtreeProcessor.Stop(context.Background())
 	stp, err := subtreeprocessor.NewSubtreeProcessor(ctx, ulogger.TestLogger{}, ba.settings, items.blobStore, items.blockchainClient, items.utxoStore, items.newSubtreeChan)
@@ -3277,10 +3276,9 @@ func TestMarkSkippedForkTxs_HeldRepairOfAGoneForkBlock(t *testing.T) {
 	// At lanes Z, held and stamped, cannot be judged, and its recheck record cannot be written. Y is
 	// still repaired, and Z stays on the recheck for the next tip write.
 	t.Run("at lanes the recheck record of an undecided held tx is refused", func(t *testing.T) {
-		items, client, f2, c3, y := heldTxReorgSetup(t)
+		items, client, f2, c3, y := heldTxReorgSetup(t, withLaneMigration(settings.LaneMigrationLanes))
 		ba := items.blockAssembler
 		ctx := t.Context()
-		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 		z := replayPoolTx(y.TxIDChainHash(), 70)
 		_, err := items.utxoStore.(*utxosql.Store).Create(ctx, z, 1)
