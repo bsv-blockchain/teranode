@@ -3,7 +3,9 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
@@ -239,4 +241,79 @@ func TestADeepForkBlockInADroppedPartitionSettles(t *testing.T) {
 	main := utxo.MinedBlockInfo{BlockID: 10, BlockHeight: 100, OnLongestChain: true}
 	_, err = s.SetMinedMulti(ctx, hashes(tx), main)
 	require.Error(t, err, "a block on the longest chain in a dropped partition is still refused")
+}
+
+// BenchmarkPreDropCheck times the last check before a tx_mined partition drops, which reads every
+// identity row, against identity tables of 1M and 5M rows, at retention 8 (partitions 8 blocks
+// wide) and 288 (288 wide), each partition holding 2,000 transactions a block.
+//
+//	go test -run '^$' -bench BenchmarkPreDropCheck -benchtime 1x -timeout 60m ./stores/utxo/utxoset/
+func BenchmarkPreDropCheck(b *testing.B) {
+	for _, idents := range []int{1_000_000, 5_000_000} {
+		for _, retention := range []uint32{8, 288} {
+			b.Run(fmt.Sprintf("idents_%d/retention_%d", idents, retention), func(b *testing.B) {
+				benchPreDropCheck(b, idents, retention)
+			})
+		}
+	}
+}
+
+func benchPreDropCheck(b *testing.B, idents int, retention uint32) {
+	const (
+		perBlock = 2_000
+		height   = 100_000
+	)
+
+	s, ctx := carryBenchStore(b, retention)
+	width := s.widths.TxMined
+	window := height / width
+	name := fmt.Sprintf("tx_mined_w%d", window)
+
+	require.NoError(b, s.ensureTxMinedPartition(ctx, height))
+
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height, flags)
+SELECT decode(md5('c' || i) || md5('d' || i), 'hex'), $1 + (i % $3), 7, 0, $1, 0
+  FROM generate_series(1, $2::int) i`, int32(window*width), perBlock*int(width), int32(width)) //nolint:gosec // test heights
+	require.NoError(b, err)
+
+	_, err = s.pool.Exec(ctx, "VACUUM ANALYZE "+name)
+	require.NoError(b, err)
+
+	seedMinedIdents(b, s, ctx, idents)
+
+	b.ResetTimer()
+
+	took := carryBenchMedian(b, 3, func() {
+		refused, err := s.preDropCheck(ctx, name)
+		require.NoError(b, err)
+		require.False(b, refused)
+	})
+
+	b.StopTimer()
+
+	dbTx, err := scanByDesign(ctx, s.pool)
+	require.NoError(b, err)
+
+	rows, err := dbTx.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+fmt.Sprintf(preDropCheckSQL, name))
+	require.NoError(b, err)
+
+	var plan []string
+
+	for rows.Next() {
+		var line string
+		require.NoError(b, rows.Scan(&line))
+		plan = append(plan, line)
+	}
+
+	rows.Close()
+	rollbackScanTx(dbTx)
+	b.Logf("plan:\n%s", strings.Join(plan, "\n"))
+
+	amortised := took / time.Duration(width)
+
+	b.ReportMetric(took.Seconds(), "check_s")
+	b.ReportMetric(float64(amortised.Microseconds())/1000, "per_block_ms")
+	b.Logf("%d identity rows, partition %d blocks wide (%d rows): check %s, per block %s",
+		idents, width, perBlock*int(width), took, amortised)
 }

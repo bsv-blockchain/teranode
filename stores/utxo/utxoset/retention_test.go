@@ -272,9 +272,30 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 		second <- result{w, err}
 	}()
 
+	// A whole store open that loses the same race: it reads no record yet, so it derives from the
+	// reference widths an existing schema implies, then must derive again from the recorded ones.
+	maturity := uint32(s.settings.ChainCfgParams.CoinbaseMaturity)
+	cfg := retentionConfig{
+		retention:      s.settings.GlobalBlockHeightRetention,
+		journalSetting: s.settings.UtxoStore.SpendJournalRetentionBlocks,
+		maturity:       maturity,
+		allowLow:       s.settings.UtxoStore.AllowRetentionBelowReorgDepth,
+	}
+	want, _, err := deriveHorizons(cfg, WidthsFor(8))
+	require.NoError(t, err)
+	stale, _, err := deriveHorizons(cfg, ReferenceWidths)
+	require.NoError(t, err)
+	require.NotEqual(t, want.claimReach, stale.claimReach, "the two widths must derive different horizons")
+
+	opened := make(chan error, 1)
+
+	go func() { opened <- s.openRetention(ctx, maturity) }()
+
 	select {
 	case r := <-second:
 		t.Fatalf("the second opener finished while the first held the record's lock: %v, %v", r.w, r.err)
+	case err := <-opened:
+		t.Fatalf("the store opened while the first held the record's lock: %v", err)
 	case <-time.After(500 * time.Millisecond):
 	}
 
@@ -284,4 +305,9 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 	require.NoError(t, r.err)
 	require.Equal(t, WidthsFor(8), r.w, "the second opener reads back the first opener's widths")
 	require.Equal(t, WidthsFor(8), recordedWidths(t, s, ctx))
+
+	require.NoError(t, <-opened)
+	require.Equal(t, WidthsFor(8), s.widths)
+	require.Equal(t, want.claimReach, s.claimReach, "the store derives its horizons from the recorded widths")
+	require.Equal(t, want.stampDepth, s.stampDepth)
 }
