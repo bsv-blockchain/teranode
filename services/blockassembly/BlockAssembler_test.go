@@ -860,6 +860,14 @@ func setupBlockAssemblyTest(t *testing.T, opts ...func(*settings.Settings)) *baT
 	return &items
 }
 
+// withLaneMigration sets utxostore_laneMigration for setupBlockAssemblyTest. It has to be applied
+// before the subtree processor starts: its goroutine reads the setting, and a later write races it.
+func withLaneMigration(step settings.LaneMigration) func(*settings.Settings) {
+	return func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = step
+	}
+}
+
 func TestBlockAssembly_ShouldNotAllowMoreThanOneCoinbaseTx(t *testing.T) {
 	t.Run("addTx", func(t *testing.T) {
 		initPrometheusMetrics()

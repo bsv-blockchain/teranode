@@ -1048,6 +1048,8 @@ func TestPrepareForkBlock_ABoundHintRetiresTheEntriesItReplaces(t *testing.T) {
 // A bind that goes stale while it reads the store ends there, and its result is dropped: another
 // competitor replaced the slot, or a block on the tip let the slot go.
 func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name      string
 		competing bool // another competitor replaces the slot; else a block on the tip lets it go
@@ -1128,6 +1130,8 @@ func TestPrepareForkBlock_ABindFromAnOlderSlotGenerationIsDropped(t *testing.T) 
 // A reorg waits for every let-go build to end, so each step a build can block in ends with its
 // context: a cancel while any of the build's store reads is held ends the build there.
 func TestPrepareForkBlock_ACancelledBuildEndsAtEveryRead(t *testing.T) {
+	t.Parallel()
+
 	f := newForkFixture(t)
 	start := f.gated.reads.Load()
 	f.stp.PrepareBlock(f.block)
