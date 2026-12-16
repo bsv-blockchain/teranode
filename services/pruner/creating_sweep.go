@@ -797,8 +797,8 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 			return false
 		}
 
-		// Read at each announce, never kept with a queued entry, so a parent mined since an earlier
-		// pass is not handed over as unmined.
+		// Read once per pass, before its in-pass retries, and never kept with a queued entry, so a
+		// later pass reads the parents again.
 		unminedParents, readErr := s.unminedParentLanePositions(ctx, e.inpoints)
 		if readErr != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
@@ -858,8 +858,11 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 		reads[i] = &utxo.UnresolvedMetaData{Hash: parent, Idx: i, Fields: []fields.FieldName{fields.UnminedSince, fields.LanePosition}}
 	}
 
-	if err := s.utxoStore.BatchDecorate(ctx, reads, fields.UnminedSince, fields.LanePosition); err != nil {
-		return nil, err
+	// A transaction can have more distinct parents than Aerospike takes in one batch.
+	for chunk := range slices.Chunk(reads, creatingListReadBatch) {
+		if err := s.utxoStore.BatchDecorate(ctx, chunk, fields.UnminedSince, fields.LanePosition); err != nil {
+			return nil, err
+		}
 	}
 
 	var positions []uint64
