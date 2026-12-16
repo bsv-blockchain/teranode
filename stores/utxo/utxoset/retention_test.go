@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -268,10 +269,15 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 		err error
 	}
 
+	// Each opener connects under its own application name, so the wait below can tell them apart.
+	base := s.pool
+	recordPool := namedTestPool(t, ctx, base, "width-race-record")
+	openPool := namedTestPool(t, ctx, base, "width-race-open")
+
 	second := make(chan result, 1)
 
 	go func() {
-		w, err := recordWidths(ctx, s.pool, WidthsFor(16))
+		w, err := recordWidths(ctx, recordPool, WidthsFor(16))
 		second <- result{w, err}
 	}()
 
@@ -292,17 +298,20 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 
 	opened := make(chan error, 1)
 
+	s.pool = openPool
+
 	go func() { opened <- s.openRetention(ctx, maturity) }()
 
 	// Both wait on the record's lock before the first commits, so the store open read no record.
 	require.Eventually(t, func() bool {
 		var waiting int
-		require.NoError(t, s.pool.QueryRow(ctx, `
-SELECT count(*) FROM pg_locks
- WHERE locktype = 'advisory' AND NOT granted
-   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-   AND classid::bigint = ($1::bigint >> 32) AND objid::bigint = ($1::bigint & 4294967295) AND objsubid = 1
-   AND $2 = ANY (pg_blocking_pids(pid))`, widthsLockKey, firstPID).Scan(&waiting))
+		require.NoError(t, base.QueryRow(ctx, `
+SELECT count(DISTINCT a.application_name)
+  FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+ WHERE l.locktype = 'advisory' AND NOT l.granted
+   AND l.classid::bigint = ($1::bigint >> 32) AND l.objid::bigint = ($1::bigint & 4294967295) AND l.objsubid = 1
+   AND $2 = ANY (pg_blocking_pids(l.pid))
+   AND a.application_name IN ('width-race-record', 'width-race-open')`, widthsLockKey, firstPID).Scan(&waiting))
 
 		return waiting == 2
 	}, 10*time.Second, 20*time.Millisecond, "both openers wait on the first's lock")
@@ -323,7 +332,24 @@ SELECT count(*) FROM pg_locks
 	require.Equal(t, WidthsFor(8), recordedWidths(t, s, ctx))
 
 	require.NoError(t, <-opened)
+	s.pool = base
 	require.Equal(t, WidthsFor(8), s.widths)
 	require.Equal(t, want.claimReach, s.claimReach, "the store derives its horizons from the recorded widths")
 	require.Equal(t, want.stampDepth, s.stampDepth)
+}
+
+// namedTestPool opens a second pool on the store's database whose connections carry the given
+// application name, so pg_stat_activity tells a test's sessions apart.
+func namedTestPool(t *testing.T, ctx context.Context, base *pgxpool.Pool, name string) *pgxpool.Pool {
+	t.Helper()
+
+	cfg := base.Config().Copy()
+	cfg.ConnConfig.RuntimeParams["application_name"] = name
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+
+	t.Cleanup(pool.Close)
+
+	return pool
 }
