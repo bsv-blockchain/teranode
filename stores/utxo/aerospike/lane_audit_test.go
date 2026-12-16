@@ -290,6 +290,15 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	}
 	require.NoError(t, blobs.Set(ctx, txJ[:], fileformat.FileTypeTx, []byte{1, 2, 3}))
 
+	// K, stored without its inputs (the noBody marker) and with no parent copy, needs none. B has no
+	// inputs either but no marker, so its missing copy stays a gap.
+	txK := chainhash.Hash{0x14}
+	put(txK[:], aerospike.BinMap{
+		fields.TxID.String():       txK[:],
+		fields.IsCoinbase.String(): false,
+		"noBody":                   true,
+	})
+
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
 	put([]byte("no txid"), aerospike.BinMap{"other": 1, fields.BlockIDs.String(): []interface{}{11}})
@@ -314,36 +323,37 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                21, // A, D, E, G to J and the created records with a position
-		audit.OwnNone:                2,  // B and the unpositioned parent
-		audit.OwnCoinbaseLane:        1,  // C
-		audit.CoverQueued:            20, // A, C, G to J and the created records with a position
-		audit.CoverNoOwn:             2,  // B and the unpositioned parent
-		audit.CoverOffMain:           2,  // D and E
-		audit.ParentsPresent:         8,  // the children with one entry for each distinct parent, inline and external
-		audit.ParentsUncounted:       3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
-		audit.ParentsMissing:         3,  // B and the two parents
-		audit.ParentsNotApplicable:   1,  // C
-		audit.ParentsMalformed:       9,  // D, E, G to J, the inline and trimmed children with two entries for one parent, and the one short of a parent
-		audit.ParentsSampleMatch:     4,
-		audit.ParentsSampleWrong:     2,
-		audit.ParentsSampleUnchecked: 2, // the children of a coinbase the store never held and of the unpositioned parent
-		audit.SlotPosition:           2, // A and its page
-		audit.SlotCheckpoint:         1,
-		audit.SlotConversionMarker:   1, // A's page
-		audit.SlotFrozen:             1,
-		audit.SlotEmpty:              1, // B
-		audit.SlotUnreadable:         3, // D, its page and E
-		audit.OwedMoves:              2,
-		audit.PageWithOwn:            4, // A's, the 130-output child's, E's and F's
-		audit.PageOwnWrong:           1, // E's
-		audit.PageNoMaster:           1, // F's
-		audit.PageWithoutOwn:         2,
-		audit.PageInvalidOwn:         1,
-		audit.Unrecognised:           1,
-		audit.BlockIDsUnreadable:     2, // B and D
+		audit.OwnLane:                  21, // A, D, E, G to J and the created records with a position
+		audit.OwnNone:                  3,  // B, K and the unpositioned parent
+		audit.OwnCoinbaseLane:          1,  // C
+		audit.CoverQueued:              20, // A, C, G to J and the created records with a position
+		audit.CoverNoOwn:               3,  // B, K and the unpositioned parent
+		audit.CoverOffMain:             2,  // D and E
+		audit.ParentsPresent:           8,  // the children with one entry for each distinct parent, inline and external
+		audit.ParentsUncounted:         3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
+		audit.ParentsMissing:           3,  // B and the two parents
+		audit.ParentsNotNeededBodyless: 1,  // K
+		audit.ParentsNotApplicable:     1,  // C
+		audit.ParentsMalformed:         9,  // D, E, G to J, the inline and trimmed children with two entries for one parent, and the one short of a parent
+		audit.ParentsSampleMatch:       4,
+		audit.ParentsSampleWrong:       2,
+		audit.ParentsSampleUnchecked:   2, // the children of a coinbase the store never held and of the unpositioned parent
+		audit.SlotPosition:             2, // A and its page
+		audit.SlotCheckpoint:           1,
+		audit.SlotConversionMarker:     1, // A's page
+		audit.SlotFrozen:               1,
+		audit.SlotEmpty:                1, // B
+		audit.SlotUnreadable:           3, // D, its page and E
+		audit.OwedMoves:                2,
+		audit.PageWithOwn:              4, // A's, the 130-output child's, E's and F's
+		audit.PageOwnWrong:             1, // E's
+		audit.PageNoMaster:             1, // F's
+		audit.PageWithoutOwn:           2,
+		audit.PageInvalidOwn:           1,
+		audit.Unrecognised:             1,
+		audit.BlockIDsUnreadable:       2, // B and D
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 24}, tally.Kinds)
+	require.Equal(t, map[string]int64{"aerospike master record": 25}, tally.Kinds)
 	require.Equal(t, map[uint8]int64{3: 21, lane.CoinbaseLane: 1}, tally.Lanes)
 	require.Equal(t, int64(18), tally.Faults())
 
