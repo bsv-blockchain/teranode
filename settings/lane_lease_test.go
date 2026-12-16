@@ -254,7 +254,7 @@ func TestLaneMigrationDocNamesUtxosetAtLanes(t *testing.T) {
 	require.Contains(t, usage, "lanes on Aerospike and utxoset only")
 	require.Contains(t, longdesc, "Only the Aerospike and utxoset UTXO stores run at lanes")
 	require.Contains(t, longdesc, "Aerospike and utxoset only\n- **rows**")
-	require.Contains(t, longdesc, "On utxoset, lanes writes no containment row (tx_mined)")
+	require.Contains(t, longdesc, "On utxoset, lanes writes no new containment row (tx_mined)")
 	require.NotContains(t, longdesc, "Only the Aerospike UTXO store runs at lanes")
 	require.NotContains(t, longdesc, "(Lanes, above); Aerospike only")
 }
