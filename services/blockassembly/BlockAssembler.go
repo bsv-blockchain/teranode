@@ -34,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -363,6 +364,12 @@ type BlockAssembler struct {
 	skippedForkMarkRetryAt   time.Time
 	skippedForkMarkRan       bool
 	skippedForkRecheck       map[chainhash.Hash]struct{}
+	// skippedForkRechecking holds the hashes a recheck is checking, which saveLaneRecheck keeps in
+	// the record until the check has finished.
+	skippedForkRechecking []chainhash.Hash
+	// skippedForkRecorded is the list SkippedForkRecheckStateKey last recorded, so saveLaneRecheck
+	// writes only a list that changed; nil before the first write or read.
+	skippedForkRecorded map[chainhash.Hash]struct{}
 
 	// currentRunningState tracks the current operational state
 	currentRunningState atomic.Value
@@ -2020,24 +2027,30 @@ func (b *BlockAssembler) reloadValidatedHeight(ctx context.Context, tx *utxo.Unm
 		return utxo.UnminedValidatedHeight(unminedSince, tip, b.settings.UtxoStore.UnminedTxRetention), nil
 	}
 
-	var validatedHeight uint32
+	return b.highestBlockHeight(ctx, tx, blockHeights)
+}
+
+// highestBlockHeight returns the highest height of the blocks tx is mined in, 0 for none. blockHeights
+// caches block id to height across the calls of one reload.
+func (b *BlockAssembler) highestBlockHeight(ctx context.Context, tx *utxo.UnminedTransaction, blockHeights map[uint32]uint32) (uint32, error) {
+	var highest uint32
 
 	for _, id := range tx.BlockIDs {
 		height, ok := blockHeights[id]
 		if !ok {
 			block, err := b.blockchainClient.GetBlockByID(ctx, uint64(id))
 			if err != nil {
-				return 0, errors.NewProcessingError("[loadUnminedTransactions] error getting block %d for the transaction rules of %s", id, tx.Hash, err)
+				return 0, errors.NewProcessingError("[loadUnminedTransactions] error getting block %d, which mined %s", id, tx.Hash, err)
 			}
 
 			height = block.Height
 			blockHeights[id] = height
 		}
 
-		validatedHeight = max(validatedHeight, height)
+		highest = max(highest, height)
 	}
 
-	return validatedHeight, nil
+	return highest, nil
 }
 
 // templateTxEraIsStale reports whether the subtree processor admits other transaction
@@ -2903,6 +2916,12 @@ func (b *BlockAssembler) SetState(ctx context.Context) error {
 		return errors.NewError("bestBlockHeader is nil")
 	}
 
+	// A restart replays from the recorded tip, which redoes any deferral past it; one before it must
+	// already be in the recheck record, since nothing would redo it.
+	if err := b.saveLaneRecheck(ctx); err != nil {
+		return err
+	}
+
 	b.logger.Debugf("[BlockAssembler] setting state: %d: %s", blockHeight, blockHeader.Hash())
 
 	return b.blockchainClient.SetState(ctx, StateKey, EncodeState(blockHeader, blockHeight))
@@ -3674,6 +3693,8 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		reset = true
 		reorgFailed = true
 	}
+
+	b.takeDeferredMarkOffs(ctx)
 
 	if reset {
 		// we have an invalid block in the reorg or reorg failed, we need to reset the block assembly and load the unmined transactions again
@@ -4642,6 +4663,14 @@ func (b *BlockAssembler) fixUnminedSinceInconsistencies(ctx context.Context) err
 		return errors.NewServiceError("[BlockAssembler] no utxostore")
 	}
 
+	// At utxostore_laneMigration lanes nothing clears unminedSince and the lane rows say what is
+	// mined, so there is nothing to make consistent.
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		b.logger.Infof("[fixUnminedSinceInconsistencies] not run at utxostore_laneMigration=lanes")
+
+		return nil
+	}
+
 	b.logger.Infof("[fixUnminedSinceInconsistencies] starting lightweight consistency scan")
 	start := time.Now()
 
@@ -5191,6 +5220,28 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	prometheusBlockAssemblerSortTransactionsTime.WithLabelValues(countBucket).Observe(time.Since(sortStart).Seconds())
 
+	// The running cap: a record over it, or spending one, is neither loaded nor unlocked
+	// (running_cap.go). In load order, so a parent is judged before its children.
+	reloadCap, err := b.newReloadCap(ctx)
+	if err != nil {
+		return err
+	}
+
+	// the roots over the cap are locked first, so their descendants are judged only from the roots
+	// that locked, not from one a block mined since the read
+	unminedTransactions = reloadCap.filterRoots(unminedTransactions)
+
+	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
+		return err
+	}
+
+	unminedTransactions = reloadCap.filter(unminedTransactions)
+	lockedTransactions = reloadCap.unlockable(lockedTransactions)
+
+	if err = b.finishReloadCap(ctx, reloadCap); err != nil {
+		return err
+	}
+
 	// Apply parent chain validation if enabled
 	if b.settings.BlockAssembly.OnRestartValidateParentChain {
 		var err error
@@ -5692,12 +5743,25 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 		return false, nil
 	}
 
+	// At utxostore_laneMigration lanes no mined write fills block IDs, so the counter is confirmed
+	// when a row of the chain in bestBlockIDsMap takes its lane position. An index that cannot
+	// answer fails closed, as a failed read does.
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+
+	minedField := fields.BlockIDs
+	if atLanes {
+		minedField = fields.LanePosition
+	}
+
+	// The view is taken at the first rival there is to judge, so a parent with none needs no index.
+	var rows *lane.ChainView
+
 	for _, counterChild := range counterTxMeta.ConflictingChildren {
 		if counterChild.IsEqual(&txHash) {
 			continue
 		}
 
-		counterMeta, err := b.utxoStore.Get(ctx, &counterChild, fields.BlockIDs)
+		counterMeta, err := b.utxoStore.Get(ctx, &counterChild, minedField)
 		if err != nil {
 			if errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound) {
 				// The counter's own record is gone, so it is on no block.
@@ -5710,6 +5774,40 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 		}
 
 		if counterMeta == nil {
+			continue
+		}
+
+		if atLanes {
+			if rows == nil {
+				if rows, err = b.laneViewOfBestChain(txHash, parentHash, bestBlockIDsMap); err != nil {
+					return false, err
+				}
+			}
+
+			answer := rows.Lookup(counterMeta.LanePosition)
+
+			switch {
+			case !lane.Valid(counterMeta.LanePosition):
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] counter-conflicting tx %s has no lane position", txHash.String(), counterChild.String())
+			case answer.Via == lane.ViaUnread:
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane row deciding counter-conflicting tx %s is not loaded", txHash.String(), counterChild.String())
+			case answer.Mined:
+				b.logger.Warnf("[validateUnminedTxInputs][%s] input %s:%d has counter-conflicting tx %s taken by a lane row of the chain (blockID %d) — marking conflicting",
+					txHash.String(), parentHash.String(), vout, counterChild.String(), answer.BlockID)
+
+				return true, nil
+			case !rows.FloorValid() && rows.Snapshot().AnchorHeight() > 0:
+				// The index folded rows into its floors at a block the chain does not hold, so a folded
+				// row of the chain may have taken the position.
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index's floors are not on the chain judged, so it cannot call counter-conflicting tx %s unmined", txHash.String(), counterChild.String())
+			case rows.Snapshot().BeforeStart(counterMeta.LanePosition):
+				// As the pruner's lane judge: a position below what the index saw of its lane may be mined.
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] counter-conflicting tx %s has a lane position below what the lane index holds", txHash.String(), counterChild.String())
+			case rows.Snapshot().MainBlocksWithoutRows() > 0:
+				// A main-chain block with no rows may be the one that took the position.
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index holds a main-chain block with no rows, so it cannot call counter-conflicting tx %s unmined", txHash.String(), counterChild.String())
+			}
+
 			continue
 		}
 
@@ -5835,6 +5933,24 @@ func (b *BlockAssembler) applyDeferredConflictMarks(ctx context.Context, roots [
 	return marked
 }
 
+// laneViewOfBestChain is the lane index's view of the chain in bestBlockIDsMap, or an error while the
+// index cannot judge that chain: it has no tip yet, or it has not loaded block assembly's best block
+// on that chain, as while it follows a tip block assembly has already moved to.
+func (b *BlockAssembler) laneViewOfBestChain(txHash chainhash.Hash, parentHash *chainhash.Hash, bestBlockIDsMap map[uint32]bool) (*lane.ChainView, error) {
+	snap := lanereader.Current().Snapshot()
+	if snap == nil {
+		return nil, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index is not ready to judge the contest on parent %s", txHash.String(), parentHash.String())
+	}
+
+	_, bestHeight := b.CurrentBlock()
+
+	if id, loaded := snap.MainBlockAt(bestHeight); !loaded || !bestBlockIDsMap[id] {
+		return nil, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index has not loaded the best block at height %d to judge the contest on parent %s", txHash.String(), bestHeight, parentHash.String())
+	}
+
+	return snap.ViewOfIDs(bestBlockIDsMap), nil
+}
+
 // CheckInputValidation iterates all unmined transactions and checks whether their inputs
 // are still validly spent by those transactions, without modifying any state.
 // Unlike ResetWithInputValidation, this method is read-only — it does not mark
@@ -5853,6 +5969,21 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	bestBlockHeaderIDsMap := make(map[uint32]bool, len(bestBlockHeaderIDs))
 	for _, id := range bestBlockHeaderIDs {
 		bestBlockHeaderIDsMap[id] = true
+	}
+
+	// At utxostore_laneMigration lanes no mined write fills block IDs or clears unmined_since, so a
+	// transaction's own mined state comes from the lane rows of the best chain. One the index cannot
+	// judge, after waiting for any spilled row it needs, fails the check: validating it could count a
+	// mined transaction's pruned parent as invalid.
+	var laneSnap *lane.IndexSnapshot
+	var laneView *lane.ChainView
+	laneReader := lanereader.Current()
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if atLanes {
+		laneSnap = laneReader.Snapshot()
+		if laneSnap != nil {
+			laneView, _ = laneSnap.ViewFrom(*bestBlockHeader.Hash())
+		}
 	}
 
 	it, err := b.utxoStore.GetUnminedTxIterator()
@@ -5883,6 +6014,15 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 			}
 			if alreadyMined {
 				continue
+			}
+			if atLanes {
+				taken, judged := laneReader.JudgeTakenWait(ctx, laneSnap, laneView, tx.LanePosition)
+				if !judged {
+					return 0, errors.NewProcessingError("[CheckInputValidation] lane index cannot determine whether transaction %s is mined", tx.Hash.String())
+				}
+				if taken {
+					continue
+				}
 			}
 			valid, validateErr := b.validateUnminedTxInputs(ctx, tx.Hash, bestBlockHeaderIDsMap, true)
 			if validateErr != nil {
@@ -6027,6 +6167,13 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	lockedTransactions := make([]chainhash.Hash, 0, 1024)
 	markAsMinedOnLongestChain := make([]chainhash.Hash, 0, 1024)
 
+	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
+	// skipped record as the sorted records drain, parents first.
+	reloadCap, err := b.newReloadCap(ctx)
+	if err != nil {
+		return err
+	}
+
 	iteratorStart := time.Now()
 	lastLogTime := iteratorStart
 
@@ -6078,6 +6225,12 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 				}
 			}
 
+			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil) {
+				reloadCap.skipRead(unminedTx)
+
+				continue
+			}
+
 			// The sort keeps only what block assembly needs, so the height the era filter
 			// reads off unmined_since and the block ids is worked out here and sorted with it.
 			var validatedHeight uint32
@@ -6114,6 +6267,12 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
 	laneToday.expect(0)
 
+	// the records over the cap were judged as they were read; they are locked before the drain judges
+	// their descendants, so those come only from the roots that locked
+	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
+		return err
+	}
+
 	// Fix data inconsistencies
 	if len(markAsMinedOnLongestChain) > 0 {
 		markStart := time.Now()
@@ -6145,6 +6304,10 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		// Drain never splits an equal-CreatedAt group across batches, so the
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
+
+		// a record spending one the running cap skipped, before the era filter as on the in-memory
+		// path, so one the era filter would also keep out is still locked
+		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
 		// The recheck beats once per chunk of the transactions it checks.
 		batch, filterErr := b.filterReloadTxEra(ctx, eraReload, batch, validatedHeights)
@@ -6187,6 +6350,12 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	// can sit below the disk tx map's flush threshold, unflushed.
 	if err = b.subtreeProcessor.FlushDiskTxMapForLoad("loadUnminedTransactionsWithDiskSort", isReload); err != nil {
 		return errors.NewProcessingError("error flushing disk tx map after loading unmined transactions", err)
+	}
+
+	lockedTransactions = reloadCap.unlockable(lockedTransactions)
+
+	if err = b.finishReloadCap(ctx, reloadCap); err != nil {
+		return err
 	}
 
 	// Unlock any locked transactions

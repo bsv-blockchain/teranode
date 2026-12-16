@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -449,4 +450,282 @@ func TestIsConcurrentCreate(t *testing.T) {
 			require.Equal(t, tc.want, isConcurrentCreate(err), "%v", err)
 		})
 	}
+}
+
+// TestPrunerKeepsOneRangeAhead pins that a prune pass at a height in range N attaches every
+// partition of range N+1, and no further, so the first write there finds them, and that the same
+// pass's drops, which do remove an aged-out range, never touch the range ahead.
+func TestPrunerKeepsOneRangeAhead(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	const leaf = 3000
+
+	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
+	next := func(n uint32) []partitionSpec {
+		return []partitionSpec{
+			{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+n)},
+			{parent: "conflict_children", child: fmt.Sprintf("conflict_children_%d", leaf+n)},
+			{parent: "tx_body", child: fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks+n)},
+			{parent: "tx_mined", child: fmt.Sprintf("tx_mined_w%d", leaf+n)},
+		}
+	}
+
+	// An aged-out journal range, so the pass's own drop has something to remove.
+	old := uint32(leaf - 2)
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+
+	_, err = svc.Prune(ctx, height, "test")
+	require.NoError(t, err)
+
+	for _, p := range next(1) {
+		require.True(t, s.partitionAttached(ctx, p), "%s must be attached while the height is in the range below it", p.child)
+	}
+
+	journal := fmt.Sprintf("spend_journal_%d", leaf+1)
+	var kind, key string
+	var children int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT c.relkind::text, COALESCE(pg_get_partkeydef(c.oid), ''),
+       (SELECT count(*) FROM pg_inherits WHERE inhparent = c.oid)
+  FROM pg_class c WHERE c.oid = to_regclass($1)`, journal).Scan(&kind, &key, &children))
+	if spendJournalHashWays > 1 {
+		require.Equal(t, "p", kind)
+		require.Equal(t, "HASH (txid)", key)
+		require.Equal(t, spendJournalHashWays, children)
+	} else {
+		require.Equal(t, "r", kind)
+		require.Empty(t, key)
+		require.Zero(t, children)
+	}
+
+	for _, p := range next(2) {
+		require.False(t, s.partitionAttached(ctx, p), "%s is two ranges ahead and must wait", p.child)
+	}
+
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "the pass still drops what aged out")
+
+	// A later pass in the same range, and the next one's drops, leave the range ahead attached.
+	_, err = svc.Prune(ctx, height+200, "test")
+	require.NoError(t, err)
+
+	for _, p := range next(1) {
+		require.True(t, s.partitionAttached(ctx, p), "the pruner must never drop the range ahead: %s", p.child)
+	}
+
+	again, err := s.createPartitionsAhead(ctx, height+201)
+	require.NoError(t, err)
+	require.Zero(t, again, "each range is created ahead once")
+
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, (leaf+1)*SpendJournalPartitionBlocks), "the write path finds the leaf created ahead")
+	require.Equal(t, uint32(leaf+2), s.journalLeaf.Load())
+
+	// A restarted pruner can receive a height behind the durable mined floor.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined_floor SET floor = $1, stamp_complete_floor = $2, stamp_fence = $2 WHERE id = 0`, leaf+2, (leaf+2)*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	s.aheadMined.Store(0)
+	_, err = s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE tx_mined_w%d`, leaf+1))
+	require.NoError(t, err)
+	_, err = s.createPartitionsAhead(ctx, height)
+	require.NoError(t, err)
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("tx_mined_w%d", leaf+1)), "a retired partition must not be recreated")
+
+	// A concurrent drop can advance the floor while the creator waits for the floor lock.
+	child := fmt.Sprintf("tx_mined_w%d", leaf+2)
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(ctx) }()
+	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(floorLockKey1), int32(floorLockKey2))
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.ensureTxMinedWindowAhead(ctx, leaf+2) }()
+	require.Eventually(t, func() bool { return waitingOn(s, ctx, "advisory") }, 5*time.Second, 10*time.Millisecond)
+	_, err = holder.Exec(ctx, `UPDATE tx_mined_floor SET floor = $1, stamp_complete_floor = $2, stamp_fence = $2 WHERE id = 0`, leaf+3, (leaf+3)*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	require.NoError(t, holder.Commit(ctx))
+	require.NoError(t, awaitEnsure(t, done))
+	require.False(t, tableExists(t, s, ctx, child), "the floor must be read after acquiring the floor lock")
+}
+
+// A range-ahead step that fails must not cost the pass its reclaim: the drops still run, the
+// failure is counted under "ahead", and the next pass tries the range again.
+func TestPrunerReclaimsWhenTheRangeAheadFails(t *testing.T) {
+	const leaf = 3000
+
+	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
+	for _, tc := range []struct {
+		name  string
+		ahead partitionSpec
+	}{
+		{"spend journal", partitionSpec{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+1)}},
+		{"conflict children", partitionSpec{parent: "conflict_children", child: fmt.Sprintf("conflict_children_%d", leaf+1)}},
+		{"tx body", partitionSpec{parent: "tx_body", child: fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks+1)}},
+		{"tx mined", partitionSpec{parent: "tx_mined", child: fmt.Sprintf("tx_mined_w%d", leaf+1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
+
+			old := uint32(leaf - 2)
+			require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+
+			// A standalone table of the name the step would create, which the attach refuses to adopt.
+			_, err = s.pool.Exec(ctx, `CREATE TABLE `+tc.ahead.child+` (x int)`)
+			require.NoError(t, err)
+
+			failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead"))
+
+			_, err = svc.Prune(ctx, height, "test")
+			require.Error(t, err, "the pass reports the failed step")
+			require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead")))
+			require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "the drops ran regardless")
+
+			_, err = s.pool.Exec(ctx, `DROP TABLE `+tc.ahead.child)
+			require.NoError(t, err)
+
+			_, err = svc.Prune(ctx, height+1, "test")
+			require.NoError(t, err)
+			require.True(t, s.partitionAttached(ctx, tc.ahead), "the next pass retries the range it could not create")
+		})
+	}
+}
+
+func TestPrunerReclaimsWhenRangeAheadWaitsForLock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+	s, ctx := newTestStore(t)
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+	const leaf = 3000
+	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
+	old := uint32(leaf - 2)
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+	lock, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = lock.Rollback(ctx) }()
+	_, err = lock.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(fmt.Sprintf("spend_journal_%d", leaf+1)))
+	require.NoError(t, err)
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err = svc.Prune(bounded, height, "test")
+	require.Error(t, err)
+	require.NoError(t, bounded.Err(), "the ahead step must time out before the pass")
+	require.Less(t, time.Since(started), 7*time.Second, "the blocked ahead step must release the pass promptly")
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "reclaim must run while the lock remains held")
+}
+
+func TestAheadMinedDDLDoesNotLockFloorRow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+	s, ctx := newTestStore(t)
+	blocker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, `LOCK TABLE tx_mined IN SHARE UPDATE EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.ensureTxMinedWindowAhead(ctx, 3001) }()
+	require.Eventually(t, func() bool { return waitingOn(s, ctx, "relation") }, 5*time.Second, 10*time.Millisecond)
+	drain, _, err := s.OpenDrain(ctx)
+	require.NoError(t, err, "partition DDL must not hold the stamp session lock")
+	require.NoError(t, drain.Close())
+	bounded, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err = s.pool.Exec(bounded, `UPDATE tx_mined_floor SET floor = floor WHERE id = 0`)
+	require.NoError(t, err, "partition DDL must not hold the floor row against the stamp")
+	require.NoError(t, blocker.Commit(ctx))
+	require.NoError(t, awaitEnsure(t, done))
+
+	// A missing leading window may already have been skipped by the stamp after a seed.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined_floor SET stamp_complete_floor = $1, stamp_fence = $1 WHERE id = 0`, 3003*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	blocker, err = s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, `LOCK TABLE tx_mined IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	require.NoError(t, s.ensureTxMinedWindowAhead(short, 3002), "a retired window must be skipped without waiting for DDL")
+	require.NoError(t, blocker.Commit(ctx))
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3002"), "a stamp-skipped partition cannot be reclaimed")
+
+	// An older stamper holds this session lock while it decides a window is missing.
+	stamper, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = stamper.Rollback(ctx) }()
+	_, err = stamper.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(stampSessionLockKey1), int32(stampSessionLockKey2))
+	require.NoError(t, err)
+	err = s.ensureTxMinedWindowAhead(ctx, 3003)
+	require.Error(t, err, "a creator must retry while the stamper is deciding")
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3003"))
+	_, err = stamper.Exec(ctx, `UPDATE tx_mined_floor SET stamp_complete_floor = $1, stamp_fence = $1 WHERE id = 0`, 3004*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	require.NoError(t, stamper.Commit(ctx))
+	require.NoError(t, s.ensureTxMinedWindowAhead(ctx, 3003))
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3003"))
+	blocker, err = s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, `UPDATE tx_mined_floor SET stamp_fence = stamp_fence WHERE id = 0`)
+	require.NoError(t, err)
+	short, cancel = context.WithTimeout(ctx, 2*time.Second)
+	err = s.ensureTxMinedWindowAhead(short, 3004)
+	require.Error(t, err)
+	require.NoError(t, short.Err(), "a busy floor row must not hold the stamp lock until the deadline")
+	cancel()
+	require.NoError(t, blocker.Commit(ctx))
+	require.NoError(t, s.ensureTxMinedWindowAhead(ctx, 3004))
+	require.True(t, tableExists(t, s, ctx, "tx_mined_w3004"), "an eligible future window must still be created")
+
+	// An older pruner advances the floor without taking the new advisory lock.
+	blocker, err = s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = blocker.Rollback(ctx) }()
+	_, err = blocker.Exec(ctx, `LOCK TABLE tx_mined IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	done = make(chan error, 1)
+	go func() { done <- s.ensureTxMinedWindowAhead(ctx, 3005) }()
+	require.Eventually(t, func() bool { return waitingOn(s, ctx, "relation") }, 5*time.Second, 10*time.Millisecond)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined_floor SET floor = 3006, stamp_complete_floor = $1, stamp_fence = $1 WHERE id = 0`, 3006*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	require.NoError(t, blocker.Commit(ctx))
+	require.NoError(t, awaitEnsure(t, done))
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3005"), "an old pruner may advance the floor during creation")
+}
+
+func TestAheadMinedWindowDoesNotRaceOldPrunerList(t *testing.T) {
+	parallelOnOwnDatabase(t)
+	s, ctx := newTestStore(t)
+	const earlier, later = uint32(3002), uint32(3004)
+	require.NoError(t, s.ensureTxMinedWindowAhead(ctx, later))
+	_, err := s.pool.Exec(ctx, `UPDATE tx_mined_floor SET stamp_complete_floor = $1, stamp_fence = $1 WHERE id = 0`, (later+1)*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `INSERT INTO tx_mined_stamped (window_start, stamped_at) VALUES ($1, $1)`, later*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	windows, err := s.listTxMinedWindows(ctx)
+	require.NoError(t, err)
+	require.Contains(t, windows, windowState{name: "tx_mined_w3004", window: later, attached: true})
+
+	// The old pruner has listed the later completed window while the earlier one is absent.
+	require.NoError(t, s.ensureTxMinedWindowAhead(ctx, earlier))
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3002"))
+	_, err = s.pool.Exec(ctx, `ALTER TABLE tx_mined DETACH PARTITION tx_mined_w3004`)
+	require.NoError(t, err)
+	oldDrop, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = oldDrop.Rollback(ctx) }()
+	_, err = oldDrop.Exec(ctx, `DROP TABLE tx_mined_w3004`)
+	require.NoError(t, err)
+	_, err = oldDrop.Exec(ctx, `DELETE FROM tx_mined_stamped WHERE window_start = $1`, later*TxMinedPartitionBlocks)
+	require.NoError(t, err)
+	_, err = oldDrop.Exec(ctx, `UPDATE tx_mined_floor SET floor = $1 WHERE id = 0`, later+1)
+	require.NoError(t, err)
+	require.NoError(t, oldDrop.Commit(ctx))
+	require.NoError(t, s.ensureTxMinedWindowAhead(ctx, earlier))
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w3002"), "the old drop must not leave a new earlier partition below its floor")
 }

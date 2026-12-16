@@ -67,17 +67,39 @@ func TestNewStoreRequiresLaneSourceForEnabledCreates(t *testing.T) {
 	}
 }
 
+// A store that cannot write lane positions is refused at shadow, and at lanes, which runs on
+// Aerospike only, so is every store other than Aerospike, and Aerospike with create-first on, before it is opened.
 func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 	availableDatabases["null-lane-test"] = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (utxo.Store, error) {
 		return nullstore.NewNullStore()
 	}
 	t.Cleanup(func() { delete(availableDatabases, "null-lane-test") })
-	s := test.CreateBaseTestSettings(t)
-	s.UtxoStore.UtxoStore = &url.URL{Scheme: "null-lane-test"}
-	s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-	store, err := NewStore(context.Background(), ulogger.TestLogger{}, s, "direct-tool", false)
-	require.ErrorIs(t, err, errors.ErrConfiguration)
-	require.Nil(t, store)
+
+	tests := []struct {
+		name        string
+		scheme      string
+		step        settings.LaneMigration
+		createFirst bool
+		message     string
+	}{
+		{name: "no lane positions, shadow", scheme: "null-lane-test", step: settings.LaneMigrationShadow, message: "can write lane positions"},
+		{name: "no lane positions, lanes", scheme: "null-lane-test", step: settings.LaneMigrationLanes, message: "Aerospike"},
+		{name: "SQL, lanes", scheme: "sqlitememory", step: settings.LaneMigrationLanes, message: "Aerospike"},
+		{name: "Aerospike with create-first, lanes", scheme: "aerospike", step: settings.LaneMigrationLanes, createFirst: true, message: "utxostore_useCreateFirstOrder"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := test.CreateBaseTestSettings(t)
+			s.UtxoStore.UtxoStore = &url.URL{Scheme: tt.scheme}
+			s.UtxoStore.LaneMigration = tt.step
+			s.UtxoStore.UseCreateFirstOrder = tt.createFirst
+			store, err := NewStore(context.Background(), ulogger.TestLogger{}, s, "direct-tool", false)
+			require.ErrorIs(t, err, errors.ErrConfiguration)
+			require.ErrorContains(t, err, tt.message)
+			require.Nil(t, store)
+		})
+	}
 }
 
 // MockUTXOStore implements the utxo.Store interface for testing
@@ -136,6 +158,9 @@ func (m *MockUTXOStore) FinalizeTransaction(ctx context.Context, tx *bt.Tx, atte
 	return nil
 }
 func (m *MockUTXOStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
+func (m *MockUTXOStore) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
 	return nil, nil
 }
 
@@ -296,6 +321,10 @@ func (m *MockUTXOStore) SetConflicting(ctx context.Context, txHashes []chainhash
 
 func (m *MockUTXOStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error {
 	return nil
+}
+
+func (m *MockUTXOStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return txHashes, nil, nil
 }
 
 func (m *MockUTXOStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {

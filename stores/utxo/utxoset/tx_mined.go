@@ -58,7 +58,7 @@ WITH hit AS (
 )
 UPDATE utxo u SET mined_height = hit.h, block_id = hit.b
   FROM hit
- WHERE u.leaf = hit.leaf AND u.ukey = hit.ukey AND u.txid = hit.txid`
+ WHERE u.leaf = hit.leaf AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid`
 
 // TxMinedPartitionBlocks is the width of one tx_mined partition.
 //
@@ -99,24 +99,46 @@ func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error
 		return errors.NewProcessingError("[utxoset] refusing to recreate dropped tx_mined partition %d for height %d (floor %d)", window, height, floor)
 	}
 
+	if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	s.minedWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxMinedWindowPartition creates and attaches the tx_mined partition for window, if absent. It
+// touches no cache and does not read the floor; its callers decide whether the window may exist.
+func (s *Store) ensureTxMinedWindowPartition(ctx context.Context, window uint32) error {
+	return s.ensureTxMinedWindow(ctx, window, false)
+}
+
+func (s *Store) ensureTxMinedWindowAhead(ctx context.Context, window uint32) error {
+	return s.ensureTxMinedWindow(ctx, window, true)
+}
+
+func (s *Store) ensureTxMinedWindow(ctx context.Context, window uint32, checkFloor bool) error {
 	lo := window * TxMinedPartitionBlocks
 	hi := lo + TxMinedPartitionBlocks
 
 	// Built standalone and attached, so the block path never takes the parent's strongest
 	// lock at a partition boundary. See ensureAttachedPartition for the measurement behind it.
 	child := fmt.Sprintf("tx_mined_w%d", window)
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+	spec := partitionSpec{
 		parent: "tx_mined",
 		child:  child,
 		key:    "mined_height",
 		lo:     lo,
 		hi:     hi,
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN tx_inpoints SET STORAGE EXTERNAL`, child)},
-	}); err != nil {
+	}
+	if checkFloor {
+		spec.minedWindow = &window
+	}
+	if err := s.ensureAttachedPartition(ctx, spec); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_mined partition %d", window, err)
 	}
-
-	s.minedWindow.Store(window + 1)
 
 	return nil
 }
@@ -160,7 +182,7 @@ WITH parts AS (
 	       substring(c.relname from '[0-9]+$')::bigint AS n
 	  FROM pg_class c
 	 WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
-	   AND c.relkind = 'r'
+	   AND c.relkind IN ('r', 'p')
 	   AND c.relname ~ '^(tx_body_w|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'
 ), oldest AS (
 	SELECT tbl, min(n) AS n FROM parts GROUP BY tbl
@@ -388,12 +410,22 @@ UPDATE tx_mined_floor SET floor = GREATEST(floor, %[2]d) WHERE id = 0;`, wLo, w.
 // preDropCheck reports whether any identity row is still joined to a containment row of the
 // named partition.
 func (s *Store) preDropCheck(ctx context.Context, window string) (bool, error) {
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(preDropCheckSQL, window))
+	// It reads every identity row by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
 	if err != nil {
 		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
 	}
 
-	defer rows.Close()
+	defer rollbackScanTx(dbTx)
+
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	rows, err := dbTx.Query(scanCtx, fmt.Sprintf(preDropCheckSQL, window))
+	if err != nil {
+		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
+	}
+
+	defer func() { cancelScan(); rows.Close() }()
 
 	found := rows.Next()
 

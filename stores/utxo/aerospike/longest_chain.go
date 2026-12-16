@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -28,6 +29,9 @@ import (
 //     absent (the transaction was mined and a reorg/reset moved its block off the longest
 //     chain) is it stamped, with utxo.BackdatedUnminedSince: current height minus
 //     unminedTxRetention, floored at 1.
+//
+// At utxostore_laneMigration lanes neither direction writes unmined_since or the delete height.
+// The create-first settle below still runs on a mark on, and a mark off still removes markOwed.
 //
 // Both rules protect the same invariant: a parent must not be pruned while an unmined child
 // still references it. The pruner's parent-preservation scan keys off unmined_since, while
@@ -132,8 +136,14 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 }
 
 // markTransactionsOnLongestChain is the mark itself, for records that need no settling.
+//
+// At utxostore_laneMigration lanes it writes neither unminedSince nor the delete height: the lane
+// rows say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane
+// rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
+// stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
 func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
-	if len(txHashes) == 0 {
+	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if len(txHashes) == 0 || (atLanes && onLongestChain) {
 		return nil
 	}
 
@@ -165,6 +175,15 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	// worker whose records a node rejects sub-op 14 for switches to them.
 	var exprOps []*aerospike.Operation
 
+	// While the running cap runs (lane positions kept), mark-on also unlocks the master, in the
+	// same write that removes unminedSince. The cap locks only while that bin exists (LockUnmined),
+	// and a fork block that mined the transaction can then become best; this mark is the write that
+	// takes it onto the longest chain, as setMined is for a block already on it.
+	var unlockOp *aerospike.Operation
+	if onLongestChain && s.settings.UtxoStore.LaneMigration.Stamps() {
+		unlockOp = aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false))
+	}
+
 	if onLongestChain {
 		unminedOp := aerospike.PutOp(aerospike.NewBin(fields.UnminedSince.String(), nil))
 
@@ -182,11 +201,17 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				aerospike.GetBinOp(fields.UnminedSince.String()), // old value, for a restore
 				unminedOp,
 			)
+			if unlockOp != nil {
+				exprOps = append(exprOps, unlockOp)
+			}
 			// +1: the store height trails the block being validated, the allowance the spend path makes
-			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true)...)
+			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true, false)...)
 			exprOps = append(exprOps, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		} else {
 			exprOps = []*aerospike.Operation{unminedOp}
+			if unlockOp != nil {
+				exprOps = append(exprOps, unlockOp)
+			}
 		}
 	} else {
 		// Only stamp unminedSince when the bin is absent. ExpUnknown with EvalNoFail makes the
@@ -208,6 +233,10 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			),
 			aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil)),
 		}
+
+		if atLanes {
+			exprOps = []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil))}
+		}
 	}
 
 	// With native sub-op 14 each record is one TeranodeModifyOp the server's C module runs, in place
@@ -228,6 +257,9 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			native = false
 		} else {
 			nativeOps = []*aerospike.Operation{aerospike.TeranodeModifyOp(nativeOpResultBin, payload)}
+			if unlockOp != nil {
+				nativeOps = append(nativeOps, unlockOp)
+			}
 		}
 	}
 

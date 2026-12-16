@@ -486,7 +486,7 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 	defer cancel()
 
 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
-	err := u.storeMinedLaneRows(stepCtx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil)
+	err := u.storeMinedLaneRows(stepCtx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil, false)
 	if err == nil {
 		err = u.blockchainClient.SetBlockMinedSet(stepCtx, block.Hash(), 0)
 	}
@@ -494,7 +494,12 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 	if err != nil {
 		u.logger.Warnf("[%s][%s] the block is stored not yet mined, for the setMined worker: %v", caller, block.Hash().String(), err)
 		u.enqueueSetMined(block.Hash())
+
+		return
 	}
+
+	// At lanes the block's rows rest on its member count alone until its sample reads some members.
+	u.queueLaneSample(block.Hash())
 }
 
 // storeQuickLaneBitmaps writes the lane bitmaps file of each of block's subtrees, bitmaps[i] for

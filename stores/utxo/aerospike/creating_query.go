@@ -6,6 +6,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 )
@@ -27,16 +28,48 @@ import (
 // checked only when a result arrives, so a cancelled scan that finds no match runs on
 // until the server finishes it.
 func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
-	// unminedSinceBefore <= 1 leaves an empty [1, x) range; nothing to sweep.
-	if unminedSinceBefore <= 1 {
+	found, err := s.queryCreating(ctx, "QueryStaleCreatingTxs", 1, unminedSinceBefore, limit, false)
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+
+	hashes := make([]chainhash.Hash, len(found))
+	for i := range found {
+		hashes[i] = found[i].Hash
+	}
+
+	return hashes, nil
+}
+
+// QueryCreatingTxsInRange returns the transactions still carrying the creating bin whose
+// unminedSince is in [from, before), each with that height, on the same index and filter as
+// QueryStaleCreatingTxs. It takes every match: the pruner's creating sweep at lanes reads each
+// height range once, so a page limit would lose what it cut.
+func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return s.queryCreating(ctx, "QueryCreatingTxsInRange", from, before, 0, true)
+}
+
+// queryCreating ranges the unminedSince index over [from, before) with the creating filter. It reads
+// the unminedSince bin only when withHeight is set, so QueryStaleCreatingTxs reads what it read
+// before.
+func (s *Store) queryCreating(ctx context.Context, name string, from, before uint32, limit int, withHeight bool) ([]utxo.CreatingTx, error) {
+	// unminedSince 0 means "no unmined height", so the range starts at 1 at the lowest.
+	from = max(from, 1)
+
+	if before <= from {
 		return nil, nil
 	}
 
 	stmt := aerospike.NewStatement(s.namespace, s.setName)
 	stmt.BinNames = []string{fields.TxID.String()}
 
-	if err := stmt.SetFilter(aerospike.NewRangeFilter(fields.UnminedSince.String(), 1, int64(unminedSinceBefore-1))); err != nil {
-		return nil, errors.NewProcessingError("[QueryStaleCreatingTxs] failed to set unminedSince filter", err)
+	if withHeight {
+		stmt.BinNames = append(stmt.BinNames, fields.UnminedSince.String())
+	}
+
+	// The range filter's bounds are both inclusive.
+	if err := stmt.SetFilter(aerospike.NewRangeFilter(fields.UnminedSince.String(), int64(from), int64(before-1))); err != nil {
+		return nil, errors.NewProcessingError("[%s] failed to set unminedSince filter", name, err)
 	}
 
 	policy := util.GetAerospikeQueryPolicy(s.settings)
@@ -44,12 +77,12 @@ func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore ui
 
 	recordset, err := s.client.QueryPartitions(policy, stmt, aerospike.NewPartitionFilterAll())
 	if err != nil {
-		return nil, errors.NewStorageError("[QueryStaleCreatingTxs] query failed", err)
+		return nil, errors.NewStorageError("[%s] query failed", name, err)
 	}
 
 	defer recordset.Close()
 
-	var hashes []chainhash.Hash
+	var found []utxo.CreatingTx
 
 	for res := range recordset.Results() {
 		if ctx.Err() != nil {
@@ -57,7 +90,7 @@ func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore ui
 		}
 
 		if res.Err != nil {
-			return nil, errors.NewStorageError("[QueryStaleCreatingTxs] error iterating results", res.Err)
+			return nil, errors.NewStorageError("[%s] error iterating results", name, res.Err)
 		}
 
 		txIDBytes, ok := res.Record.Bins[fields.TxID.String()].([]byte)
@@ -73,13 +106,21 @@ func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore ui
 			continue
 		}
 
-		hashes = append(hashes, *hash)
+		entry := utxo.CreatingTx{Hash: *hash}
 
-		if limit > 0 && len(hashes) == limit {
+		if withHeight {
+			if height, ok := res.Record.Bins[fields.UnminedSince.String()].(int); ok && height > 0 {
+				entry.UnminedSince = uint32(height) //nolint:gosec // a block height fits uint32
+			}
+		}
+
+		found = append(found, entry)
+
+		if limit > 0 && len(found) == limit {
 			// Deferred recordset.Close() aborts the remaining partitions.
 			break
 		}
 	}
 
-	return hashes, nil
+	return found, nil
 }

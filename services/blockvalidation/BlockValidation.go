@@ -331,6 +331,10 @@ type BlockValidation struct {
 
 	// laneMembershipChecked, when set, is told each block's lanes membership result: a test hook.
 	laneMembershipChecked func(block *model.Block, res membershipResult)
+	// laneSampler is the lanes sample check's queue, set at lanes only (startLaneSampler).
+	laneSampler *laneSampler
+	// laneSampleChecked, when set, is told each block's lanes sample result: a test hook.
+	laneSampleChecked func(blockHash chainhash.Hash, res laneSampleResult)
 	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
 	// see quickLaneReadSlots.
 	quickLaneSlots     chan struct{}
@@ -700,6 +704,8 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 		}
 	}
 
+	bv.startLaneSampler(ctx)
+
 	go func() {
 		// update stats for the expiring maps every 5 seconds
 		ticker := time.NewTicker(5 * time.Second)
@@ -988,10 +994,7 @@ func (u *BlockValidation) start(ctx context.Context) error {
 					}
 				}()
 
-				err = u.setTxMinedStatus(ctx, blockHash, blockHeaderMeta.Invalid)
-				if err != nil && !blockHeaderMeta.Invalid {
-					err = u.retrySetMinedAfterHeal(ctx, blockHash, err)
-				}
+				err = u.setMinedAndSample(ctx, blockHash, blockHeaderMeta.Invalid)
 
 				if err != nil {
 					// Check if context is done before logging
@@ -2003,6 +2006,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		return &setMinedRequeueError{reason: fmt.Sprintf("invalid flag changed before the run started (caller saw %t, now %t)", startedInvalid, blockHeaderMeta.Invalid)}
 	}
 
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return u.setLaneMinedStatus(ctx, block, blockHeaderMeta, minedSetGeneration, len(unsetMined) > 0 && unsetMined[0])
+	}
+
 	onLongestChain, err = u.blockchainClient.CheckBlockIsInCurrentChain(ctx, []uint32{blockHeaderMeta.ID})
 	if err != nil {
 		return errors.NewServiceError("[setTxMined][%s] failed to check if block is on longest chain", blockHash.String(), err)
@@ -2212,7 +2219,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members, false); err != nil {
 		// At strict lane input the rows must be proven: a refusal found them wrong, and a failed insert
 		// may meet different stored rows. Neither leaves stored rows to stand for the block.
 		if u.settings.UtxoStore.LaneStrict() {
@@ -2244,7 +2251,13 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		return err
 	}
 
-	if err = u.blockchainClient.SetBlockMinedSet(ctx, blockHash, minedSetGeneration); err != nil {
+	return u.setBlockMinedSetAt(ctx, blockHash, minedSetGeneration)
+}
+
+// setBlockMinedSetAt sets blockHash's mined_set if its generation is still generation, the one the
+// run started from. A generation that moved is returned as setMinedRequeueError.
+func (u *BlockValidation) setBlockMinedSetAt(ctx context.Context, blockHash *chainhash.Hash, generation uint64) error {
+	if err := u.blockchainClient.SetBlockMinedSet(ctx, blockHash, generation); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			// Not a failure of this run: the block must be processed again under its new
 			// state. The worker re-queues it after a backoff and leaves the retry counter alone.
@@ -2253,10 +2266,33 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			return &setMinedRequeueError{reason: "mined_set generation moved during the run: " + err.Error()}
 		}
 
-		return errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)
+		return errors.NewServiceError("[setTxMined][%s] failed to set block mined", blockHash.String(), err)
 	}
 
 	return nil
+}
+
+// setLaneMinedStatus is the mined step at utxostore_laneMigration lanes, where the mined write has
+// stopped: no record is marked or unmarked, so the block's subtrees are not loaded, and the heal,
+// which finishes records a mined write could not mark, has nothing to run on. The block's lane map
+// rows are built from its lane bitmaps files and checked against its chain for transactions already
+// mined there before they go in (storeMinedLaneRows), then mined_set is set. A repeat invalidates the
+// block, as the mined write's did; an invalid block takes no rows.
+func (u *BlockValidation) setLaneMinedStatus(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, generation uint64, unsetMined bool) error {
+	// A block taken from lastValidatedBlocks may hold mmap-backed subtrees, which have no finalizer.
+	if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+		u.logger.Warnf("[setTxMined][%s] failed closing subtrees at lanes: %v", block.Hash().String(), releaseErr)
+	}
+
+	if err := u.storeMinedLaneRows(ctx, block, meta, unsetMined, nil, nil, !unsetMined); err != nil {
+		if errors.Is(err, errors.ErrBlockInvalid) {
+			return u.markBlockAsInvalid(ctx, block, "contains transactions already on our chain: "+err.Error(), "", "")
+		}
+
+		return err
+	}
+
+	return u.setBlockMinedSetAt(ctx, block.Hash(), generation)
 }
 
 // isParentMined verifies if a block's parent has been successfully mined and committed to the blockchain.
@@ -3353,7 +3389,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// Create meta regenerator with peer URL for potential meta file recovery
 				metaRegenerator := u.createMetaRegenerator([]string{baseURL})
 				block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(decoupledCtx, block, opts.HeaderProven))
-				if ok, err := block.Valid(laneParentsContext(decoupledCtx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+				if ok, err := block.Valid(u.laneParentsContext(decoupledCtx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 					u.logger.Errorf("[ValidateBlock][%s] InvalidateBlock block is not valid in background: %v", block.String(), err)
 
 					// Block will not be cached on the optimistic-mining failure path —
@@ -3510,7 +3546,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			// Create meta regenerator with peer URL for potential meta file recovery
 			metaRegenerator := u.createMetaRegenerator([]string{baseURL})
 			block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(ctx, block, opts.HeaderProven))
-			if ok, bodyBoundToHeader, err := block.ValidWithBinding(laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+			if ok, bodyBoundToHeader, err := block.ValidWithBinding(u.laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 				reason := "unknown"
 				if err != nil {
 					reason = err.Error()
@@ -5067,7 +5103,7 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 	// Create meta regenerator with peer URL for potential meta file recovery during revalidation
 	metaRegenerator := u.createMetaRegenerator([]string{blockData.baseURL})
 	blockData.block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(ctx, blockData.block, false))
-	if ok, err := blockData.block.Valid(laneParentsContext(ctx, blockData.block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+	if ok, err := blockData.block.Valid(u.laneParentsContext(ctx, blockData.block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 		u.logger.Errorf("[ReValidateBlock][%s] InvalidateBlock block is not valid in background: %v", blockData.block.String(), err)
 
 		// A corrupt error normally means "nothing was added, re-download" — invalidating would poison a

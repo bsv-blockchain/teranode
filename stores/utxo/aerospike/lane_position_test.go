@@ -543,6 +543,28 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.NoError(t, answers[0].Err)
 	require.Equal(t, parentPosition, answers[0].LanePosition, "the parent read gives the parent's position")
 	require.False(t, answers[0].IsCoinbase)
+	require.True(t, answers[0].Unmined)
+
+	// It also says whether the parent is unmined on the longest chain: a fork block's mine leaves it
+	// unmined, and the longest-chain mark ends that.
+	forked := laneParent(t, 5, 1)
+	_, err = store.Create(ctx, forked, 100, utxo.WithLanePosition(lane.Pack(7, 97)))
+	require.NoError(t, err)
+
+	forkedOp := []utxo.Outpoint{{TxID: *forked.TxIDChainHash(), Vout: 0}}
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{forked.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 101, OnLongestChain: false})
+	require.NoError(t, err)
+
+	answers, err = store.ParentOutputsForValidation(ctx, forkedOp)
+	require.NoError(t, err)
+	require.True(t, answers[0].Unmined, "mined only on a fork")
+
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*forked.TxIDChainHash()}, true))
+
+	answers, err = store.ParentOutputsForValidation(ctx, forkedOp)
+	require.NoError(t, err)
+	require.False(t, answers[0].Unmined, "mined on the longest chain")
 
 	// The same read says whether the parent is a coinbase, for the lanes shadow.
 	coinbase := laneCoinbase(t)
@@ -599,6 +621,10 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.Zero(t, answers[0].LanePosition)
 	require.False(t, answers[0].IsCoinbase)
 
+	answers, err = offStore.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *parent.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.False(t, answers[0].Unmined, "lane positions off: the unmined marker is not read")
+
 	child := laneChild(t, parent, 0)
 	md, err := store.Create(ctx, child, 101, utxo.WithLanePosition(childPosition), utxo.WithParentLanePositions([]uint64{parentPosition}))
 	require.NoError(t, err)
@@ -630,24 +656,46 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.Equal(t, int(lane.ToSigned(lane.Pack(7, 104))), v)
 
 	// A spend at shadow on a server that passed the probe counts as carrying its position.
+	grandchildPosition := lane.Pack(7, 103)
 	before := laneSpendsCounted(t, "yes")
 	grandchild := laneChild(t, child, 0)
-	spends, err := store.SpendWithLanePosition(ctx, grandchild, 102, lane.Pack(7, 103), utxo.IgnoreFlags{})
+	_, err = store.Create(ctx, grandchild, 102, utxo.WithLanePosition(grandchildPosition))
+	require.NoError(t, err)
+	spends, err := store.SpendWithLanePosition(ctx, grandchild, 102, grandchildPosition, utxo.IgnoreFlags{})
 	require.NoError(t, err)
 	require.Equal(t, before+1, laneSpendsCounted(t, "yes"))
 
-	// Conflict resolution unspends and then spends again through RestoreConflictSpends, which sends
-	// no position: the slot stays zero and the restored spend counts as not carrying one.
+	// Conflict resolution unspends, which zeroes the slot, and then spends again through
+	// RestoreConflictSpends, which sends the spender's own position read from its record.
 	require.NoError(t, store.Unspend(ctx, spends))
-
-	carriedBefore, missingBefore := laneSpendsCounted(t, "yes"), laneSpendsCounted(t, "no")
-	require.NoError(t, store.RestoreConflictSpends(ctx, spends, 102))
-	require.Equal(t, carriedBefore, laneSpendsCounted(t, "yes"), "a restored spend carries no position")
-	require.Equal(t, missingBefore+1, laneSpendsCounted(t, "no"), "a restored spend counts as missing")
 
 	v, ok = recordBin(t, client, store, child, 0, fields.SpendingLanePositions)
 	require.True(t, ok)
-	require.Equal(t, []uint64{0}, slotLanes(t, v), "the restore leaves the zeroed slot as it is")
+	require.Equal(t, []uint64{0}, slotLanes(t, v), "the unspend zeroed the slot")
+
+	carriedBefore, missingBefore := laneSpendsCounted(t, "yes"), laneSpendsCounted(t, "no")
+	require.NoError(t, store.RestoreConflictSpends(ctx, spends, 102))
+	require.Equal(t, carriedBefore+1, laneSpendsCounted(t, "yes"), "a restored spend carries its spender's position")
+	require.Equal(t, missingBefore, laneSpendsCounted(t, "no"))
+
+	v, ok = recordBin(t, client, store, child, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []uint64{grandchildPosition}, slotLanes(t, v), "the restore writes the spender's position back")
+
+	// A restored spend whose spender has no record is restored without a position, as before.
+	orphanParent := laneParent(t, 9, 1)
+	_, err = store.Create(ctx, orphanParent, 100, utxo.WithLanePosition(lane.Pack(7, 105)))
+	require.NoError(t, err)
+	orphanSpends, err := store.SpendWithLanePosition(ctx, laneChild(t, orphanParent, 0), 102, lane.Pack(7, 106), utxo.IgnoreFlags{})
+	require.NoError(t, err)
+	require.NoError(t, store.Unspend(ctx, orphanSpends))
+
+	missingBefore = laneSpendsCounted(t, "no")
+	require.NoError(t, store.RestoreConflictSpends(ctx, orphanSpends, 102))
+	require.Equal(t, missingBefore+1, laneSpendsCounted(t, "no"), "a spender without a record sends no position")
+
+	v, _ = recordBin(t, client, store, orphanParent, 0, fields.SpendingLanePositions)
+	require.Equal(t, []uint64{0}, slotLanes(t, v), "and its slot stays empty")
 }
 
 // laneSpendsCounted reads teranode_lane_spend_positions_total{store="aerospike", carried=carried}.
@@ -1571,6 +1619,14 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 				require.NoError(t, err)
 			},
 			proposed: third, want: pod3,
+		},
+		{
+			name: "the conversion's placeholder in P1's slot, the returning spender keeps its own",
+			stage: func(t *testing.T, child *bt.Tx) {
+				_, err := store.SpendInputsWithLanePosition(ctx, child, 101, lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel), 0)
+				require.NoError(t, err)
+			},
+			proposed: pod3, want: pod3,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

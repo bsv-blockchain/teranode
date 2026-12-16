@@ -89,18 +89,34 @@ func TestWalkMainChainReadsDownToFromHeightInRisingOrder(t *testing.T) {
 	require.Len(t, chain.Blocks, 8)
 
 	for h, b := range chain.Blocks {
-		require.Equal(t, Block{ID: uint32(h + 10), Height: uint32(h), MinedSet: h%2 == 0}, b) //nolint:gosec // small
+		require.Equal(t, Block{ID: uint32(h + 10), Height: uint32(h), Hash: *src.headers[h].Hash(), MinedSet: h%2 == 0}, b) //nolint:gosec // small
 		require.True(t, chain.OnMain(b.ID))
+
+		// The numbering's lookups: a block's height by ID, and the block at a height.
+		height, ok := chain.MainHeight(b.ID)
+		require.True(t, ok)
+		require.Equal(t, b.Height, height)
+
+		id, hash, ok := chain.MainBlock(b.Height)
+		require.True(t, ok)
+		require.Equal(t, b.ID, id)
+		require.Equal(t, b.Hash, hash)
 	}
+
+	_, ok := chain.MainHeight(9)
+	require.False(t, ok, "not a main-chain block")
+
+	_, _, ok = chain.MainBlock(8)
+	require.False(t, ok, "above the tip")
 
 	// A walk from the tip's own height holds the tip.
 	chain, _, err = WalkMainChain(context.Background(), src, 7)
 	require.NoError(t, err)
-	require.Equal(t, []Block{{ID: 17, Height: 7}}, chain.Blocks)
+	require.Equal(t, []Block{{ID: 17, Height: 7, Hash: *src.headers[7].Hash()}}, chain.Blocks)
 
 	chain, _, err = WalkMainChain(context.Background(), src, 5)
 	require.NoError(t, err)
-	require.Equal(t, []Block{{ID: 15, Height: 5}, {ID: 16, Height: 6, MinedSet: true}, {ID: 17, Height: 7}}, chain.Blocks)
+	require.Equal(t, []Block{{ID: 15, Height: 5, Hash: *src.headers[5].Hash()}, {ID: 16, Height: 6, Hash: *src.headers[6].Hash(), MinedSet: true}, {ID: 17, Height: 7, Hash: *src.headers[7].Hash()}}, chain.Blocks)
 	require.False(t, chain.OnMain(14))
 }
 
@@ -270,6 +286,29 @@ func TestCompareKeepsAtMostMaxSamples(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, samples, 2)
 	require.Equal(t, int64(5), tally.Counts[CoverMissed])
+}
+
+// A genesis holding only the conversion's placeholder row does not start the blocks with rows, so a
+// mined block without rows above it counts as from before shadow, not as a gap.
+func TestCompareCountsAGenesisWithOnlyThePlaceholderRowAsWithoutRows(t *testing.T) {
+	placeholder := mustRows(t, lane.BackfillLane, lane.BackfillSlotSentinel)
+	chain := NewChain([]Block{{ID: 1, Height: 0}, {ID: 2, Height: 1, MinedSet: true}, {ID: 3, Height: 2, MinedSet: true}}, 0)
+
+	tally := NewTally(chain)
+	_, err := Compare(context.Background(), fakeRows{1: placeholder, 3: mustRows(t, 3, 1)}, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, map[Count]int64{BlocksBefore: 2, BlocksWithRows: 1}, tally.Counts)
+	require.Zero(t, tally.Faults())
+
+	gaps, err := tally.EmptySegmentGaps()
+	require.NoError(t, err)
+	require.Equal(t, []Gap{{What: BlocksBefore, N: 2}}, gaps)
+
+	// Genesis with any other row starts them: block 1 is then a gap.
+	tally = NewTally(chain)
+	_, err = Compare(context.Background(), fakeRows{1: mustRows(t, lane.BackfillLane, lane.BackfillSlotSentinel, 2), 3: mustRows(t, 3, 1)}, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tally.Counts[BlocksGapMined])
 }
 
 // With --from-height set, a block below the walk may have rows, so blocks without rows before the

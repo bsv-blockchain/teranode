@@ -455,6 +455,11 @@ func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore ui
 	return nil, nil
 }
 
+// QueryCreatingTxsInRange returns nothing: the SQL store has no tentative-create state.
+func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return nil, nil
+}
+
 // Health checks the database connection and returns status information.
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	details := fmt.Sprintf("SQL Engine is %s", s.engine)
@@ -6334,6 +6339,11 @@ func (s *Store) setLockedPipelined(ctx context.Context, txHashes []chainhash.Has
 		}
 		return nil
 	})
+}
+
+// LockUnmined is not supported and locks nothing.
+func (s *Store) LockUnmined(_ context.Context, _ []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return nil, nil, errors.NewProcessingError("[LockUnmined] the sql utxo store does not lock conditionally on the mined state")
 }
 
 func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {

@@ -292,6 +292,60 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 	return true, ""
 }
 
+// JudgeTaken answers whether lane position pos is taken on view, a chain of snap, for a caller
+// that must not act on a guess. judged is false when the index cannot tell: no snapshot or view, an
+// invalid position, an unread spilled row, a view whose floors or older blocks are not known, a
+// view given as a set of block IDs, which its caller may have cut to a window, a position below
+// what the index holds, or a block of the view whose rows have not come.
+func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
+	if snap == nil || view == nil || !lane.Valid(pos) {
+		return false, false
+	}
+
+	a := view.Lookup(pos)
+
+	switch {
+	case a.Mined:
+		return true, true
+	case a.Via == lane.ViaUnread,
+		view.Disconnected(),
+		view.IDSet(),
+		view.HasBlocksWithoutRows(),
+		!view.FloorValid() && snap.AnchorHeight() > 0,
+		snap.BeforeStart(pos):
+		return false, false
+	}
+
+	return false, true
+}
+
+// judgeTakenFirst is JudgeTakenWait's first answer; a test replaces it to land a row between that
+// answer and the check of whether to wait.
+var judgeTakenFirst = JudgeTaken
+
+// JudgeTakenWait is JudgeTaken for a caller that may wait, such as a one-shot command: while pos
+// needs a spilled row the lookup queued (ViaUnread), it waits for the queued reads and asks again,
+// at most three times, and stops early when ctx ends. A row that landed since the first answer is
+// asked about once more, without a wait.
+func (r *Reader) JudgeTakenWait(ctx context.Context, snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
+	taken, judged = judgeTakenFirst(snap, view, pos)
+
+	for i := 0; i < 3 && !judged && r != nil && r.over != nil && view != nil; i++ {
+		unread := view.Lookup(pos).Via == lane.ViaUnread
+		if unread && r.over.Wait(ctx) != nil {
+			break
+		}
+
+		taken, judged = JudgeTaken(snap, view, pos)
+
+		if !unread {
+			break
+		}
+	}
+
+	return taken, judged
+}
+
 // MinedOnMainChainWait is MinedOnMainChain for a caller that may wait, such as a one-shot command
 // whose index starts with nothing cached: while pos answers "not_loaded", it waits for the reads the
 // lookup queued and asks again, at most three times, and stops early when ctx ends.
@@ -1335,6 +1389,65 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 	}
 
 	return nil, KindNotReady
+}
+
+// lanesView is prepare for a check that acts on its answer, at lanes: it waits for the load up to
+// prepareTimeout, and when blocks of the chain are held without rows it tries once to read their
+// rows and those of every other block waiting for them (rereadDue), and loads the chain again.
+// rowless is how many blocks of the chain still hold no rows.
+func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.ChainView, noView string, rowless int) {
+	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	defer cancel()
+
+	if v, noView = r.prepare(ctx, hash); v == nil {
+		return nil, noView, 0
+	}
+
+	without := v.WithoutRows()
+	if len(without) == 0 {
+		return v, "", 0
+	}
+
+	r.rereadDue(ctx, without)
+
+	if v, noView = r.prepare(ctx, hash); v == nil {
+		return nil, noView, 0
+	}
+
+	return v, "", v.BlocksWithoutRows()
+}
+
+// rereadDue reads the rows of every block of the main and side indexes still waiting for them
+// (rereadInto), whether or not the best block is mined, as a check at lanes needs them now. It waits
+// again for the blocks of without too, even those a read found mined with no rows: a block's mined
+// step can run again and insert rows after such a read. rereadInto drops from each index's map the
+// blocks that index does not hold.
+func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Hash) {
+	if !r.lockLoad(ctx) {
+		return
+	}
+	defer r.unlockLoad()
+
+	main := r.dueFor(r.idx.Load())
+	for id, h := range without {
+		main[id] = h
+	}
+
+	if r.rereadInto(ctx, r.idx.Load(), main) {
+		r.publishMetrics()
+	}
+
+	if r.side != nil {
+		if r.side.due == nil {
+			r.side.due = map[uint32]chainhash.Hash{}
+		}
+
+		for id, h := range without {
+			r.side.due[id] = h
+		}
+
+		r.rereadInto(ctx, r.side.idx, r.side.due)
+	}
 }
 
 // isUnreachable reports whether hash's walk back found no held block at this tip.

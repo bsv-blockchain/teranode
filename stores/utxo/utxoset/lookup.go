@@ -92,7 +92,11 @@ const identByTxidSQL = `
 SELECT i.txid, i.created_height, i.off_chain_since, i.fee, i.size_in_bytes,
        i.tx_inpoints, i.locktime, i.created_at, i.flags, b.raw_tx
   FROM tx_ident i
-  LEFT JOIN tx_body b ON $3::boolean AND b.created_height = i.created_height AND b.txid = i.txid
+  LEFT JOIN LATERAL (
+    SELECT b.raw_tx FROM tx_body b
+     WHERE $3::boolean AND b.created_height = i.created_height AND b.txid = i.txid
+    OFFSET 0
+  ) AS b ON true
  WHERE i.leaf = $1::smallint
    AND i.txid = ANY($2::bytea[])`
 
@@ -184,7 +188,11 @@ SELECT k.txid, p.mined_height, p.block_id, p.subtree_idx, p.size_in_bytes, p.fee
     WHERE p.txid = k.txid
    OFFSET 0
  ) AS p
-  LEFT JOIN tx_body b ON $2::boolean AND b.created_height = p.created_height AND b.txid = k.txid`
+  LEFT JOIN LATERAL (
+    SELECT b.raw_tx FROM tx_body b
+     WHERE $2::boolean AND b.created_height = p.created_height AND b.txid = k.txid
+    OFFSET 0
+  ) AS b ON true`
 
 // utxoFactsSQL reads one live UTXO per transaction, for the transactions nothing else knows.
 // The LATERAL with ORDER BY and LIMIT 1 OFFSET 0 is the fence the planner needs to walk the
@@ -201,7 +209,11 @@ SELECT k.txid, hit.mined_height, hit.block_id, hit.flags, b.raw_tx
     WHERE u.leaf = k.leaf AND u.ukey >= k.lo AND u.ukey <= k.hi AND u.txid = k.txid
     ORDER BY u.ukey LIMIT 1 OFFSET 0
  ) AS hit
-  LEFT JOIN tx_body b ON $5::boolean AND b.created_height = hit.created_height AND b.txid = k.txid`
+  LEFT JOIN LATERAL (
+    SELECT b.raw_tx FROM tx_body b
+     WHERE $5::boolean AND b.created_height = hit.created_height AND b.txid = k.txid
+    OFFSET 0
+  ) AS b ON true`
 
 // spentParentFactsSQL reads ONE journal row per transaction, for a fully-spent parent whose
 // tx_mined partition has already retired. It is the last thing the store can say about a
@@ -245,7 +257,11 @@ SELECT k.txid, hit.mined_height, hit.block_id, hit.flags, b.raw_tx
     WHERE j.ukey >= k.lo AND j.ukey <= k.hi AND j.txid = k.txid AND j.mined_height > 0
     ORDER BY j.ukey LIMIT 1 OFFSET 0
  ) AS hit
-  LEFT JOIN tx_body b ON $4::boolean AND b.created_height = hit.created_height AND b.txid = k.txid`
+  LEFT JOIN LATERAL (
+    SELECT b.raw_tx FROM tx_body b
+     WHERE $4::boolean AND b.created_height = hit.created_height AND b.txid = k.txid
+    OFFSET 0
+  ) AS b ON true`
 
 // The thin steps with lane_position added, for a read that asks for it on a database with
 // lane_position on utxo and spend_journal (Store.laneCoinColumn). A coin row and a journal row
@@ -863,7 +879,7 @@ func (s *Store) readIdentRows(ctx context.Context, txids [][]byte, res *lookupRe
 
 // readIdentGroup is one leaf's worth of readIdentRows.
 func (s *Store) readIdentGroup(ctx context.Context, g leafBatch, res *lookupResult) error {
-	rows, err := s.pool.Query(ctx, res.statement(identByTxidSQL, identByTxidLaneSQL), g.leaf, g.txids, !res.noBody)
+	rows, err := s.pool.Query(ctx, inline(res.statement(identByTxidSQL, identByTxidLaneSQL), lit{1, int64(g.leaf)}, litBool(3, !res.noBody)), g.txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] identity rows", err)
 	}
@@ -924,7 +940,7 @@ func (s *Store) readMinedInto(ctx context.Context, hashes []chainhash.Hash,
 		txids = append(txids, hashes[i][:])
 	}
 
-	rows, err := s.pool.Query(ctx, res.statement(minedByTxidSQL, minedByTxidLaneSQL), txids, floor, !res.noBody)
+	rows, err := s.pool.Query(ctx, inline(res.statement(minedByTxidSQL, minedByTxidLaneSQL), lit{2, int64(floor)}, litBool(3, !res.noBody)), txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] membership rows", err)
 	}
@@ -1098,7 +1114,7 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 		txids = append(txids, hashes[i][:])
 	}
 
-	rows, err := s.pool.Query(ctx, res.statement(preservedByTxidSQL, preservedByTxidLaneSQL), txids, !res.noBody)
+	rows, err := s.pool.Query(ctx, inline(res.statement(preservedByTxidSQL, preservedByTxidLaneSQL), litBool(2, !res.noBody)), txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] preserved parents", err)
 	}
@@ -1169,7 +1185,7 @@ func (s *Store) readUTXOFacts(ctx context.Context, hashes []chainhash.Hash,
 		stmt = utxoFactsLaneSQL
 	}
 
-	rows, err := s.pool.Query(ctx, stmt, leaves, ids, los, his, !res.noBody)
+	rows, err := s.pool.Query(ctx, inline(stmt, litBool(5, !res.noBody)), leaves, ids, los, his)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][lookup] UTXO facts", err)
 	}
@@ -1243,7 +1259,7 @@ func (s *Store) readSpentParents(ctx context.Context, hashes []chainhash.Hash,
 		stmt = spentParentFactsLaneSQL
 	}
 
-	rows, err := s.pool.Query(ctx, stmt, ids, los, his, !res.noBody)
+	rows, err := s.pool.Query(ctx, inline(stmt, litBool(4, !res.noBody)), ids, los, his)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] spent parents", err)
 	}
@@ -1383,7 +1399,11 @@ SELECT k.txid,
     SELECT TRUE AS ident_found, i.created_height, i.off_chain_since, i.fee,
            i.size_in_bytes, i.tx_inpoints, i.locktime, i.created_at, i.flags, b.raw_tx
       FROM tx_ident i
-      LEFT JOIN tx_body b ON $7::boolean AND b.created_height = i.created_height AND b.txid = i.txid
+      LEFT JOIN LATERAL (
+    SELECT b.raw_tx FROM tx_body b
+     WHERE $7::boolean AND b.created_height = i.created_height AND b.txid = i.txid
+    OFFSET 0
+  ) AS b ON true
      WHERE i.leaf = $1::smallint AND i.txid = k.txid
     OFFSET 0 ) AS i ON TRUE
   LEFT JOIN LATERAL (
@@ -1449,7 +1469,7 @@ type tier2Row struct {
 func (s *Store) readTier2Group(ctx context.Context, g leafBatch, droppedFloor int32, res *lookupResult) error {
 	_, ids, los, his := liveUTXOArgs(g.txids)
 
-	rows, err := s.pool.Query(ctx, res.statement(tier2SQL, tier2LaneSQL), g.leaf, ids, los, his, droppedFloor, FlagLocked, !res.noBody)
+	rows, err := s.pool.Query(ctx, inline(res.statement(tier2SQL, tier2LaneSQL), lit{1, int64(g.leaf)}, lit{5, int64(droppedFloor)}, litBool(7, !res.noBody)), ids, los, his, FlagLocked)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] second tier", err)
 	}

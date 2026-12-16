@@ -68,6 +68,11 @@ func (m *NullStore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefor
 	return nil, nil
 }
 
+// QueryCreatingTxsInRange returns nothing: the null store has no tentative-create state.
+func (m *NullStore) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return nil, nil
+}
+
 func (m *NullStore) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	return http.StatusOK, "NullStore Store available", nil
 }
@@ -361,6 +366,10 @@ func (m *NullStore) SetConflicting(ctx context.Context, txHashes []chainhash.Has
 
 func (m *NullStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {
 	return nil
+}
+
+func (m *NullStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return txHashes, nil, nil
 }
 
 func (m *NullStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {

@@ -1,13 +1,50 @@
 package utxoset
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+type preDropScanTracer struct {
+	ctx               context.Context
+	closed, cancelled bool
+}
+
+func (tr *preDropScanTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == fmt.Sprintf(preDropCheckSQL, "tx_mined_w0") {
+		tr.ctx = ctx
+	}
+	return ctx
+}
+
+func (tr *preDropScanTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if tr.ctx != nil && ctx == tr.ctx {
+		tr.closed = true
+		tr.cancelled = ctx.Err() != nil
+	}
+}
+
+func TestPreDropCheckCancelsScanBeforeClosingRows(t *testing.T) {
+	tracer := &preDropScanTracer{}
+	poolTracer = tracer
+	t.Cleanup(func() { poolTracer = nil })
+	s, ctx := newTestStore(t)
+	id := idBytes(0x33)
+	plantIdent(t, s, ctx, id, nil)
+	plantMined(t, s, ctx, id, 5, 100, 0)
+
+	found, err := s.preDropCheck(ctx, "tx_mined_w0")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, tracer.closed, "the scan must close")
+	require.True(t, tracer.cancelled, "the scan must be cancelled before rows are closed")
+}
 
 func TestOverlappingPrunerDoesNotCountAPeersPartitionDrop(t *testing.T) {
 	s, ctx := newTestStore(t)

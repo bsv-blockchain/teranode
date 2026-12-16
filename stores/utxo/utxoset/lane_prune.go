@@ -245,7 +245,7 @@ type laneJournalRow struct {
 const laneJournalKeptSQL = `
 SELECT j.ukey, j.txid, j.spending_txid, j.flags%s
   FROM %s j, unnest($1::uuid[], $2::bytea[], $3::bytea[]) AS k(ukey, txid, spender)
- WHERE j.ukey = k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender`
+ WHERE j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender`
 
 // laneJournalKeptQuery is the statement the kept rows' probe runs, laneJournalKeptSQL; a test swaps it
 // to make the probe fail.
@@ -261,16 +261,19 @@ var laneJournalScanQuery = laneJournalScanSQL
 
 // laneJournalRowsSQL is a retiring partition's live row count by the statistics, for the share of it
 // judged: n_live_tup, which inserts keep current without an ANALYZE, else reltuples; -1 when neither
-// knows. No scan.
+// knows. No scan. A partition split into hash sub-partitions has no statistics of its own, so its
+// sub-partitions' counts are summed.
 const laneJournalRowsSQL = `
-SELECT COALESCE(NULLIF(s.n_live_tup, 0), NULLIF(c.reltuples, -1)::bigint, -1)
+SELECT COALESCE(sum(COALESCE(NULLIF(s.n_live_tup, 0), NULLIF(c.reltuples, -1)::bigint)), -1)::bigint
   FROM pg_class c
   LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
- WHERE c.oid = $1::regclass`
+ WHERE c.relkind = 'r'
+   AND c.oid IN (SELECT $1::regclass UNION ALL SELECT relid FROM pg_partition_tree($1::regclass))`
 
 // judgeLeafRows judges the rows of one retiring journal partition, today's kept rows first, then
 // every other row, and says how far it got.
 func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (laneLeafCoverage, error) {
+	const readJournalErr = "[utxoset] lane rule: read journal partition %d"
 	table := fmt.Sprintf("spend_journal_%d", leaf)
 	c := laneLeafCoverage{total: -1}
 
@@ -302,13 +305,23 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 		return c, err
 	}
 
-	// The scan holds one connection; the position reads take another.
-	q, err := l.s.pool.Query(ctx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
+	// The scan holds one connection; the position reads take another. It reads the whole
+	// partition by design, so it runs with the planner's scans on.
+	scanTx, err := scanByDesign(ctx, l.s.pool)
 	if err != nil {
-		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
+		return c, errors.NewStorageError(readJournalErr, leaf, err)
 	}
 
-	defer q.Close()
+	defer rollbackScanTx(scanTx)
+
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	q, err := scanTx.Query(scanCtx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
+	if err != nil {
+		return c, errors.NewStorageError(readJournalErr, leaf, err)
+	}
+
+	defer func() { cancelScan(); q.Close() }()
 
 	batch := make([]laneJournalRow, 0, laneJudgeBatch)
 
@@ -336,7 +349,7 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 	}
 
 	if err := q.Err(); err != nil {
-		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
+		return c, errors.NewStorageError(readJournalErr, leaf, err)
 	}
 
 	if len(batch) > 0 {
