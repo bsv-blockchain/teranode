@@ -2,6 +2,7 @@ package blockassembly
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"time"
 
@@ -616,7 +617,8 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 
 	prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(r.locked))
 
-	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped)
+	// a record the lock found mined is noted, so a skipped child of it is judged at the next block
+	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped, slices.Collect(maps.Keys(r.mined))...)
 
 	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, %d kept as dropped, %d of them locked by this reload", r.overCap, r.height, r.descendants, len(r.skipped), r.locked)
 

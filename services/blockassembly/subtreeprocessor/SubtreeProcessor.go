@@ -4073,15 +4073,17 @@ func (stp *SubtreeProcessor) AddPositionedBatchBounded(nodes []subtreepkg.Node, 
 	return stp.queue.enqueueCheckedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions, checkedSeq)
 }
 
-// heldBase is the count of transactions the subtrees hold, which the queue's in-memory limit
-// adds the queued and dequeued items to. During a load of the unmined transactions it reports at
-// least the limit. The load raises txCount one transaction at a time, so a producer reading it
+// heldBase is the count of transactions the subtrees hold, and of those the running cap keeps
+// dropped, which the queue's in-memory limit adds the queued and dequeued items to. A dropped
+// entry keeps a transaction's node and parents in memory, and with a stalled tip nothing else
+// bounds how many arrivals spending a dropped transaction it records. During a load of the unmined
+// transactions it reports at least the limit. The load raises txCount one transaction at a time, so a producer reading it
 // early in the load would see almost nothing held, fill the queue up to the limit, and the load
 // would then add the rest on top. Reading full instead refuses mempool ingest as held until the
 // load completes and makes Kafka backpressure pause rather than drop. Block transactions stay
 // exempt from the limit.
 func (stp *SubtreeProcessor) heldBase() int64 {
-	count := int64(stp.txCount.Load()) // nolint:gosec
+	count := int64(stp.txCount.Load()) + stp.capDroppedCount.Load() // nolint:gosec
 
 	if stp.unminedLoading.Load() > 0 {
 		return max(count, stp.queue.maxHeld)
