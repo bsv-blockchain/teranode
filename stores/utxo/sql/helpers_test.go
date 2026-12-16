@@ -367,6 +367,9 @@ func swapInFaultPool(t *testing.T, store *Store, faults *driverFaults) *driverFa
 
 	pool.SetRetryConfig(usql.RetryConfig{Enabled: false})
 
+	// PostgreSQL builds an index in the background on store.db; let it finish before the swap.
+	store.stopPostgresConflictingIndexBuild()
+
 	original := store.db
 	store.db = pool
 
