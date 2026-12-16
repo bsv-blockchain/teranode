@@ -836,6 +836,7 @@ func TestNoDeleteBeforeLastReader(t *testing.T) {
 		{"setMined fails once, pruner runs, retry", failSetMinedOnce(false, false)},
 		{"a subtree data file written again after a failed setMined", failSetMinedOnce(true, false)},
 		{"a permanent data file stays permanent after a failed setMined", failSetMinedOnce(false, true)},
+		{"body written after its delete height passed", catchupWritesStoredBlockBody},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := deletesafety.New(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t))

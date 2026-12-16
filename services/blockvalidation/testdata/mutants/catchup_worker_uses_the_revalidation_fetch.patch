@@ -1,0 +1,17 @@
+Undoes bsv-blockchain/teranode#2444: Server.blockWorker sends catch-up back to fetchSubtreeDataForBlock, which writes the body of a block stored during its fetch, after the body's delete height has passed.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestNoDeleteBeforeLastReader$
+
+diff --git a/services/blockvalidation/get_blocks.go b/services/blockvalidation/get_blocks.go
+index d49f21f716..20f2c82a4b 100644
+--- a/services/blockvalidation/get_blocks.go
++++ b/services/blockvalidation/get_blocks.go
+@@ -320,7 +320,7 @@ func (u *Server) blockWorker(ctx context.Context, workerID int, workQueue <-chan
+ 					if err == nil && !alreadyStored {
+ 						fetchFn := u.fetchSubtreeDataForBlockFn
+ 						if fetchFn == nil {
+-							fetchFn = u.fetchSubtreeDataForCatchup
++							fetchFn = u.fetchSubtreeDataForBlock
+ 						}
+
+ 						contributingPeers, freshlyWritten, err = fetchFn(ctx, work.block, peerID, baseURL)

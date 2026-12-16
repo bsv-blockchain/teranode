@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"net/http"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/work"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -36,6 +38,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
+	"github.com/jarcoal/httpmock"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
@@ -489,4 +492,73 @@ func failSetMinedOnce(rewrite, permanent bool) deleteSafetyRow {
 			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()), "the retry finds the block's subtree files")
 		}
 	}
+}
+
+// catchupWritesStoredBlockBody has catch-up's block worker fetch the subtree data body of a block
+// that another path stores during the fetch, with every attempt the pruner gives a missing file
+// used by passes that run while the body is written, as passes seconds apart do during a sync.
+func catchupWritesStoredBlockBody(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+	const (
+		// pruneAt is past the body's delete-at height and short of the subtree file's.
+		pruneAt    = uint32(100_000)
+		subtreeDAH = uint32(1_000_000)
+	)
+
+	ctx := t.Context()
+
+	server, _, _, cleanup := setupTestCatchupServer(t)
+	t.Cleanup(cleanup)
+
+	server.subtreeStore = h.Store
+	server.fetchSubtreeDataForBlockFn = nil
+
+	chainSettings := test.CreateBaseTestSettings(t)
+	chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, chainSettings)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = chainStore.Close(context.Background()) })
+
+	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, chainSettings, chainStore, nil, nil)
+	require.NoError(t, err)
+
+	server.blockchainClient = client
+	server.blockValidation.blockchainClient = client
+
+	subtree, _, body := newStreamingSubtreeDataFixture(t)
+	subtreeHash := subtree.RootHash()
+
+	subtreeBytes, err := subtree.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes, options.WithDeleteAt(subtreeDAH)))
+
+	block := testhelpers.CreateTestBlocksWithPrev(t, 1, chainSettings.ChainCfgParams.GenesisHash)[0]
+	block.Subtrees = []*chainhash.Hash{subtreeHash}
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	t.Cleanup(httpmock.DeactivateAndReset)
+
+	// Legacy sync stores the block while catch-up downloads its body.
+	baseURL := "http://peer:8080"
+	httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", baseURL, subtreeHash.String()),
+		func(*http.Request) (*http.Response, error) {
+			if _, _, err := chainStore.StoreBlock(context.Background(), block, "legacy"); err != nil {
+				return nil, err
+			}
+
+			return httpmock.NewBytesResponse(http.StatusOK, body), nil
+		})
+
+	h.PruneDuringNextWrite(fileformat.FileTypeSubtreeData, h.MaxRetries, pruneAt)
+
+	workQueue := make(chan workItem, 1)
+	resultQueue := make(chan resultItem, 1)
+	workQueue <- workItem{block: block, index: 0}
+	close(workQueue)
+
+	require.NoError(t, server.blockWorker(ctx, 0, workQueue, resultQueue, "peer", baseURL, block))
+	require.NoError(t, (<-resultQueue).err)
+	require.Equal(t, 1, httpmock.GetTotalCallCount(), "setup: catch-up fetched the body")
+
+	h.Need(subtreeHash[:], fileformat.FileTypeSubtree)
+
+	return pruneAt, nil
 }
