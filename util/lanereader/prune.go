@@ -90,8 +90,8 @@ const (
 	// unmined. It keeps, as any cannot_judge does.
 	ReasonCoinbase = "coinbase"
 	// ReasonUnarchived, with lanes=keep, is a transaction whose own position is settled but whose
-	// block may be above the height the pruner prunes at, so the block persister may not have
-	// archived it yet (PruneJudge.Retire).
+	// block is above the height the pruner prunes at, which with the default pruner trigger means
+	// the block persister may not have archived it yet (PruneJudge.Retire).
 	ReasonUnarchived = "unarchived"
 )
 
@@ -465,7 +465,9 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 // utxostore_laneMigration lanes, where nothing marks the row mined. pos is the transaction's own
 // position, coinbase its coinbase flag, height the height the pruner prunes at. The row may go when
 // pos is settled, as the rule judges a parent's own position, and the block that took it is at or
-// below height, so the block persister has archived it: a row's block is its height, and a floor
+// below height. With pruner_block_trigger=OnBlockPersisted, the default, that height follows the
+// blocks the block persister has archived; with OnBlockMined it follows mined blocks and promises no
+// archive. A row's block is its height, and a floor
 // holds only blocks at or below the index's anchor, so a floor answer needs the anchor at or below
 // height. Every other answer keeps the row, the parent reasons naming the transaction's own
 // position.

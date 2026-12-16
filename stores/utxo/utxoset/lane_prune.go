@@ -700,11 +700,15 @@ type laneRetirement struct {
 // retention.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
+		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
+
 		return 0, false, nil
 	}
 
 	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity, s.journalRetention)
 	if j == nil {
+		s.logger.Warnf("[utxoset] lane rule: no lane reader runs in this process, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
+
 		return 0, false, nil
 	}
 

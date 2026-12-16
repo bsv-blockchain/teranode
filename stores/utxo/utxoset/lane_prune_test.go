@@ -894,6 +894,8 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		retires bool
 		// notReady is an index with no tip: the pass reads no row for the rule and says so.
 		notReady bool
+		// noColumn is a store whose tx_ident has no lane_position, which carries as before.
+		noColumn bool
 	}{
 		{name: "lanes", lanes: true, install: installRetireLaneIndex, retires: true},
 		{name: "lanes, index not ready", lanes: true, notReady: true, install: func(t *testing.T) {
@@ -903,6 +905,7 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		{name: "lanes, no reader", lanes: true, install: func(t *testing.T) {
 			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 		}},
+		{name: "lanes, no lane column", lanes: true, noColumn: true, install: installRetireLaneIndex},
 		{name: "shadow", install: installRetireLaneIndex},
 	}
 
@@ -915,6 +918,10 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 
 			if tc.lanes {
 				moveToLanes(s)
+			}
+
+			if tc.noColumn {
+				s.laneColumn = false
 			}
 
 			require.NoError(t, s.SetBlockHeight(1_728))
