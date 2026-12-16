@@ -205,6 +205,7 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 
 	p := got[*parent.TxIDChainHash()].Tx
 	require.True(t, p.Locked)
+	require.Equal(t, uint64(998_000), p.Node.Fee)
 	require.Positive(t, p.UnminedSince)
 	require.Equal(t, lane.Pack(3, 1), p.LanePosition)
 	require.NotNil(t, p.TxInpoints)
