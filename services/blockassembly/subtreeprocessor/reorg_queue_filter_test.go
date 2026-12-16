@@ -18,6 +18,8 @@ import (
 // that block, not only against the last one: otherwise a tx the earlier block
 // mined goes back into block assembly and the node mines it again.
 func TestReorgBlocks_Fork_FiltersQueueArrivalsAgainstEachForwardBlock(t *testing.T) {
+	t.Parallel()
+
 	for name, opts := range catchUpTxMapVariants(t) {
 		t.Run(name, func(t *testing.T) {
 			forkReorgFiltersQueueArrivals(t, opts...)
@@ -75,6 +77,8 @@ func forkReorgFiltersQueueArrivals(t *testing.T, opts ...Options) {
 // back, and block B's step then drained it against block B alone and brought
 // back a tx that block A mined.
 func TestReorgBlocks_Fork_SameMillisecondBatchIsFilteredAgainstItsForwardBlock(t *testing.T) {
+	t.Parallel()
+
 	cases := map[string]struct {
 		window     time.Duration
 		firstDrain time.Duration // the drain clock at block A's step, after the enqueue
@@ -136,6 +140,8 @@ func TestReorgBlocks_Fork_SameMillisecondBatchIsFilteredAgainstItsForwardBlock(t
 // double-spend window the batch arrives before A's step instead, the window holds it through both
 // drains, and the kept set must still drop it when the dequeue loop places it.
 func TestReorgBlocks_Fork_LateArrivalAfterItsForwardBlockStaysOut(t *testing.T) {
+	t.Parallel()
+
 	cases := map[string]struct {
 		window, retention time.Duration
 		reEnters          bool
@@ -219,6 +225,8 @@ func TestReorgBlocks_Fork_LateArrivalAfterItsForwardBlockStaysOut(t *testing.T) 
 // even when the next step takes longer than the retention, and the expired set is dropped when the
 // next block's set is kept.
 func TestReorgBlocks_Fork_ForgetsMovedBackAndChecksLateHandOffOnArrival(t *testing.T) {
+	t.Parallel()
+
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, false)
 	stp.settings.BlockAssembly.MinedTxSetRetention = 10 * time.Second
 
@@ -274,6 +282,8 @@ func TestReorgBlocks_Fork_ForgetsMovedBackAndChecksLateHandOffOnArrival(t *testi
 // A catch-up drains only at its last block. A late hand-off of an earlier block's transaction that
 // arrives between the steps stays out, even when the last step takes longer than the retention.
 func TestReorgBlocks_CatchUp_LateHandOffIsCheckedOnArrival(t *testing.T) {
+	t.Parallel()
+
 	cases := map[string]struct {
 		retention time.Duration
 		reEnters  bool

@@ -430,6 +430,8 @@ func spendingFrom(tx, parent *bt.Tx) *bt.Tx {
 // the leftovers. That store must now be refused, and quick validation must finish the block as a
 // clean run would, wherever the cut fell.
 func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 
 	for _, cut := range interruptionCuts {
@@ -608,6 +610,8 @@ func (s *unspendableLookupStore) BatchDecorate(ctx context.Context, items []*utx
 // normal validation, which would store the block under that id over the partial records. The
 // retry of quick validation then finishes the block as a clean run does.
 func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 
 	for _, cut := range interruptionCuts {
@@ -680,6 +684,8 @@ func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing
 // reservation holds full validation off. However old the reservation is, the sweep keeps it, and
 // full validation's store is refused until quick validation finishes the block.
 func TestQuickValidate_CutAfterAllCreates_SweepKeepsTheBlockForQuickValidation(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 
 	h := newPreBindHarness(t, nil)
@@ -733,6 +739,8 @@ func (h *preBindHarness) storedWithoutItsRecords(f interruptedBlock, cut interru
 // its failure path must write them and mark the block. Only the two cuts that leave records missing
 // make setMined fail.
 func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 
 	for _, cut := range interruptionCuts[:2] {
@@ -870,6 +878,8 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 // call spends before it creates. The heal spends it again with the same transaction, which the
 // store accepts. An input another transaction spent is still refused, and the block stays unmarked.
 func TestSetMined_StoredWithoutItsRecords_RepeatSpends(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 
 	t.Run("an input already spent by the same transaction is spent again", func(t *testing.T) {
@@ -972,6 +982,8 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 // The heal writes records only where no record can have been pruned, and only for a block quick
 // validation can have written. Each row leaves setMined's failure as it was.
 func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name    string
 		before  func(h *preBindHarness)
@@ -1046,6 +1058,8 @@ func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 // A block whose records all exist is left alone: the heal runs quick validation's pass only for
 // records that are missing.
 func TestSetMined_StoredWithEveryRecord_NotHealed(t *testing.T) {
+	t.Parallel()
+
 	h := newPreBindHarness(t, nil)
 	h.useCheckpointAbove()
 
@@ -1060,6 +1074,8 @@ func TestSetMined_StoredWithEveryRecord_NotHealed(t *testing.T) {
 // The setMined worker heals the block on its own: it is the path a node already in this state
 // takes once it runs the fixed build.
 func TestSetMined_StoredWithoutItsRecords_WorkerHeals(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 
 	h := newPreBindHarness(t, nil)
@@ -1739,6 +1755,8 @@ func newCrashHarnessWithoutChain(t *testing.T, mode crashMode) *preBindHarness {
 // reserved, and the second-wave inputs unspent. A route that stores the block under a new id makes
 // setMined succeed, so only the unstored id it finds on the records can start the heal.
 func TestSetMined_CutAfterAllCreates_StoredUnderANewID_HealedAndMarked(t *testing.T) {
+	t.Parallel()
+
 	want := cleanSpenders(t)
 	h, f := storedUnderANewIDAfterACutRun(t)
 
@@ -1786,6 +1804,8 @@ func storedUnderANewIDAfterACutRun(t *testing.T) (*preBindHarness, interruptedBl
 // healIfRecordsNameAnUnstoredBlock heals only for an id no stored block holds, and returns a failed
 // lookup or a failed heal rather than reading either as done.
 func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name  string
 		chain func(chain blockchain.ClientI) blockchain.ClientI
@@ -2354,6 +2374,8 @@ func TestQuickValidationMayHaveRun(t *testing.T) {
 // A lookup that fails says nothing about whether a block holds the id, so the heal's cleanup returns
 // the failure and leaves the id on the records.
 func TestDropUnstoredIDs_FailedLookupKeepsTheID(t *testing.T) {
+	t.Parallel()
+
 	h := newPreBindHarness(t, nil)
 	h.useCheckpointAbove()
 

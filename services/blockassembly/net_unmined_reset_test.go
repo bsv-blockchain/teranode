@@ -166,11 +166,11 @@ func hashesNamed(names ...string) []chainhash.Hash {
 
 func validBlockMeta() *model.BlockHeaderMeta { return &model.BlockHeaderMeta{} }
 
-func markerWithStore(t *testing.T) (*BlockAssembler, *failingMarkStore, *baTestItems) {
+func markerWithStore(t *testing.T, opts ...func(*settings.Settings)) (*BlockAssembler, *failingMarkStore, *baTestItems) {
 	t.Helper()
 	setSubtreeRetryBackoff(t)
 
-	items := setupBlockAssemblyTest(t)
+	items := setupBlockAssemblyTest(t, opts...)
 	store := &failingMarkStore{Store: items.utxoStore}
 	items.blockAssembler.utxoStore = store
 
@@ -201,8 +201,7 @@ func TestMarkNetUnminedMoveBackTxs_AFailedMarkFailsTheReset(t *testing.T) {
 func TestMarkNetUnminedMoveBackTxs_MarksAtEveryStep(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
 		t.Run(string(step), func(t *testing.T) {
-			ba, store, items := markerWithStore(t)
-			ba.settings.UtxoStore.LaneMigration = step
+			ba, store, items := markerWithStore(t, withLaneMigration(step))
 
 			txs := hashesNamed("l0", "l1", "l2")
 			back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
@@ -410,8 +409,7 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
-	ba, store, items := markerWithStore(t)
-	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	ba, store, items := markerWithStore(t, withLaneMigration(settings.LaneMigrationLanes))
 
 	counting := &countingStateClient{ClientI: ba.blockchainClient}
 	ba.blockchainClient = counting
@@ -538,8 +536,7 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesDefersAStampedRecordWithNoLanePosition
 	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
-	ba, store, items := markerWithStore(t)
-	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	ba, store, items := markerWithStore(t, withLaneMigration(settings.LaneMigrationLanes))
 
 	txs := hashesNamed("np0", "np1")
 	store.stamped = []chainhash.Hash{txs[0]}
@@ -597,12 +594,11 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
 	require.NoError(t, store.ReleaseSpendLease(ctx, stuck.TxIDChainHash(), md.Attempt, md.Attempt))
 	require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*stuck.TxIDChainHash()}, true))
 
-	items := setupBlockAssemblyTest(t)
+	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes))
 	setSubtreeRetryBackoff(t)
 
 	ba := items.blockAssembler
 	ba.utxoStore = store
-	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 	best, _, err := ba.blockchainClient.GetBestBlockHeader(ctx)
 	require.NoError(t, err)
@@ -677,13 +673,11 @@ func TestHandleReorg_TakesTheDeferredMarkOffs(t *testing.T) {
 
 // A reorg's transactions the lane index could not judge go onto the recheck, once each.
 func TestTakeDeferredMarkOffs_MovesThemOntoTheRecheck(t *testing.T) {
-	items := setupBlockAssemblyTest(t)
+	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes))
 	ba := items.blockAssembler
 
 	txs := hashesNamed("d0", "d1")
 	ba.subtreeProcessor = &deferringProcessor{Interface: ba.subtreeProcessor, deferred: txs}
-
-	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 	best, bestMeta, err := ba.blockchainClient.GetBestBlockHeader(t.Context())
 	require.NoError(t, err)

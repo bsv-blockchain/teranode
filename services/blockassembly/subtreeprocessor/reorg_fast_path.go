@@ -117,6 +117,14 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 
 func (stp *SubtreeProcessor) declineFastPath(reason string) {
 	prometheusSubtreeProcessorReorgFastPathDeclined.WithLabelValues(reason).Inc()
+	stp.reportFastPathOutcome(false, reason)
+}
+
+// reportFastPathOutcome tells the fastPathOutcome hook, when one is set, what the fast path did.
+func (stp *SubtreeProcessor) reportFastPathOutcome(applied bool, reason string) {
+	if fn := stp.fastPathOutcome.Load(); fn != nil {
+		(*fn)(applied, reason)
+	}
 }
 
 // installedSubtrees are the chained subtrees and the open one, in order.
@@ -685,6 +693,7 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	stp.phases.count("hits", int(plan.delta.Hits))
 	stp.phases.count("remainder", plan.survivors)
 	prometheusSubtreeProcessorReorgFastPathApplied.Inc()
+	stp.reportFastPathOutcome(true, "")
 
 	// One drain against both blocks, after the reorg has answered (reorg_deferred_drain.go). The slow path
 	// drains after each step against that step's block.

@@ -127,6 +127,8 @@ func TestProcessConflictingTransactions(t *testing.T) {
 }
 
 func TestWaitForBlockBeingMined(t *testing.T) {
+	t.Parallel()
+
 	// Setup
 	mockBlockchainClient := new(blockchain.Mock)
 

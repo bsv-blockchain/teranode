@@ -49,6 +49,8 @@ func forkLeaves(r *rand.Rand, pool []chainhash.Hash, overlap float64, fresh *int
 // the union, the delta against the union is exactly what computeReorgDelta finds by reading the lost
 // block again: D1 with its indices, D2 in order, and the hits. With one winner the probe is the answer.
 func TestReorgScenario_ForkLostDeltaMatchesComputeReorgDelta(t *testing.T) {
+	t.Parallel()
+
 	stp, store := newTxMapTestProcessor(t)
 	ctx := context.Background()
 	pool := randHashes(150, 7)
@@ -151,6 +153,8 @@ func reorgReadingTheLostBlock(t *testing.T, cfg reorgScenarioConfig, prepare fun
 // With the lost block probed while it was the tip, computeReorgDelta's read of every lost subtree goes.
 // The conflicting-node read and readEffectiveD1's read stay: they exist without the probe.
 func TestReorgScenario_ForkLostDeltaSavesTheReadOfTheLostBlock(t *testing.T) {
+	t.Parallel()
+
 	for _, forward := range []int{1, 2} {
 		for _, inWinners := range []float64{1, 0.9, 0.2} {
 			// `make test` runs one winner with no effective D1 and two winners with most of the lost block
@@ -183,6 +187,8 @@ func TestReorgScenario_ForkLostDeltaSavesTheReadOfTheLostBlock(t *testing.T) {
 
 // A probe for other blocks is not used: the reorg reads the lost block as without one.
 func TestReorgScenario_ForkLostDeltaIgnoredForOtherWinners(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.forwardBlocks = 2
 
@@ -220,6 +226,8 @@ func TestReorgScenario_ForkLostDeltaIgnoredForOtherWinners(t *testing.T) {
 
 // The probe is kept only if the lost block is still the tip when it finishes.
 func TestReorgScenario_ForkLostDeltaDiscardedWhenTheTipMoves(t *testing.T) {
+	t.Parallel()
+
 	requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
 		sc.prepareForwardSet(t, 1)
 

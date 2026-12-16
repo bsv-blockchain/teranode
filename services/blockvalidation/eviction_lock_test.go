@@ -56,6 +56,8 @@ func (s *blockingSubtreeStore) GetIoReader(ctx context.Context, _ []byte, _ file
 // answerable. Then free the block and require the entry to be evicted after all,
 // because declining must defer the release, never abandon it.
 func TestLastValidatedBlocksEviction_DoesNotStallTheCache(t *testing.T) {
+	t.Parallel()
+
 	tSettings := test.CreateBaseTestSettings(t)
 
 	store := &blockingSubtreeStore{entered: make(chan struct{}, 1), release: make(chan struct{})}

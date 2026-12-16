@@ -73,6 +73,8 @@ func storeSubtree(t testing.TB, store *blob_memory.Memory, hashes []chainhash.Ha
 // is the distinct count (a hash present in two subtrees counts once), Exists is exact,
 // and it is frozen when returned, whatever the size hint.
 func TestCreateTransactionMap_MatchesReferenceSet(t *testing.T) {
+	t.Parallel()
+
 	const perSubtree = 1024
 
 	stp, store := newTxMapTestProcessor(t)
