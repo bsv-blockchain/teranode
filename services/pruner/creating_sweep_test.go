@@ -2778,8 +2778,8 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			for i := len(tentative) - 1; i >= 0; i-- {
 				require.Equal(t, utxo.MultiTxFailed, results[i+1].Status)
 
-				md := &meta.Data{}
-				require.NoError(t, store.GetMeta(ctx, tentative[i].TxIDChainHash(), md))
+				md, err := store.Get(ctx, tentative[i].TxIDChainHash(), fields.Creating, fields.BlockIDs, fields.LanePosition)
+				require.NoError(t, err)
 				require.True(t, md.Creating, "precondition: tx %d is tentative", i+1)
 				require.Empty(t, md.BlockIDs, "precondition: tx %d carries no block", i+1)
 				require.Equal(t, step.Stamps(), md.LanePosition != lane.None, "precondition: tx %d carries a lane position at lanes only", i+1)
