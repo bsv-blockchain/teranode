@@ -130,7 +130,9 @@ func benchStoreWith(b *testing.B, tune func(*settings.Settings)) (*Store, contex
 	                       DROP TABLE IF EXISTS tx_ident CASCADE;
 	                       DROP TABLE IF EXISTS tx_body CASCADE;
 	                       DROP TABLE IF EXISTS applied_block CASCADE;
-	                       DROP TABLE IF EXISTS applied_chunk CASCADE;`)
+	                       DROP TABLE IF EXISTS applied_chunk CASCADE;
+	                       DROP TABLE IF EXISTS tx_body_carry CASCADE;
+	                       DROP TABLE IF EXISTS utxoset_widths CASCADE;`)
 	pool.Close()
 
 	u, err := url.Parse(dsn)

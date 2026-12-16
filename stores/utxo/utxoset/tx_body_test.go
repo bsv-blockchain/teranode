@@ -550,6 +550,11 @@ func benchCarryScanCount(b *testing.B, retention uint32) {
 	seedWaitingTxs(b, s, ctx, carryBenchTip+400, 1_000, "fresh")
 	seedMinedIdents(b, s, ctx, 200_000)
 
+	// A body partition for every height driven, so each pass has one falling due to drop.
+	for h := uint32(carryBenchTip - 300); h < carryBenchTip+200; h += s.widths.TxBody {
+		require.NoError(b, s.ensureTxBodyPartition(ctx, h))
+	}
+
 	scans := func() int64 {
 		time.Sleep(11 * time.Second) // idle backends flush their statistics within ten seconds
 
