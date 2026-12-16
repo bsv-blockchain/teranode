@@ -291,12 +291,23 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 
 	go func() { opened <- s.openRetention(ctx, maturity) }()
 
+	// Both wait on the record's lock before the first commits, so the store open read no record.
+	require.Eventually(t, func() bool {
+		var waiting int
+		require.NoError(t, s.pool.QueryRow(ctx, `
+SELECT count(*) FROM pg_locks
+ WHERE locktype = 'advisory' AND NOT granted
+   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&waiting))
+
+		return waiting == 2
+	}, 10*time.Second, 20*time.Millisecond, "both openers wait on the first's lock")
+
 	select {
 	case r := <-second:
 		t.Fatalf("the second opener finished while the first held the record's lock: %v, %v", r.w, r.err)
 	case err := <-opened:
 		t.Fatalf("the store opened while the first held the record's lock: %v", err)
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 
 	require.NoError(t, first.Commit(ctx))
