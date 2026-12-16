@@ -68,11 +68,11 @@ func (u *UtxoStoreSettings) LaneStrict() bool {
 }
 
 // RunningCapActs reports whether block assembly's running cap locks and drops what is over it, rather
-// than only counting it: under strict lane input, except at lanes. The cap's lock takes a record whose
-// unmined mark is still set as unmined, and at lanes a block no longer clears that mark
-// (StopsMinedWrites), so the lock could take a transaction a block already mined.
+// than only counting it: under strict lane input. At lanes, where a block no longer clears the unmined
+// mark or unlocks a record (StopsMinedWrites), the cap judges "mined" from the lane index and block
+// assembly unlocks what a block it moves onto mines (services/blockassembly/subtreeprocessor).
 func (u *UtxoStoreSettings) RunningCapActs() bool {
-	return u.LaneStrict() && !u.LaneMigration.StopsMinedWrites()
+	return u.LaneStrict()
 }
 
 // SetLaneConversionFinished records whether the newest historical lane conversion segment is

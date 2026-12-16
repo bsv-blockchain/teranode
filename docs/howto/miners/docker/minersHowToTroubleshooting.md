@@ -164,12 +164,14 @@ the last 30 seconds. A check that panics is counted in
 `teranode_utxo_stuck_flag_check_panics_total` and logged at Error level with its
 stack.
 
-At `utxostore_laneMigration` `rows`, or `shadow` once the historical lane
-conversion has finished, block assembly drops an unmined transaction whose lane
+At `utxostore_laneMigration` `rows` and `lanes`, or `shadow` once the historical
+lane conversion has finished, block assembly drops an unmined transaction whose lane
 position is older than the running cap (`utxostore_unminedTxRetention` blocks,
 default 144), along with every pooled
-transaction that spends it, and locks their records first. At `lanes` it only
-counts them (`action="counted"`) and locks nothing. A spend of a dropped
+transaction that spends it, and locks their records first. At `lanes`, where a
+block no longer writes to the records it mines, block assembly judges whether a
+transaction is mined from the lane index, and unlocks a dropped transaction
+itself when it moves onto the block that mines it. A spend of a dropped
 transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. On
 Aerospike the lock covers a transaction's first record only, so a spend of its
 output 128 or later (`utxostore_utxoBatchSize`) is accepted by the validator;
@@ -184,7 +186,11 @@ needs doing by hand: on restart, block assembly's reload judges every unmined
 record by its lane position, locks each one over the cap that the longest chain
 has not mined, and leaves them out of the template
 (`teranode_blockassembly_reload_running_cap_total{kind="locked"}` counts them).
-If that lock fails, block assembly does not start and retries the reload.
+If that lock fails, block assembly does not start and retries the reload. At
+`lanes` the reload judges those records from the lane index, which loads in the
+background after a restart, so it can wait for the index and logs one warning ("waiting for the lane index to
+judge"). At startup that wait has no time limit; a reset's reload gives up
+after 30 seconds and retries.
 
 ## Grafana Shows No Data
 

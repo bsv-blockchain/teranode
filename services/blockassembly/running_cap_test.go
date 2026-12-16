@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -19,7 +20,10 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -189,6 +193,40 @@ func (it capPositionIterator) Next(ctx context.Context) ([]*utxo.UnminedTransact
 	return batch, err
 }
 
+// installCapLaneIndex makes the process's lane index hold block assembly's current block, whose rows
+// take lane 3's position 1 and the positions mined, so lane 3 is known to the index.
+func installCapLaneIndex(t *testing.T, ba *BlockAssembler, mined ...uint64) {
+	t.Helper()
+
+	installCapLaneIndexIn(t, ba, 3, append([]uint64{1}, mined...)...)
+}
+
+// installCapLaneIndexIn is installCapLaneIndex with rows taking only the positions given, all in laneNum.
+func installCapLaneIndexIn(t *testing.T, ba *BlockAssembler, laneNum uint8, positions ...uint64) {
+	t.Helper()
+
+	header, height := ba.CurrentBlock()
+
+	taken := roaring64.New()
+	for _, pos := range positions {
+		if lane.Valid(pos) {
+			_, pos = lane.Unpack(pos)
+		}
+
+		taken.Add(pos)
+	}
+
+	rows, err := lane.BuildMapRows(laneNum, taken)
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: height, Hash: *header.Hash(), Parent: *header.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*header.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+}
+
 // createCapRecord creates a tx spending output 0 of parent at the lane position, locked or not.
 func createCapRecord(t *testing.T, store *capPositionStore, parent chainhash.Hash, seed uint64, position uint64, locked bool) chainhash.Hash {
 	t.Helper()
@@ -234,19 +272,20 @@ func capRecordLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
 }
 
 // The validator-unlock race left S locked over the cap and its child C unlocked. Under strict lane
-// input the reload loads neither and locks C again; fresh and quiet-lane records load as today, and
-// at shadow before the conversion, and at lanes, everything loads and is only counted.
+// input, at lanes too, the reload loads neither and locks C again; fresh and quiet-lane records load
+// as today, and at shadow before the conversion everything loads and is only counted.
 func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	for _, diskSort := range []bool{false, true} {
-		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
-			strict := step == "strict"
+		for _, step := range []string{"strict", "shadow count only", "lanes"} {
+			strict := step != "shadow count only"
 			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
 				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", diskSort, capReloadClient{})
 
-				if step == "lanes count only" {
+				if step == "lanes" {
 					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+					installCapLaneIndex(t, ba)
 				}
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
@@ -284,20 +323,20 @@ func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 }
 
 // Where the cap acts a reload that cannot read the cap, or reads one with an unknown lane (which caps
-// nothing), fails and is retried; at shadow before the conversion, and at lanes, it loads as today.
+// nothing), fails and is retried, at lanes too; at shadow before the conversion it loads as today.
 func TestRunningCapReloadCapReadFailure(t *testing.T) {
 	for _, failure := range []capReloadClient{
 		{err: errors.NewServiceError("blockchain unavailable")},
 		{unknown: []uint8{3}},
 	} {
-		for _, step := range []string{"strict", "shadow count only", "lanes count only"} {
-			strict := step == "strict"
+		for _, step := range []string{"strict", "shadow count only", "lanes"} {
+			strict := step != "shadow count only"
 			name := map[bool]string{true: "read fails", false: "unknown lane"}[failure.err != nil] + ", " + step
 
 			t.Run(name, func(t *testing.T) {
 				ba, utxoStore := newCapReloadTest(t, step != "shadow count only", false, failure)
 
-				if step == "lanes count only" {
+				if step == "lanes" {
 					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 				}
 
@@ -324,26 +363,90 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 // fails the load, which the retry locks.
 func TestRunningCapReloadLock(t *testing.T) {
 	// A record read locked may be mined before the lock too, so it goes through the lock as well.
-	for _, diskSort := range []bool{false, true} {
-		for _, readLocked := range []bool{false, true} {
-			t.Run(fmt.Sprintf("a record the lock reports mined is left as it is and its child loads, disk sort %t, read locked %t", diskSort, readLocked), func(t *testing.T) {
-				ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
+	// At lanes the lane rows say it is mined, not the store, and the reload unlocks it, since no block
+	// wrote the record.
+	for _, atLanes := range []bool{false, true} {
+		for _, diskSort := range []bool{false, true} {
+			for _, readLocked := range []bool{false, true} {
+				t.Run(fmt.Sprintf("a record the lock reports mined is left as it is and its child loads, at lanes %t, disk sort %t, read locked %t", atLanes, diskSort, readLocked), func(t *testing.T) {
+					ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
 
-				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)
-				child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), true)
-				other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
-				utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
-				locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
+					stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)
+					child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), true)
+					other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
 
-				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+					if atLanes {
+						ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+						installCapLaneIndex(t, ba, lane.Pack(3, 5))
+					} else {
+						utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
+					}
+					locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
 
-				require.False(t, capRecordLocked(t, utxoStore, stuck), "the block's mine unlocked it, and the lock left it so")
-				require.True(t, capRecordLocked(t, utxoStore, other))
-				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
-				require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of the mined record loads")
-				require.False(t, capRecordLocked(t, utxoStore, child), "and is unlocked as any record is")
-				require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
-				require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
+					require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+					require.False(t, capRecordLocked(t, utxoStore, stuck), "the block's mine unlocked it, and the lock left it so")
+					require.True(t, capRecordLocked(t, utxoStore, other))
+					require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+					require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of the mined record loads")
+					require.False(t, capRecordLocked(t, utxoStore, child), "and is unlocked as any record is")
+					require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
+					require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
+				})
+			}
+		}
+	}
+
+	// At lanes a record the lane index cannot judge yet is judged again: at startup the load waits for
+	// the index, and a reset's load gives up after reloadCapJudgeTimeout for the reset's own retry.
+	for _, how := range []string{"not ready", "has not loaded block assembly's block", "holds nothing of the lane"} {
+		for _, atStartup := range []bool{true, false} {
+			t.Run(fmt.Sprintf("at lanes, startup %v, the lane index %s", atStartup, how), func(t *testing.T) {
+				setReloadCapJudgeWait(t, 100*time.Millisecond, 10*time.Millisecond)
+
+				ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+
+				switch how {
+				case "not ready":
+					lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+				case "has not loaded block assembly's block":
+					idx := lane.NewIndex(lane.DefaultSettleDepth)
+					other := chainhash.HashH([]byte("another block"))
+					require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: other}, nil))
+					require.NoError(t, idx.SetTip(other))
+					lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+				default:
+					installCapLaneIndexIn(t, ba, 4, 1)
+				}
+
+				if !atStartup {
+					require.Error(t, ba.loadUnminedTransactions(t.Context(), true))
+					require.False(t, capRecordLocked(t, utxoStore, stuck))
+
+					installCapLaneIndex(t, ba)
+					require.NoError(t, ba.loadUnminedTransactions(t.Context(), true))
+					require.True(t, capRecordLocked(t, utxoStore, stuck), "the retry judges it unmined and locks it")
+
+					return
+				}
+
+				done := make(chan error, 1)
+				go func() { done <- ba.loadUnminedTransactions(t.Context(), false) }()
+
+				require.Never(t, func() bool { return len(done) > 0 }, 300*time.Millisecond, 10*time.Millisecond, "startup waits past the reset's bound")
+
+				installCapLaneIndex(t, ba)
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("the startup load did not judge once the index could")
+				}
+
+				require.True(t, capRecordLocked(t, utxoStore, stuck), "judged unmined once the index can, and locked")
 			})
 		}
 	}
@@ -539,4 +642,15 @@ func TestUnminedAgeHeight(t *testing.T) {
 	require.False(t, OverUnminedCap(91, 100, 10))
 	require.False(t, OverUnminedCap(0, 100, 10), "unknown age")
 	require.False(t, OverUnminedCap(120, 100, 10), "dated above the tip")
+}
+
+// setReloadCapJudgeWait sets how long a reset's reload waits for the lane index and the pause between
+// its tries, for one test.
+func setReloadCapJudgeWait(t *testing.T, timeout, retry time.Duration) {
+	t.Helper()
+
+	oldTimeout, oldRetry := reloadCapJudgeTimeout, reloadCapJudgeRetry
+	reloadCapJudgeTimeout, reloadCapJudgeRetry = timeout, retry
+
+	t.Cleanup(func() { reloadCapJudgeTimeout, reloadCapJudgeRetry = oldTimeout, oldRetry })
 }
