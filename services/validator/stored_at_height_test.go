@@ -1,16 +1,19 @@
 package validator
 
 import (
+	"context"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -107,6 +110,49 @@ func TestCheckStoredTxAtHeight(t *testing.T) {
 		err = CheckStoredTxAtHeight(nonFinal, parents, height, tSettings, blockOptions(0))
 		require.True(t, errors.Is(err, errors.ErrProcessing), "%v", err)
 		require.False(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
+	})
+
+	// At utxostore_laneMigration lanes a coinbase's record lists no block: its height comes from the
+	// block its coinbase-lane position names. Without that source, or outside that lane, it is an error.
+	t.Run("a coinbase takes its height from its coinbase-lane block at lanes", func(t *testing.T) {
+		ctx := t.Context()
+
+		utxoStoreURL, err := url.Parse("sqlitememory:///stored_at_height_lanes")
+		require.NoError(t, err)
+
+		utxoStore, err := sql.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, utxoStoreURL)
+		require.NoError(t, err)
+		utxoStore.RawDB().SetMaxOpenConns(1)
+
+		heights := func(_ context.Context, blockID uint32) (uint32, error) {
+			if blockID == 7 {
+				return coinbaseHeight, nil
+			}
+
+			return 0, errors.NewBlockNotFoundError("block %d", blockID)
+		}
+
+		inLane := transactions.Create(t, transactions.WithCoinbaseData(300, "/in lane/"), transactions.WithP2PKHOutputs(1, 100_000, publicKey))
+		outOfLane := transactions.Create(t, transactions.WithCoinbaseData(301, "/out of lane/"), transactions.WithP2PKHOutputs(1, 100_000, publicKey))
+		unknownBlock := transactions.Create(t, transactions.WithCoinbaseData(302, "/unknown block/"), transactions.WithP2PKHOutputs(1, 100_000, publicKey))
+
+		for tx, pos := range map[*bt.Tx]uint64{inLane: lane.CoinbasePosition(7), outOfLane: lane.Pack(9, 7), unknownBlock: lane.CoinbasePosition(8)} {
+			_, err = utxoStore.Create(ctx, tx, coinbaseHeight, utxostore.WithLanePosition(pos))
+			require.NoError(t, err)
+		}
+
+		parent, err := readInputParent(ctx, utxoStore, inLane.TxIDChainHash(), heights)
+		require.NoError(t, err)
+		require.Equal(t, InputParent{IsCoinbase: true, Height: coinbaseHeight}, parent)
+
+		_, err = readInputParent(ctx, utxoStore, inLane.TxIDChainHash(), nil)
+		require.ErrorContains(t, err, "has no block height", "off and shadow keep today's answer")
+
+		_, err = readInputParent(ctx, utxoStore, outOfLane.TxIDChainHash(), heights)
+		require.ErrorContains(t, err, "has no block height")
+
+		_, err = readInputParent(ctx, utxoStore, unknownBlock.TxIDChainHash(), heights)
+		require.True(t, errors.Is(err, errors.ErrProcessing), "%v", err)
 	})
 
 	t.Run("one parent per input", func(t *testing.T) {

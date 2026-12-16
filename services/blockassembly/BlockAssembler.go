@@ -2651,7 +2651,7 @@ func (b *BlockAssembler) replayConflictIntent(ctx context.Context, intent utxo.C
 // the run may have flipped.
 func (b *BlockAssembler) processConflictingAndEvict(ctx context.Context, intent utxo.ConflictIntent, winners []chainhash.Hash) error {
 	_, allMarkedConflicting, err := utxo.ProcessConflicting(ctx, b.utxoStore, intent.BlockHeight, intent.BlockHash, winners, nil,
-		utxo.NewAncestryGuard(b.blockchainClient.CheckBlockIsAncestorOfBlock), b.conflictIntentRefusalHandler(intent.BlockHash), utxo.WithDeferredConflictCompletion(), utxo.WithRecoveryChainGuard(b.currentChainGuard()),
+		subtreeprocessor.AncestryGuard(b.blockchainClient, b.settings), b.conflictIntentRefusalHandler(intent.BlockHash), utxo.WithDeferredConflictCompletion(), utxo.WithRecoveryChainGuard(b.currentChainGuard()),
 		b.conflictIntentConfirmedLoserHandler(intent.BlockHash),
 		utxo.WithConflictEvictor(b.txMetaEvictor.Evict))
 
@@ -6460,7 +6460,7 @@ func (b *BlockAssembler) assemblyReachedBlock(ctx context.Context, blockHash cha
 // currentChainGuard protects transactions confirmed on the current chain during conflict recovery.
 // It resolves block IDs so a forward rollback accepts the winners' own block.
 func (b *BlockAssembler) currentChainGuard() utxo.CurrentChainGuard {
-	return subtreeprocessor.CurrentChainGuard(b.blockchainClient)
+	return subtreeprocessor.CurrentChainGuard(b.blockchainClient, b.settings)
 }
 
 // staleTipGrace is how long block assembly may remain on the same tip behind the blockchain before the gap counts as a stall.

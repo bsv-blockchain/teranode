@@ -26,6 +26,7 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 )
@@ -641,6 +642,10 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	}
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
+	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's,
+	// loaded on first use and reused for every transaction of the block.
+	laneChain := lanereader.Current().ParentJudge(ctx, *block.Header.HashPrevBlock)
+
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
 		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] Failed to get block headers from blockchain client", err))
@@ -747,9 +752,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			if batchTxCount > 0 {
 				var procErr error
 				if batched {
-					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds)
+					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, laneChain)
 				} else {
-					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, addTXToBlockAssembly)
+					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, laneChain, addTXToBlockAssembly)
 				}
 
 				if procErr != nil {
@@ -807,7 +812,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	// Reuse the FSM state captured once at the top of CheckBlockSubtrees so this
 	// closure and processTransactionsInLevels cannot diverge across a transition:
 	// both build their options with blockTxValidatorOptions.
-	subtreeValidatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
+	subtreeValidatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, laneChain, addTXToBlockAssembly)
 
 	validateSubtree := func(validateCtx context.Context, subtreeHash chainhash.Hash) (*subtreepkg.Subtree, error) {
 		v := ValidateSubtree{
@@ -822,7 +827,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			validateCtx,
 			v,
 			block.Height,
-			blockIds,
+			blockIds, laneChain,
 			subtreeValidatorOptions...,
 		)
 	}
@@ -902,6 +907,10 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	// Anchored on the candidate's parent, so a side-fork candidate is measured
 	// against ITS ancestry rather than the node's current best chain. Same
 	// source as the full-validation path below.
+	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's,
+	// loaded on first use and reused for every transaction of the block.
+	laneChain := lanereader.Current().ParentJudge(ctx, *block.Header.HashPrevBlock)
+
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
 		return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to get block headers for cached-subtree check", block.Hash().String(), err)
@@ -921,11 +930,11 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 		return errors.NewProcessingError("[CheckBlockSubtrees][%s] candidate-parent MTP for cached-subtree check", block.Hash().String(), err)
 	}
 
-	atHeightOptions := validator.ProcessOptions(
+	atHeightOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCandidateBlockTime(candidateBlockTime),
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	for _, txHash := range conflictingTxHashes {
 		// A conflicting record may have been created by another candidate block at another
@@ -961,7 +970,7 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	// it through the chain. A walk-budget or store failure stays retryable
 	// instead of permanently marking the block invalid, unless another
 	// member read is proven mined on the candidate chain.
-	notFound, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxHashes, blockIds, skipMissingRecords)
+	notFound, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxHashes, blockIds, laneChain, skipMissingRecords)
 	if err != nil {
 		return errors.NewProcessingError("[CheckBlockSubtrees][%s] cached subtree conflicts with the candidate chain", block.Hash().String(), err)
 	}
@@ -1629,7 +1638,7 @@ func (u *Server) readTransactionsFromSubtreeDataStream(subtree *subtreepkg.Subtr
 // the candidate block height before BDK/BIP68 consume the heights. See the
 // consensus-safety discussion on the validateSubtree closure in
 // CheckBlockSubtrees — the same three contract conditions apply here.
-func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, addTXToBlockAssembly bool) error {
+func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, addTXToBlockAssembly bool) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "processTransactionsInLevels",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[processTransactionsInLevels] Processing %d transactions at block height %d", len(allTransactions), blockHeight),
@@ -1662,17 +1671,17 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		u.logger.Debugf("[processTransactionsInLevels] Pre-check: %d/%d transactions missed in cache, checking UTXO store", missed, len(txHashes))
 
 		batched := u.settings.SubtreeValidation.BatchMissingTransactions
-		missed, err = u.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, blockIds, batched, false, true)
+		missed, err = u.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, blockIds, laneChain, batched, false, true)
 		if err != nil {
 			return errors.NewProcessingError("[processTransactionsInLevels] Failed to check txMeta store", err)
 		}
 	}
 
-	storedConflictingOptions := validator.ProcessOptions(
+	storedConflictingOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCandidateBlockTime(candidateBlockTime),
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	if err = u.checkStoredConflictingAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, storedConflictingOptions); err != nil {
 		return err
@@ -1730,7 +1739,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	// from a single FSM read, so this pass and the validateSubtree closure cannot
 	// diverge across an FSM transition. Bulk catch-up disables the hand-off; a
 	// short catch-up from RUNNING can explicitly keep it on.
-	validatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
+	validatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, laneChain, addTXToBlockAssembly)
 
 	// Pre-process validation options
 	processedValidatorOptions := validator.ProcessOptions(validatorOptions...)
@@ -1863,7 +1872,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			g.Go(func() error {
 				// Use existing blessMissing logic for validation. The wrapper drops the
 				// accepted-but-unlock-failed signal this path needs, so call blessMissing direct.
-				txMeta, unlockFailed, err := u.blessMissing(gCtx, blockHash, subtreeHash, tx, blockHeight, blockIds, &levelValidatorOptions)
+				txMeta, unlockFailed, err := u.blessMissing(gCtx, blockHash, subtreeHash, tx, blockHeight, blockIds, laneChain, &levelValidatorOptions)
 
 				// Queue an accepted-but-locked parent for this level's unlock retry before handling
 				// err: the record is spent, created and delivered either way, and children in the next
@@ -2225,7 +2234,7 @@ func (c candidateForkMTPs) options() []validator.Option {
 // blockTxValidatorOptions are the options CheckBlockSubtrees validates a candidate block's
 // transactions with, on the level path (processTransactionsInLevels) and in its validateSubtree
 // closure, so the two cannot drift apart.
-func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, addTXToBlockAssembly bool) []validator.Option {
+func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, laneChain *lanereader.ParentJudge, addTXToBlockAssembly bool) []validator.Option {
 	opts := []validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithInBlock(true),
@@ -2237,6 +2246,7 @@ func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint3
 	}
 
 	opts = append(opts, candidateFork.options()...)
+	opts = append(opts, laneChainOptions(laneChain)...)
 
 	if !addTXToBlockAssembly {
 		opts = append(opts, validator.WithAddTXToBlockAssembly(false))
