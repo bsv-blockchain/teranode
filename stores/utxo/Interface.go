@@ -394,9 +394,16 @@ type CreateOptions struct {
 	// lane position other than the one the create carries, which the create records on the record
 	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
 	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
-	// A pointer, so this struct stays in its 144-byte size class (TestCreateOptionsSize). Only
+	// A pointer, so this struct stays in its size class (TestCreateOptionsSize). Only
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32
+
+	// CreatedAfter is the latest createdAt, in Unix milliseconds, of the record's parents, which the
+	// validator reads with them. Aerospike and utxoset stamp the record's createdAt after it, so a
+	// child sorts after its parents on the unmined reload even when the parent was stamped by a host
+	// whose clock is ahead of this one. SQL and pebble ignore it: one clock stamps every row. Zero
+	// sets no floor.
+	CreatedAfter int64
 }
 
 // WithMinedBlockInfo returns a CreateOption that sets the block IDs for a UTXO.
@@ -569,6 +576,13 @@ func WithParentLanePositions(positions []uint64) CreateOption {
 	}
 }
 
+// WithCreatedAfter names the latest createdAt of the record's parents; see CreateOptions.CreatedAfter.
+func WithCreatedAfter(ms int64) CreateOption {
+	return func(o *CreateOptions) {
+		o.CreatedAfter = ms
+	}
+}
+
 // WithSlotMovesOwed names the input indexes whose slot moves the create records as owed; see
 // CreateOptions.SlotMovesOwed.
 func WithSlotMovesOwed(inputs []uint32) CreateOption {
@@ -729,6 +743,9 @@ type ParentOutput struct {
 	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
 	// on; it is false otherwise.
 	Unmined bool
+	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
+	// store did not read it.
+	CreatedAt int64
 	// Err is set when this outpoint could not be answered; Status is then Unknown.
 	Err error
 }

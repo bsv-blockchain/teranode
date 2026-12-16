@@ -1966,6 +1966,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	txExternal := make(map[chainhash.Hash]bool, len(batchRecords))
 	txHeights := make(map[chainhash.Hash][]uint32, len(batchRecords))
 	heightErrors := make(map[chainhash.Hash]error)
+	// Per parent: its createdAt, which the validator gives the child's create (utxo.WithCreatedAfter).
+	txCreatedAt := make(map[chainhash.Hash]int64, len(batchRecords))
 	// Per parent, with lane positions on: its own lane position, for the validator to copy onto the
 	// child. A parent with none, or a bin that does not parse, is left out and answers zero. And
 	// the coinbases, for the lanes shadow; a bin that does not parse answers false.
@@ -2012,6 +2014,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			heightErrors[previousTxHash] = heightsErr
 		} else {
 			txHeights[previousTxHash] = blockHeights
+		}
+
+		if createdAt, ok := bins[fields.CreatedAt.String()].(int); ok {
+			txCreatedAt[previousTxHash] = int64(createdAt)
 		}
 
 		if position, ok := lanePositionFromBins(bins); laneShadow && ok {
@@ -2087,6 +2093,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 					txid: previousTxHash, items: itemsByParent[previousTxHash], outputs: indexedOutputs, readErr: indexedErr,
 					creationHeight: creationHeight, heights: blockHeights, heightsErr: heightsErr,
 					lane: txLanes[previousTxHash], coinbase: txCoinbases[previousTxHash], unmined: txUnmined[previousTxHash],
+					createdAt: txCreatedAt[previousTxHash],
 				})
 
 				continue
@@ -2104,7 +2111,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
 			// parents on mainnet-aero at block 823,236.
 			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
-				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash])
+				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash], txCreatedAt[previousTxHash])
 
 			continue
 		} else {
@@ -2137,6 +2144,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 				batchItem.answer.LanePosition = txLanes[parentTxID]
 				batchItem.answer.IsCoinbase = txCoinbases[parentTxID]
 				batchItem.answer.Unmined = txUnmined[parentTxID]
+				batchItem.answer.CreatedAt = txCreatedAt[parentTxID]
 			}
 
 			batchItem.complete(nil)
@@ -2189,7 +2197,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 // for the whole batch. outputs is nil when the read failed with readErr. lane, coinbase and unmined
 // are the parent's own lane position, coinbase flag and unmined marker, for parent-output items.
 func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs externalOutputSource, readErr error,
-	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool) {
+	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool, createdAt int64) {
 	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
 	// share one copy of its script (see oncePerIndex for which scripts).
 	var outputAt func(vout uint32) *bt.Output
@@ -2204,6 +2212,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
 				item.answer.LanePosition = lane
 				item.answer.IsCoinbase = coinbase
 				item.answer.Unmined = unmined
+				item.answer.CreatedAt = createdAt
 			}
 
 			item.complete(nil)
@@ -2806,10 +2815,11 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 // keyed to their creation height, and so parent-output items can report it. With lane positions on
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
 // and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase), and its unmined marker
-// (utxo.ParentOutput.Unmined).
+// (utxo.ParentOutput.Unmined). CreatedAt is read for the validator to stamp the child after it
+// (utxo.ParentOutput.CreatedAt).
 var (
-	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
+	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.CreatedAt}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.CreatedAt, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The

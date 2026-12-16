@@ -116,12 +116,13 @@ func TestCreateOptionsStillSetWhatTheySay(t *testing.T) {
 
 // CreateOptions is allocated once per create, so a new field must not move it up a size class.
 func TestCreateOptionsSize(t *testing.T) {
-	// 144, the whole of the 144-byte size class: the 112 it was plus ParentLanePositions' slice
-	// header, which a create with lane positions on fills and one with them off leaves nil, and the
-	// SlotMovesOwed pointer, nil unless two validators raced. Carrying the parents' positions to the
-	// store needs some field here, and any field moves it past 112; the PR that added it measured the
-	// create benchmark before and after. One more byte moves every create to the 160-byte class.
-	require.Equal(t, uintptr(144), unsafe.Sizeof(CreateOptions{}))
+	// 152, in the 160-byte size class: the 112 it was plus ParentLanePositions' slice header, which a
+	// create with lane positions on fills and one with them off leaves nil, the SlotMovesOwed
+	// pointer, nil unless two validators raced, and CreatedAfter, the parents' latest createdAt,
+	// which moved it out of the 144-byte class because no padding was left. Carrying the parents'
+	// positions to the store needs some field here, and any field moves it past 112; the PR that
+	// added it measured the create benchmark before and after. One more 8-byte field fills 160.
+	require.Equal(t, uintptr(152), unsafe.Sizeof(CreateOptions{}))
 }
 
 // TestTakeDoesNotAllocate holds the point of taking lane positions in the store: with a source set,
