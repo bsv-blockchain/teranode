@@ -89,8 +89,17 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 
 	more := it.rows.Next()
 	if !more {
+		// Next also returns false when the fetch fails; that is a fault, not the end of the rows.
+		rowsErr := it.rows.Err()
+
 		if err := it.Close(); err != nil {
 			it.store.logger.Warnf(errFailedCloseIterator, err)
+		}
+
+		if rowsErr != nil {
+			it.err = rowsErr
+
+			return nil, it.err
 		}
 
 		return nil, nil
@@ -219,14 +228,26 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 		var blockId uint32
 
 		if err = rows2.Scan(&blockId); err != nil {
-			if err = it.Close(); err != nil {
-				it.store.logger.Warnf(errFailedCloseIterator, err)
+			if closeErr := it.Close(); closeErr != nil {
+				it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 			}
 
-			return nil, err
+			it.err = err
+
+			return nil, it.err
 		}
 
 		blockIds = append(blockIds, blockId)
+	}
+
+	if err = rows2.Err(); err != nil {
+		if closeErr := it.Close(); closeErr != nil {
+			it.store.logger.Warnf(errFailedCloseIterator, closeErr)
+		}
+
+		it.err = err
+
+		return nil, it.err
 	}
 
 	return &utxo.UnminedTransaction{

@@ -2129,6 +2129,10 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 			data.BlockHeights = append(data.BlockHeights, blockHeight)
 			data.SubtreeIdxs = append(data.SubtreeIdxs, subtreeIdx)
 		}
+
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	if contains(bins, fields.ConflictingChildren) {
@@ -2158,6 +2162,10 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 			}
 
 			data.ConflictingChildren = append(data.ConflictingChildren, chainhash.Hash(spendingDataBytes))
+		}
+
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -3367,6 +3375,16 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		}
 		resultMap[r.batchIdx] = r
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		if isDeadlock(err) {
+			return true
+		}
+		for _, item := range batch {
+			item.errCh <- errors.NewStorageError("[Spend] failed: reading bulk SELECT results", err)
+		}
+		return false
+	}
 	if err := rows.Close(); err != nil {
 		if isDeadlock(err) {
 			return true
@@ -3734,6 +3752,14 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 
 			updatedSet[bIdx] = true
 		}
+		if err := uRows.Err(); err != nil {
+			uRows.Close()
+			if isDeadlock(err) {
+				return true
+			}
+			failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: reading bulk UPDATE results", err)
+			return false
+		}
 		if err := uRows.Close(); err != nil {
 			if isDeadlock(err) {
 				return true
@@ -3843,6 +3869,14 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				// else with our exact spending_data. Treat it as an idempotent
 				// match for DAH-healing purposes too.
 				lateMatch(bIdx, recorded, spenderExists, true)
+			}
+			if err := iRows.Err(); err != nil {
+				iRows.Close()
+				if isDeadlock(err) {
+					return true
+				}
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: reading concurrent-idempotent re-check", err)
+				return false
 			}
 			if err := iRows.Close(); err != nil {
 				if isDeadlock(err) {
@@ -5535,6 +5569,12 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 		idToTx[row.id] = row
 		hashToTx[row.hash] = row
 	}
+
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+
 	rows.Close()
 
 	// Mark not-found transactions
@@ -5803,7 +5843,7 @@ func (s *Store) batchDecorateBlockIDs(ctx context.Context, ids []int, idToTx map
 		row.data.SubtreeIdxs = append(row.data.SubtreeIdxs, subtreeIdx)
 	}
 
-	return nil
+	return rows.Err()
 }
 
 // PreviousOutputsDecorate fetches output information for transaction inputs.

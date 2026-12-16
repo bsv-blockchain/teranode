@@ -4666,6 +4666,12 @@ type driverFaultRow struct {
 	// shared is set on a read-only method: one fixture serves every run, so what it reads does not
 	// grow from run to run.
 	shared bool
+	// keepsContext is set on a method that must return a cancellation bare, not inside a storage
+	// error.
+	keepsContext bool
+	// bestEffortCall is the number of a call whose failure the method logs and carries on past by
+	// design; zero means none.
+	bestEffortCall int
 }
 
 func drainUnmined(ctx context.Context, it utxo.UnminedTxIterator, err error) error {
@@ -4849,10 +4855,10 @@ func driverFaultRows() []driverFaultRow {
 		{name: "RestoreConflictSpends", prepare: spendChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
 			return s.RestoreConflictSpends(ctx, f.spends, 2)
 		}},
-		{name: "SetConflictLocks", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+		{name: "SetConflictLocks", keepsContext: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
 			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true)
 		}},
-		{name: "SetConflictLocks unlock", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+		{name: "SetConflictLocks unlock", keepsContext: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
 			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
 		}},
 		{name: "ReleaseConflictLocks", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
@@ -4945,7 +4951,9 @@ func driverFaultRows() []driverFaultRow {
 		{name: "PrepareLaneSchema", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
 			return s.PrepareLaneSchema(ctx)
 		}},
-		{name: "pruner Prune", prepare: func(*testing.T, context.Context, *Store, *sweepFixture) {
+		// Call 1 is clearUnminedDeleteAtHeight, housekeeping the delete does not depend on; failing the
+		// prune there would let one slow statement stop every cycle's deletes.
+		{name: "pruner Prune", bestEffortCall: 1, prepare: func(*testing.T, context.Context, *Store, *sweepFixture) {
 			ResetPrunerServiceForTests()
 		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
 			svc, err := s.GetPrunerService()
@@ -4972,9 +4980,9 @@ func sweepIntent(f *sweepFixture) utxo.ConflictIntent {
 }
 
 // failEachCall runs row once for each of its driver calls, failing that call, and hands check the
-// call's number and the method's error. It stops after the first run that made fewer calls than the
-// one it failed, so every call the method makes is failed once.
-func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *driverFaults, row driverFaultRow, check func(n int, err error)) {
+// call's number, whether the method reached that call, and the method's error. It stops after the
+// first run that made fewer calls than the one it failed, so every call the method makes is failed once.
+func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *driverFaults, row driverFaultRow, check func(n int, reached bool, err error)) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -4998,7 +5006,7 @@ func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *drive
 		faults.arm(0)
 
 		require.NoError(t, ctx.Err(), "the run with call %d failed did not finish in time", n)
-		check(n, err)
+		check(n, calls >= n, err)
 
 		if calls < n {
 			return
@@ -5007,69 +5015,42 @@ func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *drive
 }
 
 // TestStoreMethods_ADriverFaultIsAStorageError fails each driver call an exported method makes, one
-// run per call, and requires every error that carries the fault to be a transient local error, as
-// the legacy park reads it. A bare driver error would make the park judge a good block bad.
+// run per call, first with a driver fault and then with a cancellation. A failed call must reach the
+// caller as a storage or context error, as the legacy park reads it: a swallowed fault or a bare one
+// turns a store fault into a verdict.
 func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
 	for _, backend := range faultBackends() {
-		t.Run(backend.name, func(t *testing.T) {
-			for _, row := range driverFaultRows() {
-				t.Run(row.name, func(t *testing.T) {
-					store, faults, ctx := backend.open(t)
-					t.Cleanup(ResetPrunerServiceForTests)
+		for _, kind := range []struct {
+			name string
+			err  error
+		}{{name: "fault"}, {name: "cancelled", err: context.Canceled}} {
+			t.Run(backend.name+"/"+kind.name, func(t *testing.T) {
+				for _, row := range driverFaultRows() {
+					t.Run(row.name, func(t *testing.T) {
+						store, faults, ctx := backend.open(t)
+						t.Cleanup(ResetPrunerServiceForTests)
 
-					var leaks []string
+						faults.failWith = kind.err
 
-					failEachCall(t, ctx, store, faults, row, func(n int, err error) {
-						if err != nil && strings.Contains(err.Error(), driverFaultError{}.Error()) &&
-							!errors.IsTransientLocalError(err) && !errors.IsContextError(err) {
-							leaks = append(leaks, fmt.Sprintf("call %d: %v", n, err))
-						}
+						var leaks []string
+
+						failEachCall(t, ctx, store, faults, row, func(n int, reached bool, err error) {
+							switch {
+							case !reached, n == row.bestEffortCall:
+							case err == nil:
+								leaks = append(leaks, fmt.Sprintf("call %d: swallowed", n))
+							case !errors.IsTransientLocalError(err) && !errors.IsContextError(err):
+								leaks = append(leaks, fmt.Sprintf("call %d: %v", n, err))
+							case kind.err != nil && row.keepsContext && errors.Is(err, errors.ErrStorageError):
+								leaks = append(leaks, fmt.Sprintf("call %d: cancellation became a store fault: %v", n, err))
+							}
+						})
+
+						require.Empty(t, leaks, "a failed call must reach the caller as a storage or context error")
 					})
-
-					require.Empty(t, leaks, "a driver fault must reach the caller as a storage error")
-				})
-			}
-		})
-	}
-}
-
-// A cancellation from SetConflictLocks's lock update or unlock read stays a context error, so the
-// caller sees its own cancellation rather than a store fault it would retry.
-func TestSetConflictLocks_ACancelledCallKeepsItsContextError(t *testing.T) {
-	var sqlite faultBackend
-
-	for _, backend := range faultBackends() {
-		if backend.name == "sqlite" {
-			sqlite = backend
-		}
-	}
-
-	require.NotNil(t, sqlite.open)
-
-	for _, row := range driverFaultRows() {
-		if row.name != "SetConflictLocks" && row.name != "SetConflictLocks unlock" {
-			continue
-		}
-
-		t.Run(row.name, func(t *testing.T) {
-			store, faults, ctx := sqlite.open(t)
-			t.Cleanup(ResetPrunerServiceForTests)
-
-			faults.failWith = context.Canceled
-			cancelled := 0
-
-			failEachCall(t, ctx, store, faults, row, func(n int, err error) {
-				if err == nil {
-					return
 				}
-
-				cancelled++
-				require.True(t, errors.IsContextError(err), "call %d: %v", n, err)
-				require.False(t, errors.Is(err, errors.ErrStorageError), "call %d: a cancellation became a store fault: %v", n, err)
 			})
-
-			require.Positive(t, cancelled, "no injected cancellation reached the caller")
-		})
+		}
 	}
 }
 
