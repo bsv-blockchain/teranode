@@ -1430,7 +1430,13 @@ func TestNoDeleteBeforeLastReader(t *testing.T) {
 
 			require.NoError(t, h.Store.Set(t.Context(), root, fileformat.FileTypeSubtreeMeta, []byte("meta"), options.WithDeleteAt(oldDAH)))
 
+			// The file store's Set reschedules an existing meta before it reports it exists; a store
+			// such as the memory store's does not, which is the store the meta's DAH update is for.
 			inner := blobfault.New(h.Store)
+			if !tc.subtreeExists {
+				inner = blobfault.New(existingKeepsDAHStore{Store: h.Store})
+			}
+
 			if tc.firstSetFails {
 				inner.OnSet(root, fileformat.FileTypeSubtreeMeta, blobfault.Rule{FailTimes: 1})
 			}
@@ -1454,4 +1460,25 @@ func TestNoDeleteBeforeLastReader(t *testing.T) {
 			h.RequireSafe(t)
 		})
 	}
+}
+
+// existingKeepsDAHStore refuses a Set of an existing file without touching its delete-at height,
+// as the memory store does; the file store moves the height first and then refuses.
+type existingKeepsDAHStore struct {
+	blob.Store
+}
+
+func (s existingKeepsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if !options.NewFileOptions(opts...).AllowOverwrite {
+		exists, err := s.Exists(ctx, key, fileType)
+		if err != nil {
+			return err
+		}
+
+		if exists {
+			return errors.NewBlobAlreadyExistsError("blob already exists")
+		}
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
 }

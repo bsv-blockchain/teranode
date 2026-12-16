@@ -1,0 +1,14 @@
+Undoes bsv-blockchain/teranode#2444: the pruner's blob deletion worker no longer marks a missing file tried this pass, so one pass spends every attempt and drops the row of a body still being written.
+Mutant-Package: ./services/pruner
+Mutant-Run: ^TestNoDeleteBeforeLastReader$
+
+diff --git a/services/pruner/blob_deletion_worker.go b/services/pruner/blob_deletion_worker.go
+index 11526c316c..ebd4adbb39 100644
+--- a/services/pruner/blob_deletion_worker.go
++++ b/services/pruner/blob_deletion_worker.go
+@@ -220,5 +220,4 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
+ 				notFoundCount++
+ 				missingIDs = append(missingIDs, deletion.Id)
+-				triedThisPass[deletion.Id] = struct{}{}
+
+ 				if int(deletion.RetryCount)+1 >= maxRetries {
