@@ -163,20 +163,24 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 
 	for rows.Next() {
 		if err = rows.Scan(scanTargets...); err != nil {
-			if err = it.Close(); err != nil {
-				it.store.logger.Warnf(errFailedCloseIterator, err)
+			if closeErr := it.Close(); closeErr != nil {
+				it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 			}
 
-			return nil, err
+			it.err = err
+
+			return nil, it.err
 		}
 
 		input, inputErr := scanRow.toInput(inputsQueryOutpoints)
 		if inputErr != nil {
-			if err = it.Close(); err != nil {
-				it.store.logger.Warnf(errFailedCloseIterator, err)
+			if closeErr := it.Close(); closeErr != nil {
+				it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 			}
 
-			return nil, inputErr
+			it.err = inputErr
+
+			return nil, it.err
 		}
 
 		tx.Inputs = append(tx.Inputs, input)
@@ -189,16 +193,20 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 			it.store.logger.Warnf(errFailedCloseIterator, err2)
 		}
 
-		return nil, err
+		it.err = err
+
+		return nil, it.err
 	}
 
 	txInpoints, err := subtree.NewTxInpointsFromInputs(tx.Inputs)
 	if err != nil {
-		if err = it.Close(); err != nil {
-			it.store.logger.Warnf(errFailedCloseIterator, err)
+		if closeErr := it.Close(); closeErr != nil {
+			it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 		}
 
-		return nil, errors.NewProcessingError("failed to create tx inpoints from inputs", err)
+		it.err = errors.NewProcessingError("failed to create tx inpoints from inputs", err)
+
+		return nil, it.err
 	}
 
 	blockIds := make([]uint32, 0, 2)

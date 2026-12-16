@@ -5014,10 +5014,9 @@ func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *drive
 	}
 }
 
-// TestStoreMethods_ADriverFaultIsAStorageError fails each driver call an exported method makes, one
-// run per call, first with a driver fault and then with a cancellation. A failed call must reach the
-// caller as a storage or context error, as the legacy park reads it: a swallowed fault or a bare one
-// turns a store fault into a verdict.
+// Fails each driver call of every exported method, with a driver fault and with a cancellation. Each
+// must reach the caller as a storage or context error: a swallowed or bare fault becomes a verdict
+// on a good block.
 func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
 	for _, backend := range faultBackends() {
 		for _, kind := range []struct {
