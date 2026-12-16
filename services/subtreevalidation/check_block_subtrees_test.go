@@ -34,6 +34,7 @@ import (
 	utxometa "github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/jarcoal/httpmock"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -1645,7 +1646,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 		var allTransactions []*bt.Tx
 		blockIds := make(map[uint32]bool)
 
-		err := server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err := server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.NoError(t, err)
 	})
 
@@ -1669,7 +1670,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 			mock.Anything, blockchain.FSMStateRUNNING).
 			Return(true, nil)
 
-		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.NoError(t, err)
 	})
 
@@ -1696,7 +1697,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 			Return(true, nil)
 
 		// Should fail with validation errors (errors are logged but not returned)
-		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.Error(t, err)
 	})
 
@@ -1720,7 +1721,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 		// Missing-parent errors are deferred (not fatal) so the caller's
 		// sequential revalidation pass can re-run the failed subtrees in
 		// block order and resolve cross-subtree parent dependencies.
-		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.NoError(t, err)
 	})
 
@@ -1745,7 +1746,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 		// The walk-limit error is deterministic for the block: it must fail the
 		// level immediately and keep its distinct code through the wrapping, not
 		// be swallowed into a countless summary error.
-		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.Error(t, err)
 		require.ErrorIs(t, err, errors.ErrUtxoWalkLimitExceeded)
 	})
@@ -1770,7 +1771,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 
 		// Generic per-tx errors are counted and deferred, but the summary error
 		// must chain the first cause instead of reporting bare counts.
-		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.Error(t, err)
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.Contains(t, err.Error(), "distinctive storage failure for testing")
@@ -1785,7 +1786,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 		blockIds := make(map[uint32]bool)
 
 		// Should fail with nil transaction
-		err := server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err := server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "transaction is nil")
 	})
@@ -1820,7 +1821,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 			mock.Anything, blockchain.FSMStateRUNNING).
 			Return(true, nil)
 
-		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err = server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.NoError(t, err)
 	})
 
@@ -1853,7 +1854,7 @@ func TestProcessTransactionsInLevels(t *testing.T) {
 			Return(true, nil)
 
 		// Should return error even some validation failures
-		err := server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, true)
+		err := server.processTransactionsInLevels(context.Background(), allTransactions, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, blockIds, nil, true)
 		require.Error(t, err)
 	})
 
@@ -2108,7 +2109,7 @@ func TestValidateSubtreeInternal(t *testing.T) {
 		// Since ValidateSubtreeInternal is complex and involves external dependencies,
 		// we'd need to mock more components for a full test
 		// For now, we can at least verify the function exists and can be called
-		_, _ = server.ValidateSubtreeInternal(context.Background(), v, 100, blockIds)
+		_, _ = server.ValidateSubtreeInternal(context.Background(), v, 100, blockIds, nil)
 	})
 }
 
@@ -2133,7 +2134,7 @@ func TestBlessMissingTransaction(t *testing.T) {
 
 		// Call blessMissingTransaction
 		validatorOptions := validator.ProcessOptions()
-		_, _ = server.blessMissingTransaction(context.Background(), blockHash, blockHash, tx, 100, blockIds, validatorOptions)
+		_, _ = server.blessMissingTransaction(context.Background(), blockHash, blockHash, tx, 100, blockIds, nil, validatorOptions)
 	})
 }
 
@@ -2926,4 +2927,15 @@ func TestValidateSubtreeLeafCount(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse))
 	})
+}
+
+// The block-context validator options carry the candidate's parent, so the validator places a parent
+// transaction's lane position on the candidate's own chain; with no lane chain they name none.
+func TestBlockTxValidatorOptions_NamesTheCandidateParent(t *testing.T) {
+	parent := chainhash.HashH([]byte("candidate parent"))
+
+	opts := validator.ProcessOptions(blockTxValidatorOptions(0, 0, candidateForkMTPs{}, lanereader.Current().ParentJudge(context.Background(), parent), false)...)
+	require.Equal(t, &parent, opts.CandidateParent)
+
+	require.Nil(t, validator.ProcessOptions(blockTxValidatorOptions(0, 0, candidateForkMTPs{}, nil, false)...).CandidateParent)
 }

@@ -128,8 +128,9 @@ func (r *reloadCap) over(pos uint64) bool {
 
 // keep judges one record, parents before children: it reports whether the reload loads it. A
 // record over the cap, or spending one already judged so, is skipped where the cap acts, and
-// elsewhere only counted and loaded.
-func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Hash) bool {
+// elsewhere only counted and loaded. parentOverCap is a record the reload from the lane window judged
+// to spend one over the cap by the parent position it carries (utxo.UnminedTransaction.ParentOverCap).
+func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Hash, parentOverCap bool) bool {
 	if r == nil {
 		return true
 	}
@@ -142,7 +143,7 @@ func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Ha
 	switch {
 	case r.over(pos):
 		r.overCap++
-	case r.spendsSkipped(parents):
+	case parentOverCap, r.spendsSkipped(parents):
 		r.descendants++
 	default:
 		return true
@@ -187,8 +188,10 @@ func (r *reloadCap) spendsSkipped(parents []chainhash.Hash) bool {
 	return false
 }
 
-// filterRoots returns txs without the records over the cap, which lockReloadRoots then locks, so
-// that filter derives their descendants only from the roots that locked.
+// filterRoots returns txs without the records over the cap by their own lane position or by a parent
+// position they carry (utxo.UnminedTransaction.ParentOverCap), in one pass and in any order.
+// lockReloadRoots then locks them, so that filter derives their descendants only from the roots that
+// locked.
 func (r *reloadCap) filterRoots(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransaction {
 	if r == nil {
 		return txs
@@ -197,7 +200,7 @@ func (r *reloadCap) filterRoots(txs []*utxo.UnminedTransaction) []*utxo.UnminedT
 	kept := txs[:0]
 
 	for _, tx := range txs {
-		if r.keep(tx.Hash, tx.LanePosition, nil) {
+		if r.keep(tx.Hash, tx.LanePosition, nil, tx.ParentOverCap) {
 			kept = append(kept, tx)
 		} else {
 			r.skipped[tx.Hash] = ownedUnmined(tx)
@@ -257,7 +260,7 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 				parents = tx.TxInpoints.ParentTxHashes
 			}
 
-			if r.keep(tx.Hash, tx.LanePosition, parents) {
+			if r.keep(tx.Hash, tx.LanePosition, parents, tx.ParentOverCap) {
 				kept = append(kept, tx)
 			} else {
 				r.skipped[tx.Hash] = ownedUnmined(tx)
@@ -302,7 +305,7 @@ func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights 
 		}
 
 		// its own position was judged as it was read
-		if !r.keep(tx.Hash, 0, parents) {
+		if !r.keep(tx.Hash, 0, parents, false) {
 			r.skipped[tx.Hash] = ownedUnmined(tx)
 
 			continue
@@ -443,7 +446,9 @@ func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) er
 // at startup until it can or ctx ends, and in a reset, which holds the subtree processor, for at most
 // reloadCapJudgeTimeout, then fails the reload for its retry.
 func (b *BlockAssembler) judgeReloadLocks(ctx context.Context, r *reloadCap) error {
-	if !r.atLanes || len(r.toLock) == 0 {
+	// A reload from the lane window (laneWindowLoad) has judged every record by the rows of this chain
+	// already, and passes on none it found mined.
+	if !r.atLanes || len(r.toLock) == 0 || b.settings.UtxoStore.LaneMigration.ReadsRows() {
 		return nil
 	}
 
