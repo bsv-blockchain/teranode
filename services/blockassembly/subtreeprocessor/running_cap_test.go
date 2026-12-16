@@ -1610,8 +1610,11 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 		failRead, otherEra, failedUnlock, hangUp bool
 		// otherFirst mines the other parent a block before stuck, before the store reports it mined
 		otherFirst bool
+		// noKeptSets keeps no block's transaction set, so only the block's note says other is mined
+		noKeptSets bool
 	}{
 		{name: "same block"},
+		{name: "same block, no kept block sets", noKeptSets: true},
 		{name: "other parent mined a block earlier", otherFirst: true},
 		{name: "failed read", failRead: true},
 		{name: "validated under other rules", otherEra: true},
@@ -1622,6 +1625,11 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
+
+			if c.noKeptSets {
+				f.stp.settings.BlockAssembly.MinedTxSetRetention = 0
+				f.stp.settings.BlockAssembly.DoubleSpendWindow = 0
+			}
 
 			stuck := capTxHash("stuck")
 			other := createCapRecord(t, f.store.Store, 0x71, capFreshPosition)
@@ -1949,20 +1957,22 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
-// reset always drops it, and its reload publishes its own. One that moves a block back no longer trusts
-// a note that a block mined a parent, as the block may be that one.
+// reset always drops it, and its reload publishes its own. One that moves blocks back no longer trusts
+// a note that a block at or above the lowest of them mined a parent.
 func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		keepUpTo uint32
 		kept     bool
-		moveBack bool
+		// moveBack is the height of a block the reorg moves back, 0 for none
+		moveBack uint32
 	}{
-		{"reorg onto a higher block", capTestTip, true, false},
-		{"reorg onto the same height", capTestTip - 1, true, false},
-		{"reorg onto a lower block", capTestTip - 2, false, false},
-		{"reset, or a reorg with no known height", 0, false, false},
-		{"reorg moving a block back", 0, false, true},
+		{"reorg onto a higher block", capTestTip, true, 0},
+		{"reorg onto the same height", capTestTip - 1, true, 0},
+		{"reorg onto a lower block", capTestTip - 2, false, 0},
+		{"reset, or a reorg with no known height", 0, false, 0},
+		{"reorg moving back the block that mined the parent", 0, false, capTestTip - 1},
+		{"reorg moving back only a newer block", 0, false, capTestTip},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -1972,7 +1982,7 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 			childDrop := capDropsAt(capFreshPosition+1, child)
 			childDrop[child].TxInpoints = capInpoints(parent)
 			f.stp.RecordReloadCap(f.stp.laneCap.Load().tip, f.testCap(), childDrop)
-			f.stp.capReadmitFrom = map[chainhash.Hash]bool{parent: true}
+			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{parent: capTestTip - 1}
 
 			f.stp.capRoots = []chainhash.Hash{capTxHash("stale")}
 			f.stp.capRootsReady = true
@@ -1987,9 +1997,9 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 			}
 
 			var back []*model.Block
-			if c.moveBack {
+			if c.moveBack != 0 {
 				missing := capTxHash("missing-back-subtree")
-				back = []*model.Block{{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9002), Subtrees: []*chainhash.Hash{&missing}}}
+				back = []*model.Block{{Height: c.moveBack, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9002), Subtrees: []*chainhash.Hash{&missing}}}
 			}
 
 			_ = f.stp.reorgBlocks(t.Context(), back, forward)
@@ -1998,11 +2008,12 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 			require.False(t, f.stp.capRootsReady, "the last walk's findings are dropped")
 			require.Equal(t, gen+1, f.stp.capGen.Load(), "a read in flight is discarded")
 
-			// a note kept trusts the block, though the store has not marked the parent mined yet; once a
-			// block is moved back the store is asked, and still holds the parent unmined
+			// a note kept trusts the block, though the store has not marked the parent mined yet; once
+			// that block is moved back the store is asked, and still holds the parent unmined
+			distrusted := c.moveBack != 0 && c.moveBack <= capTestTip-1
 			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
-			f.requireInPool(t, !c.moveBack, child)
-			require.Equal(t, c.moveBack, f.stp.capDropped[child].inpoints != nil)
+			f.requireInPool(t, !distrusted, child)
+			require.Equal(t, distrusted, f.stp.capDropped[child].inpoints != nil)
 		})
 	}
 }
@@ -2062,7 +2073,7 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	d := f.stp.capDropped[kept]
 	d.inpoints = &parents
 	f.stp.capDropped[kept] = d
-	f.stp.noteCapReadmitLocked(noted, false)
+	f.stp.noteCapReadmitLocked(noted, 0)
 	f.stp.droppedMu.Unlock()
 
 	set := NewSortedHashSet(3)
@@ -2071,15 +2082,15 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	}
 	require.NoError(t, set.Freeze(1))
 
-	forgotten := f.stp.forgetMinedCapDrops(set)
+	forgotten := f.stp.forgetMinedCapDrops(set, capTestTip)
 	require.Contains(t, forgotten.drops, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
 	require.Contains(t, f.stp.capDropped, kept)
-	require.Equal(t, map[chainhash.Hash]bool{mined: true, other: true, noted: true}, f.stp.capReadmitFrom, "its dropped children are looked at")
+	require.Equal(t, map[chainhash.Hash]uint32{mined: capTestTip, other: capTestTip, noted: capTestTip}, f.stp.capReadmitFrom, "its dropped children are looked at")
 
 	f.stp.restoreForgottenCapDrops(forgotten)
 	require.Contains(t, f.stp.capDropped, mined)
-	require.Equal(t, map[chainhash.Hash]bool{noted: false}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
+	require.Equal(t, map[chainhash.Hash]uint32{noted: 0}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
 }
 

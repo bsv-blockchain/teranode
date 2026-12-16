@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"context"
+	"math"
 	"slices"
 	"time"
 
@@ -706,7 +707,7 @@ func (stp *SubtreeProcessor) noteCapLockSkipped(hashes, locked []chainhash.Hash)
 
 	for _, hash := range hashes {
 		if _, ok := isLocked[hash]; !ok {
-			stp.noteCapReadmitLocked(hash, false)
+			stp.noteCapReadmitLocked(hash, 0)
 		}
 	}
 }
@@ -1144,7 +1145,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		if d, ok := stp.capDropped[hash]; ok {
 			delete(stp.capDropped, hash)
 			stp.addCapDroppedLocked(-1)
-			stp.noteCapReadmitLocked(hash, false)
+			stp.noteCapReadmitLocked(hash, 0)
 
 			if !d.locked {
 				stp.capPendingLock--
@@ -1241,7 +1242,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 			// a parent mined since without leaving the dropped set gave no reason to look again
 			if d.inpoints != nil {
 				for _, parent := range d.inpoints.ParentTxHashes {
-					stp.noteCapReadmitLocked(parent, false)
+					stp.noteCapReadmitLocked(parent, 0)
 				}
 			}
 
@@ -1252,7 +1253,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 		stp.addCapDroppedLocked(-1)
 
 		if !unmined {
-			stp.noteCapReadmitLocked(hash, false)
+			stp.noteCapReadmitLocked(hash, 0)
 		}
 	}
 
@@ -1260,14 +1261,16 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 }
 
 // noteCapReadmitLocked notes a hash that left the dropped set because it is no longer unmined, so
-// readmitCapDrops looks for its dropped children; mined is whether a block the processor moved onto
-// mined it, else the store is asked. The caller holds droppedMu.
-func (stp *SubtreeProcessor) noteCapReadmitLocked(hash chainhash.Hash, mined bool) {
+// readmitCapDrops looks for its dropped children; height is that of the block the processor moved
+// onto that mined it, or 0 to ask the store. The caller holds droppedMu.
+func (stp *SubtreeProcessor) noteCapReadmitLocked(hash chainhash.Hash, height uint32) {
 	if stp.capReadmitFrom == nil {
-		stp.capReadmitFrom = make(map[chainhash.Hash]bool)
+		stp.capReadmitFrom = make(map[chainhash.Hash]uint32)
 	}
 
-	stp.capReadmitFrom[hash] = stp.capReadmitFrom[hash] || mined
+	if _, noted := stp.capReadmitFrom[hash]; height != 0 || !noted {
+		stp.capReadmitFrom[hash] = height
+	}
 }
 
 // readmitCapDrops puts back in the pool, then unlocks, the dropped transactions whose own positions
@@ -1335,8 +1338,8 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 
 		// the next block walks from the same hashes; those that rejoin now are no longer dropped
 		stp.droppedMu.Lock()
-		for hash, mined := range from {
-			stp.noteCapReadmitLocked(hash, mined)
+		for hash, height := range from {
+			stp.noteCapReadmitLocked(hash, height)
 		}
 		stp.droppedMu.Unlock()
 
@@ -1386,7 +1389,7 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 		// after a partial pass, a drop left to retry may descend from one that rejoins now, which the
 		// next walk from the same hashes no longer passes through
 		if retried {
-			stp.noteCapReadmitLocked(hash, false)
+			stp.noteCapReadmitLocked(hash, 0)
 		}
 
 		if d, kept := stp.capDropped[hash]; kept {
@@ -1430,7 +1433,7 @@ func (stp *SubtreeProcessor) unlockReadmitted(ctx context.Context, hashes []chai
 // drops, parents first: those whose own positions are not over view's cap, reached from the hashes of
 // from through dropped parents, each once all its dropped parents are in the order. The caller holds
 // droppedMu.
-func (stp *SubtreeProcessor) capReadmitOrderLocked(view *laneCapView, from map[chainhash.Hash]bool) ([]chainhash.Hash, []capDrop) {
+func (stp *SubtreeProcessor) capReadmitOrderLocked(view *laneCapView, from map[chainhash.Hash]uint32) ([]chainhash.Hash, []capDrop) {
 	if len(from) == 0 || len(stp.capDropped) == 0 {
 		return nil, nil
 	}
@@ -1503,7 +1506,7 @@ var capReadmitReadKeys = 4096
 // capReadmitReadKeys keys; tip is the block the pool sits on. A record that alone cannot be read, or
 // at lanes judged, keeps out the one it decides and returns the first such error as retry; a failed
 // batch read or block lookup returns err and no answers.
-func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]bool) (ok []bool, retry, err error) {
+func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]uint32) (ok []bool, retry, err error) {
 	inOrder := make(map[chainhash.Hash]struct{}, len(order))
 	for _, hash := range order {
 		inOrder[hash] = struct{}{}
@@ -1530,7 +1533,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 		read(hash)
 
 		for _, parent := range drops[i].inpoints.ParentTxHashes {
-			if _, placed := inOrder[parent]; placed || from[parent] || stp.currentTxMap.Exists(parent) || inKeptSet(recent, parent) {
+			if _, placed := inOrder[parent]; placed || from[parent] != 0 || stp.currentTxMap.Exists(parent) || inKeptSet(recent, parent) {
 				continue
 			}
 
@@ -1724,27 +1727,29 @@ type capForgotten struct {
 	notes map[chainhash.Hash]capNotePrior
 }
 
-// capNotePrior is a re-admission note as it was before a move set it: whether there was one, and its
-// mined flag.
+// capNotePrior is a re-admission note as it was before a move set it: whether there was one, and the
+// height of the block that mined it.
 type capNotePrior struct {
-	had, mined bool
+	had    bool
+	height uint32
 }
 
-// noteLocked notes hash as mined, keeping the note it replaces the first time. The caller holds
-// droppedMu.
-func (f *capForgotten) noteLocked(stp *SubtreeProcessor, hash chainhash.Hash) {
+// noteLocked notes hash as mined by the block at height, keeping the note it replaces the first
+// time. The caller holds droppedMu.
+func (f *capForgotten) noteLocked(stp *SubtreeProcessor, hash chainhash.Hash, height uint32) {
 	if _, saved := f.notes[hash]; !saved {
-		mined, had := stp.capReadmitFrom[hash]
-		f.notes[hash] = capNotePrior{had: had, mined: mined}
+		prior, had := stp.capReadmitFrom[hash]
+		f.notes[hash] = capNotePrior{had: had, height: prior}
 	}
 
-	stp.noteCapReadmitLocked(hash, true)
+	stp.noteCapReadmitLocked(hash, height)
 }
 
 // forgetMinedCapDrops forgets the dropped hashes a block mines and notes them, and every parent of a
-// dropped hash that the block mines, for re-admission. It returns what it changed, nil for nothing,
-// for a move that fails afterwards to put back (restoreForgottenCapDrops).
-func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgotten {
+// dropped hash that the block mines, for re-admission, as mined at height (the lowest, for several
+// blocks). It returns what it changed, nil for nothing, for a move that fails afterwards to put back
+// (restoreForgottenCapDrops).
+func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, height uint32) *capForgotten {
 	if mined == nil || stp.capDroppedCount.Load() == 0 {
 		return nil
 	}
@@ -1771,7 +1776,7 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgo
 			if d.inpoints != nil {
 				for _, parent := range d.inpoints.ParentTxHashes {
 					if mined.Exists(parent) {
-						changed().noteLocked(stp, parent)
+						changed().noteLocked(stp, parent, height)
 					}
 				}
 			}
@@ -1783,7 +1788,7 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgo
 
 		delete(stp.capDropped, hash)
 		stp.addCapDroppedLocked(-1)
-		forgotten.noteLocked(stp, hash)
+		forgotten.noteLocked(stp, hash, height)
 
 		// at lanes no block writes the record, so block assembly unlocks it once this move commits;
 		// a move that fails restores the drop, and the queued unlock then skips it
@@ -1813,7 +1818,7 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 
 	for hash, prior := range forgotten.notes {
 		if prior.had {
-			stp.capReadmitFrom[hash] = prior.mined
+			stp.capReadmitFrom[hash] = prior.height
 		} else {
 			delete(stp.capReadmitFrom, hash)
 		}
@@ -1859,7 +1864,7 @@ func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, dropped ma
 	}
 
 	for _, hash := range mined {
-		stp.noteCapReadmitLocked(hash, false)
+		stp.noteCapReadmitLocked(hash, 0)
 	}
 
 	prometheusRunningCapDroppedSet.Set(float64(len(stp.capDropped)))
@@ -1884,16 +1889,31 @@ func (stp *SubtreeProcessor) clearLaneCap(keepUpTo uint32) {
 	}
 }
 
-// distrustMinedCapNotes starts a reorg or reset that moves blocks back. A re-admission note that a
-// block mined its hash may name one of them, so re-admission asks the store, or at lanes the lane
-// index, instead. The notes stay.
-func (stp *SubtreeProcessor) distrustMinedCapNotes() {
+// distrustMinedCapNotes starts a reorg or reset that moves back blocks. A re-admission note that a
+// block at or above the lowest of them mined its hash may name one of them, so re-admission asks the
+// store, or at lanes the lane index, instead. The notes stay.
+func (stp *SubtreeProcessor) distrustMinedCapNotes(movedBack []*model.Block) {
+	if len(movedBack) == 0 {
+		return
+	}
+
+	lowest := uint32(math.MaxUint32)
+	for _, block := range movedBack {
+		if block == nil {
+			lowest = 0
+
+			continue
+		}
+
+		lowest = min(lowest, block.Height)
+	}
+
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
-	for hash, mined := range stp.capReadmitFrom {
-		if mined {
-			stp.capReadmitFrom[hash] = false
+	for hash, height := range stp.capReadmitFrom {
+		if height != 0 && height >= lowest {
+			stp.capReadmitFrom[hash] = 0
 		}
 	}
 }

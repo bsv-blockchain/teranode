@@ -264,8 +264,9 @@ type SubtreeProcessor struct {
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
 	// capReadmitFrom holds the hashes that left the dropped set as no longer unmined since
-	// readmitCapDrops last ran, true for one a block mined. Guarded by droppedMu.
-	capReadmitFrom map[chainhash.Hash]bool
+	// readmitCapDrops last ran, with the height of the block that mined one, else 0. Guarded by
+	// droppedMu.
+	capReadmitFrom map[chainhash.Hash]uint32
 	// capUnlockPending holds transactions re-admission put back in the pool whose unlock failed, for
 	// the next block's re-admission to retry. Guarded by droppedMu.
 	capUnlockPending []chainhash.Hash
@@ -2042,10 +2043,7 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 
 	// the cap read for the old tip; the reload publishes the new one
 	stp.clearLaneCap(0)
-
-	if len(moveBackBlocks) > 0 {
-		stp.distrustMinedCapNotes()
-	}
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// reset has no rollback: it commits to a new state (clearing currentTxMap
 	// below, then reloading) unconditionally, unlike moveForwardBlock/
@@ -6208,10 +6206,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	}
 
 	stp.clearLaneCap(newTip)
-
-	if len(moveBackBlocks) > 0 {
-		stp.distrustMinedCapNotes()
-	}
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// A failed step puts back the map it captured, and a failed catch-up the
 	// map from before it, so a captured map must stay unchanged after the next
@@ -9085,7 +9080,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	}
 
 	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap); forgotten != nil {
+	if forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
