@@ -304,6 +304,10 @@ var notPlannedStatements = map[string]string{
 	"scanByDesignSQL":        "sets the planner switches and reads no table",
 	"laneCoinMaxOffsetSQL":   "the offline conversion's walk of one partition by page range",
 	"laneCoinUpdateSQL":      "the offline conversion's walk of one partition by page range, joined to a table that exists only during the run",
+	"widthsTableSQL":         "DDL",
+	"widthsPresentSQL":       "reads the catalog once at startup",
+	"readWidthsSQL":          "reads the one-row width record at startup",
+	"writeWidthsSQL":         "writes the one-row width record at startup",
 }
 
 func pinnedStatements(journalPart, minedPart string) []pinnedStatement {

@@ -434,8 +434,8 @@ func histogramCount(t *testing.T, o prometheus.Observer) uint64 {
 // that height and one more for every block after; before it, zero. The rules are the drop
 // functions', and the tables retain-indefinitely keeps are never overdue.
 func TestReclaimStanding(t *testing.T) {
-	s := &Store{bodyRetention: 288, journalRetention: 288}
-	keeping := &Store{bodyRetention: 288, journalRetention: 288, retainIndefinitely: true}
+	s := &Store{bodyRetention: 288, journalRetention: 288, widths: ReferenceWidths}
+	keeping := &Store{bodyRetention: 288, journalRetention: 288, widths: ReferenceWidths, retainIndefinitely: true}
 	stamped := tableHorizon{oldest: 3, stamped: true, stampedAt: 1_200} // due at 1,200 + 576
 
 	for _, c := range []struct {
