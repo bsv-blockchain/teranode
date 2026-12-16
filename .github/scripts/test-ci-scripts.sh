@@ -303,6 +303,20 @@ lock_repo
 [ "$(cat code.txt)" = good ] && [ ! -f "$(lock_left)" ] || got="$got, but the revert left the mutant or its copy"
 report "patch-mutants-lock: apply_mutant saves a copy that revert_mutant removes with the mutant" 0 "$got"
 cd "$root"
+# An mv that replaces the source patch once the copy is in place stands in for a patch file
+# edited between the copy and the apply: the mutant applied must be the one saved.
+lock_repo
+printf 'other\n' >code.txt && git diff >"$tmp/other.patch" && git checkout -q code.txt
+cp "$tmp/mutant.patch" "$tmp/source.patch"
+(
+  mv() { command mv "$@" && cp "$tmp/other.patch" "$tmp/source.patch"; }
+  source "$root/scripts/patch-mutants-lock.sh" && apply_mutant "$tmp/source.patch"
+) && got=0 || got=1
+[ "$(cat code.txt)" = bad ] || got="$got, but code.txt holds $(cat code.txt), not the saved mutant"
+(source "$root/scripts/patch-mutants-lock.sh" && revert_mutant) 2>/dev/null || got="$got, and revert_mutant failed"
+[ "$(cat code.txt)" = good ] || got="$got, and the revert left $(cat code.txt)"
+report "patch-mutants-lock: a source patch changed after the copy does not change the mutant applied" 0 "$got"
+cd "$root"
 lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && printf 'other\n' >code.txt
 lock_case "a tree that matches neither side of the saved copy is refused" 1 other yes
 lock_repo
