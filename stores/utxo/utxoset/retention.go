@@ -83,6 +83,7 @@ type retentionConfig struct {
 	journalSetting uint32 // utxostore_spendJournalRetentionBlocks; 0 follows retention
 	maturity       uint32 // the network's coinbase maturity
 	allowLow       bool   // utxostore_allowRetentionBelowReorgDepth
+	adjustment     int32  // utxostore_blockHeightRetentionAdjustment, which this store does not apply
 }
 
 // horizons are the store's retention-derived heights, in blocks.
@@ -132,6 +133,12 @@ func deriveHorizons(cfg retentionConfig, w PartitionWidths) (horizons, []string,
 	}
 
 	var warnings []string
+
+	if cfg.adjustment != 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"utxostore_blockHeightRetentionAdjustment=%d is not applied by this store: its horizons follow global_blockHeightRetention=%d alone",
+			cfg.adjustment, r))
+	}
 
 	h := horizons{
 		retention:     r,

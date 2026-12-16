@@ -621,6 +621,7 @@ func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
 		journalSetting: s.settings.UtxoStore.SpendJournalRetentionBlocks,
 		maturity:       maturity,
 		allowLow:       s.settings.UtxoStore.AllowRetentionBelowReorgDepth,
+		adjustment:     s.settings.UtxoStore.BlockHeightRetentionAdjustment,
 	}
 
 	implied := WidthsFor(cfg.retention)
