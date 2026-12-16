@@ -946,6 +946,55 @@ func TestExternalParentReadsCostTheOutputsUsed(t *testing.T) {
 		require.Equal(t, externalReadRoutes{"whole": parents}, routes)
 	})
 
+	t.Run("answers for a level hold only the outputs spent", func(t *testing.T) {
+		const parents = 8
+
+		s := newExternalBatchStore(t, parents)
+
+		var spent int64
+
+		hashes := make([]chainhash.Hash, 0, parents)
+		parentTxs := make([]*bt.Tx, 0, parents)
+
+		for i := range parents {
+			parent := fanOutParent(t, 20_000)
+			parent.Inputs[0].PreviousTxOutIndex = uint32(i) //nolint:gosec // a small loop index
+			parentHash := *parent.TxIDChainHash()
+			require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+			spent += scriptBytes(parent, 3, 7)
+			hashes = append(hashes, parentHash)
+			parentTxs = append(parentTxs, parent)
+		}
+
+		var items [][]*batchOutpoint
+
+		before := externalReadRoutesNow()
+		retained := retainedBy(func() any {
+			batch := make([]*batchOutpoint, 0, 2*parents)
+
+			for _, parentHash := range hashes {
+				answered := parentOutputItems(parentHash, []uint32{3, 7})
+				items = append(items, answered)
+				batch = append(batch, answered...)
+			}
+
+			s.sendOutpointBatch(batch)
+
+			return items
+		})
+		routes := externalReadRoutesNow().since(before)
+
+		t.Logf("%d parents answered for %d spent script bytes retain %d bytes", parents, spent, retained)
+		require.LessOrEqual(t, retained, readSlack+spent, "a level's answers held more than the outputs they answer")
+
+		for i, parent := range parentTxs {
+			requireParentAnswers(t, parent, items[i])
+		}
+
+		require.Equal(t, externalReadRoutes{"whole": parents}, routes)
+	})
+
 	t.Run("the outputs cache keeps to its byte budget", func(t *testing.T) {
 		const parents = 16
 
