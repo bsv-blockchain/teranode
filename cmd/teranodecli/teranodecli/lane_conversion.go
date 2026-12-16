@@ -885,7 +885,11 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	view := asDryRunRows(src)
 	writing := opts.writer != nil && !opts.dryRun && !opts.countOnly
 
-	repaired, err := repairRows(ctx, src, view, chain, tally, writing, out)
+	// Repairs take a block's positions from its records and coins, so a scan with faults or failed
+	// reads writes none: they are only listed, and the faults stop the run below.
+	repairWrite := writing && tally.Faults() == 0 && tally.Incomplete() == 0
+
+	repaired, err := repairRows(ctx, src, view, chain, tally, repairWrite, out)
 	if err != nil {
 		return err
 	}
@@ -908,7 +912,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	left := "what the fill wrote stays"
-	if writing {
+	if repairWrite && repaired > 0 {
 		left = "what the fill and the repair wrote stays"
 	}
 

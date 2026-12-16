@@ -44,8 +44,9 @@ var conversionWritesAccepts = map[Count]bool{
 	// A utxoset record written below the checkpoint stores no inpoints, so no copy can be built. At
 	// lanes nothing reads a child's copy (orchestrator, 15 Dec; bsv-blockchain/teranode#2563).
 	ParentsNoInputs: true,
-	// Blocks from before shadow: each record or coin such a block holds is checked on its own, by its
-	// position and its block's rows, so the block itself needs no row.
+	// Blocks from before shadow: each record such a block holds, and each coin except a coinbase's
+	// outside lane 254 (counted as skipped), is checked on its own against its block's rows, so the
+	// block itself needs no row.
 	BlocksBefore: true, BlocksReservedOnly: true,
 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -35,6 +36,21 @@ import (
 // conversionWriteBlocks is how many manifest blocks' rows, then positions, one write step covers. A
 // variable so a test can lower it.
 var conversionWriteBlocks = 10_000
+
+// conversionFillBatch is how many copy fills the run holds and writes at a time.
+var conversionFillBatch = 100_000
+
+// laneMapAddTimeout bounds one lane map addition, its lock waits included, so a lock another
+// database session holds fails the run, which the next run resumes, rather than hanging it.
+var laneMapAddTimeout = 2 * time.Minute
+
+// addLaneMapPositions is src.AddLaneMapPositions under laneMapAddTimeout.
+func addLaneMapPositions(ctx context.Context, src laneConversionChain, blockID uint32, l uint8, positions *roaring64.Bitmap) (uint64, uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneMapAddTimeout)
+	defer cancel()
+
+	return src.AddLaneMapPositions(ctx, blockID, l, positions)
+}
 
 // utxosetConversionWriter is the utxoset store's writer.
 type utxosetConversionWriter struct{ pool *pgxpool.Pool }
@@ -123,7 +139,15 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 		}
 	}
 
-	n := 0
+	// Every repair is planned and checked before any is written, so a clash leaves the rows as they were.
+	type repair struct {
+		block   audit.Block
+		lane    uint8
+		missing *roaring64.Bitmap
+		before  uint64
+	}
+
+	var plan []repair
 
 	for _, b := range chain.Blocks {
 		byLane, ok := repairs[b.ID]
@@ -149,28 +173,9 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 			if other := listed[l]; other != nil && other.Intersects(missing) {
 				clash := roaring64.And(other, missing)
 
-				return n, errors.NewProcessingError("block %s at height %d: the store holds %d lane %d positions its rows miss that another main-chain block's rows already list, position %d first; nothing more was repaired",
+				return 0, errors.NewProcessingError("block %s at height %d: the store holds %d lane %d positions its rows miss that another main-chain block's rows already list, or another block's repair adds, position %d first; nothing was repaired",
 					b.Hash, b.Height, clash.GetCardinality(), l, clash.Minimum())
 			}
-
-			before := uint64(0)
-			if own := have[l]; own != nil {
-				before = own.GetCardinality()
-			}
-
-			after := before + missing.GetCardinality()
-
-			if write {
-				var err error
-				if before, after, err = src.AddLaneMapPositions(ctx, b.ID, l, missing); err != nil {
-					return n, err
-				}
-			} else {
-				view.add(b.ID, l, missing)
-			}
-
-			_, _ = fmt.Fprintf(out, "repair: block %s at height %d lane %d: %d positions listed before, %d after\n", b.Hash, b.Height, l, before, after)
-			n++
 
 			// A later block missing the same position is then refused.
 			if listed[l] == nil {
@@ -178,10 +183,32 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 			}
 
 			listed[l].Or(missing)
+
+			before := uint64(0)
+			if own := have[l]; own != nil {
+				before = own.GetCardinality()
+			}
+
+			plan = append(plan, repair{block: b, lane: l, missing: missing, before: before})
 		}
 	}
 
-	return n, nil
+	for i, r := range plan {
+		before, after := r.before, r.before+r.missing.GetCardinality()
+
+		if write {
+			var err error
+			if before, after, err = addLaneMapPositions(ctx, src, r.block.ID, r.lane, r.missing); err != nil {
+				return i, err
+			}
+		} else {
+			view.add(r.block.ID, r.lane, r.missing)
+		}
+
+		_, _ = fmt.Fprintf(out, "repair: block %s at height %d lane %d: %d positions listed before, %d after\n", r.block.Hash, r.block.Height, r.lane, before, after)
+	}
+
+	return len(plan), nil
 }
 
 // rowPositions is the positions rows list, by lane.
@@ -234,26 +261,55 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 
 	wrote += n
 
-	var fills []utxoset.LanePosition
+	// Written a batch at a time: a run killed mid coin step leaves a fill for every transaction whose
+	// records it numbered, hundreds of millions on mainnet.
+	var (
+		fills      = make([]utxoset.LanePosition, 0, conversionFillBatch)
+		filled     int64
+		fillCounts = utxoset.LaneWriteCounts{}
+	)
+
+	flushFills := func() error {
+		if len(fills) == 0 {
+			return nil
+		}
+
+		counts, wErr := w.WritePositions(ctx, fills)
+		if wErr != nil {
+			return wErr
+		}
+
+		for table, n := range counts {
+			fillCounts[table] += n
+		}
+
+		wrote += sumCounts(counts)
+		filled += int64(len(fills))
+		fills = fills[:0]
+
+		return nil
+	}
 
 	if err = index.CopyFills(ctx, func(txid chainhash.Hash, position uint64) error {
 		fills = append(fills, utxoset.LanePosition{TxID: txid, Position: position})
-		return nil
+		if len(fills) < conversionFillBatch {
+			return nil
+		}
+
+		return flushFills()
 	}); err != nil {
 		return wrote, err
 	}
 
-	if len(fills) > 0 {
-		counts, wErr := w.WritePositions(ctx, fills)
-		if wErr != nil {
-			return wrote, wErr
-		}
-
-		wrote += sumCounts(counts)
-		_, _ = fmt.Fprintf(out, "write: copied the position %d transactions hold on one row to their rows without one: %s\n", len(fills), formatCounts(counts))
+	if err = flushFills(); err != nil {
+		return wrote, err
 	}
 
-	if m != nil || len(fills) > 0 || tally.Counts[audit.NumberCoinbase] > 0 {
+	if filled > 0 {
+		_, _ = fmt.Fprintf(out, "write: copied the position %d transactions hold on one row to their rows without one: %s\n", filled, formatCounts(fillCounts))
+	}
+
+	if m != nil || filled > 0 || tally.Counts[audit.NumberCoinbase] > 0 {
 		coins, cErr := w.WriteCoins(ctx, coinSource(ctx, m, index), out)
 		wrote += coins
 
@@ -457,7 +513,7 @@ func writeManifest(ctx context.Context, src laneConversionChain, w laneConversio
 			bm := roaring64.New()
 			bm.AddRange(b.First, b.First+b.Count)
 
-			before, after, aErr := src.AddLaneMapPositions(ctx, b.BlockID, lane.BackfillLane, bm)
+			before, after, aErr := addLaneMapPositions(ctx, src, b.BlockID, lane.BackfillLane, bm)
 			if aErr != nil {
 				return wrote, aErr
 			}
@@ -531,7 +587,7 @@ func writeCoinbases(ctx context.Context, src laneConversionChain, w laneConversi
 	var wrote int64
 
 	for _, id := range blocks {
-		before, after, aErr := src.AddLaneMapPositions(ctx, id, lane.CoinbaseLane, roaring64.BitmapOf(uint64(id)))
+		before, after, aErr := addLaneMapPositions(ctx, src, id, lane.CoinbaseLane, roaring64.BitmapOf(uint64(id)))
 		if aErr != nil {
 			return wrote, aErr
 		}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -180,6 +181,7 @@ type killChain struct {
 	failBlocks bool
 	adds       int
 	failAdd    int
+	waitAdd    int // the addition that waits, as on a lock another session holds, until its deadline
 }
 
 func (k *killChain) InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error {
@@ -196,6 +198,11 @@ func (k *killChain) AddLaneMapPositions(ctx context.Context, blockID uint32, l u
 		return 0, 0, errors.NewStorageError("killed while adding rows")
 	}
 
+	if k.adds == k.waitAdd {
+		<-ctx.Done()
+		return 0, 0, errors.NewStorageError("killed waiting on a lock", ctx.Err())
+	}
+
 	return k.SQL.AddLaneMapPositions(ctx, blockID, l, positions)
 }
 
@@ -206,8 +213,8 @@ func (c *laneConversionHarness) runWriting(src laneConversionChain, store *fakeC
 // A run killed at any point of its writes is finished by the runs after it with the same manifest:
 // none counts a fault, the one segment completes, and every transaction holds one position.
 func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
-	conversionWriteBlocks = 1
-	t.Cleanup(func() { conversionWriteBlocks = 10_000 })
+	conversionWriteBlocks, conversionFillBatch, laneMapAddTimeout = 1, 1, 100*time.Millisecond
+	t.Cleanup(func() { conversionWriteBlocks, conversionFillBatch, laneMapAddTimeout = 10_000, 100_000, 2*time.Minute })
 
 	for _, tc := range []struct {
 		name  string
@@ -217,6 +224,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 		{name: "no kill"},
 		{name: "after the segment, before its blocks", chain: func(k *killChain) { k.failBlocks = true }},
 		{name: "mid lane 255 rows", chain: func(k *killChain) { k.failAdd = 2 }},
+		{name: "a lane map write waiting on a lock", chain: func(k *killChain) { k.waitAdd = 2 }},
 		{name: "after the first block's rows, before its positions", store: func(f *fakeConversionStore) { f.failWrite = 1 }},
 		{name: "between blocks", store: func(f *fakeConversionStore) { f.failWrite = 2 }},
 		{name: "before the suffix's positions", store: func(f *fakeConversionStore) { f.failWrite = 3 }},
@@ -365,7 +373,7 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		store.extra, store.repairs = []audit.Record{short}, []audit.Record{short}
 
 		out, err := c.runWriting(c.chain, store, "m")
-		require.ErrorContains(t, err, "another main-chain block's rows already list, position 6 first", out)
+		require.ErrorContains(t, err, "position 6 first", out)
 
 		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
 		require.NoError(t, err)
@@ -379,8 +387,25 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		store.repairs = append(store.repairs, other)
 
 		out, err := c.runWriting(c.chain, store, "m")
-		require.ErrorContains(t, err, "another main-chain block's rows already list, position 9 first", out)
-		require.Equal(t, 1, strings.Count(out, "repair: "), "the first block is repaired, the second refused")
+		require.ErrorContains(t, err, "or another block's repair adds, position 9 first", out)
+		require.Zero(t, strings.Count(out, "repair: "), "neither block is repaired")
+
+		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
+		require.NoError(t, err)
+		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing repaired")
+	})
+
+	t.Run("a scan with a fault", func(t *testing.T) {
+		c, store := setup(t)
+		store.extra = append(store.extra, audit.Record{Kind: "test", Own: lane.Pack(3, 0), BlockIDs: []uint32{c.first}, Parents: audit.ParentsPresent})
+
+		out, err := c.runWriting(c.chain, store, "m")
+		require.ErrorContains(t, err, "faults", out)
+		require.NotContains(t, err.Error(), "the repair wrote")
+
+		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
+		require.NoError(t, err)
+		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing repaired")
 	})
 }
 
