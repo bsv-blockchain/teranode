@@ -4385,8 +4385,23 @@ func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
 			require.Equal(t, tt.failTimes == 0, <-subtreeDone)
 			<-allDone
 
-			// each failed write (subtree, meta) is handed to the retry path, a good one is not
+			// each failed write (subtree, meta) is handed to the retry path with its own bytes, a good one is not
 			require.Len(t, retryChan, 2*tt.failTimes)
+
+			var subtreeRetries, metaRetries int
+
+			for range len(retryChan) {
+				entry := <-retryChan
+				switch {
+				case len(entry.subtreeBytes) > 0 && len(entry.subtreeMetaBytes) == 0:
+					subtreeRetries++
+				case len(entry.subtreeMetaBytes) > 0 && len(entry.subtreeBytes) == 0:
+					metaRetries++
+				}
+			}
+
+			require.Equal(t, tt.failTimes, subtreeRetries, "the subtree write's retry carries the subtree bytes")
+			require.Equal(t, tt.failTimes, metaRetries, "the meta write's retry carries the meta bytes")
 
 			for _, step := range steps {
 				// At least: the histogram is process-global, so a late store of another test may add one.
