@@ -701,6 +701,12 @@ func TestPruneJudgeRetire(t *testing.T) {
 			want: PruneVerdict{PruneCannotJudge, ReasonNoPosition},
 		},
 		{
+			name:  "a coinbase in the coinbase lane settled by its block's row",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, lane.CoinbaseLane, 150)) },
+			pos:   lane.CoinbasePosition(150), coinbase: true, height: 250,
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
 			name:  "a coinbase outside the coinbase lane that no row takes",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(160, laneRows(t, 7, 499)) },
 			pos:   own, coinbase: true, height: 250,
