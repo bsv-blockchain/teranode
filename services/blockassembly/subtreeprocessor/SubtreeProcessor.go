@@ -269,6 +269,9 @@ type SubtreeProcessor struct {
 	// capUnlockPending holds transactions re-admission put back in the pool whose unlock failed, for
 	// the next block's re-admission to retry. Guarded by droppedMu.
 	capUnlockPending []chainhash.Hash
+	// capUndoNext holds, at lanes, transactions a failed lock may have locked that stay in the pool;
+	// the next block's re-admission unlocks them (undoCapLock). Guarded by droppedMu.
+	capUndoNext []chainhash.Hash
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64

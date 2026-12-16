@@ -2,6 +2,7 @@ package blockassembly
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -33,8 +34,10 @@ type reloadCap struct {
 	// acts is settings.UtxoStoreSettings.RunningCapActs: the reload locks and drops what is over the
 	// cap; otherwise it only counts it
 	acts bool
-	// atLanes is utxostore_laneMigration lanes, where mined state comes from the lane rows
-	atLanes bool
+	// atLanes is utxostore_laneMigration lanes, where mined state comes from the lane rows;
+	// atStartup is the load at startup, which waits for the lane index (judgeReloadLocks)
+	atLanes   bool
+	atStartup bool
 	// laneCap is the cap read, nil when the target is within the cap and nothing is over it.
 	laneCap *lane.Cap
 	// height is the reload target's height.
@@ -377,8 +380,12 @@ func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) erro
 // refused one does. The lock sends reloadCapLockChunk hashes a call, so a set too large to lock
 // within one deadline makes progress as long as each chunk finishes within its own.
 var (
-	reloadCapLockTimeout = 10 * time.Second
-	reloadCapLockChunk   = 4096
+	// reloadCapJudgeTimeout bounds a reset's wait for the lane index to judge the records to lock, and
+	// reloadCapJudgeRetry is the pause between its tries (judgeReloadLocks)
+	reloadCapJudgeTimeout = 30 * time.Second
+	reloadCapJudgeRetry   = time.Second
+	reloadCapLockTimeout  = 10 * time.Second
+	reloadCapLockChunk    = 4096
 )
 
 // lockReloadSkipped locks r.toLock (LockUnmined) and forgets those mined on the longest chain since
@@ -431,60 +438,104 @@ func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) er
 // judgeReloadLocks takes out of r.toLock, at lanes, the records a lane row of the chain ending at
 // block assembly's current block takes, and keeps them as mined (r.mined), as the store's skip of a
 // record whose unmined mark a block cleared does below lanes. A record without a position keep was
-// given is a descendant of a skipped record, unmined while its parent is, and is locked unjudged. A
-// record the index cannot judge, after waiting for a spilled row it needs, fails the reload.
+// given is a descendant of a skipped record, unmined while its parent is, and is locked unjudged.
+// While the index cannot judge one (not ready, or a spilled row it needs not read yet) it tries again:
+// at startup until it can or ctx ends, and in a reset, which holds the subtree processor, for at most
+// reloadCapJudgeTimeout, then fails the reload for its retry.
 func (b *BlockAssembler) judgeReloadLocks(ctx context.Context, r *reloadCap) error {
 	if !r.atLanes || len(r.toLock) == 0 {
 		return nil
 	}
 
-	header, _ := b.CurrentBlock()
+	if !r.atStartup {
+		var cancel context.CancelFunc
 
+		ctx, cancel = context.WithTimeout(ctx, reloadCapJudgeTimeout)
+		defer cancel()
+	}
+
+	for tries := 1; ; tries++ {
+		taken, err := b.judgeReloadLocksOnce(ctx, r)
+		if err == nil {
+			r.takeMined(taken)
+
+			return nil
+		}
+
+		if tries == 1 {
+			b.logger.Warnf("[loadUnminedTransactions] waiting for the lane index to judge %d records the running cap skips: %v", len(r.toLock), err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(reloadCapJudgeRetry):
+		}
+	}
+}
+
+// judgeReloadLocksOnce returns the records of r.toLock the lane index finds mined on the chain ending
+// at block assembly's current block, or an error, leaving r as it is, if it cannot judge one.
+func (b *BlockAssembler) judgeReloadLocksOnce(ctx context.Context, r *reloadCap) (map[chainhash.Hash]struct{}, error) {
 	reader := lanereader.Current()
 
 	snap := reader.Snapshot()
 	if snap == nil {
-		return errors.NewProcessingError("[loadUnminedTransactions] the lane index is not ready to judge %d records the running cap skips", len(r.toLock))
+		return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index is not ready to judge %d records the running cap skips", len(r.toLock))
 	}
+
+	header, _ := b.CurrentBlock()
 
 	// a block the index has not loaded gives no view, which judges nothing
 	view, _ := snap.ViewFrom(*header.Hash())
 
-	toLock := r.toLock[:0]
+	taken := make(map[chainhash.Hash]struct{})
 
 	for _, hash := range r.toLock {
 		pos, ok := r.positions[hash]
 		if !ok {
-			toLock = append(toLock, hash)
-
 			continue
 		}
 
-		taken, judged := reader.JudgeTakenWait(ctx, snap, view, pos)
+		mined, judged := reader.JudgeTakenWait(ctx, snap, view, pos)
+		if !judged {
+			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index cannot judge whether %s, which the running cap skips, is mined on block %s", hash, header.Hash())
+		}
 
-		switch {
-		case !judged:
-			return errors.NewProcessingError("[loadUnminedTransactions] the lane index cannot judge whether %s, which the running cap skips, is mined", hash)
-		case taken:
-			if tx := r.skipped[hash]; tx != nil && tx.Locked {
-				r.minedLocked = append(r.minedLocked, hash)
-			}
-
-			delete(r.skipped, hash)
-
-			if r.mined == nil {
-				r.mined = make(map[chainhash.Hash]struct{})
-			}
-
-			r.mined[hash] = struct{}{}
-		default:
-			toLock = append(toLock, hash)
+		if mined {
+			taken[hash] = struct{}{}
 		}
 	}
 
-	r.toLock = toLock
+	return taken, nil
+}
 
-	return nil
+// takeMined moves the records the lane rows found mined from toLock and skipped to mined, keeping
+// those read locked for the unlock (minedLocked).
+func (r *reloadCap) takeMined(taken map[chainhash.Hash]struct{}) {
+	if len(taken) == 0 {
+		return
+	}
+
+	if r.mined == nil {
+		r.mined = make(map[chainhash.Hash]struct{}, len(taken))
+	}
+
+	r.toLock = slices.DeleteFunc(r.toLock, func(hash chainhash.Hash) bool {
+		_, ok := taken[hash]
+
+		return ok
+	})
+
+	for hash := range taken {
+		if tx := r.skipped[hash]; tx != nil && tx.Locked {
+			r.minedLocked = append(r.minedLocked, hash)
+		}
+
+		delete(r.skipped, hash)
+
+		r.mined[hash] = struct{}{}
+	}
 }
 
 // reloadSkippedMined returns those of hashes whose record is stored, not conflicting and carries no

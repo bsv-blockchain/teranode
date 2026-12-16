@@ -693,7 +693,8 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 	offIndex := func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) }
 
 	// At lanes nothing would unlock a record that stays in the pool, so what a failed lock locked is
-	// unlocked; the lane index judges first, and a root it cannot judge, or finds mined, is not locked.
+	// unlocked at the next block unless that block drops it (TestRunningCapAtLanesUndoesAFailedLockAtTheNextBlock);
+	// the lane index judges first, and a root it cannot judge, or finds mined, is not locked.
 	for _, c := range []struct {
 		name     string
 		fail     func(f *capFixture)
@@ -702,8 +703,8 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 		locked   []chainhash.Hash
 		atLanes  bool
 	}{
-		{"at lanes, lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, true},
-		{"at lanes, descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, true},
+		{"at lanes, lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, true},
+		{"at lanes, descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, true},
 		{"at lanes, the lane index cannot judge", func(*capFixture) { offIndex() }, func(f *capFixture) { f.installLaneIndex(t) }, 1, nil, true},
 		{"at lanes, the lane index holds nothing of the lane", func(f *capFixture) { f.installLaneIndexWith(t, capQuietPosition) }, func(f *capFixture) { f.installLaneIndex(t) }, 1, nil, true},
 		{"at lanes, the lane index finds the root mined", func(f *capFixture) { f.installLaneIndex(t, capOverPosition) }, func(f *capFixture) { f.installLaneIndex(t) }, 0, nil, true},
@@ -1274,6 +1275,29 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// At lanes a lock that failed part way is undone at the next block, not at once: Aerospike's lock
+// returns at its first failed write while the others are still in flight. A hash that block drops
+// again keeps its lock.
+func TestRunningCapAtLanesUndoesAFailedLockAtTheNextBlock(t *testing.T) {
+	shortCapStoreTimeout(t)
+
+	f := newCapFixtureAt(t, "lanes")
+
+	stuck, child := capTxHash("stuck"), capTxHash("stuck-child")
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
+
+	f.store.failNextWith(errors.NewStorageError("lock refused"), 1, 1)
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+	f.requireInPool(t, true, stuck, child)
+	require.True(t, f.store.isLocked(stuck), "the undo waits for the next block")
+
+	// the next block cannot judge, so nothing is dropped again
+	f.installLaneIndexWith(t, capQuietPosition)
+	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
+	f.requireInPool(t, true, stuck, child)
+	require.False(t, f.store.isLocked(stuck), "unlocked at the next block")
 }
 
 // At lanes the cap judges on block assembly's chain, not the lane index's tip: with block 101, which

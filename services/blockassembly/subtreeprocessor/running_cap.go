@@ -145,7 +145,7 @@ func (stp *SubtreeProcessor) capLockUnmined(ctx context.Context, hashes []chainh
 	locked, forkMined, err = LockUnminedInChunks(ctx, stp.utxoStore, hashes, capLockChunk, capStoreTimeout)
 	if err != nil {
 		if undo && judge != nil {
-			stp.undoCapLock(ctx, hashes)
+			stp.undoCapLock(hashes)
 		}
 
 		return nil, nil, nil, err
@@ -159,17 +159,14 @@ func (stp *SubtreeProcessor) pooledPosition(hash chainhash.Hash) uint64 {
 	return stp.lanePositionIn(stp.currentTxMap, hash)
 }
 
-// undoCapLock unlocks, at lanes, the hashes a failed lock call may have locked in part, which stay in
-// the pool; an unlock that fails is retried with the next block's re-admission.
-func (stp *SubtreeProcessor) undoCapLock(ctx context.Context, hashes []chainhash.Hash) {
-	if err := stp.capUnlock(ctx, hashes); err != nil {
-		prometheusRunningCapReadmitUnlockFailures.Inc()
-		stp.logger.Warnf("[runningCap] unlocking %d transactions after their lock failed, the next block retries: %v", len(hashes), err)
-
-		stp.droppedMu.Lock()
-		stp.capUnlockPending = append(stp.capUnlockPending, hashes...)
-		stp.droppedMu.Unlock()
-	}
+// undoCapLock queues, at lanes, an unlock of hashes a lock that failed may have locked, which stay in
+// the pool, where nothing else would unlock them. The unlock waits for the next block's re-admission:
+// Aerospike's lock returns at its first failed write while the others are still in flight, so an
+// unlock sent at once could land before one of them. A hash dropped by then keeps its lock.
+func (stp *SubtreeProcessor) undoCapLock(hashes []chainhash.Hash) {
+	stp.droppedMu.Lock()
+	stp.capUndoNext = append(stp.capUndoNext, hashes...)
+	stp.droppedMu.Unlock()
 }
 
 // queueCapUnlockLocked queues, at lanes, an unlock of dropped hashes a block mined, for the next
@@ -578,7 +575,7 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 	if !ok {
 		// the roots stay in the pool, so at lanes nothing else would unlock them
 		if stp.newCapLaneJudge() != nil {
-			stp.undoCapLock(ctx, roots)
+			stp.undoCapLock(roots)
 		}
 
 		return
@@ -1264,6 +1261,9 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 	}
 
 	stp.capUnlockPending = nil
+
+	// the undo of a lock that failed this block waits for the next one (undoCapLock)
+	stp.capUnlockPending, stp.capUndoNext = stp.capUndoNext, nil
 
 	if view == nil {
 		stp.droppedMu.Unlock()

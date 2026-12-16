@@ -5194,6 +5194,10 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		return err
 	}
 
+	if reloadCap != nil {
+		reloadCap.atStartup = !isReload
+	}
+
 	// the roots over the cap are locked first, so their descendants are judged only from the roots
 	// that locked, not from one a block mined since the read
 	unminedTransactions = reloadCap.filterRoots(unminedTransactions)
@@ -6139,6 +6143,10 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	reloadCap, err := b.newReloadCap(ctx)
 	if err != nil {
 		return err
+	}
+
+	if reloadCap != nil {
+		reloadCap.atStartup = !isReload
 	}
 
 	iteratorStart := time.Now()

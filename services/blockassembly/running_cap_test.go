@@ -397,35 +397,58 @@ func TestRunningCapReloadLock(t *testing.T) {
 		}
 	}
 
-	// At lanes a record the lane index cannot judge fails the load, which the retry judges, as does an
-	// index not ready.
+	// At lanes a record the lane index cannot judge yet is judged again: at startup the load waits for
+	// the index, and a reset's load gives up after reloadCapJudgeTimeout for the reset's own retry.
 	for _, how := range []string{"not ready", "has not loaded block assembly's block", "holds nothing of the lane"} {
-		t.Run("at lanes, the lane index "+how, func(t *testing.T) {
-			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
-			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		for _, atStartup := range []bool{true, false} {
+			t.Run(fmt.Sprintf("at lanes, startup %v, the lane index %s", atStartup, how), func(t *testing.T) {
+				setReloadCapJudgeWait(t, 100*time.Millisecond, 10*time.Millisecond)
 
-			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+				ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
-			switch how {
-			case "not ready":
-				lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
-			case "has not loaded block assembly's block":
-				idx := lane.NewIndex(lane.DefaultSettleDepth)
-				other := chainhash.HashH([]byte("another block"))
-				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: other}, nil))
-				require.NoError(t, idx.SetTip(other))
-				lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
-			default:
-				installCapLaneIndexIn(t, ba, 4, 1)
-			}
+				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
 
-			require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
-			require.False(t, capRecordLocked(t, utxoStore, stuck))
+				switch how {
+				case "not ready":
+					lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+				case "has not loaded block assembly's block":
+					idx := lane.NewIndex(lane.DefaultSettleDepth)
+					other := chainhash.HashH([]byte("another block"))
+					require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: other}, nil))
+					require.NoError(t, idx.SetTip(other))
+					lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+				default:
+					installCapLaneIndexIn(t, ba, 4, 1)
+				}
 
-			installCapLaneIndex(t, ba)
-			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
-			require.True(t, capRecordLocked(t, utxoStore, stuck), "the retry judges it unmined and locks it")
-		})
+				if !atStartup {
+					require.Error(t, ba.loadUnminedTransactions(t.Context(), true))
+					require.False(t, capRecordLocked(t, utxoStore, stuck))
+
+					installCapLaneIndex(t, ba)
+					require.NoError(t, ba.loadUnminedTransactions(t.Context(), true))
+					require.True(t, capRecordLocked(t, utxoStore, stuck), "the retry judges it unmined and locks it")
+
+					return
+				}
+
+				done := make(chan error, 1)
+				go func() { done <- ba.loadUnminedTransactions(t.Context(), false) }()
+
+				require.Never(t, func() bool { return len(done) > 0 }, 300*time.Millisecond, 10*time.Millisecond, "startup waits past the reset's bound")
+
+				installCapLaneIndex(t, ba)
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("the startup load did not judge once the index could")
+				}
+
+				require.True(t, capRecordLocked(t, utxoStore, stuck), "judged unmined once the index can, and locked")
+			})
+		}
 	}
 
 	// The store's lock also skips a record conflicting or deleted since the read; that is no mine, so its
@@ -619,4 +642,15 @@ func TestUnminedAgeHeight(t *testing.T) {
 	require.False(t, OverUnminedCap(91, 100, 10))
 	require.False(t, OverUnminedCap(0, 100, 10), "unknown age")
 	require.False(t, OverUnminedCap(120, 100, 10), "dated above the tip")
+}
+
+// setReloadCapJudgeWait sets how long a reset's reload waits for the lane index and the pause between
+// its tries, for one test.
+func setReloadCapJudgeWait(t *testing.T, timeout, retry time.Duration) {
+	t.Helper()
+
+	oldTimeout, oldRetry := reloadCapJudgeTimeout, reloadCapJudgeRetry
+	reloadCapJudgeTimeout, reloadCapJudgeRetry = timeout, retry
+
+	t.Cleanup(func() { reloadCapJudgeTimeout, reloadCapJudgeRetry = oldTimeout, oldRetry })
 }
