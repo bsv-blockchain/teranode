@@ -57,8 +57,8 @@ func TestSpendAndCreateMulti(t *testing.T) {
 		})
 	}
 
-	// The netted write at lanes, where nothing marks a record mined: a list that stops leaves no record
-	// it reports created still creating, and its repeat, as a block's retry makes, finishes every one.
+	// The netted write at lanes, where nothing marks a record mined. TestNettedListWrite stops a
+	// netted list at lanes and repeats it.
 	t.Run("netted at lanes", func(t *testing.T) {
 		t.Parallel()
 
@@ -71,8 +71,6 @@ func TestSpendAndCreateMulti(t *testing.T) {
 		t.Run("matches a loop of SpendAndCreate", func(t *testing.T) { tests.SpendAndCreateMultiMatchesLoop(t, newStore(t)) })
 		t.Run("a spend fails partway", func(t *testing.T) { tests.SpendAndCreateMultiSpendFailsPartway(t, newStore(t)) })
 		t.Run("a parent in the list exists", func(t *testing.T) { tests.SpendAndCreateMultiParentExists(t, newStore(t)) })
-		t.Run("repeat at every cut point", func(t *testing.T) { tests.SpendAndCreateMultiRepeatAtCutPoints(t, newStore(t)) })
-		t.Run("cancelled between levels", func(t *testing.T) { tests.SpendAndCreateMultiCancelledBetweenLevels(t, newStore(t)) })
 	})
 }
 
