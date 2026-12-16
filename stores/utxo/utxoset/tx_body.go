@@ -272,8 +272,9 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 // lost its unmined marker, and this pass sees it while it waits only if the pruner happened to
 // run then. The drop pass carries those by their block instead (carryRecentlyMinedBodySQL).
 //
-// The band is entered once per 48 blocks, and that is the only time the unmined set is read
-// for it; the drop pass reads it a second time (see dropTxBodyWindowsBelow).
+// The band is entered once per body partition (every 48 blocks at retention 288, every 2 at
+// retention 8), and that is the only time the unmined set is read for it; the drop pass reads it
+// a second time (see dropTxBodyWindowsBelow).
 func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool) (bool, error) {
 	tip := max(s.GetBlockHeight(), height)
 
