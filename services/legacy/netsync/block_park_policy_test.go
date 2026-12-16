@@ -754,6 +754,9 @@ type passingFaultRow struct {
 	name   string
 	route  seamRoute
 	inject func(t *testing.T, stack *legacyValidationStack)
+	// commitErr, when set, is a block-assembly give-up taken from HandleConvertedBlock on fake time
+	// (the real wait is 6.6 minutes), handed to the park as the commit's failure.
+	commitErr blockAssemblyGate
 }
 
 // closeSQLDatabase closes the SQL UTXO store's database under the store, the way a dropped
@@ -766,6 +769,28 @@ func closeSQLDatabase(t *testing.T, stack *legacyValidationStack) {
 	require.NoError(t, store.RawDB().Close())
 }
 
+// failAerospikeCreates makes the server refuse every create batch as out of memory, a failure that
+// is not in doubt, and passes every other batch to the real client.
+func failAerospikeCreates(t *testing.T, stack *legacyValidationStack) {
+	t.Helper()
+
+	store, ok := stack.utxos.(*utxoaerospike.Store)
+	require.True(t, ok, "fixture: the row runs on the Aerospike UTXO store")
+
+	client := store.GetClient()
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			if write, isWrite := record.(*aerospike.BatchWrite); isWrite && write.Policy != nil && write.Policy.RecordExistsAction == aerospike.CREATE_ONLY {
+				return &aerospike.AerospikeError{ResultCode: types.SERVER_MEM_ERROR}
+			}
+		}
+
+		return client.BatchOperate(policy, records)
+	})
+	t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+}
+
 // TestParkedBlockCommit_APassingFaultKeepsTheBlockAndThePeer is the fault-by-route matrix. A
 // passing store fault says nothing about the block, so the parked block must stay parked, unmarked,
 // with its peer neither sent a reject nor dropped, on every route and again while the fault lasts.
@@ -774,6 +799,12 @@ func TestParkedBlockCommit_APassingFaultKeepsTheBlockAndThePeer(t *testing.T) {
 		{name: "sql database closed, full validation", route: seamRoute{}, inject: closeSQLDatabase},
 		{name: "sql database closed, quick validation reading parents", route: seamRoute{quick: true}, inject: closeSQLDatabase},
 		{name: "sql database closed, quick validation outpoint-only", route: seamRoute{quick: true, outpointOnly: true}, inject: closeSQLDatabase},
+		{name: "aerospike create out of memory, full validation", route: seamRoute{aerospike: true}, inject: failAerospikeCreates},
+		{name: "aerospike create out of memory, quick validation reading parents", route: seamRoute{quick: true, aerospike: true}, inject: failAerospikeCreates},
+		{name: "aerospike create out of memory, quick validation outpoint-only", route: seamRoute{quick: true, outpointOnly: true, aerospike: true}, inject: failAerospikeCreates},
+		{name: "block assembly behind, quick validation", commitErr: blockAssemblyGate{quickValidate: true}},
+		{name: "block assembly behind, below the checkpoint with quick validation off", commitErr: blockAssemblyGate{}},
+		{name: "block assembly behind, above the checkpoint", commitErr: blockAssemblyGate{quickValidate: true, aboveCheckpoint: true}},
 	} {
 		t.Run(row.name, func(t *testing.T) { runPassingFaultRow(t, row) })
 	}
@@ -818,7 +849,13 @@ func runPassingFaultRow(t *testing.T, row passingFaultRow) {
 	// A live peer delivered the block, so a reject or a drop has somewhere to go.
 	peer, _, rec := connectRecordingPeer(t, 90, 1)
 
-	row.inject(t, stack)
+	var commitErr error
+	if row.inject != nil {
+		row.inject(t, stack)
+	} else {
+		commitErr = handleBlockWithBlockAssemblyBehind(t, row.commitErr)
+		require.Contains(t, commitErr.Error(), "block assembly is behind", "fixture: the wait gave up")
+	}
 
 	for attempt := 1; attempt <= 2; attempt++ {
 		entry, ok := sm.blockPark.Take(f.hash)
@@ -826,7 +863,11 @@ func runPassingFaultRow(t *testing.T, row passingFaultRow) {
 
 		entry.peer = peer
 
-		require.False(t, sm.commitParkedBlock(entry), "attempt %d: the commit fails while the fault lasts", attempt)
+		if commitErr != nil {
+			require.False(t, sm.parkedBlockFailed(entry, commitErr), "attempt %d: the commit fails while the fault lasts", attempt)
+		} else {
+			require.False(t, sm.commitParkedBlock(entry), "attempt %d: the commit fails while the fault lasts", attempt)
+		}
 
 		_, failed := sm.recentlyFailedBlocks.Get(f.hash)
 		got := passingFaultOutcome{
