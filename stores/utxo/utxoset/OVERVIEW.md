@@ -86,6 +86,7 @@ The shared conformance tests in `stores/utxo/tests` run against all three stores
 Three ideas hold for every table:
 
 - **Partitions.** A big table is split into child tables. Most are split by a block-height range. Old data leaves with a `DROP TABLE` of a whole partition, which costs the same however many rows it holds and makes no work for autovacuum.
+- **Widths and horizons follow the retention.** Every block count in this document is the value at the default `global_blockHeightRetention` of 288. At another retention R, each partition width, retention, the stamp depth and the create probe's reach is that value x R / 288, rounded up. At R = 8 the `tx_body` partitions are 2 blocks wide, the journal and `tx_mined` partitions 8, and both retentions and the stamp depth 8. The widths belong to the database: they are recorded in `utxoset_widths` when the schema is first created and never change, because a partition's name is its first height divided by the width. A database created before the record keeps 48/288/288. A later retention moves the horizons but not the widths; a reset of the store adopts new widths. Below R = 200 the journal retention or the stamp depth falls under the reorg depth the node accepts, and the store refuses to start unless `utxostore_allowRetentionBelowReorgDepth` is on. R must be at least 2 even then.
 - **Leaves.** The `utxo` and `tx_ident` tables are split eight ways by `leaf = txid[0] & 7`, the low three bits of the first byte of the transaction id. All the outputs of one transaction are thus in one partition.
 - **The full transaction id is checked in every statement.** The UTXO key is shorter than the id (see below), so the key finds candidates and the full 32-byte id decides.
 
@@ -243,7 +244,8 @@ The store refuses to start with `pruner_skipDuringCatchup=true`. On this store t
 |---|---|---|
 | `utxostore` URL `utxoset://...` | | Selects this store |
 | `utxostore_skipTxBodyBelowCheckpoint` | off | Below the highest checkpoint, keep no body. Saves most of the write volume during sync |
-| `utxostore_spendJournalRetentionBlocks` | 288 | How long undo copies stay. At most 1,440 |
+| `utxostore_spendJournalRetentionBlocks` | 0 | How long undo copies stay. 0 follows `global_blockHeightRetention`. At most five retentions (1,440 at 288) |
+| `utxostore_allowRetentionBelowReorgDepth` | off | Start even when the retention puts the journal retention or the stamp depth below the reorg depth the node accepts. For scaling networks only |
 | `utxostore_retainWindowsIndefinitely` | off | Keep every partition, for an archive node. The stamp still runs |
 
 The store needs a **new database**. A schema check at startup refuses a database from an earlier layout, and there is no migration. Every connection uses `plan_cache_mode = force_custom_plan`, so PostgreSQL plans each statement with its real parameters; several statements depend on that to skip partitions.

@@ -401,7 +401,7 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 	// holding this block, so the call always sees the row it has just written, or the row a
 	// fenced replay found, even when the stamp is more than a partition late.
 	floor := s.lookupFloor()
-	if w := int32(info.BlockHeight / TxMinedPartitionBlocks * TxMinedPartitionBlocks); w < floor { //nolint:gosec // a height fits int32
+	if w := int32(info.BlockHeight / s.widths.TxMined * s.widths.TxMined); w < floor { //nolint:gosec // a height fits int32
 		floor = w
 	}
 

@@ -2,10 +2,15 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/stretchr/testify/require"
 )
 
@@ -343,4 +348,251 @@ func TestBodyWindowsBelowRetentionAreDropped(t *testing.T) {
 
 	require.True(t, identExists(t, s, ctx, old),
 		"and the identity row survives its body: it is still needed while its UTXO is unspent")
+}
+
+// BenchmarkCarryUnminedBodies times the two reads the pruner's body drop pass makes of transactions
+// still waiting to be mined, at retention 8 (body partitions 2 blocks wide) and 288 (48 wide): the
+// carry's scan of the waiting set, run once per body partition, and the reclaim's scan of the
+// carried bodies, run on every pass. The scans_per_96_blocks rows count how often the carry runs.
+//
+//	go test -run '^$' -bench BenchmarkCarryUnminedBodies -benchtime 1x -timeout 60m ./stores/utxo/utxoset/
+func BenchmarkCarryUnminedBodies(b *testing.B) {
+	for _, retention := range []uint32{8, 288} {
+		for _, waiting := range []int{100_000, 1_000_000} {
+			for _, agedPct := range []int{0, 25} {
+				b.Run(fmt.Sprintf("retention_%d/waiting_%d/aged_%dpct", retention, waiting, agedPct), func(b *testing.B) {
+					benchCarry(b, retention, waiting, agedPct)
+				})
+			}
+		}
+
+		b.Run(fmt.Sprintf("retention_%d/scans_per_96_blocks", retention), func(b *testing.B) {
+			benchCarryScanCount(b, retention)
+		})
+	}
+}
+
+const carryBenchTip = 10_000
+
+func carryBenchStore(b *testing.B, retention uint32) (*Store, context.Context) {
+	s, ctx := benchStoreWith(b, func(ts *settings.Settings) {
+		withCheckpoints(ts, nil)
+		ts.GlobalBlockHeightRetention = retention
+		ts.UtxoStore.AllowRetentionBelowReorgDepth = true
+	})
+
+	require.Equal(b, WidthsFor(retention), s.widths)
+	require.Equal(b, retention, s.bodyRetention)
+
+	return s, ctx
+}
+
+// seedWaitingTxs writes n transactions created at height and still waiting, each with a 300-byte body.
+func seedWaitingTxs(b *testing.B, s *Store, ctx context.Context, height uint32, n int, tag string) {
+	require.NoError(b, s.ensureTxBodyPartition(ctx, height))
+
+	_, err := s.pool.Exec(ctx, `
+WITH t AS (
+  SELECT i, decode(md5($3 || $1::int || '-' || i) || md5('x' || $3 || $1::int || '-' || i), 'hex') AS txid
+    FROM generate_series(1, $2::int) i
+), b AS (
+  INSERT INTO tx_body (created_height, txid, raw_tx)
+  SELECT $1, txid, decode(repeat('ab', 300), 'hex') FROM t
+)
+INSERT INTO tx_ident (leaf, txid, created_height, off_chain_since, fee, size_in_bytes, tx_inpoints, locktime,
+                      created_at, flags)
+SELECT get_byte(txid, 0) & 7, txid, $1, $1, 500, 300, NULL, 0, i, 0
+  FROM t`, int32(height), n, tag) //nolint:gosec // test heights
+	require.NoError(b, err)
+}
+
+// seedMinedIdents writes n identity rows of mined transactions, so the waiting set is a small part of tx_ident.
+func seedMinedIdents(b *testing.B, s *Store, ctx context.Context, n int) {
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO tx_ident (leaf, txid, created_height, off_chain_since, fee, size_in_bytes, tx_inpoints, locktime,
+                      created_at, flags)
+SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, NULL, 0, 0, 0
+  FROM (SELECT i, decode(md5('m' || i) || md5('n' || i), 'hex') AS txid FROM generate_series(1, $1::int) i) o`, n)
+	require.NoError(b, err)
+
+	for _, table := range []string{"tx_ident", "tx_body"} {
+		_, err = s.pool.Exec(ctx, "VACUUM ANALYZE "+table)
+		require.NoError(b, err)
+	}
+}
+
+func carryBenchMedian(b *testing.B, runs int, fn func()) time.Duration {
+	took := make([]time.Duration, runs)
+
+	for i := range took {
+		start := time.Now()
+		fn()
+		took[i] = time.Since(start)
+	}
+
+	sort.Slice(took, func(i, j int) bool { return took[i] < took[j] })
+
+	return took[runs/2]
+}
+
+func benchCarry(b *testing.B, retention uint32, waiting, agedPct int) {
+	s, ctx := carryBenchStore(b, retention)
+
+	width := s.widths.TxBody
+	bound := (carryBenchTip + width - s.bodyRetention) / width * width
+	aged := waiting * agedPct / 100
+
+	load := time.Now()
+
+	seedWaitingTxs(b, s, ctx, carryBenchTip, waiting-aged, "fresh")
+
+	if aged > 0 {
+		seedWaitingTxs(b, s, ctx, bound-1, aged, "aged")
+	}
+
+	seedMinedIdents(b, s, ctx, 1_000_000)
+	require.NoError(b, s.SetBlockHeight(carryBenchTip))
+
+	b.Logf("width %d, carry bound %d: loaded %d waiting (%d older than the bound) and 1000000 mined in %s",
+		width, bound, waiting, aged, time.Since(load))
+
+	b.ResetTimer()
+
+	start := time.Now()
+	copied, err := s.carryUnminedBodies(ctx, bound, carryBenchTip)
+	require.NoError(b, err)
+	first := time.Since(start)
+	require.Equal(b, int64(aged), copied)
+
+	scan := carryBenchMedian(b, 5, func() {
+		n, err := s.carryUnminedBodies(ctx, bound, carryBenchTip)
+		require.NoError(b, err)
+		require.Zero(b, n)
+	})
+
+	// After five runs on one connection PostgreSQL may switch to a generic plan, which is what a
+	// long-lived pool connection runs.
+	conn, err := s.pool.Acquire(ctx)
+	require.NoError(b, err)
+
+	var generic time.Duration
+
+	for i := 0; i < 8; i++ {
+		start := time.Now()
+		_, err := conn.Exec(ctx, carryUnminedBodySQL, int32(bound)) //nolint:gosec // test heights
+		require.NoError(b, err)
+
+		if i >= 5 {
+			generic = max(generic, time.Since(start))
+		}
+	}
+
+	conn.Release()
+
+	reclaim := carryBenchMedian(b, 3, func() { require.NoError(b, s.reclaimCarriedBodies(ctx, carryBenchTip)) })
+
+	b.StopTimer()
+
+	var carried int64
+	require.NoError(b, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body_carry`).Scan(&carried))
+	require.Equal(b, int64(aged), carried)
+
+	rows, err := s.pool.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+carryUnminedBodySQL, int32(bound)) //nolint:gosec // test heights
+	require.NoError(b, err)
+
+	var plan []string
+
+	for rows.Next() {
+		var line string
+		require.NoError(b, rows.Scan(&line))
+		plan = append(plan, line)
+	}
+
+	rows.Close()
+	b.Logf("carry plan:\n%s", strings.Join(plan, "\n"))
+
+	dbTx, err := scanByDesign(ctx, s.pool)
+	require.NoError(b, err)
+
+	rows, err = dbTx.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+reclaimCarriedBodySQL, int32(carryBenchTip-s.bodyRetention)) //nolint:gosec // test heights
+	require.NoError(b, err)
+
+	plan = plan[:0]
+
+	for rows.Next() {
+		var line string
+		require.NoError(b, rows.Scan(&line))
+		plan = append(plan, line)
+	}
+
+	rows.Close()
+	rollbackScanTx(dbTx)
+	b.Logf("reclaim plan:\n%s", strings.Join(plan, "\n"))
+
+	perBlock := scan/time.Duration(width) + reclaim
+
+	b.ReportMetric(first.Seconds(), "first_scan_s")
+	b.ReportMetric(scan.Seconds(), "scan_s")
+	b.ReportMetric(generic.Seconds(), "scan_generic_max_s")
+	b.ReportMetric(reclaim.Seconds(), "reclaim_s")
+	b.ReportMetric(float64(perBlock.Microseconds())/1000, "per_block_ms")
+
+	b.Logf("width %d, %d waiting, %d aged: first scan %s, scan %s (generic plan max %s), reclaim %s, per block %s",
+		width, waiting, aged, first, scan, generic, reclaim, perBlock)
+}
+
+// benchCarryScanCount drives the drop pass across 96 blocks, once with the pruner at the tip and
+// once a block behind it, and counts the carry's scans of the waiting set's partial index.
+func benchCarryScanCount(b *testing.B, retention uint32) {
+	s, ctx := carryBenchStore(b, retention)
+
+	// Created above every height driven, so none is ever carried and only the carry reads the index.
+	seedWaitingTxs(b, s, ctx, carryBenchTip+400, 1_000, "fresh")
+	seedMinedIdents(b, s, ctx, 200_000)
+
+	// A body partition for each partition-wide interval across the driven range, so one falls due
+	// each time the drop cutoff moves.
+	for h := uint32(carryBenchTip - 300); h < carryBenchTip+200; h += s.widths.TxBody {
+		require.NoError(b, s.ensureTxBodyPartition(ctx, h))
+	}
+
+	scans := func() int64 {
+		time.Sleep(11 * time.Second) // idle backends flush their statistics within ten seconds
+
+		var n int64
+		require.NoError(b, s.pool.QueryRow(ctx, `
+SELECT coalesce(sum(idx_scan), 0) FROM pg_stat_all_indexes WHERE indexrelname LIKE 'tx_ident%off_chain%'`).Scan(&n))
+
+		return n
+	}
+
+	leaves := int64(0)
+	require.NoError(b, s.pool.QueryRow(ctx, `
+SELECT count(*) FROM pg_stat_all_indexes WHERE indexrelname LIKE 'tx_ident%off_chain%' AND relname <> 'tx_ident'`).Scan(&leaves))
+	require.Positive(b, leaves)
+
+	drive := func(from, lag uint32) float64 {
+		before := scans()
+
+		for h := from; h < from+96; h++ {
+			require.NoError(b, s.SetBlockHeight(h+lag))
+
+			_, err := s.dropTxBodyWindowsBelow(ctx, h)
+			require.NoError(b, err)
+		}
+
+		return float64(scans()-before) / float64(leaves)
+	}
+
+	b.ResetTimer()
+
+	atTip := drive(carryBenchTip, 0)
+	behind := drive(carryBenchTip+96, 1)
+
+	b.StopTimer()
+
+	b.ReportMetric(atTip, "scans_at_tip")
+	b.ReportMetric(behind, "scans_one_behind")
+	b.Logf("width %d: %.1f carry scans in 96 blocks with the pruner at the tip, %.1f one block behind",
+		s.widths.TxBody, atTip, behind)
 }

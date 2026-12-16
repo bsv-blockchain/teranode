@@ -305,7 +305,7 @@ func (s *Store) ensurePartitionsFor(ctx context.Context, batch []*spendAndCreate
 
 	for _, item := range batch {
 		if !item.options.CreateOnly {
-			if leaf := item.blockHeight / SpendJournalPartitionBlocks; !has(leaves, leaf) {
+			if leaf := item.blockHeight / s.widths.SpendJournal; !has(leaves, leaf) {
 				leaves[leaf] = struct{}{}
 
 				if err := s.ensureSpendJournalPartition(ctx, item.blockHeight); err != nil {
@@ -315,7 +315,7 @@ func (s *Store) ensurePartitionsFor(ctx context.Context, batch []*spendAndCreate
 		}
 
 		if !item.options.SpendOnly && !s.seedingCreate(item.options) {
-			if win := item.blockHeight / TxBodyPartitionBlocks; !has(windows, win) {
+			if win := item.blockHeight / s.widths.TxBody; !has(windows, win) {
 				windows[win] = struct{}{}
 
 				if err := s.ensureTxBodyPartition(ctx, item.blockHeight); err != nil {
@@ -324,7 +324,7 @@ func (s *Store) ensurePartitionsFor(ctx context.Context, batch []*spendAndCreate
 			}
 
 			if mi, isMined := minedBlock(item.options.MinedBlockInfos); isMined {
-				if win := mi.BlockHeight / TxMinedPartitionBlocks; !has(mined, win) {
+				if win := mi.BlockHeight / s.widths.TxMined; !has(mined, win) {
 					mined[win] = struct{}{}
 
 					if err := s.ensureTxMinedPartition(ctx, mi.BlockHeight); err != nil {

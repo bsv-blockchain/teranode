@@ -900,16 +900,6 @@ func identityVerdicts(t *testing.T, lanes, reason string) float64 {
 		"store": lanereader.PruneStoreUtxosetIdentity, "today": lanereader.PruneKeep, "lanes": lanes, "reason": reason})
 }
 
-// warnRecorder keeps every warning a store logs, for the passes that must say why they retired nothing.
-type warnRecorder struct {
-	ulogger.TestLogger
-	warns []string
-}
-
-func (w *warnRecorder) Warnf(format string, args ...interface{}) {
-	w.warns = append(w.warns, fmt.Sprintf(format, args...))
-}
-
 // TestLanesRetireIdentityRowsInTheBodyCarry: at lanes the carry before a body drop deletes settled
 // identity rows and carries the rest, and the journal carries exactly the survivors' spends. Without
 // the lane rule (shadow, no reader, no column, index not ready) it carries every body and says why.

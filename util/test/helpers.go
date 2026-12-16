@@ -32,6 +32,9 @@ func CreateBaseTestSettings(t TestingT) *settings.Settings {
 	chainParams.CoinbaseMaturity = 1
 	tSettings.ChainCfgParams = &chainParams
 	tSettings.GlobalBlockHeightRetention = 10
+	// A test chain never forks deeper than a few blocks, so a utxoset store may run its journal
+	// and stamp depth at this retention, below the reorg depth a real network needs.
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
 	tSettings.BlockValidation.OptimisticMining = false
 	tSettings.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
 	// Shrink the in-memory currentTxMap shard count for tests. The production default

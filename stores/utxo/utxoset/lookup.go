@@ -366,7 +366,7 @@ func (r *lookupResult) resolved(h chainhash.Hash) bool {
 // lookupReach is how far below the store's height the first containment read reaches before
 // the floor is aligned down to a partition edge: the stamp depth plus one partition, so a stamp up to
 // one partition late changes nothing a reader can see.
-func (s *Store) lookupReach() uint32 { return s.stampDepth + TxMinedPartitionBlocks }
+func (s *Store) lookupReach() uint32 { return s.stampDepth + s.widths.TxMined }
 
 // lookupFloor is the lower bound, a height, of the first containment read. H is the store's own
 // height, the value the node last gave it; a stale H only lowers the floor, which reads more
@@ -377,7 +377,7 @@ func (s *Store) lookupFloor() int32 {
 		return 0
 	}
 
-	return int32((h - s.lookupReach()) / TxMinedPartitionBlocks * TxMinedPartitionBlocks) //nolint:gosec // a height fits int32
+	return int32((h - s.lookupReach()) / s.widths.TxMined * s.widths.TxMined) //nolint:gosec // a height fits int32
 }
 
 // lookupMany resolves a set of transactions in the read order. Misses are absent from both
