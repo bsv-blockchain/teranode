@@ -1,0 +1,21 @@
+Undoes bsv-blockchain/teranode#2371: BlockValidation.setTxMinedStatus no longer keeps the subtree files of a failed attempt, so the pruner can remove them before the retry.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestNoDeleteBeforeLastReader$
+
+diff --git a/services/blockvalidation/BlockValidation.go b/services/blockvalidation/BlockValidation.go
+index a80a0af154..0cd538ea60 100644
+--- a/services/blockvalidation/BlockValidation.go
++++ b/services/blockvalidation/BlockValidation.go
+@@ -1973,12 +1973,6 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
+
+ 	// A failed attempt is retried; its subtree files must still be there for the retry. A re-queue
+ 	// is not a failure: the block's state moved, and the worker picks it up again after a backoff.
+-	defer func() {
+-		var requeue *setMinedRequeueError
+-		if err != nil && !errors.As(err, &requeue) {
+-			u.keepSubtreeFiles(ctx, block)
+-		}
+-	}()
+
+ 	_, blockHeaderMeta, err = u.blockchainClient.GetBlockHeader(ctx, blockHash)
+ 	if err != nil {

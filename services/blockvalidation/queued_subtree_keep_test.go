@@ -833,6 +833,9 @@ func TestNoDeleteBeforeLastReader(t *testing.T) {
 	}{
 		{"tip 20 blocks below a queued block", queueAboveLaggingTip(false)},
 		{"a queued block's meta written again at its arrival height", queueAboveLaggingTip(true)},
+		{"setMined fails once, pruner runs, retry", failSetMinedOnce(false, false)},
+		{"a subtree data file written again after a failed setMined", failSetMinedOnce(true, false)},
+		{"a permanent data file stays permanent after a failed setMined", failSetMinedOnce(false, true)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := deletesafety.New(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t))

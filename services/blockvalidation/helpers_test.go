@@ -34,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
@@ -419,5 +420,73 @@ func queueAboveLaggingTip(rewrite bool) deleteSafetyRow {
 		h.Need(subtreeHash[:], deleteSafetySubtreeFileTypes...)
 
 		return queued.Height - 1 - deleteSafetyWindow, nil
+	}
+}
+
+// failSetMinedOnce marks a block's transactions mined with the UTXO store failing, then prunes at the
+// best height, which is past the subtree files' arrival delete-at height, and retries the marking
+// after the check. With rewrite, the subtree data file is written again at its arrival height after
+// the failed attempt, as a fetch of the same subtree does. With permanent, the data file was made
+// permanent before the attempt, as the block persister makes it.
+func failSetMinedOnce(rewrite, permanent bool) deleteSafetyRow {
+	return func(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+		const bestHeight = uint32(500)
+
+		ctx := t.Context()
+		f := newSetMinedFixture(t, 4)
+		f.bv.settings.GlobalBlockHeightRetention = deleteSafetyRetention
+		f.bv.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
+		f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: bestHeight}
+		f.bv.subtreeStore = h.Store
+
+		subtreeHash := f.subtree.RootHash()
+		arrivalDAH := f.block.Height + 1
+		files := []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData}
+
+		contents := map[fileformat.FileType][]byte{}
+
+		for _, fileType := range files {
+			data, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileType)
+			require.NoError(t, err)
+			require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileType, data, options.WithDeleteAt(arrivalDAH)))
+
+			contents[fileType] = data
+		}
+
+		if permanent {
+			require.NoError(t, h.Store.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, 0))
+			h.Permanent(subtreeHash[:], fileformat.FileTypeSubtreeData)
+		}
+
+		plan := fault.NewPlan()
+		plan.On("SetMinedMulti").Fail(errors.NewStorageError("utxo store unavailable"))
+		f.bv.utxoStore = fault.NewUTXOStore(f.utxoStore, plan)
+
+		require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+		require.Positive(t, plan.Count("SetMinedMulti"), "setup: the attempt reached the UTXO store")
+
+		if rewrite {
+			err := h.Store.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, contents[fileformat.FileTypeSubtreeData], options.WithDeleteAt(arrivalDAH))
+			require.ErrorIs(t, err, errors.ErrBlobAlreadyExists)
+		}
+
+		pruneAt := bestHeight
+
+		if permanent {
+			// Past the failed attempt's extension, which a permanent file must not have taken.
+			pruneAt = bestHeight + deleteSafetyRetention + 1
+			h.Need(subtreeHash[:], fileformat.FileTypeSubtreeData)
+		} else {
+			h.Need(subtreeHash[:], files...)
+		}
+
+		return pruneAt, func() {
+			if permanent {
+				return
+			}
+
+			f.bv.utxoStore = f.utxoStore
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()), "the retry finds the block's subtree files")
+		}
 	}
 }
