@@ -4971,6 +4971,41 @@ func sweepIntent(f *sweepFixture) utxo.ConflictIntent {
 	}
 }
 
+// failEachCall runs row once for each of its driver calls, failing that call, and hands check the
+// call's number and the method's error. It stops after the first run that made fewer calls than the
+// one it failed, so every call the method makes is failed once.
+func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *driverFaults, row driverFaultRow, check func(n int, err error)) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	var f *sweepFixture
+
+	for n := 1; ; n++ {
+		require.Less(t, n, 400, "the method must finish within 400 driver calls")
+
+		if f == nil || !row.shared {
+			f = newSweepFixture(t, ctx, store)
+			if row.prepare != nil {
+				row.prepare(t, ctx, store, f)
+			}
+		}
+
+		faults.arm(n)
+		err := row.run(ctx, store, f)
+		calls := faults.callCount()
+		faults.arm(0)
+
+		require.NoError(t, ctx.Err(), "the run with call %d failed did not finish in time", n)
+		check(n, err)
+
+		if calls < n {
+			return
+		}
+	}
+}
+
 // TestStoreMethods_ADriverFaultIsAStorageError fails each driver call an exported method makes, one
 // run per call, and requires every error that carries the fault to be a transient local error, as
 // the legacy park reads it. A bare driver error would make the park judge a good block bad.
@@ -4982,44 +5017,58 @@ func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
 					store, faults, ctx := backend.open(t)
 					t.Cleanup(ResetPrunerServiceForTests)
 
-					ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-					defer cancel()
+					var leaks []string
 
-					var (
-						leaks []string
-						f     *sweepFixture
-					)
-
-					for n := 1; ; n++ {
-						require.Less(t, n, 400, "the method must finish within 400 driver calls")
-
-						if f == nil || !row.shared {
-							f = newSweepFixture(t, ctx, store)
-							if row.prepare != nil {
-								row.prepare(t, ctx, store, f)
-							}
-						}
-
-						faults.arm(n)
-						err := row.run(ctx, store, f)
-						calls := faults.callCount()
-						faults.arm(0)
-
-						require.NoError(t, ctx.Err(), "the run with call %d failed did not finish in time", n)
-
+					failEachCall(t, ctx, store, faults, row, func(n int, err error) {
 						if err != nil && strings.Contains(err.Error(), driverFaultError{}.Error()) &&
 							!errors.IsTransientLocalError(err) && !errors.IsContextError(err) {
 							leaks = append(leaks, fmt.Sprintf("call %d: %v", n, err))
 						}
-
-						if calls < n {
-							break
-						}
-					}
+					})
 
 					require.Empty(t, leaks, "a driver fault must reach the caller as a storage error")
 				})
 			}
+		})
+	}
+}
+
+// A cancellation from SetConflictLocks's lock update or unlock read stays a context error, so the
+// caller sees its own cancellation rather than a store fault it would retry.
+func TestSetConflictLocks_ACancelledCallKeepsItsContextError(t *testing.T) {
+	var sqlite faultBackend
+
+	for _, backend := range faultBackends() {
+		if backend.name == "sqlite" {
+			sqlite = backend
+		}
+	}
+
+	require.NotNil(t, sqlite.open)
+
+	for _, row := range driverFaultRows() {
+		if row.name != "SetConflictLocks" && row.name != "SetConflictLocks unlock" {
+			continue
+		}
+
+		t.Run(row.name, func(t *testing.T) {
+			store, faults, ctx := sqlite.open(t)
+			t.Cleanup(ResetPrunerServiceForTests)
+
+			faults.failWith = context.Canceled
+			cancelled := 0
+
+			failEachCall(t, ctx, store, faults, row, func(n int, err error) {
+				if err == nil {
+					return
+				}
+
+				cancelled++
+				require.True(t, errors.IsContextError(err), "call %d: %v", n, err)
+				require.False(t, errors.Is(err, errors.ErrStorageError), "call %d: a cancellation became a store fault: %v", n, err)
+			})
+
+			require.Positive(t, cancelled, "no injected cancellation reached the caller")
 		})
 	}
 }

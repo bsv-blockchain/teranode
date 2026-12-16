@@ -35,9 +35,10 @@ type driverFaults struct {
 	connector   driver.Connector
 	connectOnly bool
 
-	mu     sync.Mutex
-	calls  int
-	failAt int
+	mu       sync.Mutex
+	calls    int
+	failAt   int
+	failWith error // the error the failing call returns; nil means driverFaultError
 }
 
 // arm makes the n-th driver call from now fail, and resets the count; arm(0) disarms.
@@ -68,6 +69,10 @@ func (d *driverFaults) hit() error {
 	d.calls++
 
 	if d.calls == d.failAt {
+		if d.failWith != nil {
+			return d.failWith
+		}
+
 		return driverFaultError{}
 	}
 
