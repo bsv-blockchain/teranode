@@ -419,6 +419,7 @@
       "col-summary": "Summary",
       "hash": "Hash",
       "raw": "Raw",
+      "toggle-details": "Hash and raw hex of alert {{ seq }}",
       "yes": "Yes",
       "no": "No"
     },

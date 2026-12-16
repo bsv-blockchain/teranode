@@ -26,6 +26,7 @@
   let total = $state(0)
   let loading = $state(true)
   let error: string | null = $state(null)
+  // Keyed by the stored row id: sequence numbers can repeat in the store.
   let expanded: number | null = $state(null)
   let currentPage = $state(1)
   let timer: ReturnType<typeof setInterval> | undefined
@@ -60,8 +61,8 @@
     load()
   }
 
-  function toggle(seq: number) {
-    expanded = expanded === seq ? null : seq
+  function toggle(id: number) {
+    expanded = expanded === id ? null : id
   }
 
   onMount(() => {
@@ -107,15 +108,31 @@
             </tr>
           </thead>
           <tbody>
-            {#each alerts as a (a.sequence_number)}
+            {#each alerts as a (a.id)}
               {@const signed = alertSignedTime(a)}
               {@const received = formatAlertTime(a.received_at)}
-              <tr
-                class="row"
-                class:open={expanded === a.sequence_number}
-                onclick={() => toggle(a.sequence_number)}
-              >
-                <td class="num">{a.sequence_number}</td>
+              {@const open = expanded === a.id}
+              <tr class="row" class:open onclick={() => toggle(a.id)}>
+                <td class="num">
+                  <!-- The row click is a mouse shortcut; this button is the keyboard and screen-reader control. -->
+                  <button
+                    type="button"
+                    class="disclosure"
+                    aria-expanded={open}
+                    aria-controls="alert-detail-{a.id}"
+                    aria-label={t('page.alerts.toggle-details', { seq: a.sequence_number })}
+                    onclick={(e) => {
+                      e.stopPropagation()
+                      toggle(a.id)
+                    }}
+                  >
+                    <Icon
+                      name={open ? 'icon-chevron-down-line' : 'icon-chevron-right-line'}
+                      size={12}
+                    />
+                    <span>{a.sequence_number}</span>
+                  </button>
+                </td>
                 <td>
                   <span class="badge {alertTypeTone(a.type_name)}"
                     >{alertTypeLabel(a.type_name)}</span
@@ -126,8 +143,8 @@
                 <td>{a.processed ? t('page.alerts.yes') : t('page.alerts.no')}</td>
                 <td class="summary">{a.summary || '-'}</td>
               </tr>
-              {#if expanded === a.sequence_number}
-                <tr class="detail-row">
+              {#if open}
+                <tr class="detail-row" id="alert-detail-{a.id}">
                   <td colspan="6">
                     <div class="detail-line">
                       <span class="label">{t('page.alerts.hash')}</span>
@@ -196,6 +213,21 @@
   .row:hover,
   .row.open {
     background: var(--app-subtle-bg-color);
+  }
+  .disclosure {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .disclosure:focus-visible {
+    outline: 2px solid var(--app-color);
+    outline-offset: 2px;
   }
   .summary {
     word-break: break-word;

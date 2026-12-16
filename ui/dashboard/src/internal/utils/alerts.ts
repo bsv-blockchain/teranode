@@ -1,4 +1,5 @@
 export interface AlertItem {
+  id: number // stored row id; unique, unlike sequence_number
   sequence_number: number
   hash: string
   alert_type: number
