@@ -175,8 +175,8 @@ func deriveHorizons(cfg retentionConfig, w PartitionWidths) (horizons, []string,
 	h.journalRetention = journal
 
 	// Twice the maturity rounded up to a whole reference partition, scaled, then rounded up to a
-	// whole partition of this database: the stamp works one partition at a time. On a database
-	// created at this retention that is the retention itself.
+	// whole partition of this database: the stamp works one partition at a time. With a maturity
+	// of 100, every network's today, that is the retention itself on a database created at it.
 	h.stampDepth = roundUpTo(scaleBlocks(StampDepthFor(cfg.maturity), r), w.TxMined)
 
 	// The probe must reach past every undo copy, which lives up to the journal retention plus one
