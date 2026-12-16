@@ -462,10 +462,7 @@ func (s *Store) appendCreate(p *createPlan, item int, tx *bt.Tx, blockHeight uin
 	p.locktimes = append(p.locktimes, int32(tx.LockTime))
 	// after the parents' latest createdAt, so a child sorts after its parents on the unmined reload
 	// whatever the clock that stamped them (utxo.WithCreatedAfter)
-	createdAt := time.Now().UnixMilli()
-	if createdAt <= options.CreatedAfter {
-		createdAt = options.CreatedAfter + 1
-	}
+	createdAt := utxo.CreatedAtAfter(time.Now().UnixMilli(), options.CreatedAfter)
 
 	p.createdAt = append(p.createdAt, createdAt)
 	p.txFlags = append(p.txFlags, flags)

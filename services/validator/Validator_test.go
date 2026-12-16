@@ -3973,6 +3973,7 @@ type laneCaptureStore struct {
 	utxostore.Store
 
 	parentPositions map[chainhash.Hash]uint64
+	parentCreatedAt map[chainhash.Hash]int64
 	parentsUnmined  bool
 	own             uint64
 	created         *utxostore.CreateOptions
@@ -3987,6 +3988,7 @@ func (s *laneCaptureStore) ParentOutputsForValidation(ctx context.Context, outpo
 	for i := range answers {
 		answers[i].LanePosition = s.parentPositions[outpoints[i].TxID]
 		answers[i].Unmined = s.parentsUnmined
+		answers[i].CreatedAt = s.parentCreatedAt[outpoints[i].TxID]
 	}
 
 	return answers, nil
@@ -4008,39 +4010,6 @@ func (s *laneCaptureStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockH
 	return md, spends, err
 }
 
-// createdAtCaptureStore answers each parent with the createdAt in parents and records the create
-// options SpendAndCreate is given.
-type createdAtCaptureStore struct {
-	utxostore.Store
-
-	parents map[chainhash.Hash]int64
-	created *utxostore.CreateOptions
-}
-
-func (s *createdAtCaptureStore) ParentOutputsForValidation(ctx context.Context, outpoints []utxostore.Outpoint, opts ...utxostore.ParentOutputOption) ([]utxostore.ParentOutput, error) {
-	answers, err := s.Store.ParentOutputsForValidation(ctx, outpoints, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	for i := range answers {
-		answers[i].CreatedAt = s.parents[outpoints[i].TxID]
-	}
-
-	return answers, nil
-}
-
-func (s *createdAtCaptureStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
-	created, err := utxostore.ParseCreateOptions(opts...)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	s.created = created
-
-	return s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
-}
-
 // The create is told the latest createdAt among the parents the validator read, so the store can
 // stamp the child after every parent whatever the clock of the pod that stamped the parent.
 func TestValidateCreatesTheChildAfterItsParents(t *testing.T) {
@@ -4052,7 +4021,7 @@ func TestValidateCreatesTheChildAfterItsParents(t *testing.T) {
 	first := storedParent(t, base, 0x81, 150, s0)
 	second := storedParent(t, base, 0x82, 150, s0)
 
-	store := &createdAtCaptureStore{Store: base, parents: map[chainhash.Hash]int64{
+	store := &laneCaptureStore{Store: base, parentCreatedAt: map[chainhash.Hash]int64{
 		*first.TxIDChainHash():  1_797_423_572_100,
 		*second.TxIDChainHash(): 1_797_423_572_366,
 	}}

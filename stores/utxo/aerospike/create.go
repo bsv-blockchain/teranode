@@ -1219,10 +1219,7 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 
 	// add the created at bin in milliseconds to the first record, after the parents' latest one so a
 	// child sorts after its parents on the unmined reload whatever the clock that stamped them
-	createdAt := time.Now().UnixMilli()
-	if createdAt <= createdAfter {
-		createdAt = createdAfter + 1
-	}
+	createdAt := utxo.CreatedAtAfter(time.Now().UnixMilli(), createdAfter)
 
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 

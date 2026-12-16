@@ -401,8 +401,9 @@ type CreateOptions struct {
 	// CreatedAfter is the latest createdAt, in Unix milliseconds, of the record's parents, which the
 	// validator reads with them. Aerospike and utxoset stamp the record's createdAt after it, so a
 	// child sorts after its parents on the unmined reload even when the parent was stamped by a host
-	// whose clock is ahead of this one. SQL and pebble ignore it: one clock stamps every row. Zero
-	// sets no floor.
+	// whose clock is ahead of this one. SQL and pebble ignore it: one clock stamps every row. Only
+	// the validator's single-transaction creates set it; SpendAndCreateMulti (block-path) creates
+	// and reorg restores carry no floor. Zero sets no floor.
 	CreatedAfter int64
 }
 
@@ -574,6 +575,17 @@ func WithParentLanePositions(positions []uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.ParentLanePositions = positions
 	}
+}
+
+// CreatedAtAfter is the createdAt a record is written with: now, or one millisecond after after,
+// the latest createdAt of its parents (CreateOptions.CreatedAfter), when now has not passed it.
+// Every store that honours the option stamps through it, so they cannot drift apart.
+func CreatedAtAfter(now, after int64) int64 {
+	if now <= after {
+		return after + 1
+	}
+
+	return now
 }
 
 // WithCreatedAfter names the latest createdAt of the record's parents; see CreateOptions.CreatedAfter.

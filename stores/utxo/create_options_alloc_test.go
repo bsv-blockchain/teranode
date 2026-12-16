@@ -114,6 +114,14 @@ func TestCreateOptionsStillSetWhatTheySay(t *testing.T) {
 	require.True(t, o.SpendOnly)
 }
 
+// CreatedAtAfter is now, or one millisecond past the floor when now has not passed it; zero is no floor.
+func TestCreatedAtAfter(t *testing.T) {
+	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, 0))
+	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, 999))
+	require.Equal(t, int64(1_001), CreatedAtAfter(1_000, 1_000))
+	require.Equal(t, int64(1_501), CreatedAtAfter(1_000, 1_500))
+}
+
 // CreateOptions is allocated once per create, so a new field must not move it up a size class.
 func TestCreateOptionsSize(t *testing.T) {
 	// 152, in the 160-byte size class: the 112 it was plus ParentLanePositions' slice header, which a

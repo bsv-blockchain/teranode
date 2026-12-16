@@ -1912,7 +1912,11 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 	// One read per distinct parent, however many items spend it.
 	itemsByParent := make(map[chainhash.Hash][]*batchOutpoint)
+	// createdAt is only answered for parent-output items; a decorate batch never reads it.
+	var wantCreatedAt bool
+
 	for _, item := range batch {
+		wantCreatedAt = wantCreatedAt || item.parent != nil
 		parentTxID := item.parentTxID()
 		itemsByParent[parentTxID] = append(itemsByParent[parentTxID], item)
 	}
@@ -1967,7 +1971,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	txHeights := make(map[chainhash.Hash][]uint32, len(batchRecords))
 	heightErrors := make(map[chainhash.Hash]error)
 	// Per parent: its createdAt, which the validator gives the child's create (utxo.WithCreatedAfter).
-	txCreatedAt := make(map[chainhash.Hash]int64, len(batchRecords))
+	var txCreatedAt map[chainhash.Hash]int64
 	// Per parent, with lane positions on: its own lane position, for the validator to copy onto the
 	// child. A parent with none, or a bin that does not parse, is left out and answers zero. And
 	// the coinbases, for the lanes shadow; a bin that does not parse answers false.
@@ -2016,7 +2020,11 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			txHeights[previousTxHash] = blockHeights
 		}
 
-		if createdAt, ok := bins[fields.CreatedAt.String()].(int); ok {
+		if createdAt, ok := bins[fields.CreatedAt.String()].(int); ok && wantCreatedAt {
+			if txCreatedAt == nil {
+				txCreatedAt = make(map[chainhash.Hash]int64, len(batchRecords))
+			}
+
 			txCreatedAt[previousTxHash] = int64(createdAt)
 		}
 
