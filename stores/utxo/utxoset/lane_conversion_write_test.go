@@ -123,6 +123,30 @@ func TestWriteLanePositionsUtxoset(t *testing.T) {
 	counts, err = WriteLanePositions(ctx, pool, items)
 	require.NoError(t, err)
 	require.Equal(t, LaneWriteCounts{"tx_ident": 0, "tx_mined": 0, "preserved_parent": 0, "spend_journal": 0}, counts, "a second run writes nothing")
+
+	// Sixteen transactions over eight leaves: each takes its own position, not its leaf group's first.
+	var many []LanePosition
+
+	byTx := map[*bt.Tx]uint64{}
+
+	for i := 0; i < 16; i++ {
+		tx := mkTx(t, 1, uint64(10_000+i))
+		_, err = s.Create(ctx, tx, 100)
+		require.NoError(t, err)
+
+		byTx[tx] = lane.Pack(lane.BackfillLane, uint64(10+i))
+		many = append(many, LanePosition{TxID: *tx.TxIDChainHash(), Position: byTx[tx]})
+	}
+
+	LaneConversionBatch = 5_000
+
+	counts, err = WriteLanePositions(ctx, pool, many)
+	require.NoError(t, err)
+	require.Equal(t, int64(16), counts["tx_ident"])
+
+	for tx, pos := range byTx {
+		require.Equal(t, []uint64{pos}, positionsOf(t, ctx, s, "tx_ident", tx))
+	}
 }
 
 // The conversion writes a record's parent copy from its inpoints when every parent has rows holding
@@ -194,6 +218,33 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	fill, err = FillLaneParentCopies(ctx, pool)
 	require.NoError(t, err)
 	require.Equal(t, ParentCopyFill{ParentGone: 3, ParentsDiffer: 1}, fill, "a second run writes nothing")
+
+	// Sixteen children over eight leaves, each of a parent with its own position: each takes its own
+	// parent's copy, not its leaf group's first.
+	LaneConversionBatch = 5_000
+	want := map[*bt.Tx]uint64{}
+
+	for i := 0; i < 16; i++ {
+		p := mkTx(t, 1, uint64(20_000+i))
+		_, err = s.Create(ctx, p, 100, utxo.WithLanePosition(lane.Pack(3, uint64(100+i))))
+		require.NoError(t, err)
+
+		c := childOf(t, p, 0)
+		_, err = s.Create(ctx, c, 101)
+		require.NoError(t, err)
+		_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = NULL WHERE txid = $1`, c.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		want[c] = lane.Pack(3, uint64(100+i))
+	}
+
+	fill, err = FillLaneParentCopies(ctx, pool)
+	require.NoError(t, err)
+	require.Equal(t, int64(16), fill.Written)
+
+	for c, pos := range want {
+		require.Equal(t, []uint64{pos}, copyOf(t, ctx, s, "tx_ident", c))
+	}
 }
 
 // The coin step gives each unspent output of a source's transaction its position, never over one it
