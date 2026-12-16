@@ -130,6 +130,8 @@ func assertMatchesReference(t *testing.T, s *SortedHashSet, hashes []chainhash.H
 }
 
 func TestSortedHashSet_ExactVsMap(t *testing.T) {
+	t.Parallel()
+
 	// sizes around the slot (4/16/32) and partition (65536 per partition) thresholds
 	sizes := []int{0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 100, 1023, 1024, 1025, 4096, 65535, 65536, 65537}
 	if heavyTests() {
@@ -179,6 +181,8 @@ func TestSortedHashSet_Duplicates(t *testing.T) {
 
 // ground hashes share long prefixes, forcing overloaded slots (binary search path)
 func TestSortedHashSet_AdversarialPrefixes(t *testing.T) {
+	t.Parallel()
+
 	mk := func(sharedBytes, n int, seed int64) []chainhash.Hash {
 		hashes := randHashes(n, seed)
 		for i := range hashes {
@@ -217,6 +221,8 @@ func TestSortedHashSet_AdversarialPrefixes(t *testing.T) {
 }
 
 func TestSortedHashSet_DeterministicAcrossLayouts(t *testing.T) {
+	t.Parallel()
+
 	hashes := randHashes(150000, 5)
 	hashes = append(hashes, hashes[:1000]...) // duplicates
 
@@ -248,6 +254,8 @@ func TestSortedHashSet_DeterministicAcrossLayouts(t *testing.T) {
 }
 
 func TestSortedHashSet_ConcurrentBuildAndRead(t *testing.T) {
+	t.Parallel()
+
 	hashes := randHashes(200000, 11)
 	s := NewSortedHashSet(len(hashes))
 
@@ -394,6 +402,8 @@ func TestSortedHashSet_PartitionLimit(t *testing.T) {
 // partitions laid out in arrays of their own must still answer exactly: many partitions with
 // uneven fill, including empty slots.
 func TestSortedHashSet_ManyPartitionsUneven(t *testing.T) {
+	t.Parallel()
+
 	// The partition count comes from the capacity hint alone, so 30000 hashes still
 	// spread over 64 partitions and the test stays cheap enough for the default run.
 	hashes := randHashes(30000, 21)
@@ -491,6 +501,8 @@ func findReference(hashes []chainhash.Hash) map[chainhash.Hash]uint64 {
 // hashes get distinct positions, a duplicate maps to the first of its run, and
 // IterPositions visits each distinct hash once with the position Find returns.
 func TestSortedHashSet_Find(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name       string
 		n, dupEach int // dupEach > 0: every dupEach-th hash is added a second time

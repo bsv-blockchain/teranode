@@ -5089,6 +5089,8 @@ func (s *staticTipP2PClient) GetPeer(_ context.Context, _ string) (*p2p.PeerInfo
 // coinbase-maturity violation against a peer sitting on our own chain. Holding the block is the
 // tell, so on that signal the announced block is the target instead.
 func TestCatchupTargetHash_IgnoresARegistryTipWeAlreadyHold(t *testing.T) {
+	t.Parallel()
+
 	blocks := testhelpers.CreateTestBlockChain(t, 3)
 	announced := blocks[2]
 	staleTip := blocks[0].Header.Hash()

@@ -30,6 +30,8 @@ import (
 // turns the double-opt-in row red — the block is added before validation and the failure no longer
 // reaches the caller.
 func TestValidateBlocksOnChannel_CatchupIsNeverOptimistic(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name   string
 		global bool

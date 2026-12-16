@@ -182,6 +182,8 @@ func requireDeltaMatchesReference(t testing.TB, stp *SubtreeProcessor, d *deltaB
 // model: at every overlap with one and several blocks per side, and for duplicates in
 // the winners, a duplicate that was lost, a many-partition winner set, any worker bound.
 func TestReorgDelta_MatchesReference(t *testing.T) {
+	t.Parallel()
+
 	stp, store := newTxMapTestProcessor(t)
 
 	type row struct {

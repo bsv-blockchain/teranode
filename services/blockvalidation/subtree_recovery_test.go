@@ -303,6 +303,8 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 // its block's subtree files, extend-only, to a retention past the best height, so the retry still
 // finds them; on real stores a permanent file stays permanent, and a marked block extends nothing.
 func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
+	t.Parallel()
+
 	for _, tt := range []struct {
 		name      string
 		failing   bool
