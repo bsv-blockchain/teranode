@@ -1158,6 +1158,7 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	// A row another writer holds past the lock timeout stays for this pass and retires on the next.
 	lockWait := laneRetireLockTimeout
 	t.Cleanup(func() { laneRetireLockTimeout = lockWait })
+	require.Equal(t, time.Second, lockWait, "the production delete waits at most a second for a held row")
 
 	// A locked row stays, so the release can still find its outputs: one locked before the read, and
 	// one whose lock commits while the delete waits for it.
