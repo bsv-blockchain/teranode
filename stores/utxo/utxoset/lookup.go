@@ -36,7 +36,8 @@ import (
 // undo copy at (0,0) that nothing else answered for. Each of those means containment exists
 // below the floor, or nothing can ever stamp the transaction, and the tier reads every attached
 // partition in ONE snapshot so that a create committing between two of the earlier statements
-// cannot be mistaken for corruption.
+// cannot be mistaken for corruption. At utxostore_laneMigration lanes a (0,0) UTXO or undo copy
+// with no identity row answers from its own step instead, with no block (readUTXOFacts).
 //
 // A UTXO holds ONE block id, and on the ordinary two-step reorg (a fork block recorded as not
 // on the longest chain, then a later block making it the main chain) nothing rewrites the UTXOs
@@ -454,7 +455,8 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 	}
 
 	// Step 2: the UTXO, for a transaction with no identity row and no containment in the first
-	// tier. A non-zero pair answers. A UTXO at (0,0) is trigger 3.
+	// tier. A non-zero pair answers. A UTXO at (0,0) is trigger 3, except at lanes, where
+	// it answers (readUTXOFacts).
 	rest := stillMissing(uniq, &res)
 
 	if len(rest) > 0 {
@@ -1339,8 +1341,9 @@ func (s *Store) readSpentParents(ctx context.Context, hashes []chainhash.Hash,
 // whether its last UTXO had been spent yet.
 //
 // A row at the (0,0) sentinel is handed to zero when the caller supplies it, instead of
-// answering: it is a second-tier trigger, not an answer. The undo step supplies nil because its
-// statement filters the sentinel out. withLane says the statement also returns lane_position.
+// answering: it is a second-tier trigger, not an answer. The undo step supplies nil because below
+// utxostore_laneMigration lanes its statement filters the sentinel out. At lanes both steps supply
+// nil and a (0,0) row answers with no block. withLane says the statement also returns lane_position.
 func scanBlockFacts(rows pgx.Rows, what string, res *lookupResult, zero *[]chainhash.Hash, withLane bool) error {
 	defer rows.Close()
 

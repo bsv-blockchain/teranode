@@ -101,7 +101,7 @@ func TestLookupAtLanesBuildsARecordCreatedAfterTheIdentityRead(t *testing.T) {
 }
 
 // At lanes an Unspend that moves a settled transaction's undo copy back to a coin between the UTXO
-// read and the undo read leaves it not found, as below lanes, and not a broken invariant.
+// and undo reads leaves it to the preserved-parent read, as below lanes: here, with none, not found.
 func TestLookupAtLanesMissesACoinRestoredBetweenTheThinReads(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
