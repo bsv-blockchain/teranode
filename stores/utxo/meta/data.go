@@ -78,10 +78,11 @@ type Data struct {
 
 	// CreatedAt is when the tx record was first inserted into the UTXO store, in Unix
 	// milliseconds on the clock of the pod that wrote it. Set once at Create and never
-	// updated. Where the store honours utxo.WithCreatedAfter (Aerospike, utxoset) it is
-	// never before the stamp of any parent the validator read, so it can run ahead of the
-	// wall clock by that parent's lead, and a child's is one or more milliseconds later
-	// than its parents'. Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
+	// updated. A record the validator created singly on a store that honours
+	// utxo.WithCreatedAfter (Aerospike, utxoset) is stamped after every parent the validator
+	// read, so it can run ahead of the wall clock by that parent's lead. Other writers
+	// (SpendAndCreateMulti on the block path, quick validate, reorg restores) stamp with the
+	// local clock only, so readers must not assume a child is later than its parents. Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
 	// — the lowest-CreatedAt entry in parent.ConflictingChildren is the original
 	// canonical spender that an earlier ProcessConflicting demoted.
 	CreatedAt int64 `json:"createdAt,omitempty"`

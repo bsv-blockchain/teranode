@@ -33,6 +33,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"sort"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -581,7 +582,7 @@ func WithParentLanePositions(positions []uint64) CreateOption {
 // the latest createdAt of its parents (CreateOptions.CreatedAfter), when now has not passed it.
 // Every store that honours the option stamps through it, so they cannot drift apart.
 func CreatedAtAfter(now, after int64) int64 {
-	if now <= after {
+	if now <= after && after < math.MaxInt64 {
 		return after + 1
 	}
 

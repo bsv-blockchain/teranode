@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"math"
 	"testing"
 	"unsafe"
 
@@ -120,6 +121,7 @@ func TestCreatedAtAfter(t *testing.T) {
 	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, 999))
 	require.Equal(t, int64(1_001), CreatedAtAfter(1_000, 1_000))
 	require.Equal(t, int64(1_501), CreatedAtAfter(1_000, 1_500))
+	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, math.MaxInt64))
 }
 
 // CreateOptions is allocated once per create, so a new field must not move it up a size class.

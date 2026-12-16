@@ -3968,7 +3968,9 @@ func TestTxMetaPayloadCountsWhatItSends(t *testing.T) {
 
 // laneCaptureStore gives each parent read a lane position per parent, keeps the options of the
 // create, and gives the created record its own position, so a test can follow the positions through
-// Validate without a lane position source.
+// Validate without a lane position source. It also overrides each parent's CreatedAt from
+// parentCreatedAt (0 when the map has no entry), so a test must not rely on the base store's
+// real createdAt through it.
 type laneCaptureStore struct {
 	utxostore.Store
 

@@ -1912,7 +1912,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 	// One read per distinct parent, however many items spend it.
 	itemsByParent := make(map[chainhash.Hash][]*batchOutpoint)
-	// createdAt is only answered for parent-output items; a decorate batch never reads it.
+	// createdAt is read, and answered, only when a parent-output item is in the batch.
 	var wantCreatedAt bool
 
 	for _, item := range batch {
@@ -1920,6 +1920,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		parentTxID := item.parentTxID()
 		itemsByParent[parentTxID] = append(itemsByParent[parentTxID], item)
 	}
+
+	binNames := fields.FieldNamesToStrings(outpointReadBins(laneShadow, wantCreatedAt))
 
 	// Create a batch of records to read from the txHashes
 	for txHash := range itemsByParent {
@@ -1932,7 +1934,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			return
 		}
 
-		// Only the outputs are ever used. BlockHeights is read so external parents
+		// The outputs are what the caller uses. BlockHeights is read so external parents
 		// can be reconstructed with the era-aware unspendable rule keyed to their
 		// creation height, and so parent-output items can report it. The parent's
 		// inputs, version and locktime are not read: nothing on this path uses them.
@@ -1940,12 +1942,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		// its txid answers as a missing parent, not as a record with no outputs bin.
 		// Hold is read so the data-less record that a rolled-back create-first attempt leaves for
 		// its txid answers as a missing parent, not as a record with no outputs bin.
-		bins := outpointBins
-		if laneShadow {
-			bins = outpointLaneBins
-		}
-
-		record := aerospike.NewBatchRead(policy, key, fields.FieldNamesToStrings(bins))
+		record := aerospike.NewBatchRead(policy, key, binNames)
 
 		// Add to batch records
 		batchRecords = append(batchRecords, record)
@@ -2818,16 +2815,30 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 	}
 }
 
-// The bins the outpoint batch reads from a parent's master record. Only the outputs are ever used.
-// BlockHeights is read so external parents can be reconstructed with the era-aware unspendable rule
+// outpointReadBins is the bin list for one outpoint batch.
+func outpointReadBins(laneShadow, wantCreatedAt bool) []fields.FieldName {
+	bins := outpointBins
+	if laneShadow {
+		bins = outpointLaneBins
+	}
+
+	if wantCreatedAt {
+		bins = append(slices.Clone(bins), fields.CreatedAt)
+	}
+
+	return bins
+}
+
+// The bins the outpoint batch reads from a parent's master record. The outputs are what the caller
+// uses. BlockHeights is read so external parents can be reconstructed with the era-aware unspendable rule
 // keyed to their creation height, and so parent-output items can report it. With lane positions on
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
 // and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase), and its unmined marker
-// (utxo.ParentOutput.Unmined). CreatedAt is read for the validator to stamp the child after it
-// (utxo.ParentOutput.CreatedAt).
+// (utxo.ParentOutput.Unmined). CreatedAt is added by outpointReadBins when a parent-output item is
+// in the batch, for the validator to stamp the child after it (utxo.ParentOutput.CreatedAt).
 var (
-	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.CreatedAt}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.CreatedAt, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
+	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The
