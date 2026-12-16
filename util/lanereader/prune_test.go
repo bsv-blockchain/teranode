@@ -39,8 +39,8 @@ func laneRows(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 	return rows
 }
 
-// pruneIndex builds a main chain of heights 1 to tip, block ID = height, where took[h] are the rows
-// of block h beside its filler row, and forks are extra blocks off the main chain.
+// pruneIndex builds a main chain of heights 1 to tip, block ID = height + idBase, where took[h]
+// are the rows of block h beside its filler row, and forks are extra blocks off the main chain.
 type pruneIndex struct {
 	t      *testing.T
 	idx    *lane.Index
@@ -53,6 +53,8 @@ type pruneIndex struct {
 	coinbaseOnlyAt uint32
 	// over, when set, is the index's budget and the reads of its spilled rows.
 	over *lane.Overflow
+	// idBase is added to each main-chain block's height to give its ID, so the two can differ.
+	idBase uint32
 }
 
 type forkBlock struct {
@@ -96,7 +98,7 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 			}
 		}
 
-		b := lane.IndexBlock{ID: h, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)}
+		b := lane.IndexBlock{ID: h + p.idBase, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)}
 		if h == p.coinbaseOnlyAt {
 			b.TxCount = 1
 		}
@@ -701,6 +703,12 @@ func TestPruneJudgeRetire(t *testing.T) {
 			want: PruneVerdict{PruneCannotJudge, ReasonNoPosition},
 		},
 		{
+			name:  "a coinbase in the coinbase lane settled by its block's row",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, lane.CoinbaseLane, 150)) },
+			pos:   lane.CoinbasePosition(150), coinbase: true, height: 250,
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
 			name:  "a coinbase outside the coinbase lane that no row takes",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(160, laneRows(t, 7, 499)) },
 			pos:   own, coinbase: true, height: 250,
@@ -715,7 +723,10 @@ func TestPruneJudgeRetire(t *testing.T) {
 				settle = 150
 			}
 
-			r := tc.chain(newPruneIndex(t, settle)).build(300)
+			// Block IDs run 1,000 ahead of heights, so the archive bound must compare a height.
+			p := newPruneIndex(t, settle)
+			p.idBase = 1_000
+			r := tc.chain(p).build(300)
 			j := r.PruneJudge(PruneStoreUtxosetIdentity, 100)
 			require.Equal(t, tc.want, j.Retire(tc.pos, tc.coinbase, tc.height))
 		})

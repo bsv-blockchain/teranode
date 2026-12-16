@@ -133,9 +133,11 @@ func (journalPruner) Start(_ context.Context) {
 //
 // It reports ZERO records processed, and that is exact rather than evasive. The caller adds
 // the return value to a counter of child transaction records deleted by a delete-at-height
-// sweep, which this store does not have: nothing here deletes a row at all, it drops
-// partitions. Reporting dropped partitions in that counter would put two different units in
-// one metric, so they are logged and counted in utxoset_prune_partitions_dropped_total instead.
+// sweep, which this store does not have: it drops partitions, and at utxostore_laneMigration
+// lanes deletes the identity rows of settled transactions, which are not child records.
+// Reporting either in that counter would put two different units in one metric, so dropped
+// partitions are counted in utxoset_prune_partitions_dropped_total and retired identity rows in
+// utxoset_prune_identities_retired_total instead.
 func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int64, error) {
 	var first error
 
