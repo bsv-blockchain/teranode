@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh and
-# mirror-ci-images.sh.
+# Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh,
+# mirror-ci-images.sh and scripts/patch-mutants-lock.sh.
 # Each exists only to fail on drift, so each must pass on good input and fail on every case
 # it targets.
 #
@@ -263,5 +263,43 @@ out=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh
 report "mirror-ci-images: --packages on a list with no image" 1 "$got"
 CI_IMAGES_LIST="$tmp/list" mirror_case "a list with no image, and an extra image" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
 CI_IMAGES_LIST="$tmp/no-such-list" mirror_case "a list that cannot be read, with an extra image that can" 1 "cannot read $tmp/no-such-list" postgres:17-alpine
+
+# scripts/patch-mutants-lock.sh keeps mutant runs from overlapping and puts back a mutant that a
+# killed run left applied. Each case runs in its own repository holding one committed file.
+lock_repo() {
+  local r="$tmp/lockrepo"
+  rm -rf "$r" && mkdir -p "$r" && cd "$r"
+  git init -q && printf 'good\n' >code.txt && git add code.txt
+  git -c user.name=t -c user.email=t@t commit -qm init
+  printf 'bad\n' >code.txt && git diff >"$tmp/mutant.patch" && git checkout -q code.txt
+}
+lock_case() { # <case> <want status> <want code.txt> <want saved copy left: yes|no>
+  local got=0 left
+  # shellcheck source=scripts/patch-mutants-lock.sh
+  (source "$root/scripts/patch-mutants-lock.sh" && take_patch_lock && put_back_left_mutant) >"$tmp/out" 2>&1 || got=1
+  left="$(git rev-parse --absolute-git-dir)/patch-mutants.applied.patch"
+  [ "$(cat code.txt)" = "$3" ] || got="$got, but code.txt holds $(cat code.txt)"
+  if [ -f "$left" ]; then [ "$4" = yes ] || got="$got, but the saved copy is still there"; else [ "$4" = no ] || got="$got, but the saved copy is gone"; fi
+  [ ! -f "$left.tmp" ] || got="$got, but the temporary copy is still there"
+  report "patch-mutants-lock: $1" "$2" "$got"
+  cd "$root"
+}
+lock_left() { echo "$(git rev-parse --absolute-git-dir)/patch-mutants.applied.patch"; }
+lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && git apply "$tmp/mutant.patch"
+lock_case "a mutant a killed run left applied is reversed" 0 good no
+lock_repo && cp "$tmp/mutant.patch" "$(lock_left)"
+lock_case "a saved copy whose patch was never applied is forgotten" 0 good no
+lock_repo && head -c 20 "$tmp/mutant.patch" >"$(lock_left).tmp"
+lock_case "a copy cut short before its rename is discarded" 0 good no
+lock_repo && cp "$tmp/mutant.patch" "$(lock_left)" && printf 'other\n' >code.txt
+lock_case "a tree that matches neither side of the saved copy is refused" 1 other yes
+lock_repo
+(source "$root/scripts/patch-mutants-lock.sh" && take_patch_lock && sleep 5) &
+holder=$!
+sleep 1
+lock_case "a second run while the first holds the lock is refused" 1 good no
+wait "$holder"
+lock_repo
+lock_case "a run after the first has exited takes the lock" 0 good no
 
 exit "$fails"

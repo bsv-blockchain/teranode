@@ -25,13 +25,18 @@ take_patch_lock() {
 
 # A run killed outright (SIGKILL skips the EXIT trap) leaves its mutant applied. apply_mutant saves
 # a copy of the patch in the git directory before applying it, and revert_mutant removes the copy
-# after reversing it, so the next run, holding the lock, finds the copy and puts the code back.
+# after reversing it, so the next run, holding the lock, finds the copy and puts the code back. The
+# copy is written beside its final name and renamed into place, so a run killed mid-copy leaves
+# only the temporary file, which holds no applied mutant.
 left_mutant() {
 	echo "$(git rev-parse --absolute-git-dir)/patch-mutants.applied.patch"
 }
 
 apply_mutant() {
-	cp "$1" "$(left_mutant)"
+	local left
+	left=$(left_mutant)
+	cp "$1" "$left.tmp"
+	mv "$left.tmp" "$left"
 	git apply "$1"
 }
 
@@ -45,6 +50,7 @@ revert_mutant() {
 put_back_left_mutant() {
 	local left
 	left=$(left_mutant)
+	rm -f "$left.tmp"
 	[[ -f $left ]] || return 0
 
 	if git apply -R --check "$left" 2>/dev/null; then
