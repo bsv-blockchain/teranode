@@ -568,9 +568,9 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 		return
 	}
 
-	// a root the lock skipped is noted, so a child held for it rejoins the pool beside it
-	stp.noteCapLockSkipped(roots, lockedRoots)
-
+	// A root the lock skipped stays in the pool and is not noted: re-admission would not read a parent
+	// in the pool, and on Aerospike the skip can be a conflict. The move onto the block that mines it
+	// notes it for a child held meanwhile (forgetMinedCapDrops).
 	roots = lockedRoots
 	if len(roots) == 0 {
 		return
@@ -689,8 +689,8 @@ func ownCapInpoints(inpoints *subtreepkg.TxInpoints) *subtreepkg.TxInpoints {
 
 // noteCapLockSkipped notes for re-admission each of hashes that is not in locked: the lock skipped it
 // as mined (or, on Aerospike, conflicting), so it is never kept as dropped, and no block's move would
-// note it for the dropped children it already has. Re-admission asks the store, or at lanes the lane
-// index, whether it is mined.
+// note it for the dropped children it already has. Each has left the pool, so re-admission asks the
+// store, or at lanes the lane index, whether it is mined, and a conflicting one keeps its children out.
 func (stp *SubtreeProcessor) noteCapLockSkipped(hashes, locked []chainhash.Hash) {
 	if len(locked) == len(hashes) {
 		return
