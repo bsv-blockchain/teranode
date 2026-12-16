@@ -39,8 +39,8 @@ func laneRows(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 	return rows
 }
 
-// pruneIndex builds a main chain of heights 1 to tip, block ID = height, where took[h] are the rows
-// of block h beside its filler row, and forks are extra blocks off the main chain.
+// pruneIndex builds a main chain of heights 1 to tip, block ID = height + idBase, where took[h]
+// are the rows of block h beside its filler row, and forks are extra blocks off the main chain.
 type pruneIndex struct {
 	t      *testing.T
 	idx    *lane.Index
