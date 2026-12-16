@@ -141,6 +141,8 @@ func requirePromotionState(t *testing.T, client *promotionAuthorityClient, store
 }
 
 func TestRestoreFSMState_RetriesPersistenceFailure(t *testing.T) {
+	t.Parallel()
+
 	server, client, store, catchupCtx := newPromotionAuthority(t)
 	writes := 0
 	store.fail = func() error {
@@ -156,6 +158,8 @@ func TestRestoreFSMState_RetriesPersistenceFailure(t *testing.T) {
 }
 
 func TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching(t *testing.T) {
+	t.Parallel()
+
 	server, client, store, catchupCtx := newPromotionAuthority(t)
 	store.fail = func() error { return errors.NewStorageError("database unavailable") }
 	server.restoreFSMState(context.Background(), catchupCtx)
@@ -193,6 +197,8 @@ func TestRestoreFSMState_CancellationInterruptsBackoff(t *testing.T) {
 }
 
 func TestRestoreFSMState_TransientTransportFailure(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -236,6 +242,8 @@ func TestRestoreFSMState_IgnoresCachedIdle(t *testing.T) {
 }
 
 func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
+	t.Parallel()
+
 	server, client, store, catchupCtx := newPromotionAuthority(t)
 	client.beforeRun = func() error {
 		if client.runCalls == 1 {
@@ -257,6 +265,8 @@ func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
 // One row per rule for whether a catchup run asks for RUN; each row's name states its case. The
 // cached tip is genesis, including the row where a commit has moved the uncached tip to height one.
 func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
+	t.Parallel()
+
 	failed := errors.NewProcessingError("peer data unavailable")
 
 	for _, tc := range []struct {

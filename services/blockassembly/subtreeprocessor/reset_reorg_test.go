@@ -1655,6 +1655,8 @@ func storeReorgSubtreeUnderForeignKey(t *testing.T, ctx context.Context, blobSto
 // deserialization + bulk-build path is never executed by a correctness test,
 // so a wrong bulkBuildSubtrees tx set would go unnoticed.
 func TestSubtreeProcessor_ReorgThroughRealSubtrees(t *testing.T) {
+	t.Parallel()
+
 	t.Run("reorg recovers moved-back transactions from real serialized subtree", func(t *testing.T) {
 		ctx := context.Background()
 

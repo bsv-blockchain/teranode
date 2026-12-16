@@ -49,30 +49,33 @@ shard_case() { # <case> <want status> <sed expr> <workflow>...
 }
 
 shard_case "unedited workflows" 0 's/^//' "$pr"
-shard_case "package excluded from unit but in no shard" 1 '/make test-pkgs /s#services/blockvalidation ##' "$pr" "$main"
+shard_case "package excluded from unit but in no shard" 1 '/make test-pkgs /s#services/legacy/netsync ##' "$pr" "$main"
 shard_case "package in two shards" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS="stores/utxo/aerospike model" #' "$pr" "$main"
 shard_case "package split by two different patterns" 1 's#TEST_RUN="#TEST_RUN="x#' "$pr" "$main"
 shard_case "package split with the rest run nowhere" 1 's# TEST_SKIP="[^"]*"##' "$pr" "$main"
 WANT_MSG='sets both TEST_RUN and TEST_SKIP' shard_case "one shard runs and skips the same tests" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS=stores/utxo/aerospike TEST_RUN="^TestFreezeUTXOsBasic" TEST_SKIP="^TestFreezeUTXOsBasic" #' "$pr" "$main"
 WANT_MSG='which matches none of its tests' shard_case "split pattern matching none of the package's tests" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestNoSuchTest"#g' "$pr" "$main"
 WANT_MSG='which matches none of its tests' shard_case "split pattern matching only TestMain, which is no test" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestMain"#g' "$pr" "$main"
-WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^TestNewBlock|^TestQuickValidate_Kill#g' "$pr" "$main"
-WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
+# The cases that need a skip pattern to cover a package no shard runs it for move model
+# into the blockvalidation shard first, as every shard that skips holds one package.
+modelbv='s#TEST_PKGS="model #TEST_PKGS="#; s#TEST_PKGS=services/blockvalidation TEST_SKIP=#TEST_PKGS="services/blockvalidation model" TEST_SKIP=#'
+WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a package with no shard running it" 1 "$modelbv; "'s#\^Test\(MinedStep#^TestNewBlock|^Test(MinedStep#g' "$pr" "$main"
+WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 "$modelbv; "'s#\^Test\(MinedStep#^FuzzNewBlockFromBytes|^Test(MinedStep#g' "$pr" "$main"
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Model' EXTRA_TEST=$'model:func /* a comment\nover two lines */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
-  shard_case "skip pattern matches a test declared with a comment before its name" 1 's/^//' "$pr"
+  shard_case "skip pattern matches a test declared with a comment before its name" 1 "$modelbv" "$pr" "$main"
 tagged=$'model:func TestQuickValidate_KillAtEveryWrite_Tagged(t *testing.T) {}'
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=testtxmetacache EXTRA_TEST="$tagged" \
-  shard_case "skip pattern matches a test behind the shards' testtxmetacache tag" 1 's/^//' "$pr"
+  shard_case "skip pattern matches a test behind the shards' testtxmetacache tag" 1 "$modelbv" "$pr" "$main"
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=race EXTRA_TEST="$tagged" \
-  shard_case "skip pattern matches a test behind the race tag -race sets" 1 's/^//' "$pr"
-EXTRA_TAG=bvgaps EXTRA_TEST="$tagged" shard_case "skip pattern matches a test behind a tag the shards never set" 0 's/^//' "$pr"
+  shard_case "skip pattern matches a test behind the race tag -race sets" 1 "$modelbv" "$pr" "$main"
+EXTRA_TAG=bvgaps EXTRA_TEST="$tagged" shard_case "skip pattern matches a test behind a tag the shards never set" 0 "$modelbv" "$pr" "$main"
 EXTRA_TAG=race EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
-  shard_case "split pattern matching only a test behind the race tag" 0 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
+  shard_case "split pattern matching only a test behind the race tag" 0 '/blockvalidation/s#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
 WANT_MSG='which matches none of its tests' EXTRA_TAG=bvgaps EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
-  shard_case "split pattern matching only a test behind a tag the shards never set" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
-shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
-shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"
-shard_case "split pattern with a dollar sign make expands" 1 's#InsideAWide\)#InsideAWide)|^TestNewBlock$^#g' "$pr" "$main"
+  shard_case "split pattern matching only a test behind a tag the shards never set" 1 '/blockvalidation/s#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
+shard_case "split pattern naming subtests" 1 's#SetTx\)#SetTx)/x#g' "$pr" "$main"
+shard_case "split pattern with an escape grep -E reads differently" 1 's#QuickCommit\|#QuickCommi\\x74|#g' "$pr" "$main"
+shard_case "split pattern with a dollar sign make expands" 1 's#SetTx\)#SetTx)|^TestNewBlock$^#g' "$pr" "$main"
 shard_case "package shard filtered by a pattern of one hyphen" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS=stores/utxo/aerospike TEST_RUN=- #' "$pr" "$main"
 shard_case "unit shard filtered by TEST_RUN" 1 's#run: make test TEST_EXCLUDE=#run: make test TEST_RUN=x TEST_EXCLUDE=#' "$pr" "$main"
 shard_case "shard missing from COVERAGE_SHARDS" 1 's#(COVERAGE_SHARDS: unit) aerospike#\1#' "$pr" "$main"

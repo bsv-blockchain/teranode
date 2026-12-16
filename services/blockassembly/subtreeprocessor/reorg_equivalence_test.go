@@ -439,6 +439,8 @@ func TestReorg_InvalidatesCurrentSubtreeTx(t *testing.T) {
 // checks what block assembly does with it. Nothing is rolled back here; the rolled-back
 // case of BA-REORG-011 is covered in reset_conflict_wal_test.go.
 func TestMoveForwardBlock_StoredConflictingNodeEvictsLoser(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, true)
 
