@@ -25,8 +25,8 @@
 # reported as stale too.
 #
 # One run at a time per checkout: patches are applied to the working tree, so a second run
-# would test with both runs' patches in place. A lock in the checkout's git directory, which
-# scripts/reorg-mutants.sh takes too, refuses a second run while the first is alive.
+# would test with both runs' patches in place. scripts/patch-mutants-lock.sh, which
+# scripts/reorg-mutants.sh uses too, refuses a second run while the first is alive.
 #
 # Exit status: 0 when every mutant is killed, 1 otherwise.
 #
@@ -39,31 +39,21 @@ shopt -s nullglob
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-lock_dir="$(git rev-parse --absolute-git-dir)/patch-mutants.lock"
-if ! mkdir "$lock_dir" 2>/dev/null; then
-	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
-	if [[ -n $holder ]] && kill -0 "$holder" 2>/dev/null; then
-		echo "another mutant run (pid $holder) is applying patches in this checkout; wait for it to end" >&2
-		exit 1
-	fi
-	echo "taking over the lock left by pid ${holder:-unknown}, which is no longer running" >&2
-	rm -rf "$lock_dir"
-	mkdir "$lock_dir"
-fi
-echo $ >"$lock_dir/pid"
+# shellcheck source=scripts/patch-mutants-lock.sh
+source "$repo_root/scripts/patch-mutants-lock.sh"
+take_patch_lock || exit 1
 
 applied=""
 cleanup() {
 	if [[ -n "$applied" ]]; then
 		git apply -R "$applied"
 	fi
-	rm -rf "$lock_dir"
 }
 trap cleanup EXIT
 
 header() {
 	# header <patch> <name>: the value of one preamble line, empty when absent.
-	sed -n '/^diff --git /q; s/^'"$2"':[[:space:]]*//p' "$1" | head -n 1
+	sed -n '/^diff --git /q; /^'"$2"':/{s/^'"$2"':[[:space:]]*//p;q;}' "$1"
 }
 
 patches=()
@@ -117,7 +107,7 @@ compiles() {
 
 # failures prints the failing tests and testify's assertion lines from the last run.
 failures() {
-	grep -E -- '--- FAIL|Error:|Messages:' <<<"$out" | head -n 16 | sed 's/^/          /'
+	awk '/--- FAIL|Error:|Messages:/ && shown < 16 { print "          " $0; shown++ }' <<<"$out"
 }
 
 settings() {
