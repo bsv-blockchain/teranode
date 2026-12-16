@@ -770,6 +770,12 @@ func TestBlockAssemblerGetReorgBlockHeaders(t *testing.T) {
 	})
 }
 
+// withLaneMigration sets utxostore_laneMigration before setupBlockAssemblyTest starts the processor
+// goroutine, which reads it on every batch, so a test never writes it while that goroutine runs.
+func withLaneMigration(step settings.LaneMigration) func(*settings.Settings) {
+	return func(s *settings.Settings) { s.UtxoStore.LaneMigration = step }
+}
+
 // setupBlockAssemblyTest prepares a test environment for block assembly.
 //
 // Parameters:
@@ -778,12 +784,6 @@ func TestBlockAssemblerGetReorgBlockHeaders(t *testing.T) {
 //
 // Returns:
 //   - *baTestItems: Test fixtures and utilities
-// withLaneMigration sets utxostore_laneMigration before setupBlockAssemblyTest starts the processor
-// goroutine, which reads it on every batch, so a test never writes it while that goroutine runs.
-func withLaneMigration(step settings.LaneMigration) func(*settings.Settings) {
-	return func(s *settings.Settings) { s.UtxoStore.LaneMigration = step }
-}
-
 func setupBlockAssemblyTest(t *testing.T, opts ...func(*settings.Settings)) *baTestItems {
 	items := baTestItems{}
 
