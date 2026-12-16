@@ -207,8 +207,7 @@ type Store struct {
 	markReleaseHook func()
 
 	// lookupStepHook, when set, runs in lookupManyLane after step 1 (the identity and first
-	// containment reads), step 2 (the UTXO read) and step 3 (the undo read), with the step's
-	// number. Tests only.
+	// containment reads) and after step 2 (the UTXO read), with the step's number. Tests only.
 	lookupStepHook func(step int)
 
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
