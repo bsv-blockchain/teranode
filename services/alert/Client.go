@@ -60,15 +60,25 @@ func (c *Client) Close() error {
 func (c *Client) ListAlerts(ctx context.Context, limit, offset uint32) (*AlertList, error) {
 	resp, err := c.client.ListAlerts(ctx, &alert_api.ListAlertsRequest{Limit: limit, Offset: offset})
 	if err != nil {
-		// UnwrapGRPC can return a nil *Error (e.g. a status with details that don't
-		// unmarshal to a TError); guard so a nil *Error is never boxed into a non-nil error.
-		if unwrapped := errors.UnwrapGRPC(err); unwrapped != nil {
-			return nil, unwrapped
-		}
-
-		return nil, err
+		return nil, unwrapAlertError(err)
 	}
 
+	return alertListFromProto(resp), nil
+}
+
+// unwrapAlertError restores the Teranode error a ListAlerts reply carries.
+func unwrapAlertError(err error) error {
+	// UnwrapGRPC can return a nil *Error (e.g. a status with details that don't
+	// unmarshal to a TError); guard so a nil *Error is never boxed into a non-nil error.
+	if unwrapped := errors.UnwrapGRPC(err); unwrapped != nil {
+		return unwrapped
+	}
+
+	return err
+}
+
+// alertListFromProto converts a ListAlerts reply to native types.
+func alertListFromProto(resp *alert_api.ListAlertsResponse) *AlertList {
 	list := &AlertList{
 		Alerts:         make([]*AlertInfo, 0, len(resp.GetAlerts())),
 		Total:          resp.GetTotal(),
@@ -77,6 +87,7 @@ func (c *Client) ListAlerts(ctx context.Context, limit, offset uint32) (*AlertLi
 
 	for _, a := range resp.GetAlerts() {
 		list.Alerts = append(list.Alerts, &AlertInfo{
+			ID:             a.GetId(),
 			SequenceNumber: a.GetSequenceNumber(),
 			Hash:           a.GetHash(),
 			AlertType:      a.GetAlertType(),
@@ -89,7 +100,7 @@ func (c *Client) ListAlerts(ctx context.Context, limit, offset uint32) (*AlertLi
 		})
 	}
 
-	return list, nil
+	return list
 }
 
 // protoTime maps an unset timestamp to the zero time.

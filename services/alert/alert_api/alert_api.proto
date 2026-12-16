@@ -63,6 +63,8 @@ message AlertInfo {
   string summary = 8;
   // raw is the hex-encoded signed message as stored
   string raw = 9;
+  // id is the stored row's identifier. Unlike sequence_number it is unique, so it identifies a row
+  uint64 id = 10;
 }
 
 // ListAlertsResponse is one page of stored alerts.

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-alert-system/app/models"
@@ -92,6 +93,7 @@ func (s *Server) ListAlerts(ctx context.Context, req *alert_api.ListAlertsReques
 func alertInfo(m *models.AlertMessage) *alert_api.AlertInfo {
 	// ReadRaw re-serialises into m.Raw, m.Hash and m.SequenceNumber, so copy the stored values first.
 	info := &alert_api.AlertInfo{
+		Id:             m.ID,
 		SequenceNumber: m.SequenceNumber,
 		Hash:           m.Hash,
 		Raw:            m.Raw,
@@ -147,5 +149,8 @@ func alertSummary(m *models.AlertMessage) (summary string) {
 		return ""
 	}
 
-	return msg.MessageString()
+	// Protobuf rejects a string that is not valid UTF-8, and an informational
+	// message's text is whatever bytes the alert carries, so one alert in a legacy
+	// encoding would fail the whole page. The original bytes stay in Raw.
+	return strings.ToValidUTF8(msg.MessageString(), "\uFFFD")
 }

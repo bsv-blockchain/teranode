@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 const unknownAlertType models.AlertType = 0x63
@@ -100,6 +102,41 @@ func TestServer_ListAlerts(t *testing.T) {
 	require.Nil(t, byID[4].Timestamp)
 	require.Empty(t, byID[4].Summary)
 	require.Equal(t, "zz", byID[4].Raw)
+}
+
+// TestServer_ListAlerts_legacyTextAndRepeatedSequence pins that an informational alert
+// whose text is not UTF-8 still lists (protobuf rejects invalid strings, failing the
+// whole page), and that two rows sharing a sequence number keep distinct ids.
+func TestServer_ListAlerts_legacyTextAndRepeatedSequence(t *testing.T) {
+	ctx := context.Background()
+	server := loadTestServer(t, t.TempDir(), &chaincfg.TestNetParams)
+
+	legacy := encodeTestAlert(1, 1_700_000_000, models.AlertTypeInformational, informationalPayload("caf\xe9"))
+	saveTestAlert(t, server, 1, legacy)
+
+	repeated := models.NewAlertMessage(model.WithAllDependencies(server.appConfig), model.New())
+	repeated.SequenceNumber = 1
+	repeated.Hash = fmt.Sprintf("%064x", 101)
+	repeated.Raw = encodeTestAlert(1, 1_700_000_100, models.AlertTypeInformational, informationalPayload("again"))
+	require.NoError(t, repeated.Save(ctx))
+
+	resp, err := server.ListAlerts(ctx, &alert_api.ListAlertsRequest{})
+	require.NoError(t, err)
+
+	_, err = proto.Marshal(resp)
+	require.NoError(t, err, "the page must survive protobuf encoding")
+
+	require.Len(t, resp.Alerts, 2)
+	require.NotEqual(t, resp.Alerts[0].Id, resp.Alerts[1].Id)
+
+	byRaw := map[string]*alert_api.AlertInfo{}
+	for _, a := range resp.Alerts {
+		require.NotZero(t, a.Id)
+		byRaw[a.Raw] = a
+	}
+
+	require.Equal(t, "Informational: caf\uFFFD", byRaw[legacy].Summary)
+	require.Equal(t, "Informational: again", byRaw[repeated.Raw].Summary)
 }
 
 // TestServer_ListAlerts_storeNotLoaded pins that a server whose store is not loaded

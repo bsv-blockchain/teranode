@@ -14,6 +14,8 @@ import (
 //
 // swagger:model AlertResponse
 type AlertResponse struct {
+	// ID identifies the stored row. Sequence numbers can repeat, so clients key rows by ID.
+	ID             uint64 `json:"id"`
 	SequenceNumber uint32 `json:"sequence_number"`
 	Hash           string `json:"hash"`
 	AlertType      uint32 `json:"alert_type"`
@@ -78,6 +80,7 @@ func (h *HTTP) GetAlerts(c echo.Context) error {
 		}
 
 		r := AlertResponse{
+			ID:             a.ID,
 			SequenceNumber: a.SequenceNumber,
 			Hash:           a.Hash,
 			AlertType:      a.AlertType,

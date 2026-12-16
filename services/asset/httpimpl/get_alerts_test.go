@@ -38,8 +38,8 @@ func TestGetAlerts(t *testing.T) {
 		Total:          2,
 		LatestSequence: 2,
 		Alerts: []*alert.AlertInfo{
-			{SequenceNumber: 2, Hash: "h2", TypeName: "unknown", ReceivedAt: received, Raw: "zz"},
-			{SequenceNumber: 1, Hash: "h1", AlertType: 1, TypeName: "informational", Timestamp: signed,
+			{ID: 8, SequenceNumber: 2, Hash: "h2", TypeName: "unknown", ReceivedAt: received, Raw: "zz"},
+			{ID: 7, SequenceNumber: 1, Hash: "h1", AlertType: 1, TypeName: "informational", Timestamp: signed,
 				ReceivedAt: received, Processed: true, Summary: "Informational: hi", Raw: "01"},
 		},
 	}
@@ -88,6 +88,7 @@ func TestGetAlerts(t *testing.T) {
 			require.Equal(t, uint32(2), body.Total)
 			require.Equal(t, uint32(2), body.LatestSequence)
 			require.Len(t, body.Alerts, 2)
+			require.Equal(t, uint64(8), body.Alerts[0].ID)
 			require.Nil(t, body.Alerts[0].Timestamp)
 			require.Equal(t, signed, *body.Alerts[1].Timestamp)
 			require.Equal(t, "Informational: hi", body.Alerts[1].Summary)

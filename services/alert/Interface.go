@@ -7,6 +7,7 @@ import (
 
 // AlertInfo is one stored alert, decoded for display.
 type AlertInfo struct {
+	ID             uint64 // stored row identifier; unique, unlike SequenceNumber
 	SequenceNumber uint32
 	Hash           string
 	AlertType      uint32

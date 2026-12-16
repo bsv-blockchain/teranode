@@ -34,6 +34,7 @@ func TestClient_ListAlerts(t *testing.T) {
 	require.True(t, undecodable.Timestamp.IsZero())
 
 	require.Equal(t, uint32(1), first.SequenceNumber)
+	require.NotZero(t, first.ID)
 	require.Equal(t, "informational", first.TypeName)
 	require.Equal(t, "Informational: first", first.Summary)
 	require.Equal(t, time.Unix(1_700_000_000, 0).UTC(), first.Timestamp)

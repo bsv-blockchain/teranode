@@ -168,7 +168,9 @@ type AlertInfo struct {
 	// summary is a one-line description of the alert's payload; empty when it could not be decoded
 	Summary string `protobuf:"bytes,8,opt,name=summary,proto3" json:"summary,omitempty"`
 	// raw is the hex-encoded signed message as stored
-	Raw           string `protobuf:"bytes,9,opt,name=raw,proto3" json:"raw,omitempty"`
+	Raw string `protobuf:"bytes,9,opt,name=raw,proto3" json:"raw,omitempty"`
+	// id is the stored row's identifier. Unlike sequence_number it is unique, so it identifies a row
+	Id            uint64 `protobuf:"varint,10,opt,name=id,proto3" json:"id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -266,6 +268,13 @@ func (x *AlertInfo) GetRaw() string {
 	return ""
 }
 
+func (x *AlertInfo) GetId() uint64 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
 // ListAlertsResponse is one page of stored alerts.
 type ListAlertsResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
@@ -340,7 +349,7 @@ const file_services_alert_alert_api_alert_api_proto_rawDesc = "" +
 	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\"A\n" +
 	"\x11ListAlertsRequest\x12\x14\n" +
 	"\x05limit\x18\x01 \x01(\rR\x05limit\x12\x16\n" +
-	"\x06offset\x18\x02 \x01(\rR\x06offset\"\xc5\x02\n" +
+	"\x06offset\x18\x02 \x01(\rR\x06offset\"\xd5\x02\n" +
 	"\tAlertInfo\x12'\n" +
 	"\x0fsequence_number\x18\x01 \x01(\rR\x0esequenceNumber\x12\x12\n" +
 	"\x04hash\x18\x02 \x01(\tR\x04hash\x12\x1d\n" +
@@ -352,7 +361,9 @@ const file_services_alert_alert_api_alert_api_proto_rawDesc = "" +
 	"receivedAt\x12\x1c\n" +
 	"\tprocessed\x18\a \x01(\bR\tprocessed\x12\x18\n" +
 	"\asummary\x18\b \x01(\tR\asummary\x12\x10\n" +
-	"\x03raw\x18\t \x01(\tR\x03raw\"\x81\x01\n" +
+	"\x03raw\x18\t \x01(\tR\x03raw\x12\x0e\n" +
+	"\x02id\x18\n" +
+	" \x01(\x04R\x02id\"\x81\x01\n" +
 	"\x12ListAlertsResponse\x12,\n" +
 	"\x06alerts\x18\x01 \x03(\v2\x14.alert_api.AlertInfoR\x06alerts\x12\x14\n" +
 	"\x05total\x18\x02 \x01(\rR\x05total\x12'\n" +
