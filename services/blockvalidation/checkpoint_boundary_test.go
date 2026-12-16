@@ -95,6 +95,8 @@ func TestOperatorOverrideFence(t *testing.T) {
 // inputs are never handed to a store that would hard-error on them. Above the checkpoint it
 // is off regardless of store capability.
 func TestQuickValidateOutpointOnly_StoreCapabilityGate(t *testing.T) {
+	t.Parallel()
+
 	const checkpointHeight = uint32(1000)
 	const belowCheckpoint = uint32(500)
 	const aboveCheckpoint = uint32(1500)

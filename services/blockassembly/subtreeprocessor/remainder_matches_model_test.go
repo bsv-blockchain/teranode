@@ -234,8 +234,12 @@ func newRemainderModelProcessor(t *testing.T, leafCount, threshold int) (*Subtre
 // With REMAINDER_MODEL_DUMP set to a directory, every case's observed output
 // is also written there, so two builds of the pass can be diffed directly.
 func TestProcessRemainderTxHashes_MatchesReferenceModel(t *testing.T) {
+	t.Parallel()
+
 	for _, shape := range []remainderModelShape{remainderModelSmall, remainderModelLarge} {
 		t.Run(shape.name, func(t *testing.T) {
+			t.Parallel()
+
 			runRemainderModelSeeds(t, shape)
 		})
 	}
