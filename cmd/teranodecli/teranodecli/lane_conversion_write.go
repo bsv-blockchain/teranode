@@ -53,6 +53,10 @@ func (w utxosetConversionWriter) WriteCoins(ctx context.Context, source utxoset.
 	})
 }
 
+func (w utxosetConversionWriter) RestoreSettings(ctx context.Context, out io.Writer) error {
+	return utxoset.RestoreLaneWalSize(ctx, w.pool, out)
+}
+
 // asDryRunRows is src as dryRunRows, which can list rows a run would write without writing them.
 func asDryRunRows(src laneConversionChain) *dryRunRows {
 	if d, ok := src.(*dryRunRows); ok {
@@ -167,6 +171,13 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 
 			_, _ = fmt.Fprintf(out, "repair: block %s at height %d lane %d: %d positions listed before, %d after\n", b.Hash, b.Height, l, before, after)
 			n++
+
+			// A later block missing the same position is then refused.
+			if listed[l] == nil {
+				listed[l] = roaring64.New()
+			}
+
+			listed[l].Or(missing)
 		}
 	}
 
@@ -253,6 +264,12 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 		_, _ = fmt.Fprintf(out, "write: %d unspent outputs took their transaction's position\n", coins)
 	}
 
+	// A run killed after its last coin write and before putting max_wal_size back leaves the next run
+	// no coin to write, so the setting is put back here too.
+	if err = w.RestoreSettings(ctx, out); err != nil {
+		return wrote, err
+	}
+
 	fill, err := w.FillParentCopies(ctx)
 	if err != nil {
 		return wrote, err
@@ -268,6 +285,22 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 // coinSource is every position the coin step writes, by leaf: the manifest's (nil when the run
 // writes none), each unpositioned coinbase's lane 254 one, and each position copied between rows.
 func coinSource(ctx context.Context, m *backfill.Manifest, index *backfill.SourceIndex) utxoset.CoinSource {
+	// A copy fill holding a lane 255 position of m's segment is one of m's transactions that a killed
+	// run left part written. Only m's numbering writes those positions, and m gives it already.
+	var seg lane.ConversionSegment
+
+	if m != nil {
+		var err error
+		if seg, err = m.Segment(); err != nil {
+			return func(int16, func(chainhash.Hash, uint64) error) error { return err }
+		}
+	}
+
+	fromManifest := func(position uint64) bool {
+		l, p := lane.Unpack(position)
+		return m != nil && l == lane.BackfillLane && p >= seg.First && p <= seg.Last
+	}
+
 	return func(leaf int16, emit func(chainhash.Hash, uint64) error) error {
 		keep := func(txid chainhash.Hash, position uint64) error {
 			if utxoset.LeafFor(txid[:]) != leaf {
@@ -316,7 +349,13 @@ func coinSource(ctx context.Context, m *backfill.Manifest, index *backfill.Sourc
 			return err
 		}
 
-		return index.CopyFills(ctx, keep)
+		return index.CopyFills(ctx, func(txid chainhash.Hash, position uint64) error {
+			if fromManifest(position) {
+				return nil
+			}
+
+			return keep(txid, position)
+		})
 	}
 }
 

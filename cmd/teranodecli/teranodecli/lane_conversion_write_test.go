@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -38,6 +39,10 @@ type fakeConversionStore struct {
 
 	writeCalls, failWrite int
 	failFill, failCoins   bool
+
+	// failAfterCoins kills a run after its last coin write and before it puts max_wal_size back;
+	// walLowered is then left true until a run restores it.
+	failAfterCoins, walLowered bool
 }
 
 func newFakeConversionStore(c *laneConversionHarness) *fakeConversionStore {
@@ -125,8 +130,17 @@ func (f *fakeConversionStore) WriteCoins(_ context.Context, source utxoset.CoinS
 	var n int64
 
 	for leaf := int16(0); leaf < utxoset.NumLeaves; leaf++ {
+		seen := map[chainhash.Hash]bool{}
+
 		if err := source(leaf, func(txid chainhash.Hash, position uint64) error {
 			require.Equal(f.c.t, leaf, utxoset.LeafFor(txid[:]), "a transaction is given in its own leaf")
+
+			// The scratch table's primary key refuses a transaction given twice.
+			if seen[txid] {
+				return errors.NewStorageError("duplicate key: %s given twice", txid)
+			}
+
+			seen[txid] = true
 
 			if tx, ok := f.txs[txid]; ok && !lane.Valid(tx.coinPos) {
 				tx.coinPos = position
@@ -139,7 +153,17 @@ func (f *fakeConversionStore) WriteCoins(_ context.Context, source utxoset.CoinS
 		}
 	}
 
+	if f.failAfterCoins {
+		f.walLowered = true
+		return n, errors.NewStorageError("killed before max_wal_size was put back")
+	}
+
 	return n, nil
+}
+
+func (f *fakeConversionStore) RestoreSettings(context.Context, io.Writer) error {
+	f.walLowered = false
+	return nil
 }
 
 func (f *fakeConversionStore) FillParentCopies(context.Context) (utxoset.ParentCopyFill, error) {
@@ -198,6 +222,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 		{name: "before the suffix's positions", store: func(f *fakeConversionStore) { f.failWrite = 3 }},
 		{name: "after the coinbase's lane 254 row, before its position", store: func(f *fakeConversionStore) { f.failWrite = 4 }},
 		{name: "mid unspent outputs", store: func(f *fakeConversionStore) { f.failCoins = true }},
+		{name: "after the unspent outputs, before max_wal_size is put back", store: func(f *fakeConversionStore) { f.failAfterCoins = true }},
 		{name: "mid parent copies", store: func(f *fakeConversionStore) { f.failFill = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,7 +249,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 				require.ErrorContains(t, err, "killed", out)
 				require.False(t, c.finished())
 
-				store.failWrite, store.failFill, store.failCoins, store.writeCalls = 0, false, false, 0
+				store.failWrite, store.failFill, store.failCoins, store.failAfterCoins, store.writeCalls = 0, false, false, false, 0
 			} else {
 				require.NoError(t, err, out)
 				require.Contains(t, out, "wrote ")
@@ -239,6 +264,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 
 			require.True(t, c.finished(), out)
 			require.Contains(t, out, "recorded conversion segment 1 complete: positions 2 to 5")
+			require.False(t, store.walLowered, "max_wal_size is put back before the segment completes")
 
 			segs := c.segments()
 			require.Len(t, segs, 1)
@@ -344,6 +370,17 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
 		require.NoError(t, err)
 		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing repaired")
+	})
+
+	t.Run("a position two blocks miss", func(t *testing.T) {
+		c, store := setup(t)
+		other := audit.Record{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{c.second}, Parents: audit.ParentsPresent}
+		store.extra = append(store.extra, other)
+		store.repairs = append(store.repairs, other)
+
+		out, err := c.runWriting(c.chain, store, "m")
+		require.ErrorContains(t, err, "another main-chain block's rows already list, position 9 first", out)
+		require.Equal(t, 1, strings.Count(out, "repair: "), "the first block is repaired, the second refused")
 	})
 }
 

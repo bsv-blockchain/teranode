@@ -351,4 +351,22 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Zero(t, n, "a second run writes nothing")
 	require.Contains(t, out.String(), "an earlier run left max_wal_size lowered")
 	walBack()
+
+	// A run with no coin to write puts back what a killed run left lowered, and with nothing recorded
+	// changes nothing.
+	_, err = pool.Exec(ctx, `CREATE TABLE lane_conversion_wal_setting (id int PRIMARY KEY, setting text NOT NULL, from_alter_system bool NOT NULL)`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO lane_conversion_wal_setting VALUES (1, $1, true)`, original)
+	require.NoError(t, err)
+	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
+
+	out.Reset()
+	require.NoError(t, RestoreLaneWalSize(ctx, pool, &out))
+	require.Contains(t, out.String(), "max_wal_size put back to "+original)
+	walBack()
+
+	out.Reset()
+	require.NoError(t, RestoreLaneWalSize(ctx, pool, &out))
+	require.Empty(t, out.String())
+	walBack()
 }

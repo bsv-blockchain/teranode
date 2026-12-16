@@ -571,8 +571,13 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
-		if rErr := restore(restoreCtx); rErr != nil && err == nil {
-			err = rErr
+		if rErr := restore(restoreCtx); rErr != nil {
+			if err == nil {
+				err = rErr
+				return
+			}
+
+			_, _ = fmt.Fprintf(opts.Out, "coins: max_wal_size was not put back (%v); the next run puts it back\n", rErr)
 		}
 	}()
 
@@ -628,7 +633,15 @@ func writeLeafCoins(ctx context.Context, conn *pgxpool.Conn, leaf int16, source 
 		return 0, errors.NewStorageError("[utxoset] create the coin positions table", err)
 	}
 
-	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS `+laneCoinPositionsTable) }()
+	defer func() {
+		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		// A table left behind is dropped by the next run's first partition.
+		if _, err := conn.Exec(dropCtx, `DROP TABLE IF EXISTS `+laneCoinPositionsTable); err != nil {
+			_, _ = fmt.Fprintf(out, "coins: the coin positions table was not dropped (%v); the next run drops it\n", err)
+		}
+	}()
 
 	loaded, err := loadLeafPositions(ctx, conn, leaf, source)
 	if err != nil {
@@ -791,30 +804,74 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 
 	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step\n", setting, laneCoinWalSize)
 
-	return func(ctx context.Context) error {
-		var q string
-		if fromAlter {
-			q = `ALTER SYSTEM SET max_wal_size = '` + strings.ReplaceAll(setting, "'", "''") + `'`
-		} else {
-			q = `ALTER SYSTEM RESET max_wal_size`
-		}
+	return func(ctx context.Context) error { return putBackWalSize(ctx, conn, setting, fromAlter, out) }, nil
+}
 
-		if _, err := conn.Exec(ctx, q); err != nil {
-			return errors.NewStorageError("[utxoset] put max_wal_size back to %s", setting, err)
-		}
+// putBackWalSize sets max_wal_size back to setting, or resets it when the setting did not come from
+// ALTER SYSTEM, then forgets the record.
+func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fromAlter bool, out io.Writer) error {
+	q := `ALTER SYSTEM RESET max_wal_size`
+	if fromAlter {
+		q = `ALTER SYSTEM SET max_wal_size = '` + strings.ReplaceAll(setting, "'", "''") + `'`
+	}
 
-		if _, err := conn.Exec(ctx, `SELECT pg_reload_conf()`); err != nil {
-			return errors.NewStorageError("[utxoset] reload the configuration", err)
-		}
+	if _, err := conn.Exec(ctx, q); err != nil {
+		return errors.NewStorageError("[utxoset] put max_wal_size back to %s", setting, err)
+	}
 
-		if _, err := conn.Exec(ctx, `DROP TABLE `+laneWalSettingTable); err != nil {
-			return errors.NewStorageError("[utxoset] forget the recorded max_wal_size", err)
-		}
+	if _, err := conn.Exec(ctx, `SELECT pg_reload_conf()`); err != nil {
+		return errors.NewStorageError("[utxoset] reload the configuration", err)
+	}
 
-		_, _ = fmt.Fprintf(out, "coins: max_wal_size put back to %s\n", setting)
+	if _, err := conn.Exec(ctx, `DROP TABLE `+laneWalSettingTable); err != nil {
+		return errors.NewStorageError("[utxoset] forget the recorded max_wal_size", err)
+	}
+
+	_, _ = fmt.Fprintf(out, "coins: max_wal_size put back to %s\n", setting)
+
+	return nil
+}
+
+// RestoreLaneWalSize puts back a max_wal_size that a coin step killed before its end left lowered,
+// and does nothing when none is recorded. A run calls it whether or not it has coins to write, so a
+// run with none left still puts the setting back.
+func RestoreLaneWalSize(ctx context.Context, pool *pgxpool.Pool, out io.Writer) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] acquire a connection to put max_wal_size back", err)
+	}
+
+	defer conn.Release()
+
+	var recorded bool
+	if err = conn.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, laneWalSettingTable).Scan(&recorded); err != nil {
+		return errors.NewStorageError("[utxoset] look for a recorded max_wal_size", err)
+	}
+
+	if !recorded {
+		return nil
+	}
+
+	var (
+		setting   string
+		fromAlter bool
+	)
+
+	err = conn.QueryRow(ctx, `SELECT setting, from_alter_system FROM `+laneWalSettingTable+` WHERE id = 1`).Scan(&setting, &fromAlter)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Killed between creating the record and writing it, so before the setting was lowered.
+		if _, err = conn.Exec(ctx, `DROP TABLE `+laneWalSettingTable); err != nil {
+			return errors.NewStorageError("[utxoset] forget the empty max_wal_size record", err)
+		}
 
 		return nil
-	}, nil
+	}
+
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read the recorded max_wal_size", err)
+	}
+
+	return putBackWalSize(ctx, conn, setting, fromAlter, out)
 }
 
 // DatabaseFreeDisk returns the least free disk, and where, across the database's data directory, its
