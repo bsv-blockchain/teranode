@@ -53,7 +53,9 @@ func newUnminedTxIterator(store *Store) (*unminedTxIterator, error) {
 	return it, nil
 }
 
-func (it *unminedTxIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction, error) {
+func (it *unminedTxIterator) Next(ctx context.Context) (_ []*utxo.UnminedTransaction, err error) {
+	defer wrapDriverFault(&err)
+
 	if it.done || it.err != nil || it.rows == nil {
 		return nil, it.err
 	}
@@ -241,7 +243,9 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 	}, nil
 }
 
-func (it *unminedTxIterator) Err() error {
+func (it *unminedTxIterator) Err() (err error) {
+	defer wrapDriverFault(&err)
+
 	return it.err
 }
 
@@ -251,13 +255,17 @@ func (it *unminedTxIterator) Close() error {
 	return it.rows.Close()
 }
 
-func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+func (s *Store) GetUnminedTxIterator() (_ utxo.UnminedTxIterator, err error) {
+	defer wrapDriverFault(&err)
+
 	return newUnminedTxIterator(s)
 }
 
 // ScanUnminedRecords streams every record with an unmined stamp, including conflicting and
 // coinbase records. It reads only the hash, stamp, lock and block IDs for an inventory, without
 // loading inputs or applying block assembly's eligibility filters.
+// Its driver faults are wrapped where they occur, not at the exit, so emit's error reaches the
+// caller as emit returned it.
 func (s *Store) ScanUnminedRecords(ctx context.Context, emit func(*utxo.UnminedTransaction) error) error {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT t.id, t.hash, t.unmined_since, t.locked, b.block_id
@@ -325,7 +333,9 @@ func (s *Store) ScanInconsistentUnminedTxs() (utxo.ConsistencyScanIterator, erro
 	return nil, nil
 }
 
-func (s *Store) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (utxo.UnminedTxIterator, error) {
+func (s *Store) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (_ utxo.UnminedTxIterator, err error) {
+	defer wrapDriverFault(&err)
+
 	return newPrunableUnminedTxIterator(s, cutoffBlockHeight)
 }
 

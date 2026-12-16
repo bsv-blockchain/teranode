@@ -9,7 +9,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
 
-func (s *Store) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) error {
+func (s *Store) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *utxo.ConflictRecovery) (err error) {
+	defer wrapDriverFault(&err)
+
 	data, err := utxo.EncodeConflictRecovery(r)
 	if err != nil {
 		return err
@@ -28,9 +30,11 @@ func (s *Store) SaveConflictRecovery(ctx context.Context, id chainhash.Hash, r *
 	return nil
 }
 
-func (s *Store) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+func (s *Store) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (_ *utxo.ConflictRecovery, err error) {
+	defer wrapDriverFault(&err)
+
 	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT recovery FROM conflict_intents WHERE intent_id = $1`, id[:]).Scan(&data)
+	err = s.db.QueryRowContext(ctx, `SELECT recovery FROM conflict_intents WHERE intent_id = $1`, id[:]).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -40,7 +44,9 @@ func (s *Store) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*u
 	return utxo.DecodeConflictRecovery(data)
 }
 
-func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
+func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) (err error) {
+	defer wrapDriverFault(&err)
+
 	for _, sp := range spends {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -64,7 +70,9 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 
 // ReleaseConflictLocks releases only the locks that conflict_owner shows this operation still owns.
 // A lock that another holder took, or that this operation never acquired, is left as it is.
-func (s *Store) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) error {
+func (s *Store) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash) (err error) {
+	defer wrapDriverFault(&err)
+
 	txn, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -89,7 +97,9 @@ func (s *Store) ReleaseConflictLocks(ctx context.Context, id chainhash.Hash, par
 // The owner is the durable operation ID, not the process ID. Ordinary lock
 // writers clear conflict_owner atomically when they change locked. Recovery
 // therefore cannot release a lock acquired by another operation after a crash.
-func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) error {
+func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents []chainhash.Hash, locked bool) (err error) {
+	defer wrapDriverFault(&err)
+
 	txn, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -113,8 +123,11 @@ func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents
 				}
 			}
 		}
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return errors.NewProcessingError("conflict operation %s does not own parent lock %s", id.String(), h.String(), err)
+		}
+		if err != nil {
+			return errors.NewStorageError("setting conflict operation %s lock on parent %s", id.String(), h.String(), err)
 		}
 		if !locked {
 			if err := s.setDAH(ctx, txn, rowID); err != nil {
