@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Every width and horizon scales with global_blockHeightRetention from its value at 288, and at 288
+// The derived horizons for each retention, widths and journal setting. At 288 on a 288-wide database
 // every number is exactly what the store used before it followed the setting, so mainnet does not move.
 func TestRetentionDerivation(t *testing.T) {
 	fresh8 := WidthsFor(8)

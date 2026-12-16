@@ -14,8 +14,10 @@ import (
 
 // ReferenceRetentionBlocks is the global_blockHeightRetention at which this store's widths and
 // horizons were chosen: the partition widths, retentions, stamp depth and create-probe reach named
-// by the constants of this package are their values at 288. At any other retention R each one is
-// today's value x R / 288, rounded up, so at 288 nothing moves.
+// by the constants of this package are their values at 288. At any other retention R a new
+// database's widths, and the defaults derived from them, start from today's value x R / 288,
+// rounded up; deriveHorizons applies the recorded widths, an explicit journal retention and the
+// maturity on top. At 288 on a 288-wide database nothing moves.
 const ReferenceRetentionBlocks = 288
 
 // MinRetentionBlocks is the lowest global_blockHeightRetention the store runs at, even with
