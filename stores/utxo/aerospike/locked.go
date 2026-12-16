@@ -150,12 +150,13 @@ func (s *Store) setLockedItems(ctx context.Context, txHashes []chainhash.Hash, s
 	items := make([]*batchLocked, len(txHashes))
 	group := completion.NewGroup(int32(len(txHashes)))
 
-	// Restore the errgroup.WithContext fail-fast: cancel the wait the moment the
-	// first hash fails, so a partial failure returns immediately instead of
-	// blocking on the remaining in-flight hashes. Only the caller-side wait is
-	// cancelled — waitCtx is never handed to the dispatcher, so in-flight
-	// Aerospike writes for the other hashes are left to finish; we just stop
-	// waiting on them. The first captured error is returned (matching
+	// SetLocked fails fast, as errgroup.WithContext did: the first failing hash
+	// cancels the wait, so a partial failure returns at once instead of blocking
+	// on the remaining in-flight hashes. Only the caller-side wait is cancelled —
+	// waitCtx is never handed to the dispatcher, so in-flight Aerospike writes for
+	// the other hashes are left to finish; it just stops waiting on them.
+	// LockUnmined does not cancel: it waits for every hash until ctx or the
+	// batcher wait ends. The first captured error is returned (matching
 	// errgroup.Wait's "first non-nil error" contract).
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
