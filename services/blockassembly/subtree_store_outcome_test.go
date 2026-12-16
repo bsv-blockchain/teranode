@@ -20,7 +20,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1388,4 +1390,95 @@ func TestStoredSet_EveryWayARequestSettlesBalancesTheRetryCount(t *testing.T) {
 			require.False(t, set.Retrying(root))
 		})
 	}
+}
+
+// TestNoDeleteBeforeLastReader pins that a subtree whose existing meta could not take the new
+// delete-at height is never reported stored with the meta's old height, so a pruner pass below the
+// new height leaves every file the stored subtree's block needs, and none without a deletion row.
+func TestNoDeleteBeforeLastReader(t *testing.T) {
+	for i, tc := range []struct {
+		name string
+		// subtreeExists stores the subtree file first too, which takes the existing-subtree path.
+		subtreeExists bool
+		// firstSetFails fails the first meta write, so the retry meets the existing meta.
+		firstSetFails bool
+	}{
+		{"meta already stored and the DAH update fails", false, false},
+		{"meta already stored, its write retried and the DAH update fails", false, true},
+		{"subtree and meta already stored and the meta's DAH update fails", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, _ := setup(t)
+			setForTest(t, &subtreeRetryLimit, 2)
+
+			h := deletesafety.New(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t))
+			subtree, txMap := makeSubtree(t, 400+i)
+			root := subtree.RootHash()[:]
+
+			// The files were stored when the tip was lower, so their deletion is due before the
+			// delete-at height this request gives them.
+			height := server.blockAssembler.utxoStore.GetBlockHeight()
+			newDAH := height + server.settings.GlobalBlockHeightRetention
+			oldDAH := height
+			require.Greater(t, newDAH, oldDAH+1, "setup: retention leaves a height between the two")
+
+			if tc.subtreeExists {
+				subtreeBytes, err := subtree.Serialize()
+				require.NoError(t, err)
+				require.NoError(t, h.Store.Set(t.Context(), root, fileformat.FileTypeSubtree, subtreeBytes, options.WithDeleteAt(oldDAH)))
+			}
+
+			require.NoError(t, h.Store.Set(t.Context(), root, fileformat.FileTypeSubtreeMeta, []byte("meta"), options.WithDeleteAt(oldDAH)))
+
+			// The file store's Set reschedules an existing meta before it reports it exists; a store
+			// such as the memory store's does not, which is the store the meta's DAH update is for.
+			inner := blobfault.New(h.Store)
+			if !tc.subtreeExists {
+				inner = blobfault.New(existingKeepsDAHStore{Store: h.Store})
+			}
+
+			if tc.firstSetFails {
+				inner.OnSet(root, fileformat.FileTypeSubtreeMeta, blobfault.Rule{FailTimes: 1})
+			}
+
+			server.subtreeStore = &metaDAHFault{Store: inner, failTimes: 1}
+
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, true))
+			require.True(t, result.MetaStored, "setup: the retried update lands, so the meta is stored: %+v", result)
+
+			// What the store reports kept, the block built on the subtree reads.
+			if result.SubtreeStored {
+				h.Need(root, fileformat.FileTypeSubtree)
+			}
+
+			if result.MetaStored {
+				h.Need(root, fileformat.FileTypeSubtreeMeta)
+			}
+
+			h.Prune(newDAH - 1)
+			h.RequireSafe(t)
+		})
+	}
+}
+
+// existingKeepsDAHStore refuses a Set of an existing file without touching its delete-at height,
+// as the memory store does; the file store moves the height first and then refuses.
+type existingKeepsDAHStore struct {
+	blob.Store
+}
+
+func (s existingKeepsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if !options.NewFileOptions(opts...).AllowOverwrite {
+		exists, err := s.Exists(ctx, key, fileType)
+		if err != nil {
+			return err
+		}
+
+		if exists {
+			return errors.NewBlobAlreadyExistsError("blob already exists")
+		}
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
 }

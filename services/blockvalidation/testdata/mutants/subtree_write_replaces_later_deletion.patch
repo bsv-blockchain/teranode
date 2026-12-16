@@ -1,0 +1,25 @@
+Undoes bsv-blockchain/teranode#2371: the file store's scheduleDAH no longer keeps a deletion already due later, so writing a subtree file again moves a failed setMined attempt's extension back.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: while a block still needs it
+
+diff --git a/stores/blob/file/file.go b/stores/blob/file/file.go
+index b17510500d..c1ed2f3631 100644
+--- a/stores/blob/file/file.go
++++ b/stores/blob/file/file.go
+@@ -1170,15 +1170,6 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
+ 		if s.blobDeletionScheduler == nil {
+ 			return errors.NewConfigurationError("cannot schedule blob deletion: blob deletion scheduler not configured")
+ 		}
+-		if preserveLater {
+-			if keeper, ok := s.blobDeletionScheduler.(options.BlobDeletionLaterKeeper); ok {
+-				if _, _, err := keeper.ScheduleBlobDeletionKeepingLater(ctx, key, string(fileType), s.storeType, dah); err != nil {
+-					return errors.NewStorageError("failed to schedule blob deletion", err)
+-				}
+-
+-				return nil
+-			}
+-		}
+
+ 		if _, _, err := s.blobDeletionScheduler.ScheduleBlobDeletion(ctx, key, string(fileType), s.storeType, dah); err != nil {
+ 			return errors.NewStorageError("failed to schedule blob deletion", err)

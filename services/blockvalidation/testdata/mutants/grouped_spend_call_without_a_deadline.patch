@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2478 at quick_validate.go:spendGroupedFirst: each grouped call runs
+detached from the cancel with no deadline (detachedStoreCallBound) in its place.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: neither the cancel nor a deadline
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/quick_validate.go b/services/blockvalidation/quick_validate.go
+index 75756ac140..63b6334a83 100644
+--- a/services/blockvalidation/quick_validate.go
++++ b/services/blockvalidation/quick_validate.go
+@@ -3214,7 +3214,7 @@ func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bo
+ 			return append(failed, grouped[start:]...)
+ 		}
+
+-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
++		callCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+ 		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
+
+ 		cancel()
