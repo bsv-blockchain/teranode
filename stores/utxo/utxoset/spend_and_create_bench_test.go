@@ -126,8 +126,10 @@ func benchStoreWith(b *testing.B, tune func(*settings.Settings)) (*Store, contex
 	require.NoError(b, pool.Ping(ctx))
 
 	// Every store table, partitions and detached partitions included, so a reused database opens
-	// as a fresh one and records the widths this case asks for.
+	// as a fresh one and records the widths this case asks for. The lock timeout fails the case
+	// rather than leaving it, and the locks it already holds, waiting on another session.
 	_, err = pool.Exec(ctx, `
+SET lock_timeout = '30s';
 DO $$
 DECLARE t text;
 BEGIN
