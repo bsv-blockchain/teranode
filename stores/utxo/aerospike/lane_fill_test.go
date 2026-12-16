@@ -110,8 +110,9 @@ func TestFillLaneCoverage(t *testing.T) {
 	create(pageSpender, utxo.WithLanePosition(lane.Pack(7, 9)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 8)}))
 	spend(pageSpender, lane.None)
 
-	// Missing parent copies: two positioned parents (filled, in input order), a parent gone, a
-	// parent without a position, three parents over a limit of two, and no stored inputs.
+	// Missing parent copies: two positioned parents (filled, in input order), a parent gone (filled
+	// with the conversion marker), a parent gone beside one without a position, a parent without a
+	// position, three parents over a limit of two, and no stored inputs.
 	parentA, parentB := laneParent(t, 6, 1), laneParent(t, 7, 1)
 	create(parentA, utxo.WithLanePosition(lane.Pack(8, 1)), stub)
 	create(parentB, utxo.WithLanePosition(lane.Pack(8, 2)), stub)
@@ -119,6 +120,8 @@ func TestFillLaneCoverage(t *testing.T) {
 	create(copyChild, utxo.WithLanePosition(lane.Pack(8, 3)))
 	orphan := laneChild(t, laneParent(t, 8, 1), 0)
 	create(orphan, utxo.WithLanePosition(lane.Pack(8, 4)))
+	orphanUnpositioned := spendingTx(t, laneParent(t, 13, 1), unpositioned)
+	create(orphanUnpositioned, utxo.WithLanePosition(lane.Pack(8, 11)))
 	unpositionedChild := laneChild(t, unpositioned, 0)
 	create(unpositionedChild, utxo.WithLanePosition(lane.Pack(8, 5)))
 	wide := spendingTx(t, parentA, parentB, offSpender)
@@ -203,7 +206,11 @@ func TestFillLaneCoverage(t *testing.T) {
 	fill := func(t *testing.T, dryRun bool, partitions []int) (*audit.Tally, *teranode_aerospike.LaneFillReport) {
 		t.Helper()
 
-		tally, report, err := store.FillLaneCoverage(ctx, audit.NewChain(nil, 0), teranode_aerospike.LaneFillOptions{
+		// The recorded segments, as the conversion gives them, so a lane 255 entry outside them is a fault.
+		chain := audit.NewChain(nil, 0)
+		chain.Namespace = &audit.Namespace{}
+
+		tally, report, err := store.FillLaneCoverage(ctx, chain, teranode_aerospike.LaneFillOptions{
 			LaneAuditOptions: teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 4},
 			DryRun:           dryRun,
 			SentinelRow: func(context.Context) error {
@@ -222,7 +229,7 @@ func TestFillLaneCoverage(t *testing.T) {
 	}
 
 	scanned := []*bt.Tx{offParent, offSpender, shortParent, first, third, prunedParent, unpositionedParent, unpositioned, pageParent, pageSpender,
-		parentA, parentB, copyChild, orphan, unpositionedChild, wide, owedParent, owedSpender, externalChild, movedParent, movedSpender}
+		parentA, parentB, copyChild, orphan, orphanUnpositioned, unpositionedChild, wide, owedParent, owedSpender, externalChild, movedParent, movedSpender}
 
 	generations := func() map[string]uint32 {
 		out := map[string]uint32{}
@@ -246,8 +253,7 @@ func TestFillLaneCoverage(t *testing.T) {
 
 	unfillable := map[teranode_aerospike.LaneFillCount]int64{
 		teranode_aerospike.FillSlotNoPosition:       1,
-		teranode_aerospike.FillCopyParentGone:       1,
-		teranode_aerospike.FillCopyParentNoPosition: 1,
+		teranode_aerospike.FillCopyParentNoPosition: 2,
 		teranode_aerospike.FillCopyTooMany:          1,
 		teranode_aerospike.FillCopyNoInputs:         1,
 		teranode_aerospike.FillCopyExternalMissing:  1,
@@ -262,6 +268,7 @@ func TestFillLaneCoverage(t *testing.T) {
 			teranode_aerospike.FillSlotSpender:  3,
 			teranode_aerospike.FillSlotSentinel: 1,
 			teranode_aerospike.FillCopyWritten:  4,
+			teranode_aerospike.FillCopySentinel: 1,
 			teranode_aerospike.FillOwedMoved:    1,
 			teranode_aerospike.FillOwedSettled:  2,
 		}
@@ -276,7 +283,10 @@ func TestFillLaneCoverage(t *testing.T) {
 		// The tally counts each record as the run would leave it.
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
 		require.Equal(t, int64(1), tally.Counts[audit.SlotConversionMarker], "the placeholder the fill writes")
-		require.Equal(t, int64(5), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(1), tally.Counts[audit.ParentsConversionMarker], "the orphan's copy")
+		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
+		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 	})
 
@@ -306,7 +316,10 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.GreaterOrEqual(t, sentinelRows, 1, "the genesis row is written before its slot")
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
 		require.Equal(t, int64(1), tally.Counts[audit.SlotConversionMarker], "the placeholder the fill writes")
-		require.Equal(t, int64(5), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(1), tally.Counts[audit.ParentsConversionMarker], "the orphan's copy")
+		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
+		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 
 		slots := func(tx *bt.Tx, record uint32) []uint64 {
@@ -346,7 +359,10 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(8, 1))), int(lane.ToSigned(lane.Pack(8, 2)))}, v.Bins[fields.ParentLanePositions.String()], "from the input references")
 
-		for _, tx := range []*bt.Tx{orphan, unpositionedChild, wide} {
+		marker := int(lane.ToSigned(lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)))
+		require.Equal(t, []interface{}{marker}, copyOf(orphan), "a parent gone takes the conversion marker")
+
+		for _, tx := range []*bt.Tx{orphanUnpositioned, unpositionedChild, wide} {
 			require.Nil(t, copyOf(tx), "a copy that cannot be whole is left absent")
 		}
 	})
@@ -358,6 +374,32 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, unfillable, report.Counts, "only what cannot be filled is counted again")
 		require.Equal(t, filled, generations())
 		require.Equal(t, rowsBefore, sentinelRows)
+	})
+
+	t.Run("a parent copy alone writes the genesis row before its marker", func(t *testing.T) {
+		child := laneChild(t, laneParent(t, 14, 1), 0)
+		create(child, utxo.WithLanePosition(lane.Pack(8, 12)))
+
+		rec, aErr := client.Get(nil, recordKey(t, store, child, 0), teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		_, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.ErrorContains(t, err, "no writer for its genesis row", "no marker without the row")
+
+		v, _ := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.Nil(t, v)
+
+		rows := 0
+		counts, err := store.FillLaneRecordForTest(ctx, rec, func(context.Context) error {
+			rows++
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillCopySentinel: 1}, counts)
+		require.Equal(t, 1, rows)
+
+		v, _ = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)))}, v)
 	})
 
 	t.Run("a live spend and unspend on a slot bin the fill grew", func(t *testing.T) {
@@ -790,6 +832,11 @@ func TestFillLaneCoverage(t *testing.T) {
 		create(owing, utxo.WithLanePosition(lane.Pack(9, 105)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 103)}),
 			utxo.WithSlotMovesOwed([]uint32{0}))
 
+		copyParent := laneParent(t, 55, 1)
+		create(copyParent, utxo.WithLanePosition(lane.Pack(7, 106)), stub)
+		copyless := laneChild(t, copyParent, 0)
+		create(copyless, utxo.WithLanePosition(lane.Pack(7, 107)))
+
 		for _, c := range []struct {
 			name           string
 			filled, missed *bt.Tx
@@ -797,6 +844,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		}{
 			{"a spender", slotParent, slotSpender, teranode_aerospike.FillSlotSpender},
 			{"an owed move's parent", owing, owedParent, teranode_aerospike.FillOwedMoved},
+			{"a parent copy's parent", copyless, copyParent, teranode_aerospike.FillCopyWritten},
 		} {
 			missKey := recordKey(t, store, c.missed, 0)
 			restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
@@ -817,6 +865,7 @@ func TestFillLaneCoverage(t *testing.T) {
 			require.NoError(t, err, c.name)
 			require.Equal(t, int64(1), counts[c.want], c.name)
 			require.Zero(t, counts[teranode_aerospike.FillSlotSentinel], c.name)
+			require.Zero(t, counts[teranode_aerospike.FillCopySentinel], c.name)
 			require.Zero(t, counts[teranode_aerospike.FillOwedSettled], c.name)
 		}
 	})

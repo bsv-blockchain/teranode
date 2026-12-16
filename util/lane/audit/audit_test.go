@@ -98,6 +98,14 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 
 			require.Equal(t, ParentsPresent, tally.ParentCopyCount([]uint64{lane.Pack(3, 7), lane.CoinbasePosition(10), inSegment}))
 			require.Equal(t, want(ParentsConversionOut, ParentsPresent), tally.ParentCopyCount([]uint64{lane.Pack(3, 7), outside}))
+
+			// The conversion marker the fill writes for a parent pruned before the conversion is in no
+			// segment, and is counted so the conversion checks the genesis row that covers it.
+			marker := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+			require.Zero(t, tally.Counts[ParentsConversionMarker])
+			require.Equal(t, ParentsPresent, tally.ParentCopyCount([]uint64{lane.Pack(3, 7), marker, marker}))
+			require.Equal(t, int64(1), tally.Counts[ParentsConversionMarker], "once per copy")
+			require.Equal(t, want(ParentsConversionOut, ParentsPresent), tally.ParentCopyCount([]uint64{marker, outside}))
 		})
 	}
 }
