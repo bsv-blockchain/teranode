@@ -296,6 +296,10 @@ func TestJudgeParentSample(t *testing.T) {
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1)}, ParentsSampleUnchecked},
 		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong},
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1), lane.Pack(3, 8)}, ParentsSampleWrong}, // an unchecked parent before a wrong entry
+		// The conversion marker for a pruned parent, which has no record: unchecked, and a wrong
+		// entry beside it is still found.
+		{[]uint64{lane.Pack(3, 6), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, ParentsSampleUnchecked},
+		{[]uint64{lane.Pack(3, 7), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, ParentsSampleWrong},
 	} {
 		got, err := JudgeParentSample(NewTally(testChain(0)), c.entries, positions)
 		require.NoError(t, err)
