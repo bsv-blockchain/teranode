@@ -316,6 +316,23 @@ grep -q 'SURVIVED' "$tmp/out" || got="$got, but the mutant was not run: $(tail -
 report "regression-mutants: a patch edited during the run keeps the test of its clean run" 0 "$got"
 cd "$root"
 
+# A git that commits just before the snapshot is written stands in for a commit landing mid-run:
+# the commit the runner prints must be the one its snapshot holds, the one before that commit.
+cd "$r"
+real_git=$(command -v git)
+# shellcheck disable=SC2016 # $1 and $@ belong to the wrapper, not this shell
+printf '#!/bin/sh\nif [ "$1" = checkout-index ]; then "%s" -c user.name=t -c user.email=t@t commit -q --allow-empty -m late; fi\nexec "%s" "$@"\n' "$real_git" "$real_git" >"$tmp/gobin/git"
+chmod +x "$tmp/gobin/git"
+before=$(git rev-parse HEAD)
+PATH="$tmp/gobin:$PATH" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+rm -f "$tmp/gobin/git"
+printed=$(awk '/^snapshot /{print $2}' "$tmp/out")
+got=0
+[ "$(git rev-parse HEAD)" != "$before" ] || got="1 (the late commit was never made)"
+[ "$printed" = "$before" ] || got="$got, but the runner printed $printed for a snapshot of $before"
+report "regression-mutants: the snapshot reported is the commit tested when a commit lands mid-run" 0 "$got"
+cd "$root"
+
 # With a real go, a mutant is compiled through -overlay in a snapshot of HEAD: the test must see
 # the patched code, and the checkout must be left exactly as it was.
 overlay_case() { # <case> <want: killed|survived|stale> <new body of F> [command run before the runner]

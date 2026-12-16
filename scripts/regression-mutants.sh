@@ -87,10 +87,12 @@ trap 'rm -rf "$work"' EXIT
 
 # The snapshot is written through a throwaway index, so the checkout's own index is untouched and
 # every file of the commit is there (git archive would drop the export-ignore paths tests import).
+# HEAD is resolved once, so the commit printed is the one written, even if a commit lands meanwhile.
 snap="$work/snapshot"
-GIT_INDEX_FILE="$work/index" git read-tree HEAD
+commit=$(git rev-parse --verify 'HEAD^{commit}')
+GIT_INDEX_FILE="$work/index" git read-tree "$commit"
 GIT_INDEX_FILE="$work/index" git checkout-index -a --prefix="$snap/"
-echo "snapshot  $(git rev-parse --short HEAD)"
+echo "snapshot  $commit"
 
 # Every later step reads a copy of each patch taken here, so an edit to a patch file during the
 # run cannot change which test its mutant is checked by after that test's clean run.
