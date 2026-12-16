@@ -25,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/health"
@@ -39,6 +40,12 @@ import (
 type Interface interface {
 	Health(ctx context.Context, checkLiveness bool) (int, string, error)
 	GetTxMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error)
+	// GetTxBlockRefs returns only the block IDs and block heights recorded for a transaction (no body),
+	// for callers that need where it was mined rather than what it is.
+	GetTxBlockRefs(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error)
+	// GetTxFundingRecord returns the body, coinbase flag, mined blocks, unmined height and the
+	// conflicting and locked flags of a transaction, the fields an output-status answer reads.
+	GetTxFundingRecord(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error)
 	GetTransaction(ctx context.Context, hash *chainhash.Hash) ([]byte, error)
 	GetBlockStats(ctx context.Context) (*model.BlockStats, error)
 	GetBlockGraphData(ctx context.Context, periodMillis uint64) (*model.BlockDataPoints, error)
@@ -313,6 +320,62 @@ func (repo *Repository) GetTxMeta(ctx context.Context, hash *chainhash.Hash) (*m
 	// reach a JSON marshaller — see withoutUnserializableTx. The metadata itself
 	// is still returned.
 	return withoutUnserializableTx(txMeta, hash), nil
+}
+
+// GetTxBlockRefs reads only the BlockIDs, BlockHeights and UnminedSince fields of a transaction's
+// record. On stores that would otherwise load the transaction body with its metadata (Aerospike), this
+// avoids reading the body, and possibly an external blob, when only where the transaction is mined is
+// needed. UnminedSince is named because Aerospike's default read leaves it out, and without it an
+// unmined transaction cannot be told apart from one whose blocks are unknown.
+func (repo *Repository) GetTxBlockRefs(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
+	return repo.UtxoStore.Get(ctx, hash, fields.BlockIDs, fields.BlockHeights, fields.UnminedSince)
+}
+
+// Read only the size and placement first. A zero size is common on
+// outputs-only snapshots and cannot be used to admit a body read.
+var fundingMetadataFields = []fields.FieldName{
+	fields.SizeInBytes, fields.IsCoinbase, fields.BlockIDs, fields.BlockHeights,
+	fields.UnminedSince, fields.Conflicting, fields.Locked,
+}
+
+// TxFundingRecordFields requests the bounded body and its current flags
+// together. The preflight and the body must never supply half a record each.
+var TxFundingRecordFields = append([]fields.FieldName{fields.Tx, fields.BoundedTx}, fundingMetadataFields...)
+
+// GetTxFundingRecord returns placement and flags even when the body cannot
+// be requested. A returned body may be a snapshot reconstruction. Check
+// TxIsSerializable and the txid before taking any values from it.
+func (repo *Repository) GetTxFundingRecord(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
+	if err := acquireSemaphorePermit(ctx, repo.semGetTransactionMeta, "GetTransactionMeta"); err != nil {
+		return nil, err
+	}
+	defer releaseSemaphorePermit(repo.semGetTransactionMeta)
+
+	// Hold the same process-wide permit across both reads. Each detached
+	// operation needs its own full store timeout. A slow metadata lookup
+	// must not shorten the batch guard on a subsequent external read.
+	read := func(projection []fields.FieldName) (*meta.Data, error) {
+		readCtx := context.WithoutCancel(ctx)
+		if d := repo.settings.Asset.FundingDetachedReadTimeout; d > 0 {
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(readCtx, d)
+			defer cancel()
+		}
+
+		return repo.UtxoStore.Get(readCtx, hash, projection...)
+	}
+
+	data, err := read(fundingMetadataFields)
+	if err != nil || data == nil || data.SizeInBytes == 0 || data.SizeInBytes > fields.MaxBoundedTxBytes {
+		return data, err
+	}
+
+	// The caller may have left during the first read. Do not start another.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return read(TxFundingRecordFields)
 }
 
 // GetTransaction retrieves transaction data by its hash.
@@ -1057,6 +1120,13 @@ func (repo *Repository) GetSubtreeHead(ctx context.Context, hash *chainhash.Hash
 	return subtree, numNodesInt, nil
 }
 
+type redactOutpointLogKey struct{}
+
+// WithOutpointLogRedaction suppresses repository diagnostics that name an outpoint.
+func WithOutpointLogRedaction(ctx context.Context) context.Context {
+	return context.WithValue(ctx, redactOutpointLogKey{}, true)
+}
+
 // GetUtxo retrieves detailed spend information for a specific UTXO.
 //
 // Parameters:
@@ -1075,7 +1145,9 @@ func (repo *Repository) GetUtxo(ctx context.Context, spend *utxo.Spend) (*utxo.S
 	// spend.UTXOHash may be nil — callers that locate the record by primary
 	// key (txid, vout) intentionally skip recomputing the hash. Log identifiers
 	// that are always present instead of dereferencing UTXOHash.
-	repo.logger.Debugf("[Repository] GetUtxo: %s:%d", spend.TxID, spend.Vout)
+	if ctx.Value(redactOutpointLogKey{}) == nil {
+		repo.logger.Debugf("[Repository] GetUtxo: %s:%d", spend.TxID, spend.Vout)
+	}
 
 	resp, err := repo.UtxoStore.GetSpend(ctx, spend)
 	if err != nil {

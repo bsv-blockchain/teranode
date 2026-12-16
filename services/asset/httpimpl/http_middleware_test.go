@@ -472,6 +472,13 @@ func TestPostAuthEnforcement(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, post(t, srv, bulkPath))
 	})
 
+	t.Run("flag on: free status requires dashboard credentials", func(t *testing.T) {
+		cfg := mkSettings(false, true)
+		cfg.Asset.UTXOStatusPriceSatoshis = 0
+		srv := newTestServer(t, cfg)
+		require.Equal(t, http.StatusUnauthorized, post(t, srv, "/api/v1/utxos/status"))
+	})
+
 	t.Run("flag on: peer catchup POST stays reachable", func(t *testing.T) {
 		srv := newTestServer(t, mkSettings(false, true))
 		require.NotEqual(t, http.StatusUnauthorized, post(t, srv, catchupPath),

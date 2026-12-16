@@ -101,7 +101,7 @@ func (h *HTTP) GetUTXOs(mode ReadMode) func(c echo.Context) error {
 
 		defer deferFn()
 
-		reqBytes, err := readUTXOsBody(c)
+		reqBytes, err := readUTXOsBody(c, h.settings.Asset.MaxBatchRecords)
 		if err != nil {
 			return err
 		}
@@ -190,14 +190,27 @@ func (h *HTTP) GetUTXOs(mode ReadMode) func(c echo.Context) error {
 // status), and validates that the body length is a non-negative multiple of
 // utxosRequestRecordSize. Returns the raw bytes or an echo.HTTPError ready to
 // be returned from the handler.
-func readUTXOsBody(c echo.Context) ([]byte, error) {
+//
+// maxRecords bounds the read to the largest valid body (maxRecords records, plus
+// one byte so an over-limit body is rejected here rather than silently truncated
+// to the cap). Without it the full body is read into memory, up to
+// asset_httpBodyLimit (100 MB by default), before the per-record count is
+// checked: a 36-byte-per-record batch whose real cap is a few tens of kilobytes
+// could force a 100 MB read first. maxRecords <= 0 means no such bound (only the
+// outer asset_httpBodyLimit applies).
+func readUTXOsBody(c echo.Context, maxRecords int) ([]byte, error) {
 	body := c.Request().Body
+	if maxRecords > 0 {
+		body = http.MaxBytesReader(c.Response().Writer, body, int64(maxRecords)*utxosRequestRecordSize+1)
+	}
+
 	defer func() { _ = body.Close() }()
 
 	reqBytes, err := io.ReadAll(body)
 	if err != nil {
-		if errors.Is(err, echo.ErrStatusRequestEntityTooLarge) {
-			return nil, echo.NewHTTPError(http.StatusRequestEntityTooLarge, errors.NewInvalidArgumentError("request body exceeds asset_httpBodyLimit").Error())
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) || errors.Is(err, echo.ErrStatusRequestEntityTooLarge) {
+			return nil, echo.NewHTTPError(http.StatusRequestEntityTooLarge, errors.NewInvalidArgumentError("request body exceeds the batch record limit").Error())
 		}
 
 		return nil, echo.NewHTTPError(http.StatusInternalServerError, errors.NewProcessingError("error reading request body", err).Error())

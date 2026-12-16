@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,66 @@ func TestExternalTxCache_ShapesDoNotAlias(t *testing.T) {
 		require.NotNil(t, outpoints.Outputs[0])
 		require.NotNil(t, outpoints.Outputs[2])
 	})
+}
+
+// A bounded funding read and an ordinary read can share a batch. Only the
+// latter should populate the external transaction cache.
+func TestBatchDecorateBoundedExternalTx(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		size     any
+		wantBody bool
+	}{
+		{"missing", nil, false},
+		{"zero", 0, false},
+		{"negative", -1, false},
+		{"malformed", "bad", false},
+		{"at limit", fields.MaxBoundedTxBytes, true},
+		{"over limit", fields.MaxBoundedTxBytes + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, tx, _ := newCachedExternalStore(t)
+			t.Cleanup(s.externalTxCache.Stop)
+			InitPrometheusMetrics()
+			s.namespace, s.setName = "test-ns", "test-set"
+			s.settings.Aerospike.UseDefaultPolicies = true
+			reads := &recordingReadStore{Store: s.externalStore}
+			s.externalStore = reads
+			bins := aerospike.BinMap{fields.External.String(): true, fields.SizeInBytes.String(): tx.Size()}
+			if tc.size != nil {
+				bins[fields.ExtendedSize.String()] = tc.size
+			}
+			s.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				require.Contains(t, binNamesOf(t, records[0]), fields.ExtendedSize.String())
+				require.NotContains(t, binNamesOf(t, records[1]), fields.ExtendedSize.String())
+				for _, rec := range records {
+					rec.BatchRec().Record = &aerospike.Record{Bins: bins}
+				}
+				return nil
+			}
+
+			hash := *tx.TxIDChainHash()
+			items := []*utxo.UnresolvedMetaData{{Hash: hash}, {Hash: hash, Fields: []fields.FieldName{fields.Tx}}}
+			require.NoError(t, s.BatchDecorate(t.Context(), items, fields.Tx, fields.BoundedTx, fields.SizeInBytes, fields.TxInpoints))
+			require.NoError(t, items[0].Err)
+			require.EqualValues(t, tx.Size(), items[0].Data.SizeInBytes)
+			require.Equal(t, !tc.wantBody, items[0].Data.BodyReadLimited)
+			if tc.wantBody {
+				require.NotNil(t, items[0].Data.Tx)
+				require.Equal(t, hash, *items[0].Data.Tx.TxIDChainHash())
+				require.Equal(t, 2, reads.reads(fileformat.FileTypeTx))
+			} else {
+				require.Nil(t, items[0].Data.Tx)
+				require.Equal(t, 1, reads.reads(fileformat.FileTypeTx))
+			}
+			require.NoError(t, items[1].Err)
+			require.False(t, items[1].Data.BodyReadLimited)
+			require.NotNil(t, items[1].Data.Tx)
+			cached, ok := s.externalTxCache.Get(hash)
+			require.True(t, ok)
+			require.Same(t, items[1].Data.Tx, cached)
+		})
+	}
 }
 
 // heightBins is a record's bins carrying only its mined height, which the outputs-only read takes

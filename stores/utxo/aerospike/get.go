@@ -379,7 +379,7 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 				if spend.UTXOHash != nil {
 					utxoHash := chainhash.Hash(b[:32])
 					if !utxoHash.IsEqual(spend.UTXOHash) {
-						return nil, errors.NewProcessingError("utxo hash mismatch", nil)
+						return nil, errors.NewUtxoHashMismatchError("utxo hash mismatch for %s:%d", spend.TxID, spend.Vout)
 					}
 				}
 
@@ -775,6 +775,17 @@ func (s *Store) addAbstractedBins(bins []fields.FieldName) []fields.FieldName {
 	return newBins
 }
 
+// BoundedTx is a projection marker. Request the size of the external body,
+// including the previous-output scripts omitted from SizeInBytes.
+func batchReadBinNames(expanded []fields.FieldName) []string {
+	names := fields.FieldNamesToStrings(expanded)
+	if i := slices.Index(expanded, fields.BoundedTx); i >= 0 {
+		names[i] = fields.ExtendedSize.String()
+	}
+
+	return withBodySkippedBin(names)
+}
+
 // buildBatchRecords constructs the per-item aerospike BatchRead records for a
 // BatchDecorate call: one aerospike.Key per item (digest of the tx hash) plus
 // the expanded field-name set to read. It also records the expanded field set
@@ -801,7 +812,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 	}
 
 	sharedExpanded := s.addAbstractedBins(sharedBins)
-	sharedNames := withBodySkippedBin(fields.FieldNamesToStrings(sharedExpanded))
+	sharedNames := batchReadBinNames(sharedExpanded)
 
 	for idx, item := range items {
 		key, err := aerospike.NewKey(s.namespace, s.setName, item.Hash[:])
@@ -815,7 +826,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 		if len(item.Fields) > 0 {
 			// Item-specific field set: expand and convert it on its own.
 			expanded = s.addAbstractedBins(item.Fields)
-			names = withBodySkippedBin(fields.FieldNamesToStrings(expanded))
+			names = batchReadBinNames(expanded)
 		}
 
 		item.Fields = expanded
@@ -921,9 +932,21 @@ NEXT_BATCH_RECORD:
 		// A missing inputs bin without the marker reads as before: an inpoints read fails, and
 		// fields.Tx answers a transaction with no inputs.
 		bodyless := bodyNotRetained(bins)
+		// An inline checkpoint record keeps only the outputs that have a
+		// UTXO slot. A bounded read needs those holes: GetSpend alone can
+		// report OK for a nil slot. Decode the already requested outputs
+		// below, leaving ordinary fields.Tx reads unchanged.
+		keptOnly := bodyless && !external && slices.Contains(items[idx].Fields, fields.BoundedTx)
 
+		skipBody := false
 		if ok && external {
-			if needsFullExternalTx {
+			if slices.Contains(items[idx].Fields, fields.BoundedTx) {
+				size, _ := bins[fields.ExtendedSize.String()].(int)
+				skipBody = size <= 0 || size > fields.MaxBoundedTxBytes
+				items[idx].Data.BodyReadLimited = skipBody
+			}
+
+			if needsFullExternalTx && !skipBody {
 				externalTxFetched++
 				if externalTx, err = s.readExternalForFields(ctx, items[idx].Hash, items[idx].Fields, bins); err != nil {
 					items[idx].Err = err
@@ -989,8 +1012,7 @@ NEXT_BATCH_RECORD:
 				}
 
 			case fields.Outputs:
-				// check that we are not also getting the tx, as this will be handled above
-				if slices.Contains(items[idx].Fields, fields.Tx) {
+				if slices.Contains(items[idx].Fields, fields.Tx) && !keptOnly {
 					continue
 				}
 
@@ -1055,6 +1077,11 @@ NEXT_BATCH_RECORD:
 					// also carries them. Nothing reads either off a prefetched
 					// parent, and requesting the extra bins would defeat the point
 					// of the narrow projection.
+					if keptOnly && len(tx.Outputs) == 0 {
+						items[idx].Data.BodyReadLimited = true
+						continue
+					}
+
 					items[idx].Data.Tx = tx
 				}
 
@@ -1079,6 +1106,11 @@ NEXT_BATCH_RECORD:
 				items[idx].Data.SizeInBytes = uint64(sizeInBytes) // nolint:gosec
 
 			case fields.TxInpoints:
+				// The fallback below opens the same blob independently.
+				if skipBody {
+					continue
+				}
+
 				if external {
 					if bins[fields.Inputs.String()] != nil {
 						items[idx].Data.TxInpoints, err = trimmedTxInpoints(bins)
@@ -1274,7 +1306,7 @@ NEXT_BATCH_RECORD:
 
 	// Log external transaction fetch statistics for memory usage debugging
 	if externalTxFetched > 0 || externalTxSkipped > 0 {
-		s.logger.Infof("[BatchDecorate] Processed %d items - External txs: %d fetched, %d skipped (fields didn't require fetch)", len(items), externalTxFetched, externalTxSkipped)
+		s.logger.Infof("[BatchDecorate] Processed %d items - External txs: %d fetched, %d skipped", len(items), externalTxFetched, externalTxSkipped)
 	}
 
 	return nil
@@ -2293,6 +2325,12 @@ func creationHeightFromBlockHeights(blockHeights []uint32, genesisActivationHeig
 func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
 	// requested is the expanded set: fields.Tx and fields.TxInpoints both add fields.Inputs.
 	if slices.Contains(requested, fields.Inputs) {
+		// A funding batch must not leave all its decoded transactions in the
+		// count-limited cache after the caller releases the body slots.
+		if slices.Contains(requested, fields.BoundedTx) {
+			return s.getExternalTransaction(ctx, hash)
+		}
+
 		return s.GetTxFromExternalStore(ctx, hash)
 	}
 

@@ -38,6 +38,7 @@ var AssetStat = gocore.NewStat("Asset")
 //
 // Thread-safe: Echo framework and repository handle concurrent requests safely.
 type HTTP struct {
+	closePaidUTXOStatus func()
 	logger              ulogger.Logger
 	settings            *settings.Settings
 	repository          repository.Interface
@@ -83,6 +84,7 @@ type HTTP struct {
 //	UTXO Related:
 //	- GET /api/v1/utxo/{hash}: Get UTXO information
 //	- GET /api/v1/utxos/{hash}/json: Get UTXOs by transaction
+//	- POST /api/v1/utxos/status: Bulk outpoint status with value, funding block and best block
 //	- GET /api/v1/balance: Get UTXO set balance
 //
 //	Search and Discovery:
@@ -214,7 +216,24 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 		logger.Warnf("[Asset] asset_corsAllowOrigins is empty: every browser origin is reflected and credentialed cross-origin responses are refused; list the operator origins that need cookie or Authorization access")
 	}
 
-	e.Use(middleware.CORSWithConfig(assetCORSConfig(corsAllowedOrigins)))
+	cors := middleware.CORSWithConfig(assetCORSConfig(corsAllowedOrigins))
+	if tSettings.Asset.UTXOStatusPriceSatoshis > 0 {
+		// Select exactly one CORS policy before Echo answers a preflight.
+		base := cors
+		paid := middleware.CORSWithConfig(paidStatusCORS(corsAllowedOrigins))
+		statusPath := tSettings.Asset.APIPrefix + "/utxos/status"
+		cors = func(next echo.HandlerFunc) echo.HandlerFunc {
+			ordinary, protected := base(next), paid(next)
+			return func(c echo.Context) error {
+				path := c.Request().URL.Path
+				if path == statusPath || path == "/.well-known/auth" {
+					return protected(c)
+				}
+				return ordinary(c)
+			}
+		}
+	}
+	e.Use(cors)
 
 	e.Use(middleware.GzipWithConfig(middleware.GzipConfig{
 		Skipper: shouldSkipGzipForLargeBinaryAssetResponse,
@@ -552,7 +571,7 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 			return nil, errors.NewConfigurationError("[Asset] asset_enforcePostAuth requires a non-empty asset_apiPrefix to scope the check to")
 		}
 
-		e.Use(postAuthMiddleware(apiPrefix, authHandler.PostAuthMiddleware))
+		e.Use(postAuthMiddleware(apiPrefix, tSettings.Asset.UTXOStatusPriceSatoshis > 0, authHandler.PostAuthMiddleware))
 	}
 
 	if h.settings.Dashboard.Enabled {
@@ -652,6 +671,9 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 		return c.NoContent(http.StatusOK)
 	})
 
+	if err := h.registerPaidUTXOStatus(apiGroup, heavyMW()); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -784,7 +806,11 @@ func (h *HTTP) Start(ctx context.Context, addr string) error {
 }
 
 func (h *HTTP) Stop(ctx context.Context) error {
-	return h.e.Shutdown(ctx)
+	err := h.e.Shutdown(ctx)
+	if h.closePaidUTXOStatus != nil {
+		h.closePaidUTXOStatus()
+	}
+	return err
 }
 
 func (h *HTTP) AddHTTPHandler(pattern string, handler http.Handler) error {
@@ -1001,12 +1027,13 @@ func assetCORSConfig(allowedOrigins []string) middleware.CORSConfig {
 const catchupTxsRoute = "/subtree/:hash/txs"
 
 // postAuthMiddleware applies the dashboard POST credential check to POST routes
-// under the API prefix, minus the peer-catchup route.
+// under the API prefix. Peer catchup and the paid status route carry
+// their own protocol credentials. Free status remains under dashboard auth.
 //
 // It is installed on the root Echo instance rather than on the API group:
 // echo.Group.Use copies the group's middleware into each route at registration
 // time, so a Use call placed after the POST routes protects nothing.
-func postAuthMiddleware(apiPrefix string, check echo.MiddlewareFunc) echo.MiddlewareFunc {
+func postAuthMiddleware(apiPrefix string, paidStatus bool, check echo.MiddlewareFunc) echo.MiddlewareFunc {
 	catchupPath := apiPrefix + catchupTxsRoute
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -1014,7 +1041,7 @@ func postAuthMiddleware(apiPrefix string, check echo.MiddlewareFunc) echo.Middle
 
 		return func(c echo.Context) error {
 			path := c.Path()
-			if c.Request().Method != http.MethodPost || !strings.HasPrefix(path, apiPrefix) || path == catchupPath {
+			if c.Request().Method != http.MethodPost || !strings.HasPrefix(path, apiPrefix) || path == catchupPath || (paidStatus && path == apiPrefix+statusRoute) {
 				return next(c)
 			}
 

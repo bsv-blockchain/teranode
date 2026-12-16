@@ -4,6 +4,7 @@ import (
 	"errors" //nolint:depguard // refactor needed to use the internal errors package
 	"fmt"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -46,6 +47,13 @@ func NewSettings(alternativeContext ...string) *Settings {
 		doubleSpendWindowMillis = 0 // milliseconds are never negative; treat as 0
 	}
 	doubleSpendWindow := time.Duration(doubleSpendWindowMillis) * time.Millisecond
+
+	utxoStatusPrice, hasUTXOStatusPrice, priceErr := gocore.Config(alternativeContext...).TryGetInt("asset_utxoStatusPriceSatoshis")
+	if priceErr != nil || (hasUTXOStatusPrice && utxoStatusPrice < 0) {
+		utxoStatusPrice = UTXOStatusPriceUnset - 1
+	} else if !hasUTXOStatusPrice {
+		utxoStatusPrice = UTXOStatusPriceUnset
+	}
 
 	blacklistMap := getMultiStringMap("subtreevalidation_blacklisted_baseurls", "|", []string{}, alternativeContext...)
 
@@ -255,6 +263,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			// Concurrency limits for repository methods (0 = unlimited, -1 = NumCPU(), anything else is the specific limit)
 			ConcurrencyGetTransaction:           getInt("asset_concurrency_get_transaction", 0, alternativeContext...),
 			ConcurrencyGetTransactionMeta:       getInt("asset_concurrency_get_transaction_meta", 0, alternativeContext...),
+			FundingDetachedReadTimeout:          getDuration("asset_funding_detached_read_timeout", 10*time.Minute, alternativeContext...),
 			ConcurrencyGetSubtreeData:           getInt("asset_concurrency_get_subtree_data", 2, alternativeContext...),
 			ConcurrencyGetSubtreeDataReader:     getInt("asset_concurrency_get_subtree_data_reader", 4, alternativeContext...),
 			ConcurrencySubtreeDataCreate:        getInt("asset_concurrency_subtree_data_create", 4, alternativeContext...),
@@ -275,9 +284,13 @@ func NewSettings(alternativeContext ...string) *Settings {
 			// except asset_maxBatchRecords, which defaults to 16384. Several keys are already wired
 			// (enforced for any non-default value) while others remain warn-only prep - see each key's
 			// own longdesc for its current status.
-			MaxBatchRecords:       getInt("asset_maxBatchRecords", 16384, alternativeContext...),
-			MaxBatchResponseBytes: getInt64("asset_maxBatchResponseBytes", 0, alternativeContext...),
-			MaxUTXOsPerTx:         getInt("asset_maxUTXOsPerTx", 0, alternativeContext...),
+			UTXOStatusPriceSatoshis: utxoStatusPrice,
+			UTXOStatusWalletURL:     getString("asset_utxoStatusWalletURL", "", alternativeContext...),
+			UTXOStatusWalletToken:   os.Getenv("TERANODE_UTXO_STATUS_WALLET_TOKEN"),
+			UTXOStatusReceiptsDSN:   os.Getenv("TERANODE_UTXO_STATUS_RECEIPTS_DSN"),
+			MaxBatchRecords:         getInt("asset_maxBatchRecords", 16384, alternativeContext...),
+			MaxBatchResponseBytes:   getInt64("asset_maxBatchResponseBytes", 0, alternativeContext...),
+			MaxUTXOsPerTx:           getInt("asset_maxUTXOsPerTx", 0, alternativeContext...),
 
 			// Numeric bounds, enforced by their handlers now (see asset_settings.go)
 			MaxBlockHeaders: getInt("asset_maxBlockHeaders", 0, alternativeContext...),

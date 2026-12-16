@@ -109,6 +109,17 @@ type submitTxParams struct {
 	Body struct{}
 }
 
+// swagger:strfmt binary
+type packedOutpoints string
+
+// swagger:parameters getUTXOStatuses
+type utxoStatusParams struct {
+	// Concatenated 36-byte outpoints, each a wire-order txid and little-endian vout.
+	// in: body
+	// required: true
+	Body packedOutpoints
+}
+
 // --- Swagger response types ---
 
 // Error response
@@ -116,6 +127,13 @@ type submitTxParams struct {
 type swaggerErrorResponse struct {
 	// in: body
 	Body errorResponse
+}
+
+// UTXO status lookup result
+// swagger:response utxoStatusResponse
+type swaggerUTXOStatusResponse struct {
+	// in: body
+	Body UTXOStatusResponse
 }
 
 // Block header in JSON format

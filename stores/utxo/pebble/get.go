@@ -57,7 +57,13 @@ func (s *Store) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Da
 }
 
 func (s *Store) payloadBlobs(r reader, hash *chainhash.Hash) ([]byte, []byte, error) {
-	payload, err := readValue(r, payloadKey(hash[:]))
+	return readPayloadBlobs(r, hash, false)
+}
+
+// The payload includes previous locking scripts outside the transaction's
+// wire size. Check the borrowed value before copying or decoding it.
+func readPayloadBlobs(r reader, hash *chainhash.Hash, bounded bool) ([]byte, []byte, error) {
+	value, closer, err := r.Get(payloadKey(hash[:]))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			// The master and the payload are written and deleted in the same batch,
@@ -70,6 +76,12 @@ func (s *Store) payloadBlobs(r reader, hash *chainhash.Hash) ([]byte, []byte, er
 		return nil, nil, errors.NewStorageError("pebble: failed to read payload for %s", hash, err)
 	}
 
+	defer func() { _ = closer.Close() }()
+	if bounded && len(value) > fields.MaxBoundedTxBytes {
+		return nil, nil, nil
+	}
+
+	payload := bytes.Clone(value)
 	inputsBlob, err := offsetBlobItem(payload, 0)
 	if err != nil {
 		return nil, nil, err
@@ -105,9 +117,16 @@ func (s *Store) recordToMeta(r reader, hash *chainhash.Hash, m *masterRecord, bi
 	needOutputs := containsField(bins, fields.Tx) || containsField(bins, fields.Outputs) || containsField(bins, fields.Utxos)
 
 	if needInputs || needOutputs {
-		inputsBlob, outputsBlob, err := s.payloadBlobs(r, hash)
+		bounded := containsField(bins, fields.BoundedTx) && containsField(bins, fields.Tx)
+		inputsBlob, outputsBlob, err := readPayloadBlobs(r, hash, bounded)
 		if err != nil {
 			return nil, err
+		}
+
+		if bounded && inputsBlob == nil {
+			data.BodyReadLimited = true
+			data.BlockIDs, data.BlockHeights, data.SubtreeIdxs = unpackBlockRefs(m.blockRefs)
+			return data, nil
 		}
 
 		if needInputs {
