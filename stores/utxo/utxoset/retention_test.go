@@ -255,6 +255,9 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 
 	_, err = first.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, widthsLockKey)
 	require.NoError(t, err)
+
+	var firstPID int32
+	require.NoError(t, first.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&firstPID))
 	_, err = first.Exec(ctx, widthsTableSQL)
 	require.NoError(t, err)
 	_, err = first.Exec(ctx, writeWidthsSQL, int32(2), int32(8), int32(8))
@@ -297,7 +300,9 @@ func TestConcurrentOpenersAgreeOnTheWidthRecord(t *testing.T) {
 		require.NoError(t, s.pool.QueryRow(ctx, `
 SELECT count(*) FROM pg_locks
  WHERE locktype = 'advisory' AND NOT granted
-   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&waiting))
+   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+   AND classid::bigint = ($1::bigint >> 32) AND objid::bigint = ($1::bigint & 4294967295) AND objsubid = 1
+   AND $2 = ANY (pg_blocking_pids(pid))`, widthsLockKey, firstPID).Scan(&waiting))
 
 		return waiting == 2
 	}, 10*time.Second, 20*time.Millisecond, "both openers wait on the first's lock")
