@@ -1,0 +1,18 @@
+Undoes bsv-blockchain/teranode#2495 at model/update-tx-mined.go:updateTxMinedStatus: a failed
+mined write is never marked as leaving only missing records unmarked (MinedWriteIncompleteKey).
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Timeout: 15m
+diff --git a/model/update-tx-mined.go b/model/update-tx-mined.go
+index 7c1ed7896a..f3e602d5a0 100644
+--- a/model/update-tx-mined.go
++++ b/model/update-tx-mined.go
+@@ -510,7 +510,7 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
+
+ 	if writeErr != nil {
+ 		if blockInvalidError == nil && !unsetMined && !unproven.Load() && covGaps == 0 && len(chainBlockIDsMap) > 0 && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
+-			writeErr.SetData(MinedWriteIncompleteKey, true)
++			_ = writeErr // mutant: never marked
+ 		}
+
+ 		return writeErr

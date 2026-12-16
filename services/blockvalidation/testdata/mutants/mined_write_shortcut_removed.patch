@@ -1,0 +1,18 @@
+Undoes bsv-blockchain/teranode#2495 at BlockValidation.go:setTxMinedStatus: a mined write that
+only left missing records unmarked no longer marks a block whose lane rows are already stored.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/BlockValidation.go b/services/blockvalidation/BlockValidation.go
+index a80a0af154..0871e615c9 100644
+--- a/services/blockvalidation/BlockValidation.go
++++ b/services/blockvalidation/BlockValidation.go
+@@ -2159,7 +2159,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
+ 		// the heal marker, since the write may have committed.
+ 		// At strict lane input the stored rows must be proven, and this shortcut never compares them
+ 		// with the block, so the block takes the failure path.
+-		if !u.settings.UtxoStore.LaneStrict() && hasErrorMarker(err, model.MinedWriteIncompleteKey) {
++		if false && !u.settings.UtxoStore.LaneStrict() && hasErrorMarker(err, model.MinedWriteIncompleteKey) { // mutant: the shortcut is gone
+ 			marked, shortcutErr := u.markMinedAfterIncompleteWrite(ctx, block, blockHeaderMeta, ids, queried.ids())
+
+ 			var (

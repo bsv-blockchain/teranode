@@ -1,0 +1,18 @@
+Undoes bsv-blockchain/teranode#2495 at stores/utxo/aerospike/set_mined.go:processBatchResultsForSetMined:
+an error whose only failures are missing records is not marked as such (MarkSetMinedOnlyMissing).
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Timeout: 15m
+diff --git a/stores/utxo/aerospike/set_mined.go b/stores/utxo/aerospike/set_mined.go
+index 21ec3c1a8b..2f8aa136d4 100644
+--- a/stores/utxo/aerospike/set_mined.go
++++ b/stores/utxo/aerospike/set_mined.go
+@@ -540,7 +540,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
+ 		batchErr := errors.NewError("aerospike batchRecord errors", errs)
+ 		if otherErrors == 0 && postErr == nil {
+ 			// SetMinedMulti joins a failed lock clear on top, which hides this mark.
+-			return blockIDs, work, utxo.MarkSetMinedOnlyMissing(batchErr)
++			return blockIDs, work, batchErr
+ 		}
+
+ 		return blockIDs, work, batchErr

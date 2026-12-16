@@ -1,0 +1,52 @@
+Undoes bsv-blockchain/teranode#2478 at quick_validate.go:spendGroupedFirst, the old path: every
+grouped spend of the batch goes in one SpendMulti call, detached from the cancel with no deadline.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/quick_validate.go b/services/blockvalidation/quick_validate.go
+index 75756ac140..96d1164fb8 100644
+--- a/services/blockvalidation/quick_validate.go
++++ b/services/blockvalidation/quick_validate.go
+@@ -3198,34 +3198,17 @@ var groupedSpendChunkSpends = 1 << 18
+ func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+ 	failed, grouped := strictGroupedSplit(ctx, logger, store, bound, items)
+
+-	for start := 0; start < len(grouped); {
+-		end, count := start, 0
+-		for end < len(grouped) && (end == start || count < groupedSpendChunkSpends) {
+-			count += len(grouped[end].tx.Inputs)
+-			end++
+-		}
+-
+-		txs := make([]*bt.Tx, end-start)
+-		for i, item := range grouped[start:end] {
+-			txs[i] = item.tx
+-		}
+-
+-		if ctx.Err() != nil {
+-			return append(failed, grouped[start:]...)
+-		}
+-
+-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+-		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
++	txs := make([]*bt.Tx, len(grouped))
++	for i, item := range grouped {
++		txs[i] = item.tx
++	}
+
+-		cancel()
++	results := multi.SpendMulti(context.WithoutCancel(ctx), txs, height, nil, opts...)
+
+-		for i, result := range results {
+-			if result.Err != nil {
+-				failed = append(failed, grouped[start+i])
+-			}
++	for i, result := range results {
++		if result.Err != nil {
++			failed = append(failed, grouped[i])
+ 		}
+-
+-		start = end
+ 	}
+
+ 	return failed
