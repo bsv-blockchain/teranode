@@ -288,8 +288,8 @@ type faultTx struct {
 	faults *driverFaults
 }
 
-// Commit fails the way a connection lost at commit fails: the transaction is rolled back and the
-// caller gets a bare error.
+// Commit fails a commit that the database rolled back, and hands the caller a bare error. A commit
+// whose outcome is unknown, lost after the database committed, is not modelled.
 func (tx *faultTx) Commit() error {
 	if err := tx.faults.hit(); err != nil {
 		_ = tx.Tx.Rollback()

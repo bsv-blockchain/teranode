@@ -2468,11 +2468,12 @@ func handleSpendPanic(recovered any, err *error, logger ulogger.Logger) {
 // The blockHeight parameter is used for coinbase maturity checking.
 // If blockHeight is 0, the current block height is used.
 func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
-	defer wrapDriverFault(&err)
-
 	defer func() {
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
+
+	// Runs before the panic handler, so a recovered panic stays an unknown error, not a store fault.
+	defer wrapDriverFault(&err)
 
 	if blockHeight == 0 {
 		return nil, errors.NewProcessingError("blockHeight must be greater than zero")
