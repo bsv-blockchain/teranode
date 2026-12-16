@@ -1267,85 +1267,99 @@ func TestSubtreeProcessor_Reorg(t *testing.T) {
 // The fix: call markNotOnLongestChain() on all assembly transactions before clearing state, mirroring
 // what reorgBlocks() does at lines 2665-2710.
 func TestResetMarksAssemblyTxsAsNotOnLongestChainBeforeClearing(t *testing.T) {
-	ctx := context.Background()
+	for _, atLanes := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "lanes"}[atLanes], func(t *testing.T) {
+			ctx := context.Background()
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///test")
-	require.NoError(t, err)
+			utxoStoreURL, err := url.Parse("sqlitememory:///test")
+			require.NoError(t, err)
 
-	settings := test.CreateBaseTestSettings(t)
-	utxoStore, err := sql.New(ctx, ulogger.TestLogger{}, settings, utxoStoreURL)
-	require.NoError(t, err)
-
-	blobStore := blob_memory.New()
-	newSubtreeChan := make(chan NewSubtreeRequest, 10)
-	go func() {
-		for req := range newSubtreeChan {
-			if req.ErrChan != nil {
-				req.ErrChan <- nil
+			settings := test.CreateBaseTestSettings(t)
+			if atLanes {
+				settings.UtxoStore.LaneMigration = "lanes"
 			}
-		}
-	}()
-	t.Cleanup(func() { close(newSubtreeChan) })
+			utxoStore, err := sql.New(ctx, ulogger.TestLogger{}, settings, utxoStoreURL)
+			require.NoError(t, err)
 
-	mockBlockchainClient := &blockchain.Mock{}
-	stp, err := NewSubtreeProcessor(ctx, ulogger.TestLogger{}, settings, blobStore, mockBlockchainClient, utxoStore, newSubtreeChan)
-	require.NoError(t, err)
-	stp.Start(ctx)
-	t.Cleanup(func() { stp.Stop(context.Background()) })
+			blobStore := blob_memory.New()
+			newSubtreeChan := make(chan NewSubtreeRequest, 10)
+			go func() {
+				for req := range newSubtreeChan {
+					if req.ErrChan != nil {
+						req.ErrChan <- nil
+					}
+				}
+			}()
+			t.Cleanup(func() { close(newSubtreeChan) })
 
-	// Insert coinbaseTx into the UTXO store so markNotOnLongestChain can update it.
-	const blockHeight = uint32(100)
-	require.NoError(t, utxoStore.SetBlockHeight(blockHeight))
-	_, err = utxoStore.Create(ctx, coinbaseTx, blockHeight)
-	require.NoError(t, err)
+			mockBlockchainClient := &blockchain.Mock{}
+			stp, err := NewSubtreeProcessor(ctx, ulogger.TestLogger{}, settings, blobStore, mockBlockchainClient, utxoStore, newSubtreeChan)
+			require.NoError(t, err)
+			stp.Start(ctx)
+			t.Cleanup(func() { stp.Stop(context.Background()) })
 
-	txHash := coinbaseTx.TxIDChainHash()
+			// Insert coinbaseTx into the UTXO store so markNotOnLongestChain can update it.
+			const blockHeight = uint32(100)
+			require.NoError(t, utxoStore.SetBlockHeight(blockHeight))
+			_, err = utxoStore.Create(ctx, coinbaseTx, blockHeight)
+			require.NoError(t, err)
 
-	// Mark it as ON longest chain (unmined_since = NULL).
-	// This simulates what BlockValidation does when a competing fork mines this tx —
-	// the tx is "mined" in the UTXO store but hasn't been removed from block assembly yet.
-	require.NoError(t, utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*txHash}, true))
+			txHash := coinbaseTx.TxIDChainHash()
 
-	// Verify precondition: UnminedSince == 0 means unmined_since is NULL (mined state).
-	metaBefore, err := utxoStore.Get(ctx, txHash, fields.UnminedSince)
-	require.NoError(t, err)
-	require.Equal(t, uint32(0), metaBefore.UnminedSince,
-		"precondition: tx must be marked as mined (unmined_since=NULL) before reset")
+			// Mark it as ON longest chain (unmined_since = NULL).
+			// This simulates what BlockValidation does when a competing fork mines this tx —
+			// the tx is "mined" in the UTXO store but hasn't been removed from block assembly yet.
+			require.NoError(t, utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*txHash}, true))
 
-	// Add the tx to block assembly so reset() sees it in its state.
-	stp.AddBatch([]subtree.Node{{
-		Hash:        *txHash,
-		Fee:         100,
-		SizeInBytes: 200,
-	}}, []*subtree.TxInpoints{{}})
+			// Verify precondition: UnminedSince == 0 means unmined_since is NULL (mined state).
+			metaBefore, err := utxoStore.Get(ctx, txHash, fields.UnminedSince)
+			require.NoError(t, err)
+			require.Equal(t, uint32(0), metaBefore.UnminedSince,
+				"precondition: tx must be marked as mined (unmined_since=NULL) before reset")
 
-	// Wait for the async queue to process the add.
-	time.Sleep(100 * time.Millisecond)
-	require.True(t, stp.GetCurrentTxMap().Exists(*txHash), "tx must be in block assembly before reset")
+			// Add the tx to block assembly so reset() sees it in its state.
+			stp.AddBatch([]subtree.Node{{
+				Hash:        *txHash,
+				Fee:         100,
+				SizeInBytes: 200,
+			}}, []*subtree.TxInpoints{{}})
 
-	// Call Reset with no moveBack/moveForward — we are testing the assembly-clearing step only.
-	targetHeader := &model.BlockHeader{
-		Version:        1,
-		HashPrevBlock:  &chainhash.Hash{},
-		HashMerkleRoot: &chainhash.Hash{},
-		Timestamp:      1234567890,
-		Bits:           model.NBit{},
-		Nonce:          9999,
+			// Wait for the async queue to process the add.
+			time.Sleep(100 * time.Millisecond)
+			require.True(t, stp.GetCurrentTxMap().Exists(*txHash), "tx must be in block assembly before reset")
+
+			// Call Reset with no moveBack/moveForward — we are testing the assembly-clearing step only.
+			targetHeader := &model.BlockHeader{
+				Version:        1,
+				HashPrevBlock:  &chainhash.Hash{},
+				HashMerkleRoot: &chainhash.Hash{},
+				Timestamp:      1234567890,
+				Bits:           model.NBit{},
+				Nonce:          9999,
+			}
+			response := stp.Reset(targetHeader, nil, nil, false, nil)
+			require.NoError(t, response.Err)
+
+			// After Reset, the tx must have unmined_since != 0 (i.e., NOT NULL).
+			// Only then will loadUnminedTransactions() find it via the unmined_since index
+			// and add it back to block assembly.
+			//
+			// WITHOUT THE FIX: unmined_since remains NULL → loadUnminedTransactions misses it → tx LOST.
+			// WITH THE FIX:    reset marks it NOT on longest chain → unmined_since is set → tx RECOVERED.
+			metaAfter, err := utxoStore.Get(ctx, txHash, fields.UnminedSince)
+			require.NoError(t, err)
+
+			if atLanes {
+				// At utxostore_laneMigration lanes the sweep is skipped: nothing reloads by unmined_since.
+				require.Zero(t, metaAfter.UnminedSince, "at lanes the reset does not sweep the assembly txs")
+				return
+			}
+
+			require.NotEqual(t, uint32(0), metaAfter.UnminedSince,
+				"after reset, an assembly tx that had unmined_since=NULL must be marked as NOT on longest chain "+
+					"so loadUnminedTransactions can recover it; without the fix this tx is silently lost from block assembly")
+		})
 	}
-	response := stp.Reset(targetHeader, nil, nil, false, nil)
-	require.NoError(t, response.Err)
-
-	// After Reset, the tx must have unmined_since != 0 (i.e., NOT NULL).
-	// Only then will loadUnminedTransactions() find it via the unmined_since index
-	// and add it back to block assembly.
-	//
-	// WITHOUT THE FIX: unmined_since remains NULL → loadUnminedTransactions misses it → tx LOST.
-	// WITH THE FIX:    reset marks it NOT on longest chain → unmined_since is set → tx RECOVERED.
-	metaAfter, err := utxoStore.Get(ctx, txHash, fields.UnminedSince)
-	require.NoError(t, err)
-	require.NotEqual(t, uint32(0), metaAfter.UnminedSince,
-		"after reset, an assembly tx that had unmined_since=NULL must be marked as NOT on longest chain "+
-			"so loadUnminedTransactions can recover it; without the fix this tx is silently lost from block assembly")
 }
 
 // sweepChunkStore records the hashes of every MarkTransactionsOnLongestChain(false)
@@ -1641,6 +1655,8 @@ func storeReorgSubtreeUnderForeignKey(t *testing.T, ctx context.Context, blobSto
 // deserialization + bulk-build path is never executed by a correctness test,
 // so a wrong bulkBuildSubtrees tx set would go unnoticed.
 func TestSubtreeProcessor_ReorgThroughRealSubtrees(t *testing.T) {
+	t.Parallel()
+
 	t.Run("reorg recovers moved-back transactions from real serialized subtree", func(t *testing.T) {
 		ctx := context.Background()
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -395,6 +397,32 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		v, _ := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.Equal(t, []uint64{moved}, slotLanes(t, v), "the stale read did not overwrite the slot")
+	})
+
+	t.Run("a record read again in a numbering scan keeps the bins numbering reads", func(t *testing.T) {
+		parent := laneParent(t, 12, 1)
+		create(parent, stub, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, SubtreeIdx: 2}))
+		spender := laneChild(t, parent, 0)
+		create(spender, utxo.WithLanePosition(lane.Pack(7, 33)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 34)}))
+		spend(spender, lane.None)
+
+		index, err := backfill.OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = index.Close() })
+
+		key := recordKey(t, store, parent, 0)
+		rec, err := client.Get(nil, key, teranode_aerospike.LaneScanBins(true)...)
+		require.NoError(t, err)
+		require.Contains(t, rec.Bins, fields.BlockHeights.String())
+
+		// After the read the record changes, so the fill reads it again.
+		_, aErr := client.Operate(nil, key, aerospike.TouchOp())
+		require.NoError(t, aErr)
+
+		bins, fErr := store.FillLaneNumberedRecordForTest(ctx, rec, index)
+		require.NoError(t, fErr)
+		require.Equal(t, []interface{}{100}, bins[fields.BlockHeights.String()])
+		require.Equal(t, []interface{}{2}, bins[fields.SubtreeIdxs.String()])
 	})
 
 	t.Run("a record that changes on every try is counted, left unfilled, and filled by a later run", func(t *testing.T) {

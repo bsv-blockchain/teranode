@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 )
 
 // BoundedBatchPolicy is boundedBatchPolicy, the batch policy of a netted write cut to its deadline.
@@ -311,6 +312,17 @@ func (s *Store) WrapBatchOperateForTest(wrap func(records []aerospike.BatchRecor
 
 // LaneAuditBins are the bins the conversion's scan reads of each record.
 var LaneAuditBins = laneAuditBins
+
+// LaneScanBins is laneScanBins.
+var LaneScanBins = laneScanBins
+
+// FillLaneNumberedRecordForTest runs the conversion's fill on one record, in a scan that numbers
+// into numbering, and returns the record's bins as the fill left them.
+func (s *Store) FillLaneNumberedRecordForTest(ctx context.Context, rec *aerospike.Record, numbering *backfill.SourceIndex) (aerospike.BinMap, error) {
+	f := &laneFill{s: s, opts: LaneFillOptions{LaneAuditOptions: LaneAuditOptions{Numbering: numbering}}, report: &LaneFillReport{Counts: map[LaneFillCount]int64{}}}
+
+	return f.record(ctx, rec)
+}
 
 // FillLaneRecordForTest runs the conversion's fill on one record as rec holds it, read with
 // LaneAuditBins, and returns what the fill counted.

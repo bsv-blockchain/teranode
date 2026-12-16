@@ -58,6 +58,32 @@ func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 	require.False(t, LaneMigration("").Stamps())
 }
 
+// The running cap must be below the retention at rows and lanes, where it acts; off and shadow refuse
+// nothing.
+func TestCheckLaneCap(t *testing.T) {
+	tests := []struct {
+		step      LaneMigration
+		cap, keep uint32
+		refused   bool
+	}{
+		{LaneMigrationRows, 144, 288, false},
+		{LaneMigrationLanes, 287, 288, false},
+		{LaneMigrationRows, 288, 288, true},
+		{LaneMigrationLanes, 300, 288, true},
+		{LaneMigrationShadow, 300, 288, false},
+		{LaneMigrationOff, 300, 288, false},
+	}
+
+	for _, tt := range tests {
+		s := NewSettings()
+		s.UtxoStore.LaneMigration = tt.step
+		s.UtxoStore.UnminedTxRetention = tt.cap
+		s.GlobalBlockHeightRetention = tt.keep
+
+		require.Equal(t, tt.refused, s.CheckLaneCap() != nil, "%s cap %d retention %d", tt.step, tt.cap, tt.keep)
+	}
+}
+
 // The netted list write is refused only at lanes, where nothing tells the creating sweep that a
 // tentative record belongs to a block.
 func TestCheckNettedListWrite(t *testing.T) {
@@ -78,21 +104,24 @@ func TestCheckNettedListWrite(t *testing.T) {
 }
 
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
-// node mid-conversion keeps counting what is missing instead of refusing it.
+// node mid-conversion keeps counting what is missing instead of refusing it. The running cap acts
+// under strict lane input except at lanes, where a block no longer clears the mark its lock reads.
 func TestLaneStrict(t *testing.T) {
 	tests := []struct {
 		name     string
 		step     LaneMigration
 		finished bool
 		want     bool
+		capActs  bool
 	}{
-		{"off", LaneMigrationOff, false, false},
-		{"off with the conversion finished", LaneMigrationOff, true, false},
-		{"shadow", LaneMigrationShadow, false, false},
-		{"shadow with the conversion finished", LaneMigrationShadow, true, true},
-		{"rows", LaneMigrationRows, false, true},
-		{"lanes", LaneMigrationLanes, false, true},
-		{"unknown value", LaneMigration("on"), true, false},
+		{"off", LaneMigrationOff, false, false, false},
+		{"off with the conversion finished", LaneMigrationOff, true, false, false},
+		{"shadow", LaneMigrationShadow, false, false, false},
+		{"shadow with the conversion finished", LaneMigrationShadow, true, true, true},
+		{"rows", LaneMigrationRows, false, true, true},
+		{"lanes", LaneMigrationLanes, false, true, false},
+		{"lanes with the conversion finished", LaneMigrationLanes, true, true, false},
+		{"unknown value", LaneMigration("on"), true, false, false},
 	}
 
 	for _, tt := range tests {
@@ -102,6 +131,7 @@ func TestLaneStrict(t *testing.T) {
 			s.UtxoStore.SetLaneConversionFinished(tt.finished)
 
 			require.Equal(t, tt.want, s.UtxoStore.LaneStrict())
+			require.Equal(t, tt.capActs, s.UtxoStore.RunningCapActs())
 		})
 	}
 }

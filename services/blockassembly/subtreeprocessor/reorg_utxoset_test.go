@@ -286,6 +286,8 @@ func txidBytes(tx *bt.Tx) []byte {
 // After the reorg each transaction must carry the correct marker and the correct containment
 // rows. After the stamp each one must carry F, or no block at all for backOnlyTx.
 func TestUtxosetReorgSettlesEachTransactionOnTheWinningBlock(t *testing.T) {
+	t.Parallel()
+
 	f := newUtxosetReorgFixture(t)
 
 	bothTx := f.unminedTx(t, 1001)
@@ -352,6 +354,8 @@ func TestUtxosetReorgSettlesEachTransactionOnTheWinningBlock(t *testing.T) {
 // refused create would record F instead, as TestUtxosetReorgToABlockWhoseCoinbaseIsAlreadyStored
 // shows. The two routes give the same result.
 func TestUtxosetReorgWithTheSameCoinbaseInBothBlocks(t *testing.T) {
+	t.Parallel()
+
 	f := newUtxosetReorgFixture(t)
 
 	tx := f.unminedTx(t, 1001)
@@ -395,6 +399,8 @@ func TestUtxosetReorgWithTheSameCoinbaseInBothBlocks(t *testing.T) {
 // the validator refuses coinbases, and block assembly, quick validation and legacy sync each
 // create a coinbase with its block.
 func TestUtxosetReorgToABlockWhoseCoinbaseIsAlreadyStored(t *testing.T) {
+	t.Parallel()
+
 	const otherBlockID = uint32(33)
 
 	f := newUtxosetReorgFixture(t)

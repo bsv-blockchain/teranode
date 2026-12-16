@@ -51,7 +51,8 @@ func (r *progressRecorder) seen() []chainhash.Hash {
 
 // newProgressTestProcessor builds a started processor on a sqlitememory UTXO
 // store, with a blockchain mock the caller configures.
-func newProgressTestProcessor(t *testing.T, blockchainClient *blockchain.Mock) (*SubtreeProcessor, *sql.Store) {
+// configure, if given, changes the settings before the processor starts, since its goroutine reads them.
+func newProgressTestProcessor(t *testing.T, blockchainClient *blockchain.Mock, configure ...func(*settings.Settings)) (*SubtreeProcessor, *sql.Store) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -71,7 +72,12 @@ func newProgressTestProcessor(t *testing.T, blockchainClient *blockchain.Mock) (
 		}
 	}()
 
-	stp, err := NewSubtreeProcessor(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), blob_memory.New(), blockchainClient, utxoStore, newSubtreeChan)
+	tSettings := test.CreateBaseTestSettings(t)
+	for _, c := range configure {
+		c(tSettings)
+	}
+
+	stp, err := NewSubtreeProcessor(ctx, ulogger.TestLogger{}, tSettings, blob_memory.New(), blockchainClient, utxoStore, newSubtreeChan)
 	require.NoError(t, err)
 
 	stp.Start(ctx)
@@ -193,6 +199,8 @@ func TestProgressHookBeatsThroughAFullReorg(t *testing.T) {
 // wait, up to 300s, whenever a block carries conflicting transactions; unbeaten
 // it would age the heartbeat by the whole wait on a routine new block.
 func TestProgressHookBeatsWhileWaitingForBlockValidation(t *testing.T) {
+	t.Parallel()
+
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("GetBlockIsMined", mock.Anything, mock.Anything).Return(false, nil).Twice()
 	blockchainClient.On("GetBlockIsMined", mock.Anything, mock.Anything).Return(true, nil).Once()
@@ -214,6 +222,8 @@ func TestProgressHookBeatsWhileWaitingForBlockValidation(t *testing.T) {
 // WaitForPendingBlocks reports progress. That wait has no ceiling; it runs
 // before a full reorg and from the reset path.
 func TestProgressHookBeatsWhileWaitingForPendingBlocks(t *testing.T) {
+	t.Parallel()
+
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{{Header: blockHeader}}, nil).Once()
 	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{}, nil).Once()
@@ -339,8 +349,9 @@ func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
 }
 
 func fastForwardResetAt(t *testing.T, step settings.LaneMigration) {
-	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
-	stp.settings.UtxoStore.LaneMigration = step
+	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock(), func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = step
+	})
 
 	counter := &countingHook{}
 	stp.SetProgressHook(counter.hook)
@@ -422,6 +433,8 @@ func TestProgressHookSkipsReorgBeatsOnceCancelled(t *testing.T) {
 // wait retries forever, so a call that keeps failing must leave the heartbeat
 // to go stale, or liveness reports 200 on a node that can make no progress.
 func TestWaitForPendingBlocksDoesNotBeatWhenTheCallFails(t *testing.T) {
+	t.Parallel()
+
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return(nil, errors.NewServiceError("block validation unreachable"))
 

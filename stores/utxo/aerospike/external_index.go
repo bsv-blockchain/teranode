@@ -760,6 +760,7 @@ type indexedParent struct {
 	heightsErr     error
 	lane           uint64
 	coinbase       bool
+	unmined        bool
 }
 
 // batchVouts returns every output index items ask of their parent.
@@ -952,7 +953,7 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 			source, err = s.rereadWhole(parent)
 		}
 
-		completeExternalItems(parent.items, parent.txid, source, err, parent.heights, parent.heightsErr, parent.lane, parent.coinbase)
+		completeExternalItems(parent.items, parent.txid, source, err, parent.heights, parent.heightsErr, parent.lane, parent.coinbase, parent.unmined)
 	}
 }
 
