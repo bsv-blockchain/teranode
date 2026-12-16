@@ -1021,6 +1021,55 @@ func TestLanesRetirementKilledBeforeTheCarryIsRerunSafely(t *testing.T) {
 	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
 }
 
+// TestLanesRetirementReadsEveryLeafInPages: the retirement read visits all eight leaves and pages
+// through each, so every waiting row below the bound is judged exactly once per pass.
+func TestLanesRetirementReadsEveryLeafInPages(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+
+	batch := laneRetireBatch
+	t.Cleanup(func() { laneRetireBatch = batch })
+
+	laneRetireBatch = 1
+
+	want := map[string]int{}
+	perLeaf := [NumLeaves]int{}
+
+	for sats := uint64(1_000); ; sats++ {
+		full := true
+		for _, n := range perLeaf {
+			full = full && n >= 2
+		}
+
+		if full {
+			break
+		}
+
+		tx := mkTx(t, 1, sats)
+		txid := hashBytes(tx)
+
+		if perLeaf[LeafFor(txid)] >= 2 {
+			continue
+		}
+
+		_, err := s.Create(ctx, tx, 1_000)
+		require.NoError(t, err)
+
+		perLeaf[LeafFor(txid)]++
+		want[string(txid)] = 0
+	}
+
+	require.NoError(t, s.readLaneIdents(ctx, 1_728, func(rows []laneIdentRow) error {
+		require.Len(t, rows, 1)
+		want[string(rows[0].txid)]++
+
+		return nil
+	}))
+
+	for txid, n := range want {
+		require.Equal(t, 1, n, "txid %x", txid)
+	}
+}
+
 // TestLanesRetirementDeleteFailureCarriesTheRows: a retirement delete that fails keeps its rows and
 // carries their bodies, so the pass goes on and the next one judges them again.
 func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
