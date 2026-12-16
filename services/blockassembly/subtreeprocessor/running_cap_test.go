@@ -1493,6 +1493,7 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	arrived := createCapRecord(t, f.store.Store, 0x68, capFreshPosition+6)
 	conflictedChild := createCapRecord(t, f.store.Store, 0x69, capFreshPosition+7)
 	unreadable := createCapRecord(t, f.store.Store, 0x6a, capFreshPosition+14)
+	unreadableGrandchild := createCapRecord(t, f.store.Store, 0x6b, capFreshPosition+15)
 
 	// each spends stuck and child, so goes after child
 	diamonds := make([]chainhash.Hash, 6)
@@ -1510,6 +1511,7 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 		capTx{minedElsewhere, stuck, capFreshPosition + 5},
 		capTx{conflictedChild, conflicted, capFreshPosition + 7},
 		capTx{unreadable, stuck, capFreshPosition + 14},
+		capTx{unreadableGrandchild, child, capFreshPosition + 15},
 	)
 
 	for i, diamond := range diamonds {
@@ -1523,7 +1525,7 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	}, true))
 
 	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
-	f.requireInPool(t, false, stuck, child, grandchild, blocked, conflicted, minedElsewhere, conflictedChild, unreadable)
+	f.requireInPool(t, false, stuck, child, grandchild, blocked, conflicted, minedElsewhere, conflictedChild, unreadable, unreadableGrandchild)
 	f.requireInPool(t, false, diamonds...)
 	require.Empty(t, f.filter(capTx{oldArrival, stuck, capOverPosition}), "an arrival over the cap is kept out")
 
@@ -1538,13 +1540,16 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	arrival.txInpoints = arrival.txInpoints[:1]
 	arrival.txInpoints[0].ParentTxHashes[0] = capTxHash("reused")
 
-	require.Equal(t, int64(16), f.stp.capDroppedCount.Load())
+	require.Equal(t, int64(17), f.stp.capDroppedCount.Load())
 
 	f.store.setMined(minedElsewhere)
 
 	f.store.mu.Lock()
 	f.store.conflicting = map[chainhash.Hash]bool{conflicted: true}
-	f.store.recordErr = map[chainhash.Hash]error{unreadable: errors.NewStorageError("record unreadable")}
+	f.store.recordErr = map[chainhash.Hash]error{
+		unreadable:           errors.NewStorageError("record unreadable"),
+		unreadableGrandchild: errors.NewStorageError("record unreadable"),
+	}
 	f.store.mu.Unlock()
 
 	f.store.mu.Lock()
@@ -1578,17 +1583,19 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 
 	require.Equal(t, int64(f.stp.txCount.Load()), int64(len(f.poolIndexes())), "re-admitted transactions are counted") //nolint:gosec
 
-	// one unreadable record stays out alone, and the next block tries it again
-	f.requireInPool(t, false, unreadable)
-	require.Equal(t, int64(6), f.stp.capDroppedCount.Load())
+	// an unreadable record stays out alone, and the next block tries it again, also one whose parent
+	// rejoined the pool in the same pass
+	f.requireInPool(t, false, unreadable, unreadableGrandchild)
+	require.Equal(t, int64(7), f.stp.capDroppedCount.Load())
 
 	f.store.mu.Lock()
 	f.store.recordErr = nil
 	f.store.mu.Unlock()
 
 	f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
-	f.requireInPool(t, true, unreadable)
+	f.requireInPool(t, true, unreadable, unreadableGrandchild)
 	require.False(t, f.store.isLocked(unreadable))
+	require.False(t, f.store.isLocked(unreadableGrandchild))
 	require.Equal(t, int64(5), f.stp.capDroppedCount.Load())
 }
 

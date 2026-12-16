@@ -1322,7 +1322,9 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 	}
 
 	ok, retry, err := stp.capReadmittable(ctx, view.tip, order, drops, from)
-	if err != nil || retry != nil {
+
+	retried := err != nil || retry != nil
+	if retried {
 		prometheusRunningCapReadmitReadFailures.Inc()
 
 		if err == nil {
@@ -1381,6 +1383,12 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 
 	stp.droppedMu.Lock()
 	for _, hash := range readmitted {
+		// after a partial pass, a drop left to retry may descend from one that rejoins now, which the
+		// next walk from the same hashes no longer passes through
+		if retried {
+			stp.noteCapReadmitLocked(hash, false)
+		}
+
 		if d, kept := stp.capDropped[hash]; kept {
 			delete(stp.capDropped, hash)
 			stp.addCapDroppedLocked(-1)
@@ -1756,6 +1764,18 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgo
 
 	for hash, d := range stp.capDropped {
 		if !mined.Exists(hash) {
+			// Every parent this block mines of a hash still dropped is noted, dropped or not: one the
+			// cap held a child for before dropping it, one that left the dropped set, or a child's
+			// other parent, which the store may not report mined yet. Nothing else notes a parent
+			// that was never dropped.
+			if d.inpoints != nil {
+				for _, parent := range d.inpoints.ParentTxHashes {
+					if mined.Exists(parent) {
+						changed().noteLocked(stp, parent)
+					}
+				}
+			}
+
 			continue
 		}
 
@@ -1771,21 +1791,6 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgo
 
 		if !d.locked {
 			stp.capPendingLock--
-		}
-	}
-
-	// Every parent this block mines of a hash still dropped is noted, dropped or not: one the cap held
-	// a child for before dropping it, one that left the dropped set, or a child's other parent, which
-	// the store may not report mined yet. Nothing else notes a parent that was never dropped.
-	for _, d := range stp.capDropped {
-		if d.inpoints == nil {
-			continue
-		}
-
-		for _, parent := range d.inpoints.ParentTxHashes {
-			if mined.Exists(parent) {
-				changed().noteLocked(stp, parent)
-			}
 		}
 	}
 
