@@ -116,7 +116,11 @@ func (s *Store) SetConflictLocks(ctx context.Context, id chainhash.Hash, parents
 				var alreadyUnlocked bool
 
 				if e := txn.QueryRowContext(ctx, `SELECT NOT locked FROM transactions WHERE hash = $1`, h[:]).Scan(&alreadyUnlocked); e != nil {
-					return e
+					if errors.Is(e, sql.ErrNoRows) {
+						return errors.NewProcessingError("conflict operation %s cannot unlock parent %s: no transaction row", id.String(), h.String(), e)
+					}
+
+					return errors.NewStorageError("reading the lock of parent %s", h.String(), e)
 				}
 				if alreadyUnlocked {
 					continue

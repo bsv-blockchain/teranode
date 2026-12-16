@@ -70,6 +70,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -5016,6 +5017,42 @@ func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
 					require.Empty(t, leaks, "a driver fault must reach the caller as a storage error")
 				})
 			}
+		})
+	}
+}
+
+// TestWrapDriverFault pins which errors the exported methods' exit wrap turns into a storage error:
+// only uncoded or generic ones. A context error must stay one, so a cancelled caller is not retried.
+func TestWrapDriverFault(t *testing.T) {
+	notFound := errors.NewTxNotFoundError("no such transaction")
+	processing := errors.NewProcessingError("refused")
+	storage := errors.NewStorageError("already a storage error")
+
+	for _, tc := range []struct {
+		name    string
+		in      error
+		wrapped bool
+	}{
+		{name: "nil", in: nil},
+		{name: "context canceled", in: context.Canceled},
+		{name: "context deadline", in: context.DeadlineExceeded},
+		{name: "storage error", in: storage},
+		{name: "specific code", in: notFound},
+		{name: "processing error", in: processing},
+		{name: "bare driver error", in: sql.ErrConnDone, wrapped: true},
+		{name: "open circuit breaker", in: usql.ErrCircuitOpen, wrapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.in
+			wrapDriverFault(&got)
+
+			if !tc.wrapped {
+				require.Equal(t, tc.in, got)
+				return
+			}
+
+			require.True(t, errors.Is(got, errors.ErrStorageError), "got %v", got)
+			require.Contains(t, got.Error(), tc.in.Error())
 		})
 	}
 }
