@@ -25,6 +25,7 @@ import (
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -820,4 +821,29 @@ type panickingSetDAHStore struct {
 
 func (panickingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType, uint32, ...options.FileOption) error {
 	panic("store bug")
+}
+
+// TestNoDeleteBeforeLastReader pins, for each path that sets a subtree file's delete-at height,
+// that a pruner pass removes no file a waiting block still needs and leaves no file on disk without
+// a deletion row, so the pruner neither strands a block nor leaks a file it will never remove.
+func TestNoDeleteBeforeLastReader(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		setup deleteSafetyRow
+	}{
+		{"tip 20 blocks below a queued block", queueAboveLaggingTip(false)},
+		{"a queued block's meta written again at its arrival height", queueAboveLaggingTip(true)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := deletesafety.New(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t))
+
+			pruneAt, after := tt.setup(t, h)
+			h.Prune(pruneAt)
+			h.RequireSafe(t)
+
+			if after != nil {
+				after()
+			}
+		})
+	}
 }

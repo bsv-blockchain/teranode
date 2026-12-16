@@ -2,7 +2,9 @@ package blockvalidation
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math/big"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -15,11 +17,14 @@ import (
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/work"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -29,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
@@ -301,5 +307,117 @@ func newTwoSubtrees(t *testing.T) twoSubtrees {
 		firstHash: first.RootHash(), secondHash: second.RootHash(),
 		firstNodes: firstNodes, secondNodes: secondNodes,
 		firstData: firstDataBytes, secondData: secondDataBytes,
+	}
+}
+
+// deleteSafetyRetention is the subtree retention the delete-safety rows run with, and
+// deleteSafetyWindow the pruner's safety window, as on a lagging mainnet node.
+const (
+	deleteSafetyRetention = uint32(10)
+	deleteSafetyWindow    = uint32(10)
+)
+
+// deleteSafetySubtreeFileTypes are the subtree files written with a delete-at height that a
+// block's validation and its mined marking can read.
+var deleteSafetySubtreeFileTypes = []fileformat.FileType{
+	fileformat.FileTypeSubtree,
+	fileformat.FileTypeSubtreeMeta,
+	fileformat.FileTypeSubtreeToCheck,
+	fileformat.FileTypeSubtreeData,
+	fileformat.FileTypeSubtreeLaneBitmaps,
+	fileformat.FileTypeSubtreeConflicting,
+}
+
+// deleteSafetyRow is one path that sets a subtree file's delete-at height. setup runs it on the
+// harness's store and returns the height the pruner then reaches, and what to run after the
+// check, or nil.
+type deleteSafetyRow func(t *testing.T, h *deletesafety.Harness) (pruneAt uint32, after func())
+
+// queueAboveLaggingTip queues a block 20 blocks above the node's tip, whose subtree files were
+// stored when they arrived with the tip's delete-at height, and prunes at the tip just below the
+// block. With rewrite, the meta and conflicting files are written again at the arrival height after
+// the block was queued, as another service's write of an existing file does.
+func queueAboveLaggingTip(rewrite bool) deleteSafetyRow {
+	return func(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+		const (
+			tip   = uint32(396)
+			ahead = 20
+		)
+
+		ctx := t.Context()
+		arrivalDAH := tip + deleteSafetyRetention
+
+		s, blockchainStore, block := newProcessBlockFoundHarness(ctx, t)
+		s.settings.GlobalBlockHeightRetention = deleteSafetyRetention
+		s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
+		s.subtreeStore = h.Store
+
+		start := uint32(time.Now().Add(-48 * time.Hour).Unix()) //nolint:gosec // a 2026 timestamp fits
+		tipHeader := &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Timestamp: start, Bits: block.Header.Bits}
+		blockWork := work.CalcBlockWork(binary.LittleEndian.Uint32(block.Header.Bits.CloneBytes()))
+
+		s.blockchainClient = headerTrunkClient{
+			ClientI: s.blockchainClient,
+			headers: map[chainhash.Hash]*model.BlockHeader{*tipHeader.Hash(): tipHeader},
+			metas: map[chainhash.Hash]*model.BlockHeaderMeta{
+				*tipHeader.Hash(): {Height: tip, ChainWork: new(big.Int).Mul(blockWork, big.NewInt(1000)).FillBytes(make([]byte, chainhash.HashSize))},
+			},
+			best: *tipHeader.Hash(),
+		}
+		blockchainStore.BlockExists[*tipHeader.Hash()] = true
+
+		// The blocks ahead hold only their coinbase and are queued, so checked, first.
+		parent := tipHeader
+
+		for range ahead {
+			parent = mineQueuedHeader(parent, parent.Bits, parent.Timestamp+600)
+
+			aheadBlock, err := model.NewBlock(parent, block.CoinbaseTx, nil, 1, block.SizeInBytes, 0, 0)
+			require.NoError(t, err)
+
+			s.queueFetchedBlock(ctx, processBlockFound{hash: parent.Hash(), baseURL: waitTestPeer}, aheadBlock)
+		}
+
+		subtree, err := subtreepkg.NewTreeByLeafCount(2)
+		require.NoError(t, err)
+		require.NoError(t, subtree.AddCoinbaseNode())
+		require.NoError(t, subtree.AddNode(chainhash.HashH([]byte("queued block transaction")), 1, 100))
+
+		subtreeHash := *subtree.RootHash()
+		boundRoot, err := subtree.RootHashWithReplaceRootNode(block.CoinbaseTx.TxIDChainHash(), 0, uint64(block.CoinbaseTx.Size())) //nolint:gosec // a small coinbase
+		require.NoError(t, err)
+		subtreeBytes, err := subtree.Serialize()
+		require.NoError(t, err)
+
+		header := &model.BlockHeader{Version: 1, HashPrevBlock: parent.Hash(), HashMerkleRoot: boundRoot, Timestamp: parent.Timestamp + 600, Bits: parent.Bits}
+		for met, _, _ := header.HasMetTargetDifficulty(); !met; met, _, _ = header.HasMetTargetDifficulty() {
+			header.Nonce++
+		}
+
+		queued, err := model.NewBlock(header, block.CoinbaseTx, []*chainhash.Hash{&subtreeHash}, block.TransactionCount, block.SizeInBytes, tip+ahead+1, 0)
+		require.NoError(t, err)
+
+		for _, fileType := range deleteSafetySubtreeFileTypes {
+			contents := []byte("subtree file")
+			if fileType == fileformat.FileTypeSubtree {
+				contents = subtreeBytes
+			}
+
+			require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileType, contents, options.WithDeleteAt(arrivalDAH)))
+		}
+
+		s.queueFetchedBlock(ctx, processBlockFound{hash: queued.Hash(), baseURL: waitTestPeer}, queued)
+		require.True(t, s.blockPriorityQueue.Contains(*queued.Hash()), "setup: the block must be queued")
+
+		if rewrite {
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeConflicting} {
+				err := h.Store.Set(ctx, subtreeHash[:], fileType, []byte("written again"), options.WithDeleteAt(arrivalDAH))
+				require.ErrorIs(t, err, errors.ErrBlobAlreadyExists)
+			}
+		}
+
+		h.Need(subtreeHash[:], deleteSafetySubtreeFileTypes...)
+
+		return queued.Height - 1 - deleteSafetyWindow, nil
 	}
 }
