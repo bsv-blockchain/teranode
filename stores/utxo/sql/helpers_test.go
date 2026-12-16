@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -34,11 +35,16 @@ func (driverFaultError) Error() string { return "injected driver fault" }
 type driverFaults struct {
 	connector   driver.Connector
 	connectOnly bool
+	// original is the store's own pool and pool the injector's; withPlainPool switches between them.
+	original, pool *usql.DB
 
 	mu       sync.Mutex
 	calls    int
 	failAt   int
 	failWith error // the error the failing call returns; nil means driverFaultError
+	// corrupt counts and spoils row fetches only: the failAt-th fetch succeeds but hands back values
+	// no Scan accepts, the way a column holding bad data would.
+	corrupt bool
 }
 
 // arm makes the n-th driver call from now fail, and resets the count; arm(0) disarms.
@@ -62,7 +68,7 @@ func (d *driverFaults) hit() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.failAt == 0 {
+	if d.failAt == 0 || d.corrupt {
 		return nil
 	}
 
@@ -304,7 +310,43 @@ func (r *faultRows) Next(dest []driver.Value) error {
 		return err
 	}
 
-	return r.Rows.Next(dest)
+	if err := r.Rows.Next(dest); err != nil {
+		return err
+	}
+
+	if r.faults.spoilThisFetch() {
+		for i := range dest {
+			dest[i] = unscannable{}
+		}
+	}
+
+	return nil
+}
+
+// withPlainPool runs fn on the store's own pool, so a fixture write that needs a raw pgx connection
+// works on a backend that wraps every call.
+func (d *driverFaults) withPlainPool(store *Store, fn func()) {
+	store.db = d.original
+	defer func() { store.db = d.pool }()
+
+	fn()
+}
+
+// unscannable is a driver value database/sql refuses to convert into any destination type.
+type unscannable struct{}
+
+// spoilThisFetch counts a row fetch in corrupt mode and reports whether it is the one to spoil.
+func (d *driverFaults) spoilThisFetch() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !d.corrupt || d.failAt == 0 {
+		return false
+	}
+
+	d.calls++
+
+	return d.calls == d.failAt
 }
 
 // faultBackend is one database engine the store runs on, opened so a test can fail any one of the
@@ -312,6 +354,8 @@ func (r *faultRows) Next(dest []driver.Value) error {
 type faultBackend struct {
 	name string
 	open func(t *testing.T) (*Store, *driverFaults, context.Context)
+	// only names the rows this backend runs; nil means every row.
+	only []string
 }
 
 // faultBackends are SQLite on a file and PostgreSQL on the shared test server. Each opens the
@@ -355,7 +399,27 @@ func faultBackends() []faultBackend {
 
 			return store, swapInFaultPool(t, store, &driverFaults{connector: stdlib.GetConnector(*cfg), connectOnly: true}), ctx
 		}},
+		// Every call wrapped, for a method that never takes a raw pgx connection: the batched spend's
+		// bulk reads, which run only on PostgreSQL.
+		{name: "postgres-batched", only: []string{"Spend"}, open: func(t *testing.T) (*Store, *driverFaults, context.Context) {
+			ctx := context.Background()
+			dbURL := startPostgresContainer(t, ctx)
+			store := newPostgresTestStore(t, ctx, dbURL)
+			store.settings.UtxoStore.BatchSQLOperations = true
+
+			cfg, err := pgx.ParseConfig(dbURL.String())
+			require.NoError(t, err)
+
+			cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
+
+			return store, swapInFaultPool(t, store, &driverFaults{connector: stdlib.GetConnector(*cfg)}), ctx
+		}},
 	}
+}
+
+// runs reports whether the backend runs the named row.
+func (b faultBackend) runs(row string) bool {
+	return b.only == nil || slices.Contains(b.only, row)
 }
 
 // swapInFaultPool points store at a pool whose connections come from the disarmed injector
@@ -377,6 +441,7 @@ func swapInFaultPool(t *testing.T, store *Store, faults *driverFaults) *driverFa
 
 	original := store.db
 	store.db = pool
+	faults.original, faults.pool = original, pool
 
 	t.Cleanup(func() {
 		store.db = original

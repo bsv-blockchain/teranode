@@ -4672,6 +4672,8 @@ type driverFaultRow struct {
 	// bestEffortCall is the number of a call whose failure the method logs and carries on past by
 	// design; zero means none.
 	bestEffortCall int
+	// skipsBadRows is set on a method that logs a row it cannot scan and reads on, by design.
+	skipsBadRows bool
 }
 
 func drainUnmined(ctx context.Context, it utxo.UnminedTxIterator, err error) error {
@@ -4888,7 +4890,7 @@ func driverFaultRows() []driverFaultRow {
 			it, err := s.GetConflictingTxIterator()
 			return drainUnmined(ctx, it, err)
 		}},
-		{name: "QueryOldUnminedTransactions", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+		{name: "QueryOldUnminedTransactions", shared: true, skipsBadRows: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
 			_, err := s.QueryOldUnminedTransactions(ctx, 10)
 			return err
 		}},
@@ -4994,10 +4996,12 @@ func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *drive
 		require.Less(t, n, 400, "the method must finish within 400 driver calls")
 
 		if f == nil || !row.shared {
-			f = newSweepFixture(t, ctx, store)
-			if row.prepare != nil {
-				row.prepare(t, ctx, store, f)
-			}
+			faults.withPlainPool(store, func() {
+				f = newSweepFixture(t, ctx, store)
+				if row.prepare != nil {
+					row.prepare(t, ctx, store, f)
+				}
+			})
 		}
 
 		faults.arm(n)
@@ -5014,28 +5018,34 @@ func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *drive
 	}
 }
 
-// Fails each driver call of every exported method, with a driver fault and with a cancellation. Each
-// must reach the caller as a storage or context error: a swallowed or bare fault becomes a verdict
-// on a good block.
+// Fails each driver call of every exported method with a driver fault, a cancellation and a row no
+// Scan accepts. Each must reach the caller as a storage or context error: a swallowed or bare fault
+// becomes a verdict on a good block.
 func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
 	for _, backend := range faultBackends() {
 		for _, kind := range []struct {
-			name string
-			err  error
-		}{{name: "fault"}, {name: "cancelled", err: context.Canceled}} {
+			name    string
+			err     error
+			corrupt bool
+		}{{name: "fault"}, {name: "cancelled", err: context.Canceled}, {name: "corrupt", corrupt: true}} {
 			t.Run(backend.name+"/"+kind.name, func(t *testing.T) {
 				for _, row := range driverFaultRows() {
+					if !backend.runs(row.name) {
+						continue
+					}
+
 					t.Run(row.name, func(t *testing.T) {
 						store, faults, ctx := backend.open(t)
 						t.Cleanup(ResetPrunerServiceForTests)
 
 						faults.failWith = kind.err
+						faults.corrupt = kind.corrupt
 
 						var leaks []string
 
 						failEachCall(t, ctx, store, faults, row, func(n int, reached bool, err error) {
 							switch {
-							case !reached, n == row.bestEffortCall:
+							case !reached, n == row.bestEffortCall, kind.corrupt && row.skipsBadRows:
 							case err == nil:
 								leaks = append(leaks, fmt.Sprintf("call %d: swallowed", n))
 							case !errors.IsTransientLocalError(err) && !errors.IsContextError(err):
