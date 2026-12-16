@@ -280,6 +280,8 @@ func errText(text string) func(*stepRestoreFixture) string {
 // back its own input, so the sweep sees the last completed step's output, which
 // still holds m1 and, once A has moved back, a1.
 func TestFailedForkReorg_ResetSweepsThePreReorgUnminedTxsAtEveryFailurePoint(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name string
 		// run fails the reorg and returns its error
@@ -390,6 +392,8 @@ func TestFailedForkReorg_ResetSweepsThePreReorgUnminedTxsAtEveryFailurePoint(t *
 // or a candidate on the restored losing tip A would mine the moved-back a1,
 // which A already holds, a second time.
 func TestFailedForkReorg_ARequestParkedAcrossTheFailureGetsNoMiningData(t *testing.T) {
+	t.Parallel()
+
 	f := newStepRestoreFixture(t, stepRestoreOptions{})
 
 	parked := make(chan *PrecomputedMiningData, 1)
@@ -426,6 +430,8 @@ func TestFailedForkReorg_ARequestParkedAcrossTheFailureGetsNoMiningData(t *testi
 // commit, and the pre-reorg subtrees once the move-back is done, instead of
 // holding both to the end of the reorg.
 func TestForkReorg_ReleasesThePreReorgMapAndSubtreesBeforeItEnds(t *testing.T) {
+	t.Parallel()
+
 	// 4 leaves per subtree and 6 fillers give block assembly two complete
 	// chained subtrees before the reorg, which the mining snapshot holds.
 	f := newStepRestoreFixture(t, stepRestoreOptions{
@@ -508,6 +514,8 @@ func TestForkReorg_ReleasesThePreReorgMapAndSubtreesBeforeItEnds(t *testing.T) {
 // A failed second forward step puts back the first step's output map, which the
 // first step's commit left open, and not the closed pre-reorg map.
 func TestForkReorg_AFailedLaterStepPutsBackThePreviousStepsMap(t *testing.T) {
+	t.Parallel()
+
 	f := newStepRestoreFixture(t, stepRestoreOptions{})
 
 	preReorgMap, ok := f.stp.GetCurrentTxMap().(*DiskTxMap)

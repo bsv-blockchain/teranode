@@ -476,6 +476,8 @@ func TestStoredPrefixAudit_AResetsReloadSendsTheSubtreesItChains(t *testing.T) {
 // reorgBlocks refuses a reorg with no block to move forward, so every move-back build is followed by
 // the send of the whole chain before the marks.
 func TestStoredPrefixAudit_AReorgSendsEverySubtreeItChains(t *testing.T) {
+	t.Parallel()
+
 	set := NewStoredSet()
 	rec := &requestRecorder{set: set, keep: func(root chainhash.Hash) bool { return root[0]%2 == 0 }}
 

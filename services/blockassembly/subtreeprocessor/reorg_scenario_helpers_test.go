@@ -1080,6 +1080,9 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = sc.cfg.subtreeSize
 	tSettings.BlockAssembly.UseDynamicSubtreeSize = false
+	// Longer than any run, so a mined set kept during the scenario does not expire before the
+	// outcome is captured when the CPU is slow or shared. Tests of the retention set their own.
+	tSettings.BlockAssembly.MinedTxSetRetention = time.Hour
 	tSettings.BlockAssembly.ReorgStoreDeadline = sc.cfg.reorgStoreDeadline
 	tSettings.BlockAssembly.ReorgAwaitedSubtrees = sc.cfg.reorgAwaitedSubtrees
 

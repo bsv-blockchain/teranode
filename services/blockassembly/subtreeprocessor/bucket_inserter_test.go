@@ -26,6 +26,8 @@ func bucketizeForTest(hashes []chainhash.Hash, m *SortedHashSet) map[uint16][]ch
 // from concurrent goroutines (the CreateTransactionMap shape) and verifies
 // full map content after closeAndWait.
 func TestBucketInserter_AllHashesInserted(t *testing.T) {
+	t.Parallel()
+
 	const (
 		numSubtrees = 32
 		perSubtree  = 4096

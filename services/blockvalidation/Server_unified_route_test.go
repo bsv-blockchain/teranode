@@ -53,6 +53,8 @@ func newUnifiedRouteSettings(t *testing.T, allowQuick, outpointOnly bool, checkp
 // mode. wantEligible is legacyUnifiedEligible's answer for the same row, which must not read the
 // proof.
 func TestServer_legacyUnifiedRoute(t *testing.T) {
+	t.Parallel()
+
 	const cp = int32(2000)
 
 	tests := []struct {

@@ -390,6 +390,11 @@ type SubtreeProcessor struct {
 	// construction and read from the processor goroutine.
 	progressHook atomic.Pointer[func()]
 
+	// fastPathOutcome, when set, is told each time a fork reorg's in-place fast path applies or
+	// declines, with the decline reason. Nil in production. Tests set it on their own processor:
+	// tests that run in parallel cannot tell their reorgs apart on the package-level counters.
+	fastPathOutcome atomic.Pointer[func(applied bool, reason string)]
+
 	// resetCh handles requests to reset the processor state
 	resetCh chan *resetBlocks
 
