@@ -132,6 +132,16 @@ func (k *minedKill) reply(ctx context.Context, gateErr, callErr error) error {
 	return callErr
 }
 
+// groupedSpendsAtTheCancel is how many spends grouped calls may send from the cancel on: one call's
+// when the cancel lands as that call starts, and none when it lands on a reply.
+func groupedSpendsAtTheCancel(k *minedKill) int {
+	if k.lostReply {
+		return 0
+	}
+
+	return groupedSpendChunkSpends
+}
+
 // countGroupedSpends counts the spends of a grouped spend call of txs that starts after the cancel.
 func (k *minedKill) countGroupedSpends(txs []*bt.Tx) {
 	k.mu.Lock()
@@ -605,21 +615,17 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		membership = append(membership, res)
 	}
 
-	notMined, err := chain.GetBlocksMinedNotSet(ctx)
-	require.NoError(t, err)
-
-	for _, b := range notMined {
-		if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
-			return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
-		}
+	notMined, err := retryNotMined(t, chain, next)
+	if err != nil {
+		return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
 	}
 
 	if checkedWithoutRows {
 		return minedKillResult{names: names, failure: "the membership check ran before the block's rows were stored", firstErr: firstErr, died: died}
 	}
 
-	if len(membership) != len(notMined) {
-		return minedKillResult{names: names, failure: fmt.Sprintf("the retry checked %d of its %d blocks' lanes membership", len(membership), len(notMined)), firstErr: firstErr, died: died}
+	if len(membership) != notMined {
+		return minedKillResult{names: names, failure: fmt.Sprintf("the retry checked %d of its %d blocks' lanes membership", len(membership), notMined), firstErr: firstErr, died: died}
 	}
 
 	for _, res := range membership {
@@ -630,7 +636,7 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 	}
 
 	if !blockMined(t, f) {
-		return minedKillResult{names: names, failure: fmt.Sprintf("the block is not mined after the retry (%d blocks not mined listed)", len(notMined)), firstErr: firstErr, died: died}
+		return minedKillResult{names: names, failure: fmt.Sprintf("the block is not mined after the retry (%d blocks not mined listed)", notMined), firstErr: firstErr, died: died}
 	}
 
 	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
@@ -644,6 +650,23 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 	distinctPositions(t, f)
 
 	return minedKillResult{names: names, firstErr: firstErr, died: died}
+}
+
+// retryNotMined runs next's mined step on every block chain lists as not yet mined, as the
+// mined-not-set retry does, and returns how many it ran and the first failure.
+func retryNotMined(t *testing.T, chain blockchain.ClientI, next *BlockValidation) (int, error) {
+	t.Helper()
+
+	notMined, err := chain.GetBlocksMinedNotSet(context.Background())
+	require.NoError(t, err)
+
+	for _, b := range notMined {
+		if err = next.setTxMinedStatus(context.Background(), b.Hash()); err != nil {
+			return len(notMined), err
+		}
+	}
+
+	return len(notMined), nil
 }
 
 // restartedBlockValidation is the next process over f's stores: nothing in memory.
@@ -1031,15 +1054,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 		if err = next.commitBlock(redo, f.block, "", "test"); err != nil {
 			return minedKillResult{names: names, failure: "the redo failed: " + err.Error(), firstErr: firstErr, died: died}
 		}
-	} else {
-		notMined, err := chain.GetBlocksMinedNotSet(ctx)
-		require.NoError(t, err)
-
-		for _, b := range notMined {
-			if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
-				return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
-			}
-		}
+	} else if _, err = retryNotMined(t, chain, next); err != nil {
+		return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
 	}
 
 	if !blockMined(t, f) {
@@ -1203,8 +1219,8 @@ func cancelOutcome(k *minedKill) (names []string, cancelled bool, fault string) 
 	defer k.mu.Unlock()
 
 	switch {
-	case k.groupedSpends > groupedSpendChunkSpends:
-		fault = fmt.Sprintf("grouped spend calls started after the cancel sent %d spends", k.groupedSpends)
+	case k.groupedSpends > groupedSpendsAtTheCancel(k):
+		fault = fmt.Sprintf("grouped spend calls from the cancel on sent %d spends", k.groupedSpends)
 	case len(k.unbounded) > 0:
 		fault = fmt.Sprintf("writes ran after the cancel with neither the cancel nor a deadline: %v", k.unbounded)
 	}
@@ -1276,16 +1292,9 @@ func quickCancelRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKillRe
 			result.failure = "the redo failed: " + err.Error()
 			return result
 		}
-	} else {
-		notMined, err := chain.GetBlocksMinedNotSet(bg)
-		require.NoError(t, err)
-
-		for _, b := range notMined {
-			if err = next.setTxMinedStatus(bg, b.Hash()); err != nil {
-				result.failure = "the retry failed: " + err.Error()
-				return result
-			}
-		}
+	} else if _, err = retryNotMined(t, chain, next); err != nil {
+		result.failure = "the retry failed: " + err.Error()
+		return result
 	}
 
 	if !blockMined(t, f) {
@@ -1369,14 +1378,9 @@ func minedCancelRun(t *testing.T, kind quickLaneStore, recordGone bool, k *mined
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
 
-	notMined, err := chain.GetBlocksMinedNotSet(bg)
-	require.NoError(t, err)
-
-	for _, b := range notMined {
-		if err = next.setTxMinedStatus(bg, b.Hash()); err != nil {
-			result.failure = "the retry failed: " + err.Error()
-			return result
-		}
+	if _, err := retryNotMined(t, chain, next); err != nil {
+		result.failure = "the retry failed: " + err.Error()
+		return result
 	}
 
 	if !blockMined(t, f) {
@@ -1395,7 +1399,7 @@ func minedCancelRun(t *testing.T, kind quickLaneStore, recordGone bool, k *mined
 	}
 
 	if deleted {
-		if _, err = utxoStore.Get(bg, gone); !errors.Is(err, errors.ErrTxNotFound) {
+		if _, err := utxoStore.Get(bg, gone); !errors.Is(err, errors.ErrTxNotFound) {
 			result.failure = fmt.Sprintf("the gone record was written again: %v", err)
 		}
 	}

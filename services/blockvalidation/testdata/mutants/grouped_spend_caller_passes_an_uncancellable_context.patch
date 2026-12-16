@@ -1,5 +1,5 @@
-Undoes bsv-blockchain/teranode#2478 at quick_validate.go:spendBatchWithRetry: the caller hands
-spendGroupedFirst a context with the cancel removed, so its check between calls never fires.
+Puts back the bug bsv-blockchain/teranode#2478 fixed in quick_validate.go:spendGroupedFirst, from its
+caller spendBatchWithRetry: the grouped spend gets a context with the cancel removed, as before the fix.
 Mutant-Package: ./services/blockvalidation
 Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
 Mutant-Timeout: 15m
