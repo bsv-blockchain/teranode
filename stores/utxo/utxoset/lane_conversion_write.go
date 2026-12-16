@@ -793,6 +793,10 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 			return func(context.Context) error { return nil }, nil
 		}
 
+		if err = laneWalPrivileges(ctx, conn); err != nil {
+			return nil, err
+		}
+
 		if _, err = conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS `+laneWalSettingTable+` (id int PRIMARY KEY, setting text NOT NULL, from_alter_system bool NOT NULL)`); err != nil {
 			return nil, errors.NewStorageError("[utxoset] create the max_wal_size record", err)
 		}
@@ -803,6 +807,10 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 	case err != nil:
 		return nil, errors.NewStorageError("[utxoset] read the recorded max_wal_size", err)
 	default:
+		if err = laneWalPrivileges(ctx, conn); err != nil {
+			return nil, err
+		}
+
 		_, _ = fmt.Fprintf(out, "coins: an earlier run left max_wal_size lowered; %s is put back when this run ends\n", setting)
 	}
 
@@ -817,6 +825,26 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step\n", setting, laneCoinWalSize)
 
 	return func(ctx context.Context) error { return putBackWalSize(ctx, conn, setting, fromAlter, out) }, nil
+}
+
+// laneWalPrivileges refuses, before anything is changed, a user that cannot lower max_wal_size and
+// put it back as it was. pg_settings shows where a value was set only to a superuser or a member of
+// pg_read_all_settings; without that, a value set with ALTER SYSTEM reads as unset and would be put
+// back by a reset. Changing the value and reloading the configuration need their own grants.
+func laneWalPrivileges(ctx context.Context, conn *pgxpool.Conn) error {
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT rolsuper OR (pg_has_role(current_user, 'pg_read_all_settings', 'USAGE')
+        AND has_parameter_privilege('max_wal_size', 'ALTER SYSTEM')
+        AND has_function_privilege('pg_reload_conf()', 'EXECUTE'))
+  FROM pg_roles WHERE rolname = current_user`).Scan(&ok); err != nil {
+		return errors.NewStorageError("[utxoset] read the coin step's privileges", err)
+	}
+
+	if !ok {
+		return errors.NewProcessingError("[utxoset] the coin step lowers max_wal_size, which needs a superuser, or a user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON FUNCTION pg_reload_conf(); nothing was changed")
+	}
+
+	return nil
 }
 
 // putBackWalSize sets max_wal_size back to setting, or resets it when the setting did not come from

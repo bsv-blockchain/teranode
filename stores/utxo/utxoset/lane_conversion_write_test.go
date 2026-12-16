@@ -3,12 +3,15 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/url"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -245,6 +248,19 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	for c, pos := range want {
 		require.Equal(t, []uint64{pos}, copyOf(t, ctx, s, "tx_ident", c))
 	}
+
+	// Inpoints that do not decode give no copy and are counted.
+	faulty := childOf(t, mkTx(t, 1, 30_000), 0)
+	_, err = s.Create(ctx, faulty, 101)
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\x05'::bytea, parent_lane_positions = NULL WHERE txid = $1`, faulty.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	fill, err = FillLaneParentCopies(ctx, pool)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), fill.InpointsFaulty)
+	require.Zero(t, fill.Written)
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", faulty))
 }
 
 // The coin step gives each unspent output of a source's transaction its position, never over one it
@@ -327,6 +343,21 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, []uint64{lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
 	walBack()
 
+	// A free disk it cannot read, and a value that is not a position, stop the step with nothing written.
+	free = 100 << 30
+	broken := opts
+	broken.FreeDisk = func(context.Context) (uint64, string, error) { return 0, "", errors.NewStorageError("disk unreadable") }
+	_, err = WriteLaneCoinPositions(ctx, pool, source, broken)
+	require.ErrorContains(t, err, "disk unreadable")
+	walBack()
+
+	positions[*numbered.TxIDChainHash()] = lane.Pack(3, 0)
+	_, err = WriteLaneCoinPositions(ctx, pool, source, opts)
+	require.ErrorContains(t, err, "position of "+numbered.TxIDChainHash().String())
+	require.Equal(t, []uint64{lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
+	walBack()
+
+	positions[*numbered.TxIDChainHash()] = lane.Pack(lane.BackfillLane, 2)
 	free = 100 << 30
 	out.Reset()
 	n, err = WriteLaneCoinPositions(ctx, pool, source, opts)
@@ -398,4 +429,134 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
 	require.Empty(t, out.String())
 	walBack()
+
+	// A record created but never written, by a run killed before it lowered anything, is dropped.
+	_, err = pool.Exec(ctx, `CREATE TABLE lane_conversion_wal_setting (id int PRIMARY KEY, setting text NOT NULL, from_alter_system bool NOT NULL)`)
+	require.NoError(t, err)
+	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
+	walBack()
+
+	// A user that cannot see where max_wal_size was set, change it and reload is refused before
+	// anything changes; given the three grants, it puts back the operator's ALTER SYSTEM value.
+	none := func(int16, func(chainhash.Hash, uint64) error) error { return nil }
+	rolePool := laneConversionRolePool(t, ctx, s, pool)
+
+	_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
+	require.ErrorContains(t, err, "nothing was changed")
+	walBack()
+
+	rolePool.grant(t, ctx, pool)
+
+	out.Reset()
+	_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
+	require.NoError(t, err, out.String())
+	require.Contains(t, out.String(), "max_wal_size lowered from 8GB to 4GB")
+	walBack()
+
+	// At or below 4GB, the step leaves it.
+	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
+	require.Eventually(t, func() bool { return walSize() == "4GB" }, 10*time.Second, 50*time.Millisecond)
+
+	out.Reset()
+	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
+	require.NoError(t, err, out.String())
+	require.Contains(t, out.String(), "max_wal_size is 4GB, no higher than 4GB, so it is left")
+}
+
+// roleConversionPool is a conversion pool logged in as a role of its own, granted only CREATE on
+// the schema until grant gives it what the coin step's max_wal_size change needs.
+type roleConversionPool struct {
+	pool *pgxpool.Pool
+	role string
+}
+
+func laneConversionRolePool(t *testing.T, ctx context.Context, s *Store, admin *pgxpool.Pool) roleConversionPool {
+	t.Helper()
+
+	role := fmt.Sprintf("lane_conv_%d", time.Now().UnixNano())
+	for _, q := range []string{`CREATE ROLE ` + role + ` LOGIN PASSWORD 'conv'`, `GRANT CREATE ON SCHEMA public TO ` + role} {
+		_, err := admin.Exec(ctx, q)
+		require.NoError(t, err)
+	}
+
+	t.Cleanup(func() {
+		for _, q := range []string{`DROP OWNED BY ` + role, `DROP ROLE ` + role} {
+			_, _ = admin.Exec(context.Background(), q)
+		}
+	})
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	roleURL, err := url.Parse(dsn.(string))
+	require.NoError(t, err)
+	roleURL.User = url.UserPassword(role, "conv")
+
+	pool, err := OpenLaneConversionPool(ctx, roleURL)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	return roleConversionPool{pool: pool, role: role}
+}
+
+func (r roleConversionPool) grant(t *testing.T, ctx context.Context, admin *pgxpool.Pool) {
+	t.Helper()
+
+	for _, q := range []string{
+		`GRANT pg_read_all_settings TO ` + r.role,
+		`GRANT ALTER SYSTEM ON PARAMETER max_wal_size TO ` + r.role,
+		`GRANT EXECUTE ON FUNCTION pg_reload_conf() TO ` + r.role,
+	} {
+		_, err := admin.Exec(ctx, q)
+		require.NoError(t, err)
+	}
+}
+
+// Each conversion write given a cancelled context fails with nothing written, a database it cannot
+// reach is refused when the pool opens, and free disk is read here or refused naming the host.
+func TestLaneConversionWritesFailWithoutWriting(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+	pool := laneConversionPool(t, ctx, s)
+
+	tx := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, tx, 100)
+	require.NoError(t, err)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = WriteLanePositions(cancelled, pool, []LanePosition{{TxID: *tx.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 2)}})
+	require.Error(t, err)
+	_, err = FillLaneParentCopies(cancelled, pool)
+	require.Error(t, err)
+	_, err = heldLanePositions(cancelled, pool, map[chainhash.Hash]struct{}{*tx.TxIDChainHash(): {}})
+	require.Error(t, err)
+	_, err = WriteLaneCoinPositions(cancelled, pool, func(int16, func(chainhash.Hash, uint64) error) error { return nil }, CoinWriteOptions{Out: io.Discard})
+	require.Error(t, err)
+	require.Error(t, RecoverLaneCoinStep(cancelled, pool, io.Discard))
+	_, _, err = DatabaseFreeDisk(pool)(cancelled)
+	require.Error(t, err)
+
+	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "tx_ident", tx))
+	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "utxo", tx))
+
+	unreachable, err := url.Parse("postgres://conv:conv@127.0.0.1:1/conv?connect_timeout=2")
+	require.NoError(t, err)
+	_, err = OpenLaneConversionPool(ctx, unreachable)
+	require.ErrorContains(t, err, "reach the database")
+
+	unparsable, err := url.Parse("postgres://127.0.0.1:1/conv?pool_max_conns=many")
+	require.NoError(t, err)
+	_, err = OpenLaneConversionPool(ctx, unparsable)
+	require.ErrorContains(t, err, "parse dsn")
+
+	// The test database may run in a container, whose directories this host does not have.
+	free, where, err := DatabaseFreeDisk(pool)(ctx)
+	if err != nil {
+		require.ErrorContains(t, err, "run the conversion on the database's host")
+	} else {
+		require.NotEmpty(t, where)
+		require.NotZero(t, free)
+	}
 }

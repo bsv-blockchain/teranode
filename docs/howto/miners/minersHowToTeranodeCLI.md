@@ -503,8 +503,10 @@ store says they took (one `repair:` line per block and lane), records the segmen
 255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
 rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
 partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
-`max_wal_size` to 4GB for that step only and puts it back after, which needs a superuser or
-`GRANT ALTER SYSTEM ON PARAMETER max_wal_size`. Run it on the database's host. Every write is made
+`max_wal_size` to 4GB for that step only and puts it back after. That needs a superuser, or a user
+granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
+`EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
+on the database's host. Every write is made
 only where a row holds nothing, so a killed run is resumed by running it again with the same
 `--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
 and records the segment complete.

@@ -1432,6 +1432,18 @@ func TestAddLaneMapPositions(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, [2]uint64{11, 11}, [2]uint64{before, after})
 
+		// No positions, a value no row can list, and a cancelled context are refused, writing nothing.
+		_, _, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.New())
+		require.ErrorContains(t, err, "no positions to add")
+		_, _, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.BitmapOf(0))
+		require.Error(t, err)
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _, err = s.AddLaneMapPositions(cancelled, block, 8, roaring64.BitmapOf(30))
+		require.Error(t, err)
+		requireRowsOf(t, s, uint64(block), append(holedRows(t, 3, 1, 2, 3, 4, 5), holedRows(t, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20)...))
+
 		// A lane, or a block, with no rows yet.
 		before, after, err = s.AddLaneMapPositions(ctx, block, lane.BackfillLane, roaring64.BitmapOf(2, 3, 4))
 		require.NoError(t, err)

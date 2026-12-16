@@ -84,6 +84,30 @@ func TestJudge(t *testing.T) {
 	}
 }
 
+// A coinbase's block is the lowest main-chain block its copies name; a seeded copy (block ID 0) names
+// the main-chain block at its height, and a copy in a fork block or not mined names none.
+func TestCoinbaseBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		copies []Copy
+		want   uint32
+		found  bool
+	}{
+		{"mined in a main-chain block", []Copy{mined(8, 700_001, 0)}, 8, true},
+		{"seeded at a main-chain height", []Copy{mined(0, 700_001, 0)}, 8, true},
+		{"in two main-chain blocks, as in 2010", []Copy{mined(8, 700_001, 0), mined(7, 700_000, 0)}, 7, true},
+		{"seeded past the tip", []Copy{mined(0, 800_000, 0)}, 0, false},
+		{"only in a fork block", []Copy{mined(70, 700_000, 0)}, 0, false},
+		{"not mined", []Copy{{Identity: true}}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, found := coinbaseBlock(tc.copies, judgeChain)
+			require.Equal(t, tc.found, found)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func openTestIndex(t *testing.T) *SourceIndex {
 	t.Helper()
 

@@ -77,7 +77,8 @@ with the same --manifest:
      pg_wal and the tablespaces, read on this host, so run it on the database's host) and stops if
      that is below 20 GiB. It lowers max_wal_size to 4GB for this step only, recording the server's
      value first and putting it back when the step ends, or on the next run after a kill; that
-     needs a superuser, or GRANT ALTER SYSTEM ON PARAMETER max_wal_size.
+     needs a superuser, or a user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER
+     max_wal_size and EXECUTE ON FUNCTION pg_reload_conf(). Without them it stops first.
   7. Parent copies, from a record's inputs when each parent's rows hold one position. A record
      written below the checkpoint stores no inputs and gets none.
 Lines starting "write:" and "coins:" count what was written. The run then stops: run it again with
