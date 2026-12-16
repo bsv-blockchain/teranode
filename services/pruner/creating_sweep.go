@@ -797,8 +797,18 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 			return false
 		}
 
+		// Read at each announce, never kept with a queued entry, so a parent mined since an earlier
+		// pass is not handed over as unmined.
+		unminedParents, readErr := s.unminedParentLanePositions(ctx, e.inpoints)
+		if readErr != nil {
+			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
+			prunerCreatingSweepFailures.Inc()
+
+			return false
+		}
+
 		err := s.retryHandOff(ctx, pass, func() error {
-			_, storeErr := s.blockAssemblyClient.Store(ctx, &e.hash, e.fee, e.size, e.inpoints, e.validatedHeight, e.lanePosition, nil)
+			_, storeErr := s.blockAssemblyClient.Store(ctx, &e.hash, e.fee, e.size, e.inpoints, e.validatedHeight, e.lanePosition, unminedParents)
 
 			return storeErr
 		})
@@ -831,6 +841,47 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	}
 
 	return true
+}
+
+// unminedParentLanePositions is what the validator hands block assembly for its running cap
+// (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents whose
+// record is still marked unmined, in TxInpoints parent order, zero for the others, or nil when there
+// is none. Without it block assembly cannot hold a child of a parent that is over the cap. A parent
+// that is gone counts as mined; a parent that cannot be read fails the call.
+func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) ([]uint64, error) {
+	if s.settings == nil || !s.settings.UtxoStore.LaneStrict() || len(inpoints.ParentTxHashes) == 0 {
+		return nil, nil
+	}
+
+	reads := make([]*utxo.UnresolvedMetaData, len(inpoints.ParentTxHashes))
+	for i, parent := range inpoints.ParentTxHashes {
+		reads[i] = &utxo.UnresolvedMetaData{Hash: parent, Idx: i, Fields: []fields.FieldName{fields.UnminedSince, fields.LanePosition}}
+	}
+
+	if err := s.utxoStore.BatchDecorate(ctx, reads, fields.UnminedSince, fields.LanePosition); err != nil {
+		return nil, err
+	}
+
+	var positions []uint64
+
+	for i, r := range reads {
+		switch {
+		case r.Err != nil && errors.Is(r.Err, errors.ErrTxNotFound):
+			continue
+		case r.Err != nil:
+			return nil, errors.NewProcessingError("parent %s", r.Hash, r.Err)
+		case r.Data == nil || r.Data.UnminedSince == 0 || !lane.Valid(r.Data.LanePosition):
+			continue
+		}
+
+		if positions == nil {
+			positions = make([]uint64, len(reads))
+		}
+
+		positions[i] = r.Data.LanePosition
+	}
+
+	return positions, nil
 }
 
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged
