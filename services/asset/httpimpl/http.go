@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -367,6 +368,7 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 	}
 
 	// The alert client dials lazily, so an alert service that is not up yet only fails /alerts requests.
+	// SetAlertClient replaces it when the alert service runs in this process.
 	// A client that cannot be built leaves /alerts answering 503 rather than stopping the asset service.
 	if tSettings.Alert.GRPCAddress != "" {
 		alertClient, err := alert.NewClient(context.Background(), logger, tSettings)
@@ -670,6 +672,17 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 	})
 
 	return h, nil
+}
+
+// SetAlertClient makes /alerts read from client instead of the alert_grpcAddress client.
+// The daemon passes an in-process client when the alert service runs in the same process,
+// so a node never reads another node's alerts through a port it failed to bind.
+func (h *HTTP) SetAlertClient(client alert.ClientI) {
+	if closer, ok := h.alertClient.(io.Closer); ok {
+		_ = closer.Close()
+	}
+
+	h.alertClient = client
 }
 
 func shouldSkipGzipForLargeBinaryAssetResponse(c echo.Context) bool {

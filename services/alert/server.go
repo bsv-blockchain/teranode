@@ -94,6 +94,29 @@ type Server struct {
 	// p2pServer manages peer-to-peer communication for distributing
 	// alerts across the network to other alert system nodes
 	p2pServer *p2p.Server
+
+	// localClient, when set, is bound to this server in Start so services in the
+	// same process read alerts without the gRPC listener
+	localClient *LocalClient
+}
+
+// SetLocalClient makes this server serve client once it has started. Call it before Start.
+func (s *Server) SetLocalClient(client *LocalClient) {
+	s.localClient = client
+}
+
+// bindLocalClient points the local client at this server; the alert store must be loaded.
+func (s *Server) bindLocalClient() {
+	if s.localClient != nil {
+		s.localClient.server.Store(s)
+	}
+}
+
+// unbindLocalClient detaches the local client, unless another server has bound it since.
+func (s *Server) unbindLocalClient() {
+	if s.localClient != nil {
+		s.localClient.server.CompareAndSwap(s, nil)
+	}
 }
 
 // New creates and returns a new Server instance with the provided dependencies.
@@ -285,6 +308,9 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) (err error)
 
 	g, gCtx := errgroup.WithContext(ctx)
 
+	// Init has loaded the alert store, so in-process readers can be served now.
+	s.bindLocalClient()
+
 	// Serve the read-only alert API (ListAlerts) for the asset service and dashboard.
 	// It only feeds the dashboard, so a failure is logged and never stops the P2P server.
 	if listenAddress := s.settings.Alert.GRPCListenAddress; listenAddress != "" {
@@ -353,6 +379,9 @@ func (s *Server) initGenesisKeys(ctx context.Context) error {
 // Returns:
 //   - error: Any error encountered during shutdown
 func (s *Server) Stop(ctx context.Context) error {
+	// Unbind before closing the store, so in-process readers get ServiceUnavailable instead.
+	s.unbindLocalClient()
+
 	if s.appConfig != nil {
 		s.appConfig.CloseAll(ctx)
 	}

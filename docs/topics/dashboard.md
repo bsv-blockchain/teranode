@@ -322,7 +322,7 @@ The alerts page (`/alerts`) lists the alert-system alerts the node's alert servi
 - Pagination (20 alerts per page)
 - Refreshes every 30 seconds, or on demand with the refresh button
 
-The page shows an error when the alert service is not configured (`alert_grpcAddress` is empty) or its gRPC listener (`alert_grpcListenAddress`) is not reachable.
+When the asset and alert services run in the same process, the page reads the alert service directly. Otherwise it reads it over `alert_grpcAddress`. The page shows an error when the alert service has not started, when it is not configured (`alert_grpcAddress` is empty), or when its gRPC listener (`alert_grpcListenAddress`) is not reachable.
 
 ## 3. Technology
 

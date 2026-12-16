@@ -30,6 +30,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/alert"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -149,6 +150,9 @@ type Daemon struct {
 	// alertConfigChecked is set once this process's alert service has checked its config and
 	// store, which is when alertHealthPath starts answering 200.
 	alertConfigChecked atomic.Bool
+	// alertLocalClient reads alerts from this process's alert service; nil when the
+	// alert service runs in another process. Set by startServices before any starter runs.
+	alertLocalClient *alert.LocalClient
 }
 
 const (
