@@ -319,6 +319,9 @@ lock_case "a run after the first has exited takes the lock" 0 good no
 cat >"$tmp/go-test.out" <<'EOF'
 === RUN   TestCheck
     check_test.go:10: progress: the retry failed once and was retried
+    check_test.go:11: a log whose own lines look like an assertion's
+        	Error:      	the store gave up
+        	Messages:   	the store gave up
     check_test.go:12:
         	Error Trace:	/repo/check_test.go:12
         	Error:      	Should be true
@@ -335,6 +338,7 @@ expect_case() { # <case> <want status> <Mutant-Expect>
 expect_case "a phrase in a failed assertion's Messages" 0 'setup needs two grouped calls'
 expect_case "a phrase in a failed assertion's Error" 0 'Should be true'
 expect_case "a phrase only in a log line of the failing test" 1 'the retry failed'
+expect_case "a phrase in a multi-line log laid out like an assertion" 1 'the store gave up'
 
 # It also refuses a checkout with uncommitted changes, which the clean run would test in place
 # of the committed check, but not one whose only change is an untracked mutant patch.
@@ -346,8 +350,8 @@ runner_case() { # <case> <want: refused|accepted> <setup command>
   git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
   printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestNone$\n' >pkg/testdata/mutants/m.patch
   eval "$3"
-  bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
-  if grep -q 'uncommitted changes' "$tmp/out"; then got=refused; else got=accepted; fi
+  PATH="${RUNNER_PATH:-$PATH}" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+  if grep -Eq 'uncommitted changes|HEAD moved' "$tmp/out"; then got=refused; else got=accepted; fi
   report "regression-mutants: $1" "$2" "$got"
   cd "$root"
 }
@@ -355,5 +359,13 @@ runner_case "a checkout whose only change is an untracked mutant patch" accepted
 runner_case "an edited tracked file" refused 'printf "// edited\n" >>pkg/pkg.go'
 runner_case "a staged edit" refused 'printf "// edited\n" >>pkg/pkg.go && git add pkg/pkg.go'
 runner_case "an untracked test file" refused 'printf "package pkg\n" >pkg/extra_test.go'
+# A stub go that passes, and edits or commits as the clean run goes, stands in for a change
+# made while the proof runs.
+mkdir -p "$tmp/gobin"
+stub_go() { printf '#!/bin/sh\n%s\nexit 0\n' "$1" >"$tmp/gobin/go" && chmod +x "$tmp/gobin/go"; }
+stub_go 'printf "// edited\n" >>pkg/pkg.go'
+RUNNER_PATH="$tmp/gobin:$PATH" runner_case "a test edited during the clean run" refused ':'
+stub_go 'git -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved'
+RUNNER_PATH="$tmp/gobin:$PATH" runner_case "a commit made during the clean run" refused ':'
 
 exit "$fails"

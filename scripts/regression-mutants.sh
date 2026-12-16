@@ -43,12 +43,15 @@ set -euo pipefail
 shopt -s nullglob
 
 # assertions prints the Error and Messages text of each failed testify assertion in go test
-# output: the lines under an "Error Trace:" block, which testify indents with a tab, from an
-# Error or Messages label up to the next label. A t.Log line has no tab before its text, so a
-# test that logs the expected phrase and then fails another assertion does not match.
+# output. A testify record is a test log entry whose first continuation line is its
+# "Error Trace:" label; its fields follow, each indented with a tab, until the next line without
+# one. Only fields inside such a record count, from an Error or Messages label up to the next
+# label, so a log line, or a multi-line log that indents a line of its own, does not match.
 assertions() {
 	awk '
-		!/^ *\t/ { sec = 0; next }
+		!/^ *\t/ { rec = 0; sec = 0; first = 1; next }
+		first { first = 0; rec = ($0 ~ /^ *\tError Trace:/) }
+		!rec { next }
 		/^ *\t[A-Z][A-Za-z ]*:/ { sec = ($0 ~ /^ *\t(Error|Messages):/) }
 		sec { print }
 	'
@@ -104,12 +107,24 @@ done
 
 # The clean run and every kill must be against the committed code and tests: an edited test
 # could pass clean and fail only with a mutant in place.
-dirty=$(git status --porcelain --untracked-files=all | grep -Ev '^\?\? .*/testdata/mutants/[^/]*\.patch$' || true)
-if [[ -n $dirty ]]; then
-	printf '%s\n' "$dirty" | head -20 >&2
-	echo "the checkout has uncommitted changes besides untracked mutant patches; commit or stash them first" >&2
-	exit 1
-fi
+# unchanged exits the run when the checkout has moved off the commit it started on, or holds
+# any change but an untracked mutant patch. It runs before the clean runs, after them and after
+# each mutant is reversed, so an edit or commit made during the run voids it.
+start_head=$(git rev-parse HEAD)
+unchanged() {
+	local dirty
+	dirty=$(git status --porcelain --untracked-files=all | grep -Ev '^\?\? .*/testdata/mutants/[^/]*\.patch$' || true)
+	if [[ $(git rev-parse HEAD) != "$start_head" ]]; then
+		echo "HEAD moved from $start_head during the run $1; the results are void" >&2
+		exit 1
+	fi
+	if [[ -n $dirty ]]; then
+		printf '%s\n' "$dirty" | head -20 >&2
+		echo "the checkout has uncommitted changes besides untracked mutant patches $1; commit or stash them first" >&2
+		exit 1
+	fi
+}
+unchanged "before it starts"
 
 # run_tests returns 0 when the tests pass, 1 when a test failed by assertion and 2 when the
 # run broke (timeout, any panic, build error): only 1 is a kill. A test that panics also
@@ -160,6 +175,7 @@ for p in "${patches[@]}"; do
 	fi
 	echo "clean     $pkg $run"
 done
+unchanged "after the clean runs"
 
 killed=0
 survived=()
@@ -206,6 +222,7 @@ for patch in "${patches[@]}"; do
 
 	revert_mutant
 	applied=""
+	unchanged "after $name"
 done
 
 echo
