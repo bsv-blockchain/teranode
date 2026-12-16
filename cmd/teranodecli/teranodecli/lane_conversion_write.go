@@ -53,8 +53,8 @@ func (w utxosetConversionWriter) WriteCoins(ctx context.Context, source utxoset.
 	})
 }
 
-func (w utxosetConversionWriter) RestoreSettings(ctx context.Context, out io.Writer) error {
-	return utxoset.RestoreLaneWalSize(ctx, w.pool, out)
+func (w utxosetConversionWriter) RecoverCoinStep(ctx context.Context, out io.Writer) error {
+	return utxoset.RecoverLaneCoinStep(ctx, w.pool, out)
 }
 
 // asDryRunRows is src as dryRunRows, which can list rows a run would write without writing them.
@@ -264,9 +264,9 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 		_, _ = fmt.Fprintf(out, "write: %d unspent outputs took their transaction's position\n", coins)
 	}
 
-	// A run killed after its last coin write and before putting max_wal_size back leaves the next run
-	// no coin to write, so the setting is put back here too.
-	if err = w.RestoreSettings(ctx, out); err != nil {
+	// A run stopped after its last coin write, before putting max_wal_size back or dropping the coin
+	// positions table, leaves the next run no coin to write, so both are recovered here too.
+	if err = w.RecoverCoinStep(ctx, out); err != nil {
 		return wrote, err
 	}
 

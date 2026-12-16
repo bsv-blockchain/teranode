@@ -161,7 +161,7 @@ func (f *fakeConversionStore) WriteCoins(_ context.Context, source utxoset.CoinS
 	return n, nil
 }
 
-func (f *fakeConversionStore) RestoreSettings(context.Context, io.Writer) error {
+func (f *fakeConversionStore) RecoverCoinStep(context.Context, io.Writer) error {
 	f.walLowered = false
 	return nil
 }

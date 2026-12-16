@@ -352,8 +352,33 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Contains(t, out.String(), "an earlier run left max_wal_size lowered")
 	walBack()
 
-	// A run with no coin to write puts back what a killed run left lowered, and with nothing recorded
-	// changes nothing.
+	// The coin step gives its connections back with the pool's settings.
+	func() {
+		conns := make([]*pgxpool.Conn, 0, pool.Config().MaxConns)
+
+		defer func() {
+			for _, conn := range conns {
+				conn.Release()
+			}
+		}()
+
+		for range pool.Config().MaxConns {
+			conn, aErr := pool.Acquire(ctx)
+			require.NoError(t, aErr)
+
+			conns = append(conns, conn)
+
+			var lockTimeout, hashJoin string
+			require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('enable_hashjoin')`).Scan(&lockTimeout, &hashJoin))
+			require.Equal(t, "10s", lockTimeout)
+			require.Equal(t, "on", hashJoin)
+		}
+	}()
+
+	// A run with no coin to write drops a coin positions table and puts back what a killed run left,
+	// and with neither changes nothing.
+	_, err = pool.Exec(ctx, `CREATE TABLE lane_conversion_coin_positions (txid bytea PRIMARY KEY, pos bigint NOT NULL)`)
+	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `CREATE TABLE lane_conversion_wal_setting (id int PRIMARY KEY, setting text NOT NULL, from_alter_system bool NOT NULL)`)
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO lane_conversion_wal_setting VALUES (1, $1, true)`, original)
@@ -361,12 +386,16 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
 
 	out.Reset()
-	require.NoError(t, RestoreLaneWalSize(ctx, pool, &out))
+	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
 	require.Contains(t, out.String(), "max_wal_size put back to "+original)
 	walBack()
 
+	var left bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass('lane_conversion_coin_positions') IS NOT NULL`).Scan(&left))
+	require.False(t, left, "the coin positions table is dropped")
+
 	out.Reset()
-	require.NoError(t, RestoreLaneWalSize(ctx, pool, &out))
+	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
 	require.Empty(t, out.String())
 	walBack()
 }

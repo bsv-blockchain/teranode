@@ -581,7 +581,19 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 		}
 	}()
 
-	for _, q := range []string{"SET enable_hashjoin = off", "SET enable_mergejoin = off", "SET lock_timeout = 0"} {
+	// The planner switches hold for this connection only, and go back to their defaults before it
+	// returns to the pool. The pool's lock_timeout stays, so a wait for a lock fails rather than hangs.
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		if _, rErr := conn.Exec(resetCtx, `RESET enable_hashjoin; RESET enable_mergejoin`); rErr != nil {
+			// The pool is not given back a connection with the switches still set.
+			_ = conn.Conn().Close(resetCtx)
+		}
+	}()
+
+	for _, q := range []string{"SET enable_hashjoin = off", "SET enable_mergejoin = off"} {
 		if _, err = conn.Exec(ctx, q); err != nil {
 			return 0, errors.NewStorageError("[utxoset] prepare the coin step's connection", err)
 		}
@@ -832,16 +844,20 @@ func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fro
 	return nil
 }
 
-// RestoreLaneWalSize puts back a max_wal_size that a coin step killed before its end left lowered,
-// and does nothing when none is recorded. A run calls it whether or not it has coins to write, so a
-// run with none left still puts the setting back.
-func RestoreLaneWalSize(ctx context.Context, pool *pgxpool.Pool, out io.Writer) error {
+// RecoverLaneCoinStep drops a coin positions table and puts back a max_wal_size that a coin step
+// stopped before its end left behind, and does nothing when there is neither. A run calls it whether
+// or not it has coins to write, so a run with none left still cleans up.
+func RecoverLaneCoinStep(ctx context.Context, pool *pgxpool.Pool, out io.Writer) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		return errors.NewStorageError("[utxoset] acquire a connection to put max_wal_size back", err)
+		return errors.NewStorageError("[utxoset] acquire a connection to recover the coin step", err)
 	}
 
 	defer conn.Release()
+
+	if _, err = conn.Exec(ctx, `DROP TABLE IF EXISTS `+laneCoinPositionsTable); err != nil {
+		return errors.NewStorageError("[utxoset] drop the coin positions table an earlier run left", err)
+	}
 
 	var recorded bool
 	if err = conn.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, laneWalSettingTable).Scan(&recorded); err != nil {
