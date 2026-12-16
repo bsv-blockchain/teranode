@@ -268,3 +268,39 @@ func BenchmarkMarkOnLongestChain(b *testing.B) {
 		})
 	}
 }
+
+// At lanes mark-on and mark-off write nothing, as on Aerospike: each marker keeps the height
+// create gave it, and a hash the store does not hold is not reported.
+func TestMarkOnLongestChainWritesNothingAtLanes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	txs := mkStoredTxs(t, s, 100, 1_000, 2)
+
+	hs := make([]chainhash.Hash, 0, len(txs)+1)
+	for _, h := range txHashes(txs) {
+		hs = append(hs, *h)
+	}
+
+	before := make([]int32, 0, len(txs))
+	for _, tx := range txs {
+		before = append(before, *markerOf(t, s, ctx, tx))
+	}
+
+	// Not stored: mark-off reports it below lanes.
+	hs = append(hs, *mkTx(t, 1, 9_000).TxIDChainHash())
+
+	require.NoError(t, s.SetBlockHeight(5_000))
+	atLanes(t, s)
+
+	for _, on := range []bool{true, false} {
+		require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, hs, on), "on %t", on)
+
+		for i, tx := range txs {
+			got := markerOf(t, s, ctx, tx)
+			require.NotNil(t, got, "on %t", on)
+			require.Equal(t, before[i], *got, "on %t", on)
+		}
+	}
+}
