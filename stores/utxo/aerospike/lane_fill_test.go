@@ -211,7 +211,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		chain.Namespace = &audit.Namespace{}
 
 		tally, report, err := store.FillLaneCoverage(ctx, chain, teranode_aerospike.LaneFillOptions{
-			LaneAuditOptions: teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 4},
+			LaneAuditOptions: teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 4, ParentSamples: 1000},
 			DryRun:           dryRun,
 			SentinelRow: func(context.Context) error {
 				sentinelRows++
@@ -287,6 +287,8 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsConversionMarker], "the orphan's copy")
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
 		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
+		require.Zero(t, tally.Counts[audit.ParentsSampleWrong], "the orphan's pruned parent is sampled unchecked, not wrong")
+		require.Positive(t, tally.Counts[audit.ParentsSampleUnchecked])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 	})
 
@@ -320,6 +322,8 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsConversionMarker], "the orphan's copy")
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
 		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
+		require.Zero(t, tally.Counts[audit.ParentsSampleWrong], "the orphan's pruned parent is sampled unchecked, not wrong")
+		require.Positive(t, tally.Counts[audit.ParentsSampleUnchecked])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 
 		slots := func(tx *bt.Tx, record uint32) []uint64 {
