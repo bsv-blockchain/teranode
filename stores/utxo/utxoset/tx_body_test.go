@@ -550,7 +550,8 @@ func benchCarryScanCount(b *testing.B, retention uint32) {
 	seedWaitingTxs(b, s, ctx, carryBenchTip+400, 1_000, "fresh")
 	seedMinedIdents(b, s, ctx, 200_000)
 
-	// A body partition for every height driven, so each pass has one falling due to drop.
+	// A body partition for each partition-wide interval across the driven range, so one falls due
+	// each time the drop cutoff moves.
 	for h := uint32(carryBenchTip - 300); h < carryBenchTip+200; h += s.widths.TxBody {
 		require.NoError(b, s.ensureTxBodyPartition(ctx, h))
 	}

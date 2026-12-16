@@ -125,14 +125,20 @@ func benchStoreWith(b *testing.B, tune func(*settings.Settings)) (*Store, contex
 	require.NoError(b, err)
 	require.NoError(b, pool.Ping(ctx))
 
-	_, _ = pool.Exec(ctx, `DROP TABLE IF EXISTS utxo CASCADE;
-	                       DROP TABLE IF EXISTS spend_journal CASCADE;
-	                       DROP TABLE IF EXISTS tx_ident CASCADE;
-	                       DROP TABLE IF EXISTS tx_body CASCADE;
-	                       DROP TABLE IF EXISTS applied_block CASCADE;
-	                       DROP TABLE IF EXISTS applied_chunk CASCADE;
-	                       DROP TABLE IF EXISTS tx_body_carry CASCADE;
-	                       DROP TABLE IF EXISTS utxoset_widths CASCADE;`)
+	// Every store table, partitions and detached partitions included, so a reused database opens
+	// as a fresh one and records the widths this case asks for.
+	_, err = pool.Exec(ctx, `
+DO $$
+DECLARE t text;
+BEGIN
+  FOR t IN SELECT tablename FROM pg_tables
+            WHERE schemaname = current_schema()
+              AND tablename ~ '^(applied_|conflict_|preserved_parent|spend_journal|tx_body|tx_ident|tx_mined|utxo)'
+  LOOP
+    EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', t);
+  END LOOP;
+END $$`)
+	require.NoError(b, err)
 	pool.Close()
 
 	u, err := url.Parse(dsn)
