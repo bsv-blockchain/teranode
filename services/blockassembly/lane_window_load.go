@@ -544,7 +544,7 @@ const laneReloadBelowAnchorKey = "lane_reload_below_anchor"
 // down while the chain moved past the settle depth, or the target is on a fork older than the anchor.
 // Only a reload against a newer target can be judged.
 func laneReloadBelowAnchorError(targetHeight, anchorHeight uint32, why string) error {
-	e := errors.NewProcessingError("[loadUnminedTransactions] the reload target at %d is below the lane index's floor anchor at %d: %s", targetHeight, anchorHeight, why)
+	e := errors.NewProcessingError("[loadUnminedTransactions] the reload target at %d cannot be judged against the lane index's floor anchor at %d: %s", targetHeight, anchorHeight, why)
 	e.SetData(laneReloadBelowAnchorKey, true)
 
 	return e

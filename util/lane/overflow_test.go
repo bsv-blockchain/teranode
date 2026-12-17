@@ -279,11 +279,12 @@ func TestOverflowWaitReadWakesPastASettledCount(t *testing.T) {
 
 	v := c.idx.Snapshot().Main()
 	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 16)))
-	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(4, 16)))
-	require.Eventually(t, func() bool { return c.over.Settled() > 0 }, 5*time.Second, time.Millisecond, "block 1 is read")
+	waitIdle(t, c.over)
+	require.Equal(t, uint64(1), c.over.Settled(), "one block read; the reader ending counts none")
 
 	// The reader is now held on block 2.
 	seen := c.over.Settled()
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(4, 16)))
 
 	settledCtx, cancelSettled := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelSettled()

@@ -341,10 +341,16 @@ func (o *Overflow) WaitRead(ctx context.Context, after uint64) (idle bool, err e
 	}
 }
 
-// readSettled wakes the WaitRead calls waiting for the reader's next block. The caller holds the mutex.
+// readSettled counts a block the reader settled and wakes the WaitRead calls waiting for it. The
+// caller holds the mutex.
 func (o *Overflow) readSettled() {
 	o.settled++
+	o.wakeReadWaiters()
+}
 
+// wakeReadWaiters wakes the WaitRead calls waiting, without counting a block: the reader settled
+// none, it ended. The caller holds the mutex.
+func (o *Overflow) wakeReadWaiters() {
 	if o.readDone != nil {
 		close(o.readDone)
 		o.readDone = nil
@@ -360,7 +366,7 @@ func (o *Overflow) readQueued() {
 			o.reading = nil
 			close(o.idle)
 			o.idle = nil
-			o.readSettled()
+			o.wakeReadWaiters()
 			o.mu.Unlock()
 
 			return

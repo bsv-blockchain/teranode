@@ -620,7 +620,7 @@ func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
 			store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
 
 			start := time.Now()
-			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), true), "below the lane index's floor anchor at 910", "a reset's reload fails, for its retry")
+			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), true), "cannot be judged against the lane index's floor anchor at 910", "a reset's reload fails, for its retry")
 			require.NoError(t, ba.loadUnminedAtStart(t.Context()))
 			require.Less(t, time.Since(start), 10*time.Second, "neither waits out the index")
 			require.Nil(t, store.window.Wants, "the window is not read")
@@ -769,7 +769,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 			height: 905,
 			ids:    laneWindowIDs(880, 905),
 			noRead: true,
-			want:   "below the lane index's floor anchor at 910",
+			want:   "cannot be judged against the lane index's floor anchor at 910",
 		},
 		{
 			name:   "a record the window returned without what the reload loads",
