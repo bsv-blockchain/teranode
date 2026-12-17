@@ -276,7 +276,7 @@ type batchState struct {
 
 	// At utxostore_laneMigration lanes, where the mined write has stopped, laneHeights is set and
 	// each parent's height is the lane rows' answer on laneChain, the candidate's parent's chain
-	// (validator.LaneParentHeight), as the per-transaction path's parent read gives it.
+	// (validator.LaneParentHeight), the rule the per-transaction path's parent read uses.
 	laneHeights bool
 	laneChain   *lanereader.ParentJudge
 	settings    *settings.Settings
@@ -645,9 +645,9 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	}
 
 	// At lanes a record mined since the switch lists no block, so the height comes from the lane rows,
-	// by the per-transaction path's own rule. A position the index cannot judge goes to that path,
-	// whose parent read returns the same error before any spend; this error is dropped, so it names no
-	// transaction, and no txid is formatted per input.
+	// by the per-transaction path's own rule. A position the index cannot judge goes to that path, which
+	// reads the parent again and refuses it before any spend if it still cannot judge it. This error is
+	// dropped, so it names no transaction, and no txid is formatted per input.
 	if b.laneHeights {
 		height, err := validator.LaneParentHeight(b.settings, "", op.TxID, answer, b.laneChain)
 		if err != nil {

@@ -3039,8 +3039,7 @@ func (v *Validator) stopsMinedWrites() bool {
 //
 // It is the one rule for both block paths: the validator's parent read (resolveParentOutputs) and
 // subtree validation's batch path, which reads the same answers itself and checks with
-// CheckExtendedTransaction. It reads only through judge (ParentJudge.Place says when a lookup loads
-// or reads), which every call against one candidate shares.
+// CheckExtendedTransaction.
 func LaneParentHeight(tSettings *settings.Settings, txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
 	recorded := unconfirmedParentHeight
 	if answer.Status == utxo.ParentOutputMined {
