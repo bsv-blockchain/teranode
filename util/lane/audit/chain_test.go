@@ -345,7 +345,7 @@ func TestCompareCountsBlocksHoldingOnlyConversionRowsAsBeforeShadow(t *testing.T
 // that nothing is queued against (mainnet's coinbase-only blocks from before lane 254) is numbered
 // like one below; a queued position or an unfinished mined step keeps it a gap, as on other stores.
 func TestCompareCountsAMinedBlockNothingIsQueuedAgainst(t *testing.T) {
-	chain := NewChain([]Block{{ID: 1, Height: 0}, {ID: 2, Height: 1, MinedSet: true}, {ID: 3, Height: 2, MinedSet: true}, {ID: 4, Height: 3}}, 0)
+	chain := NewChain([]Block{{ID: 21, Height: 0}, {ID: 22, Height: 1, MinedSet: true}, {ID: 23, Height: 2, MinedSet: true}, {ID: 24, Height: 3}}, 0)
 
 	for _, tc := range []struct {
 		name   string
@@ -363,10 +363,10 @@ func TestCompareCountsAMinedBlockNothingIsQueuedAgainst(t *testing.T) {
 			tally.ConversionWrites = tc.writes
 
 			if tc.queued {
-				tally.Add(Record{Own: lane.Pack(3, 2), BlockIDs: []uint32{3}, Parents: ParentsPresent})
+				tally.Add(Record{Own: lane.Pack(5, 9), BlockIDs: []uint32{23}, Parents: ParentsPresent})
 			}
 
-			_, err := Compare(context.Background(), fakeRows{2: mustRows(t, 3, 1)}, tally, 10)
+			_, err := Compare(context.Background(), fakeRows{22: mustRows(t, 3, 1)}, tally, 10)
 			require.NoError(t, err)
 
 			for _, c := range []Count{BlocksGapNothingQueued, BlocksGap, BlocksGapMined, CoverNoRows} {
