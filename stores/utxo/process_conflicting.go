@@ -1570,10 +1570,10 @@ type ConflictMarker interface {
 //     including the input hashes and every descendant reached via BFS. Insertion
 //     order is BFS order (input level first, then each descendant level) — callers
 //     can rely on this for deterministic logs, traces, and eviction ordering.
-//     On error it is still returned and lists every hash the call may have
-//     flipped: every level the walk reached, refused records included.
-//     Those stay conflicting in the store, so callers evict them from the txmeta
-//     cache on error too; a retry may never re-flip them.
+//     On error it is still returned and lists every hash the walk reached,
+//     including records whose flag was never written: a refused record is not
+//     conflicting in the store. The rest may be, so callers evict the whole
+//     slice from the txmeta cache on error too.
 //   - An error if any issues occur during the process.
 func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "MarkConflictingRecursively")

@@ -64,11 +64,10 @@ func TestMarkAsConflicting_EvictsCascadedDescendants(t *testing.T) {
 	mockStp.AssertNumberOfCalls(t, "Remove", 3)
 }
 
-// TestMarkAsConflicting_CascadeErrorDoesNotEvict verifies that when the cascade
-// itself fails (underlying SetConflicting returns an error), markAsConflicting
-// does not attempt any evictions. This avoids partial eviction of children that
-// remain non-conflicting in the store — a reload would simply re-admit them.
-func TestMarkAsConflicting_CascadeErrorDoesNotEvict(t *testing.T) {
+// TestMarkAsConflicting_CascadeErrorStillEvictsRoot verifies that when the cascade
+// itself fails, the transaction still leaves block assembly: it failed input
+// validation, and the failed write may have committed its flag anyway.
+func TestMarkAsConflicting_CascadeErrorStillEvictsRoot(t *testing.T) {
 	ctx := context.Background()
 
 	parentHash := chainhash.HashH([]byte("parent-fail"))
@@ -79,19 +78,22 @@ func TestMarkAsConflicting_CascadeErrorDoesNotEvict(t *testing.T) {
 			errors.NewProcessingError("aerospike unavailable"))
 
 	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
-	// Deliberately no Remove expectations — must not be called.
+	mockStp.On("Remove", mock.Anything, parentHash).Return(nil).Once()
 
 	ba := &BlockAssembler{
 		utxoStore:        mockStore,
 		subtreeProcessor: mockStp,
 		settings:         &settings.Settings{},
 		logger:           ulogger.TestLogger{},
+		// set as during an unmined load, when markAsConflicting stashes for the queue drain
+		unminedDropHashes: map[chainhash.Hash]struct{}{},
 	}
 
 	ba.markAsConflicting(ctx, parentHash)
 
 	mockStore.AssertExpectations(t)
-	mockStp.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything)
+	mockStp.AssertExpectations(t)
+	require.Contains(t, ba.unminedDropHashes, parentHash, "queued copies are dropped too")
 }
 
 // A cascade refused part-way still marked the branches it walked, so those are evicted from the
