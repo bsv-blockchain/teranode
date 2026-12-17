@@ -864,7 +864,8 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 			continue
 		}
 
-		// A transaction created within the age has a spend no older than that, read or not.
+		// A transaction created within the age stays without a journal read: keeping it only delays
+		// its retirement.
 		if retention > 0 && int64(height)-int64(r.createdHeight) < int64(age) {
 			keep[i] = true
 			young++
