@@ -34,8 +34,9 @@ import (
 // the direction that loses a live coin, and on mainnet the scan of a large partition can outlast the
 // budget below (spend_journal_3391 did), so in scan order they could go unjudged. The judging must not slow the drops,
 // so it is bounded three ways. A pass judges only when it retires a single journal partition, as it
-// does at the tip once per journal partition width (288 blocks at the reference retention of 288);
-// a pass catching up a backlog judges none of them (unjudged backlog). A pass spends at most
+// does at the tip once per journal partition width (288 blocks on a database created at the
+// reference retention of 288; the width stays as recorded when the retention changes); a pass
+// catching up a backlog judges none of them (unjudged backlog). A pass spends at most
 // laneJudgePassBudget judging; an error or the budget ends a partition's judging (unjudged
 // leaf_error) and the drop goes on. The rows judged before then stay in the counts, so for that
 // partition the counts cover only the rows read before it stopped; its log line says how many of the
