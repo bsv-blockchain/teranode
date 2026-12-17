@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -526,6 +527,80 @@ func TestWindowDropWaitsForTheUndoPartitionsBelowItsStampedAt(t *testing.T) {
 	// Undo partition 0 went first. Left are the leaf the spend was carried to, its spender still
 	// unmined (TestJournalDropCarriesForward...), and the empty leaf the pass keeps one range ahead.
 	require.Equal(t, 2, journalLeaves(t, s, ctx), "undo partition 0 went first; the carried copy's leaf and the range ahead remain")
+}
+
+// A mined, fully spent transaction re-offered at every stage of the real pruner, past the drop of
+// its containment partition, is never created twice. Its undo copies are carried at most a journal
+// retention past its block and the partition outlives that by the stamp depth, so an undo copy
+// left after the drop is historical and refused; below a journal retention of about 864 none is left.
+func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		journal  uint32
+		outlives bool // an undo copy of the transaction outlives its containment partition
+	}{{0, false}, {600, false}, {MaxSpendJournalRetentionBlocks, true}} {
+		journal := tc.journal
+
+		t.Run(fmt.Sprintf("journal retention %d", journal), func(t *testing.T) {
+			s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+				withCheckpoints(ts, nil)
+				ts.UtxoStore.SpendJournalRetentionBlocks = journal
+			})
+
+			parent := mkTx(t, 2, 5_000)
+			_, err := s.Create(ctx, parent, 99)
+			require.NoError(t, err)
+			_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+			require.NoError(t, err)
+
+			tx := childOf(t, parent, 0)
+			_, _, err = s.SpendAndCreate(ctx, tx, 101)
+			require.NoError(t, err)
+			// Mined in containment partition 1, so the first journal drop carries its spend forward.
+			_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 8, BlockHeight: 400, OnLongestChain: true})
+			require.NoError(t, err)
+			spendWith(t, s, ctx, tx, 0, 401)
+
+			tip := stampThrough(t, s, ctx, 1, map[uint32]uint32{100: 7, 400: 8})
+
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
+
+			carried, dropped, refused := false, false, false
+
+			for h := tip; h <= tip+s.stampMargin()+s.undoMaxLife()+2*s.widths.SpendJournal; h += 16 {
+				require.NoError(t, s.SetBlockHeight(h))
+				_, err = svc.Prune(ctx, h, "test")
+				require.NoError(t, err)
+
+				var newest *int32
+				require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", tx.TxIDChainHash()[:]).Scan(&newest))
+				carried = carried || (newest != nil && *newest > 101)
+
+				// A replay meets the containment row (exists), a historical undo copy (78), or no
+				// undo copy at all (already spent); it never creates the transaction again.
+				_, _, err = s.SpendAndCreate(ctx, tx, h)
+				if !errors.Is(err, errors.ErrTxExists) && !errors.Is(err, errors.ErrUtxoSpendingTxPruned) {
+					require.ErrorIs(t, err, errors.ErrSpent, "at height %d: %v", h, err)
+				}
+
+				require.Zero(t, identityCount(t, s, ctx, tx), "at height %d", h)
+				require.Zero(t, utxoCount(t, s, ctx, tx), "no second set of outputs at height %d", h)
+
+				dropped = dropped || !windowAttached(t, s, ctx, 1)
+
+				if dropped && newest != nil {
+					require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "an undo copy outlived the containment partition at %d", h)
+					require.GreaterOrEqual(t, h-uint32(*newest), utxo.HistoricalSpendAge(s.replayRetention())) //nolint:gosec // a height is never negative
+
+					refused = true
+				}
+			}
+
+			require.True(t, carried, "the copy-forward restamped the transaction's spend")
+			require.True(t, dropped, "the containment partition dropped within the walk")
+			require.Equal(t, tc.outlives, refused, "whether an undo copy outlived the containment partition")
+		})
+	}
 }
 
 // TestWindowDropIsRefusedWhileAnIdentityRowIsJoinedToIt is the design's ST-4: the pre-drop
