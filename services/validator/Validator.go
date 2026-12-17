@@ -4019,7 +4019,8 @@ func (v *Validator) handoffFloor() time.Duration {
 // the whole unwind to the store's DeleteCompleteAndUnspend, so how that is established
 // depends on the store. The utxoset store deletes, checks and restores in one database
 // transaction under the lock every create of the transaction takes, and reads nothing
-// back: a failure rolls the whole call back. The other stores run
+// back: a failure before the commit rolls the whole call back, and a failed commit leaves
+// either state, reported as unverified. The other stores run
 // utxo.DeleteCompleteThenUnspend, which is what the rest of this section describes. It
 // calls DeleteComplete (the cascading delete that removes the master record first, then
 // the pagination children and the external blob) and reads the record back, because a
@@ -4080,9 +4081,9 @@ func (v *Validator) handoffFloor() time.Duration {
 // treated as inconclusive, which converts most transient store errors into a
 // definitive answer.
 //
-// Aborting leaves the transaction as the shed found it (present, Locked, inputs
-// spent) whenever the record is still readable — under the master-first cascade
-// that means the master delete itself failed and nothing else was touched. In the
+// Aborting leaves the record and its inputs as this unwind found them whenever the
+// record is still readable — under the master-first cascade that means the master
+// delete itself failed and nothing else was touched. In the
 // stepwise form the read-back is what establishes which case this is, which is why it
 // runs even when the delete reported an error, at the cost of one GetMeta on a path
 // that only runs when the node is already shedding.
@@ -4103,8 +4104,7 @@ func (v *Validator) handoffFloor() time.Duration {
 //     store's DeleteComplete refuses, with the record left in place, while a
 //     roll-forward still holds a spend lease on the record: its spend of the inputs
 //     could otherwise land after the unspend below. A refused delete takes the
-//     "master still present" arm, which leaves the transaction locked for the
-//     unmined reload.
+//     "master still present" arm, which changes neither the record nor its inputs.
 //
 //     Read that in one direction only. It means this call never undoes another
 //     submitter's STORE WORK. The converse is NOT claimed: a concurrent duplicate
@@ -4191,8 +4191,8 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		return nil
 	}
 
-	var unwindErr *utxo.UnwindError
-	if !errors.As(err, &unwindErr) {
+	unwindErr, ok := utxo.AsUnwindError(err)
+	if !ok {
 		// A store that names no outcome is read as one that touched nothing it could not take back:
 		// the inputs stay spent, which is the fail-closed side.
 		prometheusValidatorShedUnwindFailures.Inc()

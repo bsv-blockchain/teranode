@@ -45,8 +45,8 @@ func DeleteCompleteAndUnspendContract(t *testing.T, db utxostore.Store) {
 			err = db.DeleteCompleteAndUnspend(ctx, tx.TxIDChainHash(), spends, tc.created)
 
 			if tc.want != 0 {
-				var unwind *utxostore.UnwindError
-				require.True(t, errors.As(err, &unwind), "%v", err)
+				unwind, ok := utxostore.AsUnwindError(err)
+				require.True(t, ok, "%v", err)
 				require.Equal(t, tc.want, unwind.Outcome)
 
 				_, err = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)

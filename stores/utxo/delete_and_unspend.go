@@ -52,6 +52,26 @@ func (e *UnwindError) Error() string { return e.Err.Error() }
 
 func (e *UnwindError) Unwrap() error { return e.Err }
 
+// AsUnwindError returns the *UnwindError in err's chain. teranode's errors.As searches only from
+// the first *errors.Error in a chain once that error wraps another, so it misses an UnwindError
+// outside it; this walks the chain itself.
+func AsUnwindError(err error) (*UnwindError, bool) {
+	for err != nil {
+		if unwindErr, ok := err.(*UnwindError); ok {
+			return unwindErr, true
+		}
+
+		wrapper, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return nil, false
+		}
+
+		err = wrapper.Unwrap()
+	}
+
+	return nil, false
+}
+
 // UnwindVerifyAttempts is how many reads DeleteCompleteThenUnspend makes before it treats a read
 // that keeps failing as inconclusive.
 const UnwindVerifyAttempts = 3

@@ -913,7 +913,7 @@ func TestValidate_ShedUnwindFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	// Fail every read-back, so the bounded retry is exhausted.
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()
@@ -2294,7 +2294,7 @@ func TestValidate_SpendOnlyShedFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	spy.verifyHashOverride = childTx.TxIDChainHash()
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()

@@ -610,8 +610,8 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 				return
 			}
 
-			var unwind *utxo.UnwindError
-			require.True(t, errors.As(err, &unwind), "%v", err)
+			unwind, ok := utxo.AsUnwindError(err)
+			require.True(t, ok, "%v", err)
 			require.Equal(t, tc.outcome, unwind.Outcome)
 
 			if tc.extra {
