@@ -982,14 +982,11 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 }
 
 // replayRetention is the retention the replay refusal's age rule and the pruner's wait before it
-// retires a spender both read: the UTXO store retention. 0 turns the age rule, and so the refusal,
-// off, as on the Aerospike and Sql stores.
+// retires a spender both read: the store's own, global_blockHeightRetention without the adjustment
+// this store does not apply (deriveHorizons), so one value drives the horizons, the refusal and the
+// wait. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
 func (s *Store) replayRetention() uint32 {
-	if s.settings == nil {
-		return 0
-	}
-
-	return s.settings.GetUtxoStoreBlockHeightRetention()
+	return s.bodyRetention
 }
 
 // parentKnownSQL asks, for a set of outpoints, whether the store holds the parent transaction

@@ -544,7 +544,10 @@ func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 			s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
 				withCheckpoints(ts, nil)
 				ts.UtxoStore.SpendJournalRetentionBlocks = journal
+				// The store does not apply the adjustment, so the age rule must not either.
+				ts.UtxoStore.BlockHeightRetentionAdjustment = -int32(ts.GlobalBlockHeightRetention) //nolint:gosec // a retention fits int32
 			})
+			require.Equal(t, s.settings.GlobalBlockHeightRetention, s.replayRetention())
 
 			parent := mkTx(t, 2, 5_000)
 			_, err := s.Create(ctx, parent, 99)
