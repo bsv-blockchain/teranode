@@ -374,11 +374,14 @@ func TestRetryBatchOnOverload(t *testing.T) {
 	// that is not idempotent could apply it twice.
 	for _, tc := range []struct {
 		name    string
+		code    types.ResultCode
 		refused aerospike.Error
 		inDoubt bool
 	}{
-		{"an in-doubt record refused alone is not resubmitted", breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}, true},
-		{"a record refused alone after a timeout is not resubmitted", timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, false},
+		{"an in-doubt record refused alone is not resubmitted", types.MAX_RETRIES_EXCEEDED, breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}, true},
+		{"a record refused alone after a timeout is not resubmitted", types.MAX_RETRIES_EXCEEDED, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, false},
+		{"an in-doubt record the device refused is not resubmitted", types.DEVICE_OVERLOAD, overloadErr(types.DEVICE_OVERLOAD), true},
+		{"a breaker-refused record after a timeout is not resubmitted", types.MAX_ERROR_RATE, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_ERROR_RATE)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
@@ -392,7 +395,7 @@ func TestRetryBatchOnOverload(t *testing.T) {
 
 				for _, rec := range recs {
 					if rec == records[1] {
-						rec.BatchRec().ResultCode = types.MAX_RETRIES_EXCEEDED
+						rec.BatchRec().ResultCode = tc.code
 						rec.BatchRec().Err = refused
 						rec.BatchRec().InDoubt = tc.inDoubt
 					} else {

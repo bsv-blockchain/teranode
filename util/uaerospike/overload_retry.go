@@ -300,24 +300,29 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 // breaker) where the call failed as a whole and unprocessed records still
 // carry their initial NO_RESPONSE result code. A record sent on its own to its
 // node carries the error of a single command, where the overload code can sit
-// under MAX_RETRIES_EXCEEDED, so its error chain is checked too, unless the
-// write may have been applied by an earlier attempt (in doubt, or a timeout in
-// the chain): resending a write that is not idempotent could apply it twice.
+// under MAX_RETRIES_EXCEEDED, so its error chain is checked too. No record is
+// resent when its write may have been applied by an earlier attempt (in doubt,
+// or a timeout in the chain): resending a write that is not idempotent could
+// apply it twice.
 func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished bool) []aerospike.BatchRecordIfc {
 	var failed []aerospike.BatchRecordIfc
 
 	for _, rec := range records {
 		br := rec.BatchRec()
 
+		mayHaveApplied := br.InDoubt || (br.Err != nil && br.Err.Matches(types.TIMEOUT))
+
 		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
-			failed = append(failed, rec)
+			if !mayHaveApplied {
+				failed = append(failed, rec)
+			}
 		case types.NO_RESPONSE:
 			if includeUnfinished {
 				failed = append(failed, rec)
 			}
 		default:
-			if br.Err != nil && !br.InDoubt && !br.Err.Matches(types.TIMEOUT) && isOverloadError(br.Err) {
+			if br.Err != nil && !mayHaveApplied && isOverloadError(br.Err) {
 				failed = append(failed, rec)
 			}
 		}
