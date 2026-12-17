@@ -4134,8 +4134,10 @@ func (v *Validator) handoffFloor() time.Duration {
 //     empty spend set is a no-op" is not the argument and never was.
 //
 //   - In the stepwise form the unwind is NOT serialised against a concurrent
-//     submission of the same txid (the utxoset store's one-transaction form is, by
-//     the create lock): there is no per-txid lock and the delete leaves no tombstone, so a
+//     submission of the same txid. The utxoset store's one-transaction form is
+//     serialised against a concurrent create, which takes the same lock, but not against
+//     a spend-only submission, which takes none. In the stepwise form there is no per-txid
+//     lock and the delete leaves no tombstone, so a
 //     resubmission can recreate the record and take ownership of spends that are
 //     byte-identical to ours. The gate immediately before the unspend narrows that
 //     window to one store round trip; it does not eliminate it, and
@@ -4205,11 +4207,11 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		prometheusValidatorShedUnwindFailures.Inc()
 	}
 
-	// A delete that failed after the master record was gone leaves only unreachable residue, and the
-	// unwind went on to the unspend, whether or not that then succeeded.
-	if unwindErr.Outcome == utxo.UnwindResidue || (unwindErr.Outcome == utxo.UnwindUnspendFailed && unwindErr.DeleteErr != nil) {
+	// A delete that failed after a read showed the master record gone leaves only unreachable residue,
+	// whatever the unwind did next; the arm below says what that was.
+	if masterGoneAfterFailedDelete(unwindErr) {
 		prometheusValidatorShedUnwindResidue.Inc()
-		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so nothing mineable survives and the inputs are being unspent; orphan pagination children may remain until a create of the same transaction adopts them, and an external blob may remain and simply be kept by that create, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
+		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only unreachable residue can remain: orphan pagination children until a create of the same transaction adopts them, and an external blob that such a create keeps, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
 	}
 
 	switch unwindErr.Outcome {
@@ -4236,6 +4238,22 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	}
 
 	return err
+}
+
+// masterGoneAfterFailedDelete reports an unwind whose delete failed after a read showed the master
+// record gone. Those outcomes come after that read: the unwind went on to the unspend or to the
+// read before it. A failed delete that ended at the first read proved nothing gone.
+func masterGoneAfterFailedDelete(e *utxo.UnwindError) bool {
+	if e.DeleteErr == nil {
+		return false
+	}
+
+	switch e.Outcome {
+	case utxo.UnwindResidue, utxo.UnwindUnspendFailed, utxo.UnwindReappeared, utxo.UnwindAbsenceUnverified:
+		return true
+	default:
+		return false
+	}
 }
 
 // unwindOutpoints renders a spend set as a single-line, comma-separated
