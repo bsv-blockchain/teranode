@@ -100,6 +100,14 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 
 			require.Equal(t, ParentsPresent, tally.ParentCopyCount([]uint64{lane.Pack(3, 7), lane.CoinbasePosition(10), inSegment}))
 			require.Equal(t, want(ParentsConversionOut, ParentsPresent), tally.ParentCopyCount([]uint64{lane.Pack(3, 7), outside}))
+
+			// The conversion marker the fill writes for a parent pruned before the conversion is in no
+			// segment, and is counted so the conversion checks the genesis row that covers it.
+			marker := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+			require.Zero(t, tally.Counts[ParentsConversionMarker])
+			require.Equal(t, ParentsPresent, tally.ParentCopyCount([]uint64{lane.Pack(3, 7), marker, marker}))
+			require.Equal(t, int64(1), tally.Counts[ParentsConversionMarker], "once per copy")
+			require.Equal(t, want(ParentsConversionOut, ParentsPresent), tally.ParentCopyCount([]uint64{marker, outside}))
 		})
 	}
 }
@@ -290,6 +298,10 @@ func TestJudgeParentSample(t *testing.T) {
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1)}, ParentsSampleUnchecked},
 		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong},
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1), lane.Pack(3, 8)}, ParentsSampleWrong}, // an unchecked parent before a wrong entry
+		// The conversion marker for a pruned parent, which has no record: unchecked, and a wrong
+		// entry beside it is still found.
+		{[]uint64{lane.Pack(3, 6), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, ParentsSampleUnchecked},
+		{[]uint64{lane.Pack(3, 7), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, ParentsSampleWrong},
 	} {
 		got, err := JudgeParentSample(NewTally(testChain(0)), c.entries, positions)
 		require.NoError(t, err)

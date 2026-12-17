@@ -49,7 +49,8 @@ On Aerospike a run without --dry-run or --count-only also fills what a store syn
 still lack, on each record as it reads it: an empty spent slot takes its spender's position, or
 lane 255 position 1 when legacy pruning deleted the spender's record (the run first writes the lane
 255 row at genesis that lists that position); a master record without a copy of its parents'
-positions gets one when every parent's record holds a position; and each slot move a record lists
+positions gets one when every parent's record holds a position, with lane 255 position 1 for a
+parent whose record legacy pruning deleted; and each slot move a record lists
 as owed is made, as the pruner makes it, and settled. A record's changes are one write, made only
 if the record is unchanged since it was read, so a run stopped at any point can be run again and
 does not write a change twice. Lines starting "fill:" count what was filled and why anything was
@@ -465,7 +466,7 @@ func conversionScanThen(scan laneConversionScan, chain laneMapRowInserter, src *
 			err = wErr
 		}
 
-		if err == nil && report.DryRun && report.Counts[aerospike.FillSlotSentinel] > 0 && len(walked.Blocks) > 0 {
+		if err == nil && report.DryRun && report.Counts[aerospike.FillSlotSentinel]+report.Counts[aerospike.FillCopySentinel] > 0 && len(walked.Blocks) > 0 {
 			// A run would insert the row, which the store refuses when genesis holds other rows.
 			if err = sentinelRowFits(ctx, src.laneConversionChain, walked.Blocks[0].ID); err == nil {
 				src.sentinelAt(walked.Blocks[0].ID)
@@ -476,9 +477,12 @@ func conversionScanThen(scan laneConversionScan, chain laneMapRowInserter, src *
 	}
 }
 
-// slotMarkerWithoutRow is the gap of spent slots holding lane 255 position 1 while the genesis
-// block holds no row for that position.
-const slotMarkerWithoutRow audit.Count = "spent slot: conversion marker, with no genesis row for it"
+// slotMarkerWithoutRow and copyMarkerWithoutRow are the gaps of spent slots and parent copies
+// holding lane 255 position 1 while the genesis block holds no row for that position.
+const (
+	slotMarkerWithoutRow audit.Count = "spent slot: conversion marker, with no genesis row for it"
+	copyMarkerWithoutRow audit.Count = "parent copy: conversion marker, with no genesis row for it"
+)
 
 // holdsSentinelRow reports that the genesis block's map rows are exactly the lane 255 position 1 row.
 func holdsSentinelRow(ctx context.Context, src audit.RowSource, genesisID uint32) (bool, error) {
@@ -547,7 +551,8 @@ func sentinelMapRows() ([]lane.MapRow, error) {
 }
 
 // backfillSentinelRow records the map row that lists lane 255 position 1 at the genesis block, the
-// position the fill gives a spent slot whose spender has no record. The row is insert-only, so a
+// position the fill gives a spent slot whose spender has no record, or a parent copy entry whose
+// parent has no record. The row is insert-only, so a
 // run after one that wrote it writes nothing.
 func backfillSentinelRow(rows laneMapRowInserter, chain *audit.Chain) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
@@ -955,14 +960,19 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	// A failed read is no gap a later build fills: the reads are run again.
 	gaps := slices.DeleteFunc(allGaps, func(g audit.Gap) bool { return audit.IsReadFailure(g.What) })
 
-	if n := tally.Counts[audit.SlotConversionMarker]; n > 0 {
+	slots, copies := tally.Counts[audit.SlotConversionMarker], tally.Counts[audit.ParentsConversionMarker]
+	if slots+copies > 0 {
 		held, err := holdsSentinelRow(ctx, view, chain.Blocks[0].ID)
 		if err != nil {
 			return err
 		}
 
-		if !held {
-			gaps = append(gaps, audit.Gap{What: slotMarkerWithoutRow, N: n})
+		if !held && slots > 0 {
+			gaps = append(gaps, audit.Gap{What: slotMarkerWithoutRow, N: slots})
+		}
+
+		if !held && copies > 0 {
+			gaps = append(gaps, audit.Gap{What: copyMarkerWithoutRow, N: copies})
 		}
 	}
 
@@ -1164,6 +1174,7 @@ func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConver
 // needs a later build's conversion, which numbers records.
 var laneConversionGapHints = map[audit.Count]string{
 	slotMarkerWithoutRow:       "slots hold lane 255 position 1 but the genesis block has no row for it, which happens when the blockchain database is restored apart from the UTXO store; restore both from the same point",
+	copyMarkerWithoutRow:       "parent copies hold lane 255 position 1 but the genesis block has no row for it, which happens when the blockchain database is restored apart from the UTXO store; restore both from the same point",
 	audit.SlotEmpty:            "spent slots the fill left empty; the fill: lines above say why. A record that changed while being filled can be filled by running again with every teranode process stopped, repeated while the fill: lines still count a changed record; a spender whose record holds no position cannot be filled by this build",
 	audit.ParentsMissing:       "parent copies the fill left missing; the fill: lines above say why. A record that changed while being filled can be filled by running again with every teranode process stopped, repeated while the fill: lines still count a changed record; the other reasons cannot be filled by this build",
 	audit.OwedMoves:            "slot moves still owed; the fill: lines above say why. A move the store refused, or one on a record that changed, can be made by running again with every teranode process stopped, repeated while the fill: lines still count it; the other reasons cannot be made by this build",

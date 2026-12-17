@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety/disk"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -107,9 +108,10 @@ func TestNewSweepsStaleTempFiles(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		_, err := os.Stat(temp)
-		return os.IsNotExist(err)
-	}, 5*time.Second, 10*time.Millisecond)
+		orphans, err := disk.WithoutRow(dir, nil)
+
+		return err == nil && len(orphans) == 0
+	}, 5*time.Second, 10*time.Millisecond, "a killed write's temp file is on disk with no deletion row")
 
 	later := filepath.Join(dir, ".abcd.tx.6.tmp")
 	require.NoError(t, os.WriteFile(later, []byte("partial"), 0o600))

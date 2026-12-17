@@ -18,7 +18,8 @@ type HeaderSource interface {
 }
 
 // ConversionRowOnly reports that rows are exactly the map row listing lane 255 position 1, the row
-// the conversion's fill writes at genesis for the placeholder it gives a spender with no record.
+// the conversion's fill writes at genesis for the placeholder it gives a spender or a parent with no
+// record.
 func ConversionRowOnly(rows []lane.MapRow) (bool, error) {
 	want, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
 	if err != nil || len(rows) != len(want) {

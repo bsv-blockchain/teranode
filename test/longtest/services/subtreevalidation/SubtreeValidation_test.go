@@ -287,7 +287,7 @@ func TestBlockValidationValidateBigSubtree(t *testing.T) {
 		AllowFailFast: false,
 	}
 
-	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil)
+	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil, nil)
 	require.NoError(t, err)
 
 	t.Logf("Time taken: %s\n", time.Since(start))

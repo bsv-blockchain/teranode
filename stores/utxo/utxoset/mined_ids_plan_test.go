@@ -385,6 +385,8 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "lanePositionsSQL", sql: lanePositionsSQL},
 		{name: "laneWindowCarrySQL", sql: laneWindowCarrySQL},
 		{name: "laneWindowFirstSQL", sql: laneWindowFirstSQL},
+		{name: "laneWindowBlockIDsSQL", sql: laneWindowBlockIDsSQL},
+		{name: "laneWindowIdentParentSQL", sql: inline(laneWindowIdentParentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowIdentSQL", sql: inline(laneWindowIdentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowNextSQL", sql: laneWindowNextSQL},
 		{name: "lockUnminedIdentSQL", sql: inline(lockUnminedIdentSQL, lit{1, pinLeaf}), leaf: true},

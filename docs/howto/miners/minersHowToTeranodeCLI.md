@@ -493,7 +493,7 @@ Records the historical lane conversion complete, which makes lane input strict a
 shadow, where every record already holds its lane position, and records an empty conversion segment
 at the best block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
-record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
+record, or a parent copy entry whose parent has no record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
 `--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
 still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.

@@ -74,12 +74,13 @@ func (c *laneConversionHarness) addRows(blockID uint32, position uint64) {
 	require.NoError(c.t, c.chain.InsertLaneMapRows(c.ctx, blockID, rows))
 }
 
-// withMarkers counts n spent slots holding the conversion marker on top of what scan counts.
-func withMarkers(scan laneAuditScan, n int64) laneAuditScan {
+// withMarkers counts n spent slots or parent copies (marker) holding the conversion marker on top
+// of what scan counts.
+func withMarkers(scan laneAuditScan, marker audit.Count, n int64) laneAuditScan {
 	return func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 		tally, err := scan(ctx, chain, numbering)
 		if err == nil && n > 0 {
-			tally.Inc(audit.SlotConversionMarker, n)
+			tally.Inc(marker, n)
 		}
 
 		return tally, err
@@ -308,7 +309,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 	cases := []struct {
 		name      string
 		extra     func(first uint32) []audit.Record
-		markers   int64
+		markers   map[audit.Count]int64
 		failRead  bool
 		dryRun    bool
 		countOnly bool
@@ -333,8 +334,12 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
 		},
 			wantErr: "found 1 faults", wantOut: string(audit.OwnConversionUnknown)},
-		{name: "a conversion marker with no genesis row", markers: 2,
-			wantErr: "numbered or filled", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
+		{name: "a conversion marker with no genesis row", markers: map[audit.Count]int64{audit.SlotConversionMarker: 2},
+			wantErr: "needs 1 kinds", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
+		{name: "a parent copy's conversion marker with no genesis row", markers: map[audit.Count]int64{audit.ParentsConversionMarker: 3},
+			wantErr: "needs 1 kinds", wantOut: "gap: " + string(copyMarkerWithoutRow) + ": 3\n  what to do: parent copies hold lane 255 position 1"},
+		{name: "both markers with no genesis row", markers: map[audit.Count]int64{audit.SlotConversionMarker: 2, audit.ParentsConversionMarker: 3},
+			wantErr: "needs 2 kinds", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
@@ -357,7 +362,10 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 				extra = tc.extra(c.first)
 			}
 
-			scan := withMarkers(c.scan(extra...), tc.markers)
+			scan := c.scan(extra...)
+			for marker, n := range tc.markers {
+				scan = withMarkers(scan, marker, n)
+			}
 			if tc.failRead {
 				marked := scan
 				scan = func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
@@ -1061,8 +1069,8 @@ func TestBackfillSentinelRow(t *testing.T) {
 	require.Equal(t, lane.BackfillSlotSentinel, rows[0].First)
 	require.Equal(t, lane.BackfillSlotSentinel, rows[0].Last)
 
-	// Slots holding the marker the row covers complete.
-	out, err := c.run(c.chain, withMarkers(c.scan(), 2), "manifest", false)
+	// Slots and parent copies holding the marker the row covers complete.
+	out, err := c.run(c.chain, withMarkers(withMarkers(c.scan(), audit.SlotConversionMarker, 2), audit.ParentsConversionMarker, 3), "manifest", false)
 	require.NoError(t, err, out)
 	require.True(t, c.finished())
 
@@ -1183,10 +1191,15 @@ func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
 
 	genesis := walked.Blocks[0].ID
 
-	for _, dryRun := range []bool{true, false} {
+	// A slot or a parent copy filled with lane 255 position 1 each needs the row.
+	for _, run := range []struct {
+		dryRun   bool
+		sentinel aerospike.LaneFillCount
+	}{{true, aerospike.FillSlotSentinel}, {true, aerospike.FillCopySentinel}, {false, aerospike.FillSlotSentinel}, {false, aerospike.FillCopySentinel}} {
+		dryRun := run.dryRun
 		src := &dryRunRows{laneConversionChain: c.chain}
 		scan := func(_ context.Context, chain *audit.Chain, _ laneMapRowInserter, _ *backfill.SourceIndex) (*audit.Tally, *aerospike.LaneFillReport, error) {
-			return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: dryRun, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+			return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: dryRun, Counts: map[aerospike.LaneFillCount]int64{run.sentinel: 1}}, nil
 		}
 
 		var out bytes.Buffer
@@ -1195,14 +1208,14 @@ func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
 		tally, err := conversionScanThen(scan, c.chain, src, func() { stopped = true }, &out)(c.ctx, walked, nil)
 		require.NoError(t, err)
 		require.True(t, stopped)
-		require.Contains(t, out.String(), string(aerospike.FillSlotSentinel))
+		require.Contains(t, out.String(), string(run.sentinel))
 
 		_, err = audit.Compare(c.ctx, src, tally, 0)
 		require.NoError(t, err)
 
 		held, err := holdsSentinelRow(c.ctx, src, genesis)
 		require.NoError(t, err)
-		require.Equal(t, dryRun, held, "a dry run reads genesis as holding the row a run would write")
+		require.Equal(t, dryRun, held, "a dry run reads genesis as holding the row a run would write: %s", run.sentinel)
 
 		// Genesis holding only the placeholder's row counts as a genesis without rows.
 		require.Equal(t, int64(2), tally.Counts[audit.BlocksWithRows])
