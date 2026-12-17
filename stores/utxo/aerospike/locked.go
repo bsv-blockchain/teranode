@@ -264,7 +264,7 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 	)
 
 	// The unmined-only lock (LockUnmined) writes a master only while it carries unminedSince and is
-	// not conflicting: the lock clears deleteAtHeight, which a conflicting record must keep.
+	// not conflicting: below lanes the lock clears deleteAtHeight, which a conflicting record must keep.
 	unminedOnlyPolicy := aerospike.NewBatchUDFPolicy()
 	unminedOnlyPolicy.FilterExpression = aerospike.ExpAnd(
 		aerospike.ExpBinExists(fields.UnminedSince.String()),

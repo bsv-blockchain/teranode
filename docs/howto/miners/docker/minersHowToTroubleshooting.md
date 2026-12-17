@@ -190,8 +190,10 @@ If that lock fails, block assembly does not start and retries the reload. At
 `lanes`, where no block unlocks the records it mines, the reload also unlocks a
 transaction a block has mined that it finds still locked, among the records its
 lane window reads. A mined transaction locked outside that window stays locked
-until a spend of it is refused `TX_LOCKED`: the validator then finds it mined in
-the lane index, clears the lock and retries the spend.
+until a spend of it is refused `TX_LOCKED` and the validator's check of it runs:
+the check finds it mined in the lane index, clears the lock and retries the
+spend. The check runs at most once per transaction every 30 seconds and can
+fail or time out, so a refused spend may need sending again.
 
 ## Grafana Shows No Data
 
