@@ -468,16 +468,23 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
 	walBack()
 
-	// A user that cannot see where max_wal_size was set, change it and reload is refused before
-	// anything changes; given the three grants, it puts back the operator's ALTER SYSTEM value.
+	// A user missing any one of the three grants (seeing where max_wal_size was set, changing it,
+	// reloading) is refused before anything changes; given all three, it puts back the operator's
+	// ALTER SYSTEM value.
 	none := func(int16, func(chainhash.Hash, uint64) error) error { return nil }
+
+	for missing := range laneWalGrants {
+		rolePool := laneConversionRolePool(t, ctx, s, pool)
+		rolePool.grant(t, ctx, pool, missing)
+
+		_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
+		require.ErrorContains(t, err, "nothing was changed", "without %s", laneWalGrants[missing])
+		require.Equal(t, "8GB", walSize(), "without %s", laneWalGrants[missing])
+		walBack()
+	}
+
 	rolePool := laneConversionRolePool(t, ctx, s, pool)
-
-	_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
-	require.ErrorContains(t, err, "nothing was changed")
-	walBack()
-
-	rolePool.grant(t, ctx, pool)
+	rolePool.grant(t, ctx, pool, -1)
 
 	out.Reset()
 	_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
@@ -530,15 +537,23 @@ func laneConversionRolePool(t *testing.T, ctx context.Context, s *Store, admin *
 	return roleConversionPool{pool: pool, role: role}
 }
 
-func (r roleConversionPool) grant(t *testing.T, ctx context.Context, admin *pgxpool.Pool) {
+// laneWalGrants are what the coin step's max_wal_size change needs, short of a superuser.
+var laneWalGrants = []string{
+	`pg_read_all_settings`,
+	`ALTER SYSTEM ON PARAMETER max_wal_size`,
+	`EXECUTE ON FUNCTION pg_reload_conf()`,
+}
+
+// grant gives the role every laneWalGrants entry except the one at index skip (-1 skips none).
+func (r roleConversionPool) grant(t *testing.T, ctx context.Context, admin *pgxpool.Pool, skip int) {
 	t.Helper()
 
-	for _, q := range []string{
-		`GRANT pg_read_all_settings TO ` + r.role,
-		`GRANT ALTER SYSTEM ON PARAMETER max_wal_size TO ` + r.role,
-		`GRANT EXECUTE ON FUNCTION pg_reload_conf() TO ` + r.role,
-	} {
-		_, err := admin.Exec(ctx, q)
+	for i, g := range laneWalGrants {
+		if i == skip {
+			continue
+		}
+
+		_, err := admin.Exec(ctx, `GRANT `+g+` TO `+r.role)
 		require.NoError(t, err)
 	}
 }
