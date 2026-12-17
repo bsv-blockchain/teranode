@@ -729,7 +729,7 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 		return 0, false, nil
 	}
 
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity, s.journalRetention)
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity, s.journalKeep())
 	if j == nil {
 		s.logger.Warnf("[utxoset] lane rule: no lane reader runs in this process, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
 

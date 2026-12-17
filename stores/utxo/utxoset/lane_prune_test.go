@@ -1060,12 +1060,13 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 
 // A settled spender whose spends the copy-forward carried stays until they are a full retention old, so
 // a replay at any height from 143 blocks below its retirement is refused rather than created. The
-// pruner's steps run every block, so a carry that kept restamping the spends would never retire it.
+// pruner's steps run every block; a journal retention below the retention is raised at lanes, or the
+// carry would restamp the spends before they were old enough and never retire it.
 func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	for _, tc := range []struct {
 		chunk   int
 		journal uint32
-	}{{youngSpendChunk, 0}, {1, 0}, {youngSpendChunk, 600}} {
+	}{{youngSpendChunk, 0}, {1, 0}, {youngSpendChunk, 150}, {youngSpendChunk, 600}} {
 		t.Run(fmt.Sprintf("probe chunk %d, journal retention %d", tc.chunk, tc.journal), func(t *testing.T) {
 			prev := youngSpendChunk
 			youngSpendChunk = tc.chunk
@@ -1081,8 +1082,16 @@ func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32) {
 	s, ctx, f := newLanesRetireStore(t)
 	if journal > 0 {
-		s.journalRetention = journal
+		s.journalRetention = journal // as New resolves utxostore_spendJournalRetentionBlocks
 	}
+
+	shadow := *s.settings
+	shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	atLanes := s.settings
+	s.settings = &shadow
+	require.Equal(t, s.journalRetention, s.journalKeep(), "below lanes the journal keeps what is configured")
+	s.settings = atLanes
+	require.Equal(t, max(s.journalRetention, s.replayRetention()), s.journalKeep(), "at lanes it keeps at least the retention")
 
 	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
 
@@ -1111,7 +1120,7 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32) {
 			break
 		}
 
-		_, err = s.dropSpendJournalPartitionsBelow(ctx, h-s.journalRetention)
+		_, err = s.dropSpendJournalPartitionsBelow(ctx, h-s.journalKeep())
 		require.NoError(t, err)
 	}
 

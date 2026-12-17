@@ -67,7 +67,24 @@ func (s *Store) stampMargin() uint32 { return s.widths.SpendJournal }
 // undoMaxLife is the longest an undo copy can live with an on-time pruner: retention plus one
 // partition width. A partition drops no earlier than stamped_at plus this.
 func (s *Store) undoMaxLife() uint32 {
-	return s.journalRetention + s.widths.SpendJournal
+	return s.journalKeep() + s.widths.SpendJournal
+}
+
+// journalKeep is how far back the pruner keeps undo copies: the journal retention, raised at lanes to
+// the retention when it is below it. At lanes a settled row retires only once every undo copy of it
+// is a retention old (retireBatch), and each journal drop restamps a waiting row's copies to the
+// store's height, so a copy must outlive a retention before the next drop moves it.
+func (s *Store) journalKeep() uint32 {
+	if !s.laneRuleDecides() || s.journalRetention >= s.replayRetention() {
+		return s.journalRetention
+	}
+
+	s.journalRaised.Do(func() {
+		s.logger.Infof("[utxoset] at utxostore_laneMigration lanes the spend journal keeps %d blocks, global_blockHeightRetention, not the %d of utxostore_spendJournalRetentionBlocks: a settled transaction retires only once its undo copies are a retention old",
+			s.replayRetention(), s.journalRetention)
+	})
+
+	return s.replayRetention()
 }
 
 // The fixed advisory-lock keys, all in the two-integer form. The store's per-transaction
