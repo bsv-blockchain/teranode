@@ -1284,6 +1284,44 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 	}
 }
 
+// At lanes the lane index can hold block assembly's block and its parents before their rows, or not at
+// all yet. The drops those moves mined are judged mined from the moves block assembly recorded, so a
+// child arriving then, during a later move too, is not held.
+func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *testing.T) {
+	for _, rowsOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("blocks in the index without rows %t", rowsOnly), func(t *testing.T) {
+			f := newCapFixtureAt(t, "lanes")
+
+			stuck := capTxHash("stuck")
+			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition})
+			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+			require.True(t, f.store.isLocked(stuck))
+
+			f.indexLags = !rowsOnly
+			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
+			f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+
+			late := []subtreepkg.Node{{Hash: capTxHash("late-child")}}
+			held, err := holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "a child of a parent block 101 mined is not held on block 102")
+
+			// the next move records itself before block assembly's block changes, and a failed one
+			// takes its record back
+			moves := len(*f.stp.capMoveMined.Load())
+			onto, parent := capTxHash("block-103"), *f.tip.Hash()
+			forgotten := f.stp.forgetMinedCapDrops(nil, &onto, &parent)
+
+			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "nor during the next move")
+
+			f.stp.restoreForgottenCapDrops(forgotten)
+			require.Len(t, *f.stp.capMoveMined.Load(), moves)
+		})
+	}
+}
+
 // At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can
 // still have writes in flight when its deadline or the store's batcher wait ends. A hash that block
 // drops again keeps its lock.
@@ -1921,16 +1959,13 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	}
 	require.NoError(t, set.Freeze(1))
 
-	onto := capTxHash("block")
-	forgotten := f.stp.forgetMinedCapDrops(set, &onto)
+	forgotten := f.stp.forgetMinedCapDrops(set, nil, nil)
 	require.Contains(t, forgotten.drops, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
 	require.Contains(t, f.stp.capDropped, kept)
-	require.Equal(t, &capMoveMined{block: onto, positions: map[uint64]struct{}{forgotten.drops[mined].position: {}}}, f.stp.capMoveMined.Load())
 	require.Equal(t, map[chainhash.Hash]bool{mined: true, other: true, noted: true}, f.stp.capReadmitFrom, "its dropped children are looked at")
 
 	f.stp.restoreForgottenCapDrops(forgotten)
-	require.Nil(t, f.stp.capMoveMined.Load(), "nor its mined positions")
 	require.Contains(t, f.stp.capDropped, mined)
 	require.Equal(t, map[chainhash.Hash]bool{noted: false}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
