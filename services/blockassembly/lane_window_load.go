@@ -23,9 +23,9 @@ import (
 // IDs say mined does today. A record that reads unmined is loaded, and the running cap
 // (running_cap.go), which acts at rows and lanes, then skips, locked, one below its lane's cap grant
 // and one whose carried parent position is such a record. At lanes a record a row takes that reads
-// locked is unlocked (minedLocked). A record written before the cap is not read: it is below its
-// lane's cap grant, so the reload leaves it out of the pool, and neither locks nor unlocks it
-// (bsv-blockchain/teranode#2593). A conflict loser and a coinbase no row takes are not loaded. The window
+// locked is unlocked (minedLocked). A record outside the window (on Aerospike, last updated before
+// its start; on utxoset, created below the cap's scan height and not carried) is not read, so the
+// reload neither loads, locks nor unlocks it (bsv-blockchain/teranode#2593). A conflict loser and a coinbase no row takes are not loaded. The window
 // is read through the reload's existing seam, as an UnminedTxIterator, so the sort, the parent check,
 // the unlock and the conflict handling are today's.
 //
