@@ -2,10 +2,7 @@ package utxoset
 
 import (
 	"context"
-	"fmt"
 	"net/url"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -77,41 +74,49 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	require.False(t, written, "the refusal wrote nothing")
 
 	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
-	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 50
 
-	logs := &warnRecorder{}
-
-	s, err = New(ctx, logs, tSettings, u)
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
 	require.NoError(t, err)
 	require.Equal(t, WidthsFor(8), s.widths, "the first start records the widths of its retention")
-	require.True(t, logs.has("utxostore_blockHeightRetentionAdjustment=50 is not applied"), "%q", logs.warns)
 	require.NoError(t, s.Close(ctx))
 }
 
-// warnRecorder keeps the warnings a store logs.
-type warnRecorder struct {
-	ulogger.TestLogger
+// The store derives its horizons from the UTXO store retention, global_blockHeightRetention plus
+// utxostore_blockHeightRetentionAdjustment, the value block assembly's deep-reorg halt and reset use,
+// so the node never accepts a reorg deeper than the store's stamp depth and journal cover.
+func TestStoreAppliesTheRetentionAdjustment(t *testing.T) {
+	parallelOnOwnDatabase(t)
 
-	mu    sync.Mutex
-	warns []string
-}
+	ctx := context.Background()
 
-func (w *warnRecorder) Warnf(format string, args ...interface{}) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	u, err := url.Parse(testDSN(t))
+	require.NoError(t, err)
 
-	w.warns = append(w.warns, fmt.Sprintf(format, args...))
-}
+	// A negative adjustment that takes the retention below the reorg depth is refused, by name.
+	tSettings := settings.NewSettings()
+	tSettings.GlobalBlockHeightRetention = 288
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = -200
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 
-func (w *warnRecorder) has(s string) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	s, err := New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.Nil(t, s)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrConfiguration), "a configuration refusal: %v", err)
+	require.Contains(t, err.Error(), "utxostore_blockHeightRetentionAdjustment=-200")
 
-	for _, m := range w.warns {
-		if strings.Contains(m, s) {
-			return true
-		}
-	}
+	// A positive adjustment lifts a retention of 8 to 200, which needs no override, and the store
+	// covers the 200 blocks block assembly accepts.
+	tSettings.GlobalBlockHeightRetention = 8
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 192
 
-	return false
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+
+	effective := tSettings.GetUtxoStoreBlockHeightRetention()
+	require.Equal(t, uint32(200), effective)
+	require.Equal(t, WidthsFor(effective), s.widths, "a new database's widths follow the adjusted retention")
+	require.Equal(t, effective, s.journalRetention)
+	require.Equal(t, effective, s.bodyRetention)
+	require.Equal(t, effective, s.stampDepth)
+	require.NoError(t, s.Close(ctx))
 }

@@ -104,7 +104,7 @@ Anything else — including unknown / non-aerospike errors — is treated as non
 
 - Effective retention = `GlobalBlockHeightRetention + BlockHeightRetentionAdjustment`
 - Used in `sql/sql.go` for DAH calculations and cleanup operations
-- The utxoset store does not apply the adjustment: it reads `GlobalBlockHeightRetention` without it, and logs a warning at start when the adjustment is not 0
+- The utxoset store applies the adjustment too: its partition widths, retentions and stamp depth follow the effective retention, the value block assembly's deep-reorg halt and reset use
 - Bounds checking prevents negative results
 
 ### Database Operations
