@@ -1121,6 +1121,22 @@ func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
 
 			require.True(t, shared, "two of the spenders share a leaf")
 
+			// The database stops a read at the budget: one transaction per read at a budget of one byte.
+			for leaf := range byLeaf {
+				if pending := byLeaf[leaf].txids; len(pending) > 1 {
+					ids, _, rest, err := s.readSettledInputs(ctx, int16(leaf), pending) //nolint:gosec // leaf < 8
+					require.NoError(t, err)
+
+					want := len(pending)
+					if budget == 1 {
+						want = 1
+					}
+
+					require.Len(t, ids, want, "rows a read returns")
+					require.Equal(t, pending[want:], rest, "the rest is what the read did not reach")
+				}
+			}
+
 			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 
