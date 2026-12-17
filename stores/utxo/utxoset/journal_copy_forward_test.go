@@ -41,14 +41,13 @@ func TestJournalDropCarriesForwardSpendsOfUnminedTransactions(t *testing.T) {
 
 	s, ctx := newTestStore(t)
 
-	parent := mkTx(t, 3, 5_000)
+	parent := mkTx(t, 2, 5_000)
 	_, err := s.Create(ctx, parent, 1_000, utxo.WithMinedBlockInfo(
 		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1_000, OnLongestChain: true}))
 	require.NoError(t, err)
 
 	waiting := spendOneOutput(t, s, ctx, parent, 0, 1_010)
 	spendOneOutputInBlock(t, s, ctx, parent, 1, 1_010, 2)
-	spendOneOutput(t, s, ctx, parent, 2, 1_500)
 
 	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 0))
 	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 1))
@@ -56,22 +55,56 @@ func TestJournalDropCarriesForwardSpendsOfUnminedTransactions(t *testing.T) {
 	// Both spends sit in the partition covering 864-1151. Retire everything below 1440.
 	require.NoError(t, s.SetBlockHeight(1_728))
 
-	// A waiting transaction created at 1500 journaled its spend at or above 1500, so the drop
-	// does not read it: at lanes every recent transaction waits, and reading them all is the cost.
-	c, err := s.collectCopyForward(ctx, 1_440)
-	require.NoError(t, err)
-	require.Equal(t, 1, c.unmined, "only the waiting transaction created below 1440 is read")
-
 	dropped, err := s.dropSpendJournalPartitionsBelow(ctx, 1_440)
 	require.NoError(t, err)
 	require.Positive(t, dropped)
 
 	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 0), "the waiting transaction's spend is carried forward, once")
 	require.Equal(t, 0, journalRowsFor(t, s, ctx, parent, 1), "the mined transaction's spend goes with its partition")
-	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 2), "the young waiting spend stays in its own partition")
 
 	// The point of it: the waiting transaction can still give its coin back.
 	spends, err := utxo.GetSpends(waiting)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, spends))
+	require.Equal(t, 1, utxoCount(t, s, ctx, parent), "the carried row rebuilds the coin")
+}
+
+// A spend-only call journals a spend at 1151 and a create of the same transaction at 1152 writes its
+// identity row there, so a copy-forward that skipped waiting rows written at or above the keep height
+// would drop the only undo copy of that spend.
+func TestJournalDropCarriesTheSpendOfATransactionCreatedAfterIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	parent := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, parent, 1_000, utxo.WithMinedBlockInfo(
+		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1_000, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.FromUTXOs(&bt.UTXO{
+		TxIDHash:      parent.TxIDChainHash(),
+		Vout:          0,
+		LockingScript: parent.Outputs[0].LockingScript,
+		Satoshis:      parent.Outputs[0].Satoshis,
+	}))
+	child.AddOutput(&bt.Output{Satoshis: parent.Outputs[0].Satoshis - 1_000, LockingScript: parent.Outputs[0].LockingScript})
+
+	_, err = spendOnly(ctx, s, child, 1_151)
+	require.NoError(t, err)
+
+	_, _, err = s.SpendAndCreate(ctx, child, 1_152)
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetBlockHeight(1_440))
+
+	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_152)
+	require.NoError(t, err)
+
+	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 0), "the waiting transaction's spend at 1151 is carried forward")
+
+	spends, err := utxo.GetSpends(child)
 	require.NoError(t, err)
 	require.NoError(t, s.Unspend(ctx, spends))
 	require.Equal(t, 1, utxoCount(t, s, ctx, parent), "the carried row rebuilds the coin")

@@ -477,7 +477,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "txMinedWindowSQL", sql: txMinedWindowSQL},
 		{name: "unMineSQL", sql: unMineSQL},
 		{name: "unminedBelowSQL", sql: unminedBelowSQL},
-		{name: "unminedInpointsSQL", sql: inline(unminedInpointsSQL, lit{1, pinFloor})},
+		{name: "unminedInpointsSQL", sql: unminedInpointsSQL},
 		{name: "unminedLaneSQL", sql: unminedLaneSQL},
 		{name: "unminedSQL", sql: unminedSQL},
 		{name: "unspendLaneSQL", sql: inline(unspendLaneSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
