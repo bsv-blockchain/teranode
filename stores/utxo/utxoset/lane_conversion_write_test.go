@@ -506,6 +506,22 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "8GB", inFile)
 	walBack()
 
+	// So is one whose connection closes during the put-back, on a fresh connection.
+	laneWalReloadSQL = "SELECT pg_reload_conf_missing()"
+	lanePutBackStarting = func(c *pgxpool.Conn) {
+		pid := c.Conn().PgConn().PID()
+		_, tErr := pool.Exec(context.Background(), `SELECT pg_terminate_backend($1, 5000)`, int32(pid))
+		require.NoError(t, tErr)
+	}
+	out.Reset()
+	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
+	laneWalReloadSQL, lanePutBackStarting = "SELECT pg_reload_conf()", func(*pgxpool.Conn) {}
+	require.ErrorContains(t, err, "reload the configuration")
+	require.Contains(t, out.String(), "max_wal_size put back to 8GB")
+	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
+	require.Equal(t, "8GB", inFile)
+	walBack()
+
 	// A reload whose connection closes under it, as a cancel can close it, is undone on a fresh
 	// connection, also from a pool of one connection.
 	dsn, ok := storeDSNs.Load(s)

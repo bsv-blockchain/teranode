@@ -811,6 +811,9 @@ const laneWalSettingTable = "lane_conversion_wal_setting"
 var (
 	laneWalLowerSQL  = "ALTER SYSTEM SET max_wal_size = '" + laneCoinWalSize + "'"
 	laneWalReloadSQL = "SELECT pg_reload_conf()"
+
+	// lanePutBackStarting runs as the put-back starts on the step's connection; a test closes it there.
+	lanePutBackStarting = func(*pgxpool.Conn) {}
 )
 
 // lowerWalSize sets max_wal_size to laneCoinWalSize unless it is already that low, recording first
@@ -871,27 +874,32 @@ func lowerWalSize(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, o
 		_, _ = fmt.Fprintf(out, "coins: an earlier run left max_wal_size lowered; %s is put back when this run ends\n", setting)
 	}
 
-	// putBack runs on conn, or, once conn has closed (a cancel can close it), on a fresh connection
-	// taken after conn is released, so a pool of one connection has a slot for it.
+	// putBack runs on conn, and again on a fresh connection when conn has closed (a cancel can close
+	// it), before or during the put-back. conn is released first, so a pool of one connection has a
+	// slot for the fresh one.
 	released := false
 	putBack := func(ctx context.Context) error {
-		on := conn
-		if released || conn.Conn().IsClosed() {
-			if !released {
-				conn.Release()
-				released = true
-			}
+		var pErr error
+		if !released && !conn.Conn().IsClosed() {
+			lanePutBackStarting(conn)
 
-			fresh, aErr := pool.Acquire(ctx)
-			if aErr != nil {
-				return errors.NewStorageError("[utxoset] put max_wal_size back to %s on a fresh connection", setting, aErr)
+			if pErr = putBackWalSize(ctx, conn, setting, fromAlter, out); pErr == nil || !conn.Conn().IsClosed() {
+				return pErr
 			}
-			defer fresh.Release()
-
-			on = fresh
 		}
 
-		return putBackWalSize(ctx, on, setting, fromAlter, out)
+		if !released {
+			conn.Release()
+			released = true
+		}
+
+		fresh, aErr := pool.Acquire(ctx)
+		if aErr != nil {
+			return errors.NewStorageError("[utxoset] put max_wal_size back to %s on a fresh connection (%v)", setting, pErr, aErr)
+		}
+		defer fresh.Release()
+
+		return putBackWalSize(ctx, fresh, setting, fromAlter, out)
 	}
 
 	// undo puts the value back after a failed step that may have written the lowered value, then
