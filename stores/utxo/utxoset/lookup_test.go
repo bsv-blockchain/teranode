@@ -317,8 +317,8 @@ func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 	}
 }
 
-// A transaction mined below lanes whose undo copies the stamp left at (0,0) keeps its block at
-// lanes, from its containment row through the second tier. A copy the stamp reached answers itself.
+// A transaction mined below lanes whose undo copies the stamp left at (0,0) keeps its block, and
+// its lane position, at lanes: from a copy the stamp reached, or else from its containment row.
 func TestLookupAtLanesKeepsTheBlockOfACopySpentBeforeTheStamp(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -327,20 +327,23 @@ func TestLookupAtLanesKeepsTheBlockOfACopySpentBeforeTheStamp(t *testing.T) {
 		spendAfter  []uint32
 		secondTier  bool
 	}{
-		{name: "sibling copy spent after the stamp", outputs: 2, spendBefore: []uint32{0}, spendAfter: []uint32{1}, secondTier: true},
+		{name: "sibling copy spent after the stamp", outputs: 2, spendBefore: []uint32{0}, spendAfter: []uint32{1}},
 		{name: "every copy spent before the stamp", outputs: 1, spendBefore: []uint32{0}, secondTier: true},
 		{name: "every copy spent after the stamp", outputs: 1, spendAfter: []uint32{0}},
 	} {
-		for _, lane := range []bool{false, true} {
+		for _, withLane := range []bool{false, true} {
 			name := tc.name
-			if lane {
+			if withLane {
 				name += ", with lane"
 			}
 
 			t.Run(name, func(t *testing.T) {
 				s, ctx := newUncheckpointedStore(t)
-				if lane {
+				if withLane {
 					s, ctx = newLaneCopyStore(t)
+
+					s.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(11, 1), lane.Pack(11, 2), lane.Pack(11, 3)))
+					t.Cleanup(func() { s.SetLanePositionSource(nil) })
 				}
 
 				parent := mkTx(t, tc.outputs, 5_000)
@@ -375,7 +378,7 @@ func TestLookupAtLanesKeepsTheBlockOfACopySpentBeforeTheStamp(t *testing.T) {
 					// miss is a transaction the store never held, which no tier answers.
 					miss := chainhash.Hash{0xee}
 
-					res, err := s.lookupManyLane(ctx, []chainhash.Hash{h, miss}, false, false, lane)
+					res, err := s.lookupManyLane(ctx, []chainhash.Hash{h, miss}, false, false, withLane)
 					require.NoError(t, err)
 					require.Contains(t, res.found, h, "lanes=%v", lanes)
 					require.Equal(t, []uint32{7}, res.found[h].BlockIDs, "lanes=%v", lanes)
@@ -389,6 +392,13 @@ func TestLookupAtLanesKeepsTheBlockOfACopySpentBeforeTheStamp(t *testing.T) {
 						}
 
 						require.Equal(t, want, testutil.ToFloat64(lookupTier2Keys.WithLabelValues("undo_zero")), "second tier")
+					}
+
+					if withLane {
+						got, err := s.Get(ctx, &h, fields.BlockIDs, fields.LanePosition)
+						require.NoError(t, err)
+						require.Equal(t, []uint32{7}, got.BlockIDs, "lanes=%v", lanes)
+						require.Equal(t, lane.Pack(11, 1), got.LanePosition, "lanes=%v", lanes)
 					}
 				}
 			})

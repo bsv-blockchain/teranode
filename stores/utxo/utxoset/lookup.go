@@ -279,15 +279,16 @@ var (
 		"j.created_height, j.flags\n     FROM spend_journal j", "j.created_height, j.flags, j.lane_position\n     FROM spend_journal j")
 )
 
-// The thin steps at utxostore_laneMigration lanes. The undo read drops its filter on the (0,0)
-// sentinel, so a settled transaction's copy at (0,0) answers with no block (readSpentParents). Both
+// The thin steps at utxostore_laneMigration lanes. The undo read moves its filter on the (0,0)
+// sentinel into its order: a copy with a block still answers first, as below lanes, and a settled
+// transaction's copy at (0,0) answers with no block when it is the only kind (readSpentParents). Both
 // add a last column, held, true for a (0,0) row the second tier must answer instead: a coin whose
 // transaction has an identity row (heldCoin), or a copy whose transaction has an identity row or a
 // containment row (heldCopy). scanBlockFacts hands a held row over instead of answering.
 var (
-	spentParentAnyFactsSQL = laneStatement(spentParentFactsSQL, " AND j.mined_height > 0", "",
+	spentParentAnyFactsSQL = laneStatement(spentParentFactsSQL, zeroCopyFilter, zeroCopyLast,
 		unnestFrom, heldCopy+unnestFrom, bodyJoined, bodyJoined+identProbe+minedProbe)
-	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, " AND j.mined_height > 0", "",
+	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, zeroCopyFilter, zeroCopyLast,
 		unnestFrom, heldCopy+unnestFrom, bodyJoined, bodyJoined+identProbe+minedProbe)
 
 	utxoFactsAnySQL     = laneStatement(utxoFactsSQL, unnestFrom, heldCoin+unnestFrom, bodyJoined, bodyJoined+identProbe)
@@ -295,9 +296,12 @@ var (
 )
 
 // unnestFrom is where the thin steps' select list ends, and bodyJoined where the statement ends.
+// zeroCopyFilter is the undo read's filter on the (0,0) sentinel and zeroCopyLast its lanes order.
 const (
-	unnestFrom = "\n  FROM unnest"
-	bodyJoined = ") AS b ON true"
+	unnestFrom     = "\n  FROM unnest"
+	bodyJoined     = ") AS b ON true"
+	zeroCopyFilter = " AND j.mined_height > 0\n    ORDER BY j.ukey"
+	zeroCopyLast   = "\n    ORDER BY (j.mined_height = 0), j.ukey"
 )
 
 // heldCoin and heldCopy are the held column. A (0,0) coin or copy whose transaction has an
