@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh and
-# mirror-ci-images.sh.
+# Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh,
+# mirror-ci-images.sh and scripts/regression-mutants.sh.
 # Each exists only to fail on drift, so each must pass on good input and fail on every case
 # it targets.
 #
@@ -266,5 +266,100 @@ out=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh
 report "mirror-ci-images: --packages on a list with no image" 1 "$got"
 CI_IMAGES_LIST="$tmp/list" mirror_case "a list with no image, and an extra image" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
 CI_IMAGES_LIST="$tmp/no-such-list" mirror_case "a list that cannot be read, with an extra image that can" 1 "cannot read $tmp/no-such-list" postgres:17-alpine
+
+# scripts/regression-mutants.sh credits a kill to Mutant-Expect only from a failed testify
+# assertion's Error or Messages text, never from a test's log lines.
+cat >"$tmp/go-test.out" <<'EOF'
+=== RUN   TestCheck
+    check_test.go:10: progress: the retry failed once and was retried
+    check_test.go:11: a log whose own lines look like an assertion's
+        	Error:      	the store gave up
+        	Messages:   	the store gave up
+    check_test.go:12:
+        	Error Trace:	/repo/check_test.go:12
+        	Error:      	Should be true
+        	Test:       	TestCheck
+        	Messages:   	setup needs two grouped calls
+--- FAIL: TestCheck (0.01s)
+EOF
+expect_case() { # <case> <want status> <Mutant-Expect>
+  local got=0
+  bash "$root/scripts/regression-mutants.sh" --assertions <"$tmp/go-test.out" >"$tmp/assertions"
+  grep -Eq -- "$3" "$tmp/assertions" || got=1
+  report "regression-mutants: $1" "$2" "$got"
+}
+expect_case "a phrase in a failed assertion's Messages" 0 'setup needs two grouped calls'
+expect_case "a phrase in a failed assertion's Error" 0 'Should be true'
+expect_case "a phrase only in a log line of the failing test" 1 'the retry failed'
+expect_case "a phrase in a multi-line log laid out like an assertion" 1 'the store gave up'
+
+mkdir -p "$tmp/gobin"
+stub_go() { printf '#!/bin/sh\n%s\nexit 0\n' "$1" >"$tmp/gobin/go" && chmod +x "$tmp/gobin/go"; }
+
+# A stub go that records its -run argument, and rewrites the patch's Mutant-Run during the clean
+# run, stands in for a patch edited while the proof runs: the mutant must still be run against
+# the test its clean run passed.
+r="$tmp/snaprepo"
+rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
+cp "$root/scripts/regression-mutants.sh" scripts/
+printf 'package pkg\n' >pkg/pkg.go
+git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+printf '// mutant\n' >>pkg/pkg.go
+{ printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestA$\n'; git diff; } >pkg/testdata/mutants/m.patch
+git checkout -q pkg/pkg.go
+stub_go 'printf "%s\n" "$*" >>"'"$tmp"'/go-args"; sed -i.bak "s/TestA/TestB/" "'"$r"'/pkg/testdata/mutants/m.patch"; rm -f "'"$r"'/pkg/testdata/mutants/m.patch.bak"'
+rm -f "$tmp/go-args"
+PATH="$tmp/gobin:$PATH" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+got=0
+grep -q 'TestB' "$tmp/go-args" && got="1 ($(tr '\n' ';' <"$tmp/go-args"))"
+grep -q 'SURVIVED' "$tmp/out" || got="$got, but the mutant was not run: $(tail -3 "$tmp/out" | tr '\n' ' ')"
+report "regression-mutants: a patch edited during the run keeps the test of its clean run" 0 "$got"
+cd "$root"
+
+# A git that commits just before the snapshot is written stands in for a commit landing mid-run:
+# the commit the runner prints must be the one its snapshot holds, the one before that commit.
+cd "$r"
+real_git=$(command -v git)
+# shellcheck disable=SC2016 # $1 and $@ belong to the wrapper, not this shell
+printf '#!/bin/sh\nif [ "$1" = checkout-index ]; then "%s" -c user.name=t -c user.email=t@t commit -q --allow-empty -m late; fi\nexec "%s" "$@"\n' "$real_git" "$real_git" >"$tmp/gobin/git"
+chmod +x "$tmp/gobin/git"
+before=$(git rev-parse HEAD)
+PATH="$tmp/gobin:$PATH" bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+rm -f "$tmp/gobin/git"
+printed=$(awk '/^snapshot /{print $2}' "$tmp/out")
+got=0
+[ "$(git rev-parse HEAD)" != "$before" ] || got="1 (the late commit was never made)"
+[ "$printed" = "$before" ] || got="$got, but the runner printed $printed for a snapshot of $before"
+report "regression-mutants: the snapshot reported is the commit tested when a commit lands mid-run" 0 "$got"
+cd "$root"
+
+# With a real go, a mutant is compiled through -overlay in a snapshot of HEAD: the test must see
+# the patched code, and the checkout must be left exactly as it was.
+overlay_case() { # <case> <want: killed|survived|stale> <new body of F> [command run before the runner]
+  local r="$tmp/overlayrepo" got
+  rm -rf "$r" && mkdir -p "$r/scripts" "$r/pkg/testdata/mutants" && cd "$r"
+  cp "$root/scripts/regression-mutants.sh" scripts/
+  printf 'module example.com/m\n\ngo 1.22\n' >go.mod
+  printf 'package pkg\n\nfunc F() int { return 1 }\n' >pkg/pkg.go
+  printf 'package pkg\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tif F() != 1 {\n\t\tt.Fatal("F changed")\n\t}\n}\n' >pkg/pkg_test.go
+  git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+  printf 'package pkg\n\nfunc F() int { %s }\n' "$3" >pkg/pkg.go
+  { printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestF$\nMutant-Tags: none\n'; git diff; } >pkg/testdata/mutants/m.patch
+  git checkout -q pkg/pkg.go
+  eval "${4:-:}"
+  local before
+  before=$(git status --porcelain --untracked-files=no)
+  bash scripts/regression-mutants.sh pkg/testdata/mutants/m.patch >"$tmp/out" 2>&1 || true
+  got=$(awk '/^(killed|SURVIVED|STALE) /{print tolower($1); exit}' "$tmp/out")
+  [ "$(git status --porcelain --untracked-files=no)" = "$before" ] || got="$got, but the checkout changed"
+  report "regression-mutants: $1" "$2" "${got:-none ($(tail -2 "$tmp/out" | tr '\n' ' '))}"
+  cd "$root"
+}
+overlay_case "a mutant its test catches, built through -overlay" killed 'return 2'
+overlay_case "a mutant its test misses" survived 'return 0 + 1'
+overlay_case "a mutant that does not compile" stale 'return "x"'
+# The proof is of HEAD: an uncommitted test that fails on everything is not what the runner tests.
+overlay_case "an uncommitted edit to the test is not tested" survived 'return 0 + 1' \
+  'printf "package pkg\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) { t.Fatal(\"edited\") }\n" >pkg/pkg_test.go'
 
 exit "$fails"

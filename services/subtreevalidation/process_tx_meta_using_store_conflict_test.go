@@ -39,7 +39,7 @@ func Test_processTxMetaUsingStore_conflictCheckFailFast(t *testing.T) {
 		txMetaSlice := make([]metaSliceItem, len(txHashes))
 
 		for attempt := 1; attempt <= 2; attempt++ {
-			_, err := s.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{77: true}, true, true, true)
+			_, err := s.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{77: true}, nil, true, true, true)
 			require.ErrorIsf(t, err, errors.ErrTxInvalid, "attempt %d: the counter-spender is mined on the candidate chain", attempt)
 		}
 	})
@@ -57,7 +57,7 @@ func Test_processTxMetaUsingStore_conflictCheckFailFast(t *testing.T) {
 
 		txMetaSlice := make([]metaSliceItem, len(chain))
 
-		_, err := s.processTxMetaUsingStore(ctx, chain, txMetaSlice, map[uint32]bool{77: true}, true, true, true)
+		_, err := s.processTxMetaUsingStore(ctx, chain, txMetaSlice, map[uint32]bool{77: true}, nil, true, true, true)
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.NotErrorIs(t, err, errors.ErrTxInvalid)
 
@@ -88,7 +88,7 @@ func Test_processTxMetaUsingStore_prunedCounterSpenderFailsClosed(t *testing.T) 
 	require.ErrorIs(t, s.blessConflictCheck(ctx, chain[0], blockIds), errors.ErrTxNotFound,
 		"the check blessMissingTransaction runs fails on the pruned record")
 
-	_, err := s.processTxMetaUsingStore(ctx, chain, make([]metaSliceItem, len(chain)), blockIds, true, false, true)
+	_, err := s.processTxMetaUsingStore(ctx, chain, make([]metaSliceItem, len(chain)), blockIds, nil, true, false, true)
 	require.ErrorIs(t, err, errors.ErrTxNotFound)
 	require.NotErrorIs(t, err, errors.ErrTxInvalid)
 

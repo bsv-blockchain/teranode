@@ -155,6 +155,12 @@ func (s *unlockSpy) Delete(ctx context.Context, hash *chainhash.Hash) error {
 // deletedHash knobs would go dead — the call would promote straight to the
 // embedded real store and the failure-path and verify-after-delete tests would
 // silently stop testing what they claim.
+// DeleteCompleteAndUnspend runs the stepwise unwind through the spy, so its delete, read and
+// unspend knobs reach every step.
+func (s *unlockSpy) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxostore.Spend, created bool) error {
+	return utxostore.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 func (s *unlockSpy) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	if s.beforeDeleteComplete != nil {
 		s.beforeDeleteComplete()
@@ -907,7 +913,7 @@ func TestValidate_ShedUnwindFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	// Fail every read-back, so the bounded retry is exhausted.
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()
@@ -2288,7 +2294,7 @@ func TestValidate_SpendOnlyShedFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	spy.verifyHashOverride = childTx.TxIDChainHash()
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()

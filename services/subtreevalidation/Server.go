@@ -33,6 +33,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus"
@@ -872,6 +873,10 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 		return false, errors.NewError("[CheckSubtree] failed to get lock for subtree %s due to timeout", hash.String())
 	}
 
+	// The chain the already-mined checks judge lane positions on, at lanes, loaded on first use and
+	// reused for every transaction of the subtree.
+	laneChain := lanereader.Current().ParentJudge(ctx, *previousBlockHash)
+
 	// get the previous block headers on this chain and pass into the validation
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, previousBlockHash, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
@@ -920,7 +925,7 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 			validator.WithCreateConflicting(true),
 			validator.WithIgnoreLocked(true),
 			validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-		}, candidateFork.options()...)
+		}, append(candidateFork.options(), laneChainOptions(laneChain)...)...)
 	}
 
 	// Check if the base URL is "legacy", which indicates that the subtree is coming from a block from the legacy service.
@@ -1029,7 +1034,7 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 			ctx,
 			v,
 			request.BlockHeight,
-			blockIds,
+			blockIds, laneChain,
 			validatorOptions...,
 		); err != nil {
 			return false, errors.NewProcessingError("[CheckSubtree] Failed to validate legacy subtree %s", hash.String(), err)
@@ -1075,7 +1080,7 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 		ctx,
 		v,
 		request.BlockHeight,
-		blockIds,
+		blockIds, laneChain,
 		peerValidatorOptions...,
 	); err != nil {
 		return false, errors.NewProcessingError("[CheckSubtree] Failed to validate subtree %s", hash.String(), err)

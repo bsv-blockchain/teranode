@@ -33,9 +33,10 @@ import (
 // the rows the probe judged. They are the only rows where the lane rule can delete what today keeps,
 // the direction that loses a live coin, and on mainnet the scan of a large partition can outlast the
 // budget below (spend_journal_3391 did), so in scan order they could go unjudged. The judging must not slow the drops,
-// so it is bounded three ways. A pass judges
-// only when it retires a single journal partition, as it does at the tip once every 288 blocks; a
-// pass catching up a backlog judges none of them (unjudged backlog). A pass spends at most
+// so it is bounded three ways. A pass judges only when it retires a single journal partition, as it
+// does at the tip once per journal partition width (288 blocks on a database created at the
+// reference retention of 288; the width stays as recorded when the retention changes); a pass
+// catching up a backlog judges none of them (unjudged backlog). A pass spends at most
 // laneJudgePassBudget judging; an error or the budget ends a partition's judging (unjudged
 // leaf_error) and the drop goes on. The rows judged before then stay in the counts, so for that
 // partition the counts cover only the rows read before it stopped; its log line says how many of the
@@ -702,9 +703,10 @@ type laneRetirement struct {
 // the rest. ok is false when the lane rule cannot run here (no lane_position on tx_ident, no
 // Reader, or an index not ready), and then it has read nothing and the caller carries as today.
 //
-// The judge's depth is min(settle depth, journal retention), 100 with any journal retention the
-// store accepts: retiring a spender ends the carry of its undo copies, which today live the journal
-// retention.
+// The judge's depth is min(settle depth, journal retention). The settle depth is the network's
+// coinbase maturity, and the journal retention goes below it only with
+// utxostore_allowRetentionBelowReorgDepth. Retiring a spender ends the carry of its undo copies,
+// which today live the journal retention, so the depth is never longer than that.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
 		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)

@@ -31,7 +31,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 		ParentsSampleMatch, ParentsSampleUnchecked, SlotPosition, SlotCheckpoint, SlotFrozen,
 		PageWithOwn, PageWithoutOwn, PageNoMaster, CoinWithPosition, JournalWithPosition,
 		CoverUnmined, CoverOffMain, CoverQueued, CoverCovered, CoverCoinQueued, CoverCoinSkipped,
-		BlocksWithRows, SlotConversionMarker,
+		BlocksWithRows, SlotConversionMarker, ParentsConversionMarker, ParentsNotNeededBodyless,
 	}
 	require.ElementsMatch(t, accepted, slices.Collect(maps.Keys(emptySegmentAccepts)), "the accepted set is pinned")
 

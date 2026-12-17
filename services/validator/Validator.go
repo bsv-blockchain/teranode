@@ -80,19 +80,14 @@ const (
 	// a bounded retry rather than none at all.
 	defaultBlockAssemblyShedRetryTimeout = 2 * time.Second
 
-	// shedUnwindVerifyAttempts and shedUnwindVerifyBackoff bound ONE verify pass, and
-	// the unwind runs two of them on the created-record shape — one confirming Delete
-	// actually deleted, one immediately before the unspend confirming the record has
-	// not come back (see unwindShed). So the worst case across an unwind is twice
-	// these numbers, which is what the sizing rule in the longdescs is keyed on.
-	//
-	// Within a pass, a single read conflates "the record survived" with "the read
-	// failed", and only the first justifies aborting; retrying converts most transient
-	// store errors into a definitive answer before the unwind gives up. Small on
-	// purpose: this runs on a path that only executes when the node is already
-	// shedding.
-	shedUnwindVerifyAttempts = 3
-	shedUnwindVerifyBackoff  = 5 * time.Millisecond
+	// shedUnwindVerifyAttempts bounds ONE verify pass of a store that unwinds in steps
+	// (utxo.DeleteCompleteThenUnspend), which runs two of them on the created-record
+	// shape — one confirming the delete actually deleted, one immediately before the
+	// unspend confirming the record has not come back. So the worst case across an
+	// unwind is twice this number, which is what the sizing rule in the longdescs is
+	// keyed on. A store that unwinds in one database transaction (utxoset) runs no
+	// verify pass.
+	shedUnwindVerifyAttempts = utxo.UnwindVerifyAttempts
 
 	// defaultHandoffRoundTripSlack is the allowance added to block assembly's own
 	// bounded queue wait when sizing the per-attempt hand-off deadline. It covers the
@@ -115,7 +110,7 @@ const (
 	// more in it than the name suggests: the complete delete (a master read, the master
 	// delete, then on a paginated transaction the batched pagination-child passes and
 	// the blob deletes), then TWO verify passes of up to shedUnwindVerifyAttempts reads
-	// each with shedUnwindVerifyBackoff between them, then the Unspend — all sharing
+	// each with a short pause between them, then the Unspend — all sharing
 	// this one deadline. Under a slow store each pass therefore gets fewer attempts than
 	// shedUnwindVerifyAttempts before the context short-circuits it, and the second pass
 	// can be cut short entirely by a budget the cascade and the first pass already
@@ -264,6 +259,12 @@ type Validator struct {
 	// policy rules, network settings, and operational thresholds. These settings control the behavior
 	// of all validation operations and determine how strictly various rules are enforced.
 	settings *settings.Settings
+
+	// laneJudges holds, for the lane index snapshot laneJudgesSnap, one lane judge per candidate
+	// parent (laneJudge), so the validations of one candidate block load its chain's view once.
+	laneJudgesMu   sync.Mutex
+	laneJudgesSnap *lane.IndexSnapshot
+	laneJudges     map[chainhash.Hash]*lanereader.ParentJudge
 
 	// txValidator performs the core transaction-specific validation checks including structure validation,
 	// input/output verification, script execution, and consensus rule enforcement. This component
@@ -1452,7 +1453,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				// the next block-assembly start restores the LOCK STATE for all of them
 				// (the record itself is intact on every cause listed above) — so the
 				// state is counted and logged rather than answered differently.
-				if txMetaData.Locked && len(txMetaData.BlockIDs) == 0 && !txMetaData.Conflicting {
+				if v.lockedUnmined(decoupledCtx, tx.TxIDChainHash(), txMetaData) {
 					prometheusValidatorExistingTxLockedUnmined.Inc()
 
 					v.logger.Warnf("[Validate][%s] resubmit of an existing transaction that is locked and unmined; returning success, recovery is the unmined reload's unlock (cause is indistinguishable between conflict resolution and an interrupted submission)", txID)
@@ -1529,7 +1530,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 					read[*spend.TxID] = struct{}{}
 
-					parent, readErr := readInputParent(decoupledCtx, v.utxoStore, spend.TxID)
+					parent, readErr := readInputParent(decoupledCtx, v.utxoStore, spend.TxID, LaneCoinbaseHeights(v.settings, v.blockchainClient))
 					if readErr != nil {
 						err = errors.NewProcessingError("[Validate][%s] failed to read parent %s of a spent output", txID, spend.TxID.String(), readErr)
 						span.RecordError(err)
@@ -1940,9 +1941,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					// The outcome is logged and metered inside unwindShed; the error the
 					// caller receives stays the shed either way, because no unwind failure
 					// changes the answer. What it changes is what is left behind, and the
-					// master-first cascade gives two shapes: a delete that failed with the
-					// master still present leaves the pre-existing behaviour (record Locked,
-					// recovered by the unmined reload), while one that failed after the
+					// master-first cascade gives two shapes: an unwind that stops while a
+					// record is readable reverses nothing, while a delete that failed after the
 					// master was already gone leaves nothing to reload — the inputs are
 					// then unspent unless that unspend itself fails, and only unreachable
 					// residue can survive, counted by shed_unwind_residue_total.
@@ -2328,7 +2328,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 	}
 
 	// get the utxo heights for each input
-	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes, unminedLanes)
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes, unminedLanes, validationOptions.CandidateParent)
 	if err != nil {
 		span.RecordError(err)
 		return nil, nil, nil, allParentsMissing, err
@@ -2618,13 +2618,19 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 
 	minedBlockIDs := nonGenesisBlockIDs(txMetaData.BlockIDs)
 
-	if len(minedBlockIDs) == 0 || txMetaData.Conflicting || txMetaData.Locked || txMetaData.Creating {
-		return nil, nil
-	}
-
 	// A record with no inpoints is checked against the chain below instead. A record
 	// with heights that do not pair up with its block ids cannot be.
 	listsInputs := len(txMetaData.TxInpoints.ParentTxHashes) > 0
+
+	// At utxostore_laneMigration lanes the mined write has stopped, so a record mined since the
+	// switch lists no block: one that lists its inputs is judged by its own lane position on the main
+	// chain's rows instead. A record with no inpoints, a snapshot import, is judged by its block list
+	// as before.
+	byLanes := listsInputs && v.stopsMinedWrites()
+
+	if (len(minedBlockIDs) == 0 && !byLanes) || txMetaData.Conflicting || txMetaData.Locked || txMetaData.Creating {
+		return nil, nil
+	}
 
 	if listsInputs && !recordSpendsTxInputs(txMetaData, tx) {
 		return nil, nil
@@ -2634,7 +2640,7 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 		return nil, nil
 	}
 
-	onCurrentChain, chainErr := v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+	onCurrentChain, chainErr := v.graceOnCurrentChain(ctx, tx.TxIDChainHash(), txMetaData, minedBlockIDs, byLanes)
 	if chainErr != nil {
 		if ctx.Err() != nil {
 			return nil, nil
@@ -2670,6 +2676,95 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 	v.logger.Debugf("[Validate][%s] all parents absent, tx mined on current chain and not conflicting/locked/creating, assuming blessed (BlockIDs=%v)", txID, txMetaData.BlockIDs)
 
 	return txMetaData, nil
+}
+
+// graceOnCurrentChain reports whether the grace's record is mined on the current chain: by its block
+// list, or failing that, byLanes, by its own lane position on the main chain's rows. A position the
+// lane index cannot judge is an error, so the grace is retried rather than denied. A main-chain block
+// whose mined step has not inserted its rows yet reads not mined, as its block is not in the list
+// before its mined write lands.
+func (v *Validator) graceOnCurrentChain(ctx context.Context, hash *chainhash.Hash, record *meta.Data, minedBlockIDs []uint32, byLanes bool) (bool, error) {
+	if len(minedBlockIDs) > 0 || !byLanes {
+		onChain, err := v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+		if err != nil || onChain || !byLanes {
+			return onChain, err
+		}
+	}
+
+	pos, err := v.lanePosition(ctx, hash, record)
+	if err != nil {
+		return false, err
+	}
+
+	// The chain of the best block now, as the block list check asks, not the follower's main chain,
+	// which trails a reorg until it publishes.
+	best, _, err := v.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	p := lanereader.Current().PlaceOnChain(ctx, *best.Hash(), pos)
+	if p.Unjudged != "" {
+		return false, errors.NewServiceUnavailableError("the lane index cannot say whether %s is mined (%s)", hash, p.Unjudged)
+	}
+
+	return p.Mined, nil
+}
+
+// lanePosition is the stored record of hash's own lane position, read from the store when record
+// does not carry it.
+func (v *Validator) lanePosition(ctx context.Context, hash *chainhash.Hash, record *meta.Data) (uint64, error) {
+	if record.LanePosition != 0 {
+		return record.LanePosition, nil
+	}
+
+	stored, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
+	if err != nil {
+		return 0, err
+	}
+
+	return stored.LanePosition, nil
+}
+
+// lanePlacement is where the main chain mined the stored record of hash, by its own lane position
+// (lanereader.Reader.PlaceOnMain).
+func (v *Validator) lanePlacement(ctx context.Context, hash *chainhash.Hash, record *meta.Data) (lanereader.Placement, error) {
+	pos, err := v.lanePosition(ctx, hash, record)
+	if err != nil {
+		return lanereader.Placement{}, err
+	}
+
+	return lanereader.Current().PlaceOnMain(pos), nil
+}
+
+// lockedUnmined reports whether the stored record of hash is locked, not conflicting, and not mined:
+// by its block list, or at lanes by its own lane position on the main chain's rows, since the mined
+// write has stopped there. A record the lane index cannot judge, or whose position read fails, counts
+// as unmined and is logged, the answer that leads shed recovery to a reset. Its block list does not
+// settle it: at lanes a list can be stale.
+func (v *Validator) lockedUnmined(ctx context.Context, hash *chainhash.Hash, record *meta.Data) bool {
+	if !record.Locked || record.Conflicting {
+		return false
+	}
+
+	if !v.stopsMinedWrites() {
+		return len(record.BlockIDs) == 0
+	}
+
+	p, err := v.lanePlacement(ctx, hash, record)
+	if err != nil {
+		v.logger.Warnf("[Validator][%s] reading the lane position of a locked record failed; counting it as unmined: %v", hash, err)
+
+		return true
+	}
+
+	if p.Unjudged != "" {
+		v.logger.Warnf("[Validator][%s] the lane index cannot judge a locked record (%s); counting it as unmined", hash, p.Unjudged)
+
+		return true
+	}
+
+	return !p.Mined
 }
 
 // recordSpendsTxInputs reports whether the stored record lists exactly the
@@ -2770,7 +2865,7 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 // genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
 // every input from the store's own outputs closes that.
 func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput) ([]uint32, error) {
-	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil, nil)
+	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil, nil, nil)
 
 	return utxoHeights, err
 }
@@ -2785,9 +2880,22 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 // parent's lane position from the same answers. No read is added for it.
 // unminedLanes, set only with inputLanes, receives the position of each input's
 // parent the store reports unmined on the longest chain (ParentOutput.Unmined).
-func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64) ([]uint32, bool, error) {
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64, candidate *chainhash.Hash) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
+
+	// At lanes one judge of the candidate's chain serves every input, so a failed load is tried once
+	// per resolution; it is then dropped from the shared set, and the next validation tries again.
+	var judge *lanereader.ParentJudge
+	if candidate != nil && v.stopsMinedWrites() {
+		judge = v.laneJudge(ctx, *candidate)
+
+		defer func() {
+			if judge.LoadFailed() {
+				v.dropLaneJudge(*candidate, judge)
+			}
+		}()
+	}
 
 	var (
 		storeIdxs []int
@@ -2799,6 +2907,9 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		// transaction with an input this resolution finds invalid gets that verdict whatever its
 		// input order.
 		laneRefusal error
+		// laneUnjudged is the first parent whose height the lane index could not give, at lanes. Like
+		// laneRefusal it is returned only once every input has resolved without a verdict.
+		laneUnjudged error
 	)
 
 	for inputIdx, input := range tx.Inputs {
@@ -2858,6 +2969,15 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
+		if v.stopsMinedWrites() {
+			height, err := v.laneParentHeight(txID, parentTxHash, answer, judge)
+			if err != nil && laneUnjudged == nil {
+				laneUnjudged = err
+			}
+
+			utxoHeights[inputIdx] = height
+		}
+
 		input.PreviousTxSatoshis = answer.Satoshis
 		input.PreviousTxScript = answer.LockingScript
 
@@ -2881,7 +3001,103 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		}
 	}
 
+	if laneUnjudged != nil && laneRefusal == nil {
+		return nil, false, laneUnjudged
+	}
+
 	return finishParentLanes(utxoHeights, laneRefusal)
+}
+
+// stopsMinedWrites reports whether this node runs at utxostore_laneMigration lanes, where the mined
+// write has stopped: a record mined since the switch lists no block, and the lane rows answer where it
+// was mined.
+func (v *Validator) stopsMinedWrites() bool {
+	return v.settings != nil && v.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+}
+
+// laneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
+// (judge, of its parent's chain) or, with none, as for a mempool transaction, of the main chain, by
+// the parent's own lane position. It is the lowest of the record's height and the chain's answer, as
+// the record's chain-blind lowest height is at off. A row gives its block's height. A floor answer,
+// mined at least the settle depth deep, gives the record's height when it has one (mined before the
+// switch), else the index's anchor height: past the last era start (Chronicle) every height from the
+// switch to the anchor selects the same script-era flags, so the stand-in is exact for them, and
+// BIP68 runs only below Genesis, where a floor answer with no recorded height is an error rather than
+// a guess. Not mined keeps the record's height; with none, a block still without rows included, it is
+// the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
+// judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
+// coinbase lane, created before lanes with its block in its record, keeps the record's answer.
+func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
+	recorded := unconfirmedParentHeight
+	if answer.Status == utxo.ParentOutputMined {
+		recorded = answer.Height
+	}
+
+	if lanereader.UnjudgedCoinbase(answer.IsCoinbase, answer.LanePosition) {
+		return recorded, nil
+	}
+
+	var p lanereader.Placement
+	if judge != nil {
+		p = judge.Place(answer.LanePosition)
+	} else {
+		p = lanereader.Current().PlaceOnMain(answer.LanePosition)
+	}
+
+	switch {
+	case p.Unjudged != "":
+		return recorded, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined (%s)", txID, parent, p.Unjudged)
+	case !p.Mined:
+		return recorded, nil
+	case !p.Settled:
+		return min(p.Height, recorded), nil
+	case recorded != unconfirmedParentHeight:
+		return recorded, nil
+	case p.AnchorHeight < v.settings.ChainCfgParams.GenesisActivationHeight:
+		return recorded, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, before Genesis, where its exact height is needed and no record holds it", txID, parent, p.AnchorHeight)
+	}
+
+	return p.AnchorHeight, nil
+}
+
+// dropLaneJudge forgets judge, whose load failed, so the next validation against candidate builds a
+// new one and tries the load again rather than repeat the failure while the snapshot holds.
+func (v *Validator) dropLaneJudge(candidate chainhash.Hash, judge *lanereader.ParentJudge) {
+	v.laneJudgesMu.Lock()
+	defer v.laneJudgesMu.Unlock()
+
+	if v.laneJudges[candidate] == judge {
+		delete(v.laneJudges, candidate)
+	}
+}
+
+// maxLaneJudges bounds the candidate chains laneJudge keeps for one lane index snapshot.
+const maxLaneJudges = 16
+
+// laneJudge is the lane judge of the chain ending at candidate, shared by every validation against
+// that candidate while the lane index snapshot stays the same: loading a chain's view walks every
+// block the index holds, too costly once per transaction. A new snapshot starts the set again, and a
+// judge whose load failed is dropped (dropLaneJudge).
+func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *lanereader.ParentJudge {
+	r := lanereader.Current()
+	snap := r.Snapshot()
+
+	v.laneJudgesMu.Lock()
+	defer v.laneJudgesMu.Unlock()
+
+	if v.laneJudgesSnap != snap || len(v.laneJudges) >= maxLaneJudges {
+		v.laneJudgesSnap, v.laneJudges = snap, make(map[chainhash.Hash]*lanereader.ParentJudge)
+	}
+
+	judge, ok := v.laneJudges[candidate]
+	if !ok {
+		// The judge outlives this request, so its load must not end with this request's context;
+		// the load is bounded on its own (lanereader's prepareTimeout).
+		judge = r.ParentJudge(context.WithoutCancel(ctx), candidate)
+		v.laneJudges[candidate] = judge
+	}
+
+	return judge
 }
 
 // finishParentLanes ends a parent resolution in which no input gave a verdict: with the strict lane
@@ -3798,19 +4014,20 @@ func (v *Validator) handoffFloor() time.Duration {
 //
 // # Verify-after-delete
 //
-// The ordering argument only holds if the delete actually deleted. This method
-// holds a utxo.Store INTERFACE and calls DeleteComplete (the cascading delete that
-// removes the master record first, then the pagination children and the external
-// blob, so a paginated transaction leaves nothing behind); its nil return is only as
-// trustworthy as the concrete implementation behind the interface. A decorator
-// could report success without the record having actually left the store — a cache
-// layer whose delete only touches its own cache is the illustrative case.
-// Trusting a nil return there would convert the safe intermediate state into the
-// dangerous one while believing it succeeded. So the record is read back, and
-// anything other than "genuinely gone" aborts before unspending — a generic guard
-// that holds for every decorator in the stack, including ones not yet written.
+// The ordering argument only holds if the delete actually deleted. This method hands
+// the whole unwind to the store's DeleteCompleteAndUnspend, so how that is established
+// depends on the store. The utxoset store deletes, checks and restores in one database
+// transaction under the lock every create of the transaction takes, and reads nothing
+// back: a failure before the commit rolls the whole call back, and a failed commit leaves
+// either state, reported as unverified. The other stores run
+// utxo.DeleteCompleteThenUnspend, which is what the rest of this section describes. It
+// calls DeleteComplete (the cascading delete that removes the master record first, then
+// the pagination children and the external blob) and reads the record back, because a
+// nil return is only as trustworthy as the implementation behind the interface. Anything
+// other than "genuinely gone" aborts before unspending. A decorator that implements
+// DeleteCompleteAndUnspend itself decides its own outcome.
 //
-// On the created-record shape the read-back runs TWICE, and the second one answers a
+// In that stepwise form, on the created-record shape the read-back runs TWICE, and the second one answers a
 // different question. The first establishes that the delete reached the record. The
 // second, immediately before the unspend, establishes that the record has not come
 // BACK: the delete writes no tombstone, so a concurrent submission of the same txid
@@ -3863,14 +4080,11 @@ func (v *Validator) handoffFloor() time.Duration {
 // treated as inconclusive, which converts most transient store errors into a
 // definitive answer.
 //
-// Aborting leaves the transaction as the shed found it (present, Locked, inputs
-// spent) whenever the record is still readable — under the master-first cascade
-// that means the master delete itself failed and nothing else was touched, so the
-// unmined reload is still the backstop it always was. The read-back is what
-// establishes which case this is, which is why it runs even when the delete
-// reported an error. That makes the unwind correct through every decorator in the
-// stack, including ones not yet written, at the cost of one GetMeta on a path that
-// only runs when the node is already shedding.
+// Whenever a record is readable, the unwind stops before reversing the inputs. A
+// readable record does not show that the delete failed: a concurrent submission can have
+// recreated it after the delete. In the stepwise form the read-back is what makes the
+// stop, which is why it runs even when the delete reported an error, at the cost of one
+// GetMeta on a path that only runs when the node is already shedding.
 //
 // # Preconditions, each naming the code that enforces it
 //
@@ -3888,8 +4102,7 @@ func (v *Validator) handoffFloor() time.Duration {
 //     store's DeleteComplete refuses, with the record left in place, while a
 //     roll-forward still holds a spend lease on the record: its spend of the inputs
 //     could otherwise land after the unspend below. A refused delete takes the
-//     "master still present" arm, which leaves the transaction locked for the
-//     unmined reload.
+//     delete-failed arm, which reverses nothing.
 //
 //     Read that in one direction only. It means this call never undoes another
 //     submitter's STORE WORK. The converse is NOT claimed: a concurrent duplicate
@@ -3920,8 +4133,9 @@ func (v *Validator) handoffFloor() time.Duration {
 //     the spend-only shape (SpendOnly returns the spends and nil metadata), so "an
 //     empty spend set is a no-op" is not the argument and never was.
 //
-//   - The unwind is NOT serialised against a concurrent submission of the same
-//     txid: there is no per-txid lock and the delete leaves no tombstone, so a
+//   - In the stepwise form the unwind is NOT serialised against a concurrent
+//     submission of the same txid (the utxoset store's one-transaction form is, by
+//     the create lock): there is no per-txid lock and the delete leaves no tombstone, so a
 //     resubmission can recreate the record and take ownership of spends that are
 //     byte-identical to ours. The gate immediately before the unspend narrows that
 //     window to one store round trip; it does not eliminate it, and
@@ -3944,9 +4158,8 @@ func (v *Validator) handoffFloor() time.Duration {
 //     ErrTxExists comment in Validate).
 //
 // Failure is best-effort and never fatal: every arm logs the txid AND the outpoints
-// and meters. What it falls back to depends on where the delete failed: while the
-// master record is still present the transaction is left Locked for the unmined reload,
-// but once the master is gone there is nothing left to leave Locked — the inputs are
+// and meters. What it falls back to depends on where the delete failed: while a
+// record is readable the unwind reverses nothing, but once the master is gone there is nothing left to leave Locked — the inputs are
 // then unspent unless that unspend itself fails, and only unreachable residue (orphan
 // pagination children, an external blob) can survive, counted by
 // shed_unwind_residue_total. The error returned to the validation caller stays the
@@ -3957,7 +4170,8 @@ func (v *Validator) handoffFloor() time.Duration {
 // The context is bounded by shedUnwindTimeout (validator_shedUnwindTimeout), because
 // the one it inherits is detached from the caller and a wedged store would otherwise
 // park an ingest goroutine on a best-effort cleanup path. That bound is ONE budget for
-// the whole sequence — the cascade, BOTH verify passes and the unspend together — so a
+// the whole call. In the stepwise form that is the cascade, BOTH verify passes and the
+// unspend together, so a
 // slow store spends it on the earlier phases and each pass can get fewer attempts than
 // shedUnwindVerifyAttempts before failing closed. The second pass is the one that goes
 // first: the cascade and the first pass can consume the budget between them, cutting it
@@ -3969,171 +4183,59 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	ctx, cancel := context.WithTimeout(ctx, v.shedUnwindTimeout())
 	defer cancel()
 
-	txHash := tx.TxIDChainHash()
-
-	// pendingErr carries a delete failure whose residue was proved harmless past the
-	// unspend, so a caller observing the outcome still sees the failure.
-	var pendingErr error
-
-	// failureCounted keeps shed_unwind_failures_total per-unwind. The residue arm
-	// below counts a delete failure and then falls through to the unspend, so without
-	// this a single unwind that failed twice would move the counter twice.
-	failureCounted := false
-
-	if createdRecord {
-		deleteErr := v.utxoStore.DeleteComplete(ctx, txHash)
-		if deleteErr != nil {
-			prometheusValidatorShedUnwindFailures.Inc()
-
-			failureCounted = true
-		}
-
-		// Verify-after-delete: only unspend once the record is provably gone. The
-		// read-back runs even after a failed delete: under the master-first cascade a
-		// failure can mean either "nothing was touched" or "the master is gone and the
-		// residue is unreachable", and only the master read tells the two apart.
-		gone, verifyErr := v.verifyRecordDeleted(ctx, txHash)
-
-		switch {
-		case gone && deleteErr != nil:
-			prometheusValidatorShedUnwindResidue.Inc()
-			v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so nothing mineable survives and the inputs are being unspent; orphan pagination children may remain until a create of the same transaction adopts them, and an external blob may remain and simply be kept by that create, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), deleteErr)
-
-			pendingErr = deleteErr
-		case gone:
-			// Provably deleted; fall through to the unspend.
-		case verifyErr == nil && deleteErr != nil:
-			v.logger.Errorf("[unwindShed][%s] complete delete failed with the master record still present, so the transaction is intact and stays locked for the unmined reload to restore, outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), deleteErr)
-
-			return deleteErr
-		case verifyErr == nil:
-			prometheusValidatorShedUnwindAborted.Inc()
-			v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
-
-			return errors.NewProcessingError("[unwindShed][%s] record survived a successful delete", txID)
-		default:
-			prometheusValidatorShedUnwindUnverified.Inc()
-			v.logger.Errorf("[unwindShed][%s] could not confirm the shed transaction record was deleted after %d attempts; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, shedUnwindVerifyAttempts, unwindOutpoints(spentUtxos), verifyErr)
-
-			return verifyErr
-		}
+	err := v.utxoStore.DeleteCompleteAndUnspend(ctx, tx.TxIDChainHash(), spentUtxos, createdRecord)
+	if err == nil {
+		return nil
 	}
 
-	if len(spentUtxos) == 0 {
-		return pendingErr
-	}
-
-	// BOTH shapes must prove no record owns these spends before freeing them, so this
-	// gate is deliberately NOT conditioned on createdRecord:
-	//
-	//   - created-record shape: the record can REAPPEAR between the delete and here.
-	//     There is no tombstone, so a concurrent submission of the same txid recreates
-	//     it and its spends are indistinguishable from ours (SpendingData is
-	//     {txid, vin}).
-	//   - spend-only shape (SkipUtxoCreation): this call created nothing, so it never
-	//     took the already-exists early return and a record for this txid can have
-	//     pre-existed the whole call. The store's spend is idempotent for the same
-	//     spender, so the spend succeeded against it and the ownership check cannot
-	//     tell the two submissions apart. Any record present is therefore one this
-	//     call does not own.
-	//
-	// Unspending in either case would free inputs a live transaction owns, which is
-	// consensus-visible; leaving them spent is node-local and recoverable, so every
-	// abort arm fails closed.
-	//
-	// The abort arms are kept apart because they are different operator problems: a
-	// readable record after a delete this call performed means a competing submission
-	// recreated it, a readable record on the spend-only shape means one was there all
-	// along, and a read that kept failing establishes nothing at all. Folding them
-	// would make shed_unwind_reappeared_total unusable as the signal that per-txid
-	// serialisation is actually needed.
-	//
-	// Residual, not closed here: a record DAH-evicted while still mined reads as
-	// absent, so the gate allows the unspend. That is a pre-existing property of the
-	// whole unwind — the created-record shape has the same hole via a resubmission
-	// whose record has been evicted — and closing it needs a mined-outpoint proof the
-	// unwind has no cheap way to obtain.
-	gone, verifyErr := v.verifyRecordDeleted(ctx, txHash)
-
-	switch {
-	case gone:
-		// Provably nothing to protect; fall through to the unspend.
-	case verifyErr == nil && createdRecord:
-		prometheusValidatorShedUnwindReappeared.Inc()
-		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
-
-		return errors.NewProcessingError("[unwindShed][%s] record reappeared before unspend", txID)
-	case verifyErr == nil:
-		prometheusValidatorShedUnwindUnownedRecord.Inc()
-		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
-
-		return errors.NewProcessingError("[unwindShed][%s] record present on the spend-only shed shape", txID)
-	default:
-		prometheusValidatorShedUnwindUnverified.Inc()
-		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction after %d attempts; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, shedUnwindVerifyAttempts, unwindOutpoints(spentUtxos), verifyErr)
-
-		return verifyErr
-	}
-
-	if err := v.utxoStore.Unspend(ctx, spentUtxos); err != nil {
-		// One unwind, one failure. The residue arm above falls through to here with a
-		// delete failure already counted, and the metrics reference asks operators to
-		// pair this counter with the residue and aborted counters — arithmetic that
-		// only works if it counts unwinds rather than failing operations.
-		if !failureCounted {
-			prometheusValidatorShedUnwindFailures.Inc()
-		}
-
-		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable and need operator recovery: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
+	unwindErr, ok := utxo.AsUnwindError(err)
+	if !ok {
+		// A store that names no outcome is read as one that touched nothing it could not take back:
+		// the inputs stay spent, which is the fail-closed side.
+		prometheusValidatorShedUnwindFailures.Inc()
+		v.logger.Errorf("[unwindShed][%s] unwind failed; outpoints %s may stay spent and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
 
 		return err
 	}
 
-	return pendingErr
-}
-
-// verifyRecordDeleted reports whether the record is provably gone, retrying a failed
-// read a bounded number of times before giving up.
-//
-// Return shapes:
-//
-//	(true, nil)    ErrTxNotFound: provably deleted, safe to unspend.
-//	(false, nil)   the record is readable, so the delete did not reach the record
-//	               (a decorator whose delete only touches its cache is the
-//	               illustrative case). Conclusive, so it is not retried.
-//	(false, err)   inconclusive after every attempt. The caller fails closed.
-//
-// The wait between attempts selects on ctx.Done() so shedUnwindTimeout actually cuts
-// the retry short rather than being carried and ignored.
-func (v *Validator) verifyRecordDeleted(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
-	var lastErr error
-
-	for attempt := 0; attempt < shedUnwindVerifyAttempts; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(shedUnwindVerifyBackoff)
-
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-
-				return false, ctx.Err()
-			case <-timer.C:
-			}
-		}
-
-		err := v.utxoStore.GetMeta(ctx, txHash, &meta.Data{})
-
-		switch {
-		case err == nil:
-			return false, nil
-		case errors.Is(err, errors.ErrTxNotFound):
-			return true, nil
-		default:
-			lastErr = err
-		}
+	// One unwind, one failure: a delete failure and a later unspend failure in the same unwind
+	// count once, because the metrics reference pairs this counter with the residue and aborted
+	// counters.
+	if unwindErr.DeleteErr != nil || unwindErr.Outcome == utxo.UnwindUnspendFailed {
+		prometheusValidatorShedUnwindFailures.Inc()
 	}
 
-	return false, lastErr
+	// A delete that failed after the master record was gone leaves only unreachable residue, and the
+	// unwind went on to the unspend, whether or not that then succeeded.
+	if unwindErr.Outcome == utxo.UnwindResidue || (unwindErr.Outcome == utxo.UnwindUnspendFailed && unwindErr.DeleteErr != nil) {
+		prometheusValidatorShedUnwindResidue.Inc()
+		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so nothing mineable survives and the inputs are being unspent; orphan pagination children may remain until a create of the same transaction adopts them, and an external blob may remain and simply be kept by that create, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
+	}
+
+	switch unwindErr.Outcome {
+	case utxo.UnwindResidue:
+	case utxo.UnwindDeleteFailed:
+		v.logger.Errorf("[unwindShed][%s] unwind stopped before reversing the inputs (the error says which step failed); outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
+	case utxo.UnwindRecordSurvived:
+		prometheusValidatorShedUnwindAborted.Inc()
+		v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
+	case utxo.UnwindDeleteUnverified:
+		prometheusValidatorShedUnwindUnverified.Inc()
+		v.logger.Errorf("[unwindShed][%s] could not confirm the shed transaction record was deleted (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
+	case utxo.UnwindReappeared:
+		prometheusValidatorShedUnwindReappeared.Inc()
+		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+	case utxo.UnwindUnownedRecord:
+		prometheusValidatorShedUnwindUnownedRecord.Inc()
+		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+	case utxo.UnwindAbsenceUnverified:
+		prometheusValidatorShedUnwindUnverified.Inc()
+		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
+	default:
+		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable and need operator recovery: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
+	}
+
+	return err
 }
 
 // unwindOutpoints renders a spend set as a single-line, comma-separated
@@ -4877,7 +4979,7 @@ func (v *Validator) knownTxResubmission(ctx context.Context, tx *bt.Tx, spends [
 
 	v.logger.Debugf("[Validate][%s] inputs already spent by this same transaction, which the store holds; treating it as a resubmission", tx.TxIDChainHash())
 
-	if existing.Locked && len(existing.BlockIDs) == 0 {
+	if v.lockedUnmined(ctx, tx.TxIDChainHash(), existing) {
 		prometheusValidatorExistingTxLockedUnmined.Inc()
 
 		v.logger.Warnf("[Validate][%s] resubmit of an existing transaction that is locked and unmined; returning success, recovery is the unmined reload's unlock", tx.TxIDChainHash())

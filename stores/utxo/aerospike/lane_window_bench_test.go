@@ -133,6 +133,11 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 
 	time.Sleep(10 * time.Millisecond)
 	benchLaneWindowWrite(b, store, &seed, (shape.windowBlocks-shape.unminedBlocks)*shape.perBlock, false)
+
+	// Every record written from here on is unmined: its position is above minedTo. These are what the
+	// reload at rows wants whole; the rows call the rest mined.
+	minedTo := uint64(seed.Load())
+
 	benchLaneWindowWrite(b, store, &seed, shape.unminedBlocks*shape.perBlock, true)
 
 	policy := as.NewWritePolicy(0, as.TTLDontUpdate)
@@ -173,7 +178,16 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 	st, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 
-	walk, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: time.Now().Add(time.Hour)}, func([]utxo.LaneWindowRecord) error { return nil })
+	walk, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Wants: func(pos uint64) bool {
+		_, p := lane.Unpack(pos)
+
+		return p > minedTo
+	}}, func([]utxo.LaneWindowRecord) error { return nil })
+	require.NoError(b, err)
+
+	reload := walk
+
+	walk, err = store.ReadLaneWindow(ctx, utxo.LaneWindow{From: time.Now().Add(time.Hour)}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 
 	b.StopTimer()
@@ -181,6 +195,7 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 	require.Equal(b, shape.unminedBlocks*shape.perBlock, today)
 	require.Equal(b, uint64(shape.windowBlocks*shape.perBlock+shape.touchedOld), st.Records)
 	require.Zero(b, walk.Records)
+	require.Equal(b, st.Records, reload.Records)
 
 	b.ReportMetric(float64(today), "today_records")
 	b.ReportMetric(todayTook.Seconds(), "today_s")
@@ -188,10 +203,12 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 	b.ReportMetric(st.Duration.Seconds(), "window_s")
 	b.ReportMetric(float64(st.Bytes)/float64(st.Records), "window_bytes/record")
 	b.ReportMetric(float64(st.Records)/float64(today), "read_ratio")
+	b.ReportMetric(reload.Duration.Seconds(), "reload_s")
 	b.ReportMetric(walk.Duration.Seconds(), "index_walk_s")
 	b.ReportMetric(float64(total)/walk.Duration.Seconds(), "index_entries/s")
 
-	b.Logf("%s: %d records; today read %d in %s; window read %d (%d old parents touched), %d bytes, in %s: ratio %.1f, %.0f records/s; empty window (index walk) %s, %.0f entries/s",
+	b.Logf("%s: %d records; today read %d in %s; window read %d (%d old parents touched), %d bytes, in %s: ratio %.1f, %.0f records/s; the reload's read at rows, unmined records whole, %d bytes in %s; empty window (index walk) %s, %.0f entries/s",
 		shape.name, total, today, todayTook, st.Records, shape.touchedOld, st.Bytes, st.Duration,
-		float64(st.Records)/float64(today), float64(st.Records)/st.Duration.Seconds(), walk.Duration, float64(total)/walk.Duration.Seconds())
+		float64(st.Records)/float64(today), float64(st.Records)/st.Duration.Seconds(), reload.Bytes, reload.Duration,
+		walk.Duration, float64(total)/walk.Duration.Seconds())
 }

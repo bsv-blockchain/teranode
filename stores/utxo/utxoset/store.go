@@ -602,7 +602,7 @@ func (s *Store) Close(_ context.Context) error {
 
 func (s *Store) Health(ctx context.Context, _ bool) (int, string, error) {
 	if err := s.pool.Ping(ctx); err != nil {
-		return 503, "utxoset: unreachable", err
+		return 503, "utxoset: unreachable", errors.NewStorageError("[utxoset][Health] ping", err)
 	}
 
 	return 200, "utxoset: ok", nil

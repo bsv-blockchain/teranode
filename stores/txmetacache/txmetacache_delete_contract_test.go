@@ -116,6 +116,10 @@ func (s *deleteCompleteFailingStore) DeleteComplete(_ context.Context, _ *chainh
 	return s.err
 }
 
+func (s *deleteCompleteFailingStore) DeleteCompleteAndUnspend(_ context.Context, _ *chainhash.Hash, _ []*utxo.Spend, _ bool) error {
+	return s.err
+}
+
 // TestTxMetaCache_DeleteComplete_EvictsEvenWhenTheDurableDeleteFails pins the
 // eviction as unconditional.
 //
@@ -150,16 +154,21 @@ func TestTxMetaCache_DeleteComplete_EvictsEvenWhenTheDurableDeleteFails(t *testi
 	cache, ok := c.(*TxMetaCache)
 	require.True(t, ok)
 
-	hash := testHash(17)
-	require.NoError(t, cache.SetCache(&hash, testMeta()))
+	for i, del := range []func(*chainhash.Hash) error{
+		func(h *chainhash.Hash) error { return cache.DeleteComplete(ctx, h) },
+		func(h *chainhash.Hash) error { return cache.DeleteCompleteAndUnspend(ctx, h, nil, true) },
+	} {
+		hash := testHash(17 + i)
+		require.NoError(t, cache.SetCache(&hash, testMeta()))
 
-	_, found := cache.GetMetaCached(ctx, hash)
-	require.True(t, found, "precondition: the entry is in the cache")
+		_, found := cache.GetMetaCached(ctx, hash)
+		require.True(t, found, "precondition: the entry is in the cache")
 
-	require.Error(t, cache.DeleteComplete(ctx, &hash), "the durable failure is still propagated to the caller")
+		require.Error(t, del(&hash), "the durable failure is still propagated to the caller")
 
-	_, found = cache.GetMetaCached(ctx, hash)
-	require.False(t, found, "the entry must be evicted even though the durable delete failed")
+		_, found = cache.GetMetaCached(ctx, hash)
+		require.False(t, found, "the entry must be evicted even though the durable delete failed")
+	}
 }
 
 // TestTxMetaCache_BeginCreateFirstRollback_DelegatesAndEvicts pins that the marker call reaches

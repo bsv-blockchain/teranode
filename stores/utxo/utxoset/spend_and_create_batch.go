@@ -357,6 +357,24 @@ func batchCreateLockIDs(batch []*spendAndCreateItem) [][]byte {
 	return lockIDs
 }
 
+// batchCreateIDs is the id each active item creates under, in the spend plan's item order, and nil
+// for an item that creates nothing.
+func batchCreateIDs(batch []*spendAndCreateItem, active []int) []*chainhash.Hash {
+	ids := make([]*chainhash.Hash, len(active))
+
+	for k, i := range active {
+		item := batch[i]
+		if item.tx == nil || item.options.SpendOnly || item.options.CreateOnly {
+			continue
+		}
+
+		id := createTxID(item.tx, item.options)
+		ids[k] = &id
+	}
+
+	return ids
+}
+
 // countSpendFailures is how many of an item's spends failed, and the first failure's error.
 func countSpendFailures(spends []*utxo.Spend) (int, error) {
 	var (
@@ -496,6 +514,13 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 		if err = s.runSpendPlan(ctx, dbTx, plan); err != nil {
 			rollback()
 			return results, rejected, false, err
+		}
+
+		if len(plan.replayed) > 0 {
+			if err = s.refuseRecreatedReplays(ctx, dbTx, plan, batchCreateIDs(batch, active)); err != nil {
+				rollback()
+				return results, rejected, false, err
+			}
 		}
 
 		survivors := active[:0]

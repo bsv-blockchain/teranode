@@ -275,14 +275,14 @@ SELECT k FROM claim`
 // At any other retention the store's own reach, Store.claimReach, is the largest journal retention
 // allowed plus one journal partition plus one tx_mined partition; see deriveHorizons.
 //
-// The danger the probe guards against is a fully spent transaction being re-offered as
-// unmined and created a second time. For that its spend phase has to pass as a replay of its
-// own spends, which needs the undo copies of the outputs it spent to still exist; those are
-// due to drop 1,728 blocks after the spend, and the spend is at or after the height the
-// transaction was mined at. So a transaction mined more than 2,016 blocks ago has had its undo
-// copies due for at least 288 blocks. The lookup floor of 576 is NOT safe here: a transaction
-// mined between 576 and 1,727 blocks ago, fully spent since, would pass the spend phase as a
-// self-replay and be out of the lookup floor's sight, so the claim would take.
+// The probe answers a re-offer of a transaction whose containment rows the store holds. A fully
+// spent transaction re-offered as unmined passes its spend phase as a replay of its own spends
+// while the undo copies of the outputs it spent exist, up to 1,728 blocks after the spend, and
+// the spend is at or after the height it was mined at, so a reach of 2,016 covers every such
+// replay. The lookup floor of 576 would not. A replay by a transaction with no identity row,
+// containment row or output is refused before the claim, in the spend phase
+// (refuseRecreatedReplays); at the lanes stage blocks above the checkpoint write no containment
+// rows, so that refusal is what stops the re-offer there.
 const referenceClaimReach = 2_016
 
 // claimFloor is the lower bound, a height, of the create claims' containment probe: a scalar

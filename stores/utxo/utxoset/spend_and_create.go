@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -214,7 +215,10 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		}
 	}()
 
-	var spends []*utxo.Spend
+	var (
+		spends   []*utxo.Spend
+		createID *chainhash.Hash
+	)
 
 	if !options.CreateOnly && !options.SpendOnly {
 		// The transaction's lock is taken BEFORE its spends, not only before the create's claim.
@@ -227,10 +231,12 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		if err = s.lockTxids(ctx, dbTx, [][]byte{id[:]}); err != nil {
 			return nil, nil, err
 		}
+
+		createID = &id
 	}
 
 	if !options.CreateOnly {
-		spends, err = s.spendIn(ctx, dbTx, tx, blockHeight, options.IgnoreFlags)
+		spends, err = s.spendIn(ctx, dbTx, tx, blockHeight, createID, options.IgnoreFlags)
 		if err != nil {
 			return nil, spends, err
 		}
