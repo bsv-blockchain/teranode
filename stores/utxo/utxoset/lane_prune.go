@@ -1012,7 +1012,8 @@ SELECT DISTINCT k.spender
 var youngSpendQuery = youngSpendSQL
 
 // youngSpenders returns the txids, of those in byLeaf, with a spend the journal recorded above
-// cut: one read of their inputs per leaf, then one probe of the journal. A transaction with no
+// cut. Each leaf's inputs are read in closed pages of at most laneInputsBudget bytes, and the journal
+// is probed in chunks of youngSpendChunk inputs. A transaction with no
 // inputs recorded has no spend to read; its spends were never carried, so they sit near its
 // created_height, which retireBatch has already checked.
 func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut uint32) (map[string]struct{}, error) {

@@ -1109,11 +1109,17 @@ func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
 
 			var byLeaf [8]laneLeafKeys
 
-			// Three spenders, so a one-transaction read leaves a rest in some leaf or another.
+			// Three spenders, two of them in one leaf, so a one-transaction read leaves a rest there.
+			shared := false
+
 			for _, tx := range []*bt.Tx{f.settled, f.shallow, f.forkOnly} {
 				id := hashBytes(tx)
-				byLeaf[LeafFor(id)&7].txids = append(byLeaf[LeafFor(id)&7].txids, id)
+				k := &byLeaf[LeafFor(id)&7]
+				k.txids = append(k.txids, id)
+				shared = shared || len(k.txids) > 1
 			}
+
+			require.True(t, shared, "two of the spenders share a leaf")
 
 			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
