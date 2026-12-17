@@ -1359,14 +1359,14 @@ func TestIndexSpilledLookupsBesideWriters(t *testing.T) {
 func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	c := newSpillChain(t, 100, 0)
 	c.add(1, 0, 1, holed(t, 3, 1, 100))
-	c.add(2, 1, 2, rowsOf(t, 3, 11))
-	c.tip(2)
+	c.add(7, 1, 2, rowsOf(t, 3, 11))
+	c.tip(7)
 
 	main := c.idx.Snapshot().Main()
 
 	require.Equal(t, Answer{Via: ViaUnread}, main.Lookup(Pack(3, 16)), "a cold cache cannot answer at once")
 	require.Equal(t, Answer{}, main.LookupWait(t.Context(), Pack(3, 16)), "a hole of the spilled row, read back")
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, main.LookupWait(t.Context(), Pack(3, 11)), "a held row answers without a read")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, main.LookupWait(t.Context(), Pack(3, 11)), "a held row answers without a read")
 
 	failing := newSpillChain(t, 100, 0)
 	failing.store.fail.Store(true)
@@ -1429,4 +1429,19 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	start = time.Now()
 	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "read back while the queue stays busy")
 	require.Less(t, time.Since(start), 10*time.Second)
+
+	// The reader is held on block 3. A wait taken after a block it has already settled returns at
+	// once, so a read landing between a look and its wait is not missed; one after the latest waits.
+	seen := blocked.over.Settled()
+	require.Positive(t, seen)
+
+	idle, err := blocked.over.WaitRead(t.Context(), seen-1)
+	require.NoError(t, err)
+	require.False(t, idle)
+
+	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err = blocked.over.WaitRead(short, seen)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

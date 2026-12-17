@@ -697,8 +697,16 @@ var lookupWaitBound = 30 * time.Second
 // whole queue, which other lookups can keep busy. A row that cannot be read back still answers
 // ViaUnread.
 func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
+	over := v.snap.over
+	if over == nil {
+		return v.Lookup(pos)
+	}
+
+	// Settled is taken before each look, so a read that lands between the look and the wait wakes it.
+	seen := over.Settled()
+
 	a := v.Lookup(pos)
-	if a.Via != ViaUnread || v.snap.over == nil {
+	if a.Via != ViaUnread {
 		return a
 	}
 
@@ -706,15 +714,17 @@ func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
 	defer cancel()
 
 	for idles := 0; a.Via == ViaUnread && idles < lookupWaitTries; {
-		idle, err := v.snap.over.WaitRead(waitCtx)
+		idle, err := over.WaitRead(waitCtx, seen)
 		if err != nil {
-			break
+			// The row may have been read as the wait ended.
+			return v.Lookup(pos)
 		}
 
 		if idle {
 			idles++
 		}
 
+		seen = over.Settled()
 		a = v.Lookup(pos)
 	}
 

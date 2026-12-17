@@ -71,8 +71,9 @@ type Overflow struct {
 	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
 	idle chan struct{}
 	// readDone closes when the background reader settles a block or ends, for WaitRead; nil while
-	// no WaitRead waits.
+	// no WaitRead waits. settled counts the blocks the reader has settled.
 	readDone chan struct{}
+	settled  uint64
 	// asks numbers the asks of queued and read rows, so the row asked for last is admitted last.
 	asks uint64
 	// mismatch, when set, is told of each row a read returned that does not match its entry.
@@ -298,17 +299,27 @@ func (o *Overflow) Wait(ctx context.Context) error {
 	}
 }
 
-// WaitRead waits until the background reader settles one more block or ends, or ctx ends, and
-// reports whether no reader runs after it. With no reader running it returns at once. Unlike Wait it
-// does not wait for the whole queue, which other lookups can keep from emptying, so a caller after
-// one row asks again after each read.
-func (o *Overflow) WaitRead(ctx context.Context) (idle bool, err error) {
+// Settled is how many blocks the background reader has settled, for WaitRead.
+func (o *Overflow) Settled() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	return o.settled
+}
+
+// WaitRead waits until the background reader has settled more than after blocks (Settled), or ends,
+// or ctx ends, and reports whether no reader runs after it. With more settled already, or no reader
+// running, it returns at once. Unlike Wait it does not wait for the whole queue, which other lookups
+// can keep from emptying: a caller after one row takes Settled before it looks, and asks again after
+// each read, so a read that lands between its look and its wait is not missed.
+func (o *Overflow) WaitRead(ctx context.Context, after uint64) (idle bool, err error) {
 	o.mu.Lock()
 
-	if o.idle == nil {
+	if o.settled > after || o.idle == nil {
+		idle = o.idle == nil
 		o.mu.Unlock()
 
-		return true, nil
+		return idle, nil
 	}
 
 	if o.readDone == nil {
@@ -332,6 +343,8 @@ func (o *Overflow) WaitRead(ctx context.Context) (idle bool, err error) {
 
 // readSettled wakes the WaitRead calls waiting for the reader's next block. The caller holds the mutex.
 func (o *Overflow) readSettled() {
+	o.settled++
+
 	if o.readDone != nil {
 		close(o.readDone)
 		o.readDone = nil
