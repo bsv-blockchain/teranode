@@ -1550,7 +1550,7 @@ func TestRunningCapUnlockPassesOverAMissingRecord(t *testing.T) {
 	// reads past the deadline stop between batches, keeping those not read
 	readKeys, timeout := capReadmitReadKeys, capStoreTimeout
 	capReadmitReadKeys, capStoreTimeout = 1, 50*time.Millisecond
-	f.store.readDelay = 40 * time.Millisecond
+	f.store.readDelay = capStoreTimeout + 10*time.Millisecond
 
 	t.Cleanup(func() { capReadmitReadKeys, capStoreTimeout = readKeys, timeout })
 
