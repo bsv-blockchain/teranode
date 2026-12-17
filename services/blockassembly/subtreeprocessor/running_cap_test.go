@@ -1304,6 +1304,7 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
 			require.True(t, f.store.isLocked(stuck))
 
+			forkPoint := *f.tip.Hash()
 			f.indexLags = !rowsOnly
 			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
 			if c.empty102 {
@@ -1352,6 +1353,14 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
 			require.NoError(t, err)
 			require.Nil(t, held, "nor after a branch longer than the record")
+
+			// nor while a reorg onto another branch from block 100 is under way
+			winner := capTxHash("winner")
+			f.stp.forgetMinedCapDrops(nil, &winner, &forkPoint)
+
+			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "nor while a reorg that abandons block 101 is under way")
 		})
 	}
 }

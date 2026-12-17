@@ -211,10 +211,10 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 
 	j := &capLaneJudge{snap: lanereader.Current().Snapshot()}
 
-	// the moves as recorded for the block read: a move records itself before the block changes, and
-	// a second would drop that block's oldest
+	// the moves as recorded while the block read was block assembly's: each record keeps that
+	// block's moves, but a record made after the block changed may not
 	header, moves := stp.currentBlockHeader.Load(), stp.capMoveMined.Load()
-	for range 3 {
+	for {
 		again := stp.currentBlockHeader.Load()
 		if again == header {
 			break
@@ -1758,22 +1758,34 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, onto, par
 
 	prior := stp.capMoveMined.Load()
 
-	// the moves this one follows, newest first: a reorg's abandoned blocks take no place
+	// the last capMovesKept moves this one follows, and those block assembly's block follows, which
+	// the judge walks from until the block changes (a reorg's differ); a branch abandoned before
+	// takes no place
 	var moves []capMove
 
 	if prior != nil {
-		at := *parent
+		keep := make([]bool, len(*prior))
 
-		for i := len(*prior) - 1; i >= 0 && len(moves) < capMovesKept; i-- {
-			// capMovesKept and this one: until block assembly's block changes, the judge walks from
-			// the one before
-			if m := (*prior)[i]; m.block == at {
-				moves = append(moves, m)
-				at = m.parent
+		ancestry := func(at chainhash.Hash) {
+			for i, n := len(*prior)-1, 0; i >= 0 && n < capMovesKept; i-- {
+				if m := (*prior)[i]; m.block == at {
+					keep[i], at = true, m.parent
+					n++
+				}
 			}
 		}
 
-		slices.Reverse(moves)
+		ancestry(*parent)
+
+		if current := stp.currentBlockHeader.Load(); current != nil && *current.Hash() != *parent {
+			ancestry(*current.Hash())
+		}
+
+		for i, m := range *prior {
+			if keep[i] {
+				moves = append(moves, m)
+			}
+		}
 	}
 
 	moves = append(moves, move)
