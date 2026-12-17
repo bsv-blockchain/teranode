@@ -6313,13 +6313,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		}()
 
 		rollback := func() {
-			// the cap's records first, so a judge reading the block put back reads its records
-			stp.restoreCatchUpCapDrops()
+			// the cap's records cover both blocks while block assembly's changes back
+			finishCapMoves := stp.restoreCatchUpCapDrops()
 
 			stp.chainedSubtrees = originalChainedSubtrees
 			stp.currentSubtree.Store(originalCurrentSubtree)
 			stp.currentTxMap = originalCurrentTxMap
 			stp.currentBlockHeader.Store(currentBlockHeader)
+			finishCapMoves()
 			stp.setTxCountFromSubtrees()
 
 			if stp.storeQueue != nil {

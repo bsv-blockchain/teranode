@@ -861,6 +861,11 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 
 	// A transaction can have more distinct parents than Aerospike takes in one batch.
 	for chunk := range slices.Chunk(reads, creatingListReadBatch) {
+		// the Aerospike store's BatchDecorate does not stop for a cancelled context
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		if err := s.utxoStore.BatchDecorate(ctx, chunk, fields.UnminedSince, fields.LanePosition); err != nil {
 			return nil, err
 		}

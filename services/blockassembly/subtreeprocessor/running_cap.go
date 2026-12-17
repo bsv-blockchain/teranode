@@ -199,6 +199,9 @@ type capLaneJudge struct {
 	// moved is the positions of the drops the moves onto block assembly's block and its recorded
 	// ancestors mined (capMoveMined).
 	moved []map[uint64]struct{}
+	// partial is set when the view lacks some of the rows of block assembly's chain: it ends at the
+	// parent, or holds a block without rows (judgeParent).
+	partial bool
 }
 
 // newCapLaneJudge returns the judge at lanes, nil below it. Its view is the chain ending at block
@@ -254,11 +257,25 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 
 	if view, loaded := j.snap.ViewFrom(*header.Hash()); loaded {
 		j.view = view
+		j.partial = view != nil && view.HasBlocksWithoutRows()
 	} else if header.HashPrevBlock != nil {
 		j.view, _ = j.snap.ViewFrom(*header.HashPrevBlock)
+		j.partial = true
 	}
 
 	return j
+}
+
+// judgeParent is judge for a parent that was never dropped. Its block took it out of the pool, not
+// out of the dropped set, so the moves do not record it: while the view lacks rows of block
+// assembly's chain, "unmined" cannot be told from mined in a block without rows.
+func (j *capLaneJudge) judgeParent(pos uint64) capLaneVerdict {
+	v := j.judge(pos)
+	if v == capLaneUnmined && j.partial {
+		return capLaneUnjudged
+	}
+
+	return v
 }
 
 // judge answers for the packed lane position pos. Mined needs a row or floor of the view. A position
@@ -300,10 +317,26 @@ func (j *capLaneJudge) judge(pos uint64) capLaneVerdict {
 }
 
 // capUnlock is the store's SetLocked(false), capLockChunk hashes at a time, each call bounded by
-// capStoreTimeout. A chunk that fails ends it; the chunks before it are not undone.
+// capStoreTimeout. A chunk that fails ends it; the chunks before it are not undone. A chunk that fails
+// for a missing record (at lanes the pruner may delete a locked record) is unlocked a hash at a time,
+// passing over the missing ones.
 func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.Hash) error {
 	for start := 0; start < len(hashes); start += capLockChunk {
-		if err := stp.unlockWithin(ctx, hashes[start:min(start+capLockChunk, len(hashes))]); err != nil {
+		chunk := hashes[start:min(start+capLockChunk, len(hashes))]
+
+		err := stp.unlockWithin(ctx, chunk)
+		if err != nil && errors.Is(err, errors.ErrTxNotFound) {
+			err = nil
+
+			for _, hash := range chunk {
+				if oneErr := stp.unlockWithin(ctx, []chainhash.Hash{hash}); oneErr != nil && !errors.Is(oneErr, errors.ErrTxNotFound) {
+					err = oneErr
+					break
+				}
+			}
+		}
+
+		if err != nil {
 			return err
 		}
 	}
@@ -1539,7 +1572,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	blockHeights := make(map[uint32]uint32)
 
 	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 0 else
-	state := func(hash chainhash.Hash) (int, error) {
+	state := func(hash chainhash.Hash, parent bool) (int, error) {
 		r := reads[at[hash]]
 		if r.Err != nil {
 			if errors.Is(r.Err, errors.ErrTxNotFound) {
@@ -1554,7 +1587,12 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 		case r.Data == nil, r.Data.Conflicting:
 			return 0, nil
 		case judge != nil:
-			switch judge.judge(r.Data.LanePosition) {
+			verdict := judge.judge(r.Data.LanePosition)
+			if parent {
+				verdict = judge.judgeParent(r.Data.LanePosition)
+			}
+
+			switch verdict {
 			case capLaneMined:
 				return 2, nil
 			case capLaneUnjudged:
@@ -1572,7 +1610,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	ok := make([]bool, len(order))
 
 	for i, hash := range order {
-		own, err := state(hash)
+		own, err := state(hash, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1601,7 +1639,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 				continue
 			}
 
-			parentState, err := state(parent)
+			parentState, err := state(parent, true)
 			if err != nil {
 				return nil, err
 			}
@@ -1860,6 +1898,11 @@ func (stp *SubtreeProcessor) forgetCapDropsMinedBy(mined *SortedHashSet) *capFor
 // restoreForgottenCapDrops puts back the dropped hashes a failed move forgot, and the re-admission
 // notes it replaced.
 func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
+	stp.restoreCapForgotten(forgotten, true)
+}
+
+// restoreCapForgotten is restoreForgottenCapDrops, putting back the recorded moves only when moves is set.
+func (stp *SubtreeProcessor) restoreCapForgotten(forgotten *capForgotten, moves bool) {
 	if forgotten == nil {
 		return
 	}
@@ -1867,12 +1910,20 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
-	if forgotten.moveMined {
+	if forgotten.moveMined && moves {
 		stp.storeCapMoves(forgotten.priorMoveMined)
 	}
 
 	for hash, d := range forgotten.drops {
 		stp.recordCapDropLocked(hash, d)
+	}
+
+	// nor may the unlock the move queued for them run: a drop put back may expire before it would skip
+	if len(forgotten.drops) != 0 {
+		stp.capUnlockPending = slices.DeleteFunc(stp.capUnlockPending, func(hash chainhash.Hash) bool {
+			_, ok := forgotten.drops[hash]
+			return ok
+		})
 	}
 
 	for hash, prior := range forgotten.notes {
@@ -1900,13 +1951,58 @@ func (stp *SubtreeProcessor) keepForCatchUpRollback(forgotten *capForgotten) {
 }
 
 // restoreCatchUpCapDrops puts back, newest first, what the running cap forgot for the blocks a failed
-// catch-up rolls back. A drop put back stays locked: the next re-admission skips its queued unlock.
-func (stp *SubtreeProcessor) restoreCatchUpCapDrops() {
+// catch-up rolls back; a drop put back stays locked. The recorded moves become those of both the
+// catch-up's last block and the block before it, until finish, called once block assembly's block is
+// put back, keeps only the latter's.
+func (stp *SubtreeProcessor) restoreCatchUpCapDrops() (finish func()) {
+	current := stp.capMoveMined.Load()
+
+	var (
+		before *[]capMove
+		moved  bool
+	)
+
 	for i := len(stp.capCatchUpForgotten) - 1; i >= 0; i-- {
-		stp.restoreForgottenCapDrops(stp.capCatchUpForgotten[i])
+		f := stp.capCatchUpForgotten[i]
+		if f != nil && f.moveMined {
+			before, moved = f.priorMoveMined, true
+		}
+
+		stp.restoreCapForgotten(f, false)
 	}
 
 	stp.capCatchUpForgotten = nil
+
+	if !moved {
+		return func() {}
+	}
+
+	both := capMovesOf(before, current)
+	stp.storeCapMoves(&both)
+
+	return func() { stp.storeCapMoves(before) }
+}
+
+// capMovesOf is the moves of a, then those of b that a lacks, oldest first in each.
+func capMovesOf(a, b *[]capMove) []capMove {
+	var moves []capMove
+
+	seen := make(map[chainhash.Hash]struct{})
+
+	for _, list := range []*[]capMove{a, b} {
+		if list == nil {
+			continue
+		}
+
+		for _, m := range *list {
+			if _, dup := seen[m.block]; !dup {
+				seen[m.block] = struct{}{}
+				moves = append(moves, m)
+			}
+		}
+	}
+
+	return moves
 }
 
 // RecordReloadCap publishes the cap a reload judged its records by, c read for the block at tip (nil

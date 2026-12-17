@@ -90,6 +90,8 @@ type capLockStore struct {
 	// unlockErr fails SetLocked(false) while set; unlocked records the hashes SetLocked(false) took
 	unlockErr error
 	unlocked  []chainhash.Hash
+	// missing are records the store no longer holds: SetLocked of a batch holding one fails, as Aerospike's does
+	missing map[chainhash.Hash]bool
 	// hangLock holds LockUnmined from call hangFrom on (counted from 1; 0 holds every call), and
 	// hangUnlock SetLocked(false), until the call's context ends
 	hangLock, hangUnlock atomic.Bool
@@ -219,6 +221,12 @@ func (s *capLockStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, v
 		return s.unlockErr
 	}
 
+	for _, hash := range hashes {
+		if s.missing[hash] {
+			return errors.NewTxNotFoundError("transaction not found: %s", hash)
+		}
+	}
+
 	if !value {
 		s.unlocked = append(s.unlocked, hashes...)
 	}
@@ -342,6 +350,17 @@ func (f *capFixture) installLaneIndexWith(t testing.TB, positions ...uint64) {
 func (f *capFixture) indexBlock(t testing.TB, header *model.BlockHeader, mined ...uint64) {
 	t.Helper()
 
+	rows := capRows(t, mined...)
+
+	f.laneIDs++
+	require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: f.laneIDs, Height: f.laneIDs, Hash: *header.Hash(), Parent: *header.HashPrevBlock}, rows))
+	require.NoError(t, f.laneIdx.SetTip(*header.Hash()))
+}
+
+// capRows is the index rows of the lane positions mined.
+func capRows(t testing.TB, mined ...uint64) []lane.MapRow {
+	t.Helper()
+
 	byLane := map[uint8]*roaring64.Bitmap{}
 
 	for _, pos := range mined {
@@ -362,9 +381,7 @@ func (f *capFixture) indexBlock(t testing.TB, header *model.BlockHeader, mined .
 		rows = append(rows, laneRows...)
 	}
 
-	f.laneIDs++
-	require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: f.laneIDs, Height: f.laneIDs, Hash: *header.Hash(), Parent: *header.HashPrevBlock}, rows))
-	require.NoError(t, f.laneIdx.SetTip(*header.Hash()))
+	return rows
 }
 
 func newCapFixture(t testing.TB, strict bool) *capFixture {
@@ -1386,11 +1403,107 @@ func TestRunningCapAtLanesAFailedCatchUpKeepsItsBlocksDropsLocked(t *testing.T) 
 	require.Error(t, f.stp.reorgBlocks(t.Context(), []*model.Block{}, []*model.Block{mines, empty, fails}))
 	require.Equal(t, before.Hash(), f.stp.GetCurrentBlockHeader().Hash(), "the catch-up rolled back")
 	require.Contains(t, f.stp.capDropped, stuck, "its block's mined drop is put back")
+	require.NotContains(t, f.stp.capUnlockPending, stuck, "without the unlock its block queued")
 	require.Equal(t, moves, f.stp.capMoveMined.Load(), "and its recorded moves")
 
 	f.tip = before
 	f.moveForward(t, f.block(t, capTestTip+1, 2, capTxHash("other")))
 	require.True(t, f.store.isLocked(stuck), "the next block does not unlock it")
+
+	// until block assembly's block is put back, the records cover the catch-up's last block and the
+	// one before it
+	f.stp.catchUpRollbackPinned = true
+	at, first, second := *f.tip.Hash(), capTxHash("catch-up-first"), capTxHash("catch-up-second")
+	prior := f.stp.capMoveMined.Load()
+	f.stp.keepForCatchUpRollback(f.stp.forgetMinedCapDrops(nil, &first, &at))
+	f.stp.keepForCatchUpRollback(f.stp.forgetMinedCapDrops(nil, &second, &first))
+
+	finish := f.stp.restoreCatchUpCapDrops()
+	f.stp.catchUpRollbackPinned = false
+
+	var blocks []chainhash.Hash
+	for _, m := range *f.stp.capMoveMined.Load() {
+		blocks = append(blocks, m.block)
+	}
+
+	require.Subset(t, blocks, []chainhash.Hash{at, first, second})
+
+	finish()
+	require.Equal(t, prior, f.stp.capMoveMined.Load())
+}
+
+// At lanes a parent that was never dropped is not in the recorded moves, so while the lane index lacks
+// rows of block assembly's chain, "unmined" may be a block without rows. A dropped child of it waits
+// for the next block rather than staying dropped.
+func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
+	f := newCapFixtureAt(t, "lanes")
+
+	stuck := capTxHash("stuck")
+	other := createCapRecord(t, f.store.Store, 0x71, capFreshPosition)
+	child := createCapRecord(t, f.store.Store, 0x72, capFreshPosition+1)
+	twoParents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{stuck, other}, []uint32{1, 0, 1, 0})
+
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{other, capTxHash("other-parent"), capFreshPosition})
+	require.NoError(t, f.stp.AddNodesDirectly([]*utxo.UnminedTransaction{
+		{Node: &subtreepkg.Node{Hash: child, Fee: 1, SizeInBytes: 1}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 1},
+	}, true))
+
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
+	f.requireInPool(t, false, stuck, child)
+
+	// block 101 mines the parent never dropped and block 102 the dropped one; the index holds both
+	// without their rows
+	f.moveForward(t, f.block(t, capTestTip+1, 3, other))
+	minesOther := f.laneIDs
+	f.moveForward(t, f.block(t, capTestTip+2, 2, stuck))
+	f.requireInPool(t, false, child)
+
+	_, err := f.laneIdx.FillRows(minesOther, capRows(t, capFreshPosition))
+	require.NoError(t, err)
+
+	f.moveForward(t, f.block(t, capTestTip+3, 3, capTxHash("next")))
+	f.requireInPool(t, true, child)
+}
+
+// The judge does not read the move records while a replacement of them is under way, so it never
+// pairs block assembly's block with records half replaced.
+func TestRunningCapAtLanesJudgeWaitsForAReplacementOfTheMoves(t *testing.T) {
+	f := newCapFixtureAt(t, "lanes")
+
+	f.stp.capMoveGen.Add(1)
+
+	judged := make(chan *capLaneJudge, 1)
+	go func() { judged <- f.stp.newCapLaneJudge() }()
+
+	require.Never(t, func() bool { return len(judged) != 0 }, 50*time.Millisecond, 5*time.Millisecond)
+
+	moves := []capMove{{block: *f.tip.Hash(), parent: *f.tip.HashPrevBlock, positions: map[uint64]struct{}{capOverPosition: {}}}}
+	f.stp.capMoveMined.Store(&moves)
+	f.stp.capMoveGen.Add(1)
+
+	select {
+	case j := <-judged:
+		require.Equal(t, capLaneMined, j.judge(capOverPosition), "it reads the records the replacement left")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the judge never read the records")
+	}
+}
+
+// At lanes the pruner can delete a locked record once its delete height passes. Unlocking a batch that
+// holds one unlocks the rest and passes over it, rather than failing the batch on every block.
+func TestRunningCapUnlockPassesOverAMissingRecord(t *testing.T) {
+	f := newCapFixtureAt(t, "lanes")
+
+	gone, live := capTxHash("gone"), capTxHash("live")
+	f.store.mu.Lock()
+	f.store.locked[live] = true
+	f.store.missing = map[chainhash.Hash]bool{gone: true}
+	f.store.mu.Unlock()
+
+	f.stp.unlockReadmitted(t.Context(), []chainhash.Hash{gone, live})
+
+	require.False(t, f.store.isLocked(live))
+	require.Empty(t, f.stp.capUnlockPending, "nothing is queued again")
 }
 
 // At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can

@@ -2131,6 +2131,12 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		want := make([]uint64, len(parents))
 		want[0], want[len(want)-1] = posA, posC
 		require.Equal(t, [][]uint64{want}, ba.parents, "each parent keeps its place across the batches")
+
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := s.unminedParentLanePositions(cancelled, entry.inpoints)
+		require.ErrorIs(t, err, context.Canceled, "a cancelled sweep stops between batches")
 	})
 }
 
