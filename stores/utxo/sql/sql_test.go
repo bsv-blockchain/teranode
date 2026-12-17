@@ -4574,3 +4574,9 @@ func TestSQLStore_CreateFirstNoOps(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, hashes)
 }
+
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	db, _ := setup(context.Background(), t)
+
+	tests.DeleteCompleteAndUnspendContract(t, db)
+}

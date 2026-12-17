@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -634,6 +635,13 @@ func offerSpendOnly(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*ut
 	require.NoError(t, err)
 
 	return spends
+}
+
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, _ := newUncheckpointedStore(t)
+	tests.DeleteCompleteAndUnspendContract(t, s)
 }
 
 // TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction: the unwind takes the transaction's

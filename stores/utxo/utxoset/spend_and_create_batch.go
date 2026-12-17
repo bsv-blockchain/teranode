@@ -516,9 +516,11 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 			return results, rejected, false, err
 		}
 
-		if err = s.refuseRecreatedReplays(ctx, dbTx, plan, batchCreateIDs(batch, active)); err != nil {
-			rollback()
-			return results, rejected, false, err
+		if len(plan.replayed) > 0 {
+			if err = s.refuseRecreatedReplays(ctx, dbTx, plan, batchCreateIDs(batch, active)); err != nil {
+				rollback()
+				return results, rejected, false, err
+			}
 		}
 
 		survivors := active[:0]

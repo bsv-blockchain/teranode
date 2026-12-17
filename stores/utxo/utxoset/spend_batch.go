@@ -863,13 +863,13 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		return nil
 	}
 
-	// A transaction offered twice in one batch: the copy whose spends this statement made creates it
+	// A transaction offered twice in one batch: the copy that replayed none of its spends creates it
 	// below, and the other copy's spends read as a replay of them. That copy gets ErrTxExists from
 	// the claim, so it is not probed.
 	takenHere := make(map[chainhash.Hash]bool)
 
 	for i, id := range ids {
-		if id == nil || len(p.replayed[i]) == len(p.perItem[i]) {
+		if id == nil || len(p.replayed[i]) != 0 {
 			continue
 		}
 
