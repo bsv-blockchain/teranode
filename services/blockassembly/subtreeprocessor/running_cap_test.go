@@ -1288,8 +1288,12 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 // all yet. The drops those moves mined are judged mined from the moves block assembly recorded, so a
 // child arriving then, during a later move too, is not held.
 func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *testing.T) {
-	for _, rowsOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("blocks in the index without rows %t", rowsOnly), func(t *testing.T) {
+	for _, c := range []struct {
+		rowsOnly, empty102 bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		rowsOnly := c.rowsOnly
+
+		t.Run(fmt.Sprintf("blocks in the index without rows %t, block 102 empty %t", c.rowsOnly, c.empty102), func(t *testing.T) {
 			f := newCapFixtureAt(t, "lanes")
 
 			stuck := capTxHash("stuck")
@@ -1299,7 +1303,11 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 
 			f.indexLags = !rowsOnly
 			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
-			f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+			if c.empty102 {
+				f.moveForward(t, f.block(t, capTestTip+2, 2))
+			} else {
+				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+			}
 
 			late := []subtreepkg.Node{{Hash: capTxHash("late-child")}}
 			held, err := holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})

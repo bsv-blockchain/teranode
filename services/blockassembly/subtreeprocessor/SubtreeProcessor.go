@@ -9040,6 +9040,9 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 			return nil, nil, nil, errors.NewProcessingError("[moveForwardBlock][%s] error processing coinbase utxos", block.String(), err)
 		}
 
+		// mines no drop, but the cap's judge walks the recorded moves through this one
+		stp.forgetMinedCapDrops(nil, block.Header.Hash(), block.Header.HashPrevBlock)
+
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
 		stp.phases.skipRemainderCounts()
