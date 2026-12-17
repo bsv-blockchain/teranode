@@ -483,6 +483,17 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		walBack()
 	}
 
+	// A reload that fails after ALTER SYSTEM puts the operator's value back in the file at once.
+	laneWalReloadSQL = "SELECT pg_reload_conf_missing()"
+	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
+	laneWalReloadSQL = "SELECT pg_reload_conf()"
+	require.ErrorContains(t, err, "reload the configuration")
+
+	var inFile string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
+	require.Equal(t, "8GB", inFile, "the lowered value is not left for a later reload")
+	walBack()
+
 	rolePool := laneConversionRolePool(t, ctx, s, pool)
 	rolePool.grant(t, ctx, pool, -1)
 

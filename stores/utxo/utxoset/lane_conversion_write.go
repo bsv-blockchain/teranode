@@ -806,6 +806,9 @@ func loadLeafPositions(ctx context.Context, conn *pgxpool.Conn, leaf int16, sour
 // laneWalSettingTable records the server's max_wal_size while the coin step runs under its own.
 const laneWalSettingTable = "lane_conversion_wal_setting"
 
+// laneWalReloadSQL applies the lowered max_wal_size; a test replaces it to make that reload fail.
+var laneWalReloadSQL = "SELECT pg_reload_conf()"
+
 // lowerWalSize sets max_wal_size to laneCoinWalSize unless it is already that low, recording first
 // the value to put back and whether it came from ALTER SYSTEM. A recorded value left by a killed run
 // is the one put back. The returned function puts it back and forgets it.
@@ -867,7 +870,15 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 		return nil, errors.NewStorageError("[utxoset] lower max_wal_size to %s for the coin step (it needs a superuser, or GRANT ALTER SYSTEM ON PARAMETER max_wal_size)", laneCoinWalSize, err)
 	}
 
-	if _, err = conn.Exec(ctx, `SELECT pg_reload_conf()`); err != nil {
+	if _, err = conn.Exec(ctx, laneWalReloadSQL); err != nil {
+		// ALTER SYSTEM has written the lowered value, which a later reload would apply: put it back now.
+		putCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		if pErr := putBackWalSize(putCtx, conn, setting, fromAlter, out); pErr != nil {
+			return nil, errors.NewStorageError("[utxoset] reload the configuration (%v), then put max_wal_size back", err, pErr)
+		}
+
 		return nil, errors.NewStorageError("[utxoset] reload the configuration", err)
 	}
 
