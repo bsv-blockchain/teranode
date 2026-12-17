@@ -806,8 +806,12 @@ func loadLeafPositions(ctx context.Context, conn *pgxpool.Conn, leaf int16, sour
 // laneWalSettingTable records the server's max_wal_size while the coin step runs under its own.
 const laneWalSettingTable = "lane_conversion_wal_setting"
 
-// laneWalReloadSQL applies the lowered max_wal_size; a test replaces it to make that reload fail.
-var laneWalReloadSQL = "SELECT pg_reload_conf()"
+// laneWalLowerSQL writes the coin step's max_wal_size and laneWalReloadSQL applies it; a test
+// replaces them to make either fail.
+var (
+	laneWalLowerSQL  = "ALTER SYSTEM SET max_wal_size = '" + laneCoinWalSize + "'"
+	laneWalReloadSQL = "SELECT pg_reload_conf()"
+)
 
 // lowerWalSize sets max_wal_size to laneCoinWalSize unless it is already that low, recording first
 // the value to put back and whether it came from ALTER SYSTEM. A recorded value left by a killed run
@@ -867,35 +871,50 @@ func lowerWalSize(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, o
 		_, _ = fmt.Fprintf(out, "coins: an earlier run left max_wal_size lowered; %s is put back when this run ends\n", setting)
 	}
 
-	if _, err = conn.Exec(ctx, `ALTER SYSTEM SET max_wal_size = '`+laneCoinWalSize+`'`); err != nil {
-		return nil, errors.NewStorageError("[utxoset] lower max_wal_size to %s for the coin step (it needs a superuser, or GRANT ALTER SYSTEM ON PARAMETER max_wal_size)", laneCoinWalSize, err)
-	}
-
+	// putBack runs on conn, or, once conn has closed (a cancel can close it), on a fresh connection
+	// taken after conn is released, so a pool of one connection has a slot for it.
+	released := false
 	putBack := func(ctx context.Context) error {
-		pErr := putBackWalSize(ctx, conn, setting, fromAlter, out)
-		if pErr == nil || !conn.Conn().IsClosed() {
-			return pErr
+		on := conn
+		if released || conn.Conn().IsClosed() {
+			if !released {
+				conn.Release()
+				released = true
+			}
+
+			fresh, aErr := pool.Acquire(ctx)
+			if aErr != nil {
+				return errors.NewStorageError("[utxoset] put max_wal_size back to %s on a fresh connection", setting, aErr)
+			}
+			defer fresh.Release()
+
+			on = fresh
 		}
 
-		fresh, aErr := pool.Acquire(ctx)
-		if aErr != nil {
-			return errors.NewStorageError("[utxoset] put max_wal_size back (%v) on a fresh connection", pErr, aErr)
-		}
-		defer fresh.Release()
-
-		return putBackWalSize(ctx, fresh, setting, fromAlter, out)
+		return putBackWalSize(ctx, on, setting, fromAlter, out)
 	}
 
-	if _, err = conn.Exec(ctx, laneWalReloadSQL); err != nil {
-		// ALTER SYSTEM has written the lowered value, which a later reload would apply: put it back now.
+	// undo puts the value back after a failed step that may have written the lowered value, then
+	// returns that step's error.
+	undo := func(stepErr error) error {
 		putCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
 		if pErr := putBack(putCtx); pErr != nil {
-			return nil, errors.NewStorageError("[utxoset] reload the configuration (%v), then put max_wal_size back", err, pErr)
+			return errors.NewStorageError("%v, then put max_wal_size back", stepErr, pErr)
 		}
 
-		return nil, errors.NewStorageError("[utxoset] reload the configuration", err)
+		return stepErr
+	}
+
+	// The lowered value can be written even when the reply is lost, so a failed ALTER SYSTEM is undone too.
+	if _, err = conn.Exec(ctx, laneWalLowerSQL); err != nil {
+		return nil, undo(errors.NewStorageError("[utxoset] lower max_wal_size to %s for the coin step (it needs a superuser, or GRANT ALTER SYSTEM ON PARAMETER max_wal_size)", laneCoinWalSize, err))
+	}
+
+	if _, err = conn.Exec(ctx, laneWalReloadSQL); err != nil {
+		// ALTER SYSTEM has written the lowered value, which a later reload would apply: put it back now.
+		return nil, undo(errors.NewStorageError("[utxoset] reload the configuration", err))
 	}
 
 	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step\n", setting, laneCoinWalSize)

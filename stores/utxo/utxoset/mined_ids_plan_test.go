@@ -304,6 +304,7 @@ var notPlannedStatements = map[string]string{
 	"scanByDesignSQL":        "sets the planner switches and reads no table",
 	"laneCoinMaxOffsetSQL":   "the offline conversion's walk of one partition by page range",
 	"laneCoinUpdateSQL":      "the offline conversion's walk of one partition by page range, joined to a table that exists only during the run",
+	"laneWalLowerSQL":        "ALTER SYSTEM, reads no table",
 	"laneWalReloadSQL":       "reloads the configuration and reads no table",
 	"widthsTableSQL":         "DDL",
 	"widthsPresentSQL":       "reads the catalog once at startup",
