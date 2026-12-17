@@ -869,8 +869,9 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // batch, as a failed carry fails the pass today.
 //
 // A settled row is retired only once every spend of it is a full retention below height
-// (youngSpenders), the wait the Aerospike and Sql stores keep between a spend and the delete of its
-// spender. The replay refusal reads the newest height the journal recorded a spend at, and the
+// (youngSpenders), the journal's recorded height being the clock. Aerospike and Sql count from the
+// spender's block instead: they delete it no sooner than the retention plus
+// utxostore_unminedTxRetention (432 at the defaults) after that block. The replay refusal reads the newest height the journal recorded a spend at, and the
 // copy-forward restamps a spend each time it carries it, so a spender carried just before it settles
 // would otherwise be retired with spends a replay finds too young to refuse. The refusal's age is half
 // the retention, so the full wait still refuses a replay arriving up to that many blocks below height:

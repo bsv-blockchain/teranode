@@ -1058,28 +1058,30 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 	}
 }
 
-// A settled spender whose spends the copy-forward carried stays until they are a full retention old, so
-// a replay at any height from 143 blocks below its retirement is refused rather than created. The
-// pruner's steps run every block; a journal retention below the retention is raised at lanes, or the
-// carry would restamp the spends before they were old enough and never retire it.
+// A settled spender whose carried spends are younger than a retention stays, so a replay from 143 blocks
+// below its retirement is refused. At lanes the journal is kept a retention, or the pruner's carry would
+// restamp the spends before they aged and the spender would never retire.
 func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	for _, tc := range []struct {
 		chunk   int
 		journal uint32
-	}{{youngSpendChunk, 0}, {1, 0}, {youngSpendChunk, 150}, {youngSpendChunk, 600}} {
+		// copyKept: the undo copy outlives the pass that retires the spender, so a replay meets 78;
+		// otherwise that pass's journal drop takes it and a replay finds its parent retired too.
+		copyKept bool
+	}{{youngSpendChunk, 0, false}, {1, 0, false}, {youngSpendChunk, 50, false}, {youngSpendChunk, 150, false}, {youngSpendChunk, 600, true}} {
 		t.Run(fmt.Sprintf("probe chunk %d, journal retention %d", tc.chunk, tc.journal), func(t *testing.T) {
 			prev := youngSpendChunk
 			youngSpendChunk = tc.chunk
 
 			t.Cleanup(func() { youngSpendChunk = prev })
 
-			retirementWaitsForCarriedSpendsToAge(t, tc.journal)
+			retirementWaitsForCarriedSpendsToAge(t, tc.journal, tc.copyKept)
 		})
 	}
 }
 
 // retirementWaitsForCarriedSpendsToAge is the body of TestLanesRetirementWaitsForCarriedSpendsToAge.
-func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32) {
+func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32, copyKept bool) {
 	s, ctx, f := newLanesRetireStore(t)
 	if journal > 0 {
 		s.journalRetention = journal // as New resolves utxostore_spendJournalRetentionBlocks
@@ -1092,6 +1094,7 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32) {
 	require.Equal(t, s.journalRetention, s.journalKeep(), "below lanes the journal keeps what is configured")
 	s.settings = atLanes
 	require.Equal(t, max(s.journalRetention, s.replayRetention()), s.journalKeep(), "at lanes it keeps at least the retention")
+	require.Equal(t, s.journalKeep()+s.widths.SpendJournal, s.undoMaxLife(), "containment drops wait for the journal kept")
 
 	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
 
@@ -1106,32 +1109,40 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32) {
 	retention := s.replayRetention()
 	age := utxo.HistoricalSpendAge(retention)
 
-	// The pruner's order within a pass: the body carry, which retires, then the journal drop.
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
 	retiredAt := uint32(0)
 
 	for h := uint32(1_701); retiredAt == 0 && h <= 1_700+retention+s.widths.TxBody; h++ {
 		require.NoError(t, s.SetBlockHeight(h))
-		_, err = s.carryBodiesAhead(ctx, h, false)
+		_, err = svc.Prune(ctx, h, "test")
 		require.NoError(t, err)
 
 		if rowCount(t, s, ctx, "tx_ident", f.settled) == 0 {
 			retiredAt = h
-
-			break
 		}
-
-		_, err = s.dropSpendJournalPartitionsBelow(ctx, h-s.journalKeep())
-		require.NoError(t, err)
 	}
 
 	require.NotZero(t, retiredAt, "retired within one body partition of its spend reaching the full retention")
 	require.GreaterOrEqual(t, retiredAt, 1_700+retention, "kept until its carried spend is a full retention old")
-	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&carriedAt))
-	require.EqualValues(t, 1_700, carriedAt, "the undo copy is still there, at the height it was carried to")
+	var kept *int32
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&kept))
+	require.Equal(t, copyKept, kept != nil, "whether the undo copy outlived the retiring pass")
+
+	if kept != nil {
+		require.EqualValues(t, 1_700, *kept, "never restamped past the height it was carried to")
+	}
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "51 blocks deep is shallow: at lanes the depth is the settle depth")
 
 	for _, h := range []uint32{retiredAt - (age - 1), retiredAt - 1, retiredAt} {
 		_, _, err = s.SpendAndCreate(ctx, f.settled, h, utxo.WithLanePosition(retireSettledPos))
-		require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "a replay at %d, %d below the retirement, is refused", h, retiredAt-h)
+		if copyKept {
+			require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "a replay at %d, %d below the retirement, is refused", h, retiredAt-h)
+		} else {
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "a replay at %d, %d below the retirement, finds its parent retired too", h, retiredAt-h)
+		}
+
 		require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
 		require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
 	}

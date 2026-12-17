@@ -33,8 +33,8 @@ import (
 //     leave a UTXO at (0,0) with no identity row behind it.
 //  3. CompleteWindow. A sampled audit, then the completion record and the completion floor in
 //     one transaction. The record carries the tip at which the partition was stamped plus one undo
-//     partition (stampMarginBlocks), and the drop waits undoMaxLife past it, the journal retention
-//     plus one partition (576 blocks at the default retention, 1,728 at the maximum), which is
+//     partition (stampMarginBlocks), and the drop waits undoMaxLife past it, the journal retention kept
+//     (journalKeep) plus one partition (576 blocks at the default retention, 1,728 at the maximum), which is
 //     what keeps a UTXO spent before its stamp answerable for as long as its undo copy can live.
 //
 // The work list is the identity table (decision 2): only a transaction seen before its block can
@@ -64,8 +64,8 @@ func StampDepthFor(coinbaseMaturity uint32) uint32 {
 // partition is being published. It is defined as the undo width so the two change together.
 func (s *Store) stampMargin() uint32 { return s.widths.SpendJournal }
 
-// undoMaxLife is the longest an undo copy can live with an on-time pruner: retention plus one
-// partition width. A partition drops no earlier than stamped_at plus this.
+// undoMaxLife is the longest an undo copy can live with an on-time pruner: the journal retention
+// kept (journalKeep) plus one partition width. A partition drops no earlier than stamped_at plus this.
 func (s *Store) undoMaxLife() uint32 {
 	return s.journalKeep() + s.widths.SpendJournal
 }

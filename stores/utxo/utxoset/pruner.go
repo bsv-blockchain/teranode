@@ -198,7 +198,8 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	}
 
 	// Undo partitions first, then tx_mined partitions, for the reason above. The undo drop is
-	// gated on journalRetention: below it nothing has aged out. That gate does NOT extend to
+	// gated on the journal retention kept (journalKeep, raised at lanes to the retention when the
+	// setting is lower): below it nothing has aged out. That gate does NOT extend to
 	// the UTXO-index rebuild -- a UTXO index can already be bloated on a chain three blocks
 	// deep, and every dev/test net and every from-scratch sync spends most of its life below
 	// the journal retention.
