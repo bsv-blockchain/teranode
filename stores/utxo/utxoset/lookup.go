@@ -279,35 +279,52 @@ var (
 		"j.created_height, j.flags\n     FROM spend_journal j", "j.created_height, j.flags, j.lane_position\n     FROM spend_journal j")
 )
 
-// The undo step at utxostore_laneMigration lanes: the same reads without the filter on the (0,0)
-// sentinel, so a settled transaction's copy at (0,0) answers with no block (readSpentParents). A
-// (0,0) copy answers only when the same statement sees no identity row and no containment row
-// (noRecordAtZero).
+// The thin steps at utxostore_laneMigration lanes. The undo read drops its filter on the (0,0)
+// sentinel, so a settled transaction's copy at (0,0) answers with no block (readSpentParents). Both
+// add a last column, held, true for a (0,0) row the second tier must answer instead: a coin whose
+// transaction has an identity row (heldCoin), or a copy whose transaction has an identity row or a
+// containment row (heldCopy). scanBlockFacts hands a held row over instead of answering.
 var (
-	spentParentAnyFactsSQL     = laneStatement(spentParentFactsSQL, " AND j.mined_height > 0", "", ") AS b ON true", ") AS b ON true"+noRecordAtZero)
-	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, " AND j.mined_height > 0", "", ") AS b ON true", ") AS b ON true"+noRecordAtZero)
+	spentParentAnyFactsSQL = laneStatement(spentParentFactsSQL, " AND j.mined_height > 0", "",
+		unnestFrom, heldCopy+unnestFrom, bodyJoined, bodyJoined+identProbe+minedProbe)
+	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, " AND j.mined_height > 0", "",
+		unnestFrom, heldCopy+unnestFrom, bodyJoined, bodyJoined+identProbe+minedProbe)
 
-	// The UTXO step at lanes: a coin at (0,0) answers only when the same statement sees no
-	// identity row (noIdentAtZero).
-	utxoFactsAnySQL     = laneStatement(utxoFactsSQL, ") AS b ON true", ") AS b ON true"+noIdentAtZero)
-	utxoFactsAnyLaneSQL = laneStatement(utxoFactsLaneSQL, ") AS b ON true", ") AS b ON true"+noIdentAtZero)
+	utxoFactsAnySQL     = laneStatement(utxoFactsSQL, unnestFrom, heldCoin+unnestFrom, bodyJoined, bodyJoined+identProbe)
+	utxoFactsAnyLaneSQL = laneStatement(utxoFactsLaneSQL, unnestFrom, heldCoin+unnestFrom, bodyJoined, bodyJoined+identProbe)
 )
 
-// noIdentAtZero holds back a (0,0) row whose transaction has an identity row in the same snapshot:
-// a create that committed after the identity read. The transaction then goes to the second tier,
-// which builds its record from the identity row, marker included. The leaf is LeafFor's.
-var noIdentAtZero = `
- WHERE hit.mined_height > 0
-    OR NOT EXISTS (SELECT 1 FROM tx_ident i
-                    WHERE i.leaf = (get_byte(k.txid, 0) & ` + strconv.Itoa(NumLeaves-1) + `)::smallint
-                      AND i.txid = k.txid)`
+// unnestFrom is where the thin steps' select list ends, and bodyJoined where the statement ends.
+const (
+	unnestFrom = "\n  FROM unnest"
+	bodyJoined = ") AS b ON true"
+)
 
-// noRecordAtZero is noIdentAtZero for undo copies. It also holds back a (0,0) copy whose
-// transaction has a containment row: the stamp settled it after the copy was taken, and the stamp
-// does not write to the journal. The second tier answers it from containment, as below lanes,
-// whichever copy the read met first. AND binds before OR.
-var noRecordAtZero = noIdentAtZero + `
-      AND NOT EXISTS (SELECT 1 FROM tx_mined m WHERE m.txid = k.txid)`
+// heldCoin and heldCopy are the held column. A (0,0) coin or copy whose transaction has an
+// identity row is a create that committed after the identity read, and the second tier builds its
+// record from that row, marker included. A copy is also held when its transaction has a
+// containment row: the stamp settled it after the copy was taken, and the stamp does not write to
+// the journal, so the second tier answers it from containment, as below lanes.
+const (
+	heldCoin = ",\n       (ih.found IS NOT NULL) AS held"
+	heldCopy = ",\n       (ih.found IS NOT NULL OR mh.found IS NOT NULL) AS held"
+)
+
+// identProbe and minedProbe look for those rows only behind a (0,0) row, each fenced the way
+// tier2SQL's probes are. The leaf is LeafFor's.
+var (
+	identProbe = `
+  LEFT JOIN LATERAL (
+    SELECT 1 AS found FROM tx_ident i
+     WHERE hit.mined_height = 0
+       AND i.leaf = (get_byte(k.txid, 0) & ` + strconv.Itoa(NumLeaves-1) + `)::smallint AND i.txid = k.txid
+    OFFSET 0 ) AS ih ON true`
+	minedProbe = `
+  LEFT JOIN LATERAL (
+    SELECT 1 AS found FROM tx_mined m
+     WHERE hit.mined_height = 0 AND m.txid = k.txid
+     LIMIT 1 OFFSET 0 ) AS mh ON true`
+)
 
 // thinLane is whether a thin step reads lane_position: the read asked for it and the coin and
 // journal rows have the column.
@@ -465,7 +482,7 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 
 	// Step 2: the UTXO, for a transaction with no identity row and no containment in the first
 	// tier. A non-zero pair answers. A UTXO at (0,0) is trigger 3, except at lanes, where
-	// it answers (readUTXOFacts).
+	// it answers unless the statement held it back (readUTXOFacts).
 	rest := stillMissing(uniq, &res)
 
 	if len(rest) > 0 {
@@ -488,24 +505,25 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 	}
 
 	// Step 3: the undo copies, for a fully spent transaction. A copy with a non-zero pair
-	// answers. A copy at (0,0) that nothing else answered for is trigger 4, except at lanes, where
-	// it answers when its transaction has no identity row and no containment row (readSpentParents).
+	// answers. A copy at (0,0) that nothing else answered for is trigger 4. At lanes the read
+	// itself names the (0,0) copies to send (readSpentParents), and the rest answer.
 	if len(rest) > 0 {
-		if err := s.readSpentParents(ctx, rest, &res); err != nil {
+		held, err := s.readSpentParents(ctx, rest, &res)
+		if err != nil {
 			return lookupResult{}, err
 		}
 
+		for range held {
+			lookupTier2Keys.WithLabelValues("undo_zero").Inc()
+		}
+
+		tier2 = append(tier2, held...)
 		rest = stillMissing(rest, &res)
+		rest = without(rest, held)
 	}
 
-	if len(rest) > 0 && s.stopsMinedWrites() {
-		// At lanes the two steps above held back a (0,0) row with an identity row (the create
-		// race) or, for an undo copy, a containment row. The second tier answers those from the
-		// rows it finds; for the rest it finds nothing.
-		lookupTier2Keys.WithLabelValues("lanes_unanswered").Add(float64(len(rest)))
-
-		tier2 = append(tier2, rest...)
-	} else if len(rest) > 0 {
+	// At lanes the undo read returned every copy, so the probe has nothing left to find.
+	if len(rest) > 0 && !s.stopsMinedWrites() {
 		zero, err := s.probeZeroUndoCopies(ctx, rest)
 		if err != nil {
 			return lookupResult{}, err
@@ -1228,8 +1246,8 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 // Nothing writes a block onto the UTXOs of a transaction mined above the checkpoint there, so once
 // the pruner deletes a settled transaction's identity row by the lane rule (a change still to come),
 // its UTXOs stay at (0,0) with no identity row. The lane rows say which block mined it.
-// The statement checks for the identity row itself (noIdentAtZero), so a create that commits after
-// the identity read does not answer here.
+// The statement checks for the identity row itself (heldCoin), so a create that commits after
+// the identity read is returned for the second tier instead of answering.
 func (s *Store) readUTXOFacts(ctx context.Context, hashes []chainhash.Hash,
 	res *lookupResult) ([]chainhash.Hash, error) {
 	txids := make([][]byte, 0, len(hashes))
@@ -1257,12 +1275,12 @@ func (s *Store) readUTXOFacts(ctx context.Context, hashes []chainhash.Hash,
 
 	var zero []chainhash.Hash
 
-	zeroOut := &zero
+	zeroOut, heldOut := &zero, (*[]chainhash.Hash)(nil)
 	if s.stopsMinedWrites() {
-		zeroOut = nil
+		zeroOut, heldOut = nil, &zero
 	}
 
-	if err := scanBlockFacts(rows, "UTXO facts", res, zeroOut, s.thinLane(res)); err != nil {
+	if err := scanBlockFacts(rows, "UTXO facts", res, zeroOut, heldOut, s.thinLane(res)); err != nil {
 		return nil, err
 	}
 
@@ -1318,10 +1336,10 @@ func (s *Store) probeZeroUndoCopies(ctx context.Context, hashes []chainhash.Hash
 //
 // At utxostore_laneMigration lanes a copy at (0,0) answers too, with no block, for the reason a
 // UTXO at (0,0) does there (readUTXOFacts): it is the copy of a settled transaction's coin. A (0,0)
-// copy whose transaction has an identity row or a containment row is left to the second tier
-// (noRecordAtZero).
+// copy whose transaction has an identity row or a containment row is returned for the second tier
+// instead (heldCopy).
 func (s *Store) readSpentParents(ctx context.Context, hashes []chainhash.Hash,
-	res *lookupResult) error {
+	res *lookupResult) ([]chainhash.Hash, error) {
 	txids := make([][]byte, 0, len(hashes))
 	for i := range hashes {
 		txids = append(txids, hashes[i][:])
@@ -1342,10 +1360,21 @@ func (s *Store) readSpentParents(ctx context.Context, hashes []chainhash.Hash,
 
 	rows, err := s.pool.Query(ctx, inline(stmt, litBool(4, !res.noBody)), ids, los, his)
 	if err != nil {
-		return errors.NewStorageError("[utxoset][lookup] spent parents", err)
+		return nil, errors.NewStorageError("[utxoset][lookup] spent parents", err)
 	}
 
-	return scanBlockFacts(rows, "spent parents", res, nil, s.thinLane(res))
+	var held []chainhash.Hash
+
+	heldOut := (*[]chainhash.Hash)(nil)
+	if s.stopsMinedWrites() {
+		heldOut = &held
+	}
+
+	if err := scanBlockFacts(rows, "spent parents", res, nil, heldOut, s.thinLane(res)); err != nil {
+		return nil, err
+	}
+
+	return held, nil
 }
 
 // scanBlockFacts reads the (txid, mined_height, block_id, flags, raw_tx) shape both thin steps
@@ -1356,8 +1385,11 @@ func (s *Store) readSpentParents(ctx context.Context, hashes []chainhash.Hash,
 // A row at the (0,0) sentinel is handed to zero when the caller supplies it, instead of
 // answering: it is a second-tier trigger, not an answer. The undo step supplies nil because below
 // utxostore_laneMigration lanes its statement filters the sentinel out. At lanes both steps supply
-// nil and a (0,0) row answers with no block. withLane says the statement also returns lane_position.
-func scanBlockFacts(rows pgx.Rows, what string, res *lookupResult, zero *[]chainhash.Hash, withLane bool) error {
+// nil for zero, so a (0,0) row answers with no block, and held instead: the statement then ends
+// with the held column, and a held row is handed over the same way. withLane says the statement
+// also returns lane_position, before held.
+func scanBlockFacts(rows pgx.Rows, what string, res *lookupResult, zero, held *[]chainhash.Hash,
+	withLane bool) error {
 	defer rows.Close()
 
 	for rows.Next() {
@@ -1368,16 +1400,19 @@ func scanBlockFacts(rows pgx.Rows, what string, res *lookupResult, zero *[]chain
 			flags       int16
 			rawTx       []byte
 			position    *int64
+			isHeld      bool
 		)
 
-		var err error
+		dest := []any{&txid, &minedHeight, &blockID, &flags, &rawTx}
 		if withLane {
-			err = rows.Scan(&txid, &minedHeight, &blockID, &flags, &rawTx, &position)
-		} else {
-			err = rows.Scan(&txid, &minedHeight, &blockID, &flags, &rawTx)
+			dest = append(dest, &position)
 		}
 
-		if err != nil {
+		if held != nil {
+			dest = append(dest, &isHeld)
+		}
+
+		if err := rows.Scan(dest...); err != nil {
 			return errors.NewStorageError("[utxoset][lookup] %s scan", what, err)
 		}
 
@@ -1387,6 +1422,12 @@ func scanBlockFacts(rows pgx.Rows, what string, res *lookupResult, zero *[]chain
 
 		if minedHeight == 0 && zero != nil {
 			*zero = append(*zero, h)
+
+			continue
+		}
+
+		if isHeld {
+			*held = append(*held, h)
 
 			continue
 		}
