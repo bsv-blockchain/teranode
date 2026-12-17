@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 )
 
@@ -75,15 +76,11 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 	}
 
 	// Aerospike refuses a batch over its batch-max-requests, so the parents go in batches of at most
-	// maxBatchKeys, each bounded by what is left of ctx; none starts once ctx has ended.
+	// maxBatchKeys. batchOperateWithin sends none, and repeats none after an overload, once ctx has
+	// ended or its deadline has passed.
 	for start := 0; start < len(batchRecords); start += maxBatchKeys {
-		policy, err := s.deadlineBatchPolicy(ctx)
-		if err != nil {
-			return errors.NewStorageError("batch-remove from conflictingCs stopped after %d of %d parents", start, len(batchRecords), err)
-		}
-
-		if err := s.batchOperate(policy, batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
-			return errors.NewStorageError("batch-remove from conflictingCs failed", err)
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
+			return errors.NewStorageError("batch-remove from conflictingCs failed after %d of %d parents", start, len(batchRecords), err)
 		}
 	}
 
