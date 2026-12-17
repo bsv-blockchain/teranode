@@ -331,6 +331,11 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 			} else {
 				require.NoError(t, err, out)
 				require.Contains(t, out, "wrote ")
+
+				// Every write is in place, so a dry run says the next run completes the recorded segment.
+				out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+				require.NoError(t, err, out)
+				require.Contains(t, out, "dry run: would record conversion segment 1 complete: positions 2 to 5")
 			}
 
 			// The runs after it write what is left, then one completes the segment.

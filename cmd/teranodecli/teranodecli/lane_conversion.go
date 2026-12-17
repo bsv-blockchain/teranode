@@ -1041,6 +1041,13 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if opts.dryRun {
+		if r := plan.resume; r != nil {
+			_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d complete: positions %d to %d, at best block %s at height %d; nothing recorded\n",
+				r.ID, r.First, r.Last, tip.Hash, tip.Height)
+
+			return nil
+		}
+
 		_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d, empty, from position %d at best block %s at height %d; no manifest written and no segment recorded\n",
 			plan.header.Segment, plan.header.First, tip.Hash, tip.Height)
 
