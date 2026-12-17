@@ -47,7 +47,7 @@ var spendJournalHashWays = 1
 
 // DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable at the reference
 // retention, unless utxostore_spendJournalRetentionBlocks says otherwise. At any other retention the
-// default follows global_blockHeightRetention (see deriveHorizons).
+// default follows the UTXO store retention (see deriveHorizons).
 //
 // 288: the journal's jobs are putting coins back on a reorg and letting a block interrupted
 // part-way be applied again, and both need far less than a day. It was 1440, to match
@@ -65,7 +65,7 @@ var spendJournalHashWays = 1
 const DefaultSpendJournalRetentionBlocks = 288
 
 // MaxSpendJournalRetentionBlocks caps the setting at the reference retention; the cap scales with
-// global_blockHeightRetention, five retentions. The create claims' containment probe reads
+// the UTXO store retention, five retentions. The create claims' containment probe reads
 // claimReach blocks back and must reach past every undo copy, which lives up to retention plus
 // one partition (see undoMaxLife), so retention plus one partition must stay under claimReach.
 const MaxSpendJournalRetentionBlocks = 1440

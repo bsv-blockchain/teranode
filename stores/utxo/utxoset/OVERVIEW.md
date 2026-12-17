@@ -244,7 +244,7 @@ The store refuses to start with `pruner_skipDuringCatchup=true`. On this store t
 |---|---|---|
 | `utxostore` URL `utxoset://...` | | Selects this store |
 | `utxostore_skipTxBodyBelowCheckpoint` | off | Below the highest checkpoint, keep no body. Saves most of the write volume during sync |
-| `utxostore_spendJournalRetentionBlocks` | 0 | How long undo copies stay. 0 follows `global_blockHeightRetention`. At most five retentions (1,440 at 288) |
+| `utxostore_spendJournalRetentionBlocks` | 0 | How long undo copies stay. 0 follows the UTXO store retention R. At most five retentions (1,440 at 288) |
 | `utxostore_allowRetentionBelowReorgDepth` | off | Start even when the retention puts the journal retention or the stamp depth below the reorg depth the node accepts. For scaling networks only |
 | `utxostore_retainWindowsIndefinitely` | off | Keep every partition, for an archive node. The stamp still runs |
 

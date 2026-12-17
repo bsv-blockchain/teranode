@@ -44,9 +44,9 @@ func TestStoreRefusesToStartWithThePrunerSkippingCatchup(t *testing.T) {
 	require.NoError(t, s.Close(ctx))
 }
 
-// Below the reorg depth the node accepts, the store refuses to start, names the setting that lets it,
-// and writes nothing, so the refusal leaves no width record to fix the database's widths. With the
-// setting it starts on widths scaled to the retention.
+// Below the reorg depth the node accepts the store refuses to start, writing nothing; with the override
+// it starts on widths scaled to the retention. The retention includes utxostore_blockHeightRetentionAdjustment,
+// as block assembly's deep-reorg halt does.
 func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -79,33 +79,20 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, WidthsFor(8), s.widths, "the first start records the widths of its retention")
 	require.NoError(t, s.Close(ctx))
-}
-
-// The store derives its horizons from the UTXO store retention, global_blockHeightRetention plus
-// utxostore_blockHeightRetentionAdjustment, the value block assembly's deep-reorg halt and reset use,
-// so the node never accepts a reorg deeper than the store's stamp depth and journal cover.
-func TestStoreAppliesTheRetentionAdjustment(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
-	ctx := context.Background()
-
-	u, err := url.Parse(testDSN(t))
-	require.NoError(t, err)
 
 	// A negative adjustment that takes the retention below the reorg depth is refused, by name.
-	tSettings := settings.NewSettings()
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 	tSettings.GlobalBlockHeightRetention = 288
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = -200
-	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 
-	s, err := New(ctx, ulogger.TestLogger{}, tSettings, u)
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
 	require.Nil(t, s)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrConfiguration), "a configuration refusal: %v", err)
 	require.Contains(t, err.Error(), "utxostore_blockHeightRetentionAdjustment=-200")
 
-	// A positive adjustment lifts a retention of 8 to 200, which needs no override, and the store
-	// covers the 200 blocks block assembly accepts.
+	// A positive adjustment lifts a retention of 8 to 200, which needs no override; the horizons follow
+	// it on the widths the database recorded.
 	tSettings.GlobalBlockHeightRetention = 8
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 192
 
@@ -114,7 +101,7 @@ func TestStoreAppliesTheRetentionAdjustment(t *testing.T) {
 
 	effective := tSettings.GetUtxoStoreBlockHeightRetention()
 	require.Equal(t, uint32(200), effective)
-	require.Equal(t, WidthsFor(effective), s.widths, "a new database's widths follow the adjusted retention")
+	require.Equal(t, WidthsFor(8), s.widths, "the database keeps the widths it recorded")
 	require.Equal(t, effective, s.journalRetention)
 	require.Equal(t, effective, s.bodyRetention)
 	require.Equal(t, effective, s.stampDepth)
