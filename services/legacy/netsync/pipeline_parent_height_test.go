@@ -307,6 +307,12 @@ func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 			wantHeight: func(uint32) (uint32, bool) { return 0, false },
 		},
 		{
+			name:       "height exactly at BIP34 activation",
+			activation: bip34Height + 2,
+			scriptSig:  func(uint32) []byte { return coinbaseHeightScript(bip34Height + 2) },
+			wantHeight: func(uint32) (uint32, bool) { return bip34Height + 2, true },
+		},
+		{
 			name:       "no canonical height push",
 			scriptSig:  func(uint32) []byte { return []byte{0xf4, 0x01} },
 			wantHeight: func(uint32) (uint32, bool) { return 0, false },
