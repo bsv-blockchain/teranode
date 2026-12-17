@@ -874,8 +874,9 @@ SELECT t.k
 // historical (retireBatch), so a replay after a retirement is refused.
 //
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
-// Only an item with a historical replayed input and no failed input is probed, so a first spend,
-// which is the usual case, costs nothing here. It runs inside the caller's database transaction, after the spend
+// Only an item with a historical replayed input is probed, so a first spend, which is the usual
+// case, costs nothing here. An item with another failed input is probed too: the refusal stops the
+// caller saving it as conflicting, as on the Aerospike and Sql stores. It runs inside the caller's database transaction, after the spend
 // and before the create's claim, with the item's advisory lock already held.
 func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPlan, ids []*chainhash.Hash) error {
 	if len(p.replayed) == 0 {
@@ -910,10 +911,6 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		}
 
 		if !slices.ContainsFunc(rows, historical) {
-			continue
-		}
-
-		if failures, _ := countSpendFailures(p.perItem[i]); failures > 0 {
 			continue
 		}
 

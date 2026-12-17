@@ -163,6 +163,31 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 			require.Zero(t, utxoCount(t, s, ctx, p), "the parent's output stays spent")
 		})
 
+		t.Run(rt.name+" with another input spent elsewhere", func(t *testing.T) {
+			ps := parents(t, s, ctx, 2, 100)
+			c := spendOutput(t, ps[0], 0, 2)
+			require.NoError(t, c.FromUTXOs(&bt.UTXO{TxIDHash: ps[1].TxIDChainHash(), Vout: 0,
+				LockingScript: ps[1].Outputs[0].LockingScript, Satoshis: ps[1].Outputs[0].Satoshis}))
+
+			_, err := spendOnly(ctx, s, c, 101)
+			require.NoError(t, err)
+
+			// Free the second input and let another transaction spend it, so the replay of c meets a
+			// conflict there beside its historical spend of the first.
+			spends, err := utxo.GetSpends(c)
+			require.NoError(t, err)
+			require.NoError(t, s.Unspend(ctx, spends[1:]))
+
+			_, err = spendOnly(ctx, s, spendOutput(t, ps[1], 0, 1), 102)
+			require.NoError(t, err)
+
+			err = rt.offer(t, c, old)
+			require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "refused as a pruned replay, so the caller cannot save it as conflicting")
+
+			require.Zero(t, identityCount(t, s, ctx, c), "no identity row")
+			require.Zero(t, utxoCount(t, s, ctx, c), "no outputs")
+		})
+
 		t.Run(rt.name+" younger", func(t *testing.T) {
 			p := parents(t, s, ctx, 1, 100)[0]
 			c := spendOutput(t, p, 0, 2)
