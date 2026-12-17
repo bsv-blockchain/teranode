@@ -6,9 +6,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -71,7 +75,58 @@ func TestSpendAndCreateMulti(t *testing.T) {
 		t.Run("matches a loop of SpendAndCreate", func(t *testing.T) { tests.SpendAndCreateMultiMatchesLoop(t, newStore(t)) })
 		t.Run("a spend fails partway", func(t *testing.T) { tests.SpendAndCreateMultiSpendFailsPartway(t, newStore(t)) })
 		t.Run("a parent in the list exists", func(t *testing.T) { tests.SpendAndCreateMultiParentExists(t, newStore(t)) })
+		t.Run("delete heights match a loop", func(t *testing.T) { requireDeleteHeightsMatchLoop(t, newStore(t)) })
 	})
+}
+
+// requireDeleteHeightsMatchLoop writes one workload in a loop of SpendAndCreate and one of the same shape
+// netted, and requires the same delete height on every record: at lanes no mined write stamps it later,
+// so a fully spent parent left without one is never pruned.
+func requireDeleteHeightsMatchLoop(t *testing.T, db *teranode_aerospike.Store) {
+	ctx := context.Background()
+
+	const height = 200
+
+	loop := tests.BuildMultiWorkload(t, 0x50, 3, 4)
+	multi := tests.BuildMultiWorkload(t, 0x51, 3, 4)
+
+	loop.StoreRoots(t, db, height-1)
+	multi.StoreRoots(t, db, height-1)
+
+	for _, tx := range loop.Txs {
+		_, _, err := db.SpendAndCreate(ctx, tx, height, utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+	}
+
+	results, err := db.SpendAndCreateMulti(ctx, multi.Txs, height, utxo.WithIgnoreLocked(true))
+	require.NoError(t, err)
+
+	for i, r := range results {
+		require.Equal(t, utxo.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+	}
+
+	loopHeights := deleteHeights(t, db, loop.Txs)
+	require.Contains(t, loopHeights, height+int(db.GetSettings().GetUtxoStoreSpentDeleteRetention()), "a fully spent parent in the loop")
+	require.Equal(t, loopHeights, deleteHeights(t, db, multi.Txs))
+}
+
+// deleteHeights reads the deleteAtHeight bin of each transaction's record, nil where it has none.
+func deleteHeights(t *testing.T, db *teranode_aerospike.Store, txs []*bt.Tx) []any {
+	t.Helper()
+
+	heights := make([]any, len(txs))
+
+	for i, tx := range txs {
+		key, err := aerospike.NewKey(db.GetNamespace(), db.GetSet(), tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		record, err := db.GetClient().Get(nil, key, fields.DeleteAtHeight.String())
+		require.NoError(t, err)
+
+		heights[i] = record.Bins[fields.DeleteAtHeight.String()]
+	}
+
+	return heights
 }
 
 // newMultiStore is a store for one case: the netted cases write the same transactions, so they get a
