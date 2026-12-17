@@ -11,19 +11,42 @@ import (
 )
 
 // unwindFakeStore holds one record or none. DeleteComplete removes it unless deleteErr is set
-// (with deleteGone, the record is removed and the error still returned); Unspend records the call
-// and returns unspendErr.
+// (with deleteGone, the record is removed and the error still returned) or stuck is; Unspend
+// records the call and returns unspendErr. reads, when set, scripts each GetMeta after the delete:
+// readPresent, readGone or readFails.
 type unwindFakeStore struct {
 	Store
 
 	present    bool
+	stuck      bool
+	reads      []int
 	deleteErr  error
 	deleteGone bool
 	unspendErr error
 	unspent    bool
 }
 
+const (
+	readPresent = iota + 1
+	readGone
+	readFails
+)
+
 func (s *unwindFakeStore) GetMeta(_ context.Context, _ *chainhash.Hash, _ *meta.Data) error {
+	if len(s.reads) > 0 {
+		r := s.reads[0]
+		s.reads = s.reads[1:]
+
+		switch r {
+		case readPresent:
+			return nil
+		case readFails:
+			return errors.NewStorageError("read failed")
+		}
+
+		return errors.NewTxNotFoundError("gone")
+	}
+
 	if s.present {
 		return nil
 	}
@@ -32,7 +55,7 @@ func (s *unwindFakeStore) GetMeta(_ context.Context, _ *chainhash.Hash, _ *meta.
 }
 
 func (s *unwindFakeStore) DeleteComplete(_ context.Context, _ *chainhash.Hash) error {
-	if s.deleteErr == nil || s.deleteGone {
+	if !s.stuck && (s.deleteErr == nil || s.deleteGone) {
 		s.present = false
 	}
 
@@ -67,6 +90,11 @@ func TestDeleteCompleteThenUnspendOutcomes(t *testing.T) {
 		{name: "residue, unspend done", store: unwindFakeStore{present: true, deleteErr: deleteErr, deleteGone: true}, created: true, outcome: UnwindResidue, unspent: true, withDel: true},
 		{name: "delete fails, record stays", store: unwindFakeStore{present: true, deleteErr: deleteErr}, created: true, outcome: UnwindDeleteFailed, withDel: true},
 		{name: "spend-only, record present", store: unwindFakeStore{present: true}, outcome: UnwindUnownedRecord},
+		{name: "record survives a successful delete", store: unwindFakeStore{present: true, stuck: true}, created: true, outcome: UnwindRecordSurvived},
+		{name: "delete unverified", store: unwindFakeStore{present: true, reads: []int{readFails, readFails, readFails}}, created: true, outcome: UnwindDeleteUnverified},
+		{name: "reappeared before the unspend", store: unwindFakeStore{present: true, reads: []int{readGone, readPresent}}, created: true, outcome: UnwindReappeared},
+		{name: "reappeared after residue", store: unwindFakeStore{present: true, deleteErr: deleteErr, deleteGone: true, reads: []int{readGone, readPresent}}, created: true, outcome: UnwindReappeared, withDel: true},
+		{name: "spend-only, absence unverified", store: unwindFakeStore{reads: []int{readFails, readFails, readFails}}, outcome: UnwindAbsenceUnverified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tc.store
