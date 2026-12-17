@@ -2,7 +2,10 @@ package blockvalidation
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math/big"
+	"net/http"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -15,11 +18,15 @@ import (
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/work"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -29,6 +36,9 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
+	"github.com/jarcoal/httpmock"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
@@ -302,4 +312,253 @@ func newTwoSubtrees(t *testing.T) twoSubtrees {
 		firstNodes: firstNodes, secondNodes: secondNodes,
 		firstData: firstDataBytes, secondData: secondDataBytes,
 	}
+}
+
+// deleteSafetyRetention is the subtree retention the delete-safety rows run with, and
+// deleteSafetyWindow the pruner's safety window, as on a lagging mainnet node.
+const (
+	deleteSafetyRetention = uint32(10)
+	deleteSafetyWindow    = uint32(10)
+)
+
+// deleteSafetySubtreeFileTypes are the subtree files written with a delete-at height that a
+// block's validation and its mined marking can read.
+var deleteSafetySubtreeFileTypes = []fileformat.FileType{
+	fileformat.FileTypeSubtree,
+	fileformat.FileTypeSubtreeMeta,
+	fileformat.FileTypeSubtreeToCheck,
+	fileformat.FileTypeSubtreeData,
+	fileformat.FileTypeSubtreeLaneBitmaps,
+	fileformat.FileTypeSubtreeConflicting,
+}
+
+// deleteSafetyRow is one path that sets a subtree file's delete-at height. setup runs it on the
+// harness's store and returns the height the pruner then reaches, and what to run after the
+// check, or nil.
+type deleteSafetyRow func(t *testing.T, h *deletesafety.Harness) (pruneAt uint32, after func())
+
+// queueAboveLaggingTip queues a block 20 blocks above the node's tip, whose subtree files were
+// stored when they arrived with the tip's delete-at height, and prunes at the tip just below the
+// block. With rewrite, the meta and conflicting files are written again at the arrival height after
+// the block was queued, as another service's write of an existing file does.
+func queueAboveLaggingTip(rewrite bool) deleteSafetyRow {
+	return func(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+		const (
+			tip   = uint32(396)
+			ahead = 20
+		)
+
+		ctx := t.Context()
+		arrivalDAH := tip + deleteSafetyRetention
+
+		s, blockchainStore, block := newProcessBlockFoundHarness(ctx, t)
+		s.settings.GlobalBlockHeightRetention = deleteSafetyRetention
+		s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
+		s.subtreeStore = h.Store
+
+		start := uint32(time.Now().Add(-48 * time.Hour).Unix()) //nolint:gosec // a 2026 timestamp fits
+		tipHeader := &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Timestamp: start, Bits: block.Header.Bits}
+		blockWork := work.CalcBlockWork(binary.LittleEndian.Uint32(block.Header.Bits.CloneBytes()))
+
+		s.blockchainClient = headerTrunkClient{
+			ClientI: s.blockchainClient,
+			headers: map[chainhash.Hash]*model.BlockHeader{*tipHeader.Hash(): tipHeader},
+			metas: map[chainhash.Hash]*model.BlockHeaderMeta{
+				*tipHeader.Hash(): {Height: tip, ChainWork: new(big.Int).Mul(blockWork, big.NewInt(1000)).FillBytes(make([]byte, chainhash.HashSize))},
+			},
+			best: *tipHeader.Hash(),
+		}
+		blockchainStore.BlockExists[*tipHeader.Hash()] = true
+
+		// The blocks ahead hold only their coinbase and are queued, so checked, first.
+		parent := tipHeader
+
+		for range ahead {
+			parent = mineQueuedHeader(parent, parent.Bits, parent.Timestamp+600)
+
+			aheadBlock, err := model.NewBlock(parent, block.CoinbaseTx, nil, 1, block.SizeInBytes, 0, 0)
+			require.NoError(t, err)
+
+			s.queueFetchedBlock(ctx, processBlockFound{hash: parent.Hash(), baseURL: waitTestPeer}, aheadBlock)
+		}
+
+		subtree, err := subtreepkg.NewTreeByLeafCount(2)
+		require.NoError(t, err)
+		require.NoError(t, subtree.AddCoinbaseNode())
+		require.NoError(t, subtree.AddNode(chainhash.HashH([]byte("queued block transaction")), 1, 100))
+
+		subtreeHash := *subtree.RootHash()
+		boundRoot, err := subtree.RootHashWithReplaceRootNode(block.CoinbaseTx.TxIDChainHash(), 0, uint64(block.CoinbaseTx.Size())) //nolint:gosec // a small coinbase
+		require.NoError(t, err)
+		subtreeBytes, err := subtree.Serialize()
+		require.NoError(t, err)
+
+		header := &model.BlockHeader{Version: 1, HashPrevBlock: parent.Hash(), HashMerkleRoot: boundRoot, Timestamp: parent.Timestamp + 600, Bits: parent.Bits}
+		for met, _, _ := header.HasMetTargetDifficulty(); !met; met, _, _ = header.HasMetTargetDifficulty() {
+			header.Nonce++
+		}
+
+		queued, err := model.NewBlock(header, block.CoinbaseTx, []*chainhash.Hash{&subtreeHash}, block.TransactionCount, block.SizeInBytes, tip+ahead+1, 0)
+		require.NoError(t, err)
+
+		for _, fileType := range deleteSafetySubtreeFileTypes {
+			contents := []byte("subtree file")
+			if fileType == fileformat.FileTypeSubtree {
+				contents = subtreeBytes
+			}
+
+			require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileType, contents, options.WithDeleteAt(arrivalDAH)))
+		}
+
+		s.queueFetchedBlock(ctx, processBlockFound{hash: queued.Hash(), baseURL: waitTestPeer}, queued)
+		require.True(t, s.blockPriorityQueue.Contains(*queued.Hash()), "setup: the block must be queued")
+
+		if rewrite {
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeConflicting} {
+				err := h.Store.Set(ctx, subtreeHash[:], fileType, []byte("written again"), options.WithDeleteAt(arrivalDAH))
+				require.ErrorIs(t, err, errors.ErrBlobAlreadyExists)
+			}
+		}
+
+		h.Need(subtreeHash[:], deleteSafetySubtreeFileTypes...)
+
+		return queued.Height - 1 - deleteSafetyWindow, nil
+	}
+}
+
+// failSetMinedOnce marks a block's transactions mined with the UTXO store failing, then prunes at the
+// best height, which is past the subtree files' arrival delete-at height, and retries the marking
+// after the check. With rewrite, the subtree data file is written again at its arrival height after
+// the failed attempt, as a fetch of the same subtree does. With permanent, the data file was made
+// permanent before the attempt, as the block persister makes it.
+func failSetMinedOnce(rewrite, permanent bool) deleteSafetyRow {
+	return func(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+		const bestHeight = uint32(500)
+
+		ctx := t.Context()
+		f := newSetMinedFixture(t, 4)
+		f.bv.settings.GlobalBlockHeightRetention = deleteSafetyRetention
+		f.bv.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
+		f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: bestHeight}
+		f.bv.subtreeStore = h.Store
+
+		subtreeHash := f.subtree.RootHash()
+		arrivalDAH := f.block.Height + 1
+		files := []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData}
+
+		contents := map[fileformat.FileType][]byte{}
+
+		for _, fileType := range files {
+			data, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileType)
+			require.NoError(t, err)
+			require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileType, data, options.WithDeleteAt(arrivalDAH)))
+
+			contents[fileType] = data
+		}
+
+		if permanent {
+			require.NoError(t, h.Store.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, 0))
+			h.Permanent(subtreeHash[:], fileformat.FileTypeSubtreeData)
+		}
+
+		plan := fault.NewPlan()
+		plan.On("SetMinedMulti").Fail(errors.NewStorageError("utxo store unavailable"))
+		f.bv.utxoStore = fault.NewUTXOStore(f.utxoStore, plan)
+
+		require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+		require.Positive(t, plan.Count("SetMinedMulti"), "setup: the attempt reached the UTXO store")
+
+		if rewrite {
+			err := h.Store.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, contents[fileformat.FileTypeSubtreeData], options.WithDeleteAt(arrivalDAH))
+			require.ErrorIs(t, err, errors.ErrBlobAlreadyExists)
+		}
+
+		pruneAt := bestHeight
+
+		if permanent {
+			// Past the failed attempt's extension, which a permanent file must not have taken.
+			pruneAt = bestHeight + deleteSafetyRetention + 1
+			h.Need(subtreeHash[:], fileformat.FileTypeSubtreeData)
+		} else {
+			h.Need(subtreeHash[:], files...)
+		}
+
+		return pruneAt, func() {
+			if permanent {
+				return
+			}
+
+			f.bv.utxoStore = f.utxoStore
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()), "the retry finds the block's subtree files")
+		}
+	}
+}
+
+// catchupWritesStoredBlockBody has catch-up's block worker fetch the subtree data body of a block
+// that another path stores during the fetch, with every attempt the pruner gives a missing file
+// used by passes that run while the body is written, as passes seconds apart do during a sync.
+func catchupWritesStoredBlockBody(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+	const (
+		// pruneAt is past the body's delete-at height and short of the subtree file's.
+		pruneAt    = uint32(100_000)
+		subtreeDAH = uint32(1_000_000)
+	)
+
+	ctx := t.Context()
+
+	server, _, _, cleanup := setupTestCatchupServer(t)
+	t.Cleanup(cleanup)
+
+	server.subtreeStore = h.Store
+	server.fetchSubtreeDataForBlockFn = nil
+
+	chainSettings := test.CreateBaseTestSettings(t)
+	chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, chainSettings)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = chainStore.Close(context.Background()) })
+
+	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, chainSettings, chainStore, nil, nil)
+	require.NoError(t, err)
+
+	server.blockchainClient = client
+	server.blockValidation.blockchainClient = client
+
+	subtree, _, body := newStreamingSubtreeDataFixture(t)
+	subtreeHash := subtree.RootHash()
+
+	subtreeBytes, err := subtree.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes, options.WithDeleteAt(subtreeDAH)))
+
+	block := testhelpers.CreateTestBlocksWithPrev(t, 1, chainSettings.ChainCfgParams.GenesisHash)[0]
+	block.Subtrees = []*chainhash.Hash{subtreeHash}
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	t.Cleanup(httpmock.DeactivateAndReset)
+
+	// Legacy sync stores the block while catch-up downloads its body.
+	baseURL := "http://peer:8080"
+	httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", baseURL, subtreeHash.String()),
+		func(*http.Request) (*http.Response, error) {
+			if _, _, err := chainStore.StoreBlock(context.Background(), block, "legacy"); err != nil {
+				return nil, err
+			}
+
+			return httpmock.NewBytesResponse(http.StatusOK, body), nil
+		})
+
+	h.PruneDuringNextWrite(fileformat.FileTypeSubtreeData, h.MaxRetries, pruneAt)
+
+	workQueue := make(chan workItem, 1)
+	resultQueue := make(chan resultItem, 1)
+	workQueue <- workItem{block: block, index: 0}
+	close(workQueue)
+
+	require.NoError(t, server.blockWorker(ctx, 0, workQueue, resultQueue, "peer", baseURL, block))
+	require.NoError(t, (<-resultQueue).err)
+	require.Equal(t, 1, httpmock.GetTotalCallCount(), "setup: catch-up fetched the body")
+
+	h.Need(subtreeHash[:], fileformat.FileTypeSubtree)
+
+	return pruneAt, nil
 }

@@ -43,7 +43,9 @@ func decodeIntentHashes(buf []byte) ([]chainhash.Hash, error) {
 // BeginConflictIntent durably records an intent before the operation's first
 // state mutation. Idempotent on the deterministic intent id: re-inserting the
 // same intent is a no-op rather than a duplicate-key error.
-func (s *Store) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {
+func (s *Store) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) (err error) {
+	defer wrapDriverFault(&err)
+
 	intentID := intent.IntentID()
 	var recoveryData []byte
 	if intent.Recovery != nil {
@@ -81,7 +83,9 @@ func (s *Store) BeginConflictIntent(ctx context.Context, intent utxo.ConflictInt
 
 // CompleteConflictIntent removes the intent record once the terminal step
 // committed. Removing an absent intent is idempotent (no error).
-func (s *Store) CompleteConflictIntent(ctx context.Context, intentID chainhash.Hash) error {
+func (s *Store) CompleteConflictIntent(ctx context.Context, intentID chainhash.Hash) (err error) {
+	defer wrapDriverFault(&err)
+
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM conflict_intents WHERE intent_id = $1`, intentID[:]); err != nil {
 		return errors.NewStorageError("[CompleteConflictIntent] failed to remove intent %s", intentID.String(), err)
 	}
@@ -90,7 +94,9 @@ func (s *Store) CompleteConflictIntent(ctx context.Context, intentID chainhash.H
 }
 
 // PendingConflictIntents returns every begun-but-not-completed intent.
-func (s *Store) PendingConflictIntents(ctx context.Context) ([]utxo.ConflictIntent, error) {
+func (s *Store) PendingConflictIntents(ctx context.Context) (_ []utxo.ConflictIntent, err error) {
+	defer wrapDriverFault(&err)
+
 	rows, err := s.db.QueryContext(ctx, `SELECT intent_id, kind, block_height, block_hash, tx_hashes, started_at FROM conflict_intents`)
 	if err != nil {
 		return nil, errors.NewStorageError("[PendingConflictIntents] query failed", err)

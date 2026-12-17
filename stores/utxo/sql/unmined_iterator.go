@@ -53,7 +53,9 @@ func newUnminedTxIterator(store *Store) (*unminedTxIterator, error) {
 	return it, nil
 }
 
-func (it *unminedTxIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction, error) {
+func (it *unminedTxIterator) Next(ctx context.Context) (_ []*utxo.UnminedTransaction, err error) {
+	defer wrapDriverFault(&err)
+
 	if it.done || it.err != nil || it.rows == nil {
 		return nil, it.err
 	}
@@ -87,8 +89,17 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 
 	more := it.rows.Next()
 	if !more {
+		// Next also returns false when the fetch fails; that is a fault, not the end of the rows.
+		rowsErr := it.rows.Err()
+
 		if err := it.Close(); err != nil {
 			it.store.logger.Warnf(errFailedCloseIterator, err)
+		}
+
+		if rowsErr != nil {
+			it.err = rowsErr
+
+			return nil, it.err
 		}
 
 		return nil, nil
@@ -152,20 +163,24 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 
 	for rows.Next() {
 		if err = rows.Scan(scanTargets...); err != nil {
-			if err = it.Close(); err != nil {
-				it.store.logger.Warnf(errFailedCloseIterator, err)
+			if closeErr := it.Close(); closeErr != nil {
+				it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 			}
 
-			return nil, err
+			it.err = err
+
+			return nil, it.err
 		}
 
 		input, inputErr := scanRow.toInput(inputsQueryOutpoints)
 		if inputErr != nil {
-			if err = it.Close(); err != nil {
-				it.store.logger.Warnf(errFailedCloseIterator, err)
+			if closeErr := it.Close(); closeErr != nil {
+				it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 			}
 
-			return nil, inputErr
+			it.err = inputErr
+
+			return nil, it.err
 		}
 
 		tx.Inputs = append(tx.Inputs, input)
@@ -178,16 +193,20 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 			it.store.logger.Warnf(errFailedCloseIterator, err2)
 		}
 
-		return nil, err
+		it.err = err
+
+		return nil, it.err
 	}
 
 	txInpoints, err := subtree.NewTxInpointsFromInputs(tx.Inputs)
 	if err != nil {
-		if err = it.Close(); err != nil {
-			it.store.logger.Warnf(errFailedCloseIterator, err)
+		if closeErr := it.Close(); closeErr != nil {
+			it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 		}
 
-		return nil, errors.NewProcessingError("failed to create tx inpoints from inputs", err)
+		it.err = errors.NewProcessingError("failed to create tx inpoints from inputs", err)
+
+		return nil, it.err
 	}
 
 	blockIds := make([]uint32, 0, 2)
@@ -217,14 +236,26 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 		var blockId uint32
 
 		if err = rows2.Scan(&blockId); err != nil {
-			if err = it.Close(); err != nil {
-				it.store.logger.Warnf(errFailedCloseIterator, err)
+			if closeErr := it.Close(); closeErr != nil {
+				it.store.logger.Warnf(errFailedCloseIterator, closeErr)
 			}
 
-			return nil, err
+			it.err = err
+
+			return nil, it.err
 		}
 
 		blockIds = append(blockIds, blockId)
+	}
+
+	if err = rows2.Err(); err != nil {
+		if closeErr := it.Close(); closeErr != nil {
+			it.store.logger.Warnf(errFailedCloseIterator, closeErr)
+		}
+
+		it.err = err
+
+		return nil, it.err
 	}
 
 	return &utxo.UnminedTransaction{
@@ -241,7 +272,9 @@ func (it *unminedTxIterator) readOne(ctx context.Context) (*utxo.UnminedTransact
 	}, nil
 }
 
-func (it *unminedTxIterator) Err() error {
+func (it *unminedTxIterator) Err() (err error) {
+	defer wrapDriverFault(&err)
+
 	return it.err
 }
 
@@ -251,13 +284,17 @@ func (it *unminedTxIterator) Close() error {
 	return it.rows.Close()
 }
 
-func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+func (s *Store) GetUnminedTxIterator() (_ utxo.UnminedTxIterator, err error) {
+	defer wrapDriverFault(&err)
+
 	return newUnminedTxIterator(s)
 }
 
 // ScanUnminedRecords streams every record with an unmined stamp, including conflicting and
 // coinbase records. It reads only the hash, stamp, lock and block IDs for an inventory, without
 // loading inputs or applying block assembly's eligibility filters.
+// Its driver faults are wrapped where they occur, not at the exit, so emit's error reaches the
+// caller as emit returned it.
 func (s *Store) ScanUnminedRecords(ctx context.Context, emit func(*utxo.UnminedTransaction) error) error {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT t.id, t.hash, t.unmined_since, t.locked, b.block_id
@@ -325,7 +362,9 @@ func (s *Store) ScanInconsistentUnminedTxs() (utxo.ConsistencyScanIterator, erro
 	return nil, nil
 }
 
-func (s *Store) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (utxo.UnminedTxIterator, error) {
+func (s *Store) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (_ utxo.UnminedTxIterator, err error) {
+	defer wrapDriverFault(&err)
+
 	return newPrunableUnminedTxIterator(s, cutoffBlockHeight)
 }
 

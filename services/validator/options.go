@@ -8,6 +8,7 @@ validation operations.
 package validator
 
 import (
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
 
@@ -130,6 +131,12 @@ type Options struct {
 	// ProcessingError, never a verdict. Unset, the store is read without the check.
 	CandidateBaseID  uint32
 	CandidateBaseSet bool
+
+	// CandidateParent, when set, is the hash of the candidate block's parent. At
+	// utxostore_laneMigration lanes the validator reads a parent transaction's creation height
+	// from the lane rows of that chain, so a parent mined on the candidate's own fork after the
+	// switch is found there. Unset, as for a mempool transaction, it reads the main chain.
+	CandidateParent *chainhash.Hash
 
 	// UnconfirmedParentsAtCandidateHeight makes the unconfirmedParentHeight
 	// sentinel resolve to the candidate block height instead of failing closed
@@ -439,6 +446,14 @@ func WithCandidateBase(id uint32) Option {
 	return func(o *Options) {
 		o.CandidateBaseID = id
 		o.CandidateBaseSet = true
+	}
+}
+
+// WithCandidateParent names the candidate block's parent, whose chain the lanes parent-height
+// lookup reads (Options.CandidateParent).
+func WithCandidateParent(hash chainhash.Hash) Option {
+	return func(o *Options) {
+		o.CandidateParent = &hash
 	}
 }
 

@@ -240,6 +240,12 @@ test-heavy:
 reorg-mutants:
 	SETTINGS_CONTEXT=test ./scripts/reorg-mutants.sh
 
+# kill every regression-check mutant: each */testdata/mutants/*.patch with a Mutant-Package line
+# puts one fixed bug back, and the test it names must fail (scripts/regression-mutants.sh)
+.PHONY: regression-mutants
+regression-mutants:
+	SETTINGS_CONTEXT=test ./scripts/regression-mutants.sh
+
 # time a block-assembly fork reorg at large sizes on a big machine (issue 2269); settings are the
 # REORG_SCALE_* variables documented in services/blockassembly/subtreeprocessor/reorg_scale_test.go
 .PHONY: reorg-scale
