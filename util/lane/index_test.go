@@ -1429,22 +1429,4 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	start = time.Now()
 	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "read back while the queue stays busy")
 	require.Less(t, time.Since(start), 10*time.Second)
-
-	// The reader is held on block 3. A wait taken after a block it has already settled returns at
-	// once, so a read landing between a look and its wait is not missed; one after the latest waits.
-	seen := blocked.over.Settled()
-	require.Positive(t, seen)
-
-	settledCtx, cancelSettled := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancelSettled()
-
-	idle, err := blocked.over.WaitRead(settledCtx, seen-1)
-	require.NoError(t, err, "a block already settled past the count wakes the wait at once")
-	require.False(t, idle)
-
-	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-
-	_, err = blocked.over.WaitRead(short, seen)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

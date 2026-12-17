@@ -36,6 +36,7 @@ import (
 	utxostoresql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -4003,4 +4004,38 @@ func TestSetState_AFailingRecheckRecordHoldsBackOnlyTheRecordedTip(t *testing.T)
 	requireBlockAssemblyTip(t, items, chain[2])
 	require.Positive(t, counting.tipWrites)
 	require.Equal(t, []chainhash.Hash{owed}, recordedLaneRecheck(t, ba))
+}
+
+// A lookup that waits for a spilled row to be read back beats the heartbeat when the wait ends,
+// answered or not, as a reset holds block assembly through such waits; one answered from memory does not.
+func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
+	takes := map[uint32]map[uint8][]uint64{1002: {3: {18, 20, 22}}}
+	idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+		return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
+	}, time.Second)), 900, takes)
+
+	ids := map[uint32]bool{}
+	for _, id := range laneWindowIDs(900, 1005) {
+		ids[id] = true
+	}
+
+	view := idx.Snapshot().ViewOfIDs(ids)
+	b := &BlockAssembler{}
+	old := time.Now().Add(-time.Hour)
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via, "a hole of a spilled row, read back")
+	require.Less(t, b.heartbeat.Age(), time.Minute, "the wait beat")
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via)
+	require.Greater(t, b.heartbeat.Age(), time.Minute, "read from memory, no beat")
+
+	failing := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return nil, context.DeadlineExceeded
+	}, time.Second)), 900, takes)
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.Equal(t, lane.ViaUnread, b.laneLookupWait(t.Context(), failing.Snapshot().ViewOfIDs(ids), lane.Pack(3, 19)).Via)
+	require.Less(t, b.heartbeat.Age(), time.Minute, "a wait that ends unanswered beats too")
 }
