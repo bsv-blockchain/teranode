@@ -410,8 +410,8 @@ func TestLaneWindowJudgeJudgesByTheAnswerAsked(t *testing.T) {
 	require.Equal(t, laneRecKeep, j.verdict(rec), "a record not asked is looked up")
 }
 
-// A lookup that waits for a spilled row to be read back beats the heartbeat once it answers, as a
-// reset holds block assembly through such waits; one answered from memory does not.
+// A lookup that waits for a spilled row to be read back beats the heartbeat when the wait ends,
+// answered or not, as a reset holds block assembly through such waits; one answered from memory does not.
 func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	takes := map[uint32]map[uint8][]uint64{1002: {3: {18, 20, 22}}}
 	idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
@@ -435,6 +435,14 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	b.heartbeat.SetLastBeatForTest(old)
 	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via)
 	require.Greater(t, b.heartbeat.Age(), time.Minute, "read from memory, no beat")
+
+	failing := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return nil, context.DeadlineExceeded
+	}, time.Second)), 900, takes)
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.Equal(t, lane.ViaUnread, b.laneLookupWait(t.Context(), failing.Snapshot().ViewOfIDs(ids), lane.Pack(3, 19)).Via)
+	require.Less(t, b.heartbeat.Age(), time.Minute, "a wait that ends unanswered beats too")
 }
 
 // The reload's parent check at lanes, where nothing clears a mined parent's unmined_since or writes

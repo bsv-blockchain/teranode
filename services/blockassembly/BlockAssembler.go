@@ -3968,17 +3968,15 @@ func (b *BlockAssembler) validateParentChain(
 
 // laneLookupWait answers pos on view, waiting for a spilled row the lookup queued
 // (lane.ChainView.LookupWait), so an empty overflow cache is read back. A wait beats the heartbeat
-// once it ends with an answer: a reset holds block assembly through these lookups, and a batch of them
-// can wait far longer than one.
+// when it ends, answered or not: a reset holds block assembly through these lookups, and a batch of
+// them, or the input check's retries of one, can wait far longer than one wait's bound.
 func (b *BlockAssembler) laneLookupWait(ctx context.Context, view *lane.ChainView, pos uint64) lane.Answer {
 	if a := view.Lookup(pos); a.Via != lane.ViaUnread {
 		return a
 	}
 
 	a := view.LookupWait(ctx, pos)
-	if a.Via != lane.ViaUnread {
-		b.heartbeat.BeatIfStarted()
-	}
+	b.heartbeat.BeatIfStarted()
 
 	return a
 }
