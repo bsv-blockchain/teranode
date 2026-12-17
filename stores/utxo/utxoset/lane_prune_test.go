@@ -1199,6 +1199,32 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32, copyKept
 	}
 }
 
+// At lanes, unspending a waiting spender of a retired transaction's output restores that output with
+// no identity row behind it, rather than rolling the call back, so the output can be spent again.
+func TestLanesUnspendAfterARetirement(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	child := childOf(t, f.settled, 0)
+	_, err := s.Create(ctx, child, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+	require.NoError(t, err)
+
+	spends, err := spendOnly(ctx, s, child, 1_010)
+	require.NoError(t, err)
+	require.NoError(t, spends[0].Err)
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction is retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", child), "its waiting spender stays")
+
+	require.NoError(t, s.Unspend(ctx, spends))
+
+	other := spendOutput(t, f.settled, 0, 2)
+	spends, err = spendOnly(ctx, s, other, 1_729)
+	require.NoError(t, err, "the restored output is spendable")
+	require.NoError(t, spends[0].Err)
+}
+
 // A retired transaction whose parent keeps live outputs, replayed once its undo copy is gone, finds its
 // input spent by an unknown spender, and a conflicting create-only call writes it again; the PR states
 // this as a limit. This pins that behaviour, so a change to it is a deliberate one.
