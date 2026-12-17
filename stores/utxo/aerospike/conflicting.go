@@ -205,7 +205,8 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
 
 	// The client reports a record the server rejected on the record, not in the batch error.
-	// A missing record is skipped, as the Lua path's TX_NOT_FOUND status is below.
+	// A missing record is not a refusal: its spends and children, read before the write, are kept,
+	// as the Lua path's TX_NOT_FOUND status is below.
 	for i, record := range batchRecords {
 		if recErr := record.BatchRec().Err; recErr != nil {
 			s.demoteNativeOnUnsupported(recErr)

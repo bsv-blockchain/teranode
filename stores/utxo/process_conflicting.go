@@ -1549,9 +1549,9 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 	return winnerInputsOwned(ctx, s, h, m.Tx, absent)
 }
 
-// ConflictMarker is the store subset MarkConflictingRecursively needs. Its SetConflicting may return
-// the spends and children of the transactions it marked together with an error; the walk goes on
-// through those children.
+// ConflictMarker is the store subset MarkConflictingRecursively needs. Its SetConflicting may return,
+// together with an error, the spends and children of the transactions whose write was not refused (a
+// record gone before its write included); the walk goes on through those children.
 type ConflictMarker interface {
 	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 }
@@ -1592,7 +1592,7 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 		}
 	}
 
-	// A level with a refused record still returns the children of the records it marked, so the
+	// A level with a refused record still returns the children of the records not refused, so the
 	// walk goes on through them and reports the refusals once it ends. A level that returns no
 	// children (a failed read, a cancelled context) ends the walk.
 	var levelErrs []error
