@@ -569,6 +569,10 @@ func unwindFixture(t *testing.T, s *Store, ctx context.Context) (p, c *bt.Tx) {
 func TestDeleteCompleteAndUnspend(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
+	// A failed commit is unverified on both shapes; no test here can fail a commit the server received.
+	require.Equal(t, utxo.UnwindDeleteUnverified, commitFailedOutcome(true))
+	require.Equal(t, utxo.UnwindAbsenceUnverified, commitFailedOutcome(false))
+
 	s, ctx := newTestStore(t)
 
 	cases := []struct {

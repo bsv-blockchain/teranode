@@ -376,14 +376,7 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 
 	switch {
 	case err != nil && commitFailed:
-		// Unverified on either shape: the delete, or the absence it rests on, and the restore
-		// may or may not have committed.
-		unverified := utxo.UnwindAbsenceUnverified
-		if created {
-			unverified = utxo.UnwindDeleteUnverified
-		}
-
-		return &utxo.UnwindError{Outcome: unverified, Err: err}
+		return &utxo.UnwindError{Outcome: commitFailedOutcome(created), Err: err}
 	case err != nil && created:
 		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteFailed, DeleteErr: err, Err: err}
 	case err != nil:
@@ -402,6 +395,16 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 
 // deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
 // refused because the store holds something of the transaction; nothing is written then.
+// commitFailedOutcome names a failed commit of the unwind: the delete, or the absence it rests on,
+// and the restore may or may not have committed.
+func commitFailedOutcome(created bool) utxo.UnwindOutcome {
+	if created {
+		return utxo.UnwindDeleteUnverified
+	}
+
+	return utxo.UnwindAbsenceUnverified
+}
+
 // commitFailed reports a failed commit, whose outcome is unknown.
 func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, commitFailed bool, res unspendResult, err error) {
 	dbTx, err := s.pool.Begin(ctx)
