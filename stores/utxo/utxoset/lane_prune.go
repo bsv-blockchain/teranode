@@ -998,6 +998,21 @@ var youngSpendQuery = youngSpendSQL
 func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut uint32) (map[string]struct{}, error) {
 	var ukeys, parents, spenders [][]byte
 
+	held := make(map[string]struct{})
+
+	// flush probes the inputs gathered so far, at most youngSpendChunk of them, so one statement's
+	// arrays stay bounded however many inputs the settled transactions hold.
+	flush := func() error {
+		if len(ukeys) == 0 {
+			return nil
+		}
+
+		err := s.probeYoungSpends(ctx, ukeys, parents, spenders, cut, held)
+		ukeys, parents, spenders = ukeys[:0], parents[:0], spenders[:0]
+
+		return err
+	}
+
 	for leaf := range byLeaf {
 		if len(byLeaf[leaf].txids) == 0 {
 			continue
@@ -1034,6 +1049,14 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 				ukeys = append(ukeys, k[:])
 				parents = append(parents, parent[:])
 				spenders = append(spenders, txid)
+
+				if len(ukeys) >= youngSpendChunk {
+					if err := flush(); err != nil {
+						rows.Close()
+
+						return nil, err
+					}
+				}
 			}
 		}
 
@@ -1044,15 +1067,23 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 		}
 	}
 
-	held := make(map[string]struct{})
-
-	if len(ukeys) == 0 {
-		return held, nil
+	if err := flush(); err != nil {
+		return nil, err
 	}
 
+	return held, nil
+}
+
+// youngSpendChunk bounds the inputs one youngSpendSQL statement probes, as copyForwardBatch bounds
+// the copy-forward's; a test lowers it.
+var youngSpendChunk = copyForwardBatch
+
+// probeYoungSpends adds to held each spender with a journal row of one of the given inputs recorded
+// above cut.
+func (s *Store) probeYoungSpends(ctx context.Context, ukeys, parents, spenders [][]byte, cut uint32, held map[string]struct{}) error {
 	rows, err := s.pool.Query(ctx, inline(youngSpendQuery, lit{4, int64(cut)}), ukeys, parents, spenders)
 	if err != nil {
-		return nil, errors.NewStorageError("[utxoset] lane rule: probe the journal for young spends", err)
+		return errors.NewStorageError("[utxoset] lane rule: probe the journal for young spends", err)
 	}
 
 	defer rows.Close()
@@ -1060,17 +1091,17 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 	for rows.Next() {
 		var txid []byte
 		if err := rows.Scan(&txid); err != nil {
-			return nil, errors.NewStorageError("[utxoset] lane rule: scan a young spender", err)
+			return errors.NewStorageError("[utxoset] lane rule: scan a young spender", err)
 		}
 
 		held[string(txid)] = struct{}{}
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, errors.NewStorageError("[utxoset] lane rule: probe the journal for young spends", err)
+		return errors.NewStorageError("[utxoset] lane rule: probe the journal for young spends", err)
 	}
 
-	return held, nil
+	return nil
 }
 
 // laneLeafKeys are one leaf's identity rows a batch retires: txid, lane position and place in the batch.

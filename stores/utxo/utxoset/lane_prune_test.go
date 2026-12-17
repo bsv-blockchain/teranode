@@ -1061,6 +1061,20 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 // A settled spender whose spends the copy-forward carried within half the retention stays until they
 // are historical, so a replay just after it would have retired is refused rather than created.
 func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
+	for _, chunk := range []int{youngSpendChunk, 1} {
+		t.Run(fmt.Sprintf("probe chunk %d", chunk), func(t *testing.T) {
+			prev := youngSpendChunk
+			youngSpendChunk = chunk
+
+			t.Cleanup(func() { youngSpendChunk = prev })
+
+			retirementWaitsForCarriedSpendsToAge(t)
+		})
+	}
+}
+
+// retirementWaitsForCarriedSpendsToAge is the body of TestLanesRetirementWaitsForCarriedSpendsToAge.
+func retirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	s, ctx, f := newLanesRetireStore(t)
 
 	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
