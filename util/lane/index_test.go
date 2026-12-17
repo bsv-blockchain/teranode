@@ -1435,8 +1435,11 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	seen := blocked.over.Settled()
 	require.Positive(t, seen)
 
-	idle, err := blocked.over.WaitRead(t.Context(), seen-1)
-	require.NoError(t, err)
+	settledCtx, cancelSettled := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelSettled()
+
+	idle, err := blocked.over.WaitRead(settledCtx, seen-1)
+	require.NoError(t, err, "a block already settled past the count wakes the wait at once")
 	require.False(t, idle)
 
 	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)

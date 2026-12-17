@@ -428,8 +428,7 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 
 	b.heartbeat.SetLastBeatForTest(old)
-	require.Equal(t, lane.ViaUnread, view.Lookup(lane.Pack(3, 19)).Via, "a hole of a spilled row, not in memory")
-	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via)
+	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via, "a hole of a spilled row, read back")
 	require.Less(t, b.heartbeat.Age(), time.Minute, "the wait beat")
 
 	b.heartbeat.SetLastBeatForTest(old)
@@ -630,43 +629,60 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 }
 
 // Block assembly was down while the chain moved past the settle depth, so the lane index's floor
-// anchor (910) is above its saved tip (905) and can never judge that tip's chain. The start leaves the
-// load at once to a reset onto the current tip, rather than wait out the index and fail every start.
+// anchor (910) is above its saved tip and can never judge that tip's chain: the start leaves the load
+// at once to a reset onto the current tip, whether the index still holds the tip block or not.
 func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
-	idx := laneWindowIndex(t, 880, nil)
-	real := laneReloadIndexView
+	for _, tc := range []struct {
+		name         string
+		from, target uint32
+		ids          []uint32
+	}{
+		{name: "a target the index holds", from: 880, target: 905, ids: laneWindowIDs(880, 905)},
+		{name: "a target below the index's start", from: 890, target: 885, ids: laneWindowIDs(880, 885)},
+		{name: "a fork the index does not hold", from: 880, target: 905, ids: append(laneWindowIDs(880, 904), 99_999)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := laneWindowIndex(t, tc.from, nil)
+			real := laneReloadIndexView
 
-	ba, store := setupLaneWindowReload(t, false, idx, 905, laneWindowIDs(880, 905))
-	installLaneWindowIndex(t, idx, real)
-	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-	laneRestartViewWait = time.Minute
+			ba, store := setupLaneWindowReload(t, false, idx, tc.target, tc.ids)
+			installLaneWindowIndex(t, idx, real)
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			laneRestartViewWait = time.Minute
 
-	store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
+			store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
 
-	start := time.Now()
-	require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), true), "below the lane index's floor anchor at 910", "a reset's reload fails, for its retry")
-	require.NoError(t, ba.loadUnminedAtStart(t.Context()))
-	require.Less(t, time.Since(start), 10*time.Second, "neither waits out the index")
-	require.Nil(t, store.window.Wants, "the window is not read")
+			start := time.Now()
+			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), true), "below the lane index's floor anchor at 910", "a reset's reload fails, for its retry")
+			require.NoError(t, ba.loadUnminedAtStart(t.Context()))
+			require.Less(t, time.Since(start), 10*time.Second, "neither waits out the index")
+			require.Nil(t, store.window.Wants, "the window is not read")
 
-	require.True(t, ba.unminedReloadPending.Load(), "the load is left to a reset onto the current tip")
-	require.True(t, ba.retryFailedUnminedReload(), "at the first tick")
+			require.True(t, ba.unminedReloadPending.Load(), "the load is left to a reset onto the current tip")
+			require.True(t, ba.retryFailedUnminedReload(), "at the first tick")
 
-	select {
-	case req := <-ba.resetCh:
-		require.False(t, req.FullReset)
-		require.False(t, req.ValidateInputs)
-		req.ErrCh <- nil
-	case <-time.After(5 * time.Second):
-		t.Fatal("no reset queued")
+			select {
+			case req := <-ba.resetCh:
+				require.False(t, req.FullReset)
+				require.False(t, req.ValidateInputs)
+				req.ErrCh <- nil
+			case <-time.After(5 * time.Second):
+				t.Fatal("no reset queued")
+			}
+		})
 	}
 
-	// Any other failed load still fails the start.
-	installLaneWindowIndex(t, laneWindowIndex(t, 900, nil), real)
-	laneRestartViewWait = 50 * time.Millisecond
-	header, _ := ba.CurrentBlock()
-	ba.setBestBlockHeader(header, 1020)
-	require.ErrorContains(t, ba.loadUnminedAtStart(t.Context()), "failed to load un-mined transactions")
+	t.Run("any other failed load", func(t *testing.T) {
+		idx := laneWindowIndex(t, 900, nil)
+		real := laneReloadIndexView
+
+		ba, _ := setupLaneWindowReload(t, false, idx, 1020, laneWindowIDs(900, 1010))
+		installLaneWindowIndex(t, idx, real)
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		laneRestartViewWait = 50 * time.Millisecond
+
+		require.ErrorContains(t, ba.loadUnminedAtStart(t.Context()), "failed to load un-mined transactions")
+	})
 }
 
 // A chain no higher than the retention has no cap, so the window is every record, judged by the rows

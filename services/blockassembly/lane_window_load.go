@@ -2,6 +2,7 @@ package blockassembly
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -54,6 +55,18 @@ var laneReloadIndexView = func(targetHeight uint32, ids map[uint32]bool) *lane.C
 	}
 
 	return s.ViewOfIDs(ids)
+}
+
+// laneReloadTargetFolded reports, while the lane index does not hold the reload target's block,
+// whether it never will: the target is at or below the index's floor anchor, so its block is below
+// what the index loaded, forgotten, or on a fork the index dropped. It returns the anchor's height.
+var laneReloadTargetFolded = func(targetHeight uint32, ids map[uint32]bool) (uint32, bool) {
+	s := lanereader.Current().Snapshot()
+	if s == nil || s.AnchorHeight() == 0 || targetHeight > s.AnchorHeight() || laneIndexHoldsTarget(s, targetHeight, ids) {
+		return 0, false
+	}
+
+	return s.AnchorHeight(), true
 }
 
 // laneWindowJudge judges window records against the target's chain: the restart dry run's judge at
@@ -495,8 +508,10 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 			// Folded on a chain the floors do not hold: the index will never give those blocks' rows
 			// back, so waiting cannot help.
 			if folded > 0 {
-				return nil, laneReloadBelowAnchorError(targetHeight, view.Snapshot().AnchorHeight(), folded, blocks)
+				return nil, laneReloadBelowAnchorError(targetHeight, view.Snapshot().AnchorHeight(), fmt.Sprintf("%d of the %d blocks it needs are folded into floors its chain does not hold", folded, blocks))
 			}
+		} else if anchor, gone := laneReloadTargetFolded(targetHeight, ids); gone {
+			return nil, laneReloadBelowAnchorError(targetHeight, anchor, "the index does not hold the target block and never will")
 		}
 
 		if time.Now().After(deadline) {
@@ -523,12 +538,12 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 // floors that chain does not hold (laneReloadBelowAnchor).
 const laneReloadBelowAnchorKey = "lane_reload_below_anchor"
 
-// laneReloadBelowAnchorError is the error of a reload against the target at targetHeight, of which
-// the lane index folded folded of the blocks the reload needs into floors its chain does not hold:
-// block assembly was down while the chain moved past the settle depth, or the target is on a fork
-// older than the anchor. Only a reload against a newer target can be judged.
-func laneReloadBelowAnchorError(targetHeight, anchorHeight uint32, folded, blocks uint64) error {
-	e := errors.NewProcessingError("[loadUnminedTransactions] the reload target at %d is below the lane index's floor anchor at %d: %d of the %d blocks it needs are folded into floors its chain does not hold", targetHeight, anchorHeight, folded, blocks)
+// laneReloadBelowAnchorError is the error of a reload against the target at targetHeight, whose
+// chain the lane index cannot judge below its floor anchor, for the reason why: block assembly was
+// down while the chain moved past the settle depth, or the target is on a fork older than the anchor.
+// Only a reload against a newer target can be judged.
+func laneReloadBelowAnchorError(targetHeight, anchorHeight uint32, why string) error {
+	e := errors.NewProcessingError("[loadUnminedTransactions] the reload target at %d is below the lane index's floor anchor at %d: %s", targetHeight, anchorHeight, why)
 	e.SetData(laneReloadBelowAnchorKey, true)
 
 	return e
