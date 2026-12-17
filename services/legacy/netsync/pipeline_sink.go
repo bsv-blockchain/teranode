@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/go-wire"
@@ -20,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/util"
 )
 
 // pipelineBlockSink converts a block as it streams off the socket.
@@ -213,15 +215,16 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 	// Every block converts. There is no fallback and nothing writes a whole
 	// block body to one file any more.
 	//
-	// An unknown parent height does not stop it. The height feeds one decision,
-	// the subtree files' delete-at-height, and that has an explicit answer
-	// without it: the committed tip plus the read-ahead depth plus the
-	// retention, which is above any height this block can actually have, so it
-	// gives the same guarantee a known height does. Pruning is driven by the
-	// committed chain, and a block waiting in the park is above it; nothing
-	// else stops a delete computed from height + retention landing far below
-	// the tip. The committer re-derives the height from the store before
-	// committing anything, so a record carrying zero is corrected there.
+	// An unknown parent height does not stop it. Here the height feeds one
+	// decision, the subtree files' delete-at-height. Above the last checkpoint
+	// the header cache holds nothing, so a parent that is not committed yet
+	// (another route still validating it, or this node still converting it) has
+	// no height to find. The block's own coinbase then gives the height
+	// (coinbaseHeightForDAH). Only when that is missing or out of bounds do the
+	// files take the fallback: the committed tip plus the read-ahead depth plus
+	// the retention, above any height this block can have. The record still
+	// carries zero for an unresolved parent, and the committer re-derives the
+	// height from the store before committing anything.
 	//
 	// The subtree structure file type is not a decision this sink makes at all:
 	// it is always .subtreeToCheck, see subtreeWriter.
@@ -258,8 +261,13 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		return false, err
 	}
 
+	dahHeight, dahKnown := height, resolved
+	if !dahKnown {
+		dahHeight, dahKnown = sm.coinbaseHeightForDAH(coinbase)
+	}
+
 	var writer *subtreeWriter
-	if resolved {
+	if dahKnown {
 		// The structure files are .subtreeToCheck whatever the header proof and
 		// the route say. This sink has checked the merkle root and nothing
 		// else, so that is the only claim it can make; block validation promotes
@@ -282,9 +290,11 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		// promoted .subtree beside it against their key (readSubtreeStructure),
 		// and carries the promoted one so writeSubtreeFilesFromTxs does not write
 		// it a second time. Both carry the same transaction hashes.
-		writer = newSubtreeWriter(sm.logger, sm.settings, sm.subtreeStore, height)
+		writer = newSubtreeWriter(sm.logger, sm.settings, sm.subtreeStore, dahHeight)
 	} else {
-		writer = newSubtreeWriterUnresolvedHeight(sm.logger, sm.settings, sm.subtreeStore, sm.fallbackSubtreeDAH())
+		dah := sm.fallbackSubtreeDAH()
+		sm.logger.Infof("[pipelineBlockSink][%s] neither the parent's height nor a usable coinbase height is known, so the subtree files are kept until height %d", hash, dah)
+		writer = newSubtreeWriterUnresolvedHeight(sm.logger, sm.settings, sm.subtreeStore, dah)
 	}
 
 	// One registry for every conversion, so no block's cleanup removes a file another adopted.
@@ -742,18 +752,64 @@ func (sm *SyncManager) pipelineParentHeight(parent chainhash.Hash) (uint32, bool
 	return meta.Height + 1, true
 }
 
+// coinbaseHeightForDAH returns the height a block's coinbase states under BIP34,
+// for the subtree files' delete-at-height when the parent's height is unknown.
+//
+// Until block validation checks it, the height is only the peer's claim, so it
+// is used only when BIP34 applies at that height and the height lies above the
+// committed tip by at most the read-ahead depth. The upper bound means a forged
+// height cannot keep files longer than fallbackSubtreeDAH would. The lower bound
+// means it cannot stamp a delete below what a real block just above the tip
+// gets. For a valid block the claim is its real height: BIP34 requires that from
+// its activation height, and a block below activation whose coinbase happens to
+// read as a height at or above it only gets a later delete, never an earlier one.
+func (sm *SyncManager) coinbaseHeightForDAH(coinbase *bt.Tx) (uint32, bool) {
+	if coinbase == nil || len(coinbase.Inputs) == 0 || coinbase.Inputs[0].UnlockingScript == nil || sm.chainParams == nil {
+		return 0, false
+	}
+
+	claimed, err := util.ExtractCoinbaseHeight(coinbase)
+	if err != nil {
+		return 0, false
+	}
+
+	tip, _, ok := sm.committedTip()
+	if !ok {
+		return 0, false
+	}
+
+	switch h := int64(claimed); {
+	case h < int64(sm.chainParams.BIP0034Height),
+		h <= int64(tip),
+		h > int64(tip)+int64(sm.readAheadDepth()):
+		return 0, false
+	}
+
+	return claimed, true
+}
+
+// readAheadDepth is legacy_blockDownloadWindow floored at 1: the node-wide
+// ceiling on outstanding block requests and wantedBlocks' own read-ahead depth
+// (wanted_range_assign.go). The floor stops a misconfigured 0 from removing the
+// margin the delete-at-height bounds rely on.
+func (sm *SyncManager) readAheadDepth() int {
+	if sm.settings != nil && sm.settings.Legacy.BlockDownloadWindow > 1 {
+		return sm.settings.Legacy.BlockDownloadWindow
+	}
+
+	return 1
+}
+
 // fallbackSubtreeDAH returns the delete-at-height newSubtreeWriterUnresolvedHeight
 // stamps every artefact with, for a block whose parent height
-// pipelineParentHeight could not resolve.
+// pipelineParentHeight could not resolve and whose coinbase gives no usable
+// height (coinbaseHeightForDAH).
 //
 // committedTip's height is the chain's actual tip right now — never negative
 // in practice, floored at 0 defensively. Added to it is the widest the
-// download walk can read ahead of that tip: legacy_blockDownloadWindow, the
-// node-wide ceiling on outstanding block requests and wantedBlocks' own
-// read-ahead depth (wanted_range_assign.go), floored at 1 so a misconfigured
-// 0 cannot zero the whole sum. No block this node holds — parked,
-// mid-conversion, or committed — can have a
-// height above tip+BlockDownloadWindow, so adding the configured retention on
+// download walk can read ahead of that tip, readAheadDepth. No block this node
+// holds — parked, mid-conversion, or committed — can have a height above
+// tip+BlockDownloadWindow, so adding the configured retention on
 // top gives a delete-at-height strictly above any height this specific block
 // can actually turn out to have, exactly the guarantee height + retention
 // gives when the height is known.
@@ -774,26 +830,20 @@ func (sm *SyncManager) fallbackSubtreeDAH() uint32 {
 		tip = 0
 	}
 
-	depth := 1
-
 	var retention uint32
 
-	// One guard covering both settings reads, not just the first: reading
-	// GetSubtreeValidationBlockHeightRetention through a nil sm.settings is
+	// The guard matters: reading GetSubtreeValidationBlockHeightRetention
+	// through a nil sm.settings is
 	// the same guard-page hazard this package already tests for elsewhere
 	// (settings/legacy_settings.go's fields sit well past the 4096-byte page a
 	// Go process leaves unmapped at low addresses, so a nil-settings read this
 	// far in can fault outside what the runtime turns back into an ordinary,
 	// catchable panic — see TestInstallStreamingBlockPath_NilSettingsDoesNotPanic).
 	if sm.settings != nil {
-		if sm.settings.Legacy.BlockDownloadWindow > depth {
-			depth = sm.settings.Legacy.BlockDownloadWindow
-		}
-
 		retention = sm.settings.GetSubtreeValidationBlockHeightRetention()
 	}
 
-	return uint32(tip) + uint32(depth) + retention
+	return uint32(tip) + uint32(sm.readAheadDepth()) + retention
 }
 
 // dedupInitialCapacity caps the pipeline dedup map's pre-sizing hint, so a
