@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 )
 
 // deleteTxSQL removes every trace of a transaction: its UTXOs, the undo records for those
@@ -365,12 +366,12 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	}
 
 	var (
-		unowned, commitFailed bool
-		res                   unspendResult
+		unowned, absent, commitFailed bool
+		res                           unspendResult
 	)
 
 	err = withDeadlockRetry(ctx, "delete and unspend", func() (err error) {
-		unowned, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
+		unowned, absent, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
 		return err
 	})
 
@@ -379,8 +380,10 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 		return &utxo.UnwindError{Outcome: commitFailedOutcome(created), Err: err}
 	case err != nil && created:
 		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteFailed, DeleteErr: err, Err: err}
-	case err != nil:
+	case err != nil && absent:
 		return &utxo.UnwindError{Outcome: utxo.UnwindUnspendFailed, Err: err}
+	case err != nil:
+		return &utxo.UnwindError{Outcome: utxo.UnwindAbsenceUnverified, Err: err}
 	case unowned:
 		return &utxo.UnwindError{Outcome: utxo.UnwindUnownedRecord,
 			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] record present on the spend-only shape", hash)}
@@ -403,19 +406,23 @@ func commitFailedOutcome(created bool) utxo.UnwindOutcome {
 	return utxo.UnwindAbsenceUnverified
 }
 
+// unwindCommit commits the unwind's database transaction; a test swaps it to make the commit fail.
+var unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error { return dbTx.Commit(ctx) }
+
 // deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
-// refused because the store holds something of the transaction; nothing is written then.
-// commitFailed reports a failed commit, whose outcome is unknown.
-func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, commitFailed bool, res unspendResult, err error) {
+// refused because the store holds something of the transaction; nothing is written then. absent
+// reports a spend-only call that read the store holding nothing of the transaction, so a later
+// failure is the restore's. commitFailed reports a failed commit, whose outcome is unknown.
+func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, absent, commitFailed bool, res unspendResult, err error) {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
+		return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
 	}
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
 
 	if err = s.lockTxids(ctx, dbTx, [][]byte{hash[:]}); err != nil {
-		return false, false, res, err
+		return false, false, false, res, err
 	}
 
 	leaf := LeafFor(hash[:])
@@ -424,39 +431,41 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 		var idents, mined int64
 
 		if err = dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), [][]byte{hash[:]}).Scan(&idents, &mined); err != nil {
-			return false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
+			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
 		}
 
 		if err = s.deleteIn(ctx, dbTx, []chainhash.Hash{hash}); err != nil {
-			return false, false, res, err
+			return false, false, false, res, err
 		}
 	} else {
 		var held int64
 
 		if err = dbTx.QueryRow(ctx, inline(unwindPresenceSQL, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
 			hash[:], Pack(hash[:], 0), Pack(hash[:], ^uint32(0))).Scan(&held); err != nil {
-			return false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
+			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
 		}
 
 		if held > 0 {
-			return true, false, res, nil
+			return true, false, false, res, nil
 		}
+
+		absent = true
 	}
 
 	if len(req.ukeys) > 0 {
 		if res, err = s.restoreIn(ctx, dbTx, req); err != nil {
-			return false, false, res, err
+			return false, absent, false, res, err
 		}
 
 		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
-			return false, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
+			return false, absent, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
 				res.restored, res.alreadyLive, res.otherOwner, res.requested)
 		}
 	}
 
-	if err = dbTx.Commit(ctx); err != nil {
-		return false, true, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] commit", err)
+	if err = unwindCommit(ctx, dbTx); err != nil {
+		return false, absent, true, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] commit", err)
 	}
 
-	return false, false, res, nil
+	return false, absent, false, res, nil
 }

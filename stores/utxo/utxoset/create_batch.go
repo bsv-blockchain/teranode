@@ -282,7 +282,9 @@ SELECT k FROM claim`
 // replay. The lookup floor of 576 would not. A replay by a transaction with no identity row,
 // containment row or output is refused before the claim, in the spend phase
 // (refuseRecreatedReplays); at the lanes stage blocks above the checkpoint write no containment
-// rows, so that refusal is what stops the re-offer there.
+// rows, so that refusal is what stops a re-offer there. It runs only where the spends come before the
+// create: a below-checkpoint list that creates a transaction before spending (writeCreateThenSpend)
+// is not refused.
 const referenceClaimReach = 2_016
 
 // claimFloor is the lower bound, a height, of the create claims' containment probe: a scalar
