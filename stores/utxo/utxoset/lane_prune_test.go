@@ -1058,6 +1058,29 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 	}
 }
 
+// A below-checkpoint list that holds a retired transaction's parent creates the transaction before any
+// spend is read, so nothing refuses it; the PR states this as a limit. This pins that behaviour, so a
+// change to it is a deliberate one.
+func TestLanesRetiredTransactionInABelowCheckpointListWithItsParent(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction is retired")
+
+	res, err := s.SpendAndCreateMulti(ctx, []*bt.Tx{f.parent, f.settled}, 1_728,
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 1_728}),
+		utxo.WithBelowCheckpoint(), utxo.WithCheckpointProven(), utxo.WithLocked(true), utxo.WithIgnoreLocked(true))
+	require.NoError(t, err)
+	require.Len(t, res, 2)
+	require.Error(t, res[0].Err, "the parent's own input is gone")
+	require.Error(t, res[1].Err, "the transaction is reported failed with its parent")
+
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "the retired transaction has an identity row again")
+	require.Equal(t, 1, rowCount(t, s, ctx, "utxo", f.settled), "and its output back")
+}
+
 // TestLanesRetirementKilledBeforeTheCarryIsRerunSafely: a carry failing after a committed retirement
 // stops the pass before any drop while the fault lasts; the rerun carries every survivor. One-row
 // pages also cover a leaf read across several pages.
