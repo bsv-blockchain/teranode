@@ -116,11 +116,11 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	tally := NewTally(testChain(0))
 
-	for o := backfill.Positioned; o <= backfill.SeededPastTip; o++ {
+	for o := backfill.Positioned; o <= backfill.CoinbaseOffMain; o++ {
 		tally.CountNumbering(o)
 	}
 
-	require.Len(t, tally.Counts, 7, "every outcome but Positioned")
+	require.Len(t, tally.Counts, 8, "every outcome but Positioned")
 
 	for o, c := range numberingCounts {
 		require.Equal(t, int64(1), tally.Counts[c])

@@ -46,7 +46,7 @@ type Copy struct {
 // Outcome is what numbering does with a transaction, judged from all its copies.
 type Outcome uint8
 
-// The outcomes. The last four are faults: the conversion refuses a store holding one.
+// The outcomes. The last five are faults: the conversion refuses a store holding one.
 const (
 	// Positioned: a copy holds a valid position, which the transaction keeps.
 	Positioned Outcome = iota
@@ -76,6 +76,10 @@ const (
 
 	// SeededPastTip: a seeded copy names a height the main chain has no block at.
 	SeededPastTip
+
+	// CoinbaseOffMain: a coinbase with no position that no copy places in a main-chain block, so it
+	// has no block whose coinbase lane position it could take.
+	CoinbaseOffMain
 )
 
 // Fault reports whether the outcome means the store is wrong and the conversion must stop.
@@ -143,6 +147,8 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 		return SeededPastTip, nil
 	case own != lane.None:
 		return Positioned, nil
+	case coinbase && len(placed)+len(seeded) == 0:
+		return CoinbaseOffMain, nil
 	case coinbase:
 		return CoinbaseUnpositioned, nil
 	}

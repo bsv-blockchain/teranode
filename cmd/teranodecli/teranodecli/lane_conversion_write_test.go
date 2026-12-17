@@ -34,9 +34,11 @@ type fakeConversionStore struct {
 	c   *laneConversionHarness
 	txs map[chainhash.Hash]*fakeTx
 
-	// extra adds records to each scan, and repairs notes repair candidates from containment rows.
+	// extra adds records to each scan, repairs notes repair candidates from containment rows, and
+	// counts adds to the scan's counts.
 	extra   []audit.Record
 	repairs []audit.Record
+	counts  map[audit.Count]int64
 
 	writeCalls, failWrite int
 	maxWriteItems         int
@@ -69,6 +71,10 @@ func (f *fakeConversionStore) scan() laneAuditScan {
 		}
 
 		tally.ConversionWrites = true
+
+		for c, n := range f.counts {
+			tally.Counts[c] += n
+		}
 
 		for _, r := range f.repairs {
 			tally.RepairFromRecord(r.BlockIDs[0], r.Own)
@@ -410,6 +416,65 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 	})
 }
 
+// A gap the conversion's writes do not close is refused before anything is recorded or written,
+// on a dry run too, since a segment recorded for it could never complete.
+func TestRunLaneConversionRefusesAGapNoWriteCloses(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		c := newLaneConversionHarness(t)
+		store := newFakeConversionStore(c)
+		txid := store.add("a", c.first, false)
+		store.counts = map[audit.Count]int64{audit.CoverNoRows: 1}
+
+		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store, dryRun: dryRun})
+		require.ErrorContains(t, err, "do not close", "dry run %v: %s", dryRun, out)
+		require.Contains(t, out, "gap no write closes: "+string(audit.CoverNoRows)+": 1")
+		require.Empty(t, c.segments(), "dry run %v", dryRun)
+		require.Zero(t, store.writeCalls, "dry run %v", dryRun)
+		require.False(t, lane.Valid(store.txs[txid].pos))
+	}
+}
+
+// After --reopen records an empty, unfinished segment at the best block, a run that finds
+// transactions to number numbers them as a new segment above it and completes.
+func TestRunLaneConversionNumbersAboveAReopenedSegment(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	store := newFakeConversionStore(c)
+
+	finish := func(manifest string) {
+		for i := 0; i < 3 && !c.finished(); i++ {
+			out, err := c.runWriting(c.chain, store, manifest)
+			require.NoError(t, err, out)
+		}
+
+		require.True(t, c.finished())
+	}
+
+	finish("m1")
+
+	out, err := c.reopen("r", false)
+	require.NoError(t, err, out)
+	require.False(t, c.finished())
+
+	reopened := c.segments()
+	txid := store.add("mempool", 0, false)
+
+	finish("m2")
+
+	segs := c.segments()
+	require.Len(t, segs, len(reopened)+1)
+
+	newest := segs[0]
+	for _, s := range segs {
+		if s.ID > newest.ID {
+			newest = s
+		}
+	}
+
+	require.Equal(t, uint32(len(segs)), newest.ID, "numbered above the reopened segment")
+	require.GreaterOrEqual(t, newest.Last, newest.First, "it assigns the mempool transaction's position")
+	require.True(t, lane.Valid(store.txs[txid].pos))
+}
+
 // A record whose position its main-chain block's rows miss is repaired: one "repair:" line per
 // block and lane, written on a run that writes, only listed on a dry run, refused on a store whose
 // conversion writes nothing, and refused when another block's rows already list the position.
@@ -451,6 +516,28 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
 		require.NoError(t, err)
 		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing written")
+		require.Empty(t, c.segments())
+	})
+
+	t.Run("a block whose mined step has not run", func(t *testing.T) {
+		c := newLaneConversionHarness(t)
+		store := newFakeConversionStore(c)
+		_, third := c.storeBlock(false, true)
+		short := audit.Record{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{third}, Parents: audit.ParentsPresent}
+		store.extra = []audit.Record{short}
+		store.repairs = []audit.Record{short}
+
+		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+		require.Error(t, err, out)
+		require.NotContains(t, out, "repair: block ", "a dry run lists no repair the writing run would not make")
+
+		out, err = c.runWriting(c.chain, store, "m")
+		require.ErrorContains(t, err, "mined step has not run", out)
+		require.NotContains(t, out, "repair: block ")
+
+		rows, err := c.chain.LaneMapRows(c.ctx, third)
+		require.NoError(t, err)
+		require.Empty(t, rows, "the block's rows are its mined step's to write")
 		require.Empty(t, c.segments())
 	})
 

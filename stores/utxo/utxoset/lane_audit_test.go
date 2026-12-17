@@ -263,6 +263,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		LaneAuditTables, 100, nil, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.NoError(t, err)
 	require.Equal(t, LaneAuditTables, progressed)
+	require.False(t, tally.ConversionWrites, "the standalone audit, with no numbering index, judges the store as it stands")
 
 	require.Equal(t, map[audit.Count]int64{
 		audit.OwnLane:                5,                                        // main, off-chain, both rows of the mined-later record, and ghost's preserved row
@@ -458,6 +459,7 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 
 	tally, err := AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, index, nil)
 	require.NoError(t, err)
+	require.True(t, tally.ConversionWrites, "the conversion's scan, which numbers, judges a store its writes fill")
 
 	for count, want := range map[audit.Count]int64{
 		audit.NumberInBlock:  4, // first, second, pruned and seeded

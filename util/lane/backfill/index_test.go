@@ -58,6 +58,8 @@ func TestJudge(t *testing.T) {
 		{"two copies with different positions", []Copy{positioned, {Own: lane.Pack(3, 10)}}, CopiesDisagree, nil},
 		{"a coinbase is left to lane 254", []Copy{coinbase(identity(mined(7, 700_000, 0)))}, CoinbaseUnpositioned, nil},
 		{"a coinbase in two main-chain blocks, as in 2010", []Copy{coinbase(mined(7, 700_000, 0)), coinbase(mined(8, 700_001, 0))}, CoinbaseUnpositioned, nil},
+		{"a coinbase mined only in a fork block", []Copy{coinbase(identity(mined(70, 700_000, 0)))}, CoinbaseOffMain, nil},
+		{"a coinbase whose copies name no block", []Copy{coinbase(Copy{Identity: true})}, CoinbaseOffMain, nil},
 		{"mined in a main-chain block", []Copy{identity(mined(7, 999, 2))}, NumberedInBlock, []placement{{700_000, 2, 7}}},
 		{"main-chain and fork block", []Copy{mined(70, 700_000, 0), mined(8, 700_001, 1)}, NumberedInBlock, []placement{{700_001, 1, 8}}},
 		{"the same place from two copies", []Copy{identity(mined(7, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7}}},
@@ -169,7 +171,7 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 	require.NoError(t, w.AddCopy(h("F"), Copy{Mined: true, BlockID: 8, Own: lane.Pack(2, 5)}))
 	require.NoError(t, w.AddCopy(h("F"), Copy{Identity: true, Own: lane.Pack(2, 5)}))
 	// A coinbase in two main-chain blocks, as in 2010, takes the lower one's lane 254 position; one
-	// mined only in a fork block takes none.
+	// mined only in a fork block takes none and is a fault.
 	require.NoError(t, w.AddCopy(h("cb2"), Copy{Coinbase: true, Mined: true, BlockID: 8, Height: 700_001}))
 	require.NoError(t, w.AddCopy(h("cb2"), Copy{Coinbase: true, Mined: true, BlockID: 7, Height: 700_000}))
 	require.NoError(t, w.AddCopy(h("cbfork"), Copy{Coinbase: true, Mined: true, BlockID: 70, Height: 700_000}))
@@ -179,7 +181,7 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 
 	outcomes := map[Outcome]int{}
 	require.NoError(t, x.Resolve(context.Background(), judgeChain, func(o Outcome) { outcomes[o]++ }))
-	require.Equal(t, map[Outcome]int{NumberedInBlock: 1, Positioned: 2, CoinbaseUnpositioned: 2}, outcomes)
+	require.Equal(t, map[Outcome]int{NumberedInBlock: 1, Positioned: 2, CoinbaseUnpositioned: 1, CoinbaseOffMain: 1}, outcomes)
 
 	fills := map[chainhash.Hash]uint64{}
 	require.NoError(t, x.CopyFills(context.Background(), func(txid chainhash.Hash, position uint64) error {

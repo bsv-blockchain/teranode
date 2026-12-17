@@ -34,7 +34,7 @@ func (t *Tally) repairs() *repairSet {
 // row naming a block off the walked main chain, or holding no position in lanes 0 to 253, adds no
 // position; a main-chain block it names still takes its positions from containment rows only.
 func (t *Tally) RepairFromRecord(blockID uint32, own uint64) {
-	if t.chain == nil || !t.chain.OnMain(blockID) {
+	if !t.repairable(blockID) {
 		return
 	}
 
@@ -50,7 +50,7 @@ func (t *Tally) RepairFromRecord(blockID uint32, own uint64) {
 // blockID and whose creator holds own. Only a main-chain block at least CoinRepairDepth below the best walked block counts.
 func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
 	l, p := lane.Unpack(own)
-	if t.chain == nil || !lane.Valid(own) || l >= lane.CoinbaseLane || len(t.chain.Blocks) == 0 {
+	if !t.repairable(blockID) || !lane.Valid(own) || l >= lane.CoinbaseLane || len(t.chain.Blocks) == 0 {
 		return
 	}
 
@@ -60,6 +60,13 @@ func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
 	}
 
 	addRepair(t.repairs().fromCoins, blockID, l, p)
+}
+
+// repairable reports whether a repair may add rows to block blockID: a main-chain block whose mined
+// step has run (its rows are the mined step's to write until then), and not ID 0, which names a
+// seeded record as well as genesis, so 0 is never checked (queue).
+func (t *Tally) repairable(blockID uint32) bool {
+	return t.chain != nil && blockID != 0 && t.chain.OnMain(blockID) && t.chain.minedSet.Contains(blockID)
 }
 
 func addRepair(m map[uint32]lane.LaneBitmaps, blockID uint32, l uint8, p uint64) {

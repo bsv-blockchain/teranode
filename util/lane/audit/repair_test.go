@@ -10,8 +10,12 @@ import (
 // A block takes repair positions from its containment rows when any names it, and otherwise from
 // coins stored at it 1,440 or more below the best block; only main-chain blocks and lanes 0 to 253.
 func TestRepairs(t *testing.T) {
-	// Block 2 is 1,450 deep, block 3 exactly 1,440, block 4 1,439; the tip is block 5.
-	chain := NewChain([]Block{{ID: 1, Height: 0}, {ID: 2, Height: 10}, {ID: 3, Height: 20}, {ID: 4, Height: 21}, {ID: 5, Height: 1_460}}, 0)
+	// Block 2 is 1,450 deep, block 3 exactly 1,440, block 4 1,439; the tip is block 5. Block 6's
+	// mined step has not run. Genesis has ID 0, which a seeded record names too.
+	chain := NewChain([]Block{
+		{ID: 0, Height: 0, MinedSet: true}, {ID: 2, Height: 10, MinedSet: true}, {ID: 6, Height: 15},
+		{ID: 3, Height: 20, MinedSet: true}, {ID: 4, Height: 21, MinedSet: true}, {ID: 5, Height: 1_460, MinedSet: true},
+	}, 0)
 
 	type note struct {
 		coin    bool
@@ -32,6 +36,8 @@ func TestRepairs(t *testing.T) {
 		{"a deep coin", []note{{coin: true, blockID: 2, own: lane.Pack(8, 3)}, {coin: true, blockID: 3, own: lane.Pack(9, 4)}}, map[uint32]map[uint8][]uint64{2: {8: {3}}, 3: {9: {4}}}},
 		{"a coin less than 1,440 deep", []note{{coin: true, blockID: 4, own: lane.Pack(8, 3)}}, nil},
 		{"a coin's reserved lane", []note{{coin: true, blockID: 2, own: lane.CoinbasePosition(2)}}, nil},
+		{"a seeded coin or record, at block ID 0", []note{{coin: true, blockID: 0, own: lane.Pack(8, 3)}, {blockID: 0, own: lane.Pack(8, 4)}}, nil},
+		{"a block whose mined step has not run", []note{{coin: true, blockID: 6, own: lane.Pack(8, 3)}, {blockID: 6, own: lane.Pack(8, 4)}}, nil},
 		{"containment rows win, even holding no position", []note{
 			{coin: true, blockID: 2, own: lane.Pack(8, 3)}, {blockID: 2, own: lane.None},
 			{coin: true, blockID: 3, own: lane.Pack(8, 4)}, {blockID: 3, own: lane.Pack(8, 5)},

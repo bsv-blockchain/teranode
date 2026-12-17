@@ -81,14 +81,15 @@ const (
 // What the conversion's numbering does with each transaction, judged from all its copies
 // (backfill.Outcome). Only a run that builds a numbering index counts them.
 const (
-	NumberInBlock        Count = "numbering: no position, mined in a main-chain block, so it takes a backfill position in that block's stretch"
-	NumberInSuffix       Count = "numbering: no position, in no main-chain block (unmined, mined only off the main chain, or a conflict loser), so it takes a suffix position"
-	NumberCoinbase       Count = "numbering: a coinbase with no position, which takes its block's coinbase lane 254 position, not a backfill one"
-	NumberCopiesDisagree Count = "numbering: copies of one transaction hold different positions (FAULT)"
-	NumberTwoPlaces      Count = "numbering: no position, not a coinbase, and mined in two main-chain blocks or two subtrees of one (FAULT)"
-	NumberUnplaced       Count = "numbering: no copy names a block and no own record or identity row holds the transaction (FAULT)"
-	NumberSeededPastTip  Count = "numbering: seeded at a height the main chain has no block at (FAULT)"
-	NumberBinsUnreadable Count = "numbering: block, height and subtree bins that do not line up (FAULT)"
+	NumberInBlock         Count = "numbering: no position, mined in a main-chain block, so it takes a backfill position in that block's stretch"
+	NumberInSuffix        Count = "numbering: no position, in no main-chain block (unmined, mined only off the main chain, or a conflict loser), so it takes a suffix position"
+	NumberCoinbase        Count = "numbering: a coinbase with no position, which takes its block's coinbase lane 254 position, not a backfill one"
+	NumberCopiesDisagree  Count = "numbering: copies of one transaction hold different positions (FAULT)"
+	NumberTwoPlaces       Count = "numbering: no position, not a coinbase, and mined in two main-chain blocks or two subtrees of one (FAULT)"
+	NumberUnplaced        Count = "numbering: no copy names a block and no own record or identity row holds the transaction (FAULT)"
+	NumberSeededPastTip   Count = "numbering: seeded at a height the main chain has no block at (FAULT)"
+	NumberBinsUnreadable  Count = "numbering: block, height and subtree bins that do not line up (FAULT)"
+	NumberCoinbaseOffMain Count = "numbering: a coinbase with no position that no copy places in a main-chain block, so no coinbase lane 254 position can be written for it (FAULT)"
 )
 
 // numberingCounts names each numbering outcome; a transaction that keeps its position is not
@@ -101,6 +102,7 @@ var numberingCounts = map[backfill.Outcome]Count{
 	backfill.TwoPlaces:            NumberTwoPlaces,
 	backfill.Unplaced:             NumberUnplaced,
 	backfill.SeededPastTip:        NumberSeededPastTip,
+	backfill.CoinbaseOffMain:      NumberCoinbaseOffMain,
 }
 
 // CountNumbering counts one numbering outcome.
@@ -156,7 +158,7 @@ const (
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
 	OwnConversionUnknown: true, ParentsConversionOut: true, SlotCoinbaseLane: true, SlotConversionOut: true, CoinConversionOut: true,
-	NumberCopiesDisagree: true, NumberTwoPlaces: true, NumberUnplaced: true, NumberSeededPastTip: true, NumberBinsUnreadable: true,
+	NumberCopiesDisagree: true, NumberTwoPlaces: true, NumberUnplaced: true, NumberSeededPastTip: true, NumberBinsUnreadable: true, NumberCoinbaseOffMain: true,
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
 	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 	BlockIDsUnreadable: true,
@@ -184,6 +186,7 @@ type Chain struct {
 	Namespace *Namespace
 
 	main     *roaring.Bitmap
+	minedSet *roaring.Bitmap   // the blocks whose mined step has run
 	heights  map[uint32]uint32 // block ID to height
 	byHeight map[uint32]int    // height to index in Blocks
 }
@@ -193,10 +196,15 @@ func NewChain(blocks []Block, fromHeight uint32) *Chain {
 	blocks = slices.Clone(blocks)
 	slices.SortStableFunc(blocks, func(a, b Block) int { return cmp.Compare(a.Height, b.Height) })
 
-	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New(), heights: make(map[uint32]uint32, len(blocks)), byHeight: make(map[uint32]int, len(blocks))}
+	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New(), minedSet: roaring.New(), heights: make(map[uint32]uint32, len(blocks)), byHeight: make(map[uint32]int, len(blocks))}
 
 	for i, b := range blocks {
 		c.main.Add(b.ID)
+
+		if b.MinedSet {
+			c.minedSet.Add(b.ID)
+		}
+
 		c.heights[b.ID] = b.Height
 		c.byHeight[b.Height] = i
 	}
@@ -711,7 +719,7 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,
-	NumberInBlock, NumberInSuffix, NumberCoinbase, NumberCopiesDisagree, NumberTwoPlaces, NumberUnplaced, NumberSeededPastTip, NumberBinsUnreadable,
+	NumberInBlock, NumberInSuffix, NumberCoinbase, NumberCopiesDisagree, NumberTwoPlaces, NumberUnplaced, NumberSeededPastTip, NumberBinsUnreadable, NumberCoinbaseOffMain,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksGapNothingQueued, BlocksBadRows,
 }

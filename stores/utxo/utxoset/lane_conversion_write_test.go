@@ -81,8 +81,7 @@ func copyOf(t *testing.T, ctx context.Context, s *Store, table string, tx *bt.Tx
 // The conversion writes a position on each record and journal row of a transaction that holds none,
 // never over one a row holds, and leaves the unspent outputs; run again, it writes nothing.
 func TestWriteLanePositionsUtxoset(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
+	// Sequential: it sets LaneConversionBatch, which parallel tests read.
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
 
@@ -155,8 +154,7 @@ func TestWriteLanePositionsUtxoset(t *testing.T) {
 // The conversion writes a record's parent copy from its inpoints when every parent has rows holding
 // one position, and leaves a row without inpoints, a coinbase and a row whose parent has none or two.
 func TestFillLaneParentCopiesUtxoset(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
+	// Sequential: it sets LaneConversionBatch, which parallel tests read.
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
 
@@ -299,8 +297,7 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 // holds, and writes nothing run again. It stops before a partition when free disk is below its
 // limit, and puts max_wal_size back after every run, also one an earlier killed run left lowered.
 func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
+	// Sequential: it swaps the max_wal_size statements, which parallel tests run.
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
 

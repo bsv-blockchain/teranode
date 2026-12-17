@@ -108,7 +108,9 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 // subtree for numbering, in txid order.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
-	tally.ConversionWrites = true
+	// Only the conversion builds a numbering index, and only its scan judges the store as one whose
+	// conversion writes positions; the standalone audit keeps the verdict of a store as it stands.
+	tally.ConversionWrites = numbering != nil
 
 	if err := CheckLaneAuditTables(tables); err != nil {
 		return tally, err

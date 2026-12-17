@@ -583,6 +583,11 @@ type segmentPlan struct {
 	// block: a run writes its manifest's positions again, writing only what is missing, and never
 	// numbers afresh, since a half-written store would number differently.
 	resume *lane.ConversionSegment
+
+	// continued is the newest segment when it assigned nothing, is not complete and was recorded
+	// at this best block (by --reopen, or by a run that found nothing to number), so the run
+	// continues it. A run that finds transactions to number numbers them as a new segment above it.
+	continued *lane.ConversionSegment
 }
 
 // planSegment chooses the segment a run at this best block numbers. A newest segment that is
@@ -642,6 +647,7 @@ func planSegment(ctx context.Context, src laneConversionChain, tipID uint32, tip
 	case sameTip:
 		// Recorded by a run that stopped before completing it: continue it.
 		plan.header.Segment, plan.header.First = newest.ID, newest.First
+		plan.continued = &newest
 		continued = true
 	}
 
@@ -928,6 +934,17 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return errors.NewProcessingError("%s found %d faults; no conversion segment was recorded, and %s", laneConversionCommand, n, left)
 	}
 
+	// A segment recorded as assigning nothing cannot take a numbering under its ID, so transactions
+	// found to number go in a new segment above it, which leaves it below, unfinished and empty, as a
+	// best block that moved would.
+	if c := plan.continued; c != nil && tally.Counts[audit.NumberInBlock]+tally.Counts[audit.NumberInSuffix] > 0 {
+		if c.ID == ^uint32(0) {
+			return errors.NewProcessingError("conversion segment %d is the last ID; no segment can follow it", c.ID)
+		}
+
+		plan.header.Segment, plan.continued = c.ID+1, nil
+	}
+
 	incomplete := tally.Incomplete()
 
 	if writing {
@@ -939,6 +956,10 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 		if n := unfinishedBlocks(chain); n > 0 {
 			return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was numbered", n)
+		}
+
+		if err = refuseGapsNoWriteCloses(tally, out, left); err != nil {
+			return err
 		}
 
 		wrote, wErr := writeConversion(ctx, src, opts.writer, plan, index, chain, tally, work, opts, out)
@@ -987,6 +1008,10 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if opts.dryRun && opts.writes && len(gaps) > 0 && incomplete == 0 {
+		if err = refuseGapsNoWriteCloses(tally, out, left); err != nil {
+			return err
+		}
+
 		return dryRunWrites(tally, plan, tip, gaps, out)
 	}
 
@@ -1064,6 +1089,36 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 }
 
 // unfinishedBlocks counts the walked main-chain blocks without mined_set.
+// conversionWritesClose are the counts a conversion that writes positions closes: it numbers each
+// transaction without a position and writes it on every record, coin and journal row of it, gives
+// each coinbase without one its block's lane 254 position, and builds each missing parent copy.
+var conversionWritesClose = map[audit.Count]bool{
+	audit.OwnNone: true, audit.CoverNoOwn: true,
+	audit.NumberInBlock: true, audit.NumberInSuffix: true, audit.NumberCoinbase: true,
+	audit.CoinWithoutPosition: true, audit.JournalWithoutPosition: true,
+	audit.ParentsMissing: true,
+}
+
+// refuseGapsNoWriteCloses refuses, before anything is recorded or written, a store holding a gap the
+// conversion's writes do not close: a segment recorded for it could never complete.
+func refuseGapsNoWriteCloses(tally *audit.Tally, out io.Writer, left string) error {
+	gaps, err := tally.EmptySegmentGaps()
+	if err != nil {
+		return err
+	}
+
+	open := slices.DeleteFunc(gaps, func(g audit.Gap) bool { return conversionWritesClose[g.What] || audit.IsReadFailure(g.What) })
+	if len(open) == 0 {
+		return nil
+	}
+
+	for _, g := range open {
+		_, _ = fmt.Fprintf(out, "gap no write closes: %s: %d\n", g.What, g.N)
+	}
+
+	return errors.NewProcessingError("the store holds %d kinds of gap that the conversion's writes do not close, so a segment recorded now could never complete; no segment was recorded and nothing numbered, and %s", len(open), left)
+}
+
 func unfinishedBlocks(chain *audit.Chain) int {
 	n := 0
 
