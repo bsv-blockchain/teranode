@@ -398,6 +398,18 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 	}
 }
 
+// A record the store asked about is judged by the answer its parents were read or left by, though
+// the view answers it otherwise by the time the batch is judged.
+func TestLaneWindowJudgeJudgesByTheAnswerAsked(t *testing.T) {
+	j := laneWindowJudge{lookup: func(uint64) lane.Answer { return lane.Answer{} }}
+	rec := &utxo.LaneWindowRecord{LanePosition: lane.Pack(1, 41), Asked: true, Answer: lane.Answer{Via: lane.ViaUnread}}
+
+	require.Equal(t, laneRecNotLoaded, j.verdict(rec), "its parents were left unread")
+
+	rec.Asked = false
+	require.Equal(t, laneRecKeep, j.verdict(rec), "a record not asked is looked up")
+}
+
 // The reload's parent check at lanes, where nothing clears a mined parent's unmined_since or writes
 // its block IDs: the lane rows of the target's chain decide whether a parent the reload did not load
 // is mined. At rows the check reads unmined_since as before.

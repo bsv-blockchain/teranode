@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -685,15 +686,25 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 // asks again, as lanereader.JudgeTakenWait does.
 const lookupWaitTries = 3
 
+// lookupWaitTry bounds each of LookupWait's waits. The overflow is idle only once its whole queue is
+// read, which other readers can keep from happening, so a wait that ends here asks again: the row it
+// queued may have been read meanwhile.
+var lookupWaitTry = 10 * time.Second
+
 // LookupWait is Lookup for a caller that may wait, such as block assembly's reload: while the answer
-// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's queued reads and asks
-// again, at most lookupWaitTries times, and stops early when ctx ends. A row that cannot be read back
-// still answers ViaUnread.
+// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's queued reads, for at
+// most lookupWaitTry, and asks again, at most lookupWaitTries times, and stops early when ctx ends. A
+// row that cannot be read back still answers ViaUnread.
 func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
 	a := v.Lookup(pos)
 
 	for i := 0; i < lookupWaitTries && a.Via == ViaUnread && v.snap.over != nil; i++ {
-		if v.snap.over.Wait(ctx) != nil {
+		tryCtx, cancel := context.WithTimeout(ctx, lookupWaitTry)
+		_ = v.snap.over.Wait(tryCtx)
+
+		cancel()
+
+		if ctx.Err() != nil {
 			break
 		}
 

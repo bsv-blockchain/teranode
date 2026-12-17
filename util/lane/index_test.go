@@ -1386,4 +1386,36 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	cancel()
 	require.Equal(t, Answer{Via: ViaUnread}, slow.idx.Snapshot().Main().LookupWait(ctx, Pack(3, 16)), "an ended context stops the wait")
 	waitIdle(t, slow.over)
+
+	// Block 2's read holds the overflow's queue, so it never goes idle while the row is wanted.
+	was := lookupWaitTry
+	lookupWaitTry = 100 * time.Millisecond
+
+	t.Cleanup(func() { lookupWaitTry = was })
+
+	release := make(chan struct{})
+	blocked := newSpillChain(t, 100, 0)
+	blocked.over = NewOverflow(0, func(ctx context.Context, id uint32) ([]MapRow, error) {
+		if id == 2 {
+			<-release
+		}
+
+		return blocked.store.read(ctx, id)
+	}, time.Minute)
+	blocked.idx = NewIndexWithOverflow(100, blocked.over)
+	blocked.add(1, 0, 1, holed(t, 3, 1, 100))
+	blocked.add(2, 1, 2, holed(t, 4, 1, 100))
+	blocked.tip(2)
+
+	busy := blocked.idx.Snapshot().Main()
+	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(4, 16)))
+
+	start = time.Now()
+	require.Equal(t, Answer{Via: ViaUnread}, busy.LookupWait(t.Context(), Pack(3, 16)), "a queue that never idles bounds the wait")
+	require.Less(t, time.Since(start), 2*time.Second)
+
+	// Block 2's read ends after the first wait timed out: a later wait reads the row back.
+	time.AfterFunc(150*time.Millisecond, func() { close(release) })
+	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "a wait that times out asks again")
+	waitIdle(t, blocked.over)
 }
