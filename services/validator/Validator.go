@@ -3091,7 +3091,9 @@ func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *la
 	v.laneJudgesMu.Lock()
 	defer v.laneJudgesMu.Unlock()
 
-	if v.laneJudgesSnap != snap || len(v.laneJudges) >= maxLaneJudges {
+	// The map is made here, not at construction, so before the first snapshot (nil, as the zero
+	// laneJudgesSnap is) it must be made too.
+	if v.laneJudgesSnap != snap || v.laneJudges == nil || len(v.laneJudges) >= maxLaneJudges {
 		v.laneJudgesSnap, v.laneJudges = snap, make(map[chainhash.Hash]*lanereader.ParentJudge)
 	}
 
