@@ -25,9 +25,10 @@ import (
 //     late-November build wrote short, and coinbases stored before coinbases took lane 254.
 //  2. It numbers (the manifest, as --count-only writes it) and records the segment, so every lane 255
 //     value it then writes lies inside a recorded segment.
-//  3. It writes each numbered transaction's position on its rows and adds the block's lane 255 row,
-//     gives each coinbase without a position its lane 254 position and row, copies a position a
-//     transaction holds on one row to its rows without one, and writes the parent copies it can.
+//  3. Block by block, it adds the block's lane 255 row, then writes its numbered transactions'
+//     positions on their rows. It gives each coinbase without a position its lane 254 row, then its
+//     position; copies a position a transaction holds on one row to its rows without one; writes
+//     the unspent outputs' positions; and writes the parent copies it can.
 //
 // Every step writes only what is missing, so a run killed at any point and run again resumes: a
 // recorded segment is written again from its manifest, never numbered afresh. The run then stops;
