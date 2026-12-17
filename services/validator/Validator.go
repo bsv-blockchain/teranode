@@ -4218,7 +4218,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	switch unwindErr.Outcome {
 	case utxo.UnwindResidue:
 	case utxo.UnwindDeleteFailed:
-		v.logger.Errorf("[unwindShed][%s] complete delete failed with the master record still present, so the transaction is intact and stays locked for the unmined reload to restore, outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
+		v.logger.Errorf("[unwindShed][%s] unwind failed with the master record still present (the error says which step), so the transaction is intact and stays locked for the unmined reload to restore, outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindRecordSurvived:
 		prometheusValidatorShedUnwindAborted.Inc()
 		v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))

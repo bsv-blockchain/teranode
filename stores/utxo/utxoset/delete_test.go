@@ -613,6 +613,10 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 			var unwind *utxo.UnwindError
 			require.True(t, errors.As(err, &unwind), "%v", err)
 			require.Equal(t, tc.outcome, unwind.Outcome)
+
+			if tc.extra {
+				require.ErrorContains(t, err, "restore failed", "the error names the step that failed")
+			}
 			require.Equal(t, held, identityCount(t, s, ctx, c), "the record is as it was")
 			require.Zero(t, utxoCount(t, s, ctx, p), "the input stays spent")
 		})

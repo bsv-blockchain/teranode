@@ -439,7 +439,7 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 		}
 
 		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
-			return false, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
+			return false, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
 				res.restored, res.alreadyLive, res.otherOwner, res.requested)
 		}
 	}
