@@ -2018,7 +2018,9 @@ func (stp *SubtreeProcessor) restoreCatchUpCapDrops() (finish func()) {
 	stp.capCatchUpForgotten = nil
 
 	if !moved {
-		return func() {}
+		return func() {
+			// no block in the rolled-back catch-up recorded a move, so there are no move records to put back
+		}
 	}
 
 	both := capMovesOf(before, current)
