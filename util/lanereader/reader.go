@@ -907,7 +907,9 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 	// A start from stored floors that did not walk to genesis holds every lane from position 1 too:
 	// each stored floor settles its lane below it, and the start proved that every lane with no floor
 	// has no row at or below the anchor (unflooredLaneHasRows; a walked row of one sends the walk to
-	// genesis), while the walk loaded every block above. A position no row of such a lane took is
+	// genesis), while the walk loaded every block above. No row lands late below the walk: the floor
+	// writer writes a floor only once every block down to the previous floor, or to genesis for the
+	// first, has finished its mined step (floorCalc.walk). A position no row of such a lane took is
 	// then not mined, not unjudged (BeforeStart). An index started from base keeps base's claim.
 	if next < 0 || (hasAnchor && base == nil) {
 		idx.FromGenesis()
