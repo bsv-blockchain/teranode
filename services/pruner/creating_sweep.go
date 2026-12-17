@@ -283,7 +283,10 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 		// The announce needs the unmined parents' lane positions under strict lane input. They are read
 		// before the finalize, so a read that fails leaves the record creating for the next pass's scan
-		// to find again, rather than finalized with only the bounded, in-memory retry list to hold it.
+		// to find again, rather than finalized with only the bounded, in-memory retry list to hold it. A
+		// refusal also holds back the roll-forward's other outcomes, a rollback or a conflict, until a
+		// read succeeds: a parent that stays unmined with no lane position (a store fault under strict
+		// lane input) keeps the record creating, counted in prunerCreatingSweepFailures each pass.
 		var unminedParents []uint64
 
 		if s.blockAssemblyClient != nil {

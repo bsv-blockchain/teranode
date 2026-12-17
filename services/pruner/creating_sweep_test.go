@@ -2145,11 +2145,14 @@ func TestSweepCreatingTxsReadsTheParentsBeforeItFinalizes(t *testing.T) {
 	parent := chainhash.Hash{0xd1}
 
 	for name, tc := range map[string]struct {
-		read      *meta.Data
-		finalized bool
+		read       *meta.Data
+		unwinnable bool
+		finalized  bool
 	}{
 		"a parent that reads unmined with no lane position": {read: &meta.Data{UnminedSince: 90}},
-		"a parent unmined at a lane position":               {read: &meta.Data{UnminedSince: 90, LanePosition: lane.Pack(3, 11)}, finalized: true},
+		// The refusal holds back the rollback too, until a read succeeds.
+		"a refused parent and a roll-forward that would roll back": {read: &meta.Data{UnminedSince: 90}, unwinnable: true},
+		"a parent unmined at a lane position":                      {read: &meta.Data{UnminedSince: 90, LanePosition: lane.Pack(3, 11)}, finalized: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			txA := oneOutputTx(1)
@@ -2161,6 +2164,10 @@ func TestSweepCreatingTxsReadsTheParentsBeforeItFinalizes(t *testing.T) {
 				getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}}},
 				parentReads: map[chainhash.Hash]*meta.Data{parent: tc.read},
 			}
+			if tc.unwinnable {
+				store.spendErr, store.spendSpends = errors.ErrSpent, []*utxo.Spend{{Vout: 8, Err: errors.ErrSpent}}
+			}
+
 			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
 
 			s := newSweepServer(t, store)
@@ -2170,6 +2177,7 @@ func TestSweepCreatingTxsReadsTheParentsBeforeItFinalizes(t *testing.T) {
 
 			if !tc.finalized {
 				require.Empty(t, store.finalized, "the record is left creating")
+				require.Empty(t, store.began, "and not rolled back")
 				require.Zero(t, ba.calls, "and not announced")
 
 				return
