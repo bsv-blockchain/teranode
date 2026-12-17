@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // BoundedBatchPolicy is boundedBatchPolicy, the batch policy of a netted write cut to its deadline.
@@ -308,6 +309,11 @@ func (s *Store) WrapBatchOperateForTest(wrap func(records []aerospike.BatchRecor
 	}
 
 	return func() { s.batchOperateFn = nil }
+}
+
+// ConflictingChildrenRefusedForTest reads teranode_aerospike_conflicting_children_refused.
+func ConflictingChildrenRefusedForTest() float64 {
+	return promtestutil.ToFloat64(prometheusTxMetaAerospikeConflictingChildrenRefused)
 }
 
 // LaneAuditBins are the bins the conversion's scan reads of each record.

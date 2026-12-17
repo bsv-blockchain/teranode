@@ -300,7 +300,9 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 // breaker) where the call failed as a whole and unprocessed records still
 // carry their initial NO_RESPONSE result code. A record sent on its own to its
 // node carries the error of a single command, where the overload code can sit
-// under MAX_RETRIES_EXCEEDED, so its error chain is checked too.
+// under MAX_RETRIES_EXCEEDED, so its error chain is checked too, unless the
+// write may have been applied by an earlier attempt (in doubt, or a timeout in
+// the chain): resending a write that is not idempotent could apply it twice.
 func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished bool) []aerospike.BatchRecordIfc {
 	var failed []aerospike.BatchRecordIfc
 
@@ -315,7 +317,7 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished boo
 				failed = append(failed, rec)
 			}
 		default:
-			if br.Err != nil && isOverloadError(br.Err) {
+			if br.Err != nil && !br.InDoubt && !br.Err.Matches(types.TIMEOUT) && isOverloadError(br.Err) {
 				failed = append(failed, rec)
 			}
 		}

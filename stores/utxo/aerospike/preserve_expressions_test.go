@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -223,6 +224,7 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 		name          string
 		txCount       int
 		failCall      int // 1-based preserve BatchOperate that fails without writing; 0 for none
+		refuseCall    int // 1-based preserve BatchOperate whose last record the server refuses, unwritten; 0 for none
 		cancelCall    int // 1-based preserve BatchOperate after which the context is cancelled; 0 for none
 		wantSizes     []int
 		wantPreserved int // the first wantPreserved txs are preserved, the rest untouched
@@ -232,6 +234,9 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 		{name: "partial last chunk", txCount: 7, wantSizes: []int{3, 3, 1}, wantPreserved: 7},
 		{name: "a failed chunk stops the rest", txCount: 7, failCall: 2, wantSizes: []int{3, 3}, wantPreserved: 3},
 		{name: "a cancelled context stops the rest", txCount: 7, cancelCall: 1, wantSizes: []int{3}, wantPreserved: 3},
+		// A refused record fails the preserve as a failed batch does, so the pruner skips deleting.
+		{name: "a record refused alone fails the preserve", txCount: 1, refuseCall: 1, wantSizes: []int{1}, wantPreserved: 0},
+		{name: "a record refused in a chunk fails the preserve", txCount: 3, refuseCall: 1, wantSizes: []int{3}, wantPreserved: 2},
 	}
 
 	for _, useExpressions := range []bool{false, true} {
@@ -287,6 +292,7 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 								mu.Lock()
 								sizes = append(sizes, len(records))
 								failNow := len(sizes) == tc.failCall
+								refuseNow := len(sizes) == tc.refuseCall
 								if len(sizes) == tc.cancelCall {
 									cancel()
 								}
@@ -294,6 +300,20 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 
 								if failNow {
 									return aerospike.ErrTimeout
+								}
+
+								if refuseNow {
+									refused := records[len(records)-1]
+
+									var err aerospike.Error
+									if len(records) > 1 {
+										err = client.BatchOperate(policy, records[:len(records)-1])
+									}
+
+									refused.BatchRec().ResultCode = types.UDF_BAD_RESPONSE
+									refused.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+
+									return err
 								}
 							}
 						}
@@ -303,7 +323,7 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 					defer store.SetBatchOperateFn(nil)
 
 					err := store.PreserveTransactions(callCtx, txIDs, 999)
-					if tc.failCall > 0 || tc.cancelCall > 0 {
+					if tc.failCall > 0 || tc.cancelCall > 0 || tc.refuseCall > 0 {
 						require.Error(t, err)
 					} else {
 						require.NoError(t, err)

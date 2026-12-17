@@ -1618,7 +1618,7 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 	}
 
 	if len(levelErrs) > 0 {
-		return nil, markedOrder, errors.Join(levelErrs...)
+		return nil, markedOrder, errors.JoinCapped(10, levelErrs...)
 	}
 
 	return allAffectedSpends, markedOrder, nil

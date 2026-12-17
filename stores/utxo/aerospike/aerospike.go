@@ -1522,7 +1522,8 @@ func (t *luaPreserveTally) log(logger ulogger.Logger, total int) {
 	logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions (%d skipped: not prune-eligible)", t.preserved, total, t.skipped)
 }
 
-// preserveChunkLua preserves one chunk on the Lua path. err is the chunk's BatchOperate failure;
+// preserveChunkLua preserves one chunk on the Lua path. err is the chunk's BatchOperate failure, or
+// the records the server refused;
 // pagesErr is a failed page follow-up for masters the chunk did preserve.
 func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, preserveUntilHeight uint32,
 	batchPolicy *aerospike.BatchPolicy, batchUDFPolicy *aerospike.BatchUDFPolicy, tally *luaPreserveTally) (pagesErr, err error) {
@@ -1556,7 +1557,10 @@ func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, pr
 	}
 
 	// external masters that were preserved: their pagination records need their DAH cleared too
-	var preservedExternal []preservedMaster
+	var (
+		preservedExternal []preservedMaster
+		refusedErr        error
+	)
 
 	for i, record := range batchRecords {
 		if record == nil {
@@ -1592,7 +1596,11 @@ func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, pr
 				continue
 			}
 
+			// A refused record is a failed preserve, as a failed batch is: the pruner must not
+			// delete in the same cycle a parent whose deleteAtHeight was never cleared.
 			s.logger.Warnf("[PreserveTransactions][%s] failed to preserve tx; %s: %v", recordTxIDs[i].String(), describeAerospikeBatchRecord(record), batchRecord.Err)
+			refusedErr = errors.JoinCapped(10, refusedErr, errors.NewStorageError("[PreserveTransactions][%s] the server refused the preserve", recordTxIDs[i].String(), batchRecord.Err))
+
 			continue
 		}
 
@@ -1625,7 +1633,7 @@ func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, pr
 		}
 	}
 
-	return s.clearPreservedPagesDAH(ctx, preservedExternal), nil
+	return s.clearPreservedPagesDAH(ctx, preservedExternal), refusedErr
 }
 
 // preservedMaster is a master PreserveTransactions preserved on the Lua path, with the dahVer its

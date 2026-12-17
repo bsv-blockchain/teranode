@@ -12,6 +12,7 @@ import (
 	utxoStore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // TestMarkAsConflicting_EvictsCascadedDescendants verifies that when a parent is
@@ -91,4 +92,39 @@ func TestMarkAsConflicting_CascadeErrorDoesNotEvict(t *testing.T) {
 
 	mockStore.AssertExpectations(t)
 	mockStp.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything)
+}
+
+// A cascade refused part-way still marked the branches it walked, so those are evicted from the
+// subtree processor and returned for the queue drain, not left in the mining candidate.
+func TestMarkConflictingCascade_PartialFailureEvictsWhatWasWalked(t *testing.T) {
+	ctx := context.Background()
+
+	parentHash := chainhash.HashH([]byte("parent-partial"))
+	childHash := chainhash.HashH([]byte("child-partial"))
+	refusedHash := chainhash.HashH([]byte("refused-partial"))
+
+	mockStore := new(utxoStore.MockUtxostore)
+	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{parentHash}, true).
+		Return([]*utxoStore.Spend(nil), []chainhash.Hash{childHash, refusedHash}, nil)
+	// childHash is marked, refusedHash is refused: the level returns what it marked with the error.
+	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{childHash, refusedHash}, true).
+		Return([]*utxoStore.Spend(nil), []chainhash.Hash{}, errors.NewStorageError("refused"))
+
+	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
+	for _, h := range []chainhash.Hash{parentHash, childHash, refusedHash} {
+		mockStp.On("Remove", mock.Anything, h).Return(nil).Once()
+	}
+
+	ba := &BlockAssembler{
+		utxoStore:        mockStore,
+		subtreeProcessor: mockStp,
+		settings:         &settings.Settings{},
+		logger:           ulogger.TestLogger{},
+	}
+
+	got := ba.markConflictingCascade(ctx, parentHash)
+
+	require.Equal(t, []chainhash.Hash{parentHash, childHash, refusedHash}, got)
+	mockStore.AssertExpectations(t)
+	mockStp.AssertExpectations(t)
 }

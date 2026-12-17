@@ -87,7 +87,7 @@ func (t *expressionPreserveTally) log(logger ulogger.Logger, total int) {
 }
 
 // preserveChunkExpressions preserves one chunk on the expressions path. err is the chunk's
-// BatchOperate failure; pagesErr is a failed page follow-up for masters the chunk did preserve.
+// BatchOperate failure, or the records the server refused; pagesErr is a failed page follow-up for masters the chunk did preserve.
 func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.Hash, batchPolicy *aerospike.BatchPolicy,
 	batchWritePolicy *aerospike.BatchWritePolicy, ops []*aerospike.Operation, tally *expressionPreserveTally) (pagesErr, err error) {
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
@@ -113,8 +113,9 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 	}
 
 	var (
-		aErr     *aerospike.AerospikeError
-		childDAH childDAHFollowUps
+		aErr       *aerospike.AerospikeError
+		childDAH   childDAHFollowUps
+		refusedErr error
 	)
 
 	for j, record := range batchRecords {
@@ -127,8 +128,11 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 				continue
 			}
 
+			// A refused record is a failed preserve, as a failed batch is: the pruner must not
+			// delete in the same cycle a parent whose deleteAtHeight was never cleared.
 			s.logger.Warnf("[PreserveTransactions] Failed to preserve tx %s: %v", txIDs[validIndexes[j]].String(), batchRec.Err)
 			tally.otherErrors++
+			refusedErr = errors.JoinCapped(10, refusedErr, errors.NewStorageError("[PreserveTransactions][%s] the server refused the preserve", txIDs[validIndexes[j]].String(), batchRec.Err))
 
 			continue
 		}
@@ -149,5 +153,5 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 	// deleted in the same cycle. The follow-up is versioned and each preserve bumps the master's version, so the next run still heals it.
 	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
 
-	return errors.JoinCapped(10, pagesErr, applied.unsetErr), nil
+	return errors.JoinCapped(10, pagesErr, applied.unsetErr), refusedErr
 }

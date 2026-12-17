@@ -5920,7 +5920,10 @@ func (b *BlockAssembler) markAsConflicting(ctx context.Context, txHash chainhash
 
 // markConflictingCascade is markAsConflicting without the drop-filter stash, so
 // it is safe to call from several goroutines at once. It returns every hash it
-// marked, txHash first, or nil when the store write failed.
+// may have marked, txHash first, or nil when the store write failed before the
+// cascade reached a child. A cascade that failed further on still marked the
+// branches it walked (utxo.MarkConflictingRecursively), so those are removed and
+// returned too; a refused record among them is dropped from block assembly as well.
 func (b *BlockAssembler) markConflictingCascade(ctx context.Context, txHash chainhash.Hash) []chainhash.Hash {
 	_, cascadedHashes, err := utxo.MarkConflictingRecursively(ctx, b.utxoStore, []chainhash.Hash{txHash})
 
@@ -5929,7 +5932,12 @@ func (b *BlockAssembler) markConflictingCascade(ctx context.Context, txHash chai
 
 	if err != nil {
 		b.logger.Errorf("[validateUnminedTxInputs][%s] failed to mark as conflicting: %v", txHash.String(), err)
-		return nil
+
+		// A failure before the walk reached any child may have marked nothing, so the
+		// transaction stays, and a reload re-admits it as before.
+		if len(cascadedHashes) <= 1 {
+			return nil
+		}
 	}
 
 	for _, h := range cascadedHashes {

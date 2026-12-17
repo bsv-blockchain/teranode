@@ -430,8 +430,7 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 		uaerospike.WithLogger(logger),
 	}
 
-	// policy = aerospike.NewClientPolicy()
-	client, err := uaerospike.NewClientWithPolicyAndHostOpts(policy, hosts, clientOpts)
+	client, err := newAerospikeClientFn(policy, hosts, clientOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -454,6 +453,9 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 
 	return client, nil
 }
+
+// newAerospikeClientFn connects the client; a test replaces it to see the policy without a server.
+var newAerospikeClientFn = uaerospike.NewClientWithPolicyAndHostOpts
 
 // newClientPolicy is the client's default policy with the per-node error-rate breaker off
 // (MaxErrorRate 0). Before client v8.10.0 every command that passed reset the error count, so

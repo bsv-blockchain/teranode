@@ -109,10 +109,22 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			continue
 		}
 
+		// The parent updates are one batch per transaction and do not watch ctx.
+		if err := ctx.Err(); err != nil {
+			return nil, nil, errors.NewProcessingError("[SetConflicting] stopped before marking the rest of the batch", errors.JoinCapped(10, append(recordErrs, err)...))
+		}
+
 		// The parents record this transaction before it is marked. A parent the server refuses
 		// leaves the transaction unmarked: it is reported and the rest of the batch goes on.
-		if err := s.updateParentConflictingChildren(tx); err != nil {
-			recordErrs = append(recordErrs, err)
+		// A batch that failed as a whole (a timeout, a node down) stops the call, as later ones
+		// would most likely fail the same way.
+		recordErr, batchErr := s.updateParentConflictingChildren(tx)
+		if batchErr != nil {
+			return nil, nil, errors.JoinCapped(10, append(recordErrs, batchErr)...)
+		}
+
+		if recordErr != nil {
+			recordErrs = append(recordErrs, recordErr)
 			continue
 		}
 
@@ -214,9 +226,10 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 	// The transactions that were marked still return their spends and children with the error,
 	// so a cascade can go on past a refused record (utxo.MarkConflictingRecursively). errors.Join
-	// keeps the first error's code only when that error is not nil, so the errors are joined once.
+	// keeps the first error's code only when that error is not nil, so the errors are joined once,
+	// and capped, since a wide level can refuse many records.
 	if len(recordErrs) > 0 {
-		return affectedParentSpends, spendingTxHashes, errors.Join(recordErrs...)
+		return affectedParentSpends, spendingTxHashes, errors.JoinCapped(10, recordErrs...)
 	}
 
 	return affectedParentSpends, spendingTxHashes, nil
@@ -227,7 +240,8 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 // repairs pages whose write failed or whose response was lost after the master already committed.
 // See reconcileChildDAH.
 func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRecordIfc, txHashes []*chainhash.Hash, blockHeight uint32) error {
-	var aggErr error
+	// Collected and joined once: errors.Join drops the error code when its first argument is nil.
+	var errs []error
 
 	for i, record := range batchRecords {
 		batchRec := record.BatchRec()
@@ -246,14 +260,16 @@ func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRec
 		}
 
 		if err := s.reconcileChildDAH(txHashes[i], res, blockHeight); err != nil {
-			aggErr = errors.Join(aggErr, err)
+			errs = append(errs, err)
 		}
 	}
 
-	return aggErr
+	return errors.JoinCapped(10, errs...)
 }
 
-func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
+// updateParentConflictingChildren adds tx to the conflictingChildren list of each of its parents.
+// recordErr is a parent that refused the append; batchErr is a batch that failed as a whole.
+func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr error) {
 	updateParentTxHashes := make(map[chainhash.Hash]struct{})
 	for _, input := range tx.Inputs {
 		updateParentTxHashes[*input.PreviousTxIDChainHash()] = struct{}{}
@@ -273,7 +289,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 		// create the aerospike key on the main records
 		key, err := aerospike.NewKey(s.namespace, s.setName, parentTxHash.CloneBytes())
 		if err != nil {
-			return errors.NewProcessingError("could not create aerospike key", err)
+			return nil, errors.NewProcessingError("could not create aerospike key", err)
 		}
 
 		// update the conflictingChildren bin with the tx ID of this parent making sure it is unique in the list
@@ -284,7 +300,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 	}
 
 	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
-		return errors.NewStorageError("could not update parent conflicting children", err)
+		return nil, errors.NewStorageError("could not update parent conflicting children", err)
 	}
 
 	// The client reports a record the server rejected on the record, not in the batch error.
@@ -303,10 +319,10 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 			continue
 		}
 
-		return errors.NewStorageError("could not update the conflicting children of parent %s", parentHashes[i].String(), recErr)
+		return errors.NewStorageError("could not update the conflicting children of parent %s", parentHashes[i].String(), recErr), nil
 	}
 
-	return nil
+	return nil, nil
 }
 
 // isPermanentListRefusal reports a refusal of the conflictingChildren append that a retry gets
