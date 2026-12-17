@@ -393,8 +393,6 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	return nil
 }
 
-// deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
-// refused because the store holds something of the transaction; nothing is written then.
 // commitFailedOutcome names a failed commit of the unwind: the delete, or the absence it rests on,
 // and the restore may or may not have committed.
 func commitFailedOutcome(created bool) utxo.UnwindOutcome {
@@ -405,6 +403,8 @@ func commitFailedOutcome(created bool) utxo.UnwindOutcome {
 	return utxo.UnwindAbsenceUnverified
 }
 
+// deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
+// refused because the store holds something of the transaction; nothing is written then.
 // commitFailed reports a failed commit, whose outcome is unknown.
 func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, commitFailed bool, res unspendResult, err error) {
 	dbTx, err := s.pool.Begin(ctx)
