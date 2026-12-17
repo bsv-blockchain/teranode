@@ -139,9 +139,9 @@ var lanePositionWrites = []struct{ table, sql string }{
 }
 
 // WriteLanePositions writes each transaction's position on every row of it that holds none, in
-// batches of LaneConversionBatch transactions, each batch one database transaction over the five
-// tables, and returns how many rows it set by table. A position that is not valid is refused before
-// anything is written.
+// batches of LaneConversionBatch transactions, each batch one database transaction over the four
+// record and journal tables, and returns how many rows it set by table. A position that is not
+// valid is refused before anything is written.
 func WriteLanePositions(ctx context.Context, pool *pgxpool.Pool, items []LanePosition) (LaneWriteCounts, error) {
 	for _, it := range items {
 		if err := lane.CheckPosition(it.Position); err != nil {
