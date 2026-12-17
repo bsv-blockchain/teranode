@@ -871,11 +871,14 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // A settled row is retired only once every spend of it is a full retention below height
 // (youngSpenders), the journal's recorded height being the clock. Aerospike and Sql count from the
 // spender's block instead: they delete it no sooner than the retention plus
-// utxostore_unminedTxRetention (432 at the defaults) after that block. The replay refusal reads the newest height the journal recorded a spend at, and the
-// copy-forward restamps a spend each time it carries it, so a spender carried just before it settles
-// would otherwise be retired with spends a replay finds too young to refuse. The refusal's age is half
-// the retention, so the full wait still refuses a replay arriving up to that many blocks below height:
-// a short fork, or a validator behind the pruner. young counts the settled rows kept so.
+// utxostore_unminedTxRetention (432 at the defaults) after that block. The replay refusal reads the
+// newest height the journal recorded a spend at, and the copy-forward restamps a spend each time it
+// carries it, so a spender carried just before it settles would otherwise be retired with spends a
+// replay finds too young to refuse. The refusal's age is half the retention, so while the undo copy is
+// kept, a replay up to that many blocks below height (a short fork, or a validator behind the pruner)
+// gets 78. A copy stamped late in its journal partition can drop in the retiring pass itself; a replay
+// then finds the spender's parent gone and gets TX_NOT_FOUND. Neither creates it again. young counts
+// the settled rows kept so.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 

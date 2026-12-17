@@ -1058,9 +1058,9 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 	}
 }
 
-// A settled spender whose carried spends are younger than a retention stays, so a replay from 143 blocks
-// below its retirement is refused. At lanes the journal is kept a retention, or the pruner's carry would
-// restamp the spends before they aged and the spender would never retire.
+// A settled spender stays until its carried spends are a retention old; a replay from 143 blocks below
+// its retirement then gets 78 while the undo copy is kept, else not found, and is never created. At lanes
+// the journal is kept a retention, or the carry would restamp the spends and nothing would retire.
 func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	for _, tc := range []struct {
 		chunk   int
