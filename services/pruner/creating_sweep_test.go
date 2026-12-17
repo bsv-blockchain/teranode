@@ -2168,7 +2168,8 @@ func TestSweepCreatingTxsRefusedParentReadOnlyHoldsTheAnnounce(t *testing.T) {
 			require.Zero(t, ba.calls, "the record is not announced")
 
 			if unwinnable {
-				require.Equal(t, []chainhash.Hash{hashA}, store.began, "the refused read does not hold back the rollback")
+				require.Equal(t, []string{"begin", "unspend", "release", "end"}, store.events, "the refused read does not hold back the rollback, which runs to its end")
+				require.Equal(t, []chainhash.Hash{hashA}, store.ended)
 				require.Empty(t, store.finalized)
 
 				return
