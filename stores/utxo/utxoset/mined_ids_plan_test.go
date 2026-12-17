@@ -306,6 +306,7 @@ var notPlannedStatements = map[string]string{
 	"laneCoinUpdateSQL":      "the offline conversion's walk of one partition by page range, joined to a table that exists only during the run",
 	"laneWalLowerSQL":        "ALTER SYSTEM, reads no table",
 	"laneWalReloadSQL":       "reloads the configuration and reads no table",
+	"lanePutBackReloadSQL":   "reloads the configuration and reads no table",
 	"widthsTableSQL":         "DDL",
 	"widthsPresentSQL":       "reads the catalog once at startup",
 	"readWidthsSQL":          "reads the one-row width record at startup",

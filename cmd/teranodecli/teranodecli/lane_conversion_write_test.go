@@ -119,13 +119,55 @@ func (f *fakeConversionStore) WritePositions(_ context.Context, items []utxoset.
 	var n int64
 
 	for _, it := range items {
-		if tx, ok := f.txs[it.TxID]; ok && !lane.Valid(tx.pos) {
-			tx.pos = it.Position
-			n++
+		tx, ok := f.txs[it.TxID]
+		if !ok || lane.Valid(tx.pos) {
+			continue
 		}
+
+		// A kill after this write must leave a position its block's rows already list.
+		if tx.blockID != 0 {
+			listed, err := f.listed(tx.blockID, it.Position)
+			if err != nil {
+				return nil, err
+			}
+
+			if !listed {
+				return nil, errors.NewProcessingError("position %d of %s written before block %d's rows list it", it.Position, it.TxID, tx.blockID)
+			}
+		}
+
+		tx.pos = it.Position
+		n++
 	}
 
 	return utxoset.LaneWriteCounts{"test": n}, nil
+}
+
+// listed reports whether block blockID's lane map rows list position v.
+func (f *fakeConversionStore) listed(blockID uint32, v uint64) (bool, error) {
+	rows, err := f.c.chain.LaneMapRows(f.c.ctx, blockID)
+	if err != nil {
+		return false, err
+	}
+
+	l, p := lane.Unpack(v)
+
+	for _, r := range rows {
+		if r.Lane != l {
+			continue
+		}
+
+		taken, err := r.Positions()
+		if err != nil {
+			return false, err
+		}
+
+		if taken.Contains(p) {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func (f *fakeConversionStore) WriteCoins(_ context.Context, source utxoset.CoinSource, _ io.Writer) (int64, error) {

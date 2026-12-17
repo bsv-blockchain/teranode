@@ -503,6 +503,21 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "8GB", inFile)
 	walBack()
 
+	// A put-back whose reload returns false keeps the record, so the next run puts the value back.
+	lanePutBackReloadSQL = "SELECT false"
+	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
+	lanePutBackReloadSQL = "SELECT pg_reload_conf()"
+	require.ErrorContains(t, err, "returned false")
+
+	var recordKept bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass('lane_conversion_wal_setting') IS NOT NULL`).Scan(&recordKept))
+	require.True(t, recordKept, "the recorded max_wal_size is kept for the next run")
+
+	out.Reset()
+	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
+	require.Contains(t, out.String(), "max_wal_size put back to 8GB")
+	walBack()
+
 	// An ALTER SYSTEM that wrote the lowered value but returned an error, as a lost reply leaves it,
 	// is undone too.
 	_, err = pool.Exec(ctx, `ALTER SYSTEM SET max_wal_size = '4GB'`) // written, not reloaded
