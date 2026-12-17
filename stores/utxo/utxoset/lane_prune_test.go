@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -1190,6 +1191,60 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32, copyKept
 		require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
 		require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
 	}
+}
+
+// A retired transaction whose parent keeps live outputs, replayed once its undo copy is gone, finds its
+// input spent by an unknown spender, and a conflicting create-only call writes it again; the PR states
+// this as a limit. This pins that behaviour, so a change to it is a deliberate one.
+func TestLanesRetiredTransactionReplayWithALiveParent(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	parent := mkTx(t, 6, 5_000)
+	_, err := s.Create(ctx, parent, 1_000, utxo.WithLanePosition(retireParentPos))
+	require.NoError(t, err)
+
+	settled := spendWith(t, s, ctx, parent, 0, 1_010, utxo.WithLanePosition(retireSettledPos))
+	moveToLanes(s)
+	spendWith(t, s, ctx, settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+
+	require.NoError(t, s.SetBlockHeight(1_700))
+	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+	require.NoError(t, err)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	retiredAt := uint32(0)
+
+	for h := uint32(1_701); retiredAt == 0 && h <= 1_700+s.replayRetention()+s.widths.TxBody; h++ {
+		require.NoError(t, s.SetBlockHeight(h))
+		_, err = svc.Prune(ctx, h, "test")
+		require.NoError(t, err)
+
+		if rowCount(t, s, ctx, "tx_ident", settled) == 0 {
+			retiredAt = h
+		}
+	}
+
+	require.NotZero(t, retiredAt, "the settled transaction retires")
+	var copies int
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT count(*) FROM spend_journal WHERE spending_txid = $1", hashBytes(settled)).Scan(&copies))
+	require.Zero(t, copies, "the retiring pass dropped its undo copy")
+	require.Equal(t, 5, rowCount(t, s, ctx, "utxo", parent), "the parent keeps its five unspent outputs")
+
+	_, _, err = s.SpendAndCreate(ctx, settled, retiredAt-1, utxo.WithLanePosition(retireSettledPos))
+	require.ErrorIs(t, err, errors.ErrSpent, "the parent is known, so its spent output reads as spent by someone unknown")
+	require.NotErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", settled), "the refused replay writes nothing")
+
+	// The validator's fallback for a block's transaction whose every failed spend is a double spend.
+	_, _, err = s.SpendAndCreate(ctx, settled, retiredAt-1, utxo.WithCreateOnly(), utxo.WithConflicting(true), utxo.WithIgnoreLocked(true))
+	require.NoError(t, err)
+
+	var md meta.Data
+	require.NoError(t, s.GetMeta(ctx, settled.TxIDChainHash(), &md))
+	require.True(t, md.Conflicting, "the copy written again is conflicting")
 }
 
 // A below-checkpoint list that holds a retired transaction's parent creates the transaction before any
