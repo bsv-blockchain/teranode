@@ -1213,7 +1213,7 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	idents := laneIdentsQuery
 	t.Cleanup(func() { laneIdentsQuery = idents })
 
-	laneIdentsQuery = "SELECT broken"
+	laneIdentsQuery = "SELECT broken WHERE $1::smallint IS NULL"
 	_, readOK, readErr := s.retireAndCarry(ctx, 1_728, 1_728)
 	require.Error(t, readErr)
 	require.True(t, readOK)
@@ -1224,7 +1224,7 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	retire := laneRetireQuery
 	t.Cleanup(func() { laneRetireQuery = retire })
 
-	laneRetireQuery = "SELECT broken"
+	laneRetireQuery = "SELECT broken WHERE $1::smallint IS NULL"
 
 	retired := retiredTotal(t)
 
