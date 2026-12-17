@@ -1549,7 +1549,9 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 	return winnerInputsOwned(ctx, s, h, m.Tx, absent)
 }
 
-// ConflictMarker is the store subset MarkConflictingRecursively needs.
+// ConflictMarker is the store subset MarkConflictingRecursively needs. Its SetConflicting may return
+// the spends and children of the transactions it marked together with an error; the walk goes on
+// through those children.
 type ConflictMarker interface {
 	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 }
@@ -1569,7 +1571,7 @@ type ConflictMarker interface {
 //     order is BFS order (input level first, then each descendant level) — callers
 //     can rely on this for deterministic logs, traces, and eviction ordering.
 //     On error it is still returned and lists every hash the call may have
-//     flipped: the levels already written plus the level whose write failed.
+//     flipped: every level the walk reached, refused records included.
 //     Those stay conflicting in the store, so callers evict them from the txmeta
 //     cache on error too; a retry may never re-flip them.
 //   - An error if any issues occur during the process.
@@ -1590,10 +1592,15 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 		}
 	}
 
+	// A level with a refused record still returns the children of the records it marked, so the
+	// walk goes on through them and reports the refusals once it ends. A level that returns no
+	// children (a failed read, a cancelled context) ends the walk.
+	var levelErrs []error
+
 	for len(toProcess) > 0 {
 		affectedParentSpends, spendingChildTxs, err := s.SetConflicting(ctx, toProcess, true)
 		if err != nil {
-			return nil, markedOrder, err
+			levelErrs = append(levelErrs, err)
 		}
 
 		allAffectedSpends = append(allAffectedSpends, affectedParentSpends...)
@@ -1608,6 +1615,10 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 			}
 		}
 		toProcess = nextBatch
+	}
+
+	if len(levelErrs) > 0 {
+		return nil, markedOrder, errors.Join(levelErrs...)
 	}
 
 	return allAffectedSpends, markedOrder, nil

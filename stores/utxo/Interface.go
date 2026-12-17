@@ -1169,6 +1169,8 @@ type Store interface {
 	GetConflictingChildren(ctx context.Context, txHash chainhash.Hash) ([]chainhash.Hash, error)
 
 	// SetConflicting marks transactions as conflicting or not conflicting and returns the affected spends.
+	// With an error it may still return the spends and spending children of the transactions it did
+	// mark, so a cascade can go on past a refused record; a caller that stops on error can ignore them.
 	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 
 	// RemoveFromConflictingChildren removes each child hash from its parent's

@@ -84,9 +84,9 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			"child must be cascaded to conflicting when parent is marked conflicting")
 	})
 
-	// A record the server rejects comes back on the record, not as the batch error, for a
-	// one-record batch too. SetConflicting must report it rather than read it as written.
-	t.Run("a parent the server refuses to update fails SetConflicting", func(t *testing.T) {
+	// A parent that refuses the append on every retry must not block the mark: the real server's
+	// refusal of a non-list bin is reported (logged and counted) and the transaction is marked.
+	t.Run("a parent whose conflicting children bin is not a list does not block the mark", func(t *testing.T) {
 		*fx = *newTxFixtures(t)
 
 		grandparent := uniqueTx(tests.ParentTx.Clone())
@@ -104,11 +104,80 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.ConflictingChildren.String(), 7)))
 
 		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
-		require.Error(t, err)
+		require.NoError(t, err)
 
 		meta, err := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Conflicting)
 		require.NoError(t, err)
-		require.False(t, meta.Conflicting, "the transaction is marked only after its parents record it")
+		require.True(t, meta.Conflicting, "a permanent parent refusal must not leave the transaction unmarked")
+	})
+
+	// A record refused part-way through a cascade stops only its own branch: its siblings'
+	// descendants are still marked, and the refusal is returned once the walk ends.
+	t.Run("a refused record in a cascade level does not stop its siblings' descendants", func(t *testing.T) {
+		*fx = *newTxFixtures(t)
+
+		grandparent := uniqueTx(tests.ParentTx.Clone())
+		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+
+		_, err := store.Create(ctx, grandparent, 999)
+		require.NoError(t, err)
+
+		_, err = store.Create(ctx, fx.tx, 1000)
+		require.NoError(t, err)
+
+		create := func(t *testing.T, parent *bt.Tx, vout uint32, height uint32) *bt.Tx {
+			t.Helper()
+
+			child := buildChildTx(t, parent, vout)
+			_, err := store.Create(ctx, child, height)
+			require.NoError(t, err)
+
+			_, err = store.Spend(ctx, child, store.GetBlockHeight()+1)
+			require.NoError(t, err)
+
+			return child
+		}
+
+		childA := create(t, fx.tx, 0, 1001)
+		childB := create(t, fx.tx, 1, 1001)
+		grandchildA := create(t, childA, 0, 1002)
+		grandchildB := create(t, childB, 0, 1002)
+
+		keyB, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, childB.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+
+		// Only childB's flag write, the first write to its key: grandchildB's parent update writes
+		// to it too, and refusing that would hide a walk into childB's branch.
+		stamped := false
+		restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			for _, r := range records {
+				if _, read := r.(*aerospike.BatchRead); !read && !stamped && bytes.Equal(r.BatchRec().Key.Digest(), keyB.Digest()) {
+					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+					stamped = true
+				}
+			}
+		})
+		t.Cleanup(restore)
+
+		_, _, err = utxo.MarkConflictingRecursively(ctx, store, []chainhash.Hash{*fx.tx.TxIDChainHash()})
+		restore()
+
+		require.ErrorContains(t, err, "could not write the conflicting flag of "+childB.TxIDChainHash().String())
+
+		for _, want := range []struct {
+			tx          *bt.Tx
+			conflicting bool
+		}{
+			{fx.tx, true},
+			{childA, true},
+			{grandchildA, true},
+			// childB's flag is written before the stamp; the refusal keeps the walk out of its branch.
+			{grandchildB, false},
+		} {
+			meta, err := store.Get(ctx, want.tx.TxIDChainHash(), fields.Conflicting)
+			require.NoError(t, err)
+			require.Equal(t, want.conflicting, meta.Conflicting, want.tx.TxIDChainHash().String())
+		}
 	})
 
 	// A rejection stamped on one record, in either batch SetConflicting sends: the parent's
@@ -140,15 +209,37 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		name       string
 		target     func(grandparent, tx *bt.Tx) *chainhash.Hash
 		code       types.ResultCode
+		create     bool // mark through Create with the conflicting option instead of SetConflicting
 		nativeOn   bool
 		wantErr    string
 		wantNative bool
+		wantMarked bool // checked for a parent target only: a refused flag write is stamped, not stored
 	}{
 		{
 			name:    "a parent update the server rejects fails SetConflicting",
 			target:  parentOf,
 			code:    types.UDF_BAD_RESPONSE,
 			wantErr: "could not update the conflicting children",
+		},
+		{
+			name:       "a parent too big to take the child is reported and the transaction is marked",
+			target:     parentOf,
+			code:       types.RECORD_TOO_BIG,
+			wantMarked: true,
+		},
+		{
+			name:    "a parent update the server rejects fails Create of a conflicting transaction",
+			target:  parentOf,
+			code:    types.UDF_BAD_RESPONSE,
+			create:  true,
+			wantErr: "could not update the conflicting children",
+		},
+		{
+			name:       "a parent too big to take the child does not fail Create of a conflicting transaction",
+			target:     parentOf,
+			code:       types.RECORD_TOO_BIG,
+			create:     true,
+			wantMarked: true,
 		},
 		{
 			name:    "a conflicting flag the server rejects fails SetConflicting",
@@ -179,8 +270,10 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			_, err := store.Create(ctx, grandparent, 999)
 			require.NoError(t, err)
 
-			_, err = store.Create(ctx, fx.tx, 1000)
-			require.NoError(t, err)
+			if !tc.create {
+				_, err = store.Create(ctx, fx.tx, 1000)
+				require.NoError(t, err)
+			}
 
 			key, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, tc.target(grandparent, fx.tx).CloneBytes())
 			require.NoError(t, err)
@@ -204,7 +297,11 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			})
 			t.Cleanup(restore)
 
-			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
+			if tc.create {
+				_, err = store.Create(ctx, fx.tx, 1000, utxo.WithConflicting(true))
+			} else {
+				_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*fx.tx.TxIDChainHash()}, true)
+			}
 			restore()
 
 			if tc.wantErr == "" {
@@ -216,6 +313,16 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 
 			if tc.nativeOn {
 				require.Equal(t, tc.wantNative, store.UsesNativeTeranodeOps())
+			}
+
+			if tc.target(grandparent, fx.tx).IsEqual(grandparent.TxIDChainHash()) {
+				meta, getErr := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Conflicting)
+				if tc.create && !tc.wantMarked {
+					require.Error(t, getErr, "a refused parent stops Create before the record is written")
+				} else {
+					require.NoError(t, getErr)
+					require.Equal(t, tc.wantMarked, meta.Conflicting)
+				}
 			}
 		})
 	}

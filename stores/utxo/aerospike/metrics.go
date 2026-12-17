@@ -85,14 +85,15 @@ var (
 	prometheusUtxoSpendExpressionLuaRetry  prometheus.Counter
 	prometheusUtxoSpendExpressionLuaRetryN prometheus.Counter
 
-	prometheusTxMetaAerospikeMapGet                   prometheus.Counter
-	prometheusConflictWALFallbackScans                prometheus.Counter
-	prometheusUtxostoreCreate                         prometheus.Counter
-	prometheusTxMetaAerospikeMapErrors                *prometheus.CounterVec
-	prometheusTxMetaAerospikeMapGetMulti              prometheus.Counter
-	prometheusTxMetaAerospikeMapGetMultiN             prometheus.Counter
-	prometheusTxMetaAerospikeMapGetCounterConflicting prometheus.Histogram
-	prometheusTxMetaAerospikeMapGetConflicting        prometheus.Histogram
+	prometheusTxMetaAerospikeMapGet                     prometheus.Counter
+	prometheusConflictWALFallbackScans                  prometheus.Counter
+	prometheusUtxostoreCreate                           prometheus.Counter
+	prometheusTxMetaAerospikeMapErrors                  *prometheus.CounterVec
+	prometheusTxMetaAerospikeMapGetMulti                prometheus.Counter
+	prometheusTxMetaAerospikeMapGetMultiN               prometheus.Counter
+	prometheusTxMetaAerospikeMapGetCounterConflicting   prometheus.Histogram
+	prometheusTxMetaAerospikeMapGetConflicting          prometheus.Histogram
+	prometheusTxMetaAerospikeConflictingChildrenRefused prometheus.Counter
 
 	prometheusTxMetaAerospikeMapSetMinedBatch     prometheus.Counter
 	prometheusTxMetaAerospikeMapSetMinedBatchN    prometheus.Counter
@@ -136,6 +137,14 @@ func _initPrometheusMetrics() {
 			Subsystem: "aerospike",
 			Name:      "unmined_missing_external_skipped",
 			Help:      "Unmined transactions the block assembly scan left out because the external store has no file for them",
+		},
+	)
+	prometheusTxMetaAerospikeConflictingChildrenRefused = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "conflicting_children_refused",
+			Help:      "Parents that refused a conflicting child in their conflictingChildren list for good (record too big, or the bin is not a list), so the child was marked without that edge",
 		},
 	)
 	prometheusConflictWALFallbackScans = promauto.NewCounter(
