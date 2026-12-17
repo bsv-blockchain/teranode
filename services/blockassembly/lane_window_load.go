@@ -57,12 +57,12 @@ var laneReloadIndexView = func(targetHeight uint32, ids map[uint32]bool) *lane.C
 	return s.ViewOfIDs(ids)
 }
 
-// laneReloadTargetFolded reports, while the lane index does not hold the reload target's block,
-// whether it never will: the target is at or below the index's floor anchor, so its block is below
-// what the index loaded, forgotten, or on a fork the index dropped. It returns the anchor's height.
-var laneReloadTargetFolded = func(targetHeight uint32, ids map[uint32]bool) (uint32, bool) {
+// laneReloadTargetFolded reports, while laneReloadIndexView gives no view of the reload target's
+// chain, whether it never will: the target is at or below the index's floor anchor, so its block is
+// below what the index loaded, forgotten, or on a fork the index dropped. It returns the anchor's height.
+var laneReloadTargetFolded = func(targetHeight uint32) (uint32, bool) {
 	s := lanereader.Current().Snapshot()
-	if s == nil || s.AnchorHeight() == 0 || targetHeight > s.AnchorHeight() || laneIndexHoldsTarget(s, targetHeight, ids) {
+	if s == nil || s.AnchorHeight() == 0 || targetHeight > s.AnchorHeight() {
 		return 0, false
 	}
 
@@ -510,7 +510,7 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 			if folded > 0 {
 				return nil, laneReloadBelowAnchorError(targetHeight, view.Snapshot().AnchorHeight(), fmt.Sprintf("%d of the %d blocks it needs are folded into floors its chain does not hold", folded, blocks))
 			}
-		} else if anchor, gone := laneReloadTargetFolded(targetHeight, ids); gone {
+		} else if anchor, gone := laneReloadTargetFolded(targetHeight); gone {
 			return nil, laneReloadBelowAnchorError(targetHeight, anchor, "the index does not hold the target block and never will")
 		}
 

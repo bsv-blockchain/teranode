@@ -640,6 +640,7 @@ func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
 		{name: "a target the index holds", from: 880, target: 905, ids: laneWindowIDs(880, 905)},
 		{name: "a target below the index's start", from: 890, target: 885, ids: laneWindowIDs(880, 885)},
 		{name: "a fork the index does not hold", from: 880, target: 905, ids: append(laneWindowIDs(880, 904), 99_999)},
+		{name: "a fork at the anchor's height", from: 880, target: 910, ids: append(laneWindowIDs(880, 909), 99_999)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := laneWindowIndex(t, tc.from, nil)
