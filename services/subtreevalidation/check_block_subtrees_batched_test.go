@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -96,16 +97,21 @@ func (p *publishSpy) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, in
 	p.Validator.PublishTxMeta(txMeta, txHash, inBlock, parentLanes)
 }
 
-// spyChecker records which transactions reached the script check.
+// spyChecker records which transactions reached the script check, and with heights set, the parent
+// heights each was checked with.
 type spyChecker struct {
 	validator.BlockBatchChecker
 	mu      sync.Mutex
 	checked map[chainhash.Hash]bool
+	heights map[chainhash.Hash][]uint32
 }
 
 func (s *spyChecker) CheckExtendedTransaction(ctx context.Context, tx *bt.Tx, blockHeight uint32, utxoHeights []uint32, opts *validator.Options) error {
 	s.mu.Lock()
 	s.checked[*tx.TxIDChainHash()] = true
+	if s.heights != nil {
+		s.heights[*tx.TxIDChainHash()] = append([]uint32(nil), utxoHeights...)
+	}
 	s.mu.Unlock()
 
 	return s.BlockBatchChecker.CheckExtendedTransaction(ctx, tx, blockHeight, utxoHeights, opts)
@@ -1058,6 +1064,56 @@ func TestProcessTransactionsBatched_FailedSpendGoesThroughTodaysPath(t *testing.
 	md, err := f.store.Get(context.Background(), loser.TxIDChainHash())
 	require.NoError(t, err)
 	require.True(t, md.Conflicting, "the per-transaction path creates a double spend in a block as conflicting")
+}
+
+// At lanes the batch path takes each parent's height from the lane rows, by the per-transaction path's
+// rule: a row's height reaches the check, and a parent the index cannot judge is neither checked nor
+// written here, so the per-transaction path returns its error.
+func TestProcessTransactionsBatched_LaneHeights(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		wantErr  string
+	}{
+		{name: "a row's height", position: lanetest.RowPos},
+		{name: "a position the index cannot judge", position: lanetest.UnloadedPos, wantErr: "the lane index cannot say whether parent transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+			r := lanetest.Install(t, lanetest.Options{})
+
+			source := f.store.Store.(interface {
+				SetLanePositionSource(utxo.LanePositionSource)
+			})
+			source.SetLanePositionSource(tests.NewScriptedLanePositions(tc.position, lanetest.UnminedPos+1))
+			t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+			root := storedRoot(t, f, 1, opTrue)
+			child := opTrueTx(t, 1, []*bt.Tx{root}, []uint32{0})
+
+			f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
+			require.True(t, ok)
+
+			spy := &spyChecker{BlockBatchChecker: checker, checked: map[chainhash.Hash]bool{}, heights: map[chainhash.Hash][]uint32{}}
+
+			err := f.server.processTransactionsBatched(context.Background(), spy, []*bt.Tx{child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{},
+				r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip)))
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.False(t, spy.checked[*child.TxIDChainHash()], "the batch path did not check it")
+				require.Zero(t, f.store.multiCalls.Load(), "nor write it")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, []uint32{lanetest.RowHeight}, spy.heights[*child.TxIDChainHash()])
+			require.Positive(t, f.store.multiCalls.Load(), "the batch path wrote it")
+		})
+	}
 }
 
 // Lists are cut by the configured size, in block order, and a chain that spans

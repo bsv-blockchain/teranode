@@ -11,9 +11,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -246,6 +250,65 @@ func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *te
 				require.Equal(t, lane.None, b.storeLanes[0][0])
 			} else {
 				require.Equal(t, tc.position, b.storeLanes[0][0])
+			}
+		})
+	}
+}
+
+// At lanes the batch path takes each parent's height from the lane rows of the candidate's parent's
+// chain, by the per-transaction path's rule, and sends back a position the index cannot judge; at off
+// it keeps the record's height.
+func TestApplyParentOutput_LaneHeights(t *testing.T) {
+	r := lanetest.Install(t, lanetest.Options{})
+
+	atLanes := test.CreateBaseTestSettings(t)
+	atLanes.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	mainChain := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip))
+	forkChain := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.ForkBlock))
+
+	mined := func(pos uint64, height uint32) utxo.ParentOutput {
+		return utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: height, LanePosition: pos, Satoshis: 1000, LockingScript: opTrue}
+	}
+	unmined := func(pos uint64) utxo.ParentOutput {
+		return utxo.ParentOutput{Status: utxo.ParentOutputNotMined, LanePosition: pos, Satoshis: 1000, LockingScript: opTrue}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		lanes        bool
+		chain        *lanereader.ParentJudge
+		answer       utxo.ParentOutput
+		want         uint32
+		wantSentBack bool
+	}{
+		{name: "a row gives its block's height", lanes: true, chain: mainChain, answer: unmined(lanetest.RowPos), want: lanetest.RowHeight},
+		{name: "a higher recorded height loses to the row", lanes: true, chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.RowHeight},
+		{name: "a fork block on the candidate's chain gives its height", lanes: true, chain: forkChain, answer: unmined(lanetest.ForkPos), want: lanetest.ForkHeight},
+		{name: "a fork block's position is unconfirmed on main", lanes: true, chain: mainChain, answer: unmined(lanetest.ForkPos), want: unconfirmedParentHeight},
+		{name: "a floor with no recorded height stands in the anchor", lanes: true, chain: mainChain, answer: unmined(lanetest.FloorPos), want: lanetest.Anchor},
+		{name: "not mined with no record is the unconfirmed sentinel", lanes: true, chain: mainChain, answer: unmined(lanetest.UnminedPos), want: unconfirmedParentHeight},
+		{name: "a position the index cannot judge is sent back", lanes: true, chain: mainChain, answer: unmined(lanetest.UnloadedPos), wantSentBack: true},
+		{name: "at off the record's height stands", chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.Tip},
+		{name: "at off not mined is the unconfirmed sentinel", chain: mainChain, answer: unmined(lanetest.RowPos), want: unconfirmedParentHeight},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := outsideTx(t, 7, 1)
+			b := parentsBatch([]*bt.Tx{child})
+			b.heights[0] = make([]uint32, len(child.Inputs))
+
+			if tc.lanes {
+				b.laneHeights, b.laneChain, b.settings = true, tc.chain, atLanes
+			}
+
+			sentBack := make([]atomic.Bool, 1)
+			op := utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}
+
+			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, tc.answer, sentBack, false))
+			require.Equal(t, tc.wantSentBack, sentBack[0].Load())
+
+			if !tc.wantSentBack {
+				require.Equal(t, tc.want, b.heights[0][0])
 			}
 		})
 	}

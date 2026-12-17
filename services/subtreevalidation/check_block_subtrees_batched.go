@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -168,6 +169,10 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		fallback: make([]bool, len(allTransactions)),
 	}
 
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		b.laneHeights, b.laneChain, b.settings = true, laneChain, u.settings
+	}
+
 	if u.laneShadow() {
 		b.storeLanes = make([][]uint64, len(allTransactions))
 		b.own = make([]uint64, len(allTransactions))
@@ -266,6 +271,13 @@ type batchState struct {
 	// created, and zero for any other.
 	storeLanes [][]uint64
 	own        []uint64
+
+	// At utxostore_laneMigration lanes, where the mined write has stopped, laneHeights is set and
+	// each parent's height is the lane rows' answer on laneChain, the candidate's parent's chain
+	// (validator.LaneParentHeight), as the per-transaction path's parent read gives it.
+	laneHeights bool
+	laneChain   *lanereader.ParentJudge
+	settings    *settings.Settings
 }
 
 // parentLanes is the lane position of each distinct parent of created transaction i, in
@@ -628,6 +640,20 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	if strict && !lane.Valid(answer.LanePosition) {
 		sentBack[ref.tx].Store(true)
 		return nil
+	}
+
+	// At lanes a record mined since the switch lists no block, so the height comes from the lane rows,
+	// by the per-transaction path's own rule. A position the index cannot judge goes to that path,
+	// whose parent read returns the same error before any spend; this error is dropped, so it names no
+	// transaction, and no txid is formatted per input.
+	if b.laneHeights {
+		height, err := validator.LaneParentHeight(b.settings, "", op.TxID, answer, b.laneChain)
+		if err != nil {
+			sentBack[ref.tx].Store(true)
+			return nil
+		}
+
+		b.heights[ref.tx][ref.input] = height
 	}
 
 	// Kept for the child's txmeta entry, for when its spend answers no position (parentLanes).
