@@ -42,6 +42,10 @@ type handOff struct {
 	inpoints        subtree.TxInpoints
 	validatedHeight uint32
 	lanePosition    uint64
+	// unminedParents is the parents' read the sweep made before finalizing the record, for the first
+	// attempt only (parentsRead); a queued entry never keeps it, so a later pass reads them again.
+	unminedParents []uint64
+	parentsRead    bool
 }
 
 // sweepCreatingTxs heals transactions abandoned in the create-first "creating" state. A
@@ -277,6 +281,22 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			rfOpts = append(rfOpts, utxo.WithLanePosition(md.LanePosition))
 		}
 
+		// The announce needs the unmined parents' lane positions under strict lane input. They are read
+		// before the finalize, so a read that fails leaves the record creating for the next pass's scan
+		// to find again, rather than finalized with only the bounded, in-memory retry list to hold it.
+		var unminedParents []uint64
+
+		if s.blockAssemblyClient != nil {
+			var readErr error
+
+			if unminedParents, readErr = s.unminedParentLanePositions(ctx, md.TxInpoints); readErr != nil {
+				s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it creating for a later pass: %v", blockHeight, hash, readErr)
+				prunerCreatingSweepFailures.Inc()
+
+				return nil
+			}
+		}
+
 		rfSpends, completed, rfErr := utxo.RollForwardCreating(ctx, s.logger, s.utxoStore, md.Tx, md.Attempt, blockHeight, rfOpts...)
 		if rfErr != nil {
 			// The finalize of the record had begun, so no rollback could claim it, and its transaction
@@ -369,6 +389,8 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			inpoints:        md.TxInpoints,
 			validatedHeight: utxo.UnminedValidatedHeight(md.UnminedSince, blockHeight, s.settings.UtxoStore.UnminedTxRetention),
 			lanePosition:    md.LanePosition,
+			unminedParents:  unminedParents,
+			parentsRead:     true,
 		}
 
 		if !s.completeHandOff(ctx, blockHeight, &entry, pass) {
@@ -798,13 +820,18 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		}
 
 		// Read once per pass, before its in-pass retries, and never kept with a queued entry, so a
-		// later pass reads the parents again.
-		unminedParents, readErr := s.unminedParentLanePositions(ctx, e.inpoints)
-		if readErr != nil {
-			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
-			prunerCreatingSweepFailures.Inc()
+		// later pass reads the parents again. The sweep's first attempt has read them already.
+		unminedParents := e.unminedParents
 
-			return false
+		if !e.parentsRead {
+			var readErr error
+
+			if unminedParents, readErr = s.unminedParentLanePositions(ctx, e.inpoints); readErr != nil {
+				s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
+				prunerCreatingSweepFailures.Inc()
+
+				return false
+			}
 		}
 
 		err := s.retryHandOff(ctx, pass, func() error {
@@ -896,6 +923,8 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged
 // and counted: block assembly's reload still completes that record.
 func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
+	e.unminedParents, e.parentsRead = nil, false
+
 	limit := s.handOffLimit
 	if limit <= 0 {
 		limit = defaultHandOffRetryLimit
