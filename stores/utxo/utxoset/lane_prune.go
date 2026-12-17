@@ -8,7 +8,6 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/jackc/pgx/v5"
@@ -710,7 +709,7 @@ type laneIdentRow struct {
 // laneRetirement is what one carry's retirement did, for the log.
 type laneRetirement struct {
 	read, retired, carried int64
-	// young is how many settled rows stayed because a spend of theirs is not yet historical.
+	// young is how many settled rows stayed because a spend of theirs is not yet a full retention old.
 	young int64
 }
 
@@ -768,7 +767,7 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	}
 
 	if r.read > 0 {
-		s.logger.Infof("[utxoset] lane rule: read %d waiting identity rows created below height %d, retired %d settled at or below height %d, kept %d settled whose spends are younger than half the retention, carried the bodies of %d",
+		s.logger.Infof("[utxoset] lane rule: read %d waiting identity rows created below height %d, retired %d settled at or below height %d, kept %d settled whose spends are younger than the retention, carried the bodies of %d",
 			r.read, bound, r.retired, height, r.young, r.carried)
 	}
 
@@ -855,10 +854,13 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // rows are carried as survivors, so the next pass judges them again; only a failed carry fails the
 // batch, as a failed carry fails the pass today.
 //
-// A settled row is retired only once every spend of it is historical (youngSpenders): the replay
-// refusal reads the newest height the journal recorded a spend at, and the copy-forward restamps a
-// spend each time it carries it, so a spender carried just before it settles would otherwise be
-// retired with spends a replay finds too young to refuse. young counts the settled rows kept so.
+// A settled row is retired only once every spend of it is a full retention below height
+// (youngSpenders), the wait the Aerospike and Sql stores keep between a spend and the delete of its
+// spender. The replay refusal reads the newest height the journal recorded a spend at, and the
+// copy-forward restamps a spend each time it carries it, so a spender carried just before it settles
+// would otherwise be retired with spends a replay finds too young to refuse. The refusal's age is half
+// the retention, so the full wait still refuses a replay arriving up to that many blocks below height:
+// a short fork, or a validator behind the pruner. young counts the settled rows kept so.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 
@@ -867,7 +869,7 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 	keep := make([]bool, len(batch))
 
 	retention := s.replayRetention()
-	age := utxo.HistoricalSpendAge(retention)
+	wait := retention
 
 	for i, r := range batch {
 		if j.Retire(r.pos, r.coinbase, height).Lanes != lanereader.PruneDelete {
@@ -876,9 +878,9 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 			continue
 		}
 
-		// A transaction created within the age stays without a journal read: keeping it only delays
+		// A transaction created within the wait stays without a journal read: keeping it only delays
 		// its retirement.
-		if retention > 0 && int64(height)-int64(r.createdHeight) < int64(age) {
+		if int64(height)-int64(r.createdHeight) < int64(wait) {
 			keep[i] = true
 			young++
 
@@ -893,8 +895,8 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 
 	j.Time(start)
 
-	if retention > 0 && height >= age {
-		held, err := s.youngSpenders(ctx, byLeaf[:], height-age)
+	if height >= wait {
+		held, err := s.youngSpenders(ctx, byLeaf[:], height-wait)
 		if err != nil {
 			s.logger.Warnf("[utxoset] lane rule: read the spends of the settled identity rows: %v; they stay and their bodies are carried", err)
 		}

@@ -369,7 +369,7 @@ The utxoset store applies the same age rule with three differences. Its retentio
 [utxoset][Spend] refusing <parent>:<vout> as a replay of pruned transaction <spender>: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
 ```
 
-On utxoset the recorded height can be later than the original spend: the pruner's journal copy-forward moves the spends of a waiting or recently mined spender into a newer partition and records them at the height it moved them. At the lanes stage the pruner retires a settled spender only once every spend of it is at least half the retention old, so a replay after a retirement meets the rule.
+On utxoset the recorded height can be later than the original spend: the pruner's journal copy-forward moves the spends of a waiting or recently mined spender into a newer partition and records them at the height it moved them. At the lanes stage the pruner retires a settled spender only once every spend of it is at least the full retention below the pruner's height, as Aerospike and Sql delete a spender no sooner than the retention after its spend. A replay arriving up to half the retention below the pruner's height, from a short fork or a validator behind the pruner, then still meets the age rule.
 
 `<parent>` and `<vout>` name the output. `<spender>` is the transaction being refused. The recorded height is the block height stored with the spend the output already names, whether that is the original confirmed spend or one an earlier attempt left behind. The incoming height is the block being validated now.
 

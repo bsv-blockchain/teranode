@@ -1058,24 +1058,31 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 	}
 }
 
-// A settled spender whose spends the copy-forward carried within half the retention stays until they
-// are historical, so a replay just after it would have retired is refused rather than created.
+// A settled spender whose spends the copy-forward carried stays until they are a full retention old, so
+// a replay at any height from 143 blocks below its retirement is refused rather than created. The
+// pruner's steps run every block, so a carry that kept restamping the spends would never retire it.
 func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
-	for _, chunk := range []int{youngSpendChunk, 1} {
-		t.Run(fmt.Sprintf("probe chunk %d", chunk), func(t *testing.T) {
+	for _, tc := range []struct {
+		chunk   int
+		journal uint32
+	}{{youngSpendChunk, 0}, {1, 0}, {youngSpendChunk, 600}} {
+		t.Run(fmt.Sprintf("probe chunk %d, journal retention %d", tc.chunk, tc.journal), func(t *testing.T) {
 			prev := youngSpendChunk
-			youngSpendChunk = chunk
+			youngSpendChunk = tc.chunk
 
 			t.Cleanup(func() { youngSpendChunk = prev })
 
-			retirementWaitsForCarriedSpendsToAge(t)
+			retirementWaitsForCarriedSpendsToAge(t, tc.journal)
 		})
 	}
 }
 
 // retirementWaitsForCarriedSpendsToAge is the body of TestLanesRetirementWaitsForCarriedSpendsToAge.
-func retirementWaitsForCarriedSpendsToAge(t *testing.T) {
+func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32) {
 	s, ctx, f := newLanesRetireStore(t)
+	if journal > 0 {
+		s.journalRetention = journal
+	}
 
 	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
 
@@ -1087,24 +1094,38 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&carriedAt))
 	require.EqualValues(t, 1_700, carriedAt, "the copy-forward restamped the settled transaction's spend")
 
-	age := utxo.HistoricalSpendAge(s.replayRetention())
+	retention := s.replayRetention()
+	age := utxo.HistoricalSpendAge(retention)
 
-	retireAt := func(h uint32) {
+	// The pruner's order within a pass: the body carry, which retires, then the journal drop.
+	retiredAt := uint32(0)
+
+	for h := uint32(1_701); retiredAt == 0 && h <= 1_700+retention+s.widths.TxBody; h++ {
 		require.NoError(t, s.SetBlockHeight(h))
-		_, err := s.carryBodiesAhead(ctx, h, true)
+		_, err = s.carryBodiesAhead(ctx, h, false)
+		require.NoError(t, err)
+
+		if rowCount(t, s, ctx, "tx_ident", f.settled) == 0 {
+			retiredAt = h
+
+			break
+		}
+
+		_, err = s.dropSpendJournalPartitionsBelow(ctx, h-s.journalRetention)
 		require.NoError(t, err)
 	}
 
-	retireAt(1_700 + age - 1)
-	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "settled, but its carried spend is not yet historical")
+	require.NotZero(t, retiredAt, "retired within one body partition of its spend reaching the full retention")
+	require.GreaterOrEqual(t, retiredAt, 1_700+retention, "kept until its carried spend is a full retention old")
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&carriedAt))
+	require.EqualValues(t, 1_700, carriedAt, "the undo copy is still there, at the height it was carried to")
 
-	retireAt(1_700 + age)
-	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "retired once its spend is historical")
-
-	_, _, err = s.SpendAndCreate(ctx, f.settled, 1_700+age, utxo.WithLanePosition(retireSettledPos))
-	require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "the first replay it could meet is refused")
-	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
-	require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
+	for _, h := range []uint32{retiredAt - (age - 1), retiredAt - 1, retiredAt} {
+		_, _, err = s.SpendAndCreate(ctx, f.settled, h, utxo.WithLanePosition(retireSettledPos))
+		require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "a replay at %d, %d below the retirement, is refused", h, retiredAt-h)
+		require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
+		require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
+	}
 }
 
 // A below-checkpoint list that holds a retired transaction's parent creates the transaction before any
