@@ -21,10 +21,11 @@ import (
 // being block assembly's current block. A record a row of that chain takes is mined and is not
 // loaded; one whose unmined_since is still set goes to the reload's repair, as a record whose block
 // IDs say mined does today. A record that reads unmined is loaded, and the running cap
-// (running_cap.go) then, where it acts, skips, locked, one below its lane's cap grant and one whose
-// carried parent position is such a record; at lanes it only counts them. A record written before
-// the cap is not read: where the cap acts it is below its lane's cap grant, and at lanes, where the
-// cap only counts, the reload leaves it out of the pool unlocked. A conflict loser and a coinbase no row takes are not loaded. The window
+// (running_cap.go), which acts at rows and lanes, then skips, locked, one below its lane's cap grant
+// and one whose carried parent position is such a record. At lanes a record a row takes that reads
+// locked is unlocked (minedLocked). A record outside the window (on Aerospike, last updated before
+// its start; on utxoset, created below the cap's scan height and not carried) is not read, so the
+// reload neither loads, locks nor unlocks it (bsv-blockchain/teranode#2593). A conflict loser and a coinbase no row takes are not loaded. The window
 // is read through the reload's existing seam, as an UnminedTxIterator, so the sort, the parent check,
 // the unlock and the conflict handling are today's.
 //
@@ -171,7 +172,8 @@ type laneWindowLoad struct {
 	rc *reloadCap
 	// minedLocked holds, at lanes where the cap acts, the records the rows call mined that were read
 	// locked. No block unlocks a record at lanes, so the cap's lock of one mined since (a crash after
-	// block assembly's move onto that block, before its queued unlock) is undone by the reload.
+	// block assembly's move onto that block, before its queued unlock) is undone here, for a record
+	// the window reads.
 	minedLocked []chainhash.Hash
 	handedOver  bool
 

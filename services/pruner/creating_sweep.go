@@ -847,7 +847,8 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 // (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents whose
 // record is still marked unmined, in TxInpoints parent order, zero for the others, or nil when there
 // is none. Without it block assembly cannot hold a child of a parent that is over the cap. A parent
-// that is gone counts as mined; a parent that cannot be read fails the call.
+// that is gone counts as mined; a parent that cannot be read, or reads unmined with no valid lane
+// position, fails the call.
 func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) ([]uint64, error) {
 	if s.settings == nil || !s.settings.UtxoStore.LaneStrict() || len(inpoints.ParentTxHashes) == 0 {
 		return nil, nil
@@ -860,6 +861,11 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 
 	// A transaction can have more distinct parents than Aerospike takes in one batch.
 	for chunk := range slices.Chunk(reads, creatingListReadBatch) {
+		// the Aerospike store's BatchDecorate does not stop for a cancelled context
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		if err := s.utxoStore.BatchDecorate(ctx, chunk, fields.UnminedSince, fields.LanePosition); err != nil {
 			return nil, err
 		}
@@ -873,8 +879,13 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 			continue
 		case r.Err != nil:
 			return nil, errors.NewProcessingError("parent %s", r.Hash, r.Err)
-		case r.Data == nil || r.Data.UnminedSince == 0 || !lane.Valid(r.Data.LanePosition):
+		case r.Data == nil:
+			return nil, errors.NewProcessingError("parent %s read returned no record", r.Hash)
+		case r.Data.UnminedSince == 0:
 			continue
+		case !lane.Valid(r.Data.LanePosition):
+			// strict lane input: block assembly could not hold a child of this parent without it
+			return nil, errors.NewProcessingError("parent %s is unmined with no valid lane position", r.Hash)
 		}
 
 		if positions == nil {

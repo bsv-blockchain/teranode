@@ -170,8 +170,8 @@ position is older than the running cap (`utxostore_unminedTxRetention` blocks,
 default 144), along with every pooled
 transaction that spends it, and locks their records first. At `lanes`, where a
 block no longer writes to the records it mines, block assembly judges whether a
-transaction is mined from the lane index, and unlocks a dropped transaction
-itself when it moves onto the block that mines it. A spend of a dropped
+transaction is mined from the lane index, and unlocks a transaction it still
+holds as dropped when it moves onto the block that mines it. A spend of a dropped
 transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. On
 Aerospike the lock covers a transaction's first record only, so a spend of its
 output 128 or later (`utxostore_utxoBatchSize`) is accepted by the validator;
@@ -188,7 +188,13 @@ has not mined, and leaves them out of the template
 (`teranode_blockassembly_reload_running_cap_total{kind="locked"}` counts them).
 If that lock fails, block assembly does not start and retries the reload. At
 `lanes`, where no block unlocks the records it mines, the reload also unlocks a
-transaction a block has mined that it finds still locked.
+transaction a block has mined that it finds still locked, among the records its
+lane window reads. A mined transaction locked outside that window stays locked
+until a spend of it is refused `TX_LOCKED` and the validator's check of it runs:
+the check finds it mined in the lane index, clears the lock and retries the
+spend. A check can be skipped (for a mempool spend, each validator checks a
+parent at most once every 30 seconds), fail or time out, so a refused spend may
+need sending again.
 
 ## Grafana Shows No Data
 

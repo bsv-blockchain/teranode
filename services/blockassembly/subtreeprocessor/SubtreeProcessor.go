@@ -273,6 +273,17 @@ type SubtreeProcessor struct {
 	// capUndoNext holds, at lanes, transactions a failed lock may have locked that stay in the pool;
 	// the next block's re-admission unlocks them (undoCapLock). Guarded by droppedMu.
 	capUndoNext []chainhash.Hash
+	// capMoveMined is block assembly's last moves at lanes, oldest first, for the cap's judge while the
+	// lane index does not hold their rows (capMove).
+	capMoveMined atomic.Pointer[[]capMove]
+
+	// capMoveGen is odd while capMoveMined is being replaced, and changes with each replacement, so the
+	// cap's judge can tell a record and block it read together from two of different moments.
+	capMoveGen atomic.Uint64
+
+	// capCatchUpForgotten is what the running cap forgot for each block a catch-up has moved onto, for
+	// its rollback to put back, newest last.
+	capCatchUpForgotten []*capForgotten
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
@@ -6298,6 +6309,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		defer func() {
 			stp.catchUpRollbackPinned = false
 			stp.catchUpRollbackSubtrees = nil
+			stp.capCatchUpForgotten = nil
 
 			// whichever state survived, the snapshot points at it before the
 			// subtrees nothing holds any more are unmapped
@@ -6306,10 +6318,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		}()
 
 		rollback := func() {
+			// the cap's records cover both blocks while block assembly's changes back
+			finishCapMoves := stp.restoreCatchUpCapDrops()
+
 			stp.chainedSubtrees = originalChainedSubtrees
 			stp.currentSubtree.Store(originalCurrentSubtree)
 			stp.currentTxMap = originalCurrentTxMap
 			stp.currentBlockHeader.Store(currentBlockHeader)
+			finishCapMoves()
 			stp.setTxCountFromSubtrees()
 
 			if stp.storeQueue != nil {
@@ -9042,6 +9058,9 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 			return nil, nil, nil, errors.NewProcessingError("[moveForwardBlock][%s] error processing coinbase utxos", block.String(), err)
 		}
 
+		// mines no drop, but the cap's judge walks the recorded moves through this one
+		stp.keepForCatchUpRollback(stp.forgetMinedCapDrops(nil, block.Height, block.Header.Hash(), block.Header.HashPrevBlock))
+
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
 		stp.phases.skipRemainderCounts()
@@ -9080,10 +9099,12 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	}
 
 	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height); forgotten != nil {
+	if forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height, block.Header.Hash(), block.Header.HashPrevBlock); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
+			} else {
+				stp.keepForCatchUpRollback(forgotten)
 			}
 		}()
 	}

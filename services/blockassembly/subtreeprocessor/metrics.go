@@ -395,7 +395,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "subtreeprocessor",
 			Name:      "running_cap_over",
-			Help:      "Pooled transactions whose lane position was below their lane's cap grant at the last block that held transactions, so over the running cap; at shadow before the lane conversion and at lanes they are only counted",
+			Help:      "Pooled transactions whose lane position was below their lane's cap grant at the last block that held transactions, so over the running cap; at shadow before the lane conversion they are only counted",
 		},
 	)
 
@@ -404,7 +404,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "subtreeprocessor",
 			Name:      "running_cap_arrivals_total",
-			Help:      "Arriving transactions the running cap met, by reason (over_cap: lane position below its lane's cap grant; late_child: spends a hash the cap dropped; capped_parent: spends a parent unmined on the longest chain whose position is over the cap) and action (counted at shadow before the lane conversion and at lanes, refused at rows and at shadow once converted)",
+			Help:      "Arriving transactions the running cap met, by reason (over_cap: lane position below its lane's cap grant; late_child: spends a hash the cap dropped; capped_parent: spends a parent unmined on the longest chain whose position is over the cap) and action (counted at shadow before the lane conversion, refused at rows, at shadow once converted and at lanes)",
 		},
 		[]string{"reason", "action"},
 	)

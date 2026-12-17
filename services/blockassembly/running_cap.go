@@ -25,9 +25,9 @@ import (
 // when it is not, and kept as dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
 // is retried. At utxostore_laneMigration shadow before the historical conversion the reload loads as
 // today and only counts what it would skip. At rows and lanes the reload reads the lane window
-// (laneWindowLoad), which judges each record by the lane rows of block assembly's chain and passes on
-// none it finds mined; at lanes, where no block unlocks a record, it unlocks one mined there that it
-// read locked (minedLocked).
+// (laneWindowLoad), which judges each record by the lane rows of block assembly's chain. A record
+// found mined is not loaded: at rows it is passed on only for the repair of its unmined mark, and at
+// lanes, where no block unlocks a record, one read locked is unlocked (minedLocked).
 
 // reloadCap judges one reload's records against the running cap.
 type reloadCap struct {

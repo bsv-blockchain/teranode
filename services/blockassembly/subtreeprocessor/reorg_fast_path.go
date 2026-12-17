@@ -657,15 +657,17 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		}()
 	}
 
-	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten.
-	// The winners' notes take the highest forward block's height. A reorg moves back every block
-	// above the lowest it moves back, so one that moves back any winner distrusts them all.
+	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten. Their
+	// notes take the highest forward block's height: a reorg moves back every block above the lowest it
+	// moves back, so one that moves back any winner distrusts them all. Their positions are recorded once
+	// under the tip, so a later reorg that moves back only the tip loses the earlier winners' as well, as
+	// keepMinedSet below does.
 	var highestForward uint32
 	for _, block := range moveForwardBlocks {
 		highestForward = max(highestForward, block.Height)
 	}
 
-	if forgotten := stp.forgetMinedCapDrops(plan.winners, highestForward); forgotten != nil {
+	if forgotten := stp.forgetMinedCapDrops(plan.winners, highestForward, moveForwardBlocks[len(moveForwardBlocks)-1].Header.Hash(), moveForwardBlocks[0].Header.HashPrevBlock); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
