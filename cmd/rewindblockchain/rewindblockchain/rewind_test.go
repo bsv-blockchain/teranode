@@ -2245,6 +2245,17 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 			}
 
 			recorder := &callOrder{Store: utxoStore}
+
+			if tc.conflicting {
+				// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
+				recorder.beforeDelete = func() {
+					for _, p := range parents {
+						data, getErr := utxoStore.Get(ctx, p.TxIDChainHash(), utxofields.ConflictingChildren)
+						require.NoError(t, getErr)
+						require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash(), "a parent still names the child when it is deleted")
+					}
+				}
+			}
 			e := &env{logger: logger(), settings: tSettings, utxoStore: recorder, stats: &Stats{}}
 			pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
 
@@ -2274,14 +2285,21 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 	}
 }
 
-// callOrder records the order of the deleting calls made through it.
+// callOrder records the order of the deleting calls made through it, and runs beforeDelete, when
+// set, just before a delete.
 type callOrder struct {
 	utxo.Store
-	calls []string
+	calls        []string
+	beforeDelete func()
 }
 
 func (c *callOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
 	c.calls = append(c.calls, "Delete")
+
+	if c.beforeDelete != nil {
+		c.beforeDelete()
+	}
+
 	return c.Store.Delete(ctx, hash)
 }
 

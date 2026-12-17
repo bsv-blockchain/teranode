@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -580,4 +581,41 @@ func TestAerospike_GetConflictingTxIterator(t *testing.T) {
 		_, childPresent := collectedSet[child.TxIDChainHash().String()]
 		assert.True(t, childPresent, "non-coinbase conflicting tx should be yielded by GetConflictingTxIterator; collected=%v", sortedHashStrings(collected))
 	})
+}
+
+// A removal across more parents than one batch may carry goes in several batches, and still clears
+// every parent. Not parallel: it lowers the package-wide batch cap.
+func TestAerospike_RemoveFromConflictingChildrenSplitsBatches(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	fx := newTxFixtures(t)
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(func() { deferFn() })
+
+	_, err := store.Create(ctx, fx.tx, 0)
+	require.NoError(t, err)
+	_, err = store.Create(ctx, fx.txWithOPReturn, 0)
+	require.NoError(t, err)
+
+	child := newChildSpendingTwoParents(t, fx.tx, fx.txWithOPReturn, 0, 0, 43)
+	seedConflictingChild(t, ctx, store, child)
+
+	t.Cleanup(teranode_aerospike.SetMaxBatchKeys(1))
+
+	widest := 0
+	t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) { widest = max(widest, len(records)) }))
+
+	require.NoError(t, store.RemoveFromConflictingChildren(ctx, []utxo.ConflictingChildRemoval{
+		{ParentHash: fx.tx.TxIDChainHash(), ChildHash: child.TxIDChainHash()},
+		{ParentHash: fx.txWithOPReturn.TxIDChainHash(), ChildHash: child.TxIDChainHash()},
+	}))
+
+	require.Equal(t, 1, widest, "no batch may carry more parents than maxBatchKeys")
+	require.Empty(t, readConflictingChildren(t, store, client, fx.tx.TxIDChainHash()))
+	require.Empty(t, readConflictingChildren(t, store, client, fx.txWithOPReturn.TxIDChainHash()))
 }

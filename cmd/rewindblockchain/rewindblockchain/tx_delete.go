@@ -168,9 +168,10 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		return true, nil
 	}
 
-	// Proceed with full deletion. The parents are cleared first, one spend at a time when one of
-	// them is gone, and their conflictingChildren entries are removed before the record goes, so a
-	// stop between the two leaves the transaction present and a re-run finishes it.
+	// Proceed with full deletion. Once the previous outputs are read (PreviousOutputsDecorate), the
+	// inputs are unspent, one spend at a time if a parent is gone, and the conflictingChildren entries
+	// are removed before the record goes, so a stop between them leaves the transaction present and a
+	// re-run finishes it.
 	removed, err := utxo.ClearParentRefsOf(ctx, e.utxoStore, txHash, meta.Tx, meta.Conflicting)
 	if err != nil {
 		return false, err
