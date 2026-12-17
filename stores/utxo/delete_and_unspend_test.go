@@ -95,6 +95,8 @@ func TestDeleteCompleteThenUnspendOutcomes(t *testing.T) {
 		{name: "reappeared before the unspend", store: unwindFakeStore{present: true, reads: []int{readGone, readPresent}}, created: true, outcome: UnwindReappeared},
 		{name: "reappeared after residue", store: unwindFakeStore{present: true, deleteErr: deleteErr, deleteGone: true, reads: []int{readGone, readPresent}}, created: true, outcome: UnwindReappeared, withDel: true},
 		{name: "spend-only, absence unverified", store: unwindFakeStore{reads: []int{readFails, readFails, readFails}}, outcome: UnwindAbsenceUnverified},
+		{name: "absence unverified after residue", store: unwindFakeStore{present: true, deleteErr: deleteErr, deleteGone: true, reads: []int{readGone, readFails, readFails, readFails}}, created: true, outcome: UnwindAbsenceUnverified, withDel: true},
+		{name: "a failed read is retried", store: unwindFakeStore{present: true, reads: []int{readFails, readGone, readFails, readGone}}, created: true, unspent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tc.store
