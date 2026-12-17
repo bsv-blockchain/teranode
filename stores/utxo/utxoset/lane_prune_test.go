@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -1078,6 +1079,43 @@ func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 			retirementWaitsForCarriedSpendsToAge(t, tc.journal, tc.copyKept)
 		})
 	}
+}
+
+// The young-spend probe runs on a one-connection pool with a chunk of one input: the inputs read
+// must release its connection before the probe asks for one, or the pruner pass waits on itself.
+func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	prev := youngSpendChunk
+	youngSpendChunk = 1
+
+	t.Cleanup(func() { youngSpendChunk = prev })
+
+	cfg := s.pool.Config().Copy()
+	cfg.MaxConns = 1
+
+	one, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(one.Close)
+
+	base := s.pool
+	s.pool = one
+
+	t.Cleanup(func() { s.pool = base })
+
+	var byLeaf [8]laneLeafKeys
+
+	for _, tx := range []*bt.Tx{f.settled, f.shallow} {
+		id := hashBytes(tx)
+		byLeaf[LeafFor(id)&7].txids = append(byLeaf[LeafFor(id)&7].txids, id)
+	}
+
+	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	held, err := s.youngSpenders(bounded, byLeaf[:], 1_000)
+	require.NoError(t, err, "the probe gets the pool's one connection")
+	require.Len(t, held, 2, "both spends at 1,010 are younger than the cut at 1,000")
 }
 
 // retirementWaitsForCarriedSpendsToAge is the body of TestLanesRetirementWaitsForCarriedSpendsToAge.

@@ -1038,6 +1038,10 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 			continue
 		}
 
+		// The leaf's rows are read in full and their connection released before any probe, which
+		// takes a connection of its own: on a pool of one, a probe inside the read would wait on it.
+		var ids, raws [][]byte
+
 		rows, err := s.pool.Query(ctx, inline(laneInpointsSQL, lit{1, int64(leaf)}), byLeaf[leaf].txids)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of %d settled identity rows of leaf %d", len(byLeaf[leaf].txids), leaf, err)
@@ -1051,15 +1055,23 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 				return nil, errors.NewStorageError("[utxoset] lane rule: scan the inputs of a settled identity row", err)
 			}
 
+			ids, raws = append(ids, txid), append(raws, raw)
+		}
+
+		rows.Close()
+
+		if err := rows.Err(); err != nil {
+			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of settled identity rows of leaf %d", leaf, err)
+		}
+
+		for i, raw := range raws {
 			if len(raw) == 0 {
 				continue
 			}
 
 			ip, err := subtree.NewTxInpointsFromBytes(raw)
 			if err != nil {
-				rows.Close()
-
-				return nil, errors.NewStorageError("[utxoset] lane rule: decode the inputs of %x", txid, err)
+				return nil, errors.NewStorageError("[utxoset] lane rule: decode the inputs of %x", ids[i], err)
 			}
 
 			for _, in := range ip.GetTxInpoints() {
@@ -1068,22 +1080,14 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 
 				ukeys = append(ukeys, k[:])
 				parents = append(parents, parent[:])
-				spenders = append(spenders, txid)
+				spenders = append(spenders, ids[i])
 
 				if len(ukeys) >= youngSpendChunk {
 					if err := flush(); err != nil {
-						rows.Close()
-
 						return nil, err
 					}
 				}
 			}
-		}
-
-		rows.Close()
-
-		if err := rows.Err(); err != nil {
-			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of settled identity rows of leaf %d", leaf, err)
 		}
 	}
 
