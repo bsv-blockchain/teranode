@@ -1,9 +1,12 @@
 package aerospike_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -58,4 +61,46 @@ func TestGetOutputsProjection_StorageFaults(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A record the server rejects is a storage fault on the batch read paths, as when the whole batch
+// fails: since client v8.9.0 a one-record batch reports the rejection on the record.
+func TestBatchReads_ServerRejectionIsStorageFault(t *testing.T) {
+	fx := newTxFixtures(t)
+
+	settings := test.CreateBaseTestSettings(t)
+	_, store, ctx, cleanup := initAerospike(t, settings, ulogger.NewErrorTestLogger(t))
+	defer cleanup()
+
+	_, err := store.Create(ctx, fx.tx, 0)
+	require.NoError(t, err)
+
+	hash := fx.tx.TxIDChainHash()
+	key, aErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+	require.Nil(t, aErr)
+
+	restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+		for _, r := range records {
+			if bytes.Equal(r.BatchRec().Key.Digest(), key.Digest()) {
+				r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.PARTITION_UNAVAILABLE}
+			}
+		}
+	})
+	defer restore()
+
+	t.Run("BatchDecorate", func(t *testing.T) {
+		items := []*utxo.UnresolvedMetaData{{Hash: *hash}}
+		require.NoError(t, store.BatchDecorate(ctx, items, fields.Fee))
+		require.True(t, errors.Is(items[0].Err, errors.ErrStorageError), "got %v", items[0].Err)
+	})
+
+	t.Run("PreviousOutputsDecorate", func(t *testing.T) {
+		child := bt.NewTx()
+		require.NoError(t, child.From(hash.String(), 0, fx.tx.Outputs[0].LockingScript.String(), fx.tx.Outputs[0].Satoshis))
+		child.Inputs[0].PreviousTxScript = nil
+		child.Inputs[0].PreviousTxSatoshis = 0
+
+		err := store.PreviousOutputsDecorate(ctx, child)
+		require.True(t, errors.Is(err, errors.ErrStorageError), "got %v", err)
+	})
 }

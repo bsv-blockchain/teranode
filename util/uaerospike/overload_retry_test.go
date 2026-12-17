@@ -1,6 +1,7 @@
 package uaerospike
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -22,6 +23,20 @@ func newOverloadTestClient(maxElapsed, baseBackoff, maxBackoff time.Duration) *C
 
 func overloadErr(code types.ResultCode) aerospike.Error {
 	return &aerospike.AerospikeError{ResultCode: code}
+}
+
+// breakerRefusalErr stands in for the client's chained error, whose wrapped field cannot be set
+// from outside the client: the outer code is the embedded error's, and the breaker's code sits
+// inside the chain.
+type breakerRefusalErr struct {
+	outerErr
+}
+
+// outerErr names the embedded error, so its field does not shadow the Error method.
+type outerErr = aerospike.Error
+
+func (e breakerRefusalErr) Matches(rcs ...types.ResultCode) bool {
+	return e.outerErr.Matches(rcs...) || slices.Contains(rcs, types.MAX_ERROR_RATE)
 }
 
 func newTestBatchRecords(t *testing.T, n int) []aerospike.BatchRecordIfc {
@@ -311,6 +326,39 @@ func TestRetryBatchOnOverload(t *testing.T) {
 		for _, rec := range records {
 			require.Equal(t, types.OK, rec.BatchRec().ResultCode)
 		}
+	})
+
+	t.Run("a record refused alone on its node is resubmitted", func(t *testing.T) {
+		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
+		records := newTestBatchRecords(t, 3)
+
+		// A one-key share of a batch goes out as a single command, which stamps the record with
+		// MAX_RETRIES_EXCEEDED and keeps the breaker's MAX_ERROR_RATE inside the error chain.
+		refused := breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}
+
+		var callSizes []int
+		err := c.retryBatchOnOverload(records, func(recs []aerospike.BatchRecordIfc) aerospike.Error {
+			callSizes = append(callSizes, len(recs))
+
+			for _, rec := range recs {
+				if len(callSizes) == 1 && rec == records[1] {
+					rec.BatchRec().ResultCode = types.MAX_RETRIES_EXCEEDED
+					rec.BatchRec().Err = refused
+				} else {
+					setResult(rec, types.OK)
+				}
+			}
+
+			if len(callSizes) == 1 {
+				return refused
+			}
+
+			return nil
+		})
+
+		require.Nil(t, err)
+		require.Equal(t, []int{3, 1}, callSizes, "the refused record must be resent")
+		require.Nil(t, records[1].BatchRec().Err)
 	})
 
 	t.Run("non-overload per-record errors are preserved and not resubmitted", func(t *testing.T) {

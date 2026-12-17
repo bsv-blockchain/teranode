@@ -148,7 +148,7 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 		return nil, errors.NewConfigurationError("aerospike namespace not found")
 	}
 
-	policy := aerospike.NewClientPolicy()
+	policy := newClientPolicy()
 
 	if tSettings.Aerospike.UseDefaultBasePolicies {
 		logger.Warnf("Using default aerospike connection (base) policies")
@@ -453,6 +453,17 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 	initStats(logger, client, tSettings)
 
 	return client, nil
+}
+
+// newClientPolicy is the client's default policy with the per-node error-rate breaker off
+// (MaxErrorRate 0). Before client v8.10.0 every command that passed reset the error count, so
+// the breaker almost never tripped; since CLIENT-5833 a timeout storm trips it and the client
+// refuses every command to that node. The store URL's MaxErrorRate key still turns it on.
+func newClientPolicy() *aerospike.ClientPolicy {
+	policy := aerospike.NewClientPolicy()
+	policy.MaxErrorRate = 0
+
+	return policy
 }
 
 // aerospikePolicySummary returns a log-safe summary of an aerospike.ClientPolicy.

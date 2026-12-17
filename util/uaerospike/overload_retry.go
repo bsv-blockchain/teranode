@@ -298,16 +298,24 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 // overloadedRecords returns the subset of records that must be resubmitted.
 // includeUnfinished covers client-side rejections (e.g. the MAX_ERROR_RATE
 // breaker) where the call failed as a whole and unprocessed records still
-// carry their initial NO_RESPONSE result code.
+// carry their initial NO_RESPONSE result code. A record sent on its own to its
+// node carries the error of a single command, where the overload code can sit
+// under MAX_RETRIES_EXCEEDED, so its error chain is checked too.
 func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished bool) []aerospike.BatchRecordIfc {
 	var failed []aerospike.BatchRecordIfc
 
 	for _, rec := range records {
-		switch rec.BatchRec().ResultCode {
+		br := rec.BatchRec()
+
+		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
 			failed = append(failed, rec)
 		case types.NO_RESPONSE:
 			if includeUnfinished {
+				failed = append(failed, rec)
+			}
+		default:
+			if br.Err != nil && isOverloadError(br.Err) {
 				failed = append(failed, rec)
 			}
 		}

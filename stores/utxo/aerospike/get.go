@@ -879,7 +879,8 @@ NEXT_BATCH_RECORD:
 				if errors.Is(err, aerospike.ErrKeyNotFound) {
 					items[idx].Err = errors.NewTxNotFoundError("%v not found", items[idx].Hash)
 				} else {
-					items[idx].Err = err
+					// A server rejection of the record is a storage fault, as when the whole batch fails.
+					items[idx].Err = errors.NewStorageError("error in aerospike map store batch record %v", items[idx].Hash, err)
 				}
 			}
 
@@ -1988,7 +1989,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			if errors.Is(batchRecord.Err, aerospike.ErrKeyNotFound) {
 				txErrors[previousTxHash] = errors.NewTxNotFoundError("could not find transaction %s in aerospike", previousTxHash.String(), batchRecord.Err)
 			} else {
-				txErrors[previousTxHash] = errors.NewProcessingError("error in aerospike get outpoint batch record", batchRecord.Err)
+				// A server rejection of the record is a storage fault, as when the whole batch fails.
+				txErrors[previousTxHash] = errors.NewStorageError("error in aerospike get outpoint batch record", batchRecord.Err)
 			}
 
 			continue
