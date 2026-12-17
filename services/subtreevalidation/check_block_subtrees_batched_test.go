@@ -1105,6 +1105,13 @@ func TestProcessTransactionsBatched_LaneHeights(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.False(t, spy.checked[*child.TxIDChainHash()], "the batch path did not check it")
 				require.Zero(t, f.store.multiCalls.Load(), "nor write it")
+				requireAbsent(t, f, []*bt.Tx{child})
+
+				h, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+				require.NoError(t, err)
+				spend, err := f.store.GetSpend(context.Background(), &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: h})
+				require.NoError(t, err)
+				require.Nil(t, spend.SpendingData, "the parent's output is still unspent")
 
 				return
 			}

@@ -1376,8 +1376,8 @@ func loadRow(blockID uint32, r MapRow) (*indexRow, error) {
 }
 
 // floorToFold returns a copy of lane l's floor to fold into. A lane with no floor gets a new one: at
-// position 1 once the index holds the chain from genesis, otherwise one that starts at the first row
-// it folds.
+// position 1 once the index holds every lane from position 1 (FromGenesis), otherwise one that starts
+// at the first row it folds.
 func (x *Index) floorToFold(l uint8) *laneFloor {
 	var old *laneFloor
 	if ls := x.lanes[l]; ls != nil {
@@ -1451,7 +1451,7 @@ func (x *Index) StartFloor(f Floor) error {
 	return nil
 }
 
-// StartFrom gives the index base's floors to fold on, and whether base holds the chain from genesis,
+// StartFrom gives the index base's floors to fold on, and whether base holds every lane from position 1,
 // for an index that loads base's chain on from base's anchor, which it returns (ok false when base
 // has folded nothing). base's rows are not taken: the caller loads the blocks above the anchor
 // again. base's folded blocks below the anchor are taken, so one with no rows yet still takes its

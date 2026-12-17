@@ -683,8 +683,10 @@ var errAnchorOffChain = errors.NewProcessingError("a lane floor's anchor is not 
 // row twice or in any order with the same result, so a block below a lane's anchor changes nothing
 // in that lane's floor. With no stored floor, a stored floor gone before it was read, or a row of a
 // lane with no floor, the walk goes to genesis and every floor then holds its lane from position 1.
-// A lane met with no floor while building from base starts at its first row, as it would have had
-// the index followed the chain there.
+// A start from stored floors with no base holds every lane from position 1 too, since it proved that
+// every lane with no floor has no row at or below the anchor. An index built from base keeps base's
+// claim: a lane met with no floor later starts at position 1 when base holds every lane from
+// position 1, and at its first row otherwise (lane.Index.floorToFold).
 func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index) (*lane.Index, map[uint32]chainhash.Hash, buildStats, error) {
 	st := buildStats{from: "stored floors"}
 
