@@ -276,6 +276,10 @@ type SubtreeProcessor struct {
 	// lane index does not hold their rows (capMove).
 	capMoveMined atomic.Pointer[[]capMove]
 
+	// capMoveGen is odd while capMoveMined is being replaced, and changes with each replacement, so the
+	// cap's judge can tell a record and block it read together from two of different moments.
+	capMoveGen atomic.Uint64
+
 	// capCatchUpForgotten is what the running cap forgot for each block a catch-up has moved onto, for
 	// its rollback to put back, newest last.
 	capCatchUpForgotten []*capForgotten
@@ -6309,6 +6313,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		}()
 
 		rollback := func() {
+			// the cap's records first, so a judge reading the block put back reads its records
+			stp.restoreCatchUpCapDrops()
+
 			stp.chainedSubtrees = originalChainedSubtrees
 			stp.currentSubtree.Store(originalCurrentSubtree)
 			stp.currentTxMap = originalCurrentTxMap
@@ -6322,9 +6329,6 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			// The blocks are no longer applied, so their kept sets must not keep a late
 			// hand-off of their transactions out.
 			stp.forgetMinedSets(moveForwardBlocks)
-
-			// nor may the running cap unlock their mined drops
-			stp.restoreCatchUpCapDrops()
 		}
 
 		// Defer panic-aware rollback so a panic mid-loop unwinds the partial

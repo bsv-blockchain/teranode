@@ -212,15 +212,20 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 	j := &capLaneJudge{snap: lanereader.Current().Snapshot()}
 
 	// the moves as recorded while the block read was block assembly's: each record keeps that
-	// block's moves, but a record made after the block changed may not
-	header, moves := stp.currentBlockHeader.Load(), stp.capMoveMined.Load()
+	// block's moves, but one replaced since may not. A block that changes and changes back (a failed
+	// catch-up) puts back its record first, which moves the generation.
+	var (
+		header *model.BlockHeader
+		moves  *[]capMove
+	)
+
 	for {
-		again := stp.currentBlockHeader.Load()
-		if again == header {
+		gen := stp.capMoveGen.Load()
+		header, moves = stp.currentBlockHeader.Load(), stp.capMoveMined.Load()
+
+		if gen%2 == 0 && stp.capMoveGen.Load() == gen && stp.currentBlockHeader.Load() == header {
 			break
 		}
-
-		header, moves = again, stp.capMoveMined.Load()
 	}
 
 	if header == nil {
@@ -1791,7 +1796,7 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, onto, par
 	moves = append(moves, move)
 
 	forgotten.moveMined, forgotten.priorMoveMined = true, prior
-	stp.capMoveMined.Store(&moves)
+	stp.storeCapMoves(&moves)
 
 	return forgotten
 }
@@ -1863,7 +1868,7 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 	defer stp.droppedMu.Unlock()
 
 	if forgotten.moveMined {
-		stp.capMoveMined.Store(forgotten.priorMoveMined)
+		stp.storeCapMoves(forgotten.priorMoveMined)
 	}
 
 	for hash, d := range forgotten.drops {
@@ -1877,6 +1882,13 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 			delete(stp.capReadmitFrom, hash)
 		}
 	}
+}
+
+// storeCapMoves replaces capMoveMined, moving capMoveGen on either side (capMoveGen).
+func (stp *SubtreeProcessor) storeCapMoves(moves *[]capMove) {
+	stp.capMoveGen.Add(1)
+	stp.capMoveMined.Store(moves)
+	stp.capMoveGen.Add(1)
 }
 
 // keepForCatchUpRollback keeps what a move that succeeded forgot while a catch-up runs, for the
