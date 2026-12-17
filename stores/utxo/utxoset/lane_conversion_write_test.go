@@ -494,6 +494,30 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "8GB", inFile, "the lowered value is not left for a later reload")
 	walBack()
 
+	// So does one whose connection closes under it, as a cancel can close it: on a fresh connection.
+	laneWalReloadSQL = "SELECT pg_sleep(30)"
+	killed := make(chan error, 1)
+	go func() {
+		var n int64
+		for i := 0; i < 200 && n == 0; i++ {
+			time.Sleep(25 * time.Millisecond)
+			if err := pool.QueryRow(context.Background(), `SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND pid <> pg_backend_pid()`).Scan(&n); err != nil {
+				killed <- err
+				return
+			}
+		}
+		killed <- nil
+	}()
+	out.Reset()
+	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
+	laneWalReloadSQL = "SELECT pg_reload_conf()"
+	require.NoError(t, <-killed)
+	require.ErrorContains(t, err, "reload the configuration")
+	require.Contains(t, out.String(), "max_wal_size put back to 8GB")
+	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
+	require.Equal(t, "8GB", inFile)
+	walBack()
+
 	rolePool := laneConversionRolePool(t, ctx, s, pool)
 	rolePool.grant(t, ctx, pool, -1)
 

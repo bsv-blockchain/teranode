@@ -610,7 +610,7 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 
 	defer conn.Release()
 
-	restore, err := lowerWalSize(ctx, conn, opts.Out)
+	restore, err := lowerWalSize(ctx, pool, conn, opts.Out)
 	if err != nil {
 		return 0, err
 	}
@@ -811,8 +811,9 @@ var laneWalReloadSQL = "SELECT pg_reload_conf()"
 
 // lowerWalSize sets max_wal_size to laneCoinWalSize unless it is already that low, recording first
 // the value to put back and whether it came from ALTER SYSTEM. A recorded value left by a killed run
-// is the one put back. The returned function puts it back and forgets it.
-func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(context.Context) error, error) {
+// is the one put back. The returned function puts it back and forgets it, on a fresh connection from
+// pool when conn has closed (a cancel can close it).
+func lowerWalSize(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, out io.Writer) (func(context.Context) error, error) {
 	var (
 		setting    string
 		fromAlter  bool
@@ -870,12 +871,27 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 		return nil, errors.NewStorageError("[utxoset] lower max_wal_size to %s for the coin step (it needs a superuser, or GRANT ALTER SYSTEM ON PARAMETER max_wal_size)", laneCoinWalSize, err)
 	}
 
+	putBack := func(ctx context.Context) error {
+		pErr := putBackWalSize(ctx, conn, setting, fromAlter, out)
+		if pErr == nil || !conn.Conn().IsClosed() {
+			return pErr
+		}
+
+		fresh, aErr := pool.Acquire(ctx)
+		if aErr != nil {
+			return errors.NewStorageError("[utxoset] put max_wal_size back (%v) on a fresh connection", pErr, aErr)
+		}
+		defer fresh.Release()
+
+		return putBackWalSize(ctx, fresh, setting, fromAlter, out)
+	}
+
 	if _, err = conn.Exec(ctx, laneWalReloadSQL); err != nil {
 		// ALTER SYSTEM has written the lowered value, which a later reload would apply: put it back now.
 		putCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
-		if pErr := putBackWalSize(putCtx, conn, setting, fromAlter, out); pErr != nil {
+		if pErr := putBack(putCtx); pErr != nil {
 			return nil, errors.NewStorageError("[utxoset] reload the configuration (%v), then put max_wal_size back", err, pErr)
 		}
 
@@ -884,7 +900,7 @@ func lowerWalSize(ctx context.Context, conn *pgxpool.Conn, out io.Writer) (func(
 
 	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step\n", setting, laneCoinWalSize)
 
-	return func(ctx context.Context) error { return putBackWalSize(ctx, conn, setting, fromAlter, out) }, nil
+	return putBack, nil
 }
 
 // laneWalPrivileges refuses, before anything is changed, a user that cannot lower max_wal_size and
