@@ -3,21 +3,18 @@ package netsync
 import (
 	"bytes"
 	"context"
-	"net/url"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
-	"github.com/bsv-blockchain/teranode/stores/blob/options"
-	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
@@ -265,10 +262,9 @@ func newPipelineManagerWithPark(t *testing.T, subtreeStore, parkStore blob.Store
 	return sm
 }
 
-// TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight: when the parent height will not
-// resolve, the subtree files take their delete-at-height from the coinbase's BIP34 height if
-// it lies above the committed tip and within the read-ahead window, and from the long
-// fallback otherwise. The record's height stays the unresolved sentinel in every case.
+// TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight: with the parent's height unknown, the
+// files' delete-at-height comes from a bounded coinbase height, else the fallback, and the record
+// keeps the zero height. With no readable tip the copy is refused as this node's fault.
 func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 	const bip34Height = 10
 
@@ -277,10 +273,11 @@ func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 	}
 
 	tests := []struct {
-		name       string
-		activation int32 // BIP34 activation height when not bip34Height
-		scriptSig  func(window uint32) []byte
-		wantHeight func(window uint32) (uint32, bool) // the height the DAH is taken from, or false for the fallback
+		name          string
+		activation    int32 // BIP34 activation height when not bip34Height
+		tipUnreadable bool
+		scriptSig     func(window uint32) []byte
+		wantHeight    func(window uint32) (uint32, bool) // the height the DAH is taken from, or false for the fallback
 	}{
 		{
 			name:       "height just above the tip",
@@ -314,6 +311,11 @@ func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 			scriptSig:  func(uint32) []byte { return []byte{0xf4, 0x01} },
 			wantHeight: func(uint32) (uint32, bool) { return 0, false },
 		},
+		{
+			name:          "committed tip unreadable",
+			tipUnreadable: true,
+			scriptSig:     func(uint32) []byte { return coinbaseHeightScript(bip34Height + 2) },
+		},
 	}
 
 	for _, tc := range tests {
@@ -325,7 +327,7 @@ func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 			if tc.activation != 0 {
 				sm.chainParams.BIP0034Height = tc.activation
 			}
-			sm.blockchainClient = fixedTipClient{ClientI: sm.blockchainClient, height: bip34Height}
+			sm.blockchainClient = fixedTipClient{ClientI: sm.blockchainClient, height: bip34Height, fail: tc.tipUnreadable}
 			sm.settings.Legacy.BlockDownloadWindow = 50
 
 			const window = uint32(50)
@@ -342,6 +344,17 @@ func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 			body := blockBodyBytes(t, blk)
 
 			converted, err := sm.pipelineBlockSink(*blk.Hash(), &blk.MsgBlock().Header, bytes.NewReader(body), sinkPayloadLen(body))
+			if tc.tipUnreadable {
+				require.Error(t, err)
+				require.True(t, isLocalSinkFault(err), "an unreadable tip is this node's fault, so the block is asked for again: %v", err)
+				require.False(t, converted)
+
+				_, readErr := sm.blockPark.ReadConverted(ctx, *blk.Hash())
+				require.ErrorIs(t, readErr, errors.ErrNotFound, "a refused copy must leave no record")
+
+				return
+			}
+
 			require.NoError(t, err)
 			require.True(t, converted)
 
@@ -363,32 +376,19 @@ func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
 	}
 }
 
-// dahCapturingFileStore is a file blob store whose deletion schedule the test can read back.
-func dahCapturingFileStore(t *testing.T) (blob.Store, *dahCapturingScheduler) {
-	t.Helper()
-
-	storeURL, err := url.Parse("file://" + t.TempDir())
-	require.NoError(t, err)
-
-	scheduler := newDAHCapturingScheduler()
-
-	store, err := file.New(ulogger.TestLogger{}, storeURL,
-		options.WithBlobDeletionScheduler(scheduler),
-		options.WithStoreType(storetypes.TEMPSTORE),
-	)
-	require.NoError(t, err)
-
-	return store, scheduler
-}
-
-// fixedTipClient reports the real store's best header at a height the test chooses, so the
-// committed tip can sit where a test needs it without seeding a chain of blocks.
+// fixedTipClient reports the real store's best header at a height the test chooses, or fails
+// the read, so the committed tip can sit where a test needs it without seeding a chain.
 type fixedTipClient struct {
 	blockchain.ClientI
 	height uint32
+	fail   bool
 }
 
 func (c fixedTipClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.fail {
+		return nil, nil, errors.NewServiceError("best block header unavailable")
+	}
+
 	header, meta, err := c.ClientI.GetBestBlockHeader(ctx)
 	if err != nil {
 		return nil, nil, err

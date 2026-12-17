@@ -262,8 +262,22 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 	}
 
 	dahHeight, dahKnown := height, resolved
+	fallbackDAH := uint32(0)
+
 	if !dahKnown {
-		dahHeight, dahKnown = sm.coinbaseHeightForDAH(coinbase)
+		// One read of the committed tip bounds both answers. Without it a
+		// delete-at-height computed from zero could let the pruner remove the
+		// files while the block waits, so the copy is refused as this node's
+		// fault (isLocalSinkFault) and the block is asked for again.
+		tip, _, ok := sm.committedTip()
+		if !ok {
+			return false, errors.NewServiceError("[pipelineBlockSink][%s] the parent's height is unknown and the committed tip could not be read", hash)
+		}
+
+		dahHeight, dahKnown = sm.coinbaseHeightForDAH(coinbase, tip)
+		if !dahKnown {
+			fallbackDAH = sm.fallbackSubtreeDAH(tip)
+		}
 	}
 
 	var writer *subtreeWriter
@@ -292,9 +306,8 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		// it a second time. Both carry the same transaction hashes.
 		writer = newSubtreeWriter(sm.logger, sm.settings, sm.subtreeStore, dahHeight)
 	} else {
-		dah := sm.fallbackSubtreeDAH()
-		sm.logger.Infof("[pipelineBlockSink][%s] neither the parent's height nor a usable coinbase height is known, so the subtree files are kept until height %d", hash, dah)
-		writer = newSubtreeWriterUnresolvedHeight(sm.logger, sm.settings, sm.subtreeStore, dah)
+		sm.logger.Infof("[pipelineBlockSink][%s] neither the parent's height nor a usable coinbase height is known, so the subtree files are kept until height %d", hash, fallbackDAH)
+		writer = newSubtreeWriterUnresolvedHeight(sm.logger, sm.settings, sm.subtreeStore, fallbackDAH)
 	}
 
 	// One registry for every conversion, so no block's cleanup removes a file another adopted.
@@ -757,24 +770,19 @@ func (sm *SyncManager) pipelineParentHeight(parent chainhash.Hash) (uint32, bool
 //
 // Until block validation checks it, the height is only the peer's claim, so it
 // is used only when BIP34 applies at that height and the height lies above the
-// committed tip by at most the read-ahead depth. The upper bound means a forged
+// committed tip, tip, by at most the read-ahead depth. The upper bound means a forged
 // height cannot keep files longer than fallbackSubtreeDAH would. The lower bound
 // means it cannot stamp a delete below what a real block just above the tip
 // gets. For a valid block the claim is its real height: BIP34 requires that from
 // its activation height, and a block below activation whose coinbase happens to
 // read as a height at or above it only gets a later delete, never an earlier one.
-func (sm *SyncManager) coinbaseHeightForDAH(coinbase *bt.Tx) (uint32, bool) {
+func (sm *SyncManager) coinbaseHeightForDAH(coinbase *bt.Tx, tip int32) (uint32, bool) {
 	if coinbase == nil || len(coinbase.Inputs) == 0 || coinbase.Inputs[0].UnlockingScript == nil || sm.chainParams == nil {
 		return 0, false
 	}
 
 	claimed, err := util.ExtractCoinbaseHeight(coinbase)
 	if err != nil {
-		return 0, false
-	}
-
-	tip, _, ok := sm.committedTip()
-	if !ok {
 		return 0, false
 	}
 
@@ -805,7 +813,7 @@ func (sm *SyncManager) readAheadDepth() int {
 // pipelineParentHeight could not resolve and whose coinbase gives no usable
 // height (coinbaseHeightForDAH).
 //
-// committedTip's height is the chain's actual tip right now — never negative
+// tip is the committed tip's height, as the caller read it — never negative
 // in practice, floored at 0 defensively. Added to it is the widest the
 // download walk can read ahead of that tip, readAheadDepth. No block this node
 // holds — parked, mid-conversion, or committed — can have a height above
@@ -824,8 +832,7 @@ func (sm *SyncManager) readAheadDepth() int {
 // global_blockHeightRetention (288 by default) plus this service's own
 // adjustment. Nothing here detects or guards against that; it is a known gap,
 // not a bug to fix in this function.
-func (sm *SyncManager) fallbackSubtreeDAH() uint32 {
-	tip, _, _ := sm.committedTip()
+func (sm *SyncManager) fallbackSubtreeDAH(tip int32) uint32 {
 	if tip < 0 {
 		tip = 0
 	}
