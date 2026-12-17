@@ -290,12 +290,6 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 				return firstErr
 			}
 
-			// A record left out of the retries because its write may have been applied is still
-			// undecided, so the call must not read as a full success.
-			if undecided := undecidedRecords(records); len(undecided) > 0 {
-				return undecidedError(firstErr, undecided)
-			}
-
 			return nil
 		}
 	}
@@ -324,8 +318,19 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished boo
 				failed = append(failed, rec)
 			}
 		case types.NO_RESPONSE:
-			if includeUnfinished && !mayHaveApplied {
+			if !includeUnfinished {
+				continue
+			}
+
+			if !mayHaveApplied {
 				failed = append(failed, rec)
+				continue
+			}
+
+			// The client leaves an unfinished in-doubt write with no error of its own; once the
+			// retries can make the call succeed, the record must still read as undecided.
+			if br.Err == nil {
+				br.Err = &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE, InDoubt: true}
 			}
 		default:
 			if br.Err != nil && !mayHaveApplied && isOverloadError(br.Err) {
@@ -335,46 +340,6 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished boo
 	}
 
 	return failed
-}
-
-// undecidedRecords returns the records an overload left unwritten, or in doubt, that were not
-// resent because their write may already have been applied.
-func undecidedRecords(records []aerospike.BatchRecordIfc) []aerospike.BatchRecordIfc {
-	var undecided []aerospike.BatchRecordIfc
-
-	for _, rec := range records {
-		br := rec.BatchRec()
-		if !br.InDoubt && (br.Err == nil || !br.Err.Matches(types.TIMEOUT)) {
-			continue
-		}
-
-		switch br.ResultCode {
-		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE, types.NO_RESPONSE:
-			undecided = append(undecided, rec)
-		default:
-			if br.Err != nil && isOverloadError(br.Err) {
-				undecided = append(undecided, rec)
-			}
-		}
-	}
-
-	return undecided
-}
-
-// undecidedError is the error for a call that left records undecided: the first call's error,
-// else the first such record's own, else NO_RESPONSE.
-func undecidedError(firstErr aerospike.Error, undecided []aerospike.BatchRecordIfc) aerospike.Error {
-	if firstErr != nil {
-		return firstErr
-	}
-
-	for _, rec := range undecided {
-		if recErr := rec.BatchRec().Err; recErr != nil {
-			return recErr
-		}
-	}
-
-	return &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE}
 }
 
 // hasResidualNonOverloadFailure reports whether any record still carries a

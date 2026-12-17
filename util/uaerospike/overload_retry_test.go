@@ -413,7 +413,7 @@ func TestRetryBatchOnOverload(t *testing.T) {
 
 	// A node that timed out after receiving its writes leaves them unfinished and in doubt, while
 	// another node's breaker refusal makes the call fail with an overload code.
-	t.Run("an unfinished in-doubt record is not resubmitted and the call still fails", func(t *testing.T) {
+	t.Run("an unfinished in-doubt record is not resubmitted and keeps an error", func(t *testing.T) {
 		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
 		records := newTestBatchRecords(t, 3)
 
@@ -438,7 +438,12 @@ func TestRetryBatchOnOverload(t *testing.T) {
 		})
 
 		require.Equal(t, []int{3, 1}, callSizes, "only the refused record is resent")
-		require.Error(t, err, "the in-doubt record is undecided, so the call is not a success")
+		require.NoError(t, err, "the refused record succeeded on the retry")
+
+		undecided := records[0].BatchRec()
+		require.NotNil(t, undecided.Err, "the in-doubt record must not read as written")
+		require.True(t, undecided.Err.Matches(types.NO_RESPONSE))
+		require.True(t, undecided.InDoubt)
 	})
 
 	t.Run("non-overload per-record errors are preserved and not resubmitted", func(t *testing.T) {
