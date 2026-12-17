@@ -171,8 +171,9 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	// Proceed with full deletion. Once the previous outputs are read (PreviousOutputsDecorate), the
 	// inputs are unspent, one spend at a time if a parent is gone, and the conflictingChildren entries
 	// are removed before the record goes, so a stop between them leaves the transaction present and a
-	// re-run finishes it.
-	removed, err := utxo.ClearParentRefsOf(ctx, e.utxoStore, txHash, meta.Tx, meta.Conflicting)
+	// re-run finishes it. A UTXO hash mismatch stops the rewind, as on main, rather than leaving that
+	// output spent by a deleted transaction.
+	removed, err := utxo.ClearParentRefsOf(ctx, e.utxoStore, txHash, meta.Tx, meta.Conflicting, utxo.UnspendTolerantOfNotFound)
 	if err != nil {
 		return false, err
 	}

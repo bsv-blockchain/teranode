@@ -55,15 +55,17 @@ func ClearParentRefs(ctx context.Context, s Store, txHash *chainhash.Hash) error
 		return errors.NewStorageError("[ClearParentRefs][%s] failed to get tx", txHash.String(), err)
 	}
 
-	_, err = ClearParentRefsOf(ctx, s, txHash, txMeta.Tx, txMeta.Conflicting)
+	_, err = ClearParentRefsOf(ctx, s, txHash, txMeta.Tx, txMeta.Conflicting, UnspendTolerantOfMissingParents)
 
 	return err
 }
 
 // ClearParentRefsOf is ClearParentRefs for a transaction its caller has already read: tx as the
-// store returned it, and whether the record is marked conflicting. It returns how many
-// conflictingChildren entries it asked the store to remove.
-func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx *bt.Tx, conflicting bool) (int, error) {
+// store returned it, and whether the record is marked conflicting. unspend frees the parents'
+// outputs, for example UnspendTolerantOfMissingParents. It returns how many conflictingChildren
+// entries it asked the store to remove.
+func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx *bt.Tx, conflicting bool,
+	unspend func(context.Context, SpendReverser, []*Spend) error) (int, error) {
 	if tx == nil {
 		return 0, errors.NewProcessingError("[ClearParentRefs][%s] store returned no tx, cannot unspend inputs", txHash.String())
 	}
@@ -92,7 +94,7 @@ func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx 
 		})
 	}
 
-	if err := UnspendTolerantOfMissingParents(ctx, s, spends); err != nil {
+	if err := unspend(ctx, s, spends); err != nil {
 		return 0, errors.NewStorageError("[ClearParentRefs][%s] failed to unspend parents", txHash.String(), err)
 	}
 
@@ -133,6 +135,16 @@ func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx 
 // A store may run one Unspend call as one database transaction, so one of these would undo the unspends of
 // the other parents in the same call. On such an error, it repeats one spend at a time.
 func UnspendTolerantOfMissingParents(ctx context.Context, s SpendReverser, spends []*Spend) error {
+	return unspendSkipping(ctx, s, spends, isNeverSpentErr)
+}
+
+// UnspendTolerantOfNotFound is UnspendTolerantOfMissingParents for a caller whose transaction did
+// spend its inputs: it skips a parent or output that is gone, and returns a UTXO hash mismatch.
+func UnspendTolerantOfNotFound(ctx context.Context, s SpendReverser, spends []*Spend) error {
+	return unspendSkipping(ctx, s, spends, isNotFoundErr)
+}
+
+func unspendSkipping(ctx context.Context, s SpendReverser, spends []*Spend, skip func(error) bool) error {
 	if len(spends) == 0 {
 		return nil
 	}
@@ -142,12 +154,12 @@ func UnspendTolerantOfMissingParents(ctx context.Context, s SpendReverser, spend
 		return nil
 	}
 
-	if !isNeverSpentErr(err) {
+	if !skip(err) {
 		return err
 	}
 
 	for _, spend := range spends {
-		if err = s.Unspend(ctx, []*Spend{spend}); err != nil && !isNeverSpentErr(err) {
+		if err = s.Unspend(ctx, []*Spend{spend}); err != nil && !skip(err) {
 			return err
 		}
 	}

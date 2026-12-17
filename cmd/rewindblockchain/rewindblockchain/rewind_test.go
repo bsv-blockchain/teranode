@@ -2207,10 +2207,12 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 		conflicting   bool
 		parentTwoGone bool
 		removeFails   bool
+		hashMismatch  bool
 	}{
 		{name: "one parent already gone", parentTwoGone: true},
 		{name: "conflicting, collector never flushed", conflicting: true},
 		{name: "conflicting, the removal fails", conflicting: true, removeFails: true},
+		{name: "a parent's UTXO hash does not match", hashMismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -2251,6 +2253,10 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 				recorder.removeErr = errors.NewStorageError("removal refused")
 			}
 
+			if tc.hashMismatch {
+				recorder.unspendErr = errors.NewUtxoHashMismatchError("parent record damaged")
+			}
+
 			if tc.conflicting {
 				// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
 				recorder.beforeDelete = func() {
@@ -2265,6 +2271,16 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 			pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
 
 			acted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector())
+
+			if tc.hashMismatch {
+				require.ErrorIs(t, err, errors.ErrUtxoHashMismatch)
+				require.Empty(t, recorder.calls, "a hash mismatch must stop the delete")
+
+				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+				require.NoError(t, err, "the child stays for an operator to look at")
+
+				return
+			}
 
 			if tc.removeFails {
 				require.ErrorIs(t, err, errors.ErrStorageError)
@@ -2302,12 +2318,22 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 }
 
 // callOrder records the order of the deleting calls made through it, runs beforeDelete, when set,
-// just before a delete, and fails each removal with removeErr when it is set.
+// just before a delete, and fails each removal with removeErr and each unspend with unspendErr
+// when they are set.
 type callOrder struct {
 	utxo.Store
 	calls        []string
 	beforeDelete func()
 	removeErr    error
+	unspendErr   error
+}
+
+func (c *callOrder) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
+	if c.unspendErr != nil {
+		return c.unspendErr
+	}
+
+	return c.Store.Unspend(ctx, spends, flagAsLocked...)
 }
 
 func (c *callOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
