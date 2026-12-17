@@ -5946,8 +5946,9 @@ func (b *BlockAssembler) markConflictingCascade(ctx context.Context, txHash chai
 
 // applyDeferredConflictMarks writes the conflicting marks input validation
 // collected during an unmined load and returns every hash those marks covered:
-// the roots and their spending descendants. What was marked is also added to
-// b.unminedDropHashes for the post-load queue drain.
+// the roots and their spending descendants. Every hash a cascade returned is also
+// added to b.unminedDropHashes for the post-load queue drain, including one whose
+// flag write failed: the root failed input validation, and the rest spend from it.
 //
 // It runs after the unmined iterator is closed, so no mark is written while
 // the SQL store's read cursor is open. The cost of deferring is that the
@@ -6004,7 +6005,7 @@ func (b *BlockAssembler) applyDeferredConflictMarks(ctx context.Context, roots [
 	for idx, root := range roots {
 		marked[root] = struct{}{}
 
-		// Only what was actually marked goes to the queue drain, as before.
+		// Every hash the cascade returned goes to the queue drain, flag written or not.
 		for _, h := range cascades[idx] {
 			marked[h] = struct{}{}
 
