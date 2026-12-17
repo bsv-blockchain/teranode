@@ -632,6 +632,12 @@ func laneIdentsStatement(leaf int16) string {
 	return inline(laneIdentsQuery, lit{1, int64(leaf)})
 }
 
+// laneIdentsCall is the read of one page of leaf's identity rows as it runs: laneIdentsStatement and
+// its arguments. The pinned-plan test plans the same text.
+func laneIdentsCall(leaf int16, after []byte, bound uint32) (string, []any) {
+	return laneIdentsStatement(leaf), []any{after, int32(bound), int32(laneRetireBatch)} //nolint:gosec // a height and the batch fit int32
+}
+
 // laneRetireSQL deletes the identity rows of leaf $1 that the lane rule retired, each restated as it
 // was judged: the txid ($2) at the position ($3), still waiting, and not locked ($4 is FlagLocked).
 // A row that changed since the read is not deleted and is carried as a survivor. A locked row stays
@@ -666,6 +672,12 @@ var laneRetireQuery = laneRetireSQL
 // txids, their positions and the locked flag.
 func laneRetireStatement(leaf int16) string {
 	return inline(laneRetireQuery, lit{1, int64(leaf)})
+}
+
+// laneRetireCall is the retirement's delete for leaf as it runs: laneRetireStatement and its arguments.
+// The pinned-plan test plans the same text.
+func laneRetireCall(leaf int16, txids [][]byte, pos []int64) (string, []any) {
+	return laneRetireStatement(leaf), []any{txids, pos, FlagLocked}
 }
 
 // laneCarrySQL is carryUnminedBodySQL for the named transactions, the survivors of one batch: $1
@@ -814,7 +826,9 @@ func (s *Store) readLaneIdents(ctx context.Context, bound uint32, fn func([]lane
 func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte, bound uint32, batch []laneIdentRow) ([]laneIdentRow, error) {
 	const readErr = "[utxoset] lane rule: read the identity rows of leaf %d created below height %d"
 
-	q, err := s.pool.Query(ctx, laneIdentsStatement(leaf), after, int32(bound), int32(laneRetireBatch)) //nolint:gosec // a height and the batch fit int32
+	sql, args := laneIdentsCall(leaf, after, bound)
+
+	q, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return batch, errors.NewStorageError(readErr, leaf, bound, err)
 	}
@@ -1136,7 +1150,9 @@ func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos 
 			return err
 		}
 
-		q, err := dbTx.Query(ctx, laneRetireStatement(leaf), txids, pos, FlagLocked)
+		sql, args := laneRetireCall(leaf, txids, pos)
+
+		q, err := dbTx.Query(ctx, sql, args...)
 		if err != nil {
 			return err
 		}

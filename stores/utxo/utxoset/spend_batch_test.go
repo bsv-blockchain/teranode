@@ -201,3 +201,14 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// The replay probe locks in leaf order, then txid, as the identity-row writers do, so the two cannot
+// wait on each other in a cycle; txid order alone would put leaf 1 before leaf 0 here.
+func TestProbeOrderIsLeafThenTxid(t *testing.T) {
+	hash := func(first byte) *chainhash.Hash { var h chainhash.Hash; h[0] = first; return &h }
+	ids := []*chainhash.Hash{hash(0x01), hash(0x10), hash(0x02), hash(0x08)} // leaves 1, 0, 2, 0
+
+	items := []int{0, 1, 2, 3}
+	probeOrder(items, ids)
+	require.Equal(t, []int{3, 1, 0, 2}, items)
+}

@@ -923,16 +923,7 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		return nil
 	}
 
-	// Leaf first, as the identity-row writers lock (leafGroups, deleteLeafGroups), then txid, so a
-	// probe and a writer on two transactions in different leaves cannot wait on each other in a cycle.
-	sort.Slice(items, func(a, b int) bool {
-		ia, ib := ids[items[a]][:], ids[items[b]][:]
-		if la, lb := LeafFor(ia), LeafFor(ib); la != lb {
-			return la < lb
-		}
-
-		return bytes.Compare(ia, ib) < 0
-	})
+	probeOrder(items, ids)
 
 	ks := make([]int32, 0, len(items))
 	leaves := make([]int16, 0, len(items))
@@ -987,6 +978,20 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 	}
 
 	return nil
+}
+
+// probeOrder sorts items, places in ids, by leaf and then txid: leaf first, as the identity-row
+// writers lock (leafGroups, deleteLeafGroups), so a replay probe and a writer on two transactions in
+// different leaves cannot wait on each other in a cycle.
+func probeOrder(items []int, ids []*chainhash.Hash) {
+	sort.Slice(items, func(a, b int) bool {
+		ia, ib := ids[items[a]][:], ids[items[b]][:]
+		if la, lb := LeafFor(ia), LeafFor(ib); la != lb {
+			return la < lb
+		}
+
+		return bytes.Compare(ia, ib) < 0
+	})
 }
 
 // replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
