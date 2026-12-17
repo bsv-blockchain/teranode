@@ -1792,7 +1792,7 @@ func (t *TxMetaCache) GetConflictingChildren(ctx context.Context, txHash chainha
 //
 // Returns:
 // - Array of Spend objects representing the affected UTXOs
-// - Array of hashes of the transactions spending the marked transactions' outputs (their children)
+// - Array of hashes of the transactions spending outputs of the transactions in txHashes (their children)
 // - Error if the operation fails
 func (t *TxMetaCache) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	affectedSpends, spendingChildren, err := t.utxoStore.SetConflicting(ctx, txHashes, setValue)
