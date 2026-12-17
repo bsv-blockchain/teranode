@@ -480,7 +480,7 @@ func conversionManifest(ctx context.Context, src laneConversionChain, plan segme
 }
 
 // writeManifest records the manifest's blocks with the segment, then writes its positions, a run of
-// blocks at a time, each run's lane 255 rows before its positions, and then the suffix's positions.
+// blocks at a time, each block's lane 255 row before its positions, and then the suffix's positions.
 func writeManifest(ctx context.Context, src laneConversionChain, w laneConversionWriter, m *backfill.Manifest, out io.Writer) (int64, error) {
 	blocks := m.Blocks()
 	seg, err := m.Segment()
@@ -502,8 +502,23 @@ func writeManifest(ctx context.Context, src laneConversionChain, w laneConversio
 
 	for start := 0; start < len(blocks); start += conversionWriteBlocks {
 		run := blocks[start:min(start+conversionWriteBlocks, len(blocks))]
+		items := make([]utxoset.LanePosition, 0, utxoset.LaneConversionBatch)
+		flushPositions := func() error {
+			if len(items) == 0 {
+				return nil
+			}
 
-		var items []utxoset.LanePosition
+			c, wErr := w.WritePositions(ctx, items)
+			if wErr != nil {
+				return wErr
+			}
+
+			counts.Add(c)
+			wrote += sumCounts(c)
+			items = items[:0]
+
+			return nil
+		}
 
 		for _, b := range run {
 			txids, tErr := m.BlockTxIDs(b.Seq)
@@ -511,15 +526,9 @@ func writeManifest(ctx context.Context, src laneConversionChain, w laneConversio
 				return wrote, tErr
 			}
 
-			for i, txid := range txids {
-				items = append(items, utxoset.LanePosition{TxID: txid, Position: lane.Pack(lane.BackfillLane, b.First+uint64(i))})
-			}
-		}
-
-		// The rows go first: a run killed between the two leaves rows listing positions no row holds
-		// yet, which the audit accepts, where positions their block's rows miss would be a fault
-		// that stops every later run before it could resume.
-		for _, b := range run {
+			// A block's row goes first: a run killed between the two may leave a row listing positions
+			// no record holds yet, which the audit accepts. A position its block's row misses would
+			// be a fault that stops every later run before it could resume.
 			bm := roaring64.New()
 			bm.AddRange(b.First, b.First+b.Count)
 
@@ -532,15 +541,20 @@ func writeManifest(ctx context.Context, src laneConversionChain, w laneConversio
 				wrote++
 				rows++
 			}
+
+			for i, txid := range txids {
+				items = append(items, utxoset.LanePosition{TxID: txid, Position: lane.Pack(lane.BackfillLane, b.First+uint64(i))})
+				if len(items) == utxoset.LaneConversionBatch {
+					if err = flushPositions(); err != nil {
+						return wrote, err
+					}
+				}
+			}
 		}
 
-		c, wErr := w.WritePositions(ctx, items)
-		if wErr != nil {
-			return wrote, wErr
+		if err = flushPositions(); err != nil {
+			return wrote, err
 		}
-
-		counts.Add(c)
-		wrote += sumCounts(c)
 
 		_, _ = fmt.Fprintf(out, "write: segment %d blocks %d to %d of %d written\n", seg.ID, start+1, start+len(run), len(blocks))
 	}
