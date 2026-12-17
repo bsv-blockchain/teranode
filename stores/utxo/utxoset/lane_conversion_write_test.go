@@ -494,6 +494,15 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "8GB", inFile, "the lowered value is not left for a later reload")
 	walBack()
 
+	// So does a reload that returns false, as it does when the server could not be signalled.
+	laneWalReloadSQL = "SELECT false"
+	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
+	laneWalReloadSQL = "SELECT pg_reload_conf()"
+	require.ErrorContains(t, err, "returned false")
+	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
+	require.Equal(t, "8GB", inFile)
+	walBack()
+
 	// An ALTER SYSTEM that wrote the lowered value but returned an error, as a lost reply leaves it,
 	// is undone too.
 	_, err = pool.Exec(ctx, `ALTER SYSTEM SET max_wal_size = '4GB'`) // written, not reloaded

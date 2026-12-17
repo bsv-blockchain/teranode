@@ -920,9 +920,9 @@ func lowerWalSize(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, o
 		return nil, undo(errors.NewStorageError("[utxoset] lower max_wal_size to %s for the coin step (it needs a superuser, or GRANT ALTER SYSTEM ON PARAMETER max_wal_size)", laneCoinWalSize, err))
 	}
 
-	if _, err = conn.Exec(ctx, laneWalReloadSQL); err != nil {
+	if err = reloadConf(ctx, conn, laneWalReloadSQL); err != nil {
 		// ALTER SYSTEM has written the lowered value, which a later reload would apply: put it back now.
-		return nil, undo(errors.NewStorageError("[utxoset] reload the configuration", err))
+		return nil, undo(err)
 	}
 
 	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step\n", setting, laneCoinWalSize)
@@ -950,6 +950,21 @@ func laneWalPrivileges(ctx context.Context, conn *pgxpool.Conn) error {
 	return nil
 }
 
+// reloadConf runs q, a pg_reload_conf() call, and fails when it returns false, which it does when
+// the server could not be signalled.
+func reloadConf(ctx context.Context, conn *pgxpool.Conn, q string) error {
+	var signalled bool
+	if err := conn.QueryRow(ctx, q).Scan(&signalled); err != nil {
+		return errors.NewStorageError("[utxoset] reload the configuration", err)
+	}
+
+	if !signalled {
+		return errors.NewStorageError("[utxoset] reload the configuration: pg_reload_conf() returned false")
+	}
+
+	return nil
+}
+
 // putBackWalSize sets max_wal_size back to setting, or resets it when the setting did not come from
 // ALTER SYSTEM, then forgets the record.
 func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fromAlter bool, out io.Writer) error {
@@ -962,8 +977,8 @@ func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fro
 		return errors.NewStorageError("[utxoset] put max_wal_size back to %s", setting, err)
 	}
 
-	if _, err := conn.Exec(ctx, `SELECT pg_reload_conf()`); err != nil {
-		return errors.NewStorageError("[utxoset] reload the configuration", err)
+	if err := reloadConf(ctx, conn, `SELECT pg_reload_conf()`); err != nil {
+		return err
 	}
 
 	if _, err := conn.Exec(ctx, `DROP TABLE `+laneWalSettingTable); err != nil {
