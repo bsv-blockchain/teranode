@@ -171,7 +171,8 @@ type laneWindowLoad struct {
 	rc *reloadCap
 	// minedLocked holds, at lanes where the cap acts, the records the rows call mined that were read
 	// locked. No block unlocks a record at lanes, so the cap's lock of one mined since (a crash after
-	// block assembly's move onto that block, before its queued unlock) is undone by the reload.
+	// block assembly's move onto that block, before its queued unlock) is undone here, for a record
+	// the window reads.
 	minedLocked []chainhash.Hash
 	handedOver  bool
 

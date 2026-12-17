@@ -221,8 +221,10 @@ func (f *fakeSweepStore) BatchDecorate(ctx context.Context, items []*utxo.Unreso
 		if err, ok := f.parentReadErrs[item.Hash]; ok {
 			item.Err = err
 		} else if md, ok := f.parentReads[item.Hash]; ok {
-			snapshot := *md
-			item.Data = &snapshot
+			if md != nil {
+				snapshot := *md
+				item.Data = &snapshot
+			}
 		} else {
 			item.Err = errors.NewTxNotFoundError("not found")
 		}
@@ -2063,12 +2065,14 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		want        []uint64
 		announced   bool
 	}{
-		"at lanes":                   {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"at rows":                    {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"no parent unmined":          {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
-		"lane input not strict":      {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
-		"a parent cannot be read":    {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
-		"the parents cannot be read": {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
+		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
+		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
+		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
+		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
+		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
+		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
 	}
 
 	for name, tc := range cases {
