@@ -1689,7 +1689,7 @@ type capForgotten struct {
 	priorMoveMined *[]capMove
 }
 
-// capMovesKept is how many of block assembly's last moves capMoveMined keeps.
+// capMovesKept is how many of block assembly's last moves capMoveMined keeps, besides a move under way.
 const capMovesKept = 16
 
 // capMove is one move at lanes, onto block from parent, with the lane positions of the drops it mined
@@ -1749,7 +1749,9 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, onto, par
 
 	var moves []capMove
 	if prior != nil {
-		moves = (*prior)[max(0, len(*prior)-(capMovesKept-1)):]
+		// capMovesKept and this one: until block assembly's block changes, the judge walks from the
+		// one before
+		moves = (*prior)[max(0, len(*prior)-capMovesKept):]
 	}
 
 	moves = append(slices.Clip(moves), move)

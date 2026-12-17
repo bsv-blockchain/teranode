@@ -1290,10 +1290,13 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *testing.T) {
 	for _, c := range []struct {
 		rowsOnly, empty102 bool
-	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		// more is the moves after block 102, so the next move would push block 101's off a record
+		// that kept no more than capMovesKept
+		more int
+	}{{false, false, 0}, {true, false, 0}, {false, true, 0}, {true, true, 0}, {true, false, capMovesKept - 2}} {
 		rowsOnly := c.rowsOnly
 
-		t.Run(fmt.Sprintf("blocks in the index without rows %t, block 102 empty %t", c.rowsOnly, c.empty102), func(t *testing.T) {
+		t.Run(fmt.Sprintf("blocks in the index without rows %t, block 102 empty %t, moves after it %d", c.rowsOnly, c.empty102, c.more), func(t *testing.T) {
 			f := newCapFixtureAt(t, "lanes")
 
 			stuck := capTxHash("stuck")
@@ -1307,6 +1310,10 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 				f.moveForward(t, f.block(t, capTestTip+2, 2))
 			} else {
 				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+			}
+
+			for i := range c.more {
+				f.moveForward(t, f.block(t, capTestTip+3+uint32(i), 2))
 			}
 
 			late := []subtreepkg.Node{{Hash: capTxHash("late-child")}}
