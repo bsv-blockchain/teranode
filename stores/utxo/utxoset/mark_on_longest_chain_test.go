@@ -7,6 +7,8 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -303,4 +305,40 @@ func TestMarkOnLongestChainWritesNothingAtLanes(t *testing.T) {
 			require.Equal(t, before[i], *got, "on %t", on)
 		}
 	}
+}
+
+// A cap lock from strict shadow can survive the switch to lanes. Mark-on releases it so a
+// child can spend the transaction once its fork becomes the best chain.
+func TestMarkOnLongestChainAtLanesReleasesPreSwitchCapLock(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+	s.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, 700_100, utxo.WithLanePosition(lane.Pack(7, 1)))
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{
+		BlockID: 42, BlockHeight: 700_101, OnLongestChain: false,
+	})
+	require.NoError(t, err)
+
+	locked, forkMined, err := s.LockUnmined(ctx, []chainhash.Hash{*parent.TxIDChainHash()})
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, locked)
+	require.Equal(t, locked, forkMined)
+
+	before := markerOf(t, s, ctx, parent)
+	require.NotNil(t, before)
+	atLanes(t, s)
+	require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, locked, true))
+	require.Equal(t, before, markerOf(t, s, ctx, parent), "lanes keeps the original marker")
+
+	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
+	require.NoError(t, err)
+	require.False(t, got.Locked)
+
+	child := mkSpender(t, parent, 0)
+	_, err = s.Create(ctx, child, 700_102, utxo.WithLanePosition(lane.Pack(7, 2)))
+	require.NoError(t, err)
+	_, err = spendOnly(ctx, s, child, 700_102)
+	require.NoError(t, err, "the best-chain parent's output is spendable")
 }
