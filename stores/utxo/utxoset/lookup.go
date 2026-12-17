@@ -1556,8 +1556,8 @@ SELECT k.txid,
 // copy at (0,0) in the same snapshot is corruption: nothing can ever stamp that UTXO, and the
 // drop rule keeps a partition attached for longer than any (0,0) undo copy of its UTXOs can live.
 // That transaction fails with a storage error and the I1 counter climbs; the other
-// transactions of the batch are unaffected. At utxostore_laneMigration lanes that state is a settled
-// transaction's, and it carries on to the preserved parent instead. Nothing at all means carry on to the preserved
+// transactions of the batch are unaffected. At utxostore_laneMigration lanes that state is a held
+// row whose reason has gone since the thin read, and it comes back unanswered instead. Nothing at all means carry on to the preserved
 // parent, which is the Delete race: Delete removes every row of a transaction in one statement,
 // and a delete committing between an earlier step and this one leaves nothing to find.
 func (s *Store) readTier2(ctx context.Context, hashes []chainhash.Hash, res *lookupResult) error {
@@ -1720,8 +1720,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 		}
 
 		if (first.utxoZero || first.undoZero) && s.stopsMinedWrites() {
-			// A settled transaction whose copy an Unspend moved back to a coin between the two
-			// thin reads. Below lanes that coin carries a block and the read misses it the same way.
+			// A thin read held this row for an identity or containment row this snapshot no longer
+			// sees: an identity row created after the identity read and deleted since, or a
+			// containment partition dropped since. It comes back unanswered, because these rows
+			// carry none of the coin's flags to answer from.
 			return
 		}
 
