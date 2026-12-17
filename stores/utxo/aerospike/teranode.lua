@@ -1656,7 +1656,7 @@ end
 -- \__ \  __/ |_| |__| (_) | (__|   <  __/ (_| |
 -- |___/\___|\__|_____\___/ \___|_|\_\___|\__,_|
 --
-function setLocked(rec, setValue)
+function setLocked(rec, setValue, keepDAH)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -1671,8 +1671,10 @@ function setLocked(rec, setValue)
 
     rec[BIN_LOCKED] = setValue
 
-    -- Remove any existing deleteAtHeight when locking
-    if setValue and rec[BIN_DELETE_AT_HEIGHT] then
+    -- Remove any existing deleteAtHeight when locking, except for the running cap's lock at lanes
+    -- (keepDAH): there no mined write stamps the record again after its unlock, and the pruner's
+    -- lane rule keeps an unmined record whatever its stamp
+    if setValue and not keepDAH and rec[BIN_DELETE_AT_HEIGHT] then
         assignDeleteAtHeight(rec, nil)
     end
 

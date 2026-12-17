@@ -196,6 +196,9 @@ const (
 type capLaneJudge struct {
 	snap *lane.IndexSnapshot
 	view *lane.ChainView
+	// moved is, when view ends at the parent of block assembly's block, the positions of the drops
+	// the move onto that block mined (capMoveMined).
+	moved map[uint64]struct{}
 }
 
 // newCapLaneJudge returns the judge at lanes, nil below it. Its view is the chain ending at block
@@ -217,6 +220,10 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 		j.view = view
 	} else if header.HashPrevBlock != nil {
 		j.view, _ = j.snap.ViewFrom(*header.HashPrevBlock)
+
+		if m := stp.capMoveMined.Load(); m != nil && m.block == *header.Hash() {
+			j.moved = m.positions
+		}
 	}
 
 	return j
@@ -226,10 +233,16 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 // is unjudged when it is not valid, its row spilled and is not in memory, or the view's floors or
 // older blocks are not known (lanereader.JudgeTaken's tests). A block of the view whose rows have not
 // come yet does not leave it unjudged: block assembly has moved onto every block of the view, and its
-// move took the transactions that block mined out of the pool and out of the dropped set.
+// move took the transactions that block mined out of the pool and out of the dropped set. A view that
+// ends at the parent of block assembly's block finds mined the drops that block mined (moved); any
+// other position that block took is judged as the parent's view shows it.
 func (j *capLaneJudge) judge(pos uint64) capLaneVerdict {
 	if j == nil || j.view == nil || !lane.Valid(pos) {
 		return capLaneUnjudged
+	}
+
+	if _, ok := j.moved[pos]; ok {
+		return capLaneMined
 	}
 
 	a := j.view.Lookup(pos)
@@ -1649,6 +1662,17 @@ func (stp *SubtreeProcessor) pooledCapDrops(hashes []chainhash.Hash, height uint
 type capForgotten struct {
 	drops map[chainhash.Hash]capDrop
 	notes map[chainhash.Hash]capNotePrior
+	// moveMined is set when the move published capMoveMined, and priorMoveMined is what it replaced.
+	moveMined      bool
+	priorMoveMined *capMoveMined
+}
+
+// capMoveMined is the lane positions of the drops a move onto block mined. The cap's judge views the
+// chain to block's parent while the lane index has not loaded block, and that view shows them
+// unmined; a child spending one that arrives in that time is judged with these as mined.
+type capMoveMined struct {
+	block     chainhash.Hash
+	positions map[uint64]struct{}
 }
 
 // capNotePrior is a re-admission note as it was before a move set it: whether there was one, and its
@@ -1669,9 +1693,10 @@ func (f *capForgotten) noteLocked(stp *SubtreeProcessor, hash chainhash.Hash) {
 }
 
 // forgetMinedCapDrops forgets the dropped hashes a block mines and notes them, and the other parents
-// the block mines of their dropped children, for re-admission. It returns what it changed, nil for
-// nothing, for a move that fails afterwards to put back (restoreForgottenCapDrops).
-func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgotten {
+// the block mines of their dropped children, for re-admission. It publishes their lane positions for
+// the move onto block onto (capMoveMined). It returns what it changed, nil for nothing, for a move
+// that fails afterwards to put back (restoreForgottenCapDrops).
+func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, onto *chainhash.Hash) *capForgotten {
 	if mined == nil || stp.capDroppedCount.Load() == 0 {
 		return nil
 	}
@@ -1709,6 +1734,21 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgo
 		return nil
 	}
 
+	if onto != nil {
+		positions := make(map[uint64]struct{}, len(forgotten.drops))
+
+		for _, d := range forgotten.drops {
+			if lane.Valid(d.position) {
+				positions[d.position] = struct{}{}
+			}
+		}
+
+		if len(positions) != 0 {
+			forgotten.moveMined, forgotten.priorMoveMined = true, stp.capMoveMined.Load()
+			stp.capMoveMined.Store(&capMoveMined{block: *onto, positions: positions})
+		}
+	}
+
 	// A child of a forgotten hash may spend another parent this block mined, which the store may not
 	// report mined yet; noting it as mined here lets the child rejoin the pool now.
 	for _, d := range stp.capDropped {
@@ -1735,6 +1775,10 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
+
+	if forgotten.moveMined {
+		stp.capMoveMined.Store(forgotten.priorMoveMined)
+	}
 
 	for hash, d := range forgotten.drops {
 		stp.recordCapDropLocked(hash, d)

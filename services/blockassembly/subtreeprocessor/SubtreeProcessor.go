@@ -272,6 +272,9 @@ type SubtreeProcessor struct {
 	// capUndoNext holds, at lanes, transactions a failed lock may have locked that stay in the pool;
 	// the next block's re-admission unlocks them (undoCapLock). Guarded by droppedMu.
 	capUndoNext []chainhash.Hash
+	// capMoveMined is the lane positions of the drops the last move mined, for the cap's judge while
+	// the lane index has not loaded that block (capMoveMined).
+	capMoveMined atomic.Pointer[capMoveMined]
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
@@ -9075,7 +9078,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	}
 
 	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap); forgotten != nil {
+	if forgotten := stp.forgetMinedCapDrops(transactionMap, block.Header.Hash()); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)

@@ -1259,6 +1259,11 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 
 			f.moveForward(t, f.block(t, capTestTip+1, 3, mines...))
 
+			// a child retrying its refused spend once the unlock lands, before the index loads block 101
+			held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("late-child")}}, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "a child of a parent the move's block mined is not held")
+
 			require.False(t, f.store.isLocked(stuck), "unlocked by the move onto the block that mined it")
 			require.NotContains(t, f.stp.capDropped, stuck)
 			f.requireInPool(t, false, stuck)
@@ -1914,13 +1919,16 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	}
 	require.NoError(t, set.Freeze(1))
 
-	forgotten := f.stp.forgetMinedCapDrops(set)
+	onto := capTxHash("block")
+	forgotten := f.stp.forgetMinedCapDrops(set, &onto)
 	require.Contains(t, forgotten.drops, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
 	require.Contains(t, f.stp.capDropped, kept)
+	require.Equal(t, &capMoveMined{block: onto, positions: map[uint64]struct{}{forgotten.drops[mined].position: {}}}, f.stp.capMoveMined.Load())
 	require.Equal(t, map[chainhash.Hash]bool{mined: true, other: true, noted: true}, f.stp.capReadmitFrom, "its dropped children are looked at")
 
 	f.stp.restoreForgottenCapDrops(forgotten)
+	require.Nil(t, f.stp.capMoveMined.Load(), "nor its mined positions")
 	require.Contains(t, f.stp.capDropped, mined)
 	require.Equal(t, map[chainhash.Hash]bool{noted: false}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
