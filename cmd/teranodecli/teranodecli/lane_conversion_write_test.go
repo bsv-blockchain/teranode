@@ -566,6 +566,27 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		require.Empty(t, c.segments())
 	})
 
+	t.Run("a dry run with no gaps and a block whose mined step has not run", func(t *testing.T) {
+		c := newLaneConversionHarness(t)
+		store := newFakeConversionStore(c)
+		_, third := c.storeBlock(false, true)
+
+		// The block's rows list its one transaction's position, so the audit finds no gap in it.
+		txid := store.add("held", third, false)
+		store.txs[txid].pos = lane.Pack(3, 1)
+		rows, err := lane.BuildMapRows(3, roaring64.BitmapOf(1))
+		require.NoError(t, err)
+		require.NoError(t, c.chain.InsertLaneMapRows(c.ctx, third, rows))
+
+		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+		require.ErrorContains(t, err, "mined step has not run", out)
+		require.NotContains(t, out, "gap: ", "the store has no gap")
+
+		_, err = c.runWriting(c.chain, store, "m")
+		require.ErrorContains(t, err, "mined step has not run", "the writing run refuses the same")
+		require.Empty(t, c.segments())
+	})
+
 	t.Run("a store whose conversion writes nothing", func(t *testing.T) {
 		c, store := setup(t)
 

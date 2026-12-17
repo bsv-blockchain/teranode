@@ -1005,12 +1005,15 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		}
 	}
 
-	if opts.dryRun && opts.writes && len(gaps) > 0 && incomplete == 0 {
+	if opts.dryRun && opts.writes && incomplete == 0 {
+		// The writing run's checks, with or without gaps, so a dry run never promises what it refuses.
 		if err = refuseUnwritable(ctx, src, chain, tally, out, left); err != nil {
 			return err
 		}
 
-		return dryRunWrites(tally, plan, tip, gaps, out)
+		if len(gaps) > 0 {
+			return dryRunWrites(tally, plan, tip, gaps, out)
+		}
 	}
 
 	if len(gaps) > 0 && !opts.countOnly {
@@ -1096,10 +1099,11 @@ var conversionWritesClose = map[audit.Count]bool{
 	audit.ParentsMissing: true,
 }
 
-// refuseUnwritable refuses, before anything is recorded or written, a store a writing run could not
-// finish: one with blocks whose mined step has not run, a gap no write closes, or a genesis block
-// whose rows the lane 255 position 1 row for a parent with no rows could not be added to. A dry run
-// refuses the same, so it never promises writes the writing run would not make.
+// refuseUnwritable refuses, before the segment is recorded or any position written, a store a
+// writing run could not finish: one with blocks whose mined step has not run, a gap no write closes,
+// or a genesis block whose rows the lane 255 position 1 row for a parent with no rows could not be
+// added to. Repairs (repairRows) run before it and may already be written. A dry run refuses the
+// same, so it never promises writes the writing run would not make.
 func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Chain, tally *audit.Tally, out io.Writer, left string) error {
 	if n := unfinishedBlocks(chain); n > 0 {
 		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was numbered", n)
@@ -1117,8 +1121,8 @@ func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Cha
 	return nil
 }
 
-// refuseGapsNoWriteCloses refuses, before anything is recorded or written, a store holding a gap the
-// conversion's writes do not close: a segment recorded for it could never complete.
+// refuseGapsNoWriteCloses refuses, before the segment is recorded or any position written, a store
+// holding a gap the conversion's writes do not close: a segment recorded for it could never complete.
 func refuseGapsNoWriteCloses(tally *audit.Tally, out io.Writer, left string) error {
 	gaps, err := tally.EmptySegmentGaps()
 	if err != nil {
