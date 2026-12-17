@@ -39,6 +39,7 @@ type fakeConversionStore struct {
 	repairs []audit.Record
 
 	writeCalls, failWrite int
+	maxWriteItems         int
 	failFill, failCoins   bool
 
 	// markGone has the fill write the genesis row, as for a parent with no rows, before failFill.
@@ -110,6 +111,7 @@ func (f *fakeConversionStore) scan() laneAuditScan {
 
 func (f *fakeConversionStore) WritePositions(_ context.Context, items []utxoset.LanePosition) (utxoset.LaneWriteCounts, error) {
 	f.writeCalls++
+	f.maxWriteItems = max(f.maxWriteItems, len(items))
 	if f.writeCalls == f.failWrite {
 		return nil, errors.NewStorageError("killed while writing positions")
 	}
@@ -341,6 +343,29 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 			require.Equal(t, writes, store.writeCalls)
 		})
 	}
+
+	t.Run("bounded positions across blocks", func(t *testing.T) {
+		blocks, batch := conversionWriteBlocks, utxoset.LaneConversionBatch
+		conversionWriteBlocks = 2
+		utxoset.LaneConversionBatch = 2
+		t.Cleanup(func() { conversionWriteBlocks, utxoset.LaneConversionBatch = blocks, batch })
+
+		c := newLaneConversionHarness(t)
+		store := newFakeConversionStore(c)
+		txids := []chainhash.Hash{
+			store.add("a", c.first, false),
+			store.add("b", c.first, false),
+			store.add("c", c.first, false),
+			store.add("d", c.second, false),
+		}
+
+		out, err := c.runWriting(c.chain, store, "m")
+		require.NoError(t, err, out)
+		require.LessOrEqual(t, store.maxWriteItems, 2, "positions are written before a run retains another batch")
+		for _, txid := range txids {
+			require.True(t, lane.Valid(store.txs[txid].pos), "transaction %s has a position", txid)
+		}
+	})
 }
 
 // A record whose position its main-chain block's rows miss is repaired: one "repair:" line per
