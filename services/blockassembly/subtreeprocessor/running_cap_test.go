@@ -1441,22 +1441,29 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 	stuck := capTxHash("stuck")
 	other := createCapRecord(t, f.store.Store, 0x71, capFreshPosition)
 	child := createCapRecord(t, f.store.Store, 0x72, capFreshPosition+1)
+	sibling := createCapRecord(t, f.store.Store, 0x73, capFreshPosition+2)
 	twoParents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{stuck, other}, []uint32{1, 0, 1, 0})
+	oneParent := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{stuck}, []uint32{1, 1})
 
 	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{other, capTxHash("other-parent"), capFreshPosition})
 	require.NoError(t, f.stp.AddNodesDirectly([]*utxo.UnminedTransaction{
 		{Node: &subtreepkg.Node{Hash: child, Fee: 1, SizeInBytes: 1}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 1},
+		{Node: &subtreepkg.Node{Hash: sibling, Fee: 1, SizeInBytes: 1}, TxInpoints: &oneParent, LanePosition: capFreshPosition + 2},
 	}, true))
 
 	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
-	f.requireInPool(t, false, stuck, child)
+	f.requireInPool(t, false, stuck, child, sibling)
 
 	// block 101 mines the parent never dropped and block 102 the dropped one; the index holds both
 	// without their rows
+	failures := promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)
+
 	f.moveForward(t, f.block(t, capTestTip+1, 3, other))
 	minesOther := f.laneIDs
 	f.moveForward(t, f.block(t, capTestTip+2, 2, stuck))
 	f.requireInPool(t, false, child)
+	f.requireInPool(t, true, sibling)
+	require.InDelta(t, 0, promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)-failures, 0, "waiting on the index is not a read failure")
 
 	_, err := f.laneIdx.FillRows(minesOther, capRows(t, capFreshPosition))
 	require.NoError(t, err)

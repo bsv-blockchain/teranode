@@ -1371,7 +1371,7 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 		return
 	}
 
-	ok, err := stp.capReadmittable(ctx, view.tip, order, drops, from)
+	ok, waiting, err := stp.capReadmittable(ctx, view.tip, order, drops, from)
 	if err != nil {
 		prometheusRunningCapReadmitReadFailures.Inc()
 		stp.logger.Warnf("[runningCap] reading whether %d dropped transactions may rejoin the pool failed, the next block retries: %v", len(order), err)
@@ -1384,6 +1384,21 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 
 		return
 	}
+
+	// one waiting on the index keeps the notes of its parents for the next block
+	stp.droppedMu.Lock()
+	for i := range order {
+		if !waiting[i] {
+			continue
+		}
+
+		for _, parent := range drops[i].inpoints.ParentTxHashes {
+			if mined, noted := from[parent]; noted {
+				stp.noteCapReadmitLocked(parent, mined)
+			}
+		}
+	}
+	stp.droppedMu.Unlock()
 
 	refused := make(map[chainhash.Hash]struct{})
 	readmitted := make([]chainhash.Hash, 0, len(order))
@@ -1523,7 +1538,9 @@ var capReadmitReadKeys = 4096
 // outside order is in the pool, mined by a block the processor moved onto (from), or mined on the
 // longest chain in the store. One the store does not hold, or a parent it does not hold, may not. It
 // reads the store in batches of at most capReadmitReadKeys keys; tip is the block the pool sits on.
-func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]bool) ([]bool, error) {
+// waiting marks one that may not yet only because the lane index cannot judge a parent until it
+// holds more rows (judgeParent): it is tried again at the next block.
+func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]bool) (ok, waiting []bool, err error) {
 	inOrder := make(map[chainhash.Hash]struct{}, len(order))
 	for _, hash := range order {
 		inOrder[hash] = struct{}{}
@@ -1564,14 +1581,15 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 
 	for start := 0; start < len(reads); start += capReadmitReadKeys {
 		if err := stp.utxoStore.BatchDecorate(ctx, reads[start:min(start+capReadmitReadKeys, len(reads))], readFields...); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	era := stp.txEra.Load()
 	blockHeights := make(map[uint32]uint32)
 
-	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 0 else
+	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 3 for
+	// a parent the lane index cannot judge until it holds more rows, 0 else
 	state := func(hash chainhash.Hash, parent bool) (int, error) {
 		r := reads[at[hash]]
 		if r.Err != nil {
@@ -1588,8 +1606,8 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 			return 0, nil
 		case judge != nil:
 			verdict := judge.judge(r.Data.LanePosition)
-			if parent {
-				verdict = judge.judgeParent(r.Data.LanePosition)
+			if parent && verdict == capLaneUnmined && judge.judgeParent(r.Data.LanePosition) == capLaneUnjudged {
+				return 3, nil
 			}
 
 			switch verdict {
@@ -1607,12 +1625,12 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 		}
 	}
 
-	ok := make([]bool, len(order))
+	ok, waiting = make([]bool, len(order)), make([]bool, len(order))
 
 	for i, hash := range order {
 		own, err := state(hash, false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		ok[i] = own == 1
@@ -1620,7 +1638,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 		if ok[i] && era != nil {
 			validated, err := stp.capValidatedHeight(ctx, reads[at[hash]].Data, tip, blockHeights)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			ok[i] = validated == 0 || (validated >= era.lo && validated <= era.hi)
@@ -1641,14 +1659,15 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 
 			parentState, err := state(parent, true)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			ok[i] = parentState == 2
+			waiting[i] = parentState == 3
 		}
 	}
 
-	return ok, nil
+	return ok, waiting, nil
 }
 
 // capValidatedHeight dates an unmined record as a reload does (reloadValidatedHeight in block
