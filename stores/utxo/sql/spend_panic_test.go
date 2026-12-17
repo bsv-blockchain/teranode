@@ -5,24 +5,46 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
-// TestSpendPanicRecovery verifies the deferred recover in Spend propagates the
-// panic as an error rather than silently returning (nil, nil). Passing a nil
-// *bt.Tx triggers a nil pointer dereference inside utxo.GetSpends, exercising
-// the deferred recover in the real Spend function.
+// TestSpendPanicRecovery pins that a panic recovered in Spend is returned as an error, and not as a
+// transient local fault, from Spend and from SpendAndCreate around it: a fault callers retry would
+// repeat the panic forever. A nil *bt.Tx panics inside utxo.GetSpends.
 func TestSpendPanicRecovery(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	for _, tc := range []struct {
+		name  string
+		spend func(ctx context.Context, store *Store) ([]*utxo.Spend, error)
+	}{
+		{
+			name: "Spend",
+			spend: func(ctx context.Context, store *Store) ([]*utxo.Spend, error) {
+				return store.Spend(ctx, nil, store.GetBlockHeight()+1)
+			},
+		},
+		{
+			name: "SpendAndCreate",
+			spend: func(ctx context.Context, store *Store) ([]*utxo.Spend, error) {
+				_, spends, err := store.SpendAndCreate(ctx, nil, store.GetBlockHeight()+1)
+				return spends, err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	store, _ := setup(ctx, t)
+			store, _ := setup(ctx, t)
 
-	spends, err := store.Spend(ctx, nil, store.GetBlockHeight()+1)
-	require.Error(t, err, "Spend must surface panic as error, not return (nil, nil)")
-	require.Nil(t, spends)
-	require.Contains(t, err.Error(), "panic")
+			spends, err := tc.spend(ctx, store)
+			require.Error(t, err, "the panic must surface as an error, not (nil, nil)")
+			require.Nil(t, spends)
+			require.Contains(t, err.Error(), "panic")
+			require.False(t, errors.IsTransientLocalError(err), "a recovered panic must not read as a retryable fault: %v", err)
+		})
+	}
 }
 
 // TestHandleSpendPanic exercises the helper directly so the panic-recovery

@@ -21,14 +21,13 @@ func TestFallbackSubtreeDAH_IsCommittedTipPlusReadAheadDepthPlusRetention(t *tes
 	tSettings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 
 	sm := &SyncManager{settings: tSettings}
-	mockCommittedTip(t, sm, 2000, 0)
 
 	retention := tSettings.GetSubtreeValidationBlockHeightRetention()
 	require.NotZero(t, retention, "sanity: a zero retention would make this indistinguishable from a formula that dropped the term")
 
 	want := uint32(2000) + uint32(500) + retention
 
-	require.Equal(t, want, sm.fallbackSubtreeDAH(),
+	require.Equal(t, want, sm.fallbackSubtreeDAH(2000),
 		"fallbackSubtreeDAH must be committed tip + read-ahead depth + retention")
 }
 
@@ -44,30 +43,26 @@ func TestFallbackSubtreeDAH_FloorsTheReadAheadDepthAtOne(t *testing.T) {
 	tSettings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 
 	sm := &SyncManager{settings: tSettings}
-	mockCommittedTip(t, sm, 5, 0)
 
 	retention := tSettings.GetSubtreeValidationBlockHeightRetention()
 	want := uint32(5) + uint32(1) + retention
 
-	require.Equal(t, want, sm.fallbackSubtreeDAH(),
+	require.Equal(t, want, sm.fallbackSubtreeDAH(5),
 		"the read-ahead depth must floor at 1, not 0, when legacy_blockDownloadWindow is misconfigured")
 }
 
-// TestFallbackSubtreeDAH_DefaultsToZeroTipBeforeAnyCommit pins the other end:
-// with no blockchain client at all, committedTip() reports ok=false and its
-// own documented zero value, and fallbackSubtreeDAH must use that 0 rather
-// than a negative or undefined tip.
-func TestFallbackSubtreeDAH_DefaultsToZeroTipBeforeAnyCommit(t *testing.T) {
+// TestFallbackSubtreeDAH_FloorsANegativeTipAtZero pins the defensive floor: a negative
+// tip must count as 0, never wrap to a huge unsigned height.
+func TestFallbackSubtreeDAH_FloorsANegativeTipAtZero(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.Legacy.BlockDownloadWindow = 500
 	tSettings.GlobalBlockHeightRetention = 10
 	tSettings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 
 	sm := &SyncManager{settings: tSettings}
-	// No blockchainClient set: committedTip() must default to height 0.
 
 	retention := tSettings.GetSubtreeValidationBlockHeightRetention()
 	want := uint32(0) + uint32(500) + retention
 
-	require.Equal(t, want, sm.fallbackSubtreeDAH())
+	require.Equal(t, want, sm.fallbackSubtreeDAH(-1))
 }

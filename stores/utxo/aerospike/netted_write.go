@@ -201,6 +201,12 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 		}
 	}
 
+	// At lanes no mined write follows to give a fully spent record its delete height, so the claims
+	// give it here, as a spend does (spend_expressions.go). Below lanes setMined gives it.
+	if retention := s.settings.GetUtxoStoreSpentDeleteRetention(); retention > 0 && s.lanesDAH() {
+		ops = append(ops, s.buildDeleteAtHeightOps(blockHeight, retention, false, true)...)
+	}
+
 	return ops, key, unspent, nil
 }
 

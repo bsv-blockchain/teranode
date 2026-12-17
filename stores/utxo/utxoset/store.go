@@ -223,6 +223,10 @@ type Store struct {
 	// Tests only.
 	markReleaseHook func()
 
+	// lookupStepHook, when set, runs in lookupManyLane after step 1 (the identity and first
+	// containment reads) and after step 2 (the UTXO read), with the step's number. Tests only.
+	lookupStepHook func(step int)
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
