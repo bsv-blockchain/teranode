@@ -1058,6 +1058,41 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 	}
 }
 
+// A settled spender whose spends the copy-forward carried within half the retention stays until they
+// are historical, so a replay just after it would have retired is refused rather than created.
+func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+
+	require.NoError(t, s.SetBlockHeight(1_700))
+	_, err := s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+	require.NoError(t, err)
+
+	var carriedAt int32
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&carriedAt))
+	require.EqualValues(t, 1_700, carriedAt, "the copy-forward restamped the settled transaction's spend")
+
+	age := utxo.HistoricalSpendAge(s.replayRetention())
+
+	retireAt := func(h uint32) {
+		require.NoError(t, s.SetBlockHeight(h))
+		_, err := s.carryBodiesAhead(ctx, h, true)
+		require.NoError(t, err)
+	}
+
+	retireAt(1_700 + age - 1)
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "settled, but its carried spend is not yet historical")
+
+	retireAt(1_700 + age)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "retired once its spend is historical")
+
+	_, _, err = s.SpendAndCreate(ctx, f.settled, 1_700+age, utxo.WithLanePosition(retireSettledPos))
+	require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "the first replay it could meet is refused")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
+	require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
+}
+
 // A below-checkpoint list that holds a retired transaction's parent creates the transaction before any
 // spend is read, so nothing refuses it; the PR states this as a limit. This pins that behaviour, so a
 // change to it is a deliberate one.

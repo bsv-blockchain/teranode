@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/jackc/pgx/v5"
@@ -696,6 +698,8 @@ type laneIdentRow struct {
 // laneRetirement is what one carry's retirement did, for the log.
 type laneRetirement struct {
 	read, retired, carried int64
+	// young is how many settled rows stayed because a spend of theirs is not yet historical.
+	young int64
 }
 
 // retireAndCarry is carryUnminedBodies at lanes: it reads the waiting identity rows created below
@@ -735,9 +739,10 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	err = s.readLaneIdents(ctx, bound, func(batch []laneIdentRow) error {
 		j.Reads("identity_row", len(batch))
 
-		retired, n, err := s.retireBatch(ctx, j, batch, height)
+		retired, young, n, err := s.retireBatch(ctx, j, batch, height)
 		r.read += int64(len(batch))
 		r.retired += retired
+		r.young += young
 		r.carried += n
 
 		return err
@@ -751,8 +756,8 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	}
 
 	if r.read > 0 {
-		s.logger.Infof("[utxoset] lane rule: read %d waiting identity rows created below height %d, retired %d settled at or below height %d, carried the bodies of %d",
-			r.read, bound, r.retired, height, r.carried)
+		s.logger.Infof("[utxoset] lane rule: read %d waiting identity rows created below height %d, retired %d settled at or below height %d, kept %d settled whose spends are younger than half the retention, carried the bodies of %d",
+			r.read, bound, r.retired, height, r.young, r.carried)
 	}
 
 	return r.carried, true, nil
@@ -837,22 +842,32 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // delete its own commit, and carries the bodies of the rest. A delete that fails is logged and its
 // rows are carried as survivors, so the next pass judges them again; only a failed carry fails the
 // batch, as a failed carry fails the pass today.
-func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, carried int64, err error) {
+//
+// A settled row is retired only once every spend of it is historical (youngSpenders): the replay
+// refusal reads the newest height the journal recorded a spend at, and the copy-forward restamps a
+// spend each time it carries it, so a spender carried just before it settles would otherwise be
+// retired with spends a replay finds too young to refuse. young counts the settled rows kept so.
+func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 
-	type leafKeys struct {
-		txids [][]byte
-		pos   []int64
-		rows  []int
-	}
-
-	var byLeaf [8]leafKeys
+	var byLeaf [8]laneLeafKeys
 
 	keep := make([]bool, len(batch))
+
+	retention := s.replayRetention()
+	age := utxo.HistoricalSpendAge(retention)
 
 	for i, r := range batch {
 		if j.Retire(r.pos, r.coinbase, height).Lanes != lanereader.PruneDelete {
 			keep[i] = true
+
+			continue
+		}
+
+		// A transaction created within the age has a spend no older than that, read or not.
+		if retention > 0 && int64(height)-int64(r.createdHeight) < int64(age) {
+			keep[i] = true
+			young++
 
 			continue
 		}
@@ -864,6 +879,32 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 	}
 
 	j.Time(start)
+
+	if retention > 0 && height >= age {
+		held, err := s.youngSpenders(ctx, byLeaf[:], height-age)
+		if err != nil {
+			s.logger.Warnf("[utxoset] lane rule: read the spends of the settled identity rows: %v; they stay and their bodies are carried", err)
+		}
+
+		for leaf := range byLeaf {
+			k := &byLeaf[leaf]
+			n := 0
+
+			for x, txid := range k.txids {
+				if _, ok := held[string(txid)]; ok || err != nil {
+					keep[k.rows[x]] = true
+					young++
+
+					continue
+				}
+
+				k.txids[n], k.pos[n], k.rows[n] = txid, k.pos[x], k.rows[x]
+				n++
+			}
+
+			k.txids, k.pos, k.rows = k.txids[:n], k.pos[:n], k.rows[:n]
+		}
+	}
 
 	for leaf := range byLeaf {
 		k := &byLeaf[leaf]
@@ -898,15 +939,132 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 	}
 
 	if len(txids) == 0 {
-		return retired, 0, nil
+		return retired, young, 0, nil
 	}
 
 	tag, err := s.pool.Exec(ctx, laneCarryQuery, txids, heights)
 	if err != nil {
-		return retired, 0, errors.NewStorageError("[utxoset] carry the bodies of %d waiting transactions", len(txids), err)
+		return retired, young, 0, errors.NewStorageError("[utxoset] carry the bodies of %d waiting transactions", len(txids), err)
 	}
 
-	return retired, tag.RowsAffected(), nil
+	return retired, young, tag.RowsAffected(), nil
+}
+
+// laneInpointsSQL reads the inputs of the named identity rows of leaf $1 (inlined), each a fenced
+// primary-key probe.
+const laneInpointsSQL = `
+SELECT x.txid, x.tx_inpoints
+  FROM unnest($2::bytea[]) AS k(txid)
+ CROSS JOIN LATERAL (
+       SELECT i.txid, i.tx_inpoints
+         FROM tx_ident i
+        WHERE i.leaf = $1::smallint
+          AND i.txid = k.txid
+       OFFSET 0) AS x`
+
+// youngSpendSQL returns each spender with a journal row of one of its inputs recorded above $4,
+// inlined so the planner prunes, at plan time, every journal partition at or below it; each one
+// left is probed on its packed-key index.
+const youngSpendSQL = `
+SELECT DISTINCT k.spender
+  FROM unnest($1::uuid[], $2::bytea[], $3::bytea[]) AS k(ukey, txid, spender)
+ WHERE EXISTS (SELECT 1 FROM spend_journal j
+                WHERE j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid
+                  AND j.spending_txid = k.spender
+                  AND j.spent_height > $4::int
+               OFFSET 0)`
+
+// youngSpendQuery is the statement youngSpenders probes with, youngSpendSQL; a test swaps it to
+// make the probe fail.
+var youngSpendQuery = youngSpendSQL
+
+// youngSpenders returns the txids, of those in byLeaf, with a spend the journal recorded above
+// cut: one read of their inputs per leaf, then one probe of the journal. A transaction with no
+// inputs recorded has no spend to read; its spends were never carried, so they sit near its
+// created_height, which retireBatch has already checked.
+func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut uint32) (map[string]struct{}, error) {
+	var ukeys, parents, spenders [][]byte
+
+	for leaf := range byLeaf {
+		if len(byLeaf[leaf].txids) == 0 {
+			continue
+		}
+
+		rows, err := s.pool.Query(ctx, inline(laneInpointsSQL, lit{1, int64(leaf)}), byLeaf[leaf].txids)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of %d settled identity rows of leaf %d", len(byLeaf[leaf].txids), leaf, err)
+		}
+
+		for rows.Next() {
+			var txid, raw []byte
+			if err := rows.Scan(&txid, &raw); err != nil {
+				rows.Close()
+
+				return nil, errors.NewStorageError("[utxoset] lane rule: scan the inputs of a settled identity row", err)
+			}
+
+			if len(raw) == 0 {
+				continue
+			}
+
+			ip, err := subtree.NewTxInpointsFromBytes(raw)
+			if err != nil {
+				rows.Close()
+
+				return nil, errors.NewStorageError("[utxoset] lane rule: decode the inputs of %x", txid, err)
+			}
+
+			for _, in := range ip.GetTxInpoints() {
+				k := Pack(in.Hash[:], in.Index)
+				parent := in.Hash
+
+				ukeys = append(ukeys, k[:])
+				parents = append(parents, parent[:])
+				spenders = append(spenders, txid)
+			}
+		}
+
+		rows.Close()
+
+		if err := rows.Err(); err != nil {
+			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of settled identity rows of leaf %d", leaf, err)
+		}
+	}
+
+	held := make(map[string]struct{})
+
+	if len(ukeys) == 0 {
+		return held, nil
+	}
+
+	rows, err := s.pool.Query(ctx, inline(youngSpendQuery, lit{4, int64(cut)}), ukeys, parents, spenders)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset] lane rule: probe the journal for young spends", err)
+	}
+
+	defer rows.Close()
+
+	for rows.Next() {
+		var txid []byte
+		if err := rows.Scan(&txid); err != nil {
+			return nil, errors.NewStorageError("[utxoset] lane rule: scan a young spender", err)
+		}
+
+		held[string(txid)] = struct{}{}
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset] lane rule: probe the journal for young spends", err)
+	}
+
+	return held, nil
+}
+
+// laneLeafKeys are one leaf's identity rows a batch retires: txid, lane position and place in the batch.
+type laneLeafKeys struct {
+	txids [][]byte
+	pos   []int64
+	rows  []int
 }
 
 // laneRetireLockTimeout bounds how long a retirement delete waits for an identity row another
