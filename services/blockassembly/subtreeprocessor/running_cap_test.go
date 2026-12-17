@@ -1555,6 +1555,7 @@ func TestRunningCapAtLanesAFailedCatchUpKeepsItsBlocksDropsLocked(t *testing.T) 
 	require.Error(t, f.stp.reorgBlocks(t.Context(), []*model.Block{}, []*model.Block{mines, empty, fails}))
 	require.Equal(t, before.Hash(), f.stp.GetCurrentBlockHeader().Hash(), "the catch-up rolled back")
 	require.Contains(t, f.stp.capDropped, stuck, "its block's mined drop is put back")
+	require.NotContains(t, f.stp.capReadmitFrom, stuck, "with the note its block set taken back")
 	require.NotContains(t, f.stp.capUnlockPending, stuck, "without the unlock its block queued")
 	require.Equal(t, moves, f.stp.capMoveMined.Load(), "and its recorded moves")
 
