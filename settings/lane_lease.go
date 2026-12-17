@@ -21,7 +21,7 @@ const (
 	LaneMigrationRows LaneMigration = "rows"
 	// LaneMigrationLanes stops the mined write: block validation's mined step writes the block's
 	// lane rows and proof file and sets mined_set, and its parent and duplicate checks answer from
-	// the rows. Supported on the Aerospike store only.
+	// the rows. Supported on the Aerospike and utxoset stores only.
 	LaneMigrationLanes LaneMigration = "lanes"
 )
 

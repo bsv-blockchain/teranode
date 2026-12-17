@@ -252,7 +252,7 @@ The store needs a **new database**. A schema check at startup refuses a database
 
 **At `utxostore_laneMigration=lanes`.** Each new transaction carries a lane position, the 8-byte place it took in one of the node's lanes, and at `lanes` block validation records a block's transactions as lane rows in the blockchain store instead of writing the block onto each record. utxoset runs there, with three changes:
 
-- **No new containment above the checkpoint.** `SetMinedMulti` refuses and `MarkTransactionsOnLongestChain` writes nothing, so mining at `lanes` writes no `tx_mined` row.
+- **No new containment above the checkpoint.** `SetMinedMulti` refuses, so mining at `lanes` writes no `tx_mined` row. `MarkTransactionsOnLongestChain` leaves the unmined marker as it is.
 - **Identity rows leave through the pruner.** Before a `tx_body` partition drops, the carry's read judges each waiting identity row created below the drop bound by its own lane position. It deletes the row when the lane index judges that position settled at the pruner height, for example when a main-chain block at or below the pruner height took it at least 100 blocks below the index's tip. A locked row stays. Every other row stays and its body is carried, and the journal's copy-forward carries the spends of the rows that stay. With no ready lane index the pruner keeps every row and logs a warning.
 - **A retired transaction answers with no block while a UTXO or an undo copy of it remains.** `Get` answers it from those, and `Unspend` restores its coin at "no block yet". Once its last UTXO is spent and the undo copies of those spends have dropped, the store no longer holds it.
 

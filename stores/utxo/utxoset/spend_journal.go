@@ -592,13 +592,18 @@ func (s *Store) loadOldestUndoLeaf(ctx context.Context) error {
 	return nil
 }
 
-// unminedInpointsSQL reads every transaction still waiting to be mined, with its inputs. The
-// marker's partial index covers exactly these rows, so this reads the waiting population and
-// nothing else: a few thousand at the tip, none during a sync from genesis.
+// unminedInpointsSQL reads, with its inputs, every transaction still waiting to be mined that was
+// first written below $1, the lowest height the journal keeps. A waiting transaction first written
+// at or above $1 journaled its spends there too, on the assumption recentlyMinedInpointsSQL states,
+// so none of them is in a partition about to drop. The marker's partial index covers the waiting
+// rows. At utxostore_laneMigration lanes a transaction mined above the checkpoint keeps the marker
+// until its identity row goes, so the height bound keeps this read off the recent blocks'
+// transactions.
 const unminedInpointsSQL = `
 SELECT txid, tx_inpoints
   FROM tx_ident
- WHERE off_chain_since IS NOT NULL`
+ WHERE off_chain_since IS NOT NULL
+   AND created_height < $1::int`
 
 // recentlyMinedInpointsSQL reads, with its inputs, every transaction contained in a block at or
 // above $1 that was first written below $2, the lowest height the journal keeps.
@@ -777,7 +782,8 @@ func (s *Store) collectSpenders(ctx context.Context, c *copyForwardSet, what, st
 var copyForwardCollected func()
 
 // collectCopyForward reads the spends the copy-forward carries: those of every waiting
-// transaction, and of every transaction mined at or above keepFrom.
+// transaction first written below keepFrom, and of every transaction mined at or above keepFrom
+// that was first written below it.
 func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyForwardSet, error) {
 	if copyForwardCollected != nil {
 		copyForwardCollected()
@@ -785,7 +791,7 @@ func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyF
 
 	c := &copyForwardSet{seen: make(map[string]struct{})}
 
-	if err := s.collectSpenders(ctx, c, "unmined", unminedInpointsSQL); err != nil {
+	if err := s.collectSpenders(ctx, c, "unmined", unminedInpointsSQL, int32(keepFrom)); err != nil { //nolint:gosec // a height fits int32
 		return nil, err
 	}
 
