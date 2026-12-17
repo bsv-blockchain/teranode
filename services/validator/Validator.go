@@ -4081,12 +4081,11 @@ func (v *Validator) handoffFloor() time.Duration {
 // treated as inconclusive, which converts most transient store errors into a
 // definitive answer.
 //
-// Aborting leaves the record and its inputs as this unwind found them whenever the
-// record is still readable — under the master-first cascade that means the master
-// delete itself failed and nothing else was touched. In the
-// stepwise form the read-back is what establishes which case this is, which is why it
-// runs even when the delete reported an error, at the cost of one GetMeta on a path
-// that only runs when the node is already shedding.
+// Whenever a record is readable, the unwind stops before reversing the inputs. A
+// readable record does not show that the delete failed: a concurrent submission can have
+// recreated it after the delete. In the stepwise form the read-back is what makes the
+// stop, which is why it runs even when the delete reported an error, at the cost of one
+// GetMeta on a path that only runs when the node is already shedding.
 //
 // # Preconditions, each naming the code that enforces it
 //
