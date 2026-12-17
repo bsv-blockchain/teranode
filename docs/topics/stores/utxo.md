@@ -363,6 +363,14 @@ Aerospike:
 [SPEND][<spender>] refusing vout <vout> of <parent> as a replay of a pruned transaction: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
 ```
 
+The utxoset store applies the same age rule, against the newest height its spend journal recorded the spend at, and refuses only when the store holds no identity row, containment row or output of the spender. It logs one Warn line per refused input:
+
+```text
+[utxoset][Spend] refusing <parent>:<vout> as a replay of pruned transaction <spender>: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
+```
+
+On utxoset the recorded height can be later than the original spend: the pruner's journal copy-forward moves the spends of a waiting or recently mined spender into a newer partition and records them at the height it moved them. At the lanes stage the pruner retires a settled spender only once every spend of it is at least half the retention old, so a replay after a retirement meets the rule.
+
 `<parent>` and `<vout>` name the output. `<spender>` is the transaction being refused. The recorded height is the block height stored with the spend the output already names, whether that is the original confirmed spend or one an earlier attempt left behind. The incoming height is the block being validated now.
 
 **Tell the two cases apart before freeing anything.** Freeing the output of a genuine replay lets the node accept a block that mines a pruned transaction again. Check the block at the incoming height against the network: another node or a block explorer.

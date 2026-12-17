@@ -105,9 +105,9 @@ func TestSpendGivesAConflictingAndALockedInputEachAnErrorOfItsOwn(t *testing.T) 
 	require.False(t, errors.Is(spends[0].Err, errors.ErrTxLocked), "a later conflicting spend reads as locked: %v", spends[0].Err)
 }
 
-// TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused: a spend replayed by a transaction whose
-// record the store no longer holds is refused on every create route, so the transaction cannot be
-// created a second time. A spend-only replay still passes, since it creates nothing.
+// TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused: a spend replayed at least half the
+// retention later by a transaction the store holds nothing of is refused on every create route; a
+// younger one is an earlier attempt and is created, as on the Aerospike and Sql stores.
 func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -115,17 +115,22 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 
 	routes := []struct {
 		name  string
-		offer func(t *testing.T, c *bt.Tx) error
+		offer func(t *testing.T, c *bt.Tx, height uint32) error
 	}{
-		{"single", func(t *testing.T, c *bt.Tx) error {
-			_, _, err := s.spendAndCreateOne(ctx, c, 102, &utxo.CreateOptions{})
+		{"single", func(t *testing.T, c *bt.Tx, height uint32) error {
+			_, _, err := s.spendAndCreateOne(ctx, c, height, &utxo.CreateOptions{})
 			return err
 		}},
-		{"batch", func(t *testing.T, c *bt.Tx) error {
-			return flush(t, s, batchItem(c, 102))[0].err
+		{"batch", func(t *testing.T, c *bt.Tx, height uint32) error {
+			return flush(t, s, batchItem(c, height))[0].err
 		}},
-		{"list", func(t *testing.T, c *bt.Tx) error {
-			res, err := s.SpendAndCreateMulti(ctx, []*bt.Tx{c}, 102, utxo.WithIgnoreLocked(true))
+		{"block", func(t *testing.T, c *bt.Tx, height uint32) error {
+			_, _, err := s.SpendAndCreate(ctx, c, height, utxo.WithIgnoreLocked(true),
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height}))
+			return err
+		}},
+		{"list", func(t *testing.T, c *bt.Tx, height uint32) error {
+			res, err := s.SpendAndCreateMulti(ctx, []*bt.Tx{c}, height, utxo.WithIgnoreLocked(true))
 			if err != nil {
 				return err
 			}
@@ -136,6 +141,9 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 		}},
 	}
 
+	require.NotZero(t, s.replayRetention())
+	old := 101 + utxo.HistoricalSpendAge(s.replayRetention())
+
 	for _, rt := range routes {
 		t.Run(rt.name, func(t *testing.T) {
 			p := parents(t, s, ctx, 1, 100)[0]
@@ -144,14 +152,26 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 			_, err := spendOnly(ctx, s, c, 101)
 			require.NoError(t, err)
 
-			_, err = spendOnly(ctx, s, c, 101)
+			_, err = spendOnly(ctx, s, c, old)
 			require.NoError(t, err, "a spend-only replay creates nothing, so it passes")
 
-			err = rt.offer(t, c)
+			err = rt.offer(t, c, old)
 			require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
 
 			require.Zero(t, identityCount(t, s, ctx, c), "no identity row")
 			require.Zero(t, utxoCount(t, s, ctx, c), "no outputs")
+			require.Zero(t, utxoCount(t, s, ctx, p), "the parent's output stays spent")
+		})
+
+		t.Run(rt.name+" younger", func(t *testing.T) {
+			p := parents(t, s, ctx, 1, 100)[0]
+			c := spendOutput(t, p, 0, 2)
+
+			_, err := spendOnly(ctx, s, c, 101)
+			require.NoError(t, err)
+
+			require.NoError(t, rt.offer(t, c, old-1), "an earlier attempt that spent and never created")
+			require.Positive(t, utxoCount(t, s, ctx, c), "created")
 			require.Zero(t, utxoCount(t, s, ctx, p), "the parent's output stays spent")
 		})
 	}

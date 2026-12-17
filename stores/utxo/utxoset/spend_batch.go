@@ -3,6 +3,7 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sort"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -65,9 +66,11 @@ type spendPlan struct {
 	// (planRecordedSpends) rather than from transactions. Its items carry no input, so the
 	// claim is the record's UTXO hash, checked by recordedClaimMismatch.
 	recorded bool
-	// replayed[i] lists the inputs of item i that namePlanSpenders accepted as a replay of the
-	// item's own earlier spend. refuseRecreatedReplays reads it.
-	replayed map[int][]int
+	// replayed[i] lists the rows (global indexes) of item i that namePlanSpenders accepted as a
+	// replay of the item's own earlier spend, and replayedAt[k] is the newest height the journal
+	// recorded that spend at. refuseRecreatedReplays reads both.
+	replayed   map[int][]int32
+	replayedAt map[int32]int32
 }
 
 // spendGuardMask is the set of UTXO flags that refuse a spend for one caller's options.
@@ -723,6 +726,7 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 		var (
 			k            int32
 			spender      []byte
+			spentHeight  int32
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
@@ -731,9 +735,9 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 
 		var err error
 		if s.laneCoinColumn {
-			err = rows.Scan(&k, &spender, &satoshis, &script, &hashOverride, &lanePosition)
+			err = rows.Scan(&k, &spender, &spentHeight, &satoshis, &script, &hashOverride, &lanePosition)
 		} else {
-			err = rows.Scan(&k, &spender, &satoshis, &script, &hashOverride)
+			err = rows.Scan(&k, &spender, &spentHeight, &satoshis, &script, &hashOverride)
 		}
 
 		if err != nil {
@@ -755,6 +759,12 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 		}
 
 		if _, settled := replayed[k]; settled {
+			// A spend restored and taken again by the same spender has a row for each time; the
+			// newest is the one the age rule reads.
+			if at, ok := p.replayedAt[k]; ok && spentHeight > at && bytes.Equal(spender, p.spenders[k]) {
+				p.replayedAt[k] = spentHeight
+			}
+
 			continue
 		}
 
@@ -789,10 +799,12 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 
 			if sp.Err == nil {
 				if p.replayed == nil {
-					p.replayed = make(map[int][]int)
+					p.replayed = make(map[int][]int32)
+					p.replayedAt = make(map[int32]int32)
 				}
 
-				p.replayed[p.owner[k]] = append(p.replayed[p.owner[k]], p.ownerVin[k])
+				p.replayed[p.owner[k]] = append(p.replayed[p.owner[k]], k)
+				p.replayedAt[k] = spentHeight
 			}
 
 			continue
@@ -854,9 +866,16 @@ SELECT t.k
 // again would give back outputs that are already spent. Each replayed input of such an item gets
 // ErrUtxoSpendingTxPruned, so the caller rejects the item and keeps nothing of it.
 //
+// A replay is refused only when it is historical: the newest height the journal recorded the spend
+// at is at least half the retention below the incoming height (utxo.IsHistoricalSpend), the age rule
+// the Aerospike and Sql stores apply. A younger replay is an earlier attempt that spent and never
+// created, and the create goes ahead. The recorded height can be a carry height (copyForwardSQL),
+// which only reads younger; the pruner retires a spender only once every row naming it is
+// historical (retireBatch), so a replay after a retirement is refused.
+//
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
-// Only an item with a replayed input and no failed input is probed, so a first spend, which is the
-// usual case, costs nothing here. It runs inside the caller's database transaction, after the spend
+// Only an item with a historical replayed input and no failed input is probed, so a first spend,
+// which is the usual case, costs nothing here. It runs inside the caller's database transaction, after the spend
 // and before the create's claim, with the item's advisory lock already held.
 func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPlan, ids []*chainhash.Hash) error {
 	if len(p.replayed) == 0 {
@@ -878,10 +897,19 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		}
 	}
 
+	retention := s.replayRetention()
+	historical := func(k int32) bool {
+		return utxo.IsHistoricalSpend(uint32(p.replayedAt[k]), true, uint32(p.heights[k]), retention) //nolint:gosec // heights are never negative
+	}
+
 	items := make([]int, 0, len(p.replayed))
 
-	for i, vins := range p.replayed {
-		if len(vins) == 0 || i >= len(ids) || ids[i] == nil || takenHere[*ids[i]] {
+	for i, rows := range p.replayed {
+		if len(rows) == 0 || i >= len(ids) || ids[i] == nil || takenHere[*ids[i]] {
+			continue
+		}
+
+		if !slices.ContainsFunc(rows, historical) {
 			continue
 		}
 
@@ -936,14 +964,32 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 	}
 
 	for _, i := range gone {
-		for _, vin := range p.replayed[i] {
-			sp := p.perItem[i][vin]
+		for _, k := range p.replayed[i] {
+			if !historical(k) {
+				continue
+			}
+
+			sp := p.perItem[i][p.ownerVin[k]]
+			s.logger.Warnf("[utxoset][Spend] refusing %s:%d as a replay of pruned transaction %s: spend recorded at %d, incoming at %d, spender has no record",
+				sp.TxID, sp.Vout, ids[i], p.replayedAt[k], p.heights[k])
+
 			sp.Err = errors.NewUtxoSpendingTxPrunedError("[utxoset] utxo %s:%d was spent by %s, whose record the store no longer holds",
 				sp.TxID, sp.Vout, ids[i])
 		}
 	}
 
 	return nil
+}
+
+// replayRetention is the retention the replay refusal's age rule and the pruner's wait before it
+// retires a spender both read: the UTXO store retention. 0 turns the age rule, and so the refusal,
+// off, as on the Aerospike and Sql stores.
+func (s *Store) replayRetention() uint32 {
+	if s.settings == nil {
+		return 0
+	}
+
+	return s.settings.GetUtxoStoreBlockHeightRetention()
 }
 
 // parentKnownSQL asks, for a set of outpoints, whether the store holds the parent transaction
