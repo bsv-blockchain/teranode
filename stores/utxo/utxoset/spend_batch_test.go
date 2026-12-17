@@ -118,7 +118,7 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 		offer func(t *testing.T, c *bt.Tx) error
 	}{
 		{"single", func(t *testing.T, c *bt.Tx) error {
-			_, _, err := s.SpendAndCreate(ctx, c, 102)
+			_, _, err := s.spendAndCreateOne(ctx, c, 102, &utxo.CreateOptions{})
 			return err
 		}},
 		{"batch", func(t *testing.T, c *bt.Tx) error {
