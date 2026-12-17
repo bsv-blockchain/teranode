@@ -55,24 +55,33 @@ func ClearParentRefs(ctx context.Context, s Store, txHash *chainhash.Hash) error
 		return errors.NewStorageError("[ClearParentRefs][%s] failed to get tx", txHash.String(), err)
 	}
 
-	if txMeta.Tx == nil {
-		return errors.NewProcessingError("[ClearParentRefs][%s] store returned no tx, cannot unspend inputs", txHash.String())
+	_, err = ClearParentRefsOf(ctx, s, txHash, txMeta.Tx, txMeta.Conflicting)
+
+	return err
+}
+
+// ClearParentRefsOf is ClearParentRefs for a transaction its caller has already read: tx as the
+// store returned it, and whether the record is marked conflicting. It returns how many
+// conflictingChildren entries it asked the store to remove.
+func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx *bt.Tx, conflicting bool) (int, error) {
+	if tx == nil {
+		return 0, errors.NewProcessingError("[ClearParentRefs][%s] store returned no tx, cannot unspend inputs", txHash.String())
 	}
 
-	if err = RequireRecordedInputs(txMeta.Tx, txHash); err != nil {
-		return err
+	if err := RequireRecordedInputs(tx, txHash); err != nil {
+		return 0, err
 	}
 
-	if err = s.PreviousOutputsDecorate(ctx, txMeta.Tx); err != nil {
-		return errors.NewStorageError("[ClearParentRefs][%s] failed to decorate previous outputs", txHash.String(), err)
+	if err := s.PreviousOutputsDecorate(ctx, tx); err != nil {
+		return 0, errors.NewStorageError("[ClearParentRefs][%s] failed to decorate previous outputs", txHash.String(), err)
 	}
 
-	spends := make([]*Spend, 0, len(txMeta.Tx.Inputs))
+	spends := make([]*Spend, 0, len(tx.Inputs))
 
-	for i, input := range txMeta.Tx.Inputs {
+	for i, input := range tx.Inputs {
 		utxoHash, hashErr := util.UTXOHashFromInput(input)
 		if hashErr != nil {
-			return errors.NewProcessingError("[ClearParentRefs][%s] failed to hash input %d", txHash.String(), i, hashErr)
+			return 0, errors.NewProcessingError("[ClearParentRefs][%s] failed to hash input %d", txHash.String(), i, hashErr)
 		}
 
 		spends = append(spends, &Spend{
@@ -83,18 +92,18 @@ func ClearParentRefs(ctx context.Context, s Store, txHash *chainhash.Hash) error
 		})
 	}
 
-	if err = UnspendTolerantOfMissingParents(ctx, s, spends); err != nil {
-		return errors.NewStorageError("[ClearParentRefs][%s] failed to unspend parents", txHash.String(), err)
+	if err := UnspendTolerantOfMissingParents(ctx, s, spends); err != nil {
+		return 0, errors.NewStorageError("[ClearParentRefs][%s] failed to unspend parents", txHash.String(), err)
 	}
 
-	if !txMeta.Conflicting {
-		return nil
+	if !conflicting {
+		return 0, nil
 	}
 
-	removals := make([]ConflictingChildRemoval, 0, len(txMeta.Tx.Inputs))
-	seen := make(map[chainhash.Hash]struct{}, len(txMeta.Tx.Inputs))
+	removals := make([]ConflictingChildRemoval, 0, len(tx.Inputs))
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
 
-	for _, input := range txMeta.Tx.Inputs {
+	for _, input := range tx.Inputs {
 		parentHash := input.PreviousTxIDChainHash()
 		if parentHash == nil {
 			continue
@@ -109,14 +118,14 @@ func ClearParentRefs(ctx context.Context, s Store, txHash *chainhash.Hash) error
 	}
 
 	if len(removals) == 0 {
-		return nil
+		return 0, nil
 	}
 
-	if err = s.RemoveFromConflictingChildren(ctx, removals); err != nil {
-		return errors.NewStorageError("[ClearParentRefs][%s] failed to remove conflicting child refs", txHash.String(), err)
+	if err := s.RemoveFromConflictingChildren(ctx, removals); err != nil {
+		return 0, errors.NewStorageError("[ClearParentRefs][%s] failed to remove conflicting child refs", txHash.String(), err)
 	}
 
-	return nil
+	return len(removals), nil
 }
 
 // UnspendTolerantOfMissingParents unspends the outputs, skipping any whose parent is gone and any whose
