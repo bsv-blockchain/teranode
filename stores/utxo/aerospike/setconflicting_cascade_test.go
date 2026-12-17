@@ -219,7 +219,7 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			name:    "a parent update the server rejects fails SetConflicting",
 			target:  parentOf,
 			code:    types.UDF_BAD_RESPONSE,
-			wantErr: "could not update the conflicting children",
+			wantErr: "could not update the conflicting children of parent ",
 		},
 		{
 			name:       "a parent too big to take the child is reported and the transaction is marked",
@@ -308,6 +308,10 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
+
+				if tc.target(grandparent, fx.tx).IsEqual(grandparent.TxIDChainHash()) {
+					require.ErrorContains(t, err, grandparent.TxIDChainHash().String(), "the parent is named by its txid")
+				}
 				require.ErrorIs(t, err, errors.ErrStorageError, "a rejected record is a local storage failure")
 			}
 

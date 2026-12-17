@@ -262,6 +262,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 	var (
 		batchWritePolicy = aerospike.NewBatchWritePolicy()
 		batchRecords     = make([]aerospike.BatchRecordIfc, 0, len(updateParentTxHashes))
+		parentHashes     = make([]chainhash.Hash, 0, len(updateParentTxHashes))
 		listPolicy       = aerospike.NewListPolicy(aerospike.ListOrderUnordered, aerospike.ListWriteFlagsAddUnique|aerospike.ListWriteFlagsNoFail)
 	)
 
@@ -279,6 +280,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 		op := aerospike.ListAppendWithPolicyOp(listPolicy, fields.ConflictingChildren.String(), tx.TxIDChainHash().CloneBytes())
 
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
+		parentHashes = append(parentHashes, parentTxHash)
 	}
 
 	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
@@ -288,7 +290,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 	// The client reports a record the server rejected on the record, not in the batch error.
 	// A parent that is gone (UPDATE_ONLY) has no list to update. A parent that will refuse the
 	// append on every retry is reported and left without the edge, so it cannot block the mark.
-	for _, record := range batchRecords {
+	for i, record := range batchRecords {
 		recErr := record.BatchRec().Err
 		if recErr == nil || isKeyNotFound(recErr) {
 			continue
@@ -296,12 +298,12 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 
 		if isPermanentListRefusal(recErr) {
 			prometheusTxMetaAerospikeConflictingChildrenRefused.Inc()
-			s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children, so the child is marked without that edge: %v", record.BatchRec().Key.Value(), tx.TxIDChainHash().String(), recErr)
+			s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children, so the child is marked without that edge: %v", parentHashes[i].String(), tx.TxIDChainHash().String(), recErr)
 
 			continue
 		}
 
-		return errors.NewStorageError("could not update the conflicting children of parent %s", record.BatchRec().Key.Value(), recErr)
+		return errors.NewStorageError("could not update the conflicting children of parent %s", parentHashes[i].String(), recErr)
 	}
 
 	return nil
