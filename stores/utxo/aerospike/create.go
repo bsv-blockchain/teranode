@@ -266,8 +266,9 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 		txMeta.Attempt = attempt
 	}
 
-	// when creating conflicting transactions, we must set the conflictingChildren in all the parents
-	// we should do this before we store the transaction, so we are sure the parents have been updated properly
+	// when creating conflicting transactions, we set the conflictingChildren in all the parents before
+	// storing the transaction. A parent that can never take the entry (too big, or a bin of the wrong
+	// type) is reported and counted, and the transaction is created without that edge.
 	if txMeta.Conflicting {
 		recordErr, batchErr := s.updateParentConflictingChildren(tx)
 		if err = errors.JoinCapped(10, batchErr, recordErr); err != nil {

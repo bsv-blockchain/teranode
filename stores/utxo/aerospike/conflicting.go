@@ -316,7 +316,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr 
 
 		if isPermanentListRefusal(recErr) {
 			prometheusTxMetaAerospikeConflictingChildrenRefused.Inc()
-			s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children, so the child is marked without that edge: %v", parentHashes[i].String(), tx.TxIDChainHash().String(), recErr)
+			s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children; the mark goes on without that edge: %v", parentHashes[i].String(), tx.TxIDChainHash().String(), recErr)
 
 			continue
 		}
