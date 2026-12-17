@@ -374,8 +374,10 @@ type IndexSnapshot struct {
 	// forkHeights are the heights of off-main blocks the index cannot judge: forgotten ones, whose
 	// rows are gone, and loaded ones with no rows.
 	forkHeights map[uint32]struct{}
-	// mainNoRows counts the loaded main-chain blocks with no rows.
-	mainNoRows int
+	// mainNoRows counts the loaded main-chain blocks with no rows, and mainNoRowsLow is the lowest
+	// height of one.
+	mainNoRows    int
+	mainNoRowsLow uint32
 	// fromGenesis is the index's: a lane with no floor and no row has no row on the chain.
 	fromGenesis bool
 	// over reads spilled rows back; nil for an index without a budget, which spills nothing.
@@ -517,6 +519,33 @@ func (v *ChainView) IDSet() bool { return v.ids != nil }
 
 // Snapshot is the view's snapshot.
 func (v *ChainView) Snapshot() *IndexSnapshot { return v.snap }
+
+// HasBlocksWithoutRows reports whether a loaded block of the view has no rows, so a position no
+// row takes may be in it: BlocksWithoutRows() > 0 without its walk of every block the index holds.
+// Main-chain blocks above the view's join with the main chain are not on it.
+func (v *ChainView) HasBlocksWithoutRows() bool {
+	if v.ids != nil {
+		for id, on := range v.ids {
+			if b, ok := v.snap.blocks[id]; on && ok && !b.hasRows {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	if v.snap.mainNoRows > 0 && v.snap.mainNoRowsLow <= v.joinHeight {
+		return true
+	}
+
+	for id := range v.fork {
+		if b, ok := v.snap.blocks[id]; ok && !b.hasRows {
+			return true
+		}
+	}
+
+	return false
+}
 
 // FloorValid reports whether the floors hold on the chain.
 func (v *ChainView) FloorValid() bool { return v.floorValid }
@@ -922,6 +951,34 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged 
 
 		return onMain
 	})
+}
+
+// Takers returns every loaded block, on the main chain or off it, whose row takes the packed lane
+// position pos. It names no settled block below a floor, which keeps no row. judged is false when a
+// spilled row that might have taken pos was not in the overflow's cache.
+func (s *IndexSnapshot) Takers(pos uint64) (ids []uint32, judged bool) {
+	if !Valid(pos) {
+		return nil, true
+	}
+
+	laneNum, p := Unpack(pos)
+
+	ls := s.lanes[laneNum]
+	if ls == nil {
+		return nil, true
+	}
+
+	unread, question := false, s.over.question()
+
+	ls.covering(p, func(r *indexRow) bool {
+		if _, loaded := s.blocks[r.blockID]; loaded && s.rowTakes(r, p, question, &unread) {
+			ids = append(ids, r.blockID)
+		}
+
+		return true
+	})
+
+	return ids, !unread
 }
 
 // takerWhere is a loaded block that took pos and that skip does not pass over, its height, whether
@@ -1849,6 +1906,10 @@ func (x *Index) publish() {
 		case !onMain && !b.hasRows:
 			s.forkHeights[b.Height] = struct{}{}
 		case onMain && !b.hasRows:
+			if s.mainNoRows == 0 || b.Height < s.mainNoRowsLow {
+				s.mainNoRowsLow = b.Height
+			}
+
 			s.mainNoRows++
 		}
 	}

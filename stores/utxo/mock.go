@@ -82,6 +82,11 @@ func (m *MockUtxostore) QueryStaleCreatingTxs(ctx context.Context, unminedSinceB
 	return nil, nil
 }
 
+// QueryCreatingTxsInRange mocks the creating query over a height range.
+func (m *MockUtxostore) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]CreatingTx, error) {
+	return nil, nil
+}
+
 // Create mocks the creation of transaction metadata in the UTXO store.
 // Returns the configured mock response for transaction creation operations.
 func (m *MockUtxostore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...CreateOption) (*meta.Data, error) {
@@ -421,6 +426,16 @@ func (m *MockUtxostore) SetConflicting(ctx context.Context, txHashes []chainhash
 func (m *MockUtxostore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error {
 	args := m.Called(ctx, txHashes, value)
 	return args.Error(0)
+}
+
+// LockUnmined mocks locking the transactions not mined on the longest chain.
+func (m *MockUtxostore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	args := m.Called(ctx, txHashes)
+
+	locked, _ := args.Get(0).([]chainhash.Hash)
+	forkMined, _ := args.Get(1).([]chainhash.Hash)
+
+	return locked, forkMined, args.Error(2)
 }
 
 // BeginConflictIntent records the intent in memory: the conflict-resolution WAL is

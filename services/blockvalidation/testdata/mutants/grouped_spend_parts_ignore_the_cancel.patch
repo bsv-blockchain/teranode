@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2478 at quick_validate.go:spendGroupedFirst: no check of the
+block's context before each grouped SpendMulti call, so every later part still starts after a cancel.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: grouped spend calls from the cancel on sent
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/quick_validate.go b/services/blockvalidation/quick_validate.go
+index 75756ac140..8e0de92de6 100644
+--- a/services/blockvalidation/quick_validate.go
++++ b/services/blockvalidation/quick_validate.go
+@@ -3211,8 +3211,4 @@ func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bo
+ 		}
+
+-		if ctx.Err() != nil {
+-			return append(failed, grouped[start:]...)
+-		}
+-
+ 		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+ 		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)

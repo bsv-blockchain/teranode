@@ -456,6 +456,8 @@ func requireOutputNotUnspent(t *testing.T, ctx context.Context, store utxostore.
 // TestWriteGate_QuickAndFullValidationOfOneBlock: quick validation waits for a full validation of the
 // same block, so a record the pruner removed is not written back with no block id.
 func TestWriteGate_QuickAndFullValidationOfOneBlock(t *testing.T) {
+	t.Parallel()
+
 	for _, entry := range quickEntryPoints {
 		t.Run(entry.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -548,6 +550,8 @@ func TestWriteGate_QuickAndFullValidationOfOneBlock(t *testing.T) {
 // TestWriteGate_QuickValidationSkipsStoredBlock: a quick validation of a block that is already
 // stored writes nothing, so a record the pruner removed does not come back.
 func TestWriteGate_QuickValidationSkipsStoredBlock(t *testing.T) {
+	t.Parallel()
+
 	for _, entry := range quickEntryPoints {
 		t.Run(entry.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -592,6 +596,8 @@ func (chain *headerFailingChain) GetBlockHeaders(ctx context.Context, hash *chai
 // TestWriteGate_ReleasedBeforeRevalidationIsQueued: after a "failed to get block headers" the
 // block's gate is free while the revalidation queue is full and the enqueue blocks.
 func TestWriteGate_ReleasedBeforeRevalidationIsQueued(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name           string
 		failOnCall     int32
@@ -762,6 +768,8 @@ func (pass *storingFullPass) CheckBlockSubtrees(ctx context.Context, _ *model.Bl
 // TestWriteGate_QuickValidationSkipsBlockStoredWhileItWaited: a full validation holds the gate and
 // stores the block while quick validation waits, so quick validation writes nothing afterwards.
 func TestWriteGate_QuickValidationSkipsBlockStoredWhileItWaited(t *testing.T) {
+	t.Parallel()
+
 	for _, entry := range quickEntryPoints {
 		t.Run(entry.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -816,6 +824,8 @@ func TestWriteGate_QuickValidationSkipsBlockStoredWhileItWaited(t *testing.T) {
 // holds the block's gate, writes nothing once the holder has stored the block, and stops waiting
 // when its context ends.
 func TestWriteGate_FullValidationWaitsForQuickHolder(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name   string
 		cancel bool

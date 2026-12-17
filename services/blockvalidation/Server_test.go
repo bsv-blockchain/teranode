@@ -2173,6 +2173,8 @@ func TestHealth_IncludesCatchupStatus(t *testing.T) {
 
 // TestCatchup_SuccessRateCalculation tests the success rate calculation logic
 func TestCatchup_SuccessRateCalculation(t *testing.T) {
+	t.Parallel()
+
 	testCases := []struct {
 		name         string
 		attempts     int64
@@ -2478,6 +2480,8 @@ func (c deadBrokerConsumer) BrokersURL() []string { return []string{c.broker} }
 // BV-OBSERVABILITY-001/002: readiness reports each wired dependency, and fails when any one of
 // them fails. Liveness checks none of them. Each row breaks one dependency of a healthy server.
 func TestReadinessFailsWhenAnyWiredDependencyFails(t *testing.T) {
+	t.Parallel()
+
 	healthDown := errors.NewServiceError("health down")
 
 	rows := []struct {

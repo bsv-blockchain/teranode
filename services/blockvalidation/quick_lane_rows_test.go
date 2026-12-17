@@ -124,6 +124,15 @@ func openQuickLaneUtxosetWith(t *testing.T, tSettings *settings.Settings, prepar
 	storeURL, err := url.Parse(dsn)
 	require.NoError(t, err)
 
+	// The store sits at height 100 and the block at 1. A transaction held only by its containment
+	// row is read for the stamp depth plus a partition (20 blocks at the test retention of 10), so
+	// the store opens at the default retention, as these tests were written for. The settings stay
+	// shared because tests change them after the store opens.
+	retention := tSettings.GlobalBlockHeightRetention
+	tSettings.GlobalBlockHeightRetention = utxoset.ReferenceRetentionBlocks
+
+	defer func() { tSettings.GlobalBlockHeightRetention = retention }()
+
 	if prepare {
 		first, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
 		require.NoError(t, err)

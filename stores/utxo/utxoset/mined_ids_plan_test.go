@@ -302,6 +302,10 @@ var notPlannedStatements = map[string]string{
 	"partitionSQL":           "DDL",
 	"txIdentIndexSQL":        "DDL",
 	"scanByDesignSQL":        "sets the planner switches and reads no table",
+	"widthsTableSQL":         "DDL",
+	"widthsPresentSQL":       "reads the catalog once at startup",
+	"readWidthsSQL":          "reads the one-row width record at startup",
+	"writeWidthsSQL":         "writes the one-row width record at startup",
 }
 
 func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
@@ -346,6 +350,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "fencedRowsSQL", sql: fencedRowsSQL},
 		{name: "findLosersSQL", sql: inline(findLosersSQL, lit{1, pinFloor}, lit{2, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "floorsSQL", sql: floorsSQL},
+		{name: "forkMinedSQL", sql: inline(forkMinedSQL, lit{2, pinFloor}), floor: true},
 		{name: "forkOnlySQL", sql: inline(forkOnlySQL, lit{2, pinFloor}, lit{3, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
 		{name: "getSpendSQL", sql: inline(getSpendSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "identByTxidLaneSQL", sql: inline(identByTxidLaneSQL, lit{1, pinLeaf}, litBool(3, true)), leaf: true},
@@ -367,8 +372,11 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "lanePositionsSQL", sql: lanePositionsSQL},
 		{name: "laneWindowCarrySQL", sql: laneWindowCarrySQL},
 		{name: "laneWindowFirstSQL", sql: laneWindowFirstSQL},
+		{name: "laneWindowBlockIDsSQL", sql: laneWindowBlockIDsSQL},
+		{name: "laneWindowIdentParentSQL", sql: inline(laneWindowIdentParentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowIdentSQL", sql: inline(laneWindowIdentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowNextSQL", sql: laneWindowNextSQL},
+		{name: "lockUnminedIdentSQL", sql: inline(lockUnminedIdentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "markOnLongestChainSQL", sql: inline(markOnLongestChainSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "minedByTxidLaneSQL", sql: inline(minedByTxidLaneSQL, lit{2, pinFloor}, litBool(3, true)), floor: true},
 		{name: "minedByTxidLaneSQL", sql: inline(minedByTxidLaneSQL, lit{2, pinFloor}, litBool(3, false)), floor: true},

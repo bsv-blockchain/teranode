@@ -609,7 +609,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			TrimExternalBelowCheckpoint:             getBool("utxostore_trimExternalBelowCheckpoint", false, alternativeContext...),
 			NettedBelowWorkers:                      getInt("utxostore_nettedBelowWorkers", 16, alternativeContext...),
 			RetainWindowsIndefinitely:               getBool("utxostore_retainWindowsIndefinitely", false, alternativeContext...),
-			SpendJournalRetentionBlocks:             getUint32("utxostore_spendJournalRetentionBlocks", 288, alternativeContext...),
+			SpendJournalRetentionBlocks:             getUint32("utxostore_spendJournalRetentionBlocks", 0, alternativeContext...),
+			AllowRetentionBelowReorgDepth:           getBool("utxostore_allowRetentionBelowReorgDepth", false, alternativeContext...),
 			ReAssignedUtxoSpendableAfterBlocks:      getUint32("utxostore_reassignedUtxoSpendableAfterBlocks", 1000, alternativeContext...),
 			BatcherMaxConcurrent:                    getInt("utxostore_batcherMaxConcurrent", 64, alternativeContext...),
 			OutpointBatcherMaxConcurrent:            getInt("utxostore_outpointBatcherMaxConcurrent", 0, alternativeContext...),
@@ -788,6 +789,11 @@ func NewSettings(alternativeContext ...string) *Settings {
 			CreatingTxSweepMinAgeBlocks:     getUint32("pruner_creatingTxSweepMinAgeBlocks", 2, alternativeContext...),            // Roll forward create-first creating txs older than this many blocks (0 disables)
 			CreatingTxSweepBlockedAgeBlocks: getUint32("pruner_creatingTxSweepBlockedAgeBlocks", 0, alternativeContext...),        // Roll back creating txs once the sweep has watched a locked parent block them for this many blocks (0 turns it off)
 			CreatingTxSweepMaxPerPass:       getUint32("pruner_creatingTxSweepMaxPerPass", 1000, alternativeContext...),           // Per-pass cap on creating txs rolled forward by the sweep (0 = 1000)
+			CreatingTxSweepWindowMargin:     getUint32("pruner_creatingTxSweepWindowMargin", 3, alternativeContext...),            // At lanes: heights below the last window's top read again
+			CreatingTxSweepStartLookBack:    getUint32("pruner_creatingTxSweepStartLookBack", 36, alternativeContext...),          // At lanes: heights the first window after a start reads; 0 = default
+			CreatingTxSweepListLimit:        getUint32("pruner_creatingTxSweepListLimit", 200000, alternativeContext...),          // At lanes: records kept on the in-memory list (0 = 200000)
+			CreatingTxSweepBandCycleBlocks:  getUint32("pruner_creatingTxSweepBandCycleBlocks", 144, alternativeContext...),       // At lanes: passes the band aims to take per cycle (0 = 144)
+			CreatingTxSweepBandMaxHeights:   getUint32("pruner_creatingTxSweepBandMaxHeights", 18, alternativeContext...),         // At lanes: most heights the band reads a pass (0 = 18)
 		},
 		SubtreeValidation: SubtreeValidationSettings{
 			QuorumAbsoluteTimeout:                     getDuration("subtree_quorum_absolute_timeout", 30*time.Second, alternativeContext...),

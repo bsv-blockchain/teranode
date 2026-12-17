@@ -36,8 +36,8 @@ const (
 // What the fill did with a master record that has no copy of its parents' positions.
 const (
 	FillCopyWritten          LaneFillCount = "parent copy: written"
+	FillCopySentinel         LaneFillCount = "parent copy: written, with lane 255 position 1 for each parent whose record is gone"
 	FillCopyTooMany          LaneFillCount = "parent copy: not filled, more distinct parents than the bin holds"
-	FillCopyParentGone       LaneFillCount = "parent copy: not filled, a parent's record is gone"
 	FillCopyParentNoPosition LaneFillCount = "parent copy: not filled, a parent's record holds no position"
 	FillCopyNoInputs         LaneFillCount = "parent copy: not filled, the record's inputs are not stored"
 	FillCopyExternalMissing  LaneFillCount = "parent copy: not filled, the record's external transaction is missing from the external store"
@@ -128,7 +128,8 @@ type LaneFillOptions struct {
 	DryRun bool
 
 	// SentinelRow records the lane map row that covers lane 255 position 1 at the genesis block.
-	// The fill calls it before the first slot it fills with that position, and not on a dry run.
+	// The fill calls it before the first slot or parent copy it fills with that position, and not on
+	// a dry run.
 	SentinelRow func(ctx context.Context) error
 }
 
@@ -143,9 +144,11 @@ type LaneFillOptions struct {
 //     two apart; either way the spend stands, as it does for the parent's delete height today. A
 //     spender whose record holds no position leaves its slot empty;
 //   - on a master record that is not a coinbase and has no copy of its parents' positions, the copy,
-//     from the record's inputs and each parent's own position. A copy is whole or absent: one
-//     parent gone or without a position, too many parents for the bin, or no stored inputs leave it
-//     absent;
+//     from the record's inputs and each parent's own position. A parent with no record gets lane 255
+//     position 1, as a spent slot does: legacy pruning deleted it, so it was mined long before. A
+//     copy is whole or absent: a parent without a position, too many parents for the bin, or no
+//     stored inputs leave it absent. A record stored without its inputs was mined below the
+//     checkpoint, and the audit counts it as needing none;
 //   - each slot move a master record lists as owed: the parent's slot is moved to the record's own
 //     position, as the pruner moves it, and the move is settled. A move with nothing left to do (the
 //     parent gone, its output spent by another spender, or its slot already holding the record's
@@ -196,7 +199,8 @@ func (f *laneFill) record(ctx context.Context, rec *aerospike.Record) (aerospike
 			return rec.Bins, nil
 		}
 
-		fresh, aErr := f.s.client.Get(nil, rec.Key, laneAuditBins...)
+		// Read the bins the scan read, so a numbered record keeps its heights and subtree indexes.
+		fresh, aErr := f.s.client.Get(nil, rec.Key, laneScanBins(f.opts.Numbering != nil)...)
 		if goneSinceScan(fresh, aErr) {
 			return nil, errors.NewProcessingError("[lane fill] a record changed while being filled is gone since the scan read it; run again")
 		}
@@ -321,7 +325,7 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 // settled.
 type fillPlan struct {
 	slots    []byte // the new slot bin; nil when no slot changes
-	sentinel bool   // a slot takes lane.BackfillSlotSentinel
+	sentinel bool   // a slot or a parent copy entry takes lane.BackfillSlotSentinel
 
 	copy []uint64 // the parent copy to write; nil for none
 
@@ -692,21 +696,39 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 		return nil
 	}
 
-	// A parent read as missing leaves the copy unwritten, so a later run reads it again.
 	positions, err := f.ownPositions(ctx, parents, aerospike.ReadModeAPOne)
 	if err != nil {
 		return err
 	}
 
+	// A missing parent gets lane 255 position 1 for good, so it is read again from every replica
+	// first, as planSlots does for a missing spender.
+	var missing []chainhash.Hash
+
+	for _, h := range parents {
+		if _, ok := positions[h]; !ok {
+			missing = append(missing, h)
+		}
+	}
+
+	if len(missing) > 0 {
+		confirmed, cErr := f.ownPositions(ctx, missing, aerospike.ReadModeAPAll)
+		if cErr != nil {
+			return cErr
+		}
+
+		maps.Copy(positions, confirmed)
+	}
+
 	copied := make([]uint64, len(parents))
+	sentinel := false
 
 	for i, h := range parents {
 		p, found := positions[h]
 
 		switch {
 		case !found:
-			counts[FillCopyParentGone]++
-			return nil
+			p, sentinel = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel), true
 		case p == lane.None:
 			counts[FillCopyParentNoPosition]++
 			return nil
@@ -716,6 +738,14 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 	}
 
 	plan.copy = copied
+
+	if sentinel {
+		plan.sentinel = true
+		counts[FillCopySentinel]++
+
+		return nil
+	}
+
 	counts[FillCopyWritten]++
 
 	return nil
@@ -902,8 +932,8 @@ func slotAt(v interface{}, offset int) uint64 {
 	return binary.LittleEndian.Uint64(b[offset*lane.PositionSize:])
 }
 
-// writeSentinelRow calls SentinelRow once, before the first slot the run fills with lane 255
-// position 1. A call that fails is tried again by the next record that needs it.
+// writeSentinelRow calls SentinelRow once, before the first slot or parent copy the run fills with
+// lane 255 position 1. A call that fails is tried again by the next record that needs it.
 func (f *laneFill) writeSentinelRow(ctx context.Context) error {
 	f.sentinelMu.Lock()
 	defer f.sentinelMu.Unlock()
@@ -913,7 +943,7 @@ func (f *laneFill) writeSentinelRow(ctx context.Context) error {
 	}
 
 	if f.opts.SentinelRow == nil {
-		return errors.NewProcessingError("[lane fill] a slot needs lane 255 position 1, and the run has no writer for its genesis row")
+		return errors.NewProcessingError("[lane fill] a slot or parent copy needs lane 255 position 1, and the run has no writer for its genesis row")
 	}
 
 	rowCtx, cancel := context.WithTimeout(ctx, sentinelRowTimeout)

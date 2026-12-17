@@ -8,6 +8,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +53,79 @@ func TestTallyClassifiesARecord(t *testing.T) {
 			require.Equal(t, tc.cover == CoverQueued, len(tally.want) == 1)
 		})
 	}
+}
+
+// With the recorded segments given, lane 255 may hold only their positions, a spent slot never
+// lane 254, and the 2010 coinbases' lane 254 positions stay accepted. Without them nothing changes.
+func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
+	inSegment, outside := lane.Pack(lane.BackfillLane, 5), lane.Pack(lane.BackfillLane, 11)
+
+	checked := testChain(0)
+	checked.Namespace = &Namespace{Segments: []lane.ConversionSegment{{ID: 1, First: 2, PrefixLast: 8, Last: 10}}}
+
+	for name, chain := range map[string]*Chain{"checked": checked, "unchecked": testChain(0)} {
+		t.Run(name, func(t *testing.T) {
+			on := chain.Namespace != nil
+			want := func(fault, ok Count) Count {
+				if on {
+					return fault
+				}
+
+				return ok
+			}
+
+			tally := NewTally(chain)
+			tally.Add(Record{Kind: "test", Own: inSegment, BlockIDs: []uint32{11}, Parents: ParentsPresent})
+			tally.Add(Record{Kind: "test", Own: outside, BlockIDs: []uint32{11}, Parents: ParentsPresent})
+			tally.Add(Record{Kind: "test", Coinbase: true, Own: lane.CoinbasePosition(10), BlockIDs: []uint32{10, 11}, Parents: ParentsNotApplicable})
+			tally.AddCoin(11, true, false, outside)
+
+			require.Equal(t, int64(1)+map[bool]int64{true: 0, false: 1}[on], tally.Counts[OwnConversionLane])
+			require.Equal(t, map[bool]int64{true: 1, false: 0}[on], tally.Counts[OwnConversionUnknown])
+			require.Equal(t, int64(1), tally.Counts[OwnCoinbaseLane], "a duplicated coinbase naming its first block")
+			require.Equal(t, map[bool]int64{true: 1, false: 0}[on], tally.Counts[CoinConversionOut])
+
+			coinbase := NewTally(chain)
+			coinbase.Add(Record{Kind: "test", Coinbase: true, Own: outside, BlockIDs: []uint32{11}, Parents: ParentsNotApplicable})
+			require.Equal(t, int64(1), coinbase.Counts[want(OwnConversionUnknown, OwnCoinbaseElsewhere)], "a coinbase in lane 255 outside every segment")
+
+			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(3, 7)))
+			require.Equal(t, SlotPosition, tally.SpenderCount(inSegment))
+			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(lane.BackfillLane, 2)), "the segment's first position")
+			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(lane.BackfillLane, 10)), "the segment's last position")
+			require.Equal(t, want(SlotConversionOut, SlotPosition), tally.SpenderCount(outside))
+			require.Equal(t, want(SlotCoinbaseLane, SlotPosition), tally.SpenderCount(lane.CoinbasePosition(10)))
+
+			require.Equal(t, ParentsPresent, tally.ParentCopyCount([]uint64{lane.Pack(3, 7), lane.CoinbasePosition(10), inSegment}))
+			require.Equal(t, want(ParentsConversionOut, ParentsPresent), tally.ParentCopyCount([]uint64{lane.Pack(3, 7), outside}))
+
+			// The conversion marker the fill writes for a parent pruned before the conversion is in no
+			// segment, and is counted so the conversion checks the genesis row that covers it.
+			marker := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+			require.Zero(t, tally.Counts[ParentsConversionMarker])
+			require.Equal(t, ParentsPresent, tally.ParentCopyCount([]uint64{lane.Pack(3, 7), marker, marker}))
+			require.Equal(t, int64(1), tally.Counts[ParentsConversionMarker], "once per copy")
+			require.Equal(t, want(ParentsConversionOut, ParentsPresent), tally.ParentCopyCount([]uint64{marker, outside}))
+		})
+	}
+}
+
+// Every numbering outcome but a kept position has a count, and only the store faults are faults.
+func TestTallyCountsNumberingOutcomes(t *testing.T) {
+	tally := NewTally(testChain(0))
+
+	for o := backfill.Positioned; o <= backfill.SeededPastTip; o++ {
+		tally.CountNumbering(o)
+	}
+
+	require.Len(t, tally.Counts, 7, "every outcome but Positioned")
+
+	for o, c := range numberingCounts {
+		require.Equal(t, int64(1), tally.Counts[c])
+		require.Equal(t, o.Fault(), IsFault(c), "%s", c)
+	}
+
+	require.True(t, IsFault(NumberBinsUnreadable))
 }
 
 // A coin is queued against the block it names, or for a coinbase in lane 254 the block its position
@@ -222,6 +296,10 @@ func TestJudgeParentSample(t *testing.T) {
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1)}, ParentsSampleUnchecked},
 		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong},
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1), lane.Pack(3, 8)}, ParentsSampleWrong}, // an unchecked parent before a wrong entry
+		// The conversion marker for a pruned parent, which has no record: unchecked, and a wrong
+		// entry beside it is still found.
+		{[]uint64{lane.Pack(3, 6), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, ParentsSampleUnchecked},
+		{[]uint64{lane.Pack(3, 7), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, ParentsSampleWrong},
 	} {
 		got, err := JudgeParentSample(NewTally(testChain(0)), c.entries, positions)
 		require.NoError(t, err)

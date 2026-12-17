@@ -106,5 +106,9 @@ func nonDefaultValidationOptions(req *validator_api.ValidateTransactionRequest) 
 		return "candidateBaseId"
 	}
 
+	if req.CandidateParentHash != nil {
+		return "candidateParentHash"
+	}
+
 	return ""
 }

@@ -260,7 +260,7 @@ func TestValidateSubtreeInternal_RealBDK_PeerPathRejectsUnconfirmedParent(t *tes
 		AllowFailFast: false,
 	}
 
-	_, err = server.ValidateSubtreeInternal(context.Background(), v, realBDKCandidateHeight, nil,
+	_, err = server.ValidateSubtreeInternal(context.Background(), v, realBDKCandidateHeight, nil, nil,
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCreateConflicting(true),
 		validator.WithIgnoreLocked(true),

@@ -328,6 +328,8 @@ func TestParallelRebuildKeepsAnUnrecordedChunkBeforeItIsChained(t *testing.T) {
 // The copy between pool halves hands back each tx's lane position on every route it takes: the
 // raw in-memory move, the raw disk move, and the decode-and-insert between map kinds.
 func TestPoolCopyHandsBackEachTxsPosition(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name            string
 		srcDisk, toDisk bool
@@ -817,6 +819,8 @@ func TestRemainderRebuildCarriesThePositions(t *testing.T) {
 // laneBitmap and bitmapsFromPositions give the bitmaps a plain AddMany of each lane's positions
 // gives, for positions in runs, with gaps and duplicates, in order and shuffled, across lanes.
 func TestLaneBitmapBuildsMatchAddMany(t *testing.T) {
+	t.Parallel()
+
 	r := rand.New(rand.NewSource(7))
 
 	for round := 0; round < 50; round++ {

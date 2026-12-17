@@ -18,7 +18,8 @@ type HeaderSource interface {
 }
 
 // ConversionRowOnly reports that rows are exactly the map row listing lane 255 position 1, the row
-// the conversion's fill writes at genesis for the placeholder it gives a spender with no record.
+// the conversion's fill writes at genesis for the placeholder it gives a spender or a parent with no
+// record.
 func ConversionRowOnly(rows []lane.MapRow) (bool, error) {
 	want, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
 	if err != nil || len(rows) != len(want) {
@@ -93,7 +94,7 @@ func WalkMainChain(ctx context.Context, src HeaderSource, fromHeight uint32) (*C
 				return nil, tip, errors.NewProcessingError("header %s at height %d is not the parent %s the block above names", h.Hash(), metas[i].Height, expect)
 			}
 
-			down = append(down, Block{ID: metas[i].ID, Height: metas[i].Height, MinedSet: metas[i].MinedSet})
+			down = append(down, Block{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), MinedSet: metas[i].MinedSet})
 
 			if metas[i].Height <= fromHeight {
 				blocks := make([]Block, len(down))

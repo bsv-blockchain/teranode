@@ -12,9 +12,11 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -454,6 +456,37 @@ func BenchmarkFilterTxEra(b *testing.B) {
 					batch.validatedHeights = heights
 				}
 
+				stp.filterTxEra([]*TxBatch{batch})
+			}
+		})
+	}
+
+	// At shadow, positioned arrivals against no cap, a cap none is below, and a count-only cap a
+	// tenth of them are below (running_cap.go).
+	positions := make([]uint64, len(nodes))
+	for i := range positions {
+		positions[i] = lane.Pack(3, uint64(i+1)) //nolint:gosec // i < 1024
+	}
+
+	for _, c := range []struct {
+		name  string
+		first uint64
+		cap   bool
+	}{{"positioned/no-cap", 0, false}, {"positioned/cap=none-over", 1, true}, {"positioned/cap=tenth-over", 103, true}} {
+		b.Run(c.name, func(b *testing.B) {
+			stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			stp.laneCap.Store(nil)
+
+			if c.cap {
+				stp.laneCap.Store(newLaneCapView(1_000, &lane.Cap{Grants: []lane.CapGrant{{Lane: 3, First: c.first}}}))
+			}
+
+			batch := &TxBatch{}
+
+			b.ReportAllocs()
+
+			for b.Loop() {
+				batch.nodes, batch.txInpoints, batch.validatedHeights, batch.positions = nodes, inpoints, nil, positions
 				stp.filterTxEra([]*TxBatch{batch})
 			}
 		})

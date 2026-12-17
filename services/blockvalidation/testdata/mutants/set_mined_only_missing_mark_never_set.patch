@@ -1,0 +1,21 @@
+Undoes bsv-blockchain/teranode#2495 at stores/utxo/errors.go:MarkSetMinedOnlyMissing: the mark that
+a SetMinedMulti error reports only missing records is never set, so no store's error carries it.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: the retry failed
+Mutant-Timeout: 15m
+diff --git a/stores/utxo/errors.go b/stores/utxo/errors.go
+index e0e413c52b..8a74c83cdd 100644
+--- a/stores/utxo/errors.go
++++ b/stores/utxo/errors.go
+@@ -76,9 +76,7 @@ func MarkSetMinedOnlyMissing(err error) error {
+ 		return err
+ 	}
+
+-	e.SetData(setMinedOnlyMissingKey, true)
+-
+-	return e
++	return e // mutant: the mark is never set
+ }
+
+ // SetMinedOnlyMissing reports whether err, as SetMinedMulti returned it, carries the mark of

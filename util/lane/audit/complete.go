@@ -20,8 +20,14 @@ var emptySegmentAccepts = map[Count]bool{
 	// A copy on a record whose store keeps no inputs (an Aerospike record stored without its body)
 	// was written only by the process that created the record while it held the transaction; the
 	// fill and the converters never write one there (orchestrator, 2026-12-09).
-	ParentsUncounted:   true,
-	ParentsSampleMatch: true, ParentsSampleUnchecked: true,
+	ParentsUncounted: true,
+	// A record stored without its inputs was mined below the checkpoint, and no check at lanes
+	// reads a copy: the parent check reads each parent's own record.
+	ParentsNotNeededBodyless: true,
+	// The fill writes this marker for a parent pruned before the conversion; its caller checks the
+	// genesis row that covers it, as for SlotConversionMarker.
+	ParentsConversionMarker: true,
+	ParentsSampleMatch:      true, ParentsSampleUnchecked: true,
 	SlotPosition: true, SlotCheckpoint: true, SlotFrozen: true,
 	// The conversion's fill writes this marker; its caller checks the genesis row that covers it.
 	SlotConversionMarker: true,
@@ -43,10 +49,13 @@ type Gap struct {
 // that assigns no position, by name. None means the store is complete as it stands. One count is
 // accepted in part: one main-chain block below the first with rows, which is genesis, since its
 // coinbase has no position. A transaction record whose own position is in conversion lane 255 is
-// refused, since only a numbering conversion assigns one and this audit cannot check it against its
-// bounds. Positions held elsewhere (on Aerospike pages, utxoset coin and journal rows) are counted
-// without their lane, so they are not refused by lane. It fails for a walk that did not start at
-// genesis, because blocks below it were never checked.
+// refused even inside a recorded segment, since only a conversion that writes positions assigns one,
+// and an empty segment cannot complete a store such a conversion left. When the chain carries the
+// recorded segments (its Namespace), a utxoset coin or journal row holding a lane 255 position
+// outside every one is refused too. Positions on Aerospike
+// pages whose master record is gone are counted without their lane, so they are not refused by
+// lane. It fails for a walk that did not start at genesis, because blocks below it were never
+// checked.
 func (t *Tally) EmptySegmentGaps() ([]Gap, error) {
 	if t.chain == nil || t.chain.FromHeight != 0 {
 		return nil, errors.NewProcessingError("an empty conversion segment needs the whole main chain walked from height 0")

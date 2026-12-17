@@ -2,11 +2,14 @@ package blockassembly
 
 import (
 	"context"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/stretchr/testify/require"
@@ -521,6 +524,196 @@ func TestAddTx_HandsTheValidatedHeightToTheSubtreeProcessor(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, [][]uint32{{101}, {102, 103}, {104, 105}}, recorder.heights)
+}
+
+// holdingSubtreeProcessor holds each transaction whose unmined parent list names holdPosition, and
+// records what each handler handed to the hold and to the queue.
+type holdingSubtreeProcessor struct {
+	*subtreeprocessor.MockSubtreeProcessor
+	lists    [][]uint64
+	enqueued []chainhash.Hash
+	// roundFor makes the hold wait as for a dequeue round that holds the round lock this long, on
+	// every attempt, or on the first only when roundFirstOnly is set
+	roundFor       time.Duration
+	roundFirstOnly bool
+	attempts       int
+	// queueFull makes the queue refuse every batch for want of room
+	queueFull bool
+	// recorded counts the holds recorded, which only a queued batch records
+	recorded int
+}
+
+const holdPosition = uint64(77)
+
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints,
+	_ []uint64, unminedParents [][]uint64, admit func([]bool) bool) (bool, error) {
+	h.attempts++
+
+	if h.roundFor > 0 && (!h.roundFirstOnly || h.attempts == 1) {
+		waitCtx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+
+		select {
+		case <-time.After(h.roundFor):
+		case <-waitCtx.Done():
+			return false, waitCtx.Err()
+		}
+	}
+
+	h.lists = append(h.lists, unminedParents...)
+
+	held := make([]bool, len(nodes))
+	for i, list := range unminedParents {
+		held[i] = slices.Contains(list, holdPosition)
+	}
+
+	admitted := admit(held)
+	if admitted {
+		for _, isHeld := range held {
+			if isHeld {
+				h.recorded++
+			}
+		}
+	}
+
+	return admitted, nil
+}
+
+// QueueLength, QueueMaxItems and MaxTransactionsInMemory are read by the shed's message.
+func (h *holdingSubtreeProcessor) QueueLength() int64 { return 0 }
+
+func (h *holdingSubtreeProcessor) QueueMaxItems() int64 { return 0 }
+
+func (h *holdingSubtreeProcessor) MaxTransactionsInMemory() int64 { return 0 }
+
+func (h *holdingSubtreeProcessor) AddBatchBounded(nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints, _ bool, _ []uint32) subtreeprocessor.Admission {
+	if h.queueFull {
+		return subtreeprocessor.RefusedQueue
+	}
+
+	for _, node := range nodes {
+		h.enqueued = append(h.enqueued, node.Hash)
+	}
+
+	return subtreeprocessor.Admitted
+}
+
+// Every ingest handler hands each transaction's unmined parent positions to the running cap's hold,
+// ignores a list that does not match the transaction's parents, and queues only what is not held.
+func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
+	ba, _ := setupServer(t)
+
+	holder := &holdingSubtreeProcessor{MockSubtreeProcessor: &subtreeprocessor.MockSubtreeProcessor{}}
+	original := ba.blockAssembler.subtreeProcessor
+	ba.blockAssembler.subtreeProcessor = holder
+	t.Cleanup(func() { ba.blockAssembler.subtreeProcessor = original })
+
+	hash := func(b byte) chainhash.Hash { return chainhash.Hash{b} }
+	oneParent := inpointsForParents(t, []chainhash.Hash{{0xa1}}, [][]uint32{{0}})
+	req := func(b byte, list []uint64) *blockassembly_api.AddTxRequest {
+		h := hash(b)
+		return &blockassembly_api.AddTxRequest{Txid: h[:], Fee: 1, Size: 1, TxInpoints: oneParent, UnminedParentLanePositions: list}
+	}
+
+	_, err := ba.AddTx(context.Background(), req(1, []uint64{holdPosition}))
+	require.NoError(t, err)
+
+	_, err = ba.AddTx(context.Background(), req(2, nil))
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{
+		req(3, []uint64{holdPosition}), req(4, []uint64{1}), req(5, []uint64{holdPosition, holdPosition}),
+	}})
+	require.NoError(t, err)
+
+	columnar, err := (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(6, nil)}, {req: req(7, []uint64{holdPosition})}})
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	require.NoError(t, err)
+
+	require.Equal(t, []chainhash.Hash{hash(2), hash(4), hash(5), hash(6)}, holder.enqueued, "held transactions are not queued")
+	require.Equal(t, [][]uint64{{holdPosition}, {holdPosition}, {1}, nil, {0}, {holdPosition}}, holder.lists,
+		"no hold for a request without lists, a list not matching the parents is dropped, and the column gives zeros for the rest")
+
+	// a hold kept waiting by a dequeue round gives up after the queue-full wait, even for a call with
+	// no deadline of its own (a validator's batch), and the call is shed as queue full, retryable
+	holder.roundFor = time.Hour
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 20 * time.Millisecond
+	queued := len(holder.enqueued)
+
+	requireShed := func(err error) {
+		t.Helper()
+		require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrThresholdExceeded)
+		require.False(t, IsHeldLimitShed(err), "retryable, not the in-memory limit")
+	}
+
+	_, err = ba.AddTx(context.Background(), req(8, []uint64{1}))
+	requireShed(err)
+
+	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{req(9, []uint64{1})}})
+	requireShed(err)
+
+	columnar, err = (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(10, []uint64{1})}})
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	requireShed(err)
+
+	// a caller that gives up first gets a context-cancelled error, not a shed
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = ba.AddTx(cancelled, req(11, []uint64{1}))
+	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrContextCanceled)
+
+	require.Len(t, holder.enqueued, queued)
+
+	// a round that lets go within the configured wait is waited for
+	holder.roundFor = 20 * time.Millisecond
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 10 * time.Second
+	recorded := holder.recorded
+
+	_, err = ba.AddTx(context.Background(), req(12, []uint64{holdPosition}))
+	require.NoError(t, err)
+	require.Equal(t, recorded+1, holder.recorded, "held only, so nothing to queue and the hold is recorded")
+	recorded = holder.recorded
+
+	// the waits for the round and for queue room share one budget, and a batch whose rest is shed
+	// records no hold
+	holder.queueFull = true
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 800 * time.Millisecond
+
+	for _, firstOnly := range []bool{false, true} {
+		holder.roundFor, holder.roundFirstOnly, holder.attempts = 600*time.Millisecond, firstOnly, 0
+
+		start := time.Now()
+		_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{
+			req(13, []uint64{holdPosition}), req(14, []uint64{1}),
+		}})
+		requireShed(err)
+		require.Less(t, time.Since(start), 1100*time.Millisecond, "the round busy on the first attempt only: %v", firstOnly)
+		require.Equal(t, recorded, holder.recorded)
+	}
+
+	holder.roundFor = 0
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 0
+
+	columnar, err = (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(15, []uint64{holdPosition})}, {req: req(16, nil)}})
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	requireShed(err)
+	require.Equal(t, recorded, holder.recorded)
+	require.Len(t, holder.enqueued, queued)
+
+	// once there is room the same batch queues its rest and records its hold
+	holder.queueFull = false
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	require.NoError(t, err)
+	require.Equal(t, recorded+1, holder.recorded)
+	require.Equal(t, hash(16), holder.enqueued[len(holder.enqueued)-1])
 }
 
 // TestAddTxBatchColumnar_ValidatesValidatedHeightsLength verifies that validated_heights is

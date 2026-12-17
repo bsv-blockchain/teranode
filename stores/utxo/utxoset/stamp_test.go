@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -31,7 +32,7 @@ func drainAll(t *testing.T, s *Store, ctx context.Context, anc *chainancestry.An
 
 	completed := 0
 
-	for wLo := floors.StampCompleteFloor; ; wLo += TxMinedPartitionBlocks {
+	for wLo := floors.StampCompleteFloor; ; wLo += s.widths.TxMined {
 		state, err := drain.BeginWindow(ctx, wLo, anc)
 		require.NoError(t, err)
 
@@ -61,7 +62,7 @@ func drainAll(t *testing.T, s *Store, ctx context.Context, anc *chainancestry.An
 func stampThrough(t *testing.T, s *Store, ctx context.Context, through uint32, ids map[uint32]uint32) uint32 {
 	t.Helper()
 
-	tip := (through+1)*TxMinedPartitionBlocks - 1 + s.stampDepth
+	tip := (through+1)*s.widths.TxMined - 1 + s.stampDepth
 	require.NoError(t, s.SetBlockHeight(tip))
 
 	floors, err := s.Floors(ctx)
@@ -98,7 +99,7 @@ func retireWindows(t *testing.T, s *Store, ctx context.Context, through uint32, 
 func dropStamped(t *testing.T, s *Store, ctx context.Context, tip uint32) int {
 	t.Helper()
 
-	dropAt := tip + stampMarginBlocks + s.undoMaxLife()
+	dropAt := tip + s.stampMargin() + s.undoMaxLife()
 	require.NoError(t, s.SetBlockHeight(dropAt))
 
 	if dropAt > s.journalRetention {
@@ -149,8 +150,9 @@ func TestStampDepthIsDerivedFromCoinbaseMaturity(t *testing.T) {
 	require.Equal(t, uint32(288), s.stampDepth, "mainnet's maturity of 100")
 
 	require.Equal(t, uint32(576), s.undoMaxLife(), "retention plus one undo partition")
-	require.Equal(t, uint32(SpendJournalPartitionBlocks), uint32(stampMarginBlocks), "the margin is one undo partition")
-	require.Greater(t, uint32(claimReach), uint32(MaxSpendJournalRetentionBlocks+SpendJournalPartitionBlocks),
+	require.Equal(t, uint32(SpendJournalPartitionBlocks), s.stampMargin(), "the margin is one undo partition")
+	require.Equal(t, uint32(referenceClaimReach), s.claimReach, "the default retention keeps the 2,016-block reach")
+	require.Greater(t, s.claimReach, uint32(MaxSpendJournalRetentionBlocks+SpendJournalPartitionBlocks),
 		"the create claim reaches past every undo copy even at the largest retention the setting allows")
 }
 
@@ -354,7 +356,7 @@ func TestStampBelowTheCheckpointHasNoWorkAndStillCompletes(t *testing.T) {
 	_, ok = stampedAtOf(t, s, ctx, 288)
 	require.False(t, ok, "partition 1 was not deep enough at tip %d", tip)
 
-	dropAt := tip + stampMarginBlocks + s.undoMaxLife()
+	dropAt := tip + s.stampMargin() + s.undoMaxLife()
 	require.NoError(t, s.SetBlockHeight(dropAt))
 
 	dropped, err := s.dropStampedTxMinedWindows(ctx, dropAt)
@@ -728,4 +730,103 @@ func TestStampPageWithNoIdentityRowReadsNoContainmentRows(t *testing.T) {
 	require.Zero(t, res.Rows, "the page read the partition's tx_mined slab with no identity row to stamp")
 	require.Zero(t, res.UTXOs)
 	require.Zero(t, res.Transactions)
+}
+
+// The statistics refresh after a stamped partition runs once per 288 blocks on a narrow database, as
+// it did at the reference width, and after every partition of a wider one.
+func TestStatisticsRefreshCadence(t *testing.T) {
+	for _, c := range []struct {
+		lo, hi uint32
+		due    bool
+	}{
+		{lo: 0, hi: 288, due: true},
+		{lo: 288, hi: 576, due: true},
+		{lo: 0, hi: 8, due: false},
+		{lo: 280, hi: 288, due: true},
+		{lo: 288, hi: 296, due: false},
+		{lo: 280, hi: 290, due: true},
+		{lo: 290, hi: 300, due: false},
+		{lo: 0, hi: 576, due: true},
+	} {
+		require.Equal(t, c.due, statisticsDue(c.lo, c.hi), "partition %d-%d", c.lo, c.hi-1)
+	}
+}
+
+// On a narrow database the stamp analyzes after the partition that reaches a multiple of 288 blocks,
+// not after the others, and a refresh an index rebuild made it skip runs after the next partition.
+func TestStampRefreshesStatisticsOnItsCadence(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+		withCheckpoints(ts, nil)
+		ts.GlobalBlockHeightRetention = 8
+		ts.UtxoStore.AllowRetentionBelowReorgDepth = true
+	})
+
+	analyzed := func() int64 {
+		_, err := s.pool.Exec(ctx, `SELECT pg_stat_clear_snapshot()`)
+		require.NoError(t, err)
+
+		var n int64
+		require.NoError(t, s.pool.QueryRow(ctx, `
+			SELECT coalesce(sum(st.analyze_count), 0)::bigint
+			  FROM pg_stat_all_tables st JOIN pg_inherits i ON i.inhrelid = st.relid
+			 WHERE i.inhparent = 'utxo'::regclass`).Scan(&n))
+
+		return n
+	}
+
+	// A partition with no table is skipped without completing, so mine one transaction into each.
+	ids := map[uint32]uint32{275: 1, 284: 2, 290: 3}
+
+	for h, id := range ids {
+		tx := mkTx(t, int(id)+1, 5_000)
+		_, err := s.Create(ctx, tx, h)
+		require.NoError(t, err)
+		_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: id, BlockHeight: h, OnLongestChain: true})
+		require.NoError(t, err)
+	}
+
+	before := analyzed()
+
+	stampThrough(t, s, ctx, 34, ids)
+
+	s.indexMaintenance.Lock()
+	stampThrough(t, s, ctx, 35, ids)
+	s.indexMaintenance.Unlock()
+	require.True(t, s.statisticsPending.Load(), "partition 280-287 reaches 288; its refresh was skipped for the rebuild")
+
+	stampThrough(t, s, ctx, 36, ids)
+	require.False(t, s.statisticsPending.Load())
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.False(t, s.refreshStatistics(cancelled, 36), "a failed analyze is not a refresh that ran")
+
+	// Statistics reach pg_stat_all_tables asynchronously, so wait for the one refresh, then make
+	// sure no other partition added a second.
+	require.Eventually(t, func() bool { return analyzed() > before }, 15*time.Second, 200*time.Millisecond)
+	time.Sleep(2 * time.Second)
+	require.Equal(t, before+int64(len(utxoLeaves(t, s, ctx))), analyzed(), "one refresh, after partition 288-295")
+}
+
+func utxoLeaves(t *testing.T, s *Store, ctx context.Context) []string {
+	t.Helper()
+
+	rows, err := s.pool.Query(ctx, `SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'utxo'::regclass`)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var leaves []string
+
+	for rows.Next() {
+		var l string
+		require.NoError(t, rows.Scan(&l))
+		leaves = append(leaves, l)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return leaves
 }
