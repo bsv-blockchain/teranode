@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -313,5 +314,94 @@ func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, got.BlockIDs)
 		require.Equal(t, want[tx], got.LanePosition)
+	}
+}
+
+// A transaction mined below lanes whose undo copies the stamp left at (0,0) keeps its block, and
+// its lane position, at lanes: from a copy the stamp reached, or else from its containment row.
+func TestLookupAtLanesKeepsTheBlockOfACopySpentBeforeTheStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		outputs     int
+		spendBefore []uint32
+		spendAfter  []uint32
+		secondTier  bool
+	}{
+		{name: "sibling copy spent after the stamp", outputs: 2, spendBefore: []uint32{0}, spendAfter: []uint32{1}},
+		{name: "every copy spent before the stamp", outputs: 1, spendBefore: []uint32{0}, secondTier: true},
+		{name: "every copy spent after the stamp", outputs: 1, spendAfter: []uint32{0}},
+	} {
+		for _, withLane := range []bool{false, true} {
+			name := tc.name
+			if withLane {
+				name += ", with lane"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				s, ctx := newUncheckpointedStore(t)
+				if withLane {
+					s, ctx = newLaneCopyStore(t)
+
+					s.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(11, 1), lane.Pack(11, 2), lane.Pack(11, 3)))
+					t.Cleanup(func() { s.SetLanePositionSource(nil) })
+				}
+
+				parent := mkTx(t, tc.outputs, 5_000)
+				_, err := s.Create(ctx, parent, 99)
+				require.NoError(t, err)
+				_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+				require.NoError(t, err)
+
+				for _, vout := range tc.spendBefore {
+					spendOneOutput(t, s, ctx, parent, vout, 101)
+				}
+
+				tip := stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
+
+				for _, vout := range tc.spendAfter {
+					spendOneOutput(t, s, ctx, parent, vout, tip)
+				}
+
+				// The containment row now sits below the first tier's height floor.
+				require.NoError(t, s.SetBlockHeight(tip+2*TxMinedPartitionBlocks))
+
+				h := *parent.TxIDChainHash()
+
+				for _, lanes := range []bool{false, true} {
+					if lanes {
+						atLanes(t, s)
+					}
+
+					sent := testutil.ToFloat64(lookupTier2Keys.WithLabelValues("undo_zero"))
+					empty := testutil.ToFloat64(lookupTier2Empty)
+
+					// miss is a transaction the store never held, which no tier answers.
+					miss := chainhash.Hash{0xee}
+
+					res, err := s.lookupManyLane(ctx, []chainhash.Hash{h, miss}, false, false, withLane)
+					require.NoError(t, err)
+					require.Contains(t, res.found, h, "lanes=%v", lanes)
+					require.Equal(t, []uint32{7}, res.found[h].BlockIDs, "lanes=%v", lanes)
+					require.NotContains(t, res.found, miss)
+					require.Equal(t, empty, testutil.ToFloat64(lookupTier2Empty), "lanes=%v: the miss stays out of the second tier", lanes)
+
+					if lanes {
+						want := sent
+						if tc.secondTier {
+							want++
+						}
+
+						require.Equal(t, want, testutil.ToFloat64(lookupTier2Keys.WithLabelValues("undo_zero")), "second tier")
+					}
+
+					if withLane {
+						got, err := s.Get(ctx, &h, fields.BlockIDs, fields.LanePosition)
+						require.NoError(t, err)
+						require.Equal(t, []uint32{7}, got.BlockIDs, "lanes=%v", lanes)
+						require.Equal(t, lane.Pack(11, 1), got.LanePosition, "lanes=%v", lanes)
+					}
+				}
+			})
+		}
 	}
 }
