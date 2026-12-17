@@ -529,10 +529,9 @@ func TestWindowDropWaitsForTheUndoPartitionsBelowItsStampedAt(t *testing.T) {
 	require.Equal(t, 2, journalLeaves(t, s, ctx), "undo partition 0 went first; the carried copy's leaf and the range ahead remain")
 }
 
-// A mined, fully spent transaction re-offered at every stage of the real pruner, past the drop of
-// its containment partition, is never created twice. Its undo copies are carried at most a journal
-// retention past its block and the partition outlives that by the stamp depth, so an undo copy
-// left after the drop is historical and refused; below a journal retention of about 864 none is left.
+// A mined, fully spent transaction replayed through the real pruner, one block before and right after
+// its containment partition drops, is never created twice: copies carry until below m + J + 288, the
+// partition drops at m + 576 + J + 288 or later, so a copy left then is older than the 144-block age limit.
 func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		journal  uint32
@@ -570,7 +569,15 @@ func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 
 			carried, dropped, refused := false, false, false
 
-			for h := tip; h <= tip+s.stampMargin()+s.undoMaxLife()+2*s.widths.SpendJournal; h += 16 {
+			stampedAt, ok := stampedAtOf(t, s, ctx, s.widths.TxMined)
+			require.True(t, ok)
+
+			earliest := stampedAt + s.undoMaxLife()
+			attachedBefore := false
+
+			// Every 16 blocks up to the earliest drop the rule allows, then every block, so the replays
+			// one block before and right after the drop both run.
+			for h := tip; h <= earliest+2*s.widths.SpendJournal; h = nextReplayHeight(h, earliest) {
 				require.NoError(t, s.SetBlockHeight(h))
 				_, err = svc.Prune(ctx, h, "test")
 				require.NoError(t, err)
@@ -589,7 +596,13 @@ func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 				require.Zero(t, identityCount(t, s, ctx, tx), "at height %d", h)
 				require.Zero(t, utxoCount(t, s, ctx, tx), "no second set of outputs at height %d", h)
 
-				dropped = dropped || !windowAttached(t, s, ctx, 1)
+				attached := windowAttached(t, s, ctx, 1)
+				if !attached && !dropped {
+					require.True(t, attachedBefore, "the replay one block before the drop, at %d, ran", h-1)
+				}
+
+				attachedBefore = attached && h+1 == nextReplayHeight(h, earliest)
+				dropped = dropped || !attached
 
 				if dropped && newest != nil {
 					require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "an undo copy outlived the containment partition at %d", h)
@@ -604,6 +617,15 @@ func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 			require.Equal(t, tc.outlives, refused, "whether an undo copy outlived the containment partition")
 		})
 	}
+}
+
+// nextReplayHeight steps 16 blocks at a time while below earliest - 1, and one at a time from there.
+func nextReplayHeight(h, earliest uint32) uint32 {
+	if h+16 < earliest {
+		return h + 16
+	}
+
+	return h + 1
 }
 
 // TestWindowDropIsRefusedWhileAnIdentityRowIsJoinedToIt is the design's ST-4: the pre-drop
