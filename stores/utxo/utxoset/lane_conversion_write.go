@@ -217,10 +217,11 @@ func writeLanePositionBatch(ctx context.Context, pool *pgxpool.Pool, items []Lan
 // ParentCopyFill counts what FillLaneParentCopies did with each record row that had no copy of its
 // parents' positions and stores its inpoints.
 type ParentCopyFill struct {
-	Written        int64 // the copy was written
-	ParentGone     int64 // a parent has no row holding a position, so no copy
-	ParentsDiffer  int64 // a parent's rows hold different positions, so no copy (the audit counts that as a fault)
-	InpointsFaulty int64 // the inpoints do not decode, so no copy (the audit counts that as a fault)
+	Written          int64 // rows whose copy was written
+	Marked           int64 // transactions whose copy was written with lane 255 position 1 for a parent with no rows
+	ParentNoPosition int64 // a parent has rows but none holds a position, so no copy
+	ParentsDiffer    int64 // a parent's rows hold different positions, so no copy (the audit counts that as a fault)
+	InpointsFaulty   int64 // the inpoints do not decode, so no copy (the audit counts that as a fault)
 }
 
 // laneParentCopyRowsSQL reads, in txid order after $1 (NULL for the start), up to $2 distinct record
@@ -279,35 +280,60 @@ var parentCopyTables = []struct{ table, write string }{
 	{"preserved_parent", laneParentCopyPreservedSQL},
 }
 
-// laneParentPositionsSQL lists, for each txid, the distinct positions its rows hold: its records,
-// and one unspent output and one journal row of it, each a key lookup (laneAuditOwnPositionsSQL for
-// many txids at once).
-const laneParentPositionsSQL = `SELECT k.txid, array_agg(DISTINCT x.p)
+// laneParentPositionsSQL lists, for each txid that has rows, the distinct positions they hold, empty
+// when none holds one: its records, and one unspent output and one journal row of it, preferring one
+// with a position, each a key lookup (laneAuditOwnPositionsSQL for many txids at once). A txid with
+// no row in any of the five tables is left out.
+const laneParentPositionsSQL = `SELECT k.txid, coalesce(array_agg(DISTINCT x.p) FILTER (WHERE x.p IS NOT NULL), '{}')
   FROM unnest($1::bytea[], $2::smallint[], $3::uuid[], $4::uuid[]) AS k(txid, leaf, lo, hi)
   CROSS JOIN LATERAL (
-    SELECT lane_position AS p FROM tx_ident WHERE leaf = k.leaf AND txid = k.txid AND lane_position IS NOT NULL
+    SELECT lane_position AS p FROM tx_ident WHERE leaf = k.leaf AND txid = k.txid
     UNION ALL
-    SELECT lane_position FROM tx_mined WHERE txid = k.txid AND lane_position IS NOT NULL
+    SELECT lane_position FROM tx_mined WHERE txid = k.txid
     UNION ALL
-    SELECT lane_position FROM preserved_parent WHERE txid = k.txid AND lane_position IS NOT NULL
+    SELECT lane_position FROM preserved_parent WHERE txid = k.txid
     UNION ALL
     (SELECT lane_position FROM utxo
-      WHERE leaf = k.leaf AND ukey >= k.lo AND ukey <= k.hi AND txid = k.txid AND lane_position IS NOT NULL LIMIT 1)
+      WHERE leaf = k.leaf AND ukey >= k.lo AND ukey <= k.hi AND txid = k.txid ORDER BY lane_position NULLS LAST LIMIT 1)
     UNION ALL
     (SELECT lane_position FROM spend_journal
-      WHERE ukey >= k.lo AND ukey <= k.hi AND txid = k.txid AND lane_position IS NOT NULL LIMIT 1)) x
+      WHERE ukey >= k.lo AND ukey <= k.hi AND txid = k.txid ORDER BY lane_position NULLS LAST LIMIT 1)) x
  GROUP BY k.txid`
 
 // FillLaneParentCopies writes the parent copy of every record row that has none, is not a coinbase
-// and stores its inpoints, when every distinct parent the inpoints name has rows holding one
-// position. The copy lists each distinct parent's position in inpoints parent order, as a create
-// writes it. A row without inpoints was written below the checkpoint and cannot get one. Run it after
+// and stores its inpoints, when every distinct parent the inpoints name either has rows holding one
+// position or has no rows at all. The copy lists each distinct parent's position in inpoints parent
+// order, as a create writes it. A parent with no rows gets lane 255 position 1, as Aerospike's fill
+// gives a parent whose record is gone: pruning deleted it, so it was mined long before. sentinelRow
+// writes the genesis map row covering that position; it is called once, before the first copy that
+// holds it. A row without inpoints was written below the checkpoint and cannot get one. Run it after
 // the positions are written, so a parent numbered by the same conversion is found.
-func FillLaneParentCopies(ctx context.Context, pool *pgxpool.Pool) (ParentCopyFill, error) {
-	var fill ParentCopyFill
+func FillLaneParentCopies(ctx context.Context, pool *pgxpool.Pool, sentinelRow func(context.Context) error) (ParentCopyFill, error) {
+	var (
+		fill    ParentCopyFill
+		written bool
+	)
+
+	sentinel := func(ctx context.Context) error {
+		if written {
+			return nil
+		}
+
+		if sentinelRow == nil {
+			return errors.NewProcessingError("[utxoset] a parent copy needs lane %d position %d, and the run has no writer for its genesis row", lane.BackfillLane, lane.BackfillSlotSentinel)
+		}
+
+		if err := sentinelRow(ctx); err != nil {
+			return err
+		}
+
+		written = true
+
+		return nil
+	}
 
 	for _, t := range parentCopyTables {
-		if err := fillParentCopiesOf(ctx, pool, t.table, t.write, &fill); err != nil {
+		if err := fillParentCopiesOf(ctx, pool, t.table, t.write, sentinel, &fill); err != nil {
 			return fill, err
 		}
 	}
@@ -321,7 +347,7 @@ type parentCopyRow struct {
 	inpoints []byte
 }
 
-func fillParentCopiesOf(ctx context.Context, pool *pgxpool.Pool, table, write string, fill *ParentCopyFill) error {
+func fillParentCopiesOf(ctx context.Context, pool *pgxpool.Pool, table, write string, sentinel func(context.Context) error, fill *ParentCopyFill) error {
 	// A row that gets its copy leaves the selection, and one that cannot get one is passed by the
 	// keyset, so each page reads past the rows the last one left without a copy.
 	var after []byte
@@ -346,13 +372,13 @@ func fillParentCopiesOf(ctx context.Context, pool *pgxpool.Pool, table, write st
 
 		after = page[len(page)-1].txid
 
-		if err = fillParentCopyPage(ctx, pool, table, write, page, fill); err != nil {
+		if err = fillParentCopyPage(ctx, pool, table, write, page, sentinel, fill); err != nil {
 			return err
 		}
 	}
 }
 
-func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write string, page []parentCopyRow, fill *ParentCopyFill) error {
+func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write string, page []parentCopyRow, sentinel func(context.Context) error, fill *ParentCopyFill) error {
 	parentsOf := make([][]chainhash.Hash, len(page))
 	want := map[chainhash.Hash]struct{}{}
 
@@ -378,6 +404,7 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 		leaves []int16
 		txids  [][]byte
 		copies [][]byte
+		marked int64
 	)
 
 	for i, row := range page {
@@ -385,9 +412,13 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 			continue
 		}
 
-		positions, ok := parentCopyFor(parentsOf[i], held, fill)
+		positions, withMarker, ok := parentCopyFor(parentsOf[i], held, fill)
 		if !ok {
 			continue
+		}
+
+		if withMarker {
+			marked++
 		}
 
 		leaves = append(leaves, LeafFor(row.txid))
@@ -398,6 +429,15 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 	if len(txids) == 0 {
 		return nil
 	}
+
+	// The genesis row goes first, so no copy holds the marker without the row that covers it.
+	if marked > 0 {
+		if err = sentinel(ctx); err != nil {
+			return err
+		}
+	}
+
+	fill.Marked += marked
 
 	if table == "tx_ident" {
 		for _, g := range leafIndexGroups(txids) {
@@ -431,29 +471,36 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 	return nil
 }
 
-// parentCopyFor is the copy of parents' positions, in order, and false when a parent has no position
-// or more than one, which it counts.
-func parentCopyFor(parents []chainhash.Hash, held map[chainhash.Hash][]uint64, fill *ParentCopyFill) ([]uint64, bool) {
+// parentCopyFor is the copy of parents' positions, in order, with lane 255 position 1 for a parent
+// held lists no rows of, and whether it holds that marker. It is false when a parent's rows hold no
+// position or more than one, which it counts.
+func parentCopyFor(parents []chainhash.Hash, held map[chainhash.Hash][]uint64, fill *ParentCopyFill) ([]uint64, bool, bool) {
 	positions := make([]uint64, 0, len(parents))
+	marked := false
 
 	for _, p := range parents {
-		switch found := held[p]; len(found) {
-		case 0:
-			fill.ParentGone++
-			return nil, false
-		case 1:
+		found, ok := held[p]
+
+		switch {
+		case !ok:
+			positions = append(positions, lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel))
+			marked = true
+		case len(found) == 1:
 			positions = append(positions, found[0])
+		case len(found) == 0:
+			fill.ParentNoPosition++
+			return nil, false, false
 		default:
 			fill.ParentsDiffer++
-			return nil, false
+			return nil, false, false
 		}
 	}
 
-	return positions, true
+	return positions, marked, true
 }
 
-// heldLanePositions reads the distinct valid positions each of the txids' rows hold, in batches. A txid
-// whose rows hold none is left out.
+// heldLanePositions reads the distinct valid positions each of the txids' rows hold, in batches: an
+// empty list for a txid whose rows hold none, and no entry for a txid with no rows.
 func heldLanePositions(ctx context.Context, pool *pgxpool.Pool, want map[chainhash.Hash]struct{}) (map[chainhash.Hash][]uint64, error) {
 	out := make(map[chainhash.Hash][]uint64, len(want))
 	all := make([]chainhash.Hash, 0, len(want))
@@ -500,9 +547,11 @@ func heldLanePositions(ctx context.Context, pool *pgxpool.Pool, want map[chainha
 				}
 			}
 
-			if len(positions) > 0 {
-				out[chainhash.Hash(txid)] = positions
+			if positions == nil {
+				positions = []uint64{}
 			}
+
+			out[chainhash.Hash(txid)] = positions
 		}
 
 		rows.Close()

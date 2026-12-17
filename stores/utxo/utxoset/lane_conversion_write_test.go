@@ -201,11 +201,26 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	LaneConversionBatch = 2
 	t.Cleanup(func() { LaneConversionBatch = 5_000 })
 
-	fill, err := FillLaneParentCopies(ctx, pool)
-	require.NoError(t, err)
-	// Parents gone: ofAbsent's, and those of parent and split themselves, which the store never held.
-	require.Equal(t, ParentCopyFill{Written: 2, ParentGone: 3, ParentsDiffer: 1}, fill)
+	// A copy that needs the marker is refused without a writer for its genesis row.
+	_, err = FillLaneParentCopies(ctx, pool, nil)
+	require.ErrorContains(t, err, "no writer for its genesis row")
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofAbsent))
 
+	sentinelRows := 0
+	sentinel := func(context.Context) error {
+		sentinelRows++
+		return nil
+	}
+
+	fill, err := FillLaneParentCopies(ctx, pool, sentinel)
+	require.NoError(t, err)
+	// Parents with no rows get the marker: ofAbsent's, and those of parent and split themselves,
+	// which the store never held.
+	require.Equal(t, ParentCopyFill{Written: 5, Marked: 3, ParentsDiffer: 1}, fill)
+	require.Equal(t, 1, sentinelRows, "the genesis row is written once, before the first marked copy")
+
+	marker := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+	require.Equal(t, []uint64{marker}, copyOf(t, ctx, s, "tx_ident", ofAbsent))
 	require.Equal(t, []uint64{lane.Pack(3, 5)}, copyOf(t, ctx, s, "tx_ident", child))
 
 	var withInpoints, without []byte
@@ -215,12 +230,12 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	require.Nil(t, without, "a row without inpoints is left, beside its transaction's row with them")
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", belowCheckpoint))
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofSplit))
-	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofAbsent))
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", coinbase), "a coinbase needs no copy")
 
-	fill, err = FillLaneParentCopies(ctx, pool)
+	fill, err = FillLaneParentCopies(ctx, pool, sentinel)
 	require.NoError(t, err)
-	require.Equal(t, ParentCopyFill{ParentGone: 3, ParentsDiffer: 1}, fill, "a second run writes nothing")
+	require.Equal(t, ParentCopyFill{ParentsDiffer: 1}, fill, "a second run writes nothing")
+	require.Equal(t, 1, sentinelRows)
 
 	// Sixteen children over eight leaves, each of a parent with its own position: each takes its own
 	// parent's copy, not its leaf group's first.
@@ -241,26 +256,43 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 		want[c] = lane.Pack(3, uint64(100+i))
 	}
 
-	fill, err = FillLaneParentCopies(ctx, pool)
+	fill, err = FillLaneParentCopies(ctx, pool, sentinel)
 	require.NoError(t, err)
-	require.Equal(t, int64(16), fill.Written)
+	// The sixteen parents' own copies take the marker, since their inputs name no stored transaction.
+	require.Equal(t, int64(32), fill.Written)
+	require.Equal(t, int64(16), fill.Marked)
 
 	for c, pos := range want {
 		require.Equal(t, []uint64{pos}, copyOf(t, ctx, s, "tx_ident", c))
 	}
 
-	// Inpoints that do not decode give no copy and are counted.
+	// Inpoints that do not decode give no copy, and neither does a parent whose rows exist but hold
+	// no position: the marker is only for a parent with no rows.
 	faulty := childOf(t, mkTx(t, 1, 30_000), 0)
 	_, err = s.Create(ctx, faulty, 101)
 	require.NoError(t, err)
 	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\x05'::bytea, parent_lane_positions = NULL WHERE txid = $1`, faulty.TxIDChainHash()[:])
 	require.NoError(t, err)
 
-	fill, err = FillLaneParentCopies(ctx, pool)
+	unnumbered := mkTx(t, 1, 31_000)
+	_, err = s.Create(ctx, unnumbered, 100)
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = $2 WHERE txid = $1`, unnumbered.TxIDChainHash()[:], lane.AppendPosition(nil, marker))
+	require.NoError(t, err)
+
+	ofUnnumbered := childOf(t, unnumbered, 0)
+	_, err = s.Create(ctx, ofUnnumbered, 101)
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = NULL WHERE txid = $1`, ofUnnumbered.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	fill, err = FillLaneParentCopies(ctx, pool, sentinel)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), fill.InpointsFaulty)
+	require.Equal(t, int64(1), fill.ParentNoPosition)
 	require.Zero(t, fill.Written)
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", faulty))
+	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofUnnumbered))
 }
 
 // The coin step gives each unspent output of a source's transaction its position, never over one it
@@ -528,7 +560,7 @@ func TestLaneConversionWritesFailWithoutWriting(t *testing.T) {
 
 	_, err = WriteLanePositions(cancelled, pool, []LanePosition{{TxID: *tx.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 2)}})
 	require.Error(t, err)
-	_, err = FillLaneParentCopies(cancelled, pool)
+	_, err = FillLaneParentCopies(cancelled, pool, nil)
 	require.Error(t, err)
 	_, err = heldLanePositions(cancelled, pool, map[chainhash.Hash]struct{}{*tx.TxIDChainHash(): {}})
 	require.Error(t, err)

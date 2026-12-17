@@ -262,7 +262,7 @@ type laneConversionOptions struct {
 // (utxosetConversionWriter); a test stands in for it.
 type laneConversionWriter interface {
 	WritePositions(ctx context.Context, items []utxoset.LanePosition) (utxoset.LaneWriteCounts, error)
-	FillParentCopies(ctx context.Context) (utxoset.ParentCopyFill, error)
+	FillParentCopies(ctx context.Context, sentinelRow func(context.Context) error) (utxoset.ParentCopyFill, error)
 	WriteCoins(ctx context.Context, source utxoset.CoinSource, out io.Writer) (int64, error)
 	RecoverCoinStep(ctx context.Context, out io.Writer) error
 }

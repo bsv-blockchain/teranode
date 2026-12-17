@@ -47,8 +47,9 @@ var conversionWritesAccepts = map[Count]bool{
 	// A coinbase record stored before coinbases took lane 254: its position is checked against its
 	// block's rows like any record's, and the repair adds it there. Its coin is counted as skipped.
 	OwnCoinbaseElsewhere: true,
-	// A utxoset record written below the checkpoint stores no inpoints, so no copy can be built. At
-	// lanes nothing reads a child's copy (orchestrator, 15 Dec; bsv-blockchain/teranode#2563).
+	// A utxoset record written below the checkpoint stores no inpoints, so no copy can be built. Such
+	// a record is mined, and at lanes the copies read are unmined transactions' (block assembly's
+	// reload), so nothing reads its copy (orchestrator, 15 Dec; bsv-blockchain/teranode#2563).
 	ParentsNoInputs: true,
 	// Blocks from before shadow: each record such a block holds, and each coin except a coinbase's
 	// outside lane 254 (counted as skipped), is checked on its own against its block's rows, so the

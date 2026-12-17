@@ -59,8 +59,8 @@ func (w utxosetConversionWriter) WritePositions(ctx context.Context, items []utx
 	return utxoset.WriteLanePositions(ctx, w.pool, items)
 }
 
-func (w utxosetConversionWriter) FillParentCopies(ctx context.Context) (utxoset.ParentCopyFill, error) {
-	return utxoset.FillLaneParentCopies(ctx, w.pool)
+func (w utxosetConversionWriter) FillParentCopies(ctx context.Context, sentinelRow func(context.Context) error) (utxoset.ParentCopyFill, error) {
+	return utxoset.FillLaneParentCopies(ctx, w.pool, sentinelRow)
 }
 
 func (w utxosetConversionWriter) WriteCoins(ctx context.Context, source utxoset.CoinSource, out io.Writer) (int64, error) {
@@ -334,14 +334,16 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 		return wrote, err
 	}
 
-	fill, err := w.FillParentCopies(ctx)
+	// A parent with no rows gets lane 255 position 1, covered by the genesis row the scan's fill
+	// writes for a spent slot too.
+	fill, err := w.FillParentCopies(ctx, backfillSentinelRow(src, chain))
 	if err != nil {
 		return wrote, err
 	}
 
 	wrote += fill.Written
-	_, _ = fmt.Fprintf(out, "write: parent copies written %d; not written: a parent holds no position %d, a parent's rows hold different positions %d, inpoints unreadable %d\n",
-		fill.Written, fill.ParentGone, fill.ParentsDiffer, fill.InpointsFaulty)
+	_, _ = fmt.Fprintf(out, "write: parent copies written %d, of them with lane 255 position 1 for a parent with no rows %d; not written: a parent's rows hold no position %d, a parent's rows hold different positions %d, inpoints unreadable %d\n",
+		fill.Written, fill.Marked, fill.ParentNoPosition, fill.ParentsDiffer, fill.InpointsFaulty)
 
 	return wrote, nil
 }

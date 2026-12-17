@@ -41,6 +41,9 @@ type fakeConversionStore struct {
 	writeCalls, failWrite int
 	failFill, failCoins   bool
 
+	// markGone has the fill write the genesis row, as for a parent with no rows, before failFill.
+	markGone bool
+
 	// failAfterCoins kills a run after its last coin write and before it puts max_wal_size back;
 	// walLowered is then left true until a run restores it.
 	failAfterCoins, walLowered bool
@@ -167,7 +170,13 @@ func (f *fakeConversionStore) RecoverCoinStep(context.Context, io.Writer) error 
 	return nil
 }
 
-func (f *fakeConversionStore) FillParentCopies(context.Context) (utxoset.ParentCopyFill, error) {
+func (f *fakeConversionStore) FillParentCopies(ctx context.Context, sentinelRow func(context.Context) error) (utxoset.ParentCopyFill, error) {
+	if f.markGone {
+		if err := sentinelRow(ctx); err != nil {
+			return utxoset.ParentCopyFill{}, err
+		}
+	}
+
 	if f.failFill {
 		return utxoset.ParentCopyFill{}, errors.NewStorageError("killed while writing parent copies")
 	}
@@ -242,6 +251,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 		{name: "mid unspent outputs", store: func(f *fakeConversionStore) { f.failCoins = true }},
 		{name: "after the unspent outputs, before max_wal_size is put back", store: func(f *fakeConversionStore) { f.failAfterCoins = true }},
 		{name: "mid parent copies", store: func(f *fakeConversionStore) { f.failFill = true }},
+		{name: "after the genesis row, before the parent copies", store: func(f *fakeConversionStore) { f.markGone, f.failFill = true, true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newLaneConversionHarness(t)
@@ -282,6 +292,14 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 
 			require.True(t, c.finished(), out)
 			require.Contains(t, out, "recorded conversion segment 1 complete: positions 2 to 5")
+
+			if store.markGone {
+				walked, _, wErr := audit.WalkMainChain(c.ctx, c.chain, 0)
+				require.NoError(t, wErr)
+				held, hErr := holdsSentinelRow(c.ctx, c.chain, walked.Blocks[0].ID)
+				require.NoError(t, hErr)
+				require.True(t, held, "the run after the kill writes the same genesis row again")
+			}
 			require.False(t, store.walLowered, "max_wal_size is put back before the segment completes")
 
 			segs := c.segments()
