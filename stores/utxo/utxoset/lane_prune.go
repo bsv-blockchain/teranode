@@ -33,9 +33,9 @@ import (
 // the rows the probe judged. They are the only rows where the lane rule can delete what today keeps,
 // the direction that loses a live coin, and on mainnet the scan of a large partition can outlast the
 // budget below (spend_journal_3391 did), so in scan order they could go unjudged. The judging must not slow the drops,
-// so it is bounded three ways. A pass judges
-// only when it retires a single journal partition, as it does at the tip once every 288 blocks; a
-// pass catching up a backlog judges none of them (unjudged backlog). A pass spends at most
+// so it is bounded three ways. A pass judges only when it retires a single journal partition, as it
+// does at the tip once per journal partition width (288 blocks at the reference retention of 288);
+// a pass catching up a backlog judges none of them (unjudged backlog). A pass spends at most
 // laneJudgePassBudget judging; an error or the budget ends a partition's judging (unjudged
 // leaf_error) and the drop goes on. The rows judged before then stay in the counts, so for that
 // partition the counts cover only the rows read before it stopped; its log line says how many of the
