@@ -176,6 +176,12 @@ func (m *MockUtxostore) DeleteComplete(ctx context.Context, hash *chainhash.Hash
 	return args.Error(0)
 }
 
+// DeleteCompleteAndUnspend mocks taking back one submission's record and spends.
+func (m *MockUtxostore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error {
+	args := m.Called(ctx, hash, spends, created)
+	return args.Error(0)
+}
+
 // EndCreateFirstRollback mocks ending the rollback of a record.
 func (m *MockUtxostore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	args := m.Called(ctx, hash, attempt)

@@ -1134,6 +1134,17 @@ func (w *nettedWrite) spendOutsideInChunk(ctx context.Context, dbTx pgx.Tx, run 
 		return false, err
 	}
 
+	// Every transaction of a list is a create, so a replayed spend of one whose record the store no
+	// longer holds is refused here as on the other create routes.
+	ids := make([]*chainhash.Hash, len(idx))
+	for i, k := range idx {
+		ids[i] = &run.its[k].txid
+	}
+
+	if err := w.s.refuseRecreatedReplays(ctx, dbTx, plan, ids); err != nil {
+		return false, err
+	}
+
 	failed := false
 
 	for i, k := range idx {

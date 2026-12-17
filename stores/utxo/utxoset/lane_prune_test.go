@@ -11,6 +11,7 @@ import (
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -1014,6 +1015,26 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLanesRetiredFullySpentTransactionIsNotCreatedAgain: a settled transaction whose outputs are all
+// spent is retired at lanes; offered again, it must not be created a second time with spendable
+// outputs, which would let its already spent outputs be spent again.
+func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+	require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled), "every output of the settled transaction is spent")
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction is retired")
+
+	_, _, err = s.SpendAndCreate(ctx, f.settled, 1_728, utxo.WithLanePosition(retireSettledPos))
+	require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
+
+	require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled), "no second set of outputs")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "no second identity row")
 }
 
 // TestLanesRetirementKilledBeforeTheCarryIsRerunSafely: a carry failing after a committed retirement

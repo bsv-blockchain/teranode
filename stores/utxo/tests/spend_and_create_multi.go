@@ -493,11 +493,19 @@ type crashAfterSpendStore struct {
 	utxostore.Store
 	crashAt chainhash.Hash
 	cancel  context.CancelFunc
+	// atomic is for a store whose SpendAndCreate writes the spend and the create in one
+	// transaction: a crash can only land before it or after it, so the transaction completes.
+	atomic bool
 }
 
 func (c *crashAfterSpendStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
 	if *tx.TxIDChainHash() == c.crashAt {
-		_, spends, err := c.Store.SpendAndCreate(ctx, tx, h, utxostore.WithSpendOnly(), utxostore.WithIgnoreLocked(true))
+		only := utxostore.WithSpendOnly()
+		if c.atomic {
+			only = func(*utxostore.CreateOptions) {}
+		}
+
+		_, spends, err := c.Store.SpendAndCreate(ctx, tx, h, only, utxostore.WithIgnoreLocked(true))
 		c.cancel()
 
 		if err != nil {
@@ -517,6 +525,17 @@ func (c *crashAfterSpendStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, h 
 // as one list and once cut in two. The final records must match a clean run, and
 // no output may be spent by two transactions.
 func SpendAndCreateMultiRepeatAtCutPoints(t *testing.T, db utxostore.Store) {
+	repeatAtCutPoints(t, db, false)
+}
+
+// SpendAndCreateMultiRepeatAtCutPointsAtomic is SpendAndCreateMultiRepeatAtCutPoints for a store whose
+// SpendAndCreate is one transaction, which no crash can split between the spend and the create.
+// Such a store may refuse a create whose spends an earlier spend-only call made.
+func SpendAndCreateMultiRepeatAtCutPointsAtomic(t *testing.T, db utxostore.Store) {
+	repeatAtCutPoints(t, db, true)
+}
+
+func repeatAtCutPoints(t *testing.T, db utxostore.Store, atomic bool) {
 	const (
 		height = 600
 		levels = 4
@@ -556,7 +575,7 @@ func SpendAndCreateMultiRepeatAtCutPoints(t *testing.T, db utxostore.Store) {
 				cancel()
 			}
 
-			wrapper := &crashAfterSpendStore{Store: db, cancel: cancel}
+			wrapper := &crashAfterSpendStore{Store: db, cancel: cancel, atomic: atomic}
 			if cut.crash >= 0 {
 				wrapper.crashAt = *w.Txs[cut.crash].TxIDChainHash()
 			}

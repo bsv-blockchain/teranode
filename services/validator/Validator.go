@@ -80,19 +80,14 @@ const (
 	// a bounded retry rather than none at all.
 	defaultBlockAssemblyShedRetryTimeout = 2 * time.Second
 
-	// shedUnwindVerifyAttempts and shedUnwindVerifyBackoff bound ONE verify pass, and
-	// the unwind runs two of them on the created-record shape — one confirming Delete
-	// actually deleted, one immediately before the unspend confirming the record has
-	// not come back (see unwindShed). So the worst case across an unwind is twice
-	// these numbers, which is what the sizing rule in the longdescs is keyed on.
-	//
-	// Within a pass, a single read conflates "the record survived" with "the read
-	// failed", and only the first justifies aborting; retrying converts most transient
-	// store errors into a definitive answer before the unwind gives up. Small on
-	// purpose: this runs on a path that only executes when the node is already
-	// shedding.
-	shedUnwindVerifyAttempts = 3
-	shedUnwindVerifyBackoff  = 5 * time.Millisecond
+	// shedUnwindVerifyAttempts bounds ONE verify pass of a store that unwinds in steps
+	// (utxo.DeleteCompleteThenUnspend), which runs two of them on the created-record
+	// shape — one confirming the delete actually deleted, one immediately before the
+	// unspend confirming the record has not come back. So the worst case across an
+	// unwind is twice this number, which is what the sizing rule in the longdescs is
+	// keyed on. A store that unwinds in one database transaction (utxoset) runs no
+	// verify pass.
+	shedUnwindVerifyAttempts = utxo.UnwindVerifyAttempts
 
 	// defaultHandoffRoundTripSlack is the allowance added to block assembly's own
 	// bounded queue wait when sizing the per-attempt hand-off deadline. It covers the
@@ -115,7 +110,7 @@ const (
 	// more in it than the name suggests: the complete delete (a master read, the master
 	// delete, then on a paginated transaction the batched pagination-child passes and
 	// the blob deletes), then TWO verify passes of up to shedUnwindVerifyAttempts reads
-	// each with shedUnwindVerifyBackoff between them, then the Unspend — all sharing
+	// each with a short pause between them, then the Unspend — all sharing
 	// this one deadline. Under a slow store each pass therefore gets fewer attempts than
 	// shedUnwindVerifyAttempts before the context short-circuits it, and the second pass
 	// can be cut short entirely by a budget the cascade and the first pass already
@@ -3969,171 +3964,59 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	ctx, cancel := context.WithTimeout(ctx, v.shedUnwindTimeout())
 	defer cancel()
 
-	txHash := tx.TxIDChainHash()
-
-	// pendingErr carries a delete failure whose residue was proved harmless past the
-	// unspend, so a caller observing the outcome still sees the failure.
-	var pendingErr error
-
-	// failureCounted keeps shed_unwind_failures_total per-unwind. The residue arm
-	// below counts a delete failure and then falls through to the unspend, so without
-	// this a single unwind that failed twice would move the counter twice.
-	failureCounted := false
-
-	if createdRecord {
-		deleteErr := v.utxoStore.DeleteComplete(ctx, txHash)
-		if deleteErr != nil {
-			prometheusValidatorShedUnwindFailures.Inc()
-
-			failureCounted = true
-		}
-
-		// Verify-after-delete: only unspend once the record is provably gone. The
-		// read-back runs even after a failed delete: under the master-first cascade a
-		// failure can mean either "nothing was touched" or "the master is gone and the
-		// residue is unreachable", and only the master read tells the two apart.
-		gone, verifyErr := v.verifyRecordDeleted(ctx, txHash)
-
-		switch {
-		case gone && deleteErr != nil:
-			prometheusValidatorShedUnwindResidue.Inc()
-			v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so nothing mineable survives and the inputs are being unspent; orphan pagination children may remain until a create of the same transaction adopts them, and an external blob may remain and simply be kept by that create, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), deleteErr)
-
-			pendingErr = deleteErr
-		case gone:
-			// Provably deleted; fall through to the unspend.
-		case verifyErr == nil && deleteErr != nil:
-			v.logger.Errorf("[unwindShed][%s] complete delete failed with the master record still present, so the transaction is intact and stays locked for the unmined reload to restore, outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), deleteErr)
-
-			return deleteErr
-		case verifyErr == nil:
-			prometheusValidatorShedUnwindAborted.Inc()
-			v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
-
-			return errors.NewProcessingError("[unwindShed][%s] record survived a successful delete", txID)
-		default:
-			prometheusValidatorShedUnwindUnverified.Inc()
-			v.logger.Errorf("[unwindShed][%s] could not confirm the shed transaction record was deleted after %d attempts; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, shedUnwindVerifyAttempts, unwindOutpoints(spentUtxos), verifyErr)
-
-			return verifyErr
-		}
+	err := v.utxoStore.DeleteCompleteAndUnspend(ctx, tx.TxIDChainHash(), spentUtxos, createdRecord)
+	if err == nil {
+		return nil
 	}
 
-	if len(spentUtxos) == 0 {
-		return pendingErr
-	}
-
-	// BOTH shapes must prove no record owns these spends before freeing them, so this
-	// gate is deliberately NOT conditioned on createdRecord:
-	//
-	//   - created-record shape: the record can REAPPEAR between the delete and here.
-	//     There is no tombstone, so a concurrent submission of the same txid recreates
-	//     it and its spends are indistinguishable from ours (SpendingData is
-	//     {txid, vin}).
-	//   - spend-only shape (SkipUtxoCreation): this call created nothing, so it never
-	//     took the already-exists early return and a record for this txid can have
-	//     pre-existed the whole call. The store's spend is idempotent for the same
-	//     spender, so the spend succeeded against it and the ownership check cannot
-	//     tell the two submissions apart. Any record present is therefore one this
-	//     call does not own.
-	//
-	// Unspending in either case would free inputs a live transaction owns, which is
-	// consensus-visible; leaving them spent is node-local and recoverable, so every
-	// abort arm fails closed.
-	//
-	// The abort arms are kept apart because they are different operator problems: a
-	// readable record after a delete this call performed means a competing submission
-	// recreated it, a readable record on the spend-only shape means one was there all
-	// along, and a read that kept failing establishes nothing at all. Folding them
-	// would make shed_unwind_reappeared_total unusable as the signal that per-txid
-	// serialisation is actually needed.
-	//
-	// Residual, not closed here: a record DAH-evicted while still mined reads as
-	// absent, so the gate allows the unspend. That is a pre-existing property of the
-	// whole unwind — the created-record shape has the same hole via a resubmission
-	// whose record has been evicted — and closing it needs a mined-outpoint proof the
-	// unwind has no cheap way to obtain.
-	gone, verifyErr := v.verifyRecordDeleted(ctx, txHash)
-
-	switch {
-	case gone:
-		// Provably nothing to protect; fall through to the unspend.
-	case verifyErr == nil && createdRecord:
-		prometheusValidatorShedUnwindReappeared.Inc()
-		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
-
-		return errors.NewProcessingError("[unwindShed][%s] record reappeared before unspend", txID)
-	case verifyErr == nil:
-		prometheusValidatorShedUnwindUnownedRecord.Inc()
-		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
-
-		return errors.NewProcessingError("[unwindShed][%s] record present on the spend-only shed shape", txID)
-	default:
-		prometheusValidatorShedUnwindUnverified.Inc()
-		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction after %d attempts; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, shedUnwindVerifyAttempts, unwindOutpoints(spentUtxos), verifyErr)
-
-		return verifyErr
-	}
-
-	if err := v.utxoStore.Unspend(ctx, spentUtxos); err != nil {
-		// One unwind, one failure. The residue arm above falls through to here with a
-		// delete failure already counted, and the metrics reference asks operators to
-		// pair this counter with the residue and aborted counters — arithmetic that
-		// only works if it counts unwinds rather than failing operations.
-		if !failureCounted {
-			prometheusValidatorShedUnwindFailures.Inc()
-		}
-
-		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable and need operator recovery: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
+	var unwindErr *utxo.UnwindError
+	if !errors.As(err, &unwindErr) {
+		// A store that names no outcome is read as one that touched nothing it could not take back:
+		// the inputs stay spent, which is the fail-closed side.
+		prometheusValidatorShedUnwindFailures.Inc()
+		v.logger.Errorf("[unwindShed][%s] unwind failed; outpoints %s may stay spent and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
 
 		return err
 	}
 
-	return pendingErr
-}
-
-// verifyRecordDeleted reports whether the record is provably gone, retrying a failed
-// read a bounded number of times before giving up.
-//
-// Return shapes:
-//
-//	(true, nil)    ErrTxNotFound: provably deleted, safe to unspend.
-//	(false, nil)   the record is readable, so the delete did not reach the record
-//	               (a decorator whose delete only touches its cache is the
-//	               illustrative case). Conclusive, so it is not retried.
-//	(false, err)   inconclusive after every attempt. The caller fails closed.
-//
-// The wait between attempts selects on ctx.Done() so shedUnwindTimeout actually cuts
-// the retry short rather than being carried and ignored.
-func (v *Validator) verifyRecordDeleted(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
-	var lastErr error
-
-	for attempt := 0; attempt < shedUnwindVerifyAttempts; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(shedUnwindVerifyBackoff)
-
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-
-				return false, ctx.Err()
-			case <-timer.C:
-			}
-		}
-
-		err := v.utxoStore.GetMeta(ctx, txHash, &meta.Data{})
-
-		switch {
-		case err == nil:
-			return false, nil
-		case errors.Is(err, errors.ErrTxNotFound):
-			return true, nil
-		default:
-			lastErr = err
-		}
+	// One unwind, one failure: a delete failure and a later unspend failure in the same unwind
+	// count once, because the metrics reference pairs this counter with the residue and aborted
+	// counters.
+	if unwindErr.DeleteErr != nil || unwindErr.Outcome == utxo.UnwindUnspendFailed {
+		prometheusValidatorShedUnwindFailures.Inc()
 	}
 
-	return false, lastErr
+	// A delete that failed after the master record was gone leaves only unreachable residue, and the
+	// unwind went on to the unspend, whether or not that then succeeded.
+	if unwindErr.Outcome == utxo.UnwindResidue || (unwindErr.Outcome == utxo.UnwindUnspendFailed && unwindErr.DeleteErr != nil) {
+		prometheusValidatorShedUnwindResidue.Inc()
+		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so nothing mineable survives and the inputs are being unspent; orphan pagination children may remain until a create of the same transaction adopts them, and an external blob may remain and simply be kept by that create, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
+	}
+
+	switch unwindErr.Outcome {
+	case utxo.UnwindResidue:
+	case utxo.UnwindDeleteFailed:
+		v.logger.Errorf("[unwindShed][%s] complete delete failed with the master record still present, so the transaction is intact and stays locked for the unmined reload to restore, outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
+	case utxo.UnwindRecordSurvived:
+		prometheusValidatorShedUnwindAborted.Inc()
+		v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
+	case utxo.UnwindDeleteUnverified:
+		prometheusValidatorShedUnwindUnverified.Inc()
+		v.logger.Errorf("[unwindShed][%s] could not confirm the shed transaction record was deleted after %d attempts; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, utxo.UnwindVerifyAttempts, unwindOutpoints(spentUtxos), err)
+	case utxo.UnwindReappeared:
+		prometheusValidatorShedUnwindReappeared.Inc()
+		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+	case utxo.UnwindUnownedRecord:
+		prometheusValidatorShedUnwindUnownedRecord.Inc()
+		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+	case utxo.UnwindAbsenceUnverified:
+		prometheusValidatorShedUnwindUnverified.Inc()
+		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction after %d attempts; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, utxo.UnwindVerifyAttempts, unwindOutpoints(spentUtxos), err)
+	default:
+		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable and need operator recovery: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
+	}
+
+	return err
 }
 
 // unwindOutpoints renders a spend set as a single-line, comma-separated

@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -769,11 +770,11 @@ func TestChildTakesItsParentsLanePositionsFromItsSpends(t *testing.T) {
 		require.NoError(t, err)
 
 		child := childOf(t, parent, 0)
-		_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly())
+		_, _, err = s.SpendAndCreate(ctx, child, 101)
 		require.NoError(t, err)
 
 		_, spends, err := s.SpendAndCreate(ctx, child, 101)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, errors.ErrTxExists, "the repeat finds the record its first offer created")
 
 		want := expectedParentLanes(t, s, ctx, child)
 		require.Equal(t, want, lane.AppendPositions(nil, utxo.SpendLanePositions(child, spends)), "the replay answers the parent's position")

@@ -8,6 +8,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
 
 // deleteTxSQL removes every trace of a transaction: its UTXOs, the undo records for those
@@ -320,4 +321,132 @@ func (s *Store) deleteLeaf(ctx context.Context, q querier, group deleteLeafGroup
 // which is the idempotence DeleteComplete requires.
 func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	return s.Delete(ctx, hash)
+}
+
+// unwindPresenceSQL counts what the store holds of one transaction for the spend-only shape of
+// DeleteCompleteAndUnspend: its identity row, its containment rows at or above the claim floor
+// ($5, inlined with the leaf, $1) and its outputs, each share-locked so none can go before the
+// restore commits.
+const unwindPresenceSQL = `
+SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
+                               WHERE i.leaf = $1::smallint AND i.txid = $2::bytea
+                                 FOR SHARE OF i) AS a)
+     + (SELECT count(*) FROM (SELECT 1 FROM tx_mined m
+                               WHERE m.txid = $2::bytea AND m.mined_height >= $5::int
+                                 FOR SHARE OF m) AS b)
+     + (SELECT count(*) FROM (SELECT 1 FROM utxo u
+                               WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
+                               ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
+
+// DeleteCompleteAndUnspend deletes the transaction's record, when created, and restores the coins
+// its spends took, in one database transaction, so a crash leaves both done or neither.
+//
+// It first takes the transaction's advisory lock (lockTxids), which every create of the
+// transaction takes before it writes, so no create of it can land between the delete and the
+// restore, and none can see the record gone while the coins are still taken. The record cannot
+// come back before the restore, so the read-backs the stepwise form needs (DeleteCompleteThenUnspend)
+// have nothing to find here. Then it takes the identity and containment rows, as Delete does, and
+// deletes; with created false it instead refuses while any identity row, containment row or output
+// of the transaction exists. The restore follows. A restore that cannot account for every spend
+// rolls the whole transaction back, leaving the record and the spends as they were.
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	failed := utxo.UnwindAbsenceUnverified
+	if created {
+		failed = utxo.UnwindDeleteFailed
+	}
+
+	if hash == nil {
+		return &utxo.UnwindError{Outcome: failed, Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] nil hash")}
+	}
+
+	req, err := newUnspendRequest(spends, false)
+	if err != nil {
+		return &utxo.UnwindError{Outcome: failed, Err: err}
+	}
+
+	var (
+		unowned, commitFailed bool
+		res                   unspendResult
+	)
+
+	err = withDeadlockRetry(ctx, "delete and unspend", func() (err error) {
+		unowned, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
+		return err
+	})
+
+	switch {
+	case err != nil && commitFailed:
+		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteUnverified, Err: err}
+	case err != nil && created:
+		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteFailed, DeleteErr: err, Err: err}
+	case err != nil:
+		return &utxo.UnwindError{Outcome: utxo.UnwindUnspendFailed, Err: err}
+	case unowned:
+		return &utxo.UnwindError{Outcome: utxo.UnwindUnownedRecord,
+			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] record present on the spend-only shape", hash)}
+	}
+
+	if res.repaired > 0 {
+		unspendRepaired.Add(float64(res.repaired))
+	}
+
+	return nil
+}
+
+// deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
+// refused because the store holds something of the transaction; nothing is written then.
+// commitFailed reports a failed commit, whose outcome is unknown.
+func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, commitFailed bool, res unspendResult, err error) {
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	if err = s.lockTxids(ctx, dbTx, [][]byte{hash[:]}); err != nil {
+		return false, false, res, err
+	}
+
+	leaf := LeafFor(hash[:])
+
+	if created {
+		var idents, mined int64
+
+		if err = dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), [][]byte{hash[:]}).Scan(&idents, &mined); err != nil {
+			return false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
+		}
+
+		if err = s.deleteIn(ctx, dbTx, []chainhash.Hash{hash}); err != nil {
+			return false, false, res, err
+		}
+	} else {
+		var held int64
+
+		if err = dbTx.QueryRow(ctx, inline(unwindPresenceSQL, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
+			hash[:], Pack(hash[:], 0), Pack(hash[:], ^uint32(0))).Scan(&held); err != nil {
+			return false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
+		}
+
+		if held > 0 {
+			return true, false, res, nil
+		}
+	}
+
+	if len(req.ukeys) > 0 {
+		if res, err = s.restoreIn(ctx, dbTx, req); err != nil {
+			return false, false, res, err
+		}
+
+		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
+			return false, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
+				res.restored, res.alreadyLive, res.otherOwner, res.requested)
+		}
+	}
+
+	if err = dbTx.Commit(ctx); err != nil {
+		return false, true, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] commit", err)
+	}
+
+	return false, false, res, nil
 }

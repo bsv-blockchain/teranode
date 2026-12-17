@@ -180,6 +180,10 @@ func (m *MockUTXOStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash
 	return nil
 }
 
+func (m *MockUTXOStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return nil
+}
+
 func (m *MockUTXOStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
 )
@@ -81,7 +82,10 @@ SELECT k.vin, u.flags, u.spendable_from, u.hash_override
 // It is a batch of one, deliberately sharing planSpends and runSpendPlan with the multi-item
 // form. The predicates that authorise a spend are consensus rules, and two copies of them is a
 // defect waiting for one to be edited alone.
-func (s *Store) spendIn(ctx context.Context, q pgx.Tx, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
+//
+// createID is the id the caller creates tx under after the spend, or nil for a spend-only call; a
+// creating call's replayed spends are checked by refuseRecreatedReplays.
+func (s *Store) spendIn(ctx context.Context, q pgx.Tx, tx *bt.Tx, blockHeight uint32, createID *chainhash.Hash, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	if tx == nil || tx.IsCoinbase() {
 		return nil, nil
 	}
@@ -94,6 +98,10 @@ func (s *Store) spendIn(ctx context.Context, q pgx.Tx, tx *bt.Tx, blockHeight ui
 	plan := planSpends([]*spendItem{{tx: tx, blockHeight: blockHeight, ignoreFlags: flags}})
 
 	if err := s.runSpendPlan(ctx, q, plan); err != nil {
+		return nil, err
+	}
+
+	if err := s.refuseRecreatedReplays(ctx, q, plan, []*chainhash.Hash{createID}); err != nil {
 		return nil, err
 	}
 

@@ -65,6 +65,9 @@ type spendPlan struct {
 	// (planRecordedSpends) rather than from transactions. Its items carry no input, so the
 	// claim is the record's UTXO hash, checked by recordedClaimMismatch.
 	recorded bool
+	// replayed[i] lists the inputs of item i that namePlanSpenders accepted as a replay of the
+	// item's own earlier spend. refuseRecreatedReplays reads it.
+	replayed map[int][]int
 }
 
 // spendGuardMask is the set of UTXO flags that refuse a spend for one caller's options.
@@ -784,6 +787,14 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 				decorateInput(in, satoshis, script, hashOverride)
 			}
 
+			if sp.Err == nil {
+				if p.replayed == nil {
+					p.replayed = make(map[int][]int)
+				}
+
+				p.replayed[p.owner[k]] = append(p.replayed[p.owner[k]], p.ownerVin[k])
+			}
+
 			continue
 		}
 
@@ -817,6 +828,122 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 	}
 
 	return s.nameUnknownParents(ctx, q, p)
+}
+
+// recreateProbeSQL returns the place in its arrays of each transaction the store holds nothing of:
+// no identity row, no containment row at or above the claim floor ($6, inlined), and no output.
+// Each probe share-locks what it finds, so the pruner cannot retire that identity row and a
+// spender cannot take that output before the create's claim reads them. The rows come in txid
+// order, which is the order the caller sorts them in, so two creates lock in the same order.
+const recreateProbeSQL = `
+SELECT t.k
+  FROM unnest($1::int[], $2::smallint[], $3::bytea[], $4::uuid[], $5::uuid[]) AS t(k, leaf, txid, lo, hi)
+ WHERE NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM tx_ident i
+                                   WHERE i.leaf = t.leaf AND i.txid = t.txid
+                                     FOR SHARE OF i) AS a)
+   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM tx_mined m
+                                   WHERE m.txid = t.txid AND m.mined_height >= $6::int
+                                   LIMIT 1 FOR SHARE OF m) AS b)
+   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM utxo u
+                                   WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
+                                   ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
+
+// refuseRecreatedReplays refuses the create of a transaction whose spends passed only as a replay
+// of its own earlier spends while the store holds nothing else of it. Such a transaction was
+// stored, its outputs were all spent, and the pruner has removed its record since; creating it
+// again would give back outputs that are already spent. Each replayed input of such an item gets
+// ErrUtxoSpendingTxPruned, so the caller rejects the item and keeps nothing of it.
+//
+// ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
+// Only an item with a replayed input and no failed input is probed, so a first spend, which is the
+// usual case, costs nothing here. It runs inside the caller's database transaction, after the spend
+// and before the create's claim, with the item's advisory lock already held.
+func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPlan, ids []*chainhash.Hash) error {
+	if len(p.replayed) == 0 {
+		return nil
+	}
+
+	// A transaction offered twice in one batch: the copy whose spends this statement made creates it
+	// below, and the other copy's spends read as a replay of them. That copy gets ErrTxExists from
+	// the claim, so it is not probed.
+	takenHere := make(map[chainhash.Hash]bool)
+
+	for i, id := range ids {
+		if id == nil || len(p.replayed[i]) == len(p.perItem[i]) {
+			continue
+		}
+
+		if failures, _ := countSpendFailures(p.perItem[i]); failures == 0 {
+			takenHere[*id] = true
+		}
+	}
+
+	items := make([]int, 0, len(p.replayed))
+
+	for i, vins := range p.replayed {
+		if len(vins) == 0 || i >= len(ids) || ids[i] == nil || takenHere[*ids[i]] {
+			continue
+		}
+
+		if failures, _ := countSpendFailures(p.perItem[i]); failures > 0 {
+			continue
+		}
+
+		items = append(items, i)
+	}
+
+	if len(items) == 0 {
+		return nil
+	}
+
+	sort.Slice(items, func(a, b int) bool { return bytes.Compare(ids[items[a]][:], ids[items[b]][:]) < 0 })
+
+	ks := make([]int32, 0, len(items))
+	leaves := make([]int16, 0, len(items))
+	txids := make([][]byte, 0, len(items))
+	los := make([][16]byte, 0, len(items))
+	his := make([][16]byte, 0, len(items))
+
+	for _, i := range items {
+		id := ids[i]
+		ks = append(ks, int32(i)) //nolint:gosec // bounded by batch size
+		leaves = append(leaves, LeafFor(id[:]))
+		txids = append(txids, id[:])
+		los = append(los, Pack(id[:], 0))
+		his = append(his, Pack(id[:], ^uint32(0)))
+	}
+
+	rows, err := q.Query(ctx, inline(recreateProbeSQL, lit{6, int64(s.claimFloor())}), ks, leaves, txids, los, his)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Spend] probe replayed transactions", err)
+	}
+
+	defer rows.Close()
+
+	var gone []int
+
+	for rows.Next() {
+		var k int32
+		if err := rows.Scan(&k); err != nil {
+			return errors.NewStorageError("[utxoset][Spend] probe replayed transactions scan", err)
+		}
+
+		gone = append(gone, int(k))
+	}
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][Spend] probe replayed transactions rows", err)
+	}
+
+	for _, i := range gone {
+		for _, vin := range p.replayed[i] {
+			sp := p.perItem[i][vin]
+			sp.Err = errors.NewUtxoSpendingTxPrunedError("[utxoset] utxo %s:%d was spent by %s, whose record the store no longer holds",
+				sp.TxID, sp.Vout, ids[i])
+		}
+	}
+
+	return nil
 }
 
 // parentKnownSQL asks, for a set of outpoints, whether the store holds the parent transaction

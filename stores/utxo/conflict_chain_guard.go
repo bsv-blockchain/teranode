@@ -247,6 +247,21 @@ func (s *chainProtectedConflictStore) Unspend(ctx context.Context, spends []*Spe
 	return s.Store.Unspend(ctx, spends, locked...)
 }
 
+// DeleteCompleteAndUnspend applies Unspend's check to the spends before the call reaches the store,
+// which would otherwise reverse them without it.
+func (s *chainProtectedConflictStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error {
+	var owners hashSet
+	for _, sp := range spends {
+		if sp != nil && sp.SpendingData != nil && sp.SpendingData.TxID != nil {
+			owners.add(*sp.SpendingData.TxID)
+		}
+	}
+	if err := s.checkUnconfirmed(ctx, owners.order); err != nil {
+		return err
+	}
+	return s.Store.DeleteCompleteAndUnspend(ctx, hash, spends, created)
+}
+
 var prometheusConflictWALCompletionFailures = promauto.NewCounter(prometheus.CounterOpts{
 	Namespace: "teranode", Subsystem: "utxo", Name: "conflict_wal_completion_failures_total",
 	Help: "Conflict WAL completion writes that failed; the operation remains pending",
