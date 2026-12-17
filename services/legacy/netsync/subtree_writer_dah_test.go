@@ -69,6 +69,24 @@ func (s *dahCapturingScheduler) dahFor(t *testing.T, key []byte, fileType filefo
 	return dah
 }
 
+// dahCapturingFileStore is a file blob store whose deletion schedule the test can read back.
+func dahCapturingFileStore(t *testing.T) (*file.File, *dahCapturingScheduler) {
+	t.Helper()
+
+	storeURL, err := url.Parse("file://" + t.TempDir())
+	require.NoError(t, err)
+
+	scheduler := newDAHCapturingScheduler()
+
+	store, err := file.New(ulogger.TestLogger{}, storeURL,
+		options.WithBlobDeletionScheduler(scheduler),
+		options.WithStoreType(storetypes.TEMPSTORE),
+	)
+	require.NoError(t, err)
+
+	return store, scheduler
+}
+
 // TestSubtreeWriter_StampsEveryFileWithADeleteAtHeight is Task 6. No production
 // change: subtree_writer.go:121-123 already stamps every file a completed
 // subtree produces with a delete-at-height of the block's height plus the
@@ -86,16 +104,7 @@ func (s *dahCapturingScheduler) dahFor(t *testing.T, key []byte, fileType filefo
 func TestSubtreeWriter_StampsEveryFileWithADeleteAtHeight(t *testing.T) {
 	ctx := context.Background()
 
-	storeURL, err := url.Parse("file://" + t.TempDir())
-	require.NoError(t, err)
-
-	scheduler := newDAHCapturingScheduler()
-
-	store, err := file.New(ulogger.TestLogger{}, storeURL,
-		options.WithBlobDeletionScheduler(scheduler),
-		options.WithStoreType(storetypes.TEMPSTORE),
-	)
-	require.NoError(t, err)
+	store, scheduler := dahCapturingFileStore(t)
 
 	tSettings := test.CreateBaseTestSettings(t)
 
@@ -147,16 +156,7 @@ func TestSubtreeWriter_StampsEveryFileWithADeleteAtHeight(t *testing.T) {
 func TestSubtreeWriter_UnresolvedHeightStampsTheCallerSuppliedDAH(t *testing.T) {
 	ctx := context.Background()
 
-	storeURL, err := url.Parse("file://" + t.TempDir())
-	require.NoError(t, err)
-
-	scheduler := newDAHCapturingScheduler()
-
-	store, err := file.New(ulogger.TestLogger{}, storeURL,
-		options.WithBlobDeletionScheduler(scheduler),
-		options.WithStoreType(storetypes.TEMPSTORE),
-	)
-	require.NoError(t, err)
+	store, scheduler := dahCapturingFileStore(t)
 
 	tSettings := test.CreateBaseTestSettings(t)
 

@@ -9,12 +9,14 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -258,4 +260,148 @@ func newPipelineManagerWithPark(t *testing.T, subtreeStore, parkStore blob.Store
 	}
 
 	return sm
+}
+
+// TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight: with the parent's height unknown, the
+// files' delete-at-height comes from a bounded coinbase height, else the fallback, and the record
+// keeps the zero height. With no readable tip the copy is refused as this node's fault.
+func TestPipelineSink_UnresolvedParentDAHFromCoinbaseHeight(t *testing.T) {
+	const bip34Height = 10
+
+	coinbaseHeightScript := func(height uint32) []byte {
+		return append(util.EncodeCoinbaseHeightPush(height), 0x01)
+	}
+
+	tests := []struct {
+		name          string
+		activation    int32 // BIP34 activation height when not bip34Height
+		tipUnreadable bool
+		scriptSig     func(window uint32) []byte
+		wantHeight    func(window uint32) (uint32, bool) // the height the DAH is taken from, or false for the fallback
+	}{
+		{
+			name:       "height just above the tip",
+			scriptSig:  func(uint32) []byte { return coinbaseHeightScript(bip34Height + 2) },
+			wantHeight: func(uint32) (uint32, bool) { return bip34Height + 2, true },
+		},
+		{
+			// The top of the window itself stamps the same value as the fallback, so one below it.
+			name:       "height just inside the read-ahead window",
+			scriptSig:  func(window uint32) []byte { return coinbaseHeightScript(bip34Height + window - 1) },
+			wantHeight: func(window uint32) (uint32, bool) { return bip34Height + window - 1, true },
+		},
+		{
+			name:       "height past the read-ahead window",
+			scriptSig:  func(window uint32) []byte { return coinbaseHeightScript(bip34Height + window + 1) },
+			wantHeight: func(uint32) (uint32, bool) { return 0, false },
+		},
+		{
+			name:       "height at the committed tip",
+			scriptSig:  func(uint32) []byte { return coinbaseHeightScript(bip34Height) },
+			wantHeight: func(uint32) (uint32, bool) { return 0, false },
+		},
+		{
+			name:       "height below BIP34 activation",
+			activation: bip34Height + 5,
+			scriptSig:  func(uint32) []byte { return coinbaseHeightScript(bip34Height + 2) },
+			wantHeight: func(uint32) (uint32, bool) { return 0, false },
+		},
+		{
+			name:       "height exactly at BIP34 activation",
+			activation: bip34Height + 2,
+			scriptSig:  func(uint32) []byte { return coinbaseHeightScript(bip34Height + 2) },
+			wantHeight: func(uint32) (uint32, bool) { return bip34Height + 2, true },
+		},
+		{
+			name:       "no canonical height push",
+			scriptSig:  func(uint32) []byte { return []byte{0xf4, 0x01} },
+			wantHeight: func(uint32) (uint32, bool) { return 0, false },
+		},
+		{
+			name:          "committed tip unreadable",
+			tipUnreadable: true,
+			scriptSig:     func(uint32) []byte { return coinbaseHeightScript(bip34Height + 2) },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store, scheduler := dahCapturingFileStore(t)
+			sm := newPipelineParkManager(t, store, 8)
+			sm.chainParams.BIP0034Height = bip34Height
+			if tc.activation != 0 {
+				sm.chainParams.BIP0034Height = tc.activation
+			}
+			sm.blockchainClient = fixedTipClient{ClientI: sm.blockchainClient, height: bip34Height, fail: tc.tipUnreadable}
+			sm.settings.Legacy.BlockDownloadWindow = 50
+
+			const window = uint32(50)
+			retention := sm.settings.GetSubtreeValidationBlockHeightRetention()
+
+			blk := wireBlockWithTxs(t, 20, false)
+			blk.MsgBlock().Transactions[0].TxIn[0].SignatureScript = tc.scriptSig(window)
+			pipelineHeaderFixture(t, sm, blk)
+
+			// A parent neither the store nor the header cache holds, as for a block whose parent
+			// another route is still validating.
+			blk.MsgBlock().Header.PrevBlock = chainhash.HashH([]byte("parent-still-validating-elsewhere"))
+
+			body := blockBodyBytes(t, blk)
+
+			converted, err := sm.pipelineBlockSink(*blk.Hash(), &blk.MsgBlock().Header, bytes.NewReader(body), sinkPayloadLen(body))
+			if tc.tipUnreadable {
+				require.Error(t, err)
+				require.True(t, isLocalSinkFault(err), "an unreadable tip is this node's fault, so the block is asked for again: %v", err)
+				require.False(t, converted)
+
+				_, readErr := sm.blockPark.ReadConverted(ctx, *blk.Hash())
+				require.ErrorIs(t, readErr, errors.ErrNotFound, "a refused copy must leave no record")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, converted)
+
+			got, err := sm.blockPark.ReadConverted(ctx, *blk.Hash())
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Zero(t, got.Height, "a coinbase claim must never reach the record, whose height decides the validation route")
+			require.NotEmpty(t, got.Subtrees)
+
+			want := uint32(bip34Height) + window + retention // the fallback: committed tip + window + retention
+			if height, ok := tc.wantHeight(window); ok {
+				want = height + retention
+			}
+
+			for _, h := range got.Subtrees {
+				require.Equal(t, want, scheduler.dahFor(t, h[:], fileformat.FileTypeSubtreeData))
+			}
+		})
+	}
+}
+
+// fixedTipClient reports the real store's best header at a height the test chooses, or fails
+// the read, so the committed tip can sit where a test needs it without seeding a chain.
+type fixedTipClient struct {
+	blockchain.ClientI
+	height uint32
+	fail   bool
+}
+
+func (c fixedTipClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.fail {
+		return nil, nil, errors.NewServiceError("best block header unavailable")
+	}
+
+	header, meta, err := c.ClientI.GetBestBlockHeader(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	atHeight := *meta
+	atHeight.Height = c.height
+
+	return header, &atHeight, nil
 }
