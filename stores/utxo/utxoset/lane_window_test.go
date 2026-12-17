@@ -202,10 +202,14 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.Zero(t, m.UnminedSince, "mined on the main chain")
 
 	// The child is not wanted: no parents and no blocks, but its copy of its parents' positions.
-	got = read(utxo.LaneWindow{FromHeight: 400, Wants: func(pos uint64) bool { return pos != lane.Pack(3, 2) && pos != lane.Pack(3, 3) }})
+	got = read(utxo.LaneWindow{FromHeight: 400, Wants: func(pos uint64) (bool, lane.Answer) {
+		return pos != lane.Pack(3, 2) && pos != lane.Pack(3, 3), lane.Answer{Mined: pos == lane.Pack(3, 2), Via: lane.ViaRow}
+	}})
 
 	c = got[*child.TxIDChainHash()]
 	require.Nil(t, c.Tx.TxInpoints)
+	require.True(t, c.Asked)
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow}, c.Answer, "the answer its parents were left by comes back on the record")
 	require.Equal(t, []uint64{lane.Pack(3, 1)}, c.ParentLanePositions)
 	require.Nil(t, got[*mined.TxIDChainHash()].Tx.BlockIDs)
 	require.NotNil(t, got[*parent.TxIDChainHash()].Tx.TxInpoints)

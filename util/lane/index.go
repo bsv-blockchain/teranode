@@ -3,6 +3,7 @@ package lane
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"math/bits"
 	"slices"
 	"sync"
@@ -678,6 +679,28 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 	}
 
 	return v.lookupSpilled(ls, p)
+}
+
+// lookupWaitTries bounds LookupWait: how many times it waits for the overflow's queued reads and
+// asks again, as lanereader.JudgeTakenWait does.
+const lookupWaitTries = 3
+
+// LookupWait is Lookup for a caller that may wait, such as block assembly's reload: while the answer
+// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's queued reads and asks
+// again, at most lookupWaitTries times, and stops early when ctx ends. A row that cannot be read back
+// still answers ViaUnread.
+func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
+	a := v.Lookup(pos)
+
+	for i := 0; i < lookupWaitTries && a.Via == ViaUnread && v.snap.over != nil; i++ {
+		if v.snap.over.Wait(ctx) != nil {
+			break
+		}
+
+		a = v.Lookup(pos)
+	}
+
+	return a
 }
 
 // lookupSpilled answers p from the spilled rows of the chain that cover it, once no held row took p.

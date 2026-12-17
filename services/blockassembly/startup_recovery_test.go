@@ -411,6 +411,17 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	}
 	// Block 1006's rows have not come.
 	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 1006) }
+	// Block 1009 took 40 and 42; its row's hole at 41 spills, and nothing has read it back since the
+	// restart.
+	coldIdx := func(t *testing.T) *lane.Index {
+		return counterLaneIndex(t, lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+			if id != counterBlockID(1009) {
+				return nil, nil
+			}
+
+			return lane.BuildMapRows(1, roaring64.BitmapOf(40, 42))
+		}, time.Second), map[uint32][]uint64{1009: {40, 42}}, 0)
+	}
 
 	for _, tc := range []struct {
 		name        string
@@ -443,6 +454,8 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			&meta.Data{}, nil, counterChainIDs(900, 1010), false, "has no lane position"},
 		{"lanes: an unread spilled row fails closed", settings.LaneMigrationLanes, unreadIdx, 1010,
 			&meta.Data{LanePosition: lane.Pack(1, 41)}, nil, counterChainIDs(900, 1010), false, "is not loaded"},
+		{"lanes: a cold cache is read back", settings.LaneMigrationLanes, coldIdx, 1010,
+			&meta.Data{LanePosition: lane.Pack(1, 41)}, nil, counterChainIDs(900, 1010), false, ""},
 		{"lanes: a position below what the index saw fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
 			&meta.Data{LanePosition: lane.Pack(5, 20)}, nil, counterChainIDs(900, 1010), false, "below what the lane index holds"},
 		{"lanes: floors anchored above the best block fail closed", settings.LaneMigrationLanes, foldedIdx, 1003,

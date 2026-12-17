@@ -443,8 +443,19 @@ func laneWindowTx(rec *utxo.LaneWindowRecord, flags int16, fee *int64, size *int
 		}
 	}
 
-	if rec.Conflicting || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
+	if rec.Conflicting || rec.Coinbase {
 		return tx, parents, nil
+	}
+
+	if w.Wants != nil {
+		var want bool
+
+		want, rec.Answer = w.Wants(rec.LanePosition)
+		rec.Asked = true
+
+		if !want {
+			return tx, parents, nil
+		}
 	}
 
 	// An empty value is a coinbase's, as in unminedIterator.Next; never hand back nil.

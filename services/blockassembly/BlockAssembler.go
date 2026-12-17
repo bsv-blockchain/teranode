@@ -2193,9 +2193,8 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	}
 
 	// Load unmined transactions (this includes cleanup of old unmined transactions first)
-	if err = b.loadUnminedTransactions(ctx, false); err != nil {
-		// we cannot start block assembly if we have not loaded unmined transactions successfully
-		return errors.NewStorageError("[BlockAssembler] failed to load un-mined transactions: %v", err)
+	if err = b.loadUnminedAtStart(ctx); err != nil {
+		return err
 	}
 
 	// That load is the pool reload a mark of skipped fork transactions at start-up may owe.
@@ -2260,6 +2259,30 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	prometheusBlockAssemblyCurrentBlockHeight.Set(float64(height))
 
 	return nil
+}
+
+// loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
+// lanes, a saved tip below the lane index's floor anchor (block assembly was down while the chain
+// moved past the settle depth) can never be judged, so the start leaves the load to a reset onto the
+// current tip, as a reset whose reload failed is retried (retryFailedUnminedReload), at the first
+// heartbeat tick. The reset moves block assembly over the blocks it missed, their coinbases included,
+// and the pool stays out of every template until its reload succeeds.
+func (b *BlockAssembler) loadUnminedAtStart(ctx context.Context) error {
+	err := b.loadUnminedTransactions(ctx, false)
+
+	switch {
+	case err == nil:
+		return nil
+	case laneReloadBelowAnchor(err):
+		b.logger.Warnf("[BlockAssembler] the lane index cannot judge block assembly's saved tip, so the unmined transactions are loaded by a reset onto the current tip: %v", err)
+		b.noteFailedUnminedReload(false)
+		b.unminedReloadFailedAt.Store(0)
+
+		return nil
+	default:
+		// we cannot start block assembly if we have not loaded unmined transactions successfully
+		return errors.NewStorageError("[BlockAssembler] failed to load un-mined transactions: %v", err)
+	}
 }
 
 // Defaults of conflictWALReadBackoff. The read is retried for conflictWALReadBudget: long enough to
@@ -3944,15 +3967,16 @@ func (b *BlockAssembler) validateParentChain(
 }
 
 // parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
-// TxInpoints.ParentTxHashes, by the lane position tx carries for it.
-func parentMinedByRows(rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
+// TxInpoints.ParentTxHashes, by the lane position tx carries for it. It waits for a spilled row the
+// lookup queued (lane.ChainView.LookupWait), so an empty overflow cache is read back.
+func parentMinedByRows(ctx context.Context, rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
 	if parentIdx >= len(tx.ParentLanePositions) || !lane.Valid(tx.ParentLanePositions[parentIdx]) {
 		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
 
 		return false, errors.NewProcessingError("[validateParentChain] transaction %s carries no lane position for its parent %d, so the reload cannot judge it", tx.Hash.String(), parentIdx)
 	}
 
-	a := rows.Lookup(tx.ParentLanePositions[parentIdx])
+	a := rows.LookupWait(ctx, tx.ParentLanePositions[parentIdx])
 	if a.Via == lane.ViaUnread {
 		return false, errors.NewProcessingError("[validateParentChain] the lane index cannot read a row that may take parent %d of transaction %s", parentIdx, tx.Hash.String())
 	}
@@ -4187,7 +4211,7 @@ func (b *BlockAssembler) validateParentChainOn(
 					// At lanes nothing preserves the parent of an unmined child, so the pruner may
 					// have deleted a parent a row of the chain takes. A parent the store failed to read
 					// is not judged so: it may still be conflicting or being created.
-					mined, err := parentMinedByRows(parentRows, tx, parentIdx)
+					mined, err := parentMinedByRows(ctx, parentRows, tx, parentIdx)
 					if err != nil {
 						return nil, err
 					}
@@ -4228,7 +4252,7 @@ func (b *BlockAssembler) validateParentChainOn(
 				}
 
 				if parentRows != nil {
-					mined, err := parentMinedByRows(parentRows, tx, parentIdx)
+					mined, err := parentMinedByRows(ctx, parentRows, tx, parentIdx)
 					if err != nil {
 						return nil, err
 					}
@@ -5051,8 +5075,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// The running cap: a record over it, or spending one, is neither loaded nor unlocked
 	// (running_cap.go). Read before the scan, since at rows the window the reload reads starts from
-	// it.
-	reloadCap, err := b.newReloadCap(ctx)
+	// it. It is read for the tip read above, so the window and the chain it is judged on agree.
+	reloadCap, err := b.newReloadCap(ctx, bestBlockHeader, bestBlockHeight)
 	if err != nil {
 		return err
 	}
@@ -5865,7 +5889,7 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 				}
 			}
 
-			answer := rows.Lookup(counterMeta.LanePosition)
+			answer := rows.LookupWait(ctx, counterMeta.LanePosition)
 
 			switch {
 			case !lane.Valid(counterMeta.LanePosition):
@@ -6186,8 +6210,9 @@ func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context
 		bestBlockHeaderIDsMap[id] = true
 	}
 
-	// The running cap (running_cap.go), read before the scan: at rows the window starts from it.
-	reloadCap, err := b.newReloadCap(ctx)
+	// The running cap (running_cap.go), read before the scan for the tip read above: at rows the
+	// window starts from it.
+	reloadCap, err := b.newReloadCap(ctx, bestBlockHeader, bestBlockHeight)
 	if err != nil {
 		return err
 	}
@@ -6236,7 +6261,9 @@ func unminedSortDirs(paths []string) []string {
 func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool) error {
 	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
 	// skipped record as the sorted records drain, parents first.
-	reloadCap, err := b.newReloadCap(ctx)
+	header, height := b.CurrentBlock()
+
+	reloadCap, err := b.newReloadCap(ctx, header, height)
 	if err != nil {
 		return err
 	}
