@@ -196,8 +196,7 @@ const (
 type capLaneJudge struct {
 	snap *lane.IndexSnapshot
 	view *lane.ChainView
-	// moved is, when view ends at the parent of block assembly's block, the positions of the drops
-	// the move onto that block mined (capMoveMined).
+	// moved is the positions of the drops the move onto block assembly's block mined (capMoveMined).
 	moved map[uint64]struct{}
 }
 
@@ -220,10 +219,11 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 		j.view = view
 	} else if header.HashPrevBlock != nil {
 		j.view, _ = j.snap.ViewFrom(*header.HashPrevBlock)
+	}
 
-		if m := stp.capMoveMined.Load(); m != nil && m.block == *header.Hash() {
-			j.moved = m.positions
-		}
+	// the index can hold the block before its rows, or not at all yet
+	if m := stp.capMoveMined.Load(); m != nil && m.block == *header.Hash() {
+		j.moved = m.positions
 	}
 
 	return j
@@ -233,9 +233,9 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 // is unjudged when it is not valid, its row spilled and is not in memory, or the view's floors or
 // older blocks are not known (lanereader.JudgeTaken's tests). A block of the view whose rows have not
 // come yet does not leave it unjudged: block assembly has moved onto every block of the view, and its
-// move took the transactions that block mined out of the pool and out of the dropped set. A view that
-// ends at the parent of block assembly's block finds mined the drops that block mined (moved); any
-// other position that block took is judged as the parent's view shows it.
+// move took the transactions that block mined out of the pool and out of the dropped set. The drops
+// block assembly's block mined are found mined from the move (moved) before the index holds that
+// block's rows; any other position that block took is judged by the rows the index holds.
 func (j *capLaneJudge) judge(pos uint64) capLaneVerdict {
 	if j == nil || j.view == nil || !lane.Valid(pos) {
 		return capLaneUnjudged
@@ -1667,9 +1667,9 @@ type capForgotten struct {
 	priorMoveMined *capMoveMined
 }
 
-// capMoveMined is the lane positions of the drops a move onto block mined. The cap's judge views the
-// chain to block's parent while the lane index has not loaded block, and that view shows them
-// unmined; a child spending one that arrives in that time is judged with these as mined.
+// capMoveMined is the lane positions of the drops a move onto block mined. Until the lane index holds
+// block's rows (it may not hold block at all yet), the cap's judge cannot find them mined; a child
+// spending one that arrives in that time is judged with these as mined.
 type capMoveMined struct {
 	block     chainhash.Hash
 	positions map[uint64]struct{}

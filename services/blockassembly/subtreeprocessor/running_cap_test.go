@@ -1229,56 +1229,58 @@ func TestRunningCapAtLanesTheMoveOntoTheMiningBlockUnlocks(t *testing.T) {
 		{"the block mines the root, and a child the lane index finds mined stays out", false, true, false, false},
 		{"the block mines the root, and a child the lane index cannot judge waits for the next block", false, false, true, false},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			f := newCapFixtureAt(t, "lanes")
+		for _, rowsOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, block 101 in the index without rows %t", c.name, rowsOnly), func(t *testing.T) {
+				f := newCapFixtureAt(t, "lanes")
 
-			stuck := capTxHash("stuck")
-			child := createCapRecord(t, f.store.Store, 0x61, capFreshPosition)
-			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
+				stuck := capTxHash("stuck")
+				child := createCapRecord(t, f.store.Store, 0x61, capFreshPosition)
+				f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
 
-			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
-			f.requireInPool(t, false, stuck, child)
-			require.True(t, f.store.isLocked(stuck), "locked while block assembly is on block 100")
-			require.True(t, f.store.isLocked(child))
+				f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+				f.requireInPool(t, false, stuck, child)
+				require.True(t, f.store.isLocked(stuck), "locked while block assembly is on block 100")
+				require.True(t, f.store.isLocked(child))
 
-			if c.childMined {
-				f.installLaneIndex(t, capFreshPosition)
-			}
+				if c.childMined {
+					f.installLaneIndex(t, capFreshPosition)
+				}
 
-			if c.unjudged {
-				f.installLaneIndexWith(t, capQuietPosition)
-			}
+				if c.unjudged {
+					f.installLaneIndexWith(t, capQuietPosition)
+				}
 
-			// the lane index has not loaded block 101 yet, so it judges on block 100
-			f.indexLags = true
+				// the lane index has not loaded block 101 yet, or holds it without its rows
+				f.indexLags = !rowsOnly
 
-			mines := []chainhash.Hash{stuck}
-			if c.minesChild {
-				mines = append(mines, child)
-			}
+				mines := []chainhash.Hash{stuck}
+				if c.minesChild {
+					mines = append(mines, child)
+				}
 
-			f.moveForward(t, f.block(t, capTestTip+1, 3, mines...))
+				f.moveForward(t, f.block(t, capTestTip+1, 3, mines...))
 
-			// a child retrying its refused spend once the unlock lands, before the index loads block 101
-			held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("late-child")}}, [][]uint64{{capOverPosition}})
-			require.NoError(t, err)
-			require.Nil(t, held, "a child of a parent the move's block mined is not held")
+				// a child retrying its refused spend once the unlock lands, before the index loads block 101
+				held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("late-child")}}, [][]uint64{{capOverPosition}})
+				require.NoError(t, err)
+				require.Nil(t, held, "a child of a parent the move's block mined is not held")
 
-			require.False(t, f.store.isLocked(stuck), "unlocked by the move onto the block that mined it")
-			require.NotContains(t, f.stp.capDropped, stuck)
-			f.requireInPool(t, false, stuck)
-			f.requireInPool(t, c.childInPool, child)
-			stillDropped := c.childMined || c.unjudged
-			require.Equal(t, stillDropped, f.store.isLocked(child), "the child is unlocked unless it stays dropped")
-			require.Equal(t, stillDropped, f.stp.capDropped[child].locked)
+				require.False(t, f.store.isLocked(stuck), "unlocked by the move onto the block that mined it")
+				require.NotContains(t, f.stp.capDropped, stuck)
+				f.requireInPool(t, false, stuck)
+				f.requireInPool(t, c.childInPool, child)
+				stillDropped := c.childMined || c.unjudged
+				require.Equal(t, stillDropped, f.store.isLocked(child), "the child is unlocked unless it stays dropped")
+				require.Equal(t, stillDropped, f.stp.capDropped[child].locked)
 
-			if c.unjudged {
-				f.installLaneIndex(t)
-				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
-				f.requireInPool(t, true, child)
-				require.False(t, f.store.isLocked(child), "the next block puts it back once the index can judge")
-			}
-		})
+				if c.unjudged {
+					f.installLaneIndex(t)
+					f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+					f.requireInPool(t, true, child)
+					require.False(t, f.store.isLocked(child), "the next block puts it back once the index can judge")
+				}
+			})
+		}
 	}
 }
 
