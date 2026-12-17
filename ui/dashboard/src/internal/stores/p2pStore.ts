@@ -210,6 +210,8 @@ export async function connectToP2PServer() {
               const newNode = {
                 ...miningNodeSet[nodeKey],
                 ...jsonData,
+                // A status without alert_sequence means the latest sequence is unknown now, so drop the old value.
+                alert_sequence: jsonData.alert_sequence,
                 receivedAt: new Date(),
                 isCurrentNode: isCurrentNode,
               }
@@ -241,6 +243,7 @@ export async function connectToP2PServer() {
                 existingNode.uptime !== newNode.uptime ||
                 existingNode.listen_mode !== newNode.listen_mode ||
                 existingNode.storage !== newNode.storage ||
+                existingNode.alert_sequence !== newNode.alert_sequence ||
                 existingNode.client_name !== newNode.client_name ||
                 existingNode.miner_name !== newNode.miner_name ||
                 existingNode.start_time !== newNode.start_time ||

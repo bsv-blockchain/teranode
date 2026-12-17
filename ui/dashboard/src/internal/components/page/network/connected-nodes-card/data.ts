@@ -162,6 +162,14 @@ export const getColDefs = (t) => {
       },
     },
     {
+      id: 'alert_sequence',
+      name: t(`${fieldKey}.alert_sequence`),
+      type: 'number',
+      props: {
+        width: '6%',
+      },
+    },
+    {
       id: 'receivedAt',
       name: t(`${fieldKey}.last_update`),
       type: 'number',
@@ -498,6 +506,18 @@ export const renderCells = {
       props: {
         value: displayValue,
         className: className,
+      },
+      value: '',
+    }
+  },
+  // alert_sequence is absent when the node's alert service is not reachable, and 0 is the genesis alert.
+  alert_sequence: (idField, item, colId) => {
+    const sequence = item[colId]
+    return {
+      component: RenderSpan,
+      props: {
+        value: sequence === undefined || sequence === null ? '-' : String(sequence),
+        className: '',
       },
       value: '',
     }

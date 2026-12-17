@@ -195,6 +195,7 @@ func TestHandleNodeStatusTopic_OverlongBaseURLRejected(t *testing.T) {
 
 func TestHandleNodeStatusTopic_ValidMessageBroadcastStaysBounded(t *testing.T) {
 	server, remotePeerID, _, banScore := newGossipFieldTestServer(t)
+	alertSequence := uint32(7)
 
 	msgBytes, err := json.Marshal(NodeStatusMessage{
 		PeerID:        remotePeerID.String(),
@@ -208,6 +209,7 @@ func TestHandleNodeStatusTopic_ValidMessageBroadcastStaysBounded(t *testing.T) {
 		ListenMode:    "full",
 		ChainWork:     "0000000000000000000000000000000000000000000000000000000100010001",
 		Storage:       "full",
+		AlertSequence: &alertSequence,
 	})
 	require.NoError(t, err)
 
@@ -219,6 +221,7 @@ func TestHandleNodeStatusTopic_ValidMessageBroadcastStaysBounded(t *testing.T) {
 		require.NoError(t, err)
 		require.Less(t, len(data), 4096, "marshalled notification for a valid node_status must stay small")
 		require.Equal(t, "teranode-test", n.ClientName)
+		require.Equal(t, &alertSequence, n.AlertSequence, "a peer's alert sequence must reach WebSocket clients")
 	default:
 		t.Fatal("valid node_status must be forwarded to WebSocket clients")
 	}
@@ -419,6 +422,9 @@ func TestHandleNodeStatusNotification_BlanksInvalidURLAndPublishesUnderCap(t *te
 		PropagationURL:      "http://example.com/" + strings.Repeat("q", maxGossipURLLen),
 	}
 
+	alertSequence := uint32(42)
+	s.alertSequence.Store(&alertSequence)
+
 	require.NoError(t, s.handleNodeStatusNotification(context.Background()), "an invalid optional URL must not abort the publish")
 	require.NotNil(t, captured, "the message must still be published")
 	require.LessOrEqual(t, len(captured), maxNodeStatusMessageSize, "published payload must fit under the cap peers enforce")
@@ -428,6 +434,7 @@ func TestHandleNodeStatusNotification_BlanksInvalidURLAndPublishesUnderCap(t *te
 	require.Empty(t, published.BaseURL, "the invalid BaseURL must be blanked, not published")
 	require.Empty(t, published.PropagationURL, "the invalid PropagationURL must be blanked, not published")
 	require.LessOrEqual(t, len(published.ClientName), maxPeerDisplayStringLen)
+	require.Equal(t, &alertSequence, published.AlertSequence, "the alert sequence must be published to peers")
 
 	// What we published must survive our own ingress validation unscathed.
 	sanitizeNodeStatusMessage(&published)

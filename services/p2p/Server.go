@@ -259,6 +259,12 @@ type Server struct {
 	// a notificationMsg must never be mutated after being stored or published.
 	latestNodeStatus atomic.Pointer[notificationMsg]
 
+	// alertClient reads the alert service's latest alert sequence; nil when
+	// none is configured. alertSequence holds the last answer for node_status,
+	// nil while unknown. A stored value is never mutated.
+	alertClient   alertSequenceClient
+	alertSequence atomic.Pointer[uint32]
+
 	// ipBanCache is a short-lived cache of "is this peer's IP banned" lookups
 	// used by shouldSkipBannedPeer, avoiding a GetPeers scan per gossip message.
 	ipBanCache sync.Map // peerID string -> ipBanCacheEntry
@@ -1131,6 +1137,13 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	// guarantee that the first node_status a client receives is our own node's:
 	// the asset service (centrifuge) and the dashboard pin the current node's
 	// identity to the first node_status they see.
+	//
+	// The alert poller starts first so its first answer can usually make the
+	// warmed status; until it answers, node_status omits alert_sequence.
+	if s.alertClient != nil {
+		go s.pollAlertSequence(ctx)
+	}
+
 	warmCtx, warmCancel := context.WithTimeout(ctx, initialNodeStatusTimeout)
 	warmStatus := s.getNodeStatusMessage(warmCtx)
 	warmCancel()
@@ -1840,6 +1853,7 @@ func (s *Server) handleNodeStatusTopic(ctx context.Context, m []byte, peerID str
 		ConnectedPeersCount:       nodeStatusMessage.ConnectedPeersCount,
 		LegacyConnectedPeersCount: nodeStatusMessage.LegacyConnectedPeersCount,
 		Storage:                   nodeStatusMessage.Storage,
+		AlertSequence:             nodeStatusMessage.AlertSequence,
 	}:
 	default:
 		notificationDropped("node_status")
@@ -2476,6 +2490,7 @@ func (s *Server) getNodeStatusMessage(ctx context.Context) *notificationMsg {
 		ConnectedPeersCount:       connectedPeersCount,
 		LegacyConnectedPeersCount: legacyConnectedPeersCount,
 		Storage:                   storage,
+		AlertSequence:             s.alertSequence.Load(),
 	}
 
 	// Cache the status so sendInitialNodeStatuses can serve new websocket
@@ -2582,6 +2597,7 @@ func (s *Server) handleNodeStatusNotification(ctx context.Context) error {
 		ConnectedPeersCount:       msg.ConnectedPeersCount,
 		LegacyConnectedPeersCount: msg.LegacyConnectedPeersCount,
 		Storage:                   msg.Storage,
+		AlertSequence:             msg.AlertSequence,
 	}
 
 	// Self-check against the bounds we enforce on ingress, so a local
@@ -3049,6 +3065,8 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.e != nil {
 		collect("shutdown Echo server", s.e.Shutdown(ctx))
 	}
+
+	collect("close alert client", s.closeAlertClient())
 
 	// Stop the registry batcher (performs a final flush of pending updates,
 	// bounded by the service manager's stop budget carried in ctx)

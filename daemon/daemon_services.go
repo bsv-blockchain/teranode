@@ -445,6 +445,18 @@ func (d *Daemon) startP2PService(ctx context.Context, appSettings *settings.Sett
 		return err
 	}
 
+	// node_status reports the alert sequence only when an alert client can be built.
+	// The client dials lazily and each lookup is bounded, so a node without a
+	// running alert service only omits alert_sequence.
+	if appSettings.Alert.GRPCAddress != "" {
+		alertClient, alertErr := alert.NewClient(ctx, p2pLogger, appSettings)
+		if alertErr != nil {
+			p2pLogger.Warnf("[P2P] failed to create alert client, node_status will omit alert_sequence: %v", alertErr)
+		} else {
+			p2pService.SetAlertClient(alertClient)
+		}
+	}
+
 	return d.ServiceManager.AddService(serviceNameP2PFormal, p2pService)
 }
 

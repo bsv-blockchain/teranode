@@ -87,6 +87,7 @@ type NodeStatusMessage struct {
 	ConnectedPeersCount       int        `json:"connected_peers_count,omitempty"`        // Number of connected peers
 	LegacyConnectedPeersCount int        `json:"legacy_connected_peers_count,omitempty"` // Number of connected legacy (Bitcoin wire protocol) peers
 	Storage                   string     `json:"storage,omitempty"`                      // Storage mode: "full" (block persister running and caught up), "pruned" (no persister or lagging), or empty (old version)
+	AlertSequence             *uint32    `json:"alert_sequence,omitempty"`               // Latest alert sequence stored by the node's alert service (nil = unknown: no alert service, unreachable, or old peer)
 }
 
 // BlockMessage announces the availability of a new block to the P2P network.

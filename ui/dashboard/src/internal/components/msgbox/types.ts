@@ -71,6 +71,7 @@ export interface NodeStatusMessage extends P2PMessageBase {
   miner_name?: string
   listen_mode: string
   storage?: string
+  alert_sequence?: number // absent when the node's alert service is not reachable; 0 is the genesis alert
   chain_work?: string
   sync_peer_id?: string
   sync_peer_height?: number

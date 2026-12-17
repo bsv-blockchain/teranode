@@ -61,6 +61,7 @@ type notificationMsg struct {
 	ConnectedPeersCount       int        `json:"connected_peers_count,omitempty"`        // Number of connected peers
 	LegacyConnectedPeersCount int        `json:"legacy_connected_peers_count,omitempty"` // Number of connected legacy (Bitcoin wire protocol) peers
 	Storage                   string     `json:"storage,omitempty"`                      // Storage mode: "full" (block persister running and caught up), "pruned" (no persister or lagging), or empty (old version)
+	AlertSequence             *uint32    `json:"alert_sequence,omitempty"`               // Latest alert sequence stored by the node's alert service (nil = unknown: no alert service, unreachable, or old peer)
 }
 
 // clientChannelMap manages a thread-safe collection of WebSocket client channels.
@@ -524,7 +525,7 @@ const initialNodeStatusTimeout = 5 * time.Second
 // tied to the connection lifecycle, and cannot guarantee first-message ordering.
 func (s *Server) sendInitialNodeStatuses(ctx context.Context, clientCh chan []byte) {
 	if status := s.latestNodeStatus.Load(); status != nil {
-		s.sendNodeStatusToClient(clientCh, status)
+		s.sendNodeStatusToClient(clientCh, s.withCurrentAlertSequence(status))
 		return
 	}
 
@@ -534,6 +535,32 @@ func (s *Server) sendInitialNodeStatuses(ctx context.Context, clientCh chan []by
 
 		s.sendNodeStatusToClient(clientCh, s.getNodeStatusMessage(fetchCtx))
 	}()
+}
+
+// withCurrentAlertSequence returns status with the alert sequence the poller
+// holds now. The cached status keeps the sequence from when it was computed, so
+// without this a client connecting after a failed lookup would get a sequence
+// the node no longer advertises. status is shared and never mutated: a
+// differing sequence gets a copy.
+func (s *Server) withCurrentAlertSequence(status *notificationMsg) *notificationMsg {
+	current := s.alertSequence.Load()
+	if sameAlertSequence(status.AlertSequence, current) {
+		return status
+	}
+
+	updated := *status
+	updated.AlertSequence = current
+
+	return &updated
+}
+
+// sameAlertSequence reports whether two optional alert sequences are both unknown or equal.
+func sameAlertSequence(a, b *uint32) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return *a == *b
 }
 
 // sendNodeStatusToClient marshals a node status and sends it to the client's

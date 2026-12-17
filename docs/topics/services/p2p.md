@@ -249,6 +249,7 @@ In the previous section, the P2P Service created a `P2PClient as part of the ini
 
     - Peer 2's server handles the node status topic through its topic handler.
     - Peers can communicate and exchange blockchain state information through the P2P network.
+    - When the node's alert service answers, the message carries `alert_sequence`, the latest alert sequence it has stored. P2P looks it up on its own goroutine with a timeout (`alert_grpcAddress`), so a node without a running alert service publishes `node_status` as usual and leaves the field out.
 
 3. **Peers Exchange Blockchain Information**:
 

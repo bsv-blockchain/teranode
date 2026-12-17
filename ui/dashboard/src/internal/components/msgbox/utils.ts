@@ -189,6 +189,10 @@ export const getMessageFields = (
           fields.push({ label: t(`${key}.storage`), value: storageDisplay })
         }
 
+        if (nodeStatusMsg.alert_sequence !== undefined && nodeStatusMsg.alert_sequence !== null) {
+          fields.push({ label: t(`${key}.alert_sequence`), value: String(nodeStatusMsg.alert_sequence) })
+        }
+
         // Add peer_id if not hidden
         if (!hidePeer && nodeStatusMsg.peer_id) {
           fields.push({ label: t(`${key}.peer_id`), value: nodeStatusMsg.peer_id })

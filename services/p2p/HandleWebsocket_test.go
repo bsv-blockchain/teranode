@@ -1480,30 +1480,53 @@ func TestSetupHTTPServer_Hardening(t *testing.T) {
 
 // TestSendInitialNodeStatuses_SendsCachedStatusSynchronously verifies that when a
 // node status has been cached by the periodic publisher, a new client is served
-// the cached copy directly on the calling goroutine, without any blockchain call.
+// the cached copy directly on the calling goroutine, with the alert sequence the node holds now.
 func TestSendInitialNodeStatuses_SendsCachedStatusSynchronously(t *testing.T) {
-	s := &Server{
-		logger:   &ulogger.TestLogger{},
-		settings: &settings.Settings{},
+	seq := func(v uint32) *uint32 { return &v }
+
+	tests := []struct {
+		name         string
+		cachedAlert  *uint32
+		currentAlert *uint32
+		wantAlert    *uint32
+	}{
+		{name: "no alert sequence"},
+		{name: "alert sequence unchanged", cachedAlert: seq(9), currentAlert: seq(9), wantAlert: seq(9)},
+		{name: "alert lookup failed after caching", cachedAlert: seq(9)},
+		{name: "alert service answered after caching", currentAlert: seq(5), wantAlert: seq(5)},
+		{name: "alert sequence moved after caching", cachedAlert: seq(9), currentAlert: seq(10), wantAlert: seq(10)},
 	}
 
-	cached := &notificationMsg{Type: "node_status", PeerID: "cached-peer", BestHeight: 42}
-	s.latestNodeStatus.Store(cached)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{
+				logger:   &ulogger.TestLogger{},
+				settings: &settings.Settings{},
+			}
 
-	clientCh := make(chan []byte, 1)
-	s.sendInitialNodeStatuses(context.Background(), clientCh)
+			cached := &notificationMsg{Type: "node_status", PeerID: "cached-peer", BestHeight: 42, AlertSequence: tt.cachedAlert}
+			s.latestNodeStatus.Store(cached)
+			s.alertSequence.Store(tt.currentAlert)
 
-	// The server has no blockchain client, so only the synchronous cached path
-	// can have produced a message by now.
-	select {
-	case data := <-clientCh:
-		var msg notificationMsg
-		require.NoError(t, json.Unmarshal(data, &msg))
-		require.Equal(t, "node_status", msg.Type)
-		require.Equal(t, "cached-peer", msg.PeerID)
-		require.Equal(t, uint32(42), msg.BestHeight)
-	default:
-		t.Fatal("cached node_status was not sent synchronously")
+			clientCh := make(chan []byte, 1)
+			s.sendInitialNodeStatuses(context.Background(), clientCh)
+
+			// The server has no blockchain client, so only the synchronous cached path
+			// can have produced a message by now.
+			select {
+			case data := <-clientCh:
+				var msg notificationMsg
+				require.NoError(t, json.Unmarshal(data, &msg))
+				require.Equal(t, "node_status", msg.Type)
+				require.Equal(t, "cached-peer", msg.PeerID)
+				require.Equal(t, uint32(42), msg.BestHeight)
+				require.Equal(t, tt.wantAlert, msg.AlertSequence)
+			default:
+				t.Fatal("cached node_status was not sent synchronously")
+			}
+
+			require.Equal(t, tt.cachedAlert, cached.AlertSequence, "the shared cached status must not be mutated")
+		})
 	}
 }
 
@@ -1520,6 +1543,11 @@ func TestGetNodeStatusMessage_PopulatesCache(t *testing.T) {
 	msg := s.getNodeStatusMessage(context.Background())
 	require.NotNil(t, msg)
 	require.Same(t, msg, s.latestNodeStatus.Load())
+	require.Nil(t, msg.AlertSequence, "no alert client: alert_sequence is omitted")
+
+	alertSequence := uint32(3)
+	s.alertSequence.Store(&alertSequence)
+	require.Equal(t, &alertSequence, s.getNodeStatusMessage(context.Background()).AlertSequence)
 }
 
 // TestSendInitialNodeStatuses_SlowBlockchainDoesNotBlockCaller is a regression
