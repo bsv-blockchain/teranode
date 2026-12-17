@@ -845,8 +845,10 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 // recreateProbeSQL returns the place in its arrays of each transaction the store holds nothing of:
 // no identity row, no containment row at or above the claim floor ($6, inlined), and no output.
 // Each probe share-locks what it finds, so the pruner cannot retire that identity row and a
-// spender cannot take that output before the create's claim reads them. The rows come in txid
-// order, which is the order the caller sorts them in, so two creates lock in the same order.
+// spender cannot take that output before the create's claim reads them. The caller sorts the rows
+// by leaf and then txid; the identity-row writers lock leaf by leaf too. A cycle through rows of other
+// tables (this call's spends hold output rows) is still possible; postgres breaks it, and the
+// single path runs again (withDeadlockRetry) while a failed batch falls back to single calls.
 const recreateProbeSQL = `
 SELECT t.k
   FROM unnest($1::int[], $2::smallint[], $3::bytea[], $4::uuid[], $5::uuid[]) AS t(k, leaf, txid, lo, hi)
@@ -921,7 +923,16 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		return nil
 	}
 
-	sort.Slice(items, func(a, b int) bool { return bytes.Compare(ids[items[a]][:], ids[items[b]][:]) < 0 })
+	// Leaf first, as the identity-row writers lock (leafGroups, deleteLeafGroups), then txid, so a
+	// probe and a writer on two transactions in different leaves cannot wait on each other in a cycle.
+	sort.Slice(items, func(a, b int) bool {
+		ia, ib := ids[items[a]][:], ids[items[b]][:]
+		if la, lb := LeafFor(ia), LeafFor(ib); la != lb {
+			return la < lb
+		}
+
+		return bytes.Compare(ia, ib) < 0
+	})
 
 	ks := make([]int32, 0, len(items))
 	leaves := make([]int16, 0, len(items))
