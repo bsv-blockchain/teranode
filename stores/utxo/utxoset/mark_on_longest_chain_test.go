@@ -271,9 +271,9 @@ func BenchmarkMarkOnLongestChain(b *testing.B) {
 	}
 }
 
-// At lanes mark-on and mark-off write nothing here: each marker keeps the height create gave
+// At lanes neither mark-on nor mark-off changes a marker: each keeps the height create gave
 // it, as Aerospike's marker does, and a hash the store does not hold is not reported.
-func TestMarkOnLongestChainWritesNothingAtLanes(t *testing.T) {
+func TestMarkOnLongestChainKeepsTheMarkerAtLanes(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, ctx := newTestStore(t)
