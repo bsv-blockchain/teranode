@@ -93,7 +93,6 @@ type Source interface {
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
-	LaneLateRows(ctx context.Context) (uint64, error)
 	FloorSource
 }
 
@@ -154,11 +153,6 @@ type Reader struct {
 	// poll's reading; only the follower touches it.
 	rowsDue   map[uint32]chainhash.Hash
 	bestMined bool
-
-	// builtLate is the store's late-rows count (LaneLateRows) read before the index was built. A row
-	// inserted late, for a block at least 100 below the highest stored block, can be below the walk;
-	// the follower builds again when the count has moved. Held under the load token.
-	builtLate uint64
 }
 
 // minedWait is a best block whose mined write has not finished, and when its answers stop counting
@@ -532,17 +526,7 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 
 	r.noteMinedWrite(ctx, best)
 
-	// Read before any build, so a late row inserted during one moves the count past what it records.
-	lateCtx, cancel := context.WithTimeout(ctx, readTimeout)
-	late, err := r.source.LaneLateRows(lateCtx)
-
-	cancel()
-
-	if err != nil {
-		return tip, errors.NewServiceError("reading the late lane map row count", err)
-	}
-
-	if best == tip && r.Snapshot() != nil && late == r.builtLate {
+	if best == tip && r.Snapshot() != nil {
 		return tip, nil
 	}
 
@@ -552,19 +536,7 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 	defer r.unlockLoad()
 
 	if r.Snapshot() == nil {
-		if err = r.rebuild(ctx, best, "start", nil, late); err != nil {
-			return tip, err
-		}
-
-		return best, nil
-	}
-
-	if late != r.builtLate {
-		// A late row may sit below the walk of the main index or the side index, which would read its
-		// positions as not mined; both start again from the stored floors, which the insert pruned.
-		r.side = nil
-
-		if err = r.rebuild(ctx, best, "late_rows", nil, late); err != nil {
+		if err = r.rebuild(ctx, best, "start", nil); err != nil {
 			return tip, err
 		}
 
@@ -580,7 +552,7 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 
 	if !found {
 		// Out of the walk's reach: the index's own floors carry on if the new chain holds its anchor.
-		if err = r.rebuild(ctx, best, "gap", r.idx.Load(), late); err != nil {
+		if err = r.rebuild(ctx, best, "gap", r.idx.Load()); err != nil {
 			return tip, err
 		}
 
@@ -594,7 +566,7 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 			return tip, err
 		}
 
-		if err = r.rebuild(ctx, best, "deep_reorg", nil, late); err != nil {
+		if err = r.rebuild(ctx, best, "deep_reorg", nil); err != nil {
 			return tip, err
 		}
 	}
@@ -661,9 +633,9 @@ func (r *Reader) lockLoad(ctx context.Context) bool {
 func (r *Reader) unlockLoad() { <-r.loading }
 
 // rebuild replaces the index with one build makes for the chain ending at tip, from base's floors
-// when base is given and tip's chain holds base's anchor, otherwise from the stored floors. late is
-// the late-rows count read before it. The caller holds the load token.
-func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string, base *lane.Index, late uint64) error {
+// when base is given and tip's chain holds base's anchor, otherwise from the stored floors. The
+// caller holds the load token.
+func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string, base *lane.Index) error {
 	start := time.Now()
 
 	idx, due, st, err := r.build(ctx, tip, base)
@@ -681,7 +653,6 @@ func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string,
 
 	r.idx.Store(idx)
 	r.rowsDue = due
-	r.builtLate = late
 	prometheusLaneReaderRebuilds.WithLabelValues(reason).Inc()
 	r.publishMetrics()
 
@@ -936,10 +907,12 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 	// A start from stored floors that did not walk to genesis holds every lane from position 1 too:
 	// each stored floor settles its lane below it, and the start proved that every lane with no floor
 	// has no row at or below the anchor (unflooredLaneHasRows; a walked row of one sends the walk to
-	// genesis), while the walk loaded every block above. A position no row of such a lane took is
-	// then not mined, not unjudged (BeforeStart). A row inserted later below the walk moves the
-	// late-rows count, and the follower builds again (step). An index started from base keeps base's
-	// claim.
+	// genesis), while the walk loaded every block above. Every block below the walk had finished its
+	// mined step when the floor was written (floorCalc.walk refuses one that had not). A block whose
+	// finished mined step wrote no rows and that gets its first rows later is not seen until the next
+	// build, as on a genesis-built index (bsv-blockchain/teranode#2518). A position no row of such a
+	// lane took is then not mined, not unjudged (BeforeStart). An index started from base keeps
+	// base's claim.
 	if next < 0 || (hasAnchor && base == nil) {
 		idx.FromGenesis()
 	}

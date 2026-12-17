@@ -1099,8 +1099,6 @@ func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow,
 // laneRestartViewSource is a lane index source with one block, genesis, and no rows.
 type laneRestartViewSource struct{ header *model.BlockHeader }
 
-func (s laneRestartViewSource) LaneLateRows(context.Context) (uint64, error) { return 0, nil }
-
 func (s laneRestartViewSource) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
 	return s.header, &model.BlockHeaderMeta{}, nil
 }

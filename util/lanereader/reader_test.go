@@ -297,12 +297,6 @@ func (f failingSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, ui
 	return nil, nil
 }
 
-func (f failingSource) LaneLateRows(context.Context) (uint64, error) {
-	f.t.Fatal("LaneLateRows read")
-
-	return 0, nil
-}
-
 func (f failingSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
 	f.t.Error("LaneHasRowsAtOrBelow called at off")
 
@@ -2168,8 +2162,7 @@ func TestReaderFloorsStartReadsAnUnseenLaneAsNotMined(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		c := newChain(t, store)
 
-		first := c.mined(nil)
-		anchor := c.minedLine(first, 3)
+		anchor := c.minedLine(c.mined(nil), 3)
 		seedFloor(t, store, anchor) // lane 0's floor only, and no lane has a row
 		top := c.minedLine(anchor, 3)
 
@@ -2199,67 +2192,7 @@ func TestReaderFloorsStartReadsAnUnseenLaneAsNotMined(t *testing.T) {
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(9, 2)), "the row folded")
 		notMined(lane.Pack(9, 1), "below the lane's first folded row")
 		notMined(lane.Pack(9, 4), "above it")
-
-		// A row that lands late, for a block far below the walk, moves the store's late-rows count, so
-		// the next poll builds the index again, with the tip unchanged, and the row is seen.
-		c.minedLine(took, int(lane.DefaultSettleDepth))
-		follow(t, r)
-		notMined(lane.Pack(9, 1), "before the late row")
-
-		ctx := context.Background()
-		header, _, err := store.GetBestBlockHeader(ctx)
-		require.NoError(t, err)
-
-		tip := *header.Hash()
-		lateRebuilds := func() float64 { return testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("late_rows")) }
-		step := func() {
-			t.Helper()
-
-			_, err := r.step(ctx, tip)
-			require.NoError(t, err)
-		}
-
-		before := lateRebuilds()
-		step()
-		require.Equal(t, before, lateRebuilds(), "no late row, no build")
-
-		require.NoError(t, store.InsertLaneMapRows(ctx, first.id, takes(t, 9, 1)))
-		r.side = &sideIndex{idx: r.idx.Load()} // a side index's walk can miss the row as well
-		step()
-		require.Equal(t, before+1, lateRebuilds())
-		require.Nil(t, r.side, "the side index is dropped")
-		require.True(t, r.PlaceOnMain(lane.Pack(9, 1)).Mined, "the late row is seen")
-
-		// A late row inserted while a build runs is past the count that build records, so the next
-		// poll builds again.
-		r.source = &insertOnHeaderRead{Source: store, insert: func() {
-			require.NoError(t, store.InsertLaneMapRows(ctx, top.id, takes(t, 10, 1)))
-		}}
-		require.NoError(t, store.InsertLaneMapRows(ctx, anchor.id, takes(t, 11, 1)))
-		step()
-		require.Equal(t, before+2, lateRebuilds())
-		step()
-		require.Equal(t, before+3, lateRebuilds(), "the row inserted during the build")
-		require.True(t, r.PlaceOnMain(lane.Pack(10, 1)).Mined)
-		step()
-		require.Equal(t, before+3, lateRebuilds(), "nothing new since")
 	})
-}
-
-// insertOnHeaderRead runs insert once, at the first header batch read, which a build makes.
-type insertOnHeaderRead struct {
-	Source
-	insert func()
-	done   bool
-}
-
-func (s *insertOnHeaderRead) GetBlockHeaders(ctx context.Context, h *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	if !s.done {
-		s.done = true
-		s.insert()
-	}
-
-	return s.Source.GetBlockHeaders(ctx, h, n)
 }
 
 // An older row of the chain ending above a stored floor, such as one the seeder wrote, sends the walk

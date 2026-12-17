@@ -98,7 +98,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "rebuilds_total",
-			Help:      "Times the lane index was built again, by reason: start and deep_reorg (a reorg past rows already folded) from the stored floors, gap (no held block within 1,024 of the tip) from the index's own floors when the new chain holds its anchor, fork_fallback, a side index for a fork that joins the main chain below the anchor, and late_rows (a lane map row inserted for a block at least 100 below the highest stored block) from the stored floors",
+			Help:      "Times the lane index was built again, by reason: start and deep_reorg (a reorg past rows already folded) from the stored floors, gap (no held block within 1,024 of the tip) from the index's own floors when the new chain holds its anchor, and fork_fallback, a side index for a fork that joins the main chain below the anchor",
 		}, []string{"reason"})
 		prometheusLaneReaderFollowErrors = promauto.NewCounter(prometheus.CounterOpts{
 			Namespace: "teranode",
