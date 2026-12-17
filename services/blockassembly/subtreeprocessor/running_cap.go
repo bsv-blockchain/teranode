@@ -329,24 +329,33 @@ func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.H
 }
 
 // capHeld is hashes less those whose records the store no longer holds, read capReadmitReadKeys at a
-// time: at lanes the pruner can delete a locked record once its delete height passes, and an unlock
-// batch holding one fails whole. A read that fails keeps every hash.
+// time within one capStoreTimeout: at lanes the pruner can delete a locked record once its delete
+// height passes, and an unlock batch holding one fails whole. A read that fails keeps every hash, and
+// one cut off by the deadline or a cancel keeps those not read.
 func (stp *SubtreeProcessor) capHeld(ctx context.Context, hashes []chainhash.Hash) []chainhash.Hash {
+	ctx, cancel := context.WithTimeout(ctx, capStoreTimeout)
+	defer cancel()
+
 	reads := make([]*utxostore.UnresolvedMetaData, len(hashes))
 	for i, hash := range hashes {
 		reads[i] = &utxostore.UnresolvedMetaData{Hash: hash, Idx: i, Fields: []fields.FieldName{fields.UnminedSince}}
 	}
 
-	for start := 0; start < len(reads); start += capReadmitReadKeys {
-		if err := stp.utxoStore.BatchDecorate(ctx, reads[start:min(start+capReadmitReadKeys, len(reads))], fields.UnminedSince); err != nil {
+	read := 0
+
+	for read < len(reads) && ctx.Err() == nil {
+		end := min(read+capReadmitReadKeys, len(reads))
+		if err := stp.utxoStore.BatchDecorate(ctx, reads[read:end], fields.UnminedSince); err != nil {
 			return hashes
 		}
+
+		read = end
 	}
 
 	held := make([]chainhash.Hash, 0, len(hashes))
 
 	for i, r := range reads {
-		if r.Err == nil || !errors.Is(r.Err, errors.ErrTxNotFound) {
+		if i >= read || r.Err == nil || !errors.Is(r.Err, errors.ErrTxNotFound) {
 			held = append(held, hashes[i])
 		}
 	}

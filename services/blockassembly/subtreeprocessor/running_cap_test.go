@@ -85,8 +85,9 @@ type capLockStore struct {
 	// fails with readErr
 	conflicting map[chainhash.Hash]bool
 	readErr     error
-	// reads counts the BatchDecorate calls
-	reads int
+	// reads counts the BatchDecorate calls that succeed, attempts every call
+	reads    int
+	attempts atomic.Int32
 	// unlockErr fails SetLocked(false) while set; unlocked records the hashes SetLocked(false) took
 	unlockErr error
 	unlocked  []chainhash.Hash
@@ -109,6 +110,8 @@ func (s *capLockStore) heldFor(n int) bool {
 }
 
 func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	s.attempts.Add(1)
+
 	if err := s.Store.BatchDecorate(ctx, reads, fieldNames...); err != nil {
 		return err
 	}
@@ -1516,6 +1519,12 @@ func TestRunningCapUnlockPassesOverAMissingRecord(t *testing.T) {
 
 	f.stp.unlockReadmitted(t.Context(), []chainhash.Hash{gone, live})
 	require.Equal(t, []chainhash.Hash{live}, f.stp.capUnlockPending, "the next block retries only the record still held")
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	attempts := f.store.attempts.Load()
+	require.Equal(t, []chainhash.Hash{gone, live}, f.stp.capHeld(cancelled, []chainhash.Hash{gone, live}), "a read cut off keeps what it did not read")
+	require.Equal(t, attempts, f.store.attempts.Load(), "and reads nothing once cancelled")
 
 	retry := f.stp.capUnlockPending
 	f.stp.capUnlockPending = nil
