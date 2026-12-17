@@ -1088,7 +1088,6 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	return nil
 }
 
-// unfinishedBlocks counts the walked main-chain blocks without mined_set.
 // conversionWritesClose are the counts a conversion that writes positions closes: it numbers each
 // transaction without a position and writes it on every record, coin and journal row of it, gives
 // each coinbase without one its block's lane 254 position, and builds each missing parent copy.
@@ -1119,6 +1118,7 @@ func refuseGapsNoWriteCloses(tally *audit.Tally, out io.Writer, left string) err
 	return errors.NewProcessingError("the store holds %d kinds of gap that the conversion's writes do not close, so a segment recorded now could never complete; no segment was recorded and nothing numbered, and %s", len(open), left)
 }
 
+// unfinishedBlocks counts the walked main-chain blocks without mined_set.
 func unfinishedBlocks(chain *audit.Chain) int {
 	n := 0
 
