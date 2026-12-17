@@ -1038,53 +1038,39 @@ func (s *Store) youngSpenders(ctx context.Context, byLeaf []laneLeafKeys, cut ui
 			continue
 		}
 
-		// The leaf's rows are read in full and their connection released before any probe, which
-		// takes a connection of its own: on a pool of one, a probe inside the read would wait on it.
-		var ids, raws [][]byte
-
-		rows, err := s.pool.Query(ctx, inline(laneInpointsSQL, lit{1, int64(leaf)}), byLeaf[leaf].txids)
-		if err != nil {
-			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of %d settled identity rows of leaf %d", len(byLeaf[leaf].txids), leaf, err)
-		}
-
-		for rows.Next() {
-			var txid, raw []byte
-			if err := rows.Scan(&txid, &raw); err != nil {
-				rows.Close()
-
-				return nil, errors.NewStorageError("[utxoset] lane rule: scan the inputs of a settled identity row", err)
-			}
-
-			ids, raws = append(ids, txid), append(raws, raw)
-		}
-
-		rows.Close()
-
-		if err := rows.Err(); err != nil {
-			return nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of settled identity rows of leaf %d", leaf, err)
-		}
-
-		for i, raw := range raws {
-			if len(raw) == 0 {
-				continue
-			}
-
-			ip, err := subtree.NewTxInpointsFromBytes(raw)
+		// The leaf's inputs are read in pages of at most laneInputsBudget bytes, each closed before
+		// its probes, which take a connection of their own: on a pool of one, a probe inside the read
+		// would wait on it.
+		for pending := byLeaf[leaf].txids; len(pending) > 0; {
+			ids, raws, rest, err := s.readSettledInputs(ctx, int16(leaf), pending) //nolint:gosec // leaf < 8
 			if err != nil {
-				return nil, errors.NewStorageError("[utxoset] lane rule: decode the inputs of %x", ids[i], err)
+				return nil, err
 			}
 
-			for _, in := range ip.GetTxInpoints() {
-				k := Pack(in.Hash[:], in.Index)
-				parent := in.Hash
+			pending = rest
 
-				ukeys = append(ukeys, k[:])
-				parents = append(parents, parent[:])
-				spenders = append(spenders, ids[i])
+			for i, raw := range raws {
+				if len(raw) == 0 {
+					continue
+				}
 
-				if len(ukeys) >= youngSpendChunk {
-					if err := flush(); err != nil {
-						return nil, err
+				ip, err := subtree.NewTxInpointsFromBytes(raw)
+				if err != nil {
+					return nil, errors.NewStorageError("[utxoset] lane rule: decode the inputs of %x", ids[i], err)
+				}
+
+				for _, in := range ip.GetTxInpoints() {
+					k := Pack(in.Hash[:], in.Index)
+					parent := in.Hash
+
+					ukeys = append(ukeys, k[:])
+					parents = append(parents, parent[:])
+					spenders = append(spenders, ids[i])
+
+					if len(ukeys) >= youngSpendChunk {
+						if err := flush(); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -1126,6 +1112,61 @@ func (s *Store) probeYoungSpends(ctx context.Context, ukeys, parents, spenders [
 	}
 
 	return nil
+}
+
+// laneInputsBudget bounds the input lists youngSpenders holds from one read: a read stops once it has
+// this many bytes and the rest of its transactions are read again after their probes.
+var laneInputsBudget = 8 << 20
+
+// readSettledInputs reads the inputs of pending, identity rows of leaf, until it holds
+// laneInputsBudget bytes, and closes the read. rest is the transactions of pending it did not read.
+func (s *Store) readSettledInputs(ctx context.Context, leaf int16, pending [][]byte) (ids, raws, rest [][]byte, err error) {
+	rows, err := s.pool.Query(ctx, inline(laneInpointsSQL, lit{1, int64(leaf)}), pending)
+	if err != nil {
+		return nil, nil, nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of %d settled identity rows of leaf %d", len(pending), leaf, err)
+	}
+
+	held, full := 0, false
+
+	for rows.Next() {
+		var txid, raw []byte
+		if err := rows.Scan(&txid, &raw); err != nil {
+			rows.Close()
+
+			return nil, nil, nil, errors.NewStorageError("[utxoset] lane rule: scan the inputs of a settled identity row", err)
+		}
+
+		ids, raws = append(ids, txid), append(raws, raw)
+
+		if held += len(raw); held >= laneInputsBudget {
+			full = true
+
+			break
+		}
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, errors.NewStorageError("[utxoset] lane rule: read the inputs of settled identity rows of leaf %d", leaf, err)
+	}
+
+	if !full {
+		return ids, raws, nil, nil
+	}
+
+	read := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		read[string(id)] = struct{}{}
+	}
+
+	for _, id := range pending {
+		if _, ok := read[string(id)]; !ok {
+			rest = append(rest, id)
+		}
+	}
+
+	return ids, raws, rest, nil
 }
 
 // laneLeafKeys are one leaf's identity rows a batch retires: txid, lane position and place in the batch.

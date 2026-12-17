@@ -1081,41 +1081,47 @@ func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	}
 }
 
-// The young-spend probe runs on a one-connection pool with a chunk of one input: the inputs read
-// must release its connection before the probe asks for one, or the pruner pass waits on itself.
+// The young-spend probe runs on a one-connection pool with a chunk of one input, reading the inputs
+// whole and one transaction per read: each read must release the connection before its probes, or the
+// pruner pass waits on itself.
 func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
-	s, ctx, f := newLanesRetireStore(t)
+	for _, budget := range []int{laneInputsBudget, 1} {
+		t.Run(fmt.Sprintf("input budget %d", budget), func(t *testing.T) {
+			s, ctx, f := newLanesRetireStore(t)
 
-	prev := youngSpendChunk
-	youngSpendChunk = 1
+			prevChunk, prevBudget := youngSpendChunk, laneInputsBudget
+			youngSpendChunk, laneInputsBudget = 1, budget
 
-	t.Cleanup(func() { youngSpendChunk = prev })
+			t.Cleanup(func() { youngSpendChunk, laneInputsBudget = prevChunk, prevBudget })
 
-	cfg := s.pool.Config().Copy()
-	cfg.MaxConns = 1
+			cfg := s.pool.Config().Copy()
+			cfg.MaxConns = 1
 
-	one, err := pgxpool.NewWithConfig(ctx, cfg)
-	require.NoError(t, err)
-	t.Cleanup(one.Close)
+			one, err := pgxpool.NewWithConfig(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(one.Close)
 
-	base := s.pool
-	s.pool = one
+			base := s.pool
+			s.pool = one
 
-	t.Cleanup(func() { s.pool = base })
+			t.Cleanup(func() { s.pool = base })
 
-	var byLeaf [8]laneLeafKeys
+			var byLeaf [8]laneLeafKeys
 
-	for _, tx := range []*bt.Tx{f.settled, f.shallow} {
-		id := hashBytes(tx)
-		byLeaf[LeafFor(id)&7].txids = append(byLeaf[LeafFor(id)&7].txids, id)
+			// Three spenders, so a one-transaction read leaves a rest in some leaf or another.
+			for _, tx := range []*bt.Tx{f.settled, f.shallow, f.forkOnly} {
+				id := hashBytes(tx)
+				byLeaf[LeafFor(id)&7].txids = append(byLeaf[LeafFor(id)&7].txids, id)
+			}
+
+			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			held, err := s.youngSpenders(bounded, byLeaf[:], 1_000)
+			require.NoError(t, err, "the probe gets the pool's one connection")
+			require.Len(t, held, 3, "every spend at 1,010 is younger than the cut at 1,000")
+		})
 	}
-
-	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	held, err := s.youngSpenders(bounded, byLeaf[:], 1_000)
-	require.NoError(t, err, "the probe gets the pool's one connection")
-	require.Len(t, held, 2, "both spends at 1,010 are younger than the cut at 1,000")
 }
 
 // retirementWaitsForCarriedSpendsToAge is the body of TestLanesRetirementWaitsForCarriedSpendsToAge.
