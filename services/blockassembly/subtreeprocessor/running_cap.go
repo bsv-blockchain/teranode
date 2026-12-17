@@ -1392,10 +1392,10 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 			continue
 		}
 
+		// every parent, as expiry notes them: one reached through a dropped parent re-admitted now
+		// has none in from
 		for _, parent := range drops[i].inpoints.ParentTxHashes {
-			if mined, noted := from[parent]; noted {
-				stp.noteCapReadmitLocked(parent, mined)
-			}
+			stp.noteCapReadmitLocked(parent, from[parent])
 		}
 	}
 	stp.droppedMu.Unlock()
