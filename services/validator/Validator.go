@@ -4015,19 +4015,19 @@ func (v *Validator) handoffFloor() time.Duration {
 //
 // # Verify-after-delete
 //
-// The ordering argument only holds if the delete actually deleted. This method
-// holds a utxo.Store INTERFACE and calls DeleteComplete (the cascading delete that
-// removes the master record first, then the pagination children and the external
-// blob, so a paginated transaction leaves nothing behind); its nil return is only as
-// trustworthy as the concrete implementation behind the interface. A decorator
-// could report success without the record having actually left the store — a cache
-// layer whose delete only touches its own cache is the illustrative case.
-// Trusting a nil return there would convert the safe intermediate state into the
-// dangerous one while believing it succeeded. So the record is read back, and
-// anything other than "genuinely gone" aborts before unspending — a generic guard
-// that holds for every decorator in the stack, including ones not yet written.
+// The ordering argument only holds if the delete actually deleted. This method hands
+// the whole unwind to the store's DeleteCompleteAndUnspend, so how that is established
+// depends on the store. The utxoset store deletes, checks and restores in one database
+// transaction under the lock every create of the transaction takes, and reads nothing
+// back: a failure rolls the whole call back. The other stores run
+// utxo.DeleteCompleteThenUnspend, which is what the rest of this section describes. It
+// calls DeleteComplete (the cascading delete that removes the master record first, then
+// the pagination children and the external blob) and reads the record back, because a
+// nil return is only as trustworthy as the implementation behind the interface. Anything
+// other than "genuinely gone" aborts before unspending. A decorator that implements
+// DeleteCompleteAndUnspend itself decides its own outcome.
 //
-// On the created-record shape the read-back runs TWICE, and the second one answers a
+// In that stepwise form, on the created-record shape the read-back runs TWICE, and the second one answers a
 // different question. The first establishes that the delete reached the record. The
 // second, immediately before the unspend, establishes that the record has not come
 // BACK: the delete writes no tombstone, so a concurrent submission of the same txid
@@ -4082,12 +4082,10 @@ func (v *Validator) handoffFloor() time.Duration {
 //
 // Aborting leaves the transaction as the shed found it (present, Locked, inputs
 // spent) whenever the record is still readable — under the master-first cascade
-// that means the master delete itself failed and nothing else was touched, so the
-// unmined reload is still the backstop it always was. The read-back is what
-// establishes which case this is, which is why it runs even when the delete
-// reported an error. That makes the unwind correct through every decorator in the
-// stack, including ones not yet written, at the cost of one GetMeta on a path that
-// only runs when the node is already shedding.
+// that means the master delete itself failed and nothing else was touched. In the
+// stepwise form the read-back is what establishes which case this is, which is why it
+// runs even when the delete reported an error, at the cost of one GetMeta on a path
+// that only runs when the node is already shedding.
 //
 // # Preconditions, each naming the code that enforces it
 //
@@ -4137,8 +4135,9 @@ func (v *Validator) handoffFloor() time.Duration {
 //     the spend-only shape (SpendOnly returns the spends and nil metadata), so "an
 //     empty spend set is a no-op" is not the argument and never was.
 //
-//   - The unwind is NOT serialised against a concurrent submission of the same
-//     txid: there is no per-txid lock and the delete leaves no tombstone, so a
+//   - In the stepwise form the unwind is NOT serialised against a concurrent
+//     submission of the same txid (the utxoset store's one-transaction form is, by
+//     the create lock): there is no per-txid lock and the delete leaves no tombstone, so a
 //     resubmission can recreate the record and take ownership of spends that are
 //     byte-identical to ours. The gate immediately before the unspend narrows that
 //     window to one store round trip; it does not eliminate it, and
@@ -4162,7 +4161,7 @@ func (v *Validator) handoffFloor() time.Duration {
 //
 // Failure is best-effort and never fatal: every arm logs the txid AND the outpoints
 // and meters. What it falls back to depends on where the delete failed: while the
-// master record is still present the transaction is left Locked for the unmined reload,
+// master record is still present the unwind leaves it and its inputs as they were,
 // but once the master is gone there is nothing left to leave Locked — the inputs are
 // then unspent unless that unspend itself fails, and only unreachable residue (orphan
 // pagination children, an external blob) can survive, counted by
@@ -4174,7 +4173,8 @@ func (v *Validator) handoffFloor() time.Duration {
 // The context is bounded by shedUnwindTimeout (validator_shedUnwindTimeout), because
 // the one it inherits is detached from the caller and a wedged store would otherwise
 // park an ingest goroutine on a best-effort cleanup path. That bound is ONE budget for
-// the whole sequence — the cascade, BOTH verify passes and the unspend together — so a
+// the whole call. In the stepwise form that is the cascade, BOTH verify passes and the
+// unspend together, so a
 // slow store spends it on the earlier phases and each pass can get fewer attempts than
 // shedUnwindVerifyAttempts before failing closed. The second pass is the one that goes
 // first: the cascade and the first pass can consume the budget between them, cutting it
@@ -4218,7 +4218,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	switch unwindErr.Outcome {
 	case utxo.UnwindResidue:
 	case utxo.UnwindDeleteFailed:
-		v.logger.Errorf("[unwindShed][%s] unwind did not delete the record (the error says which step failed); a record the store still holds stays locked for the unmined reload to restore, and outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
+		v.logger.Errorf("[unwindShed][%s] unwind did not delete the record or reverse the inputs (the error says which step failed); outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindRecordSurvived:
 		prometheusValidatorShedUnwindAborted.Inc()
 		v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
