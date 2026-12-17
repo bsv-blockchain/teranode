@@ -619,7 +619,8 @@ func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 	}
 }
 
-// nextReplayHeight steps 16 blocks at a time while below earliest - 1, and one at a time from there.
+// nextReplayHeight steps 16 blocks at a time while the next step stays below earliest, and one at a
+// time from there.
 func nextReplayHeight(h, earliest uint32) uint32 {
 	if h+16 < earliest {
 		return h + 16
