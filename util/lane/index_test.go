@@ -1364,6 +1364,11 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 
 	main := c.idx.Snapshot().Main()
 
+	plain := newTestChain(t, 100)
+	plain.add(7, 1, 2, rowsOf(t, 3, 11))
+	plain.tip(7)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, plain.idx.Snapshot().Main().LookupWait(t.Context(), Pack(3, 11)), "an index with no overflow answers at once")
+
 	require.Equal(t, Answer{Via: ViaUnread}, main.Lookup(Pack(3, 16)), "a cold cache cannot answer at once")
 	require.Equal(t, Answer{}, main.LookupWait(t.Context(), Pack(3, 16)), "a hole of the spilled row, read back")
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, main.LookupWait(t.Context(), Pack(3, 11)), "a held row answers without a read")

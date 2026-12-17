@@ -639,6 +639,23 @@ func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
 		})
 	}
 
+	t.Run("Start hands the load over", func(t *testing.T) {
+		idx := laneWindowIndex(t, 880, nil)
+		real := laneReloadIndexView
+
+		ba, store := setupLaneWindowReload(t, false, idx, 905, laneWindowIDs(880, 905))
+		installLaneWindowIndex(t, idx, real)
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		ba.SetSkipWaitForPendingBlocks(true)
+		laneRestartViewWait = time.Minute
+
+		store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
+
+		require.NoError(t, ba.Start(t.Context()))
+		t.Cleanup(func() { ba.subtreeProcessor.Stop(context.Background()) })
+		require.Nil(t, store.window.Wants, "the window is not read")
+	})
+
 	t.Run("any other failed load", func(t *testing.T) {
 		idx := laneWindowIndex(t, 900, nil)
 		real := laneReloadIndexView
