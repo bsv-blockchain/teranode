@@ -69,23 +69,33 @@ func TestNewStoreRequiresLaneSourceForEnabledCreates(t *testing.T) {
 
 // A store that cannot write lane positions is refused at shadow, and at lanes, which runs on
 // Aerospike only, so is every store other than Aerospike, and Aerospike with create-first on, before it is opened.
+// The netted list write is not refused at lanes.
 func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 	availableDatabases["null-lane-test"] = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (utxo.Store, error) {
 		return nullstore.NewNullStore()
 	}
 	t.Cleanup(func() { delete(availableDatabases, "null-lane-test") })
 
+	// An "aerospike" store that opens without a server, so a row can pass the lanes checks; it takes no
+	// lane positions, so the next check refuses it.
+	aerospikeInit := availableDatabases["aerospike"]
+	availableDatabases["aerospike"] = availableDatabases["null-lane-test"]
+	t.Cleanup(func() { availableDatabases["aerospike"] = aerospikeInit })
+
 	tests := []struct {
 		name        string
 		scheme      string
 		step        settings.LaneMigration
 		createFirst bool
+		netted      bool
 		message     string
 	}{
 		{name: "no lane positions, shadow", scheme: "null-lane-test", step: settings.LaneMigrationShadow, message: "can write lane positions"},
 		{name: "no lane positions, lanes", scheme: "null-lane-test", step: settings.LaneMigrationLanes, message: "Aerospike"},
 		{name: "SQL, lanes", scheme: "sqlitememory", step: settings.LaneMigrationLanes, message: "Aerospike"},
 		{name: "Aerospike with create-first, lanes", scheme: "aerospike", step: settings.LaneMigrationLanes, createFirst: true, message: "utxostore_useCreateFirstOrder"},
+		{name: "netted list write, lanes: only the store is refused", scheme: "null-lane-test", step: settings.LaneMigrationLanes, netted: true, message: "Aerospike"},
+		{name: "Aerospike with the netted list write, lanes: past both lanes checks", scheme: "aerospike", step: settings.LaneMigrationLanes, netted: true, message: "can write lane positions"},
 	}
 
 	for _, tt := range tests {
@@ -94,6 +104,7 @@ func TestNewStoreRefusesUnsupportedLaneStore(t *testing.T) {
 			s.UtxoStore.UtxoStore = &url.URL{Scheme: tt.scheme}
 			s.UtxoStore.LaneMigration = tt.step
 			s.UtxoStore.UseCreateFirstOrder = tt.createFirst
+			s.UtxoStore.NettedListWrite = tt.netted
 			store, err := NewStore(context.Background(), ulogger.TestLogger{}, s, "direct-tool", false)
 			require.ErrorIs(t, err, errors.ErrConfiguration)
 			require.ErrorContains(t, err, tt.message)
