@@ -76,8 +76,7 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 	}
 
 	// Aerospike refuses a batch over its batch-max-requests, so the parents go in batches of at most
-	// maxBatchKeys. batchOperateWithin starts no batch once ctx has ended, and with a deadline it
-	// starts neither a batch nor an overload repeat after that deadline.
+	// maxBatchKeys, each sent with batchOperateWithin, which bounds it by ctx.
 	for start := 0; start < len(batchRecords); start += maxBatchKeys {
 		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
 			return errors.NewStorageError("batch-remove from conflictingCs failed after %d of %d parents", start, len(batchRecords), err)
