@@ -279,16 +279,16 @@ var (
 		"j.created_height, j.flags\n     FROM spend_journal j", "j.created_height, j.flags, j.lane_position\n     FROM spend_journal j")
 )
 
-// The thin steps at utxostore_laneMigration lanes. The undo read moves its filter on the (0,0)
-// sentinel into its order: a copy with a block still answers first, as below lanes, and a settled
-// transaction's copy at (0,0) answers with no block when it is the only kind (readSpentParents). Both
+// The thin steps at utxostore_laneMigration lanes. The undo read takes a copy with a block first,
+// as below lanes, and a settled transaction's copy at (0,0) answers with no block when it is the
+// only kind (stampedCopyFirst, readSpentParents). Both
 // add a last column, held, true for a (0,0) row the second tier must answer instead: a coin whose
 // transaction has an identity row (heldCoin), or a copy whose transaction has an identity row or a
 // containment row (heldCopy). scanBlockFacts hands a held row over instead of answering.
 var (
-	spentParentAnyFactsSQL = laneStatement(spentParentFactsSQL, zeroCopyFilter, zeroCopyLast,
+	spentParentAnyFactsSQL = laneStatement(stampedCopyFirst(spentParentFactsSQL),
 		unnestFrom, heldCopy+unnestFrom, bodyJoined, bodyJoined+identProbe+minedProbe)
-	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, zeroCopyFilter, zeroCopyLast,
+	spentParentAnyFactsLaneSQL = laneStatement(stampedCopyFirst(spentParentFactsLaneSQL),
 		unnestFrom, heldCopy+unnestFrom, bodyJoined, bodyJoined+identProbe+minedProbe)
 
 	utxoFactsAnySQL     = laneStatement(utxoFactsSQL, unnestFrom, heldCoin+unnestFrom, bodyJoined, bodyJoined+identProbe)
@@ -296,13 +296,39 @@ var (
 )
 
 // unnestFrom is where the thin steps' select list ends, and bodyJoined where the statement ends.
-// zeroCopyFilter is the undo read's filter on the (0,0) sentinel and zeroCopyLast its lanes order.
 const (
-	unnestFrom     = "\n  FROM unnest"
-	bodyJoined     = ") AS b ON true"
-	zeroCopyFilter = " AND j.mined_height > 0\n    ORDER BY j.ukey"
-	zeroCopyLast   = "\n    ORDER BY (j.mined_height = 0), j.ukey"
+	unnestFrom = "\n  FROM unnest"
+	bodyJoined = ") AS b ON true"
 )
+
+// stampedCopyFirst turns the undo read's one probe into two, each the ukey-ordered first match
+// that stops at one row: a copy with a block, then any copy. UNION ALL under LIMIT 1 runs the
+// second only when the first returns nothing, so a copy with a block answers first, as below
+// lanes, and a (0,0) copy only when it is the only kind.
+func stampedCopyFirst(stmt string) string {
+	const (
+		open    = " CROSS JOIN LATERAL (\n"
+		closing = "\n    ORDER BY j.ukey LIMIT 1 OFFSET 0\n ) AS hit"
+		filter  = " AND j.mined_height > 0"
+	)
+
+	i, j := strings.Index(stmt, open), strings.Index(stmt, closing)
+	if i < 0 || j < i || strings.Count(stmt, closing) != 1 {
+		panic("utxoset: cannot split the undo read's probe")
+	}
+
+	stamped := stmt[i+len(open) : j]
+	if strings.Count(stamped, filter) != 1 {
+		panic("utxoset: the undo read's probe has no (0,0) filter")
+	}
+
+	anyCopy := strings.Replace(stamped, filter, "", 1)
+
+	return stmt[:i+len(open)] +
+		"  (" + strings.TrimLeft(stamped, " ") + "\n    ORDER BY j.ukey LIMIT 1)\n   UNION ALL\n" +
+		"  (" + strings.TrimLeft(anyCopy, " ") + "\n    ORDER BY j.ukey LIMIT 1)\n   LIMIT 1 OFFSET 0\n ) AS hit" +
+		stmt[j+len(closing):]
+}
 
 // heldCoin and heldCopy are the held column. A (0,0) coin or copy whose transaction has an
 // identity row is a create that committed after the identity read, and the second tier builds its
