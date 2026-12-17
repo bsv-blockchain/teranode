@@ -224,8 +224,9 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		recordErrs = append(recordErrs, err)
 	}
 
-	// The transactions that were marked still return their spends and children with the error,
-	// so a cascade can go on past a refused record (utxo.MarkConflictingRecursively). errors.Join
+	// Every transaction whose flag write was not refused still returns its spends and children with
+	// the error, a record gone before the write included, so a cascade can go on past a refused
+	// record (utxo.MarkConflictingRecursively). errors.Join
 	// keeps the first error's code only when that error is not nil, so the errors are joined once,
 	// and capped, since a wide level can refuse many records.
 	if len(recordErrs) > 0 {

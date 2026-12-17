@@ -1792,12 +1792,13 @@ func (t *TxMetaCache) GetConflictingChildren(ctx context.Context, txHash chainha
 //
 // Returns:
 // - Array of Spend objects representing the affected UTXOs
-// - Array of transaction hashes that were successfully marked
+// - Array of hashes of the transactions spending them
 // - Error if the operation fails
 func (t *TxMetaCache) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	affectedSpends, spendingChildren, err := t.utxoStore.SetConflicting(ctx, txHashes, setValue)
 
-	// A failed call may still have flipped some of them, and its results name the ones it marked.
+	// A failed call may still have flipped some inputs, so every input is evicted; the results are
+	// the affected spends and spending children, returned with the error so a cascade can go on.
 	for _, txHash := range txHashes {
 		_ = t.Delete(ctx, &txHash)
 	}

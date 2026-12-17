@@ -460,7 +460,8 @@ var newAerospikeClientFn = uaerospike.NewClientWithPolicyAndHostOpts
 // newClientPolicy is the client's default policy with the per-node error-rate breaker off
 // (MaxErrorRate 0). Before client v8.10.0 every command that passed reset the error count, so
 // the breaker almost never tripped; since CLIENT-5833 a timeout storm trips it and the client
-// refuses every command to that node. The store URL's MaxErrorRate key still turns it on.
+// refuses every command to that node. The store URL's MaxErrorRate key turns it back on, except
+// with aerospike_useDefaultBasePolicies, which skips reading the URL's policy keys.
 func newClientPolicy() *aerospike.ClientPolicy {
 	policy := aerospike.NewClientPolicy()
 	policy.MaxErrorRate = 0
