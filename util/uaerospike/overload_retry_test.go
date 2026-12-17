@@ -390,7 +390,7 @@ func TestRetryBatchOnOverload(t *testing.T) {
 			refused := tc.refused
 
 			var callSizes []int
-			_ = c.retryBatchOnOverload(records, func(recs []aerospike.BatchRecordIfc) aerospike.Error {
+			err := c.retryBatchOnOverload(records, func(recs []aerospike.BatchRecordIfc) aerospike.Error {
 				callSizes = append(callSizes, len(recs))
 
 				for _, rec := range recs {
@@ -406,6 +406,9 @@ func TestRetryBatchOnOverload(t *testing.T) {
 				return nil
 			})
 
+			// The client reports such a record on the record with a nil batch error, so the call
+			// does too; callers read records one by one, and the held-back one keeps its error.
+			require.NoError(t, err)
 			require.Equal(t, []int{3}, callSizes, "a write that may have been applied must not be resent")
 			require.Equal(t, refused, records[1].BatchRec().Err)
 		})
