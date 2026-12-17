@@ -317,31 +317,41 @@ func (j *capLaneJudge) judge(pos uint64) capLaneVerdict {
 }
 
 // capUnlock is the store's SetLocked(false), capLockChunk hashes at a time, each call bounded by
-// capStoreTimeout. A chunk that fails ends it; the chunks before it are not undone. A chunk that fails
-// for a missing record (at lanes the pruner may delete a locked record) is unlocked a hash at a time,
-// passing over the missing ones.
+// capStoreTimeout. A chunk that fails ends it; the chunks before it are not undone.
 func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.Hash) error {
 	for start := 0; start < len(hashes); start += capLockChunk {
-		chunk := hashes[start:min(start+capLockChunk, len(hashes))]
-
-		err := stp.unlockWithin(ctx, chunk)
-		if err != nil && errors.Is(err, errors.ErrTxNotFound) {
-			err = nil
-
-			for _, hash := range chunk {
-				if oneErr := stp.unlockWithin(ctx, []chainhash.Hash{hash}); oneErr != nil && !errors.Is(oneErr, errors.ErrTxNotFound) {
-					err = oneErr
-					break
-				}
-			}
-		}
-
-		if err != nil {
+		if err := stp.unlockWithin(ctx, hashes[start:min(start+capLockChunk, len(hashes))]); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// capHeld is hashes less those whose records the store no longer holds, read capReadmitReadKeys at a
+// time: at lanes the pruner can delete a locked record once its delete height passes, and an unlock
+// batch holding one fails whole. A read that fails keeps every hash.
+func (stp *SubtreeProcessor) capHeld(ctx context.Context, hashes []chainhash.Hash) []chainhash.Hash {
+	reads := make([]*utxostore.UnresolvedMetaData, len(hashes))
+	for i, hash := range hashes {
+		reads[i] = &utxostore.UnresolvedMetaData{Hash: hash, Idx: i, Fields: []fields.FieldName{fields.UnminedSince}}
+	}
+
+	for start := 0; start < len(reads); start += capReadmitReadKeys {
+		if err := stp.utxoStore.BatchDecorate(ctx, reads[start:min(start+capReadmitReadKeys, len(reads))], fields.UnminedSince); err != nil {
+			return hashes
+		}
+	}
+
+	held := make([]chainhash.Hash, 0, len(hashes))
+
+	for i, r := range reads {
+		if r.Err == nil || !errors.Is(r.Err, errors.ErrTxNotFound) {
+			held = append(held, hashes[i])
+		}
+	}
+
+	return held
 }
 
 func (stp *SubtreeProcessor) unlockWithin(ctx context.Context, hashes []chainhash.Hash) error {
@@ -1458,8 +1468,14 @@ func (stp *SubtreeProcessor) unlockReadmitted(ctx context.Context, hashes []chai
 		prometheusRunningCapReadmitUnlockFailures.Inc()
 		stp.logger.Warnf("[runningCap] unlocking %d dropped transactions put back in the pool failed, the next block retries: %v", len(hashes), err)
 
+		// a record the store no longer holds has no lock left, and would fail every retry
+		retry := hashes
+		if errors.Is(err, errors.ErrTxNotFound) {
+			retry = stp.capHeld(ctx, hashes)
+		}
+
 		stp.droppedMu.Lock()
-		stp.capUnlockPending = append(stp.capUnlockPending, hashes...)
+		stp.capUnlockPending = append(stp.capUnlockPending, retry...)
 		stp.droppedMu.Unlock()
 	}
 }

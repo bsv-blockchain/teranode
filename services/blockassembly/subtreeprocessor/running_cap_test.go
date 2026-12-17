@@ -353,8 +353,14 @@ func (f *capFixture) indexBlock(t testing.TB, header *model.BlockHeader, mined .
 	rows := capRows(t, mined...)
 
 	f.laneIDs++
-	require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: f.laneIDs, Height: f.laneIDs, Hash: *header.Hash(), Parent: *header.HashPrevBlock}, rows))
+	require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: f.laneID(), Height: f.laneIDs, Hash: *header.Hash(), Parent: *header.HashPrevBlock}, rows))
 	require.NoError(t, f.laneIdx.SetTip(*header.Hash()))
+}
+
+// laneID is the index's ID of the last block indexBlock added, apart from its height so a judge that
+// confuses the two fails.
+func (f *capFixture) laneID() uint32 {
+	return 1000 + 7*f.laneIDs
 }
 
 // capRows is the index rows of the lane positions mined.
@@ -1460,7 +1466,7 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 	failures := promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)
 
 	f.moveForward(t, f.block(t, capTestTip+1, 3, other))
-	minesOther := f.laneIDs
+	minesOther := f.laneID()
 	f.moveForward(t, f.block(t, capTestTip+2, 2, stuck))
 	f.requireInPool(t, false, child)
 	f.requireInPool(t, true, sibling)
@@ -1502,16 +1508,21 @@ func TestRunningCapAtLanesJudgeWaitsForAReplacementOfTheMoves(t *testing.T) {
 func TestRunningCapUnlockPassesOverAMissingRecord(t *testing.T) {
 	f := newCapFixtureAt(t, "lanes")
 
-	gone, live := capTxHash("gone"), capTxHash("live")
+	gone, live := capTxHash("gone"), createCapRecord(t, f.store.Store, 0x74, capFreshPosition)
 	f.store.mu.Lock()
 	f.store.locked[live] = true
 	f.store.missing = map[chainhash.Hash]bool{gone: true}
 	f.store.mu.Unlock()
 
 	f.stp.unlockReadmitted(t.Context(), []chainhash.Hash{gone, live})
+	require.Equal(t, []chainhash.Hash{live}, f.stp.capUnlockPending, "the next block retries only the record still held")
+
+	retry := f.stp.capUnlockPending
+	f.stp.capUnlockPending = nil
+	f.stp.unlockReadmitted(t.Context(), retry)
 
 	require.False(t, f.store.isLocked(live))
-	require.Empty(t, f.stp.capUnlockPending, "nothing is queued again")
+	require.Empty(t, f.stp.capUnlockPending)
 }
 
 // At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can
