@@ -1957,11 +1957,11 @@ func TestReaderStartsFromTheStoredFloors(t *testing.T) {
 		}
 
 		// The parent check, with every block's rows read, answers "not mined" above the lane's floor
-		// and leaves a position in a lane the index never saw unjudged.
+		// and in a lane the index never saw, which the start proved no block at or below the anchor took.
 		judge := &ParentJudge{r: r, view: v}
 		judge.once.Do(func() {})
 		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(7, 1_101), false))
-		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNotLoaded}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(9, 1), false))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(9, 1), false))
 
 		full := newReader(ulogger.TestLogger{}, noStoredFloors{store}, 2)
 		follow(t, full)
@@ -2153,6 +2153,46 @@ func walksToGenesisForALaneWithNoFloor(t *testing.T, store blockchainstore.Store
 	if rowAbove {
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: r.Snapshot().TipID(), Height: r.Snapshot().TipHeight()}, v.Lookup(lane.Pack(5, 50)))
 	}
+}
+
+// A start from stored floors that did not walk to genesis has seen every row of a lane with no floor:
+// it proved none at or below the anchor. A position of that lane no row took reads as not mined,
+// before and after the lane's first rows fold, never as unjudged.
+func TestReaderFloorsStartReadsAnUnseenLaneAsNotMined(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		anchor := c.minedLine(c.mined(nil), 3)
+		seedFloor(t, store, anchor) // lane 0's floor only, and no lane has a row
+		top := c.minedLine(anchor, 3)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		r.startBlocks = 0
+		follow(t, r)
+		require.Equal(t, anchor.height, r.Snapshot().StartHeight(), "the walk stopped at the floor's anchor")
+
+		notMined := func(pos uint64, why string) {
+			t.Helper()
+
+			p := r.PlaceOnMain(pos)
+			require.Empty(t, p.Unjudged, why)
+			require.False(t, p.Mined, why)
+			require.False(t, r.Snapshot().BeforeStart(pos), why)
+		}
+
+		notMined(lane.Pack(9, 1), "a lane the index never saw")
+
+		took := c.mined(top, takes(t, 9, 2, 3))
+		follow(t, r)
+		require.Equal(t, Placement{Mined: true, BlockID: took.id, Height: took.height}, r.PlaceOnMain(lane.Pack(9, 2)))
+		notMined(lane.Pack(9, 1), "below the lane's first row")
+
+		c.minedLine(took, 3)
+		follow(t, r)
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(9, 2)), "the row folded")
+		notMined(lane.Pack(9, 1), "below the lane's first folded row")
+		notMined(lane.Pack(9, 4), "above it")
+	})
 }
 
 // An older row of the chain ending above a stored floor, such as one the seeder wrote, sends the walk
