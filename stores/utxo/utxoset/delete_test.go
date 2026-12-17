@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -569,18 +570,19 @@ func unwindFixture(t *testing.T, s *Store, ctx context.Context) (p, c *bt.Tx) {
 func TestDeleteCompleteAndUnspend(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	// A failed commit is unverified on both shapes; no test here can fail a commit the server received.
-	require.Equal(t, utxo.UnwindDeleteUnverified, commitFailedOutcome(true))
-	require.Equal(t, utxo.UnwindAbsenceUnverified, commitFailedOutcome(false))
-
 	s, ctx := newTestStore(t)
+
+	commit0 := unwindCommit
+	t.Cleanup(func() { unwindCommit = commit0 })
 
 	cases := []struct {
 		name    string
 		created bool
 		// offer is how the shed transaction reached the store; it returns its spends.
-		offer   func(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend
-		extra   bool // add a spend of an outpoint that does not exist, so the restore cannot account for it
+		offer func(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend
+		extra bool // add a spend of an outpoint that does not exist, so the restore cannot account for it
+		// fault breaks the call: "commit" fails the commit after rolling back, "cancel" cancels its context.
+		fault   string
 		outcome utxo.UnwindOutcome
 		undone  bool
 	}{
@@ -588,6 +590,10 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 		{name: "spend-only", offer: offerSpendOnly, undone: true},
 		{name: "spend-only with a record it did not create", offer: offerCreated, outcome: utxo.UnwindUnownedRecord},
 		{name: "a restore that cannot account rolls back", created: true, offer: offerCreated, extra: true, outcome: utxo.UnwindDeleteFailed},
+		{name: "a failed commit of a delete is unverified", created: true, offer: offerCreated, fault: "commit", outcome: utxo.UnwindDeleteUnverified},
+		{name: "a failed commit of a spend-only unwind is unverified", offer: offerSpendOnly, fault: "commit", outcome: utxo.UnwindAbsenceUnverified},
+		{name: "a spend-only unwind that never read the store is unverified", offer: offerSpendOnly, fault: "cancel", outcome: utxo.UnwindAbsenceUnverified},
+		{name: "a delete that never ran failed", created: true, offer: offerCreated, fault: "cancel", outcome: utxo.UnwindDeleteFailed},
 	}
 
 	for _, tc := range cases {
@@ -600,7 +606,26 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 				spends = append(spends, &utxo.Spend{TxID: c.TxIDChainHash(), Vout: 9, UTXOHash: &chainhash.Hash{1}, SpendingData: spends[0].SpendingData})
 			}
 
-			err := s.DeleteCompleteAndUnspend(ctx, c.TxIDChainHash(), spends, tc.created)
+			callCtx := ctx
+
+			switch tc.fault {
+			case "commit":
+				unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error {
+					require.NoError(t, dbTx.Rollback(ctx))
+
+					return errors.NewStorageError("commit lost")
+				}
+			case "cancel":
+				cancelled, cancel := context.WithCancel(ctx)
+				cancel()
+
+				callCtx = cancelled
+			}
+
+			err := s.DeleteCompleteAndUnspend(callCtx, c.TxIDChainHash(), spends, tc.created)
+			if tc.fault == "commit" {
+				unwindCommit = commit0
+			}
 
 			if tc.undone {
 				require.NoError(t, err)
