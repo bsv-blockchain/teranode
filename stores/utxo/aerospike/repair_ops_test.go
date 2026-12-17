@@ -604,6 +604,26 @@ func TestAerospike_RemoveFromConflictingChildrenSplitsBatches(t *testing.T) {
 	require.Equal(t, 1, widest, "no batch may carry more parents than maxBatchKeys")
 	require.Empty(t, readConflictingChildren(t, store, client, fx.tx.TxIDChainHash()))
 	require.Empty(t, readConflictingChildren(t, store, client, fx.txWithOPReturn.TxIDChainHash()))
+
+	// A context that ends during the first batch stops the second from being sent.
+	fx2 := newTxFixtures(t)
+	child2 := seedChildOfTwoParents(t, ctx, store, fx2, 44)
+
+	stopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sent := 0
+	t.Cleanup(store.WrapBatchOperateForTest(func([]aerospike.BatchRecordIfc) {
+		sent++
+		cancel()
+	}))
+
+	require.Error(t, store.RemoveFromConflictingChildren(stopCtx, []utxo.ConflictingChildRemoval{
+		{ParentHash: fx2.tx.TxIDChainHash(), ChildHash: child2.TxIDChainHash()},
+		{ParentHash: fx2.txWithOPReturn.TxIDChainHash(), ChildHash: child2.TxIDChainHash()},
+	}))
+	require.Equal(t, 1, sent, "no batch may start once the context has ended")
+	require.Len(t, readConflictingChildren(t, store, client, fx2.txWithOPReturn.TxIDChainHash()), 1, "the second parent is untouched")
 }
 
 // seedChildOfTwoParents stores the fixtures' tx and txWithOPReturn as parents, and a conflicting child

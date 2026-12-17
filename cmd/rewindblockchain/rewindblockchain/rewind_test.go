@@ -2206,9 +2206,11 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 		name          string
 		conflicting   bool
 		parentTwoGone bool
+		removeFails   bool
 	}{
 		{name: "one parent already gone", parentTwoGone: true},
 		{name: "conflicting, collector never flushed", conflicting: true},
+		{name: "conflicting, the removal fails", conflicting: true, removeFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -2245,6 +2247,9 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 			}
 
 			recorder := &callOrder{Store: utxoStore}
+			if tc.removeFails {
+				recorder.removeErr = errors.NewStorageError("removal refused")
+			}
 
 			if tc.conflicting {
 				// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
@@ -2260,6 +2265,17 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 			pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
 
 			acted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector())
+
+			if tc.removeFails {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.Equal(t, []string{"RemoveFromConflictingChildren"}, recorder.calls, "a failed removal must stop the delete")
+
+				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+				require.NoError(t, err, "the child stays for a re-run")
+
+				return
+			}
+
 			require.NoError(t, err)
 			require.True(t, acted)
 
@@ -2285,12 +2301,13 @@ func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
 	}
 }
 
-// callOrder records the order of the deleting calls made through it, and runs beforeDelete, when
-// set, just before a delete.
+// callOrder records the order of the deleting calls made through it, runs beforeDelete, when set,
+// just before a delete, and fails each removal with removeErr when it is set.
 type callOrder struct {
 	utxo.Store
 	calls        []string
 	beforeDelete func()
+	removeErr    error
 }
 
 func (c *callOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
@@ -2305,5 +2322,10 @@ func (c *callOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
 
 func (c *callOrder) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
 	c.calls = append(c.calls, "RemoveFromConflictingChildren")
+
+	if c.removeErr != nil {
+		return c.removeErr
+	}
+
 	return c.Store.RemoveFromConflictingChildren(ctx, removals)
 }
