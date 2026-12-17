@@ -3966,17 +3966,34 @@ func (b *BlockAssembler) validateParentChain(
 	return b.validateParentChainOn(ctx, unminedTxs, bestBlockHeaderIDsMap, nil, false)
 }
 
+// laneLookupWait answers pos on view, waiting for a spilled row the lookup queued
+// (lane.ChainView.LookupWait), so an empty overflow cache is read back. A wait beats the heartbeat
+// once it ends with an answer: a reset holds block assembly through these lookups, and a batch of them
+// can wait far longer than one.
+func (b *BlockAssembler) laneLookupWait(ctx context.Context, view *lane.ChainView, pos uint64) lane.Answer {
+	if a := view.Lookup(pos); a.Via != lane.ViaUnread {
+		return a
+	}
+
+	a := view.LookupWait(ctx, pos)
+	if a.Via != lane.ViaUnread {
+		b.heartbeat.BeatIfStarted()
+	}
+
+	return a
+}
+
 // parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
 // TxInpoints.ParentTxHashes, by the lane position tx carries for it. It waits for a spilled row the
-// lookup queued (lane.ChainView.LookupWait), so an empty overflow cache is read back.
-func parentMinedByRows(ctx context.Context, rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
+// lookup queued (laneLookupWait), so an empty overflow cache is read back.
+func (b *BlockAssembler) parentMinedByRows(ctx context.Context, rows *lane.ChainView, tx *utxo.UnminedTransaction, parentIdx int) (bool, error) {
 	if parentIdx >= len(tx.ParentLanePositions) || !lane.Valid(tx.ParentLanePositions[parentIdx]) {
 		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
 
 		return false, errors.NewProcessingError("[validateParentChain] transaction %s carries no lane position for its parent %d, so the reload cannot judge it", tx.Hash.String(), parentIdx)
 	}
 
-	a := rows.LookupWait(ctx, tx.ParentLanePositions[parentIdx])
+	a := b.laneLookupWait(ctx, rows, tx.ParentLanePositions[parentIdx])
 	if a.Via == lane.ViaUnread {
 		return false, errors.NewProcessingError("[validateParentChain] the lane index cannot read a row that may take parent %d of transaction %s", parentIdx, tx.Hash.String())
 	}
@@ -4211,7 +4228,7 @@ func (b *BlockAssembler) validateParentChainOn(
 					// At lanes nothing preserves the parent of an unmined child, so the pruner may
 					// have deleted a parent a row of the chain takes. A parent the store failed to read
 					// is not judged so: it may still be conflicting or being created.
-					mined, err := parentMinedByRows(ctx, parentRows, tx, parentIdx)
+					mined, err := b.parentMinedByRows(ctx, parentRows, tx, parentIdx)
 					if err != nil {
 						return nil, err
 					}
@@ -4252,7 +4269,7 @@ func (b *BlockAssembler) validateParentChainOn(
 				}
 
 				if parentRows != nil {
-					mined, err := parentMinedByRows(ctx, parentRows, tx, parentIdx)
+					mined, err := b.parentMinedByRows(ctx, parentRows, tx, parentIdx)
 					if err != nil {
 						return nil, err
 					}
@@ -5889,7 +5906,7 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 				}
 			}
 
-			answer := rows.LookupWait(ctx, counterMeta.LanePosition)
+			answer := b.laneLookupWait(ctx, rows, counterMeta.LanePosition)
 
 			switch {
 			case !lane.Valid(counterMeta.LanePosition):

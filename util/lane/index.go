@@ -682,30 +682,37 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 	return v.lookupSpilled(ls, p)
 }
 
-// lookupWaitTries bounds LookupWait: how many times it waits for the overflow's queued reads and
-// asks again, as lanereader.JudgeTakenWait does.
+// lookupWaitTries bounds LookupWait: how many times the overflow's reader may go idle with the row
+// still unread, as when its read fails, before it answers ViaUnread, as lanereader.JudgeTakenWait
+// does.
 const lookupWaitTries = 3
 
-// lookupWaitTry bounds each of LookupWait's waits. The overflow is idle only once its whole queue is
-// read, which other readers can keep from happening, so a wait that ends here asks again: the row it
-// queued may have been read meanwhile.
-var lookupWaitTry = 10 * time.Second
+// lookupWaitBound bounds all of one LookupWait's waits.
+var lookupWaitBound = 30 * time.Second
 
 // LookupWait is Lookup for a caller that may wait, such as block assembly's reload: while the answer
-// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's queued reads, for at
-// most lookupWaitTry, and asks again, at most lookupWaitTries times, and stops early when ctx ends. A
-// row that cannot be read back still answers ViaUnread.
+// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's reader to settle a
+// block and asks again, until the row answers, the reader has gone idle lookupWaitTries times without
+// it, lookupWaitBound has passed or ctx ends. It asks after each block rather than waiting for the
+// whole queue, which other lookups can keep busy. A row that cannot be read back still answers
+// ViaUnread.
 func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
 	a := v.Lookup(pos)
+	if a.Via != ViaUnread || v.snap.over == nil {
+		return a
+	}
 
-	for i := 0; i < lookupWaitTries && a.Via == ViaUnread && v.snap.over != nil; i++ {
-		tryCtx, cancel := context.WithTimeout(ctx, lookupWaitTry)
-		_ = v.snap.over.Wait(tryCtx)
+	waitCtx, cancel := context.WithTimeout(ctx, lookupWaitBound)
+	defer cancel()
 
-		cancel()
-
-		if ctx.Err() != nil {
+	for idles := 0; a.Via == ViaUnread && idles < lookupWaitTries; {
+		idle, err := v.snap.over.WaitRead(waitCtx)
+		if err != nil {
 			break
+		}
+
+		if idle {
+			idles++
 		}
 
 		a = v.Lookup(pos)

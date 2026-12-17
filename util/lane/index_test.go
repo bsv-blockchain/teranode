@@ -1388,16 +1388,21 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	waitIdle(t, slow.over)
 
 	// Block 2's read holds the overflow's queue, so it never goes idle while the row is wanted.
-	was := lookupWaitTry
-	lookupWaitTry = 100 * time.Millisecond
+	was := lookupWaitBound
+	lookupWaitBound = 300 * time.Millisecond
 
-	t.Cleanup(func() { lookupWaitTry = was })
+	t.Cleanup(func() { lookupWaitBound = was })
 
-	release := make(chan struct{})
+	release, never := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(never) })
+
 	blocked := newSpillChain(t, 100, 0)
 	blocked.over = NewOverflow(0, func(ctx context.Context, id uint32) ([]MapRow, error) {
-		if id == 2 {
+		switch id {
+		case 2:
 			<-release
+		case 3:
+			<-never
 		}
 
 		return blocked.store.read(ctx, id)
@@ -1405,7 +1410,8 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	blocked.idx = NewIndexWithOverflow(100, blocked.over)
 	blocked.add(1, 0, 1, holed(t, 3, 1, 100))
 	blocked.add(2, 1, 2, holed(t, 4, 1, 100))
-	blocked.tip(2)
+	blocked.add(3, 2, 3, holed(t, 5, 1, 100))
+	blocked.tip(3)
 
 	busy := blocked.idx.Snapshot().Main()
 	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(4, 16)))
@@ -1414,8 +1420,13 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	require.Equal(t, Answer{Via: ViaUnread}, busy.LookupWait(t.Context(), Pack(3, 16)), "a queue that never idles bounds the wait")
 	require.Less(t, time.Since(start), 2*time.Second)
 
-	// Block 2's read ends after the first wait timed out: a later wait reads the row back.
-	time.AfterFunc(150*time.Millisecond, func() { close(release) })
-	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "a wait that times out asks again")
-	waitIdle(t, blocked.over)
+	// Block 3 queues behind block 1 and is never read, so the queue never empties: the wait answers
+	// once block 1, its own, is read.
+	lookupWaitBound = time.Minute
+	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(5, 16)))
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+
+	start = time.Now()
+	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "read back while the queue stays busy")
+	require.Less(t, time.Since(start), 10*time.Second)
 }

@@ -70,6 +70,9 @@ type Overflow struct {
 	reading *overflowRequest
 	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
 	idle chan struct{}
+	// readDone closes when the background reader settles a block or ends, for WaitRead; nil while
+	// no WaitRead waits.
+	readDone chan struct{}
 	// asks numbers the asks of queued and read rows, so the row asked for last is admitted last.
 	asks uint64
 	// mismatch, when set, is told of each row a read returned that does not match its entry.
@@ -295,6 +298,46 @@ func (o *Overflow) Wait(ctx context.Context) error {
 	}
 }
 
+// WaitRead waits until the background reader settles one more block or ends, or ctx ends, and
+// reports whether no reader runs after it. With no reader running it returns at once. Unlike Wait it
+// does not wait for the whole queue, which other lookups can keep from emptying, so a caller after
+// one row asks again after each read.
+func (o *Overflow) WaitRead(ctx context.Context) (idle bool, err error) {
+	o.mu.Lock()
+
+	if o.idle == nil {
+		o.mu.Unlock()
+
+		return true, nil
+	}
+
+	if o.readDone == nil {
+		o.readDone = make(chan struct{})
+	}
+
+	done := o.readDone
+	o.mu.Unlock()
+
+	select {
+	case <-done:
+		o.mu.Lock()
+		idle = o.idle == nil
+		o.mu.Unlock()
+
+		return idle, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// readSettled wakes the WaitRead calls waiting for the reader's next block. The caller holds the mutex.
+func (o *Overflow) readSettled() {
+	if o.readDone != nil {
+		close(o.readDone)
+		o.readDone = nil
+	}
+}
+
 // readQueued reads the queued blocks one at a time, oldest first, and returns once the queue is empty.
 func (o *Overflow) readQueued() {
 	for {
@@ -304,6 +347,7 @@ func (o *Overflow) readQueued() {
 			o.reading = nil
 			close(o.idle)
 			o.idle = nil
+			o.readSettled()
 			o.mu.Unlock()
 
 			return
@@ -319,6 +363,10 @@ func (o *Overflow) readQueued() {
 
 		rows, err := o.readBlock(id)
 		o.settle(req, rows, err)
+
+		o.mu.Lock()
+		o.readSettled()
+		o.mu.Unlock()
 	}
 }
 

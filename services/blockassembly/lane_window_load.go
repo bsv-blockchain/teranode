@@ -250,7 +250,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 
 	l := &laneWindowLoad{
 		judge: laneWindowJudge{view: view, caps: laneCapGrants(rc.laneCap), lookup: func(pos uint64) lane.Answer {
-			return view.LookupWait(readCtx, pos)
+			return b.laneLookupWait(readCtx, view, pos)
 		}},
 		repairsUnminedSince: !stopsMinedWrites,
 		capActs:             rc.acts,
