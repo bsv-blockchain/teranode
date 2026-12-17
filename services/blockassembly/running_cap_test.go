@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -21,10 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
-	"github.com/bsv-blockchain/teranode/util/lanereader"
-	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -203,40 +199,6 @@ func (it capPositionIterator) Next(ctx context.Context) ([]*utxo.UnminedTransact
 	}
 
 	return batch, err
-}
-
-// installCapLaneIndex makes the process's lane index hold block assembly's current block, whose rows
-// take lane 3's position 1 and the positions mined, so lane 3 is known to the index.
-func installCapLaneIndex(t *testing.T, ba *BlockAssembler, mined ...uint64) {
-	t.Helper()
-
-	installCapLaneIndexIn(t, ba, 3, append([]uint64{1}, mined...)...)
-}
-
-// installCapLaneIndexIn is installCapLaneIndex with rows taking only the positions given, all in laneNum.
-func installCapLaneIndexIn(t *testing.T, ba *BlockAssembler, laneNum uint8, positions ...uint64) {
-	t.Helper()
-
-	header, height := ba.CurrentBlock()
-
-	taken := roaring64.New()
-	for _, pos := range positions {
-		if lane.Valid(pos) {
-			_, pos = lane.Unpack(pos)
-		}
-
-		taken.Add(pos)
-	}
-
-	rows, err := lane.BuildMapRows(laneNum, taken)
-	require.NoError(t, err)
-
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
-	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: height, Hash: *header.Hash(), Parent: *header.HashPrevBlock, TxCount: 1}, rows))
-	require.NoError(t, idx.SetTip(*header.Hash()))
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
-
-	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 }
 
 // createCapRecord creates a tx spending output 0 of parent at the lane position, locked or not.
@@ -608,15 +570,4 @@ func TestUnminedAgeHeight(t *testing.T) {
 	require.False(t, OverUnminedCap(91, 100, 10))
 	require.False(t, OverUnminedCap(0, 100, 10), "unknown age")
 	require.False(t, OverUnminedCap(120, 100, 10), "dated above the tip")
-}
-
-// setReloadCapJudgeWait sets how long a reset's reload waits for the lane index and the pause between
-// its tries, for one test.
-func setReloadCapJudgeWait(t *testing.T, timeout, retry time.Duration) {
-	t.Helper()
-
-	oldTimeout, oldRetry := reloadCapJudgeTimeout, reloadCapJudgeRetry
-	reloadCapJudgeTimeout, reloadCapJudgeRetry = timeout, retry
-
-	t.Cleanup(func() { reloadCapJudgeTimeout, reloadCapJudgeRetry = oldTimeout, oldRetry })
 }
