@@ -113,9 +113,9 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 	}
 
 	var (
-		aErr       *aerospike.AerospikeError
-		childDAH   childDAHFollowUps
-		refusedErr error
+		aErr        *aerospike.AerospikeError
+		childDAH    childDAHFollowUps
+		refusedErrs []error
 	)
 
 	for j, record := range batchRecords {
@@ -132,7 +132,7 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 			// delete in the same cycle a parent whose deleteAtHeight was never cleared.
 			s.logger.Warnf("[PreserveTransactions] Failed to preserve tx %s: %v", txIDs[validIndexes[j]].String(), batchRec.Err)
 			tally.otherErrors++
-			refusedErr = errors.JoinCapped(10, refusedErr, errors.NewStorageError("[PreserveTransactions][%s] the server refused the preserve", txIDs[validIndexes[j]].String(), batchRec.Err))
+			refusedErrs = append(refusedErrs, errors.NewStorageError("[PreserveTransactions][%s] the server refused the preserve", txIDs[validIndexes[j]].String(), batchRec.Err))
 
 			continue
 		}
@@ -153,5 +153,5 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 	// deleted in the same cycle. The follow-up is versioned and each preserve bumps the master's version, so the next run still heals it.
 	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
 
-	return errors.JoinCapped(10, pagesErr, applied.unsetErr), refusedErr
+	return errors.JoinCapped(10, pagesErr, applied.unsetErr), errors.JoinCapped(10, refusedErrs...)
 }
