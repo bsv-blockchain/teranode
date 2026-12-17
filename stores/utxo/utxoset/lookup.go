@@ -280,10 +280,12 @@ var (
 )
 
 // The undo step at utxostore_laneMigration lanes: the same reads without the filter on the (0,0)
-// sentinel, so a settled transaction's copy at (0,0) answers with no block (readSpentParents).
+// sentinel, so a settled transaction's copy at (0,0) answers with no block (readSpentParents). A
+// (0,0) copy answers only when the same statement sees no identity row and no containment row
+// (noRecordAtZero).
 var (
-	spentParentAnyFactsSQL     = laneStatement(spentParentFactsSQL, " AND j.mined_height > 0", "", ") AS b ON true", ") AS b ON true"+noIdentAtZero)
-	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, " AND j.mined_height > 0", "", ") AS b ON true", ") AS b ON true"+noIdentAtZero)
+	spentParentAnyFactsSQL     = laneStatement(spentParentFactsSQL, " AND j.mined_height > 0", "", ") AS b ON true", ") AS b ON true"+noRecordAtZero)
+	spentParentAnyFactsLaneSQL = laneStatement(spentParentFactsLaneSQL, " AND j.mined_height > 0", "", ") AS b ON true", ") AS b ON true"+noRecordAtZero)
 
 	// The UTXO step at lanes: a coin at (0,0) answers only when the same statement sees no
 	// identity row (noIdentAtZero).
@@ -299,6 +301,13 @@ var noIdentAtZero = `
     OR NOT EXISTS (SELECT 1 FROM tx_ident i
                     WHERE i.leaf = (get_byte(k.txid, 0) & ` + strconv.Itoa(NumLeaves-1) + `)::smallint
                       AND i.txid = k.txid)`
+
+// noRecordAtZero is noIdentAtZero for undo copies. It also holds back a (0,0) copy whose
+// transaction has a containment row: the stamp settled it after the copy was taken, and the stamp
+// does not write to the journal. The second tier answers it from containment, as below lanes,
+// whichever copy the read met first. AND binds before OR.
+var noRecordAtZero = noIdentAtZero + `
+      AND NOT EXISTS (SELECT 1 FROM tx_mined m WHERE m.txid = k.txid)`
 
 // thinLane is whether a thin step reads lane_position: the read asked for it and the coin and
 // journal rows have the column.
@@ -480,7 +489,7 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 
 	// Step 3: the undo copies, for a fully spent transaction. A copy with a non-zero pair
 	// answers. A copy at (0,0) that nothing else answered for is trigger 4, except at lanes, where
-	// it answers too (readSpentParents).
+	// it answers when its transaction has no identity row and no containment row (readSpentParents).
 	if len(rest) > 0 {
 		if err := s.readSpentParents(ctx, rest, &res); err != nil {
 			return lookupResult{}, err
@@ -490,8 +499,11 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 	}
 
 	if len(rest) > 0 && s.stopsMinedWrites() {
-		// At lanes the two steps above held back a (0,0) row with an identity row: the create
-		// race. The second tier builds that record; for the rest it finds nothing.
+		// At lanes the two steps above held back a (0,0) row with an identity row (the create
+		// race) or, for an undo copy, a containment row. The second tier answers those from the
+		// rows it finds; for the rest it finds nothing.
+		lookupTier2Keys.WithLabelValues("lanes_unanswered").Add(float64(len(rest)))
+
 		tier2 = append(tier2, rest...)
 	} else if len(rest) > 0 {
 		zero, err := s.probeZeroUndoCopies(ctx, rest)
@@ -1305,8 +1317,9 @@ func (s *Store) probeZeroUndoCopies(ctx context.Context, hashes []chainhash.Hash
 // the journal is partitioned by spent height, and the ukey range is what locates the row.
 //
 // At utxostore_laneMigration lanes a copy at (0,0) answers too, with no block, for the reason a
-// UTXO at (0,0) does there (readUTXOFacts): it is the copy of a settled transaction's coin. The same
-// identity check applies.
+// UTXO at (0,0) does there (readUTXOFacts): it is the copy of a settled transaction's coin. A (0,0)
+// copy whose transaction has an identity row or a containment row is left to the second tier
+// (noRecordAtZero).
 func (s *Store) readSpentParents(ctx context.Context, hashes []chainhash.Hash,
 	res *lookupResult) error {
 	txids := make([][]byte, 0, len(hashes))

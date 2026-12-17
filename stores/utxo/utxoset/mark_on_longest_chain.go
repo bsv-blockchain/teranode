@@ -88,6 +88,8 @@ SELECT k.txid, p.flags
 // At utxostore_laneMigration lanes neither direction writes here: the lane rows say which chain mined a
 // transaction, and the marker keeps the height create gave it, as Aerospike's marker does. The one
 // lock mark-on releases is the running cap's, which does not act at lanes (settings.RunningCapActs).
+// It returns before any read, so at lanes mark-off does not report a hash with neither row, where
+// Aerospike's mark-off still does.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash,
 	onLongestChain bool) error {
 	if len(txHashes) == 0 || s.stopsMinedWrites() {

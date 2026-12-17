@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -313,5 +314,63 @@ func TestGetAtLanesAnswersASettledTransactionWithNoBlock(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, got.BlockIDs)
 		require.Equal(t, want[tx], got.LanePosition)
+	}
+}
+
+// A transaction mined below lanes whose undo copies the stamp left at (0,0) keeps its block at
+// lanes: from a sibling copy the stamp reached, or from its containment row.
+func TestLookupAtLanesKeepsTheBlockOfACopySpentBeforeTheStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		outputs         int
+		spentAfterStamp bool
+		lane            bool
+	}{
+		{name: "sibling copy spent after the stamp", outputs: 2, spentAfterStamp: true},
+		{name: "sibling copy spent after the stamp, with lane", outputs: 2, spentAfterStamp: true, lane: true},
+		{name: "every copy spent before the stamp", outputs: 1},
+		{name: "every copy spent before the stamp, with lane", outputs: 1, lane: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedStore(t)
+			if tc.lane {
+				s, ctx = newLaneCopyStore(t)
+			}
+
+			parent := mkTx(t, tc.outputs, 5_000)
+			_, err := s.Create(ctx, parent, 99)
+			require.NoError(t, err)
+			_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+			require.NoError(t, err)
+
+			spendOneOutput(t, s, ctx, parent, 0, 101)
+			tip := stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
+
+			if tc.spentAfterStamp {
+				spendOneOutput(t, s, ctx, parent, 1, tip)
+			}
+
+			// The containment row now sits below the first tier's height floor.
+			require.NoError(t, s.SetBlockHeight(tip+2*TxMinedPartitionBlocks))
+
+			h := *parent.TxIDChainHash()
+
+			for _, lanes := range []bool{false, true} {
+				if lanes {
+					atLanes(t, s)
+				}
+
+				sent := testutil.ToFloat64(lookupTier2Keys.WithLabelValues("lanes_unanswered"))
+
+				res, err := s.lookupManyLane(ctx, []chainhash.Hash{h}, false, false, tc.lane)
+				require.NoError(t, err)
+				require.Contains(t, res.found, h, "lanes=%v", lanes)
+				require.Equal(t, []uint32{7}, res.found[h].BlockIDs, "lanes=%v", lanes)
+
+				if lanes {
+					require.Equal(t, sent+1, testutil.ToFloat64(lookupTier2Keys.WithLabelValues("lanes_unanswered")), "through the second tier")
+				}
+			}
+		})
 	}
 }
