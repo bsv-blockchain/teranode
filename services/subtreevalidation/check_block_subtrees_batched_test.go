@@ -1112,6 +1112,14 @@ func TestProcessTransactionsBatched_LaneHeights(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []uint32{lanetest.RowHeight}, spy.heights[*child.TxIDChainHash()])
 			require.Positive(t, f.store.multiCalls.Load(), "the batch path wrote it")
+			requireCreatedUnmined(t, f, []*bt.Tx{child})
+
+			h, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+			require.NoError(t, err)
+			spend, err := f.store.GetSpend(context.Background(), &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: h})
+			require.NoError(t, err)
+			require.NotNil(t, spend.SpendingData, "the parent's output is spent")
+			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
 		})
 	}
 }
