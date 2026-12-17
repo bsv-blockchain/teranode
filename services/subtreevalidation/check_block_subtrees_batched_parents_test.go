@@ -215,6 +215,18 @@ func TestCheckBlockSubtrees_LevelPathRejectsSpendOfMissingOutput(t *testing.T) {
 	requireAbsent(t, f, []*bt.Tx{child})
 }
 
+// oneInputBatch is a batch of one missing transaction with one input whose parent is outside it, for
+// applyParentOutput to fill: the batch, that input's outpoint, and the batch's sent-back flags.
+func oneInputBatch(t *testing.T) (*batchState, utxo.Outpoint, []atomic.Bool) {
+	t.Helper()
+
+	child := outsideTx(t, 7, 1)
+	b := parentsBatch([]*bt.Tx{child})
+	b.heights[0] = make([]uint32, len(child.Inputs))
+
+	return b, utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}, make([]atomic.Bool, 1)
+}
+
 // Under strict lane input a store answer without a lane position sends its transaction to the
 // per-transaction path, whose parent read refuses it; a position, or non-strict input, keeps it here.
 func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *testing.T) {
@@ -229,19 +241,14 @@ func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *te
 		{name: "not strict, no position", position: lane.None},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			child := outsideTx(t, 7, 1)
-			b := parentsBatch([]*bt.Tx{child})
-			b.heights[0] = make([]uint32, len(child.Inputs))
-			sentBack := make([]atomic.Bool, 1)
-
+			b, op, sentBack := oneInputBatch(t)
 			answer := utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: 5, Satoshis: 1000, LockingScript: opTrue, LanePosition: tc.position}
-			op := utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}
 
 			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, answer, sentBack, tc.strict))
 			require.Equal(t, tc.wantSentBack, sentBack[0].Load())
 
 			// With lane positions on, a parent the input keeps is kept with its position.
-			b.storeLanes = [][]uint64{make([]uint64, len(child.Inputs))}
+			b.storeLanes = [][]uint64{make([]uint64, len(b.txs[0].Inputs))}
 			sentBack[0].Store(false)
 
 			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, answer, sentBack, tc.strict))
@@ -293,16 +300,10 @@ func TestApplyParentOutput_LaneHeights(t *testing.T) {
 		{name: "at off not mined is the unconfirmed sentinel", chain: mainChain, answer: unmined(lanetest.RowPos), want: unconfirmedParentHeight},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			child := outsideTx(t, 7, 1)
-			b := parentsBatch([]*bt.Tx{child})
-			b.heights[0] = make([]uint32, len(child.Inputs))
-
+			b, op, sentBack := oneInputBatch(t)
 			if tc.lanes {
 				b.laneHeights, b.laneChain, b.settings = true, tc.chain, atLanes
 			}
-
-			sentBack := make([]atomic.Bool, 1)
-			op := utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}
 
 			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, tc.answer, sentBack, false))
 			require.Equal(t, tc.wantSentBack, sentBack[0].Load())

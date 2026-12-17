@@ -195,7 +195,9 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		}
 	}
 
-	validatorOptions := validator.ProcessOptions(append([]validator.Option{
+	// No candidate parent: CheckExtendedTransaction reads no parent, so the lane rows' heights come
+	// from applyParentOutput (laneHeights), and the per-transaction path below sets its own options.
+	validatorOptions := validator.ProcessOptions(
 		validator.WithSkipPolicyChecks(true),
 		validator.WithInBlock(true),
 		validator.WithCreateConflicting(true),
@@ -204,7 +206,7 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
 		validator.WithUnconfirmedParentsAtCandidateHeight(true),
 		validator.WithAddTXToBlockAssembly(false),
-	}, laneChainOptions(laneChain)...)...)
+	)
 
 	for _, opt := range candidateFork.options() {
 		opt(validatorOptions)
