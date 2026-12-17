@@ -4224,7 +4224,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
 	case utxo.UnwindDeleteUnverified:
 		prometheusValidatorShedUnwindUnverified.Inc()
-		v.logger.Errorf("[unwindShed][%s] could not confirm the shed transaction record was deleted; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
+		v.logger.Errorf("[unwindShed][%s] could not confirm the shed transaction record was deleted (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindReappeared:
 		prometheusValidatorShedUnwindReappeared.Inc()
 		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
@@ -4233,7 +4233,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
 	case utxo.UnwindAbsenceUnverified:
 		prometheusValidatorShedUnwindUnverified.Inc()
-		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction; aborting before unspend (fail closed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
+		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
 	default:
 		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable and need operator recovery: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
 	}

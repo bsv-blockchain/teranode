@@ -376,7 +376,14 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 
 	switch {
 	case err != nil && commitFailed:
-		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteUnverified, Err: err}
+		// Unverified on either shape: the delete, or the absence it rests on, and the restore
+		// may or may not have committed.
+		unverified := utxo.UnwindAbsenceUnverified
+		if created {
+			unverified = utxo.UnwindDeleteUnverified
+		}
+
+		return &utxo.UnwindError{Outcome: unverified, Err: err}
 	case err != nil && created:
 		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteFailed, DeleteErr: err, Err: err}
 	case err != nil:
