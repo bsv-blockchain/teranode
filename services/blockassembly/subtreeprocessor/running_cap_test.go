@@ -85,9 +85,11 @@ type capLockStore struct {
 	// fails with readErr
 	conflicting map[chainhash.Hash]bool
 	readErr     error
-	// reads counts the BatchDecorate calls that succeed, attempts every call
-	reads    int
-	attempts atomic.Int32
+	// reads counts the BatchDecorate calls that succeed, attempts every call; readDelay slows each
+	// read that succeeds, as a store that does not stop for a deadline
+	reads     int
+	attempts  atomic.Int32
+	readDelay time.Duration
 	// unlockErr fails SetLocked(false) while set; unlocked records the hashes SetLocked(false) took
 	unlockErr error
 	unlocked  []chainhash.Hash
@@ -115,6 +117,8 @@ func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.Unresolv
 	if err := s.Store.BatchDecorate(ctx, reads, fieldNames...); err != nil {
 		return err
 	}
+
+	time.Sleep(s.readDelay)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1532,6 +1536,26 @@ func TestRunningCapUnlockPassesOverAMissingRecord(t *testing.T) {
 
 	require.False(t, f.store.isLocked(live))
 	require.Empty(t, f.stp.capUnlockPending)
+
+	// a read that fails keeps every hash
+	f.store.mu.Lock()
+	f.store.readErr = errors.NewStorageError("read failed")
+	f.store.mu.Unlock()
+	require.Equal(t, []chainhash.Hash{gone, live}, f.stp.capHeld(t.Context(), []chainhash.Hash{gone, live}))
+
+	f.store.mu.Lock()
+	f.store.readErr = nil
+	f.store.mu.Unlock()
+
+	// reads past the deadline stop between batches, keeping those not read
+	readKeys, timeout := capReadmitReadKeys, capStoreTimeout
+	capReadmitReadKeys, capStoreTimeout = 1, 50*time.Millisecond
+	f.store.readDelay = 40 * time.Millisecond
+
+	t.Cleanup(func() { capReadmitReadKeys, capStoreTimeout = readKeys, timeout })
+
+	ghost := capTxHash("ghost")
+	require.Equal(t, []chainhash.Hash{live, ghost}, f.stp.capHeld(t.Context(), []chainhash.Hash{gone, live, ghost}))
 }
 
 // At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can
