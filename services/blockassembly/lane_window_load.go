@@ -33,14 +33,15 @@ import (
 // target and the rows of every block from the cap's scan height to the target. A target the index
 // folded into floors its chain does not hold, below the floor anchor, fails at once, since no wait
 // gives those rows back (laneReloadBelowAnchorError). Each record is judged by one lookup of its
-// lane position, made when the store asks whether to read its parents and carried on the record
-// (utxo.LaneWindowRecord.Answer). A lookup, the parent check's included, that needs a spilled row not
+// lane position: where the store asked whether to read its parents, the answer it read them by is
+// carried on the record (utxo.LaneWindowRecord.Answer) and judged. A lookup, the parent check's included, that needs a spilled row not
 // in the overflow cache waits for its read, bounded (lane.ChainView.LookupWait), so an empty cache
 // after a restart is read back. A record it still cannot judge (no lane position, a row the index
 // cannot read back, or a record to load that came without its parents) fails the reload, as do a
 // store that cannot read the window and a cap that cannot be read, which leaves the window nowhere
-// to start. A record with more parents than the store carries positions for is routed rather than
-// failed (laneWindowLoad.parentsNotCarried). A failed reload is retried as today: a reset's reload by
+// to start. A record with more parents than the store carries positions for is capped, left out or
+// loaded as the settings allow, and fails the reload only where leaving it out would keep its
+// children (laneWindowLoad.parentsNotCarried). A failed reload is retried as today: a reset's reload by
 // its retry, a start's by the start failing, except a start below the floor anchor, which leaves the
 // load to a reset onto the current tip (BlockAssembler.loadUnminedAtStart).
 
