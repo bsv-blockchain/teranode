@@ -45,8 +45,8 @@ func TestStoreRefusesToStartWithThePrunerSkippingCatchup(t *testing.T) {
 }
 
 // Below the reorg depth the node accepts the store refuses to start, writing nothing; with the override
-// it starts on widths scaled to the retention. The retention includes utxostore_blockHeightRetentionAdjustment,
-// as block assembly's deep-reorg halt does.
+// it starts. The retention includes utxostore_blockHeightRetentionAdjustment, as block assembly's deep-reorg
+// halt does, and a new database records the widths of that retention.
 func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -73,15 +73,7 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	pool.Close()
 	require.False(t, written, "the refusal wrote nothing")
 
-	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
-
-	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
-	require.NoError(t, err)
-	require.Equal(t, WidthsFor(8), s.widths, "the first start records the widths of its retention")
-	require.NoError(t, s.Close(ctx))
-
 	// A negative adjustment that takes the retention below the reorg depth is refused, by name.
-	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 	tSettings.GlobalBlockHeightRetention = 288
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = -200
 
@@ -91,8 +83,8 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	require.True(t, errors.Is(err, errors.ErrConfiguration), "a configuration refusal: %v", err)
 	require.Contains(t, err.Error(), "utxostore_blockHeightRetentionAdjustment=-200")
 
-	// A positive adjustment lifts a retention of 8 to 200, which needs no override; the horizons follow
-	// it on the widths the database recorded.
+	// A positive adjustment lifts a retention of 8 to 200, which needs no override, and the first start
+	// records the widths of the adjusted retention.
 	tSettings.GlobalBlockHeightRetention = 8
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 192
 
@@ -101,9 +93,19 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 
 	effective := tSettings.GetUtxoStoreBlockHeightRetention()
 	require.Equal(t, uint32(200), effective)
-	require.Equal(t, WidthsFor(8), s.widths, "the database keeps the widths it recorded")
+	require.Equal(t, WidthsFor(effective), s.widths, "the first start records the widths of its retention")
 	require.Equal(t, effective, s.journalRetention)
 	require.Equal(t, effective, s.bodyRetention)
 	require.Equal(t, effective, s.stampDepth)
+	require.NoError(t, s.Close(ctx))
+
+	// With the override, retention 8 starts on the widths the database recorded.
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
+
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+	require.Equal(t, WidthsFor(effective), s.widths, "the database keeps the widths it recorded")
+	require.Equal(t, uint32(8), s.journalRetention)
 	require.NoError(t, s.Close(ctx))
 }
