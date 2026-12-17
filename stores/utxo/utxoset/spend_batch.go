@@ -989,10 +989,10 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 	return nil
 }
 
-// replayRetention is the retention the replay refusal's age rule and the pruner's wait before it
-// retires a spender both read: the store's own, global_blockHeightRetention without the adjustment
-// this store does not apply (deriveHorizons), so one value drives the horizons, the refusal and the
-// wait. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
+// replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
+// retires a spender and the journal's floor at lanes (journalKeep) all read: the store's own,
+// global_blockHeightRetention without the adjustment this store does not apply (deriveHorizons), so
+// one value drives the horizons, the refusal, the wait and the floor. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
 func (s *Store) replayRetention() uint32 {
 	return s.bodyRetention
 }
