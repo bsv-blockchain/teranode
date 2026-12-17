@@ -902,6 +902,7 @@ func TestUnwindShedCountsEachOutcome(t *testing.T) {
 		{"reappeared after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, DeleteErr: cause("child"), Err: cause("back")}, counts{failures: 1, residue: 1, reappeared: 1}},
 		{"absence unverified after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, DeleteErr: cause("child"), Err: cause("read")}, counts{failures: 1, residue: 1, unverified: 1}},
 		{"delete failed, record present", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, DeleteErr: cause("master"), Err: cause("master")}, counts{failures: 1}},
+		{"delete failed before the delete ran", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, Err: cause("request")}, counts{failures: 1}},
 		{"delete unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteUnverified, DeleteErr: cause("master"), Err: cause("read")}, counts{failures: 1, unverified: 1}},
 		{"reappeared", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, Err: cause("back")}, counts{reappeared: 1}},
 		{"absence unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, Err: cause("read")}, counts{unverified: 1}},

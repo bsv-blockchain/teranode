@@ -4204,7 +4204,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	// One unwind, one failure: a delete failure and a later unspend failure in the same unwind
 	// count once, because the metrics reference pairs this counter with the residue and aborted
 	// counters.
-	if unwindErr.DeleteErr != nil || unwindErr.Outcome == utxo.UnwindUnspendFailed {
+	if unwindErr.DeleteErr != nil || unwindErr.Outcome == utxo.UnwindDeleteFailed || unwindErr.Outcome == utxo.UnwindUnspendFailed {
 		prometheusValidatorShedUnwindFailures.Inc()
 	}
 
