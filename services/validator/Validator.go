@@ -1941,9 +1941,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					// The outcome is logged and metered inside unwindShed; the error the
 					// caller receives stays the shed either way, because no unwind failure
 					// changes the answer. What it changes is what is left behind, and the
-					// master-first cascade gives two shapes: a delete that failed with the
-					// master still present leaves the pre-existing behaviour (record Locked,
-					// recovered by the unmined reload), while one that failed after the
+					// master-first cascade gives two shapes: an unwind that stops while a
+					// record is readable reverses nothing, while a delete that failed after the
 					// master was already gone leaves nothing to reload — the inputs are
 					// then unspent unless that unspend itself fails, and only unreachable
 					// residue can survive, counted by shed_unwind_residue_total.
@@ -4103,7 +4102,7 @@ func (v *Validator) handoffFloor() time.Duration {
 //     store's DeleteComplete refuses, with the record left in place, while a
 //     roll-forward still holds a spend lease on the record: its spend of the inputs
 //     could otherwise land after the unspend below. A refused delete takes the
-//     "master still present" arm, which changes neither the record nor its inputs.
+//     delete-failed arm, which reverses nothing.
 //
 //     Read that in one direction only. It means this call never undoes another
 //     submitter's STORE WORK. The converse is NOT claimed: a concurrent duplicate
@@ -4159,9 +4158,8 @@ func (v *Validator) handoffFloor() time.Duration {
 //     ErrTxExists comment in Validate).
 //
 // Failure is best-effort and never fatal: every arm logs the txid AND the outpoints
-// and meters. What it falls back to depends on where the delete failed: while the
-// master record is still present the unwind leaves it and its inputs as they were,
-// but once the master is gone there is nothing left to leave Locked — the inputs are
+// and meters. What it falls back to depends on where the delete failed: while a
+// record is readable the unwind reverses nothing, but once the master is gone there is nothing left to leave Locked — the inputs are
 // then unspent unless that unspend itself fails, and only unreachable residue (orphan
 // pagination children, an external blob) can survive, counted by
 // shed_unwind_residue_total. The error returned to the validation caller stays the
@@ -4217,7 +4215,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	switch unwindErr.Outcome {
 	case utxo.UnwindResidue:
 	case utxo.UnwindDeleteFailed:
-		v.logger.Errorf("[unwindShed][%s] unwind did not delete the record or reverse the inputs (the error says which step failed); outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
+		v.logger.Errorf("[unwindShed][%s] unwind stopped before reversing the inputs (the error says which step failed); outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindRecordSurvived:
 		prometheusValidatorShedUnwindAborted.Inc()
 		v.logger.Errorf("[unwindShed][%s] store reported a successful delete but the record is still readable; aborting before unspend, outpoints %s deliberately stay spent to avoid freeing the inputs of a surviving record", txID, unwindOutpoints(spentUtxos))
