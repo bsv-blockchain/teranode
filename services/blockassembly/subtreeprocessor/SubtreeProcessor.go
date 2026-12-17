@@ -4135,8 +4135,8 @@ func (stp *SubtreeProcessor) UnminedLoading() bool {
 	return stp.unminedLoading.Load() > 0
 }
 
-// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
-// already in subtrees. It reads atomics only, so a monitoring goroutine can call it.
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
+// in subtrees, and kept dropped by the running cap. It reads atomics only, so a monitoring goroutine can call it.
 //
 // Returns:
 //   - int64: Transactions held in memory
@@ -9099,7 +9099,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	}
 
 	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height, block.Header.Hash(), block.Header.HashPrevBlock); forgotten != nil {
+	forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height, block.Header.Hash(), block.Header.HashPrevBlock)
+	if forgotten = stp.noteCapParentsInOwnSubtrees(forgotten, block); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)

@@ -1142,6 +1142,21 @@ func (stp *SubtreeProcessor) retryPendingCapDrops(ctx context.Context) {
 	stp.lockPendingCapDrops(ctx)
 }
 
+// noteCapParentsLeftLocked notes, for the store to judge, each parent of a drop kept out on arrival
+// that is neither pooled nor dropped. A hold can land after the move onto the block that mines its
+// parent, which then had no drop to note it for (forgetMinedCapDrops). The caller holds droppedMu.
+func (stp *SubtreeProcessor) noteCapParentsLeftLocked(d capDrop) {
+	if d.inpoints == nil {
+		return
+	}
+
+	for _, parent := range d.inpoints.ParentTxHashes {
+		if _, dropped := stp.capDropped[parent]; !dropped && !stp.currentTxMap.Exists(parent) {
+			stp.noteCapReadmitLocked(parent, 0)
+		}
+	}
+}
+
 // lockPendingCapDrops locks the dropped transactions whose lock has not committed: those kept out
 // on arrival. The validator unlocks a transaction once block assembly has taken its handoff, and that
 // unlock can land after this lock, leaving the record unlocked in the store. The dropped set keeps it
@@ -1168,6 +1183,8 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 			pending = append(pending, hash)
 			heights[hash] = d.height
 			positions[hash] = d.position
+
+			stp.noteCapParentsLeftLocked(d)
 		}
 	}
 	stp.droppedMu.Unlock()
@@ -1884,6 +1901,71 @@ func (f *capForgotten) noteLocked(stp *SubtreeProcessor, hash chainhash.Hash, he
 	}
 
 	stp.noteCapReadmitLocked(hash, height)
+}
+
+// noteCapParentsInOwnSubtrees notes, as mined at the block's height, each pooled parent of a dropped hash
+// that one of the block's subtrees shared with the pool holds: the block's transaction set leaves those
+// subtrees out (processBlockSubtrees), so forgetMinedCapDrops cannot see them. Only a parent the cap has
+// not dropped yet is pooled, so the subtrees are read only between a hold and the next block's drop. It
+// returns forgotten with the notes added, for a move that fails afterwards to put back.
+func (stp *SubtreeProcessor) noteCapParentsInOwnSubtrees(forgotten *capForgotten, block *model.Block) *capForgotten {
+	if stp.capDroppedCount.Load() == 0 || len(block.Subtrees) == 0 {
+		return forgotten
+	}
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	var pooled map[chainhash.Hash]struct{}
+
+	for _, d := range stp.capDropped {
+		if d.inpoints == nil {
+			continue
+		}
+
+		for _, parent := range d.inpoints.ParentTxHashes {
+			if _, dropped := stp.capDropped[parent]; !dropped && stp.currentTxMap.Exists(parent) {
+				if pooled == nil {
+					pooled = make(map[chainhash.Hash]struct{})
+				}
+
+				pooled[parent] = struct{}{}
+			}
+		}
+	}
+
+	if len(pooled) == 0 {
+		return forgotten
+	}
+
+	inBlock := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
+	for _, subtree := range block.Subtrees {
+		inBlock[*subtree] = struct{}{}
+	}
+
+	for _, subtree := range stp.chainedSubtrees {
+		if _, shared := inBlock[*subtree.RootHash()]; !shared {
+			continue
+		}
+
+		for _, node := range subtree.Nodes {
+			if _, ok := pooled[node.Hash]; !ok {
+				continue
+			}
+
+			if forgotten == nil {
+				forgotten = &capForgotten{}
+			}
+
+			if forgotten.notes == nil {
+				forgotten.notes = make(map[chainhash.Hash]capNotePrior)
+			}
+
+			forgotten.noteLocked(stp, node.Hash, block.Height)
+		}
+	}
+
+	return forgotten
 }
 
 // forgetMinedCapDrops forgets the dropped hashes a block mines and notes them, and every parent of a

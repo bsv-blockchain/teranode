@@ -71,7 +71,7 @@ type Interface interface {
 	AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) Admission
 
 	// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted,
-	// and already in subtrees.
+	// already in subtrees, and kept dropped by the running cap.
 	//
 	// Returns:
 	//   - int64: Transactions held in memory

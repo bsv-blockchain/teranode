@@ -472,8 +472,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	}
 
 	// the store locks only what the longest chain has not mined; one mined since the read is not
-	// kept as dropped. A descendant of a root that locked can only be mined with that root, after
-	// the root's lock, so it leaves with it when that block's move forgets the root.
+	// kept as dropped, and is passed below so its skipped children are judged at the next block.
 	if len(r.toLock) > 0 {
 		if err := b.lockReloadSkipped(ctx, r); err != nil {
 			return err

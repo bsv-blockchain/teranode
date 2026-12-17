@@ -542,6 +542,30 @@ func (f *capFixture) block(t *testing.T, height uint32, coinbase int, txs ...cha
 	return &model.Block{Height: height, CoinbaseTx: cb, Subtrees: subtrees, Header: header}
 }
 
+// ownBlock is a block of the pool's completed subtrees, as one this node mined.
+func (f *capFixture) ownBlock(t *testing.T, height uint32, coinbase int) *model.Block {
+	t.Helper()
+
+	block := f.block(t, height, coinbase)
+	for _, subtree := range f.stp.chainedSubtrees {
+		block.Subtrees = append(block.Subtrees, subtree.RootHash())
+	}
+
+	return block
+}
+
+// smallSubtrees makes the pool's subtrees hold n nodes, so a few transactions complete one.
+func (f *capFixture) smallSubtrees(t testing.TB, n int) {
+	t.Helper()
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(n)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+
+	f.stp.currentItemsPerFile.Store(int32(n))
+	f.stp.currentSubtree.Store(subtree)
+}
+
 // moveForward moves the processor onto block as its goroutine does, the running cap included.
 func (f *capFixture) moveForward(t *testing.T, block *model.Block) {
 	t.Helper()
@@ -1261,31 +1285,65 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 }
 
 // A child held for its parent over the cap rejoins the pool when a block mines the parent before the cap
-// drops it. A parent mined as the cap's lock lands stays in the pool, and its child stays held until
-// block assembly moves onto the block that mines it.
+// drops it: a peer's block, one made of the pool's own subtrees, or one moved onto before the hold
+// lands. A parent mined as the cap's lock lands stays in the pool, and its child stays held until block
+// assembly moves onto the block that mines it.
 func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.T) {
 	for _, c := range []struct {
-		step         string
-		minedAtLock  bool
-		parentInPool bool
+		step          string
+		minedAtLock   bool
+		parentInPool  bool
+		ownBlock      bool
+		heldAfterMove bool
 	}{
-		{"strict", false, false},
-		{"lanes", false, false},
-		{"strict", true, true},
-		{"lanes", true, true},
+		{step: "strict"},
+		{step: "lanes"},
+		{step: "strict", minedAtLock: true, parentInPool: true},
+		{step: "lanes", minedAtLock: true, parentInPool: true},
+		{step: "strict", ownBlock: true},
+		{step: "lanes", ownBlock: true},
+		{step: "strict", heldAfterMove: true},
 	} {
-		t.Run(fmt.Sprintf("%s, mined as the lock lands %v", c.step, c.minedAtLock), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s, mined as the lock lands %v, own block %v, held after the move %v", c.step, c.minedAtLock, c.ownBlock, c.heldAfterMove), func(t *testing.T) {
 			f := newCapFixtureAt(t, c.step)
 
 			parent := capTxHash("capped-parent")
 			child := createCapRecord(t, f.store.Store, 0x51, capFreshPosition)
-			f.pool(t, capTx{parent, capTxHash("capped-grandparent"), capOverPosition})
 
-			_, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
-				[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(parent)}, []uint64{capFreshPosition},
-				[][]uint64{{capOverPosition}}, func([]bool) bool { return true })
-			require.NoError(t, err)
-			require.Contains(t, f.stp.capDropped, child, "held for its parent over the cap")
+			if c.ownBlock {
+				// the parent and two others fill a subtree of four with the coinbase placeholder
+				f.smallSubtrees(t, 4)
+				f.pool(t, capTx{parent, capTxHash("capped-grandparent"), capOverPosition},
+					capTx{capTxHash("filler-1"), capTxHash("filler-parent"), capFreshPosition + 5},
+					capTx{capTxHash("filler-2"), capTxHash("filler-parent"), capFreshPosition + 6})
+				require.NotEmpty(t, f.stp.chainedSubtrees, "the parent's subtree is complete")
+			} else {
+				f.pool(t, capTx{parent, capTxHash("capped-grandparent"), capOverPosition})
+			}
+
+			hold := func() {
+				_, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
+					[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(parent)}, []uint64{capFreshPosition},
+					[][]uint64{{capOverPosition}}, func([]bool) bool { return true })
+				require.NoError(t, err)
+				require.Contains(t, f.stp.capDropped, child, "held for its parent over the cap")
+			}
+
+			if c.heldAfterMove {
+				// the validator still read the parent as unmined when block assembly had moved onto its block
+				f.moveForward(t, f.block(t, capTestTip, 2, parent))
+				hold()
+				f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-1")))
+
+				f.requireInPool(t, false, parent)
+				f.requireInPool(t, true, child)
+				require.NotContains(t, f.stp.capDropped, child)
+				require.False(t, f.store.isLocked(child))
+
+				return
+			}
+
+			hold()
 
 			mines := []chainhash.Hash{parent}
 
@@ -1300,7 +1358,11 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 				f.nextRows = []uint64{capOverPosition}
 			}
 
-			f.moveForward(t, f.block(t, capTestTip, 2, mines...))
+			if c.ownBlock {
+				f.moveForward(t, f.ownBlock(t, capTestTip, 2))
+			} else {
+				f.moveForward(t, f.block(t, capTestTip, 2, mines...))
+			}
 
 			f.requireInPool(t, c.parentInPool, parent)
 			require.NotContains(t, f.stp.capDropped, parent)

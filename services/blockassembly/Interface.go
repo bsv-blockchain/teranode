@@ -45,8 +45,8 @@ type QueueStats struct {
 	// capacity.
 	MaxItems int64
 
-	// HeldCount is the transactions the reporting process holds in memory, queued plus already
-	// in subtrees. The ingest queue alone reads near empty while the in-memory limit is the
+	// HeldCount is the transactions the reporting process holds in memory: queued, already in
+	// subtrees, and kept dropped by the running cap. The ingest queue alone reads near empty while the in-memory limit is the
 	// bound that is full, so the fill predicate reads this next to Count.
 	HeldCount int64
 

@@ -3024,8 +3024,8 @@ func (b *BlockAssembler) AddPositionedTxBatchBounded(nodes []subtree.Node, txInp
 	return b.subtreeProcessor.AddPositionedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions)
 }
 
-// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
-// already in subtrees.
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
+// in subtrees, and kept dropped by the running cap.
 //
 // Returns:
 //   - int64: Transactions held in memory
