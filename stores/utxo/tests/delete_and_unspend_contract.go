@@ -52,8 +52,12 @@ func DeleteCompleteAndUnspendContract(t *testing.T, db utxostore.Store) {
 				_, err = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)
 				require.NoError(t, err, "the record stays")
 
-				_, _, err = db.SpendAndCreate(ctx, tx, 902)
-				require.True(t, errors.Is(err, errors.ErrTxExists), "the inputs stay spent by it: %v", err)
+				for _, sp := range spends {
+					got, err := db.GetSpend(ctx, sp)
+					require.NoError(t, err)
+					require.NotNil(t, got.SpendingData, "the input stays spent")
+					require.Equal(t, *tx.TxIDChainHash(), *got.SpendingData.TxID, "by the transaction")
+				}
 
 				return
 			}
@@ -62,6 +66,12 @@ func DeleteCompleteAndUnspendContract(t *testing.T, db utxostore.Store) {
 
 			_, err = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)
 			require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
+
+			for _, sp := range spends {
+				got, err := db.GetSpend(ctx, sp)
+				require.NoError(t, err)
+				require.Nil(t, got.SpendingData, "the input is free")
+			}
 
 			_, _, err = db.SpendAndCreate(ctx, tx, 902)
 			require.NoError(t, err, "the inputs are free and the transaction is accepted again")

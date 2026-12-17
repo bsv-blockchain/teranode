@@ -17,7 +17,8 @@ const (
 	// UnwindResidue: the delete failed after the master record was gone, and the spends were then
 	// reversed. Only unreachable residue can remain (orphan pagination records, an external blob).
 	UnwindResidue UnwindOutcome = iota + 1
-	// UnwindDeleteFailed: the delete failed and the record is still present. Nothing was reversed.
+	// UnwindDeleteFailed: the delete did not take effect and nothing was reversed. The stepwise form
+	// has read the record back; a store that unwinds in one transaction rolled the whole call back.
 	UnwindDeleteFailed
 	// UnwindRecordSurvived: the delete reported success but the record is still readable. Nothing
 	// was reversed.
