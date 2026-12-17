@@ -118,9 +118,8 @@ type fakeSweepStore struct {
 	parentReads    map[chainhash.Hash]*meta.Data
 	parentReadErrs map[chainhash.Hash]error
 	decorateErr    error
-	// largestDecorate is the most items one BatchDecorate call was given, and decorates the calls.
+	// largestDecorate is the most items one BatchDecorate call was given.
 	largestDecorate int
-	decorates       int
 }
 
 // scriptedSpend is one SpendAndCreate answer of fakeSweepStore.spendScript.
@@ -213,7 +212,6 @@ func (f *fakeSweepStore) BatchDecorate(ctx context.Context, items []*utxo.Unreso
 	}
 
 	f.largestDecorate = max(f.largestDecorate, len(items))
-	f.decorates++
 
 	if f.decorateErr != nil {
 		return f.decorateErr
@@ -2136,24 +2134,16 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 	})
 }
 
-// The sweep reads the parents before it finalizes the record: a read it must refuse leaves the record
-// creating, for the next pass's scan, rather than finalized with only the in-memory retry list.
-func TestSweepCreatingTxsReadsTheParentsBeforeItFinalizes(t *testing.T) {
+// The parent read serves only the announce, so it comes after the roll-forward: a refused read still
+// lets an unwinnable record roll back, and a finalized record keeps its announce owed on the retry
+// list, as a failed announce does.
+func TestSweepCreatingTxsRefusedParentReadOnlyHoldsTheAnnounce(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
 
 	parent := chainhash.Hash{0xd1}
 
-	for name, tc := range map[string]struct {
-		read       *meta.Data
-		unwinnable bool
-		finalized  bool
-	}{
-		"a parent that reads unmined with no lane position": {read: &meta.Data{UnminedSince: 90}},
-		// The refusal holds back the rollback too, until a read succeeds.
-		"a refused parent and a roll-forward that would roll back": {read: &meta.Data{UnminedSince: 90}, unwinnable: true},
-		"a parent unmined at a lane position":                      {read: &meta.Data{UnminedSince: 90, LanePosition: lane.Pack(3, 11)}, finalized: true},
-	} {
+	for name, unwinnable := range map[string]bool{"a winnable record": false, "an unwinnable record": true} {
 		t.Run(name, func(t *testing.T) {
 			txA := oneOutputTx(1)
 			hashA := *txA.TxIDChainHash()
@@ -2162,9 +2152,9 @@ func TestSweepCreatingTxsReadsTheParentsBeforeItFinalizes(t *testing.T) {
 				NullStore:   ns,
 				stale:       []chainhash.Hash{hashA},
 				getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}}},
-				parentReads: map[chainhash.Hash]*meta.Data{parent: tc.read},
+				parentReads: map[chainhash.Hash]*meta.Data{parent: {UnminedSince: 90}}, // unmined, no lane position
 			}
-			if tc.unwinnable {
+			if unwinnable {
 				store.spendErr, store.spendSpends = errors.ErrSpent, []*utxo.Spend{{Vout: 8, Err: errors.ErrSpent}}
 			}
 
@@ -2175,43 +2165,25 @@ func TestSweepCreatingTxsReadsTheParentsBeforeItFinalizes(t *testing.T) {
 			s.blockAssemblyClient = ba
 			s.sweepCreatingTxs(context.Background(), 500)
 
-			if !tc.finalized {
-				require.Empty(t, store.finalized, "the record is left creating")
-				require.Empty(t, store.began, "and not rolled back")
-				require.Zero(t, ba.calls, "and not announced")
+			require.Zero(t, ba.calls, "the record is not announced")
+
+			if unwinnable {
+				require.Equal(t, []chainhash.Hash{hashA}, store.began, "the refused read does not hold back the rollback")
+				require.Empty(t, store.finalized)
 
 				return
 			}
 
 			require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
-			require.Equal(t, [][]uint64{{lane.Pack(3, 11)}}, ba.parents, "the announce carries the parents read before the finalize")
-			require.Equal(t, 1, store.decorates, "and reads them once")
+			require.Empty(t, store.unlocked, "it stays locked")
+
+			s.handOffMu.Lock()
+			defer s.handOffMu.Unlock()
+
+			require.Len(t, s.handOffs, 1, "its announce is owed on the retry list")
+			require.Equal(t, stageAnnounce, s.handOffs[0].stage)
 		})
 	}
-
-	t.Run("a queued announce does not keep the read", func(t *testing.T) {
-		txA := oneOutputTx(1)
-		hashA := *txA.TxIDChainHash()
-
-		store := &fakeSweepStore{
-			NullStore:   ns,
-			stale:       []chainhash.Hash{hashA},
-			getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}}},
-			parentReads: map[chainhash.Hash]*meta.Data{parent: {UnminedSince: 90, LanePosition: lane.Pack(3, 11)}},
-		}
-
-		s := newSweepServer(t, store)
-		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
-		s.blockAssemblyClient = &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: -1}
-		s.sweepCreatingTxs(context.Background(), 500)
-
-		s.handOffMu.Lock()
-		defer s.handOffMu.Unlock()
-
-		require.Len(t, s.handOffs, 1)
-		require.False(t, s.handOffs[0].parentsRead, "a later pass reads the parents again")
-		require.Nil(t, s.handOffs[0].unminedParents)
-	})
 }
 
 // flakyBlockAssembly fails the first failures Store calls, or all of them when failures is negative,
