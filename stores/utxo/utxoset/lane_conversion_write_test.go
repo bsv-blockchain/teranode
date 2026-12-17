@@ -301,7 +301,8 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
 
-	numbered, kept := mkTx(t, 3, 5_000), mkTx(t, 2, 6_000)
+	// Four outputs, so the last ones sit past the first round of three line pointers a page.
+	numbered, kept := mkTx(t, 4, 5_000), mkTx(t, 2, 6_000)
 	_, err := s.Create(ctx, numbered, 100)
 	require.NoError(t, err)
 	_, err = s.Create(ctx, kept, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
@@ -369,7 +370,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	n, err := WriteLaneCoinPositions(ctx, pool, source, opts)
 	require.ErrorContains(t, err, "stopped before partition 0: free disk 19 GiB at /data is below 20 GiB")
 	require.Zero(t, n)
-	require.Equal(t, []uint64{lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
+	require.Equal(t, []uint64{lane.None, lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
 	walBack()
 
 	// A free disk it cannot read, and a value that is not a position, stop the step with nothing written.
@@ -383,7 +384,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	positions[*numbered.TxIDChainHash()] = lane.Pack(3, 0)
 	_, err = WriteLaneCoinPositions(ctx, pool, source, opts)
 	require.ErrorContains(t, err, "position of "+numbered.TxIDChainHash().String())
-	require.Equal(t, []uint64{lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
+	require.Equal(t, []uint64{lane.None, lane.None, lane.None, lane.None}, positionsOf(t, ctx, s, "utxo", numbered))
 	walBack()
 
 	positions[*numbered.TxIDChainHash()] = lane.Pack(lane.BackfillLane, 2)
@@ -391,10 +392,10 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	out.Reset()
 	n, err = WriteLaneCoinPositions(ctx, pool, source, opts)
 	require.NoError(t, err, out.String())
-	require.Equal(t, int64(3), n)
+	require.Equal(t, int64(4), n)
 	require.Contains(t, out.String(), "coins: partition 0: free disk 100 GiB at /data")
 	require.Contains(t, out.String(), "max_wal_size lowered from 8GB to 4GB")
-	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "utxo", numbered))
+	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "utxo", numbered))
 	require.Equal(t, []uint64{lane.Pack(3, 5), lane.Pack(3, 5)}, positionsOf(t, ctx, s, "utxo", kept), "a held position stays")
 	walBack()
 

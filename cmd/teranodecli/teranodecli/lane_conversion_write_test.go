@@ -434,6 +434,29 @@ func TestRunLaneConversionRefusesAGapNoWriteCloses(t *testing.T) {
 	}
 }
 
+// A genesis block holding rows other than the lane 255 position 1 row is refused before anything is
+// written when a parent copy may need that row, since the parent copy step only inserts it.
+func TestRunLaneConversionRefusesGenesisRowsTheMarkerCannotJoin(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		c := newLaneConversionHarness(t)
+		store := newFakeConversionStore(c)
+		store.add("a", c.first, false)
+		store.counts = map[audit.Count]int64{audit.ParentsMissing: 1}
+		store.markGone = true
+
+		walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+		require.NoError(t, err)
+		rows, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel, 2))
+		require.NoError(t, err)
+		require.NoError(t, c.chain.InsertLaneMapRows(c.ctx, walked.Blocks[0].ID, rows))
+
+		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store, dryRun: dryRun})
+		require.ErrorContains(t, err, "genesis block ID", "dry run %v: %s", dryRun, out)
+		require.Empty(t, c.segments(), "dry run %v", dryRun)
+		require.Zero(t, store.writeCalls, "dry run %v", dryRun)
+	}
+}
+
 // After --reopen records an empty, unfinished segment at the best block, a run that finds
 // transactions to number numbers them as a new segment above it and completes.
 func TestRunLaneConversionNumbersAboveAReopenedSegment(t *testing.T) {
@@ -527,8 +550,10 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		store.extra = []audit.Record{short}
 		store.repairs = []audit.Record{short}
 
+		store.add("unmined", 0, false)
+
 		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
-		require.Error(t, err, out)
+		require.ErrorContains(t, err, "mined step has not run", "a dry run refuses what the writing run refuses: %s", out)
 		require.NotContains(t, out, "repair: block ", "a dry run lists no repair the writing run would not make")
 
 		out, err = c.runWriting(c.chain, store, "m")

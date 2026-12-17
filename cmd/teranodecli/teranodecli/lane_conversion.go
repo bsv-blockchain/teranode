@@ -900,7 +900,9 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	writing := opts.writer != nil && !opts.dryRun && !opts.countOnly
 
 	// Repairs take a block's positions from its records and coins, so a scan with faults or failed
-	// reads writes none: they are only listed, and the faults stop the run below.
+	// reads writes none: they are only listed, and the faults stop the run below. Faults the row
+	// comparison finds (audit.Compare, after this) can follow written repairs; each adds only a
+	// position the store says its block took, so it stays true and a later run finds it in place.
 	repairWrite := writing && tally.Faults() == 0 && tally.Incomplete() == 0
 
 	repaired, err := repairRows(ctx, src, view, chain, tally, repairWrite, out)
@@ -954,11 +956,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 			return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was numbered, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, left)
 		}
 
-		if n := unfinishedBlocks(chain); n > 0 {
-			return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was numbered", n)
-		}
-
-		if err = refuseGapsNoWriteCloses(tally, out, left); err != nil {
+		if err = refuseUnwritable(ctx, src, chain, tally, out, left); err != nil {
 			return err
 		}
 
@@ -1008,7 +1006,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if opts.dryRun && opts.writes && len(gaps) > 0 && incomplete == 0 {
-		if err = refuseGapsNoWriteCloses(tally, out, left); err != nil {
+		if err = refuseUnwritable(ctx, src, chain, tally, out, left); err != nil {
 			return err
 		}
 
@@ -1096,6 +1094,27 @@ var conversionWritesClose = map[audit.Count]bool{
 	audit.NumberInBlock: true, audit.NumberInSuffix: true, audit.NumberCoinbase: true,
 	audit.CoinWithoutPosition: true, audit.JournalWithoutPosition: true,
 	audit.ParentsMissing: true,
+}
+
+// refuseUnwritable refuses, before anything is recorded or written, a store a writing run could not
+// finish: one with blocks whose mined step has not run, a gap no write closes, or a genesis block
+// whose rows the lane 255 position 1 row for a parent with no rows could not be added to. A dry run
+// refuses the same, so it never promises writes the writing run would not make.
+func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Chain, tally *audit.Tally, out io.Writer, left string) error {
+	if n := unfinishedBlocks(chain); n > 0 {
+		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was numbered", n)
+	}
+
+	if err := refuseGapsNoWriteCloses(tally, out, left); err != nil {
+		return err
+	}
+
+	if tally.Counts[audit.ParentsMissing] > 0 && len(chain.Blocks) > 0 {
+		// The parent copy step inserts that row only where genesis holds no other row.
+		return sentinelRowFits(ctx, src, chain.Blocks[0].ID)
+	}
+
+	return nil
 }
 
 // refuseGapsNoWriteCloses refuses, before anything is recorded or written, a store holding a gap the
