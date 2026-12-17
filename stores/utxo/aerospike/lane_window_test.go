@@ -185,12 +185,11 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.NoError(t, err)
 
 	// Two distinct parents, over a lowered bound on the positions a create carries: the record
-	// is stored without its parent positions.
-	restore := teranodeaerospike.SetMaxParentLanePositions(1)
+	// is stored without its parent positions. The read judges by the same bound.
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(1))
 	wide := laneChild(t, parent, 1)
 	require.NoError(t, wide.FromUTXOs(&bt.UTXO{TxIDHash: child.TxIDChainHash(), Vout: 0, LockingScript: child.Outputs[0].LockingScript, Satoshis: child.Outputs[0].Satoshis}))
 	_, err = store.Create(ctx, wide, 101, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 1), lane.Pack(3, 2)}))
-	restore()
 	require.NoError(t, err)
 
 	read := func(w utxo.LaneWindow) (map[chainhash.Hash]utxo.LaneWindowRecord, utxo.LaneWindowStats, error) {
