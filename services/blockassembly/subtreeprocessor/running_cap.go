@@ -211,14 +211,25 @@ func (stp *SubtreeProcessor) newCapLaneJudge() *capLaneJudge {
 
 	j := &capLaneJudge{snap: lanereader.Current().Snapshot()}
 
-	header := stp.currentBlockHeader.Load()
+	// the moves as recorded for the block read: a move records itself before the block changes, and
+	// a second would drop that block's oldest
+	header, moves := stp.currentBlockHeader.Load(), stp.capMoveMined.Load()
+	for range 3 {
+		again := stp.currentBlockHeader.Load()
+		if again == header {
+			break
+		}
+
+		header, moves = again, stp.capMoveMined.Load()
+	}
+
 	if header == nil {
 		return j
 	}
 
 	// the index can hold a block before its rows, or not at all yet: walk the recorded moves back from
-	// block assembly's block, which skips those of another branch
-	if moves := stp.capMoveMined.Load(); moves != nil {
+	// block assembly's block
+	if moves != nil {
 		at := *header.Hash()
 
 		for i := len(*moves) - 1; i >= 0; i-- {
@@ -1747,14 +1758,25 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, onto, par
 
 	prior := stp.capMoveMined.Load()
 
+	// the moves this one follows, newest first: a reorg's abandoned blocks take no place
 	var moves []capMove
+
 	if prior != nil {
-		// capMovesKept and this one: until block assembly's block changes, the judge walks from the
-		// one before
-		moves = (*prior)[max(0, len(*prior)-capMovesKept):]
+		at := *parent
+
+		for i := len(*prior) - 1; i >= 0 && len(moves) < capMovesKept; i-- {
+			// capMovesKept and this one: until block assembly's block changes, the judge walks from
+			// the one before
+			if m := (*prior)[i]; m.block == at {
+				moves = append(moves, m)
+				at = m.parent
+			}
+		}
+
+		slices.Reverse(moves)
 	}
 
-	moves = append(slices.Clip(moves), move)
+	moves = append(moves, move)
 
 	forgotten.moveMined, forgotten.priorMoveMined = true, prior
 	stp.capMoveMined.Store(&moves)
@@ -1843,6 +1865,24 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten *capForgotten) {
 			delete(stp.capReadmitFrom, hash)
 		}
 	}
+}
+
+// keepForCatchUpRollback keeps what a move that succeeded forgot while a catch-up runs, for the
+// catch-up's rollback if a later block fails (restoreCatchUpCapDrops).
+func (stp *SubtreeProcessor) keepForCatchUpRollback(forgotten *capForgotten) {
+	if forgotten != nil && stp.catchUpRollbackPinned {
+		stp.capCatchUpForgotten = append(stp.capCatchUpForgotten, forgotten)
+	}
+}
+
+// restoreCatchUpCapDrops puts back, newest first, what the running cap forgot for the blocks a failed
+// catch-up rolls back. A drop put back stays locked: the next re-admission skips its queued unlock.
+func (stp *SubtreeProcessor) restoreCatchUpCapDrops() {
+	for i := len(stp.capCatchUpForgotten) - 1; i >= 0; i-- {
+		stp.restoreForgottenCapDrops(stp.capCatchUpForgotten[i])
+	}
+
+	stp.capCatchUpForgotten = nil
 }
 
 // RecordReloadCap publishes the cap a reload judged its records by, c read for the block at tip (nil

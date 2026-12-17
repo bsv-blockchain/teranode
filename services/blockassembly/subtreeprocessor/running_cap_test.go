@@ -1333,8 +1333,55 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 
 			f.stp.restoreForgottenCapDrops(forgotten)
 			require.Len(t, *f.stp.capMoveMined.Load(), moves)
+
+			if c.more != 0 {
+				return
+			}
+
+			// a branch abandoned by a reorg takes no place from the moves block assembly's block
+			// follows: the longest whose own moves still hold block 101's
+			at := *f.tip.Hash()
+			for i := range capMovesKept - 1 {
+				next := capTxHash(fmt.Sprintf("fork-%d", i))
+				f.stp.forgetMinedCapDrops(nil, &next, &at)
+				at = next
+			}
+
+			f.stp.forgetMinedCapDrops(nil, &onto, &parent)
+
+			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
+			require.NoError(t, err)
+			require.Nil(t, held, "nor after a branch longer than the record")
 		})
 	}
+}
+
+// A catch-up that fails part-way puts back the drops its earlier blocks mined, so the next block does
+// not unlock a capped transaction the chain no longer mines.
+func TestRunningCapAtLanesAFailedCatchUpKeepsItsBlocksDropsLocked(t *testing.T) {
+	f := newCapFixtureAt(t, "lanes")
+
+	stuck := capTxHash("stuck")
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition})
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+	require.True(t, f.store.isLocked(stuck))
+
+	before, moves := f.tip, f.stp.capMoveMined.Load()
+
+	mines := f.block(t, capTestTip+1, 3, stuck)
+	empty := f.block(t, capTestTip+2, 2)
+	fails := f.block(t, capTestTip+3, 3, capTxHash("mined-4"))
+	missing := chainhash.HashH([]byte("catch-up-missing-subtree"))
+	fails.Subtrees = []*chainhash.Hash{&missing}
+
+	require.Error(t, f.stp.reorgBlocks(t.Context(), []*model.Block{}, []*model.Block{mines, empty, fails}))
+	require.Equal(t, before.Hash(), f.stp.GetCurrentBlockHeader().Hash(), "the catch-up rolled back")
+	require.Contains(t, f.stp.capDropped, stuck, "its block's mined drop is put back")
+	require.Equal(t, moves, f.stp.capMoveMined.Load(), "and its recorded moves")
+
+	f.tip = before
+	f.moveForward(t, f.block(t, capTestTip+1, 2, capTxHash("other")))
+	require.True(t, f.store.isLocked(stuck), "the next block does not unlock it")
 }
 
 // At lanes a lock that failed part way is undone at the next block, not at once: a failed lock can

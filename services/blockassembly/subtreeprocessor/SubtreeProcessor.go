@@ -275,6 +275,10 @@ type SubtreeProcessor struct {
 	// capMoveMined is block assembly's last moves at lanes, oldest first, for the cap's judge while the
 	// lane index does not hold their rows (capMove).
 	capMoveMined atomic.Pointer[[]capMove]
+
+	// capCatchUpForgotten is what the running cap forgot for each block a catch-up has moved onto, for
+	// its rollback to put back, newest last.
+	capCatchUpForgotten []*capForgotten
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
@@ -6296,6 +6300,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		defer func() {
 			stp.catchUpRollbackPinned = false
 			stp.catchUpRollbackSubtrees = nil
+			stp.capCatchUpForgotten = nil
 
 			// whichever state survived, the snapshot points at it before the
 			// subtrees nothing holds any more are unmapped
@@ -6317,6 +6322,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			// The blocks are no longer applied, so their kept sets must not keep a late
 			// hand-off of their transactions out.
 			stp.forgetMinedSets(moveForwardBlocks)
+
+			// nor may the running cap unlock their mined drops
+			stp.restoreCatchUpCapDrops()
 		}
 
 		// Defer panic-aware rollback so a panic mid-loop unwinds the partial
@@ -9041,7 +9049,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		}
 
 		// mines no drop, but the cap's judge walks the recorded moves through this one
-		stp.forgetMinedCapDrops(nil, block.Header.Hash(), block.Header.HashPrevBlock)
+		stp.keepForCatchUpRollback(stp.forgetMinedCapDrops(nil, block.Header.Hash(), block.Header.HashPrevBlock))
 
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
@@ -9085,6 +9093,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)
+			} else {
+				stp.keepForCatchUpRollback(forgotten)
 			}
 		}()
 	}
