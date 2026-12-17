@@ -23,8 +23,9 @@ const (
 	// UnwindRecordSurvived: the delete reported success but the record is still readable. Nothing
 	// was reversed.
 	UnwindRecordSurvived
-	// UnwindDeleteUnverified: no read could establish whether the record is gone. Nothing was
-	// reversed.
+	// UnwindDeleteUnverified: nothing could establish whether the record is gone. Nothing was
+	// reversed, except after a failed commit by a store that unwinds in one transaction, where the
+	// reversal may or may not have landed.
 	UnwindDeleteUnverified
 	// UnwindReappeared: the record was gone after the delete and readable again before the spends
 	// were reversed. Nothing was reversed.
@@ -32,8 +33,10 @@ const (
 	// UnwindUnownedRecord: the submission created nothing and the store holds a record of the
 	// transaction, which belongs to another submission. Nothing was reversed.
 	UnwindUnownedRecord
-	// UnwindAbsenceUnverified: no read could establish that the store holds no record of the
-	// transaction before the spends were reversed. Nothing was reversed.
+	// UnwindAbsenceUnverified: nothing could establish that the store holds no record of the
+	// transaction before the spends were reversed. Nothing was reversed, except after a failed
+	// commit by a store that unwinds in one transaction, where the reversal may or may not have
+	// landed.
 	UnwindAbsenceUnverified
 	// UnwindUnspendFailed: the record is gone, or was never created, and reversing the spends failed.
 	UnwindUnspendFailed
