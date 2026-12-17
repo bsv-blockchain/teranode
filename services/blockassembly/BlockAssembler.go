@@ -5670,7 +5670,9 @@ func (b *BlockAssembler) validateLoadedUnminedTxs(ctx context.Context, txs []*ut
 // on chain, so skipping it on a transient failure failed OPEN and let exactly that
 // transaction into the candidate.
 func (b *BlockAssembler) validateUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool, dryRun bool) (bool, error) {
-	valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap)
+	// The dry run (CheckInputValidation) runs beside the main loop, so its lane lookup waits do not
+	// beat the heartbeat that reports the main loop's progress.
+	valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap, !dryRun)
 	if conflicting && !dryRun {
 		b.markAsConflicting(ctx, txHash)
 	}
@@ -5702,11 +5704,12 @@ func isPermanentInputCheck(err error) bool {
 // load-bearing: the iterator holds a read cursor on the transactions table, a
 // SetConflicting UPDATE on that table waits for the cursor, and the iterator's
 // own next read then waits behind the pending write, so marking from a worker
-// wedged the reload for good.
+// wedged the reload for good. beat says whether a wait for a spilled lane row
+// beats the heartbeat: the reload's waits do, the dry run's do not.
 //
 // It returns (valid, conflicting, err); conflicting is true only together with
 // valid == false and a nil error.
-func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool) (bool, bool, error) {
+func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainhash.Hash, bestBlockIDsMap map[uint32]bool, beat bool) (bool, bool, error) {
 	// TxInpoints, not the body: the parent hashes and their vouts are on the
 	// identity record, so this neither loads heavy output data nor depends on a
 	// body the store may no longer hold. spentOutpointsFromStore fetches the body
@@ -5825,7 +5828,7 @@ func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainh
 		// Case 2: spending data matches, but check if the counter-conflicting tx
 		// (the one this tx replaced via ProcessConflicting) is on the current chain.
 		// The answer is the same for every output of the parent, so it is checked once.
-		counterConfirmed, err := b.counterConflictConfirmed(ctx, txHash, parentHash, spentVout, bestBlockIDsMap)
+		counterConfirmed, err := b.counterConflictConfirmed(ctx, txHash, parentHash, spentVout, bestBlockIDsMap, beat)
 		if err != nil {
 			return false, false, err
 		}
@@ -5844,7 +5847,7 @@ func (b *BlockAssembler) checkUnminedTxInputs(ctx context.Context, txHash chainh
 // ProcessConflicting incorrectly flipped a confirmed transaction to "loser"
 // status. It only reads the store, and a store failure is returned rather than
 // read as "not confirmed".
-func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash chainhash.Hash, parentHash *chainhash.Hash, vout int, bestBlockIDsMap map[uint32]bool) (bool, error) {
+func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash chainhash.Hash, parentHash *chainhash.Hash, vout int, bestBlockIDsMap map[uint32]bool, beat bool) (bool, error) {
 	counterTxMeta, err := b.utxoStore.Get(ctx, parentHash, fields.ConflictingChildren)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound) {
@@ -5904,7 +5907,12 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 				}
 			}
 
-			answer := b.laneLookupWait(ctx, rows, counterMeta.LanePosition)
+			var answer lane.Answer
+			if beat {
+				answer = b.laneLookupWait(ctx, rows, counterMeta.LanePosition)
+			} else {
+				answer = rows.LookupWait(ctx, counterMeta.LanePosition)
+			}
 
 			switch {
 			case !lane.Valid(counterMeta.LanePosition):

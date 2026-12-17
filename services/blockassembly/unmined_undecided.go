@@ -186,7 +186,7 @@ func (b *BlockAssembler) checkUnminedTxInputsRetrying(ctx context.Context, txHas
 	backoff := unminedInputCheckBackoff
 
 	for attempt := 1; ; attempt++ {
-		valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap)
+		valid, conflicting, err := b.checkUnminedTxInputs(ctx, txHash, bestBlockIDsMap, true)
 		if err == nil || isPermanentInputCheck(err) || attempt >= unminedInputCheckAttempts || failing.Load() {
 			return valid, conflicting, err
 		}
