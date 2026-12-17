@@ -848,7 +848,7 @@ func TestExtractCoinbaseHeight_AcceptsExactlyTheBitcoinSVPrefix(t *testing.T) {
 }
 
 // TestExtractCoinbaseHeight_ReadsOnlyTheHeightPush: callers run this before the block is
-// validated, so the cost must not grow with the bytes after the height push.
+// validated, so its allocation must not grow with the bytes after the height push.
 func TestExtractCoinbaseHeight_ReadsOnlyTheHeightPush(t *testing.T) {
 	const tail = 4 << 20
 
@@ -867,5 +867,5 @@ func TestExtractCoinbaseHeight_ReadsOnlyTheHeightPush(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, uint32(980000), height)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(tail/16), "the bytes after the height push must not be copied or scanned")
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(tail/16), "the bytes after the height push must not be copied")
 }
