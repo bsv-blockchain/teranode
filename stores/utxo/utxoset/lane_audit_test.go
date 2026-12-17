@@ -314,6 +314,21 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	require.Equal(t, map[uint32]map[uint8][]uint64{11: {3: {5, 7, 9}}}, repaired)
 
+	// A preserved row whose containment row is gone still says its block took its position.
+	preserved := chainhash.HashH([]byte("preserved, its containment row dropped"))
+	_, err = s.pool.Exec(ctx, `INSERT INTO preserved_parent (txid, mined_height, block_id, subtree_idx, created_height, preserve_until, lane_position)
+		VALUES ($1, 100, 11, 0, 100, 2000, $2)`, preserved[:], lane.Pack(3, 11))
+	require.NoError(t, err)
+
+	kept := audit.NewTally(audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0))
+	_, err = auditRecordTable(ctx, pool, kept, audit.NewSampler(0), nil, "preserved_parent", "ARRAY[r.block_id]", nil)
+	require.NoError(t, err)
+	require.Len(t, kept.Repairs(), 1)
+	require.Equal(t, []uint64{11}, kept.Repairs()[11][3].ToArray())
+
+	_, err = s.pool.Exec(ctx, `DELETE FROM preserved_parent WHERE txid = $1`, preserved[:])
+	require.NoError(t, err)
+
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
 	_, coinbasePosition := lane.Unpack(lane.CoinbasePosition(11))

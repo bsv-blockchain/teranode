@@ -661,10 +661,10 @@ func formatCounts(c utxoset.LaneWriteCounts) string {
 
 // dryRunWrites prints what a run that writes would write, from the scan's counts, and records
 // nothing.
-func dryRunWrites(tally *audit.Tally, plan segmentPlan, tip audit.Tip, gaps []audit.Gap, out io.Writer) error {
-	if len(gaps) == 0 {
-		_, _ = fmt.Fprintf(out, "dry run: nothing to write; would record conversion segment %d complete at best block %s at height %d; no manifest written and no segment recorded\n",
-			plan.header.Segment, tip.Hash, tip.Height)
+func dryRunWrites(tally *audit.Tally, plan segmentPlan, out io.Writer) error {
+	if r := plan.resume; r != nil {
+		_, _ = fmt.Fprintf(out, "dry run: a run would write what recorded conversion segment %d, positions %d to %d, still lacks, from its manifest, then stop; a second run audits and completes. Nothing written\n",
+			r.ID, r.First, r.Last)
 
 		return nil
 	}

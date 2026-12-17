@@ -18,9 +18,9 @@ func TestRepairs(t *testing.T) {
 	}, 0)
 
 	type note struct {
-		coin    bool
-		blockID uint32
-		own     uint64
+		coin, preserved bool
+		blockID         uint32
+		own             uint64
 	}
 
 	cases := []struct {
@@ -42,6 +42,16 @@ func TestRepairs(t *testing.T) {
 			{coin: true, blockID: 2, own: lane.Pack(8, 3)}, {blockID: 2, own: lane.None},
 			{coin: true, blockID: 3, own: lane.Pack(8, 4)}, {blockID: 3, own: lane.Pack(8, 5)},
 		}, map[uint32]map[uint8][]uint64{3: {8: {5}}}},
+		{"a preserved row joins the containment rows", []note{
+			{blockID: 3, own: lane.Pack(8, 5)}, {preserved: true, blockID: 3, own: lane.Pack(8, 6)},
+		}, map[uint32]map[uint8][]uint64{3: {8: {5, 6}}}},
+		{"a preserved row joins the coins", []note{
+			{coin: true, blockID: 2, own: lane.Pack(8, 3)}, {preserved: true, blockID: 2, own: lane.Pack(8, 4)},
+		}, map[uint32]map[uint8][]uint64{2: {8: {3, 4}}}},
+		{"a preserved row alone, at any depth", []note{{preserved: true, blockID: 4, own: lane.Pack(8, 7)}}, map[uint32]map[uint8][]uint64{4: {8: {7}}}},
+		{"a preserved row's reserved lane, or a block whose mined step has not run", []note{
+			{preserved: true, blockID: 4, own: lane.CoinbasePosition(4)}, {preserved: true, blockID: 6, own: lane.Pack(8, 7)},
+		}, nil},
 	}
 
 	for _, tc := range cases {
@@ -49,26 +59,41 @@ func TestRepairs(t *testing.T) {
 			tally := NewTally(chain)
 
 			for _, n := range tc.notes {
-				if n.coin {
+				switch {
+				case n.coin:
 					tally.RepairFromCoin(n.blockID, n.own)
-				} else {
+				case n.preserved:
+					tally.RepairFromPreserved(n.blockID, n.own)
+				default:
 					tally.RepairFromRecord(n.blockID, n.own)
 				}
 			}
 
-			got := map[uint32]map[uint8][]uint64{}
-			for id, lanes := range tally.Repairs() {
-				got[id] = map[uint8][]uint64{}
-				for l, bm := range lanes {
-					got[id][l] = bm.ToArray()
+			got := func() map[uint32]map[uint8][]uint64 {
+				got := map[uint32]map[uint8][]uint64{}
+				for id, lanes := range tally.Repairs() {
+					got[id] = map[uint8][]uint64{}
+					for l, bm := range lanes {
+						got[id][l] = bm.ToArray()
+					}
 				}
+
+				return got
 			}
 
 			if tc.want == nil {
 				tc.want = map[uint32]map[uint8][]uint64{}
 			}
 
-			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.want, got())
+
+			for _, lanes := range tally.Repairs() {
+				for _, bm := range lanes {
+					bm.Add(999)
+				}
+			}
+
+			require.Equal(t, tc.want, got(), "a caller changing the result leaves the noted positions")
 		})
 	}
 

@@ -3,6 +3,11 @@ package audit
 import (
 	"bytes"
 	"cmp"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -115,6 +120,7 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 // Every numbering outcome but a kept position has a count, and only the store faults are faults.
 func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	tally := NewTally(testChain(0))
+	tally.ConversionWrites = true
 
 	for o := backfill.Positioned; o <= backfill.CoinbaseOffMain; o++ {
 		tally.CountNumbering(o)
@@ -128,6 +134,12 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	}
 
 	require.True(t, IsFault(NumberBinsUnreadable))
+
+	// A store whose conversion writes no coinbase position (Aerospike) counts an unplaced coinbase as
+	// it always did.
+	readOnly := NewTally(testChain(0))
+	readOnly.CountNumbering(backfill.CoinbaseOffMain)
+	require.Equal(t, map[Count]int64{NumberCoinbase: 1}, readOnly.Counts)
 }
 
 // A coin is queued against the block it names, or for a coinbase in lane 254 the block its position
@@ -273,6 +285,63 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.True(t, IsReadFailure(PageMasterUnread))
 	require.True(t, IsReadFailure(ParentsSampleUnread))
 	require.False(t, IsReadFailure(OwnNone))
+
+	// The report prints only the counts reportOrder lists, so it lists every Count this package declares.
+	listed := map[Count]bool{}
+	for _, c := range reportOrder {
+		listed[c] = true
+	}
+
+	for _, c := range declaredCounts(t) {
+		require.True(t, listed[c], "reportOrder misses %q", c)
+	}
+}
+
+// declaredCounts reads every constant of type Count from this package's source.
+func declaredCounts(t *testing.T) []Count {
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+
+	var counts []Count
+
+	fset := token.NewFileSet()
+
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		require.NoError(t, err)
+
+		for _, decl := range f.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+
+			for _, spec := range gen.Specs {
+				vs := spec.(*ast.ValueSpec)
+				if typ, ok := vs.Type.(*ast.Ident); !ok || typ.Name != "Count" {
+					continue
+				}
+
+				for _, v := range vs.Values {
+					lit, ok := v.(*ast.BasicLit)
+					require.True(t, ok, "a Count constant is a string literal")
+
+					s, err := strconv.Unquote(lit.Value)
+					require.NoError(t, err)
+
+					counts = append(counts, Count(s))
+				}
+			}
+		}
+	}
+
+	require.NotEmpty(t, counts)
+
+	return counts
 }
 
 // A chain's blocks are in rising height whatever order they are given in.

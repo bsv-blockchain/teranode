@@ -328,6 +328,12 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 				require.False(t, c.finished())
 
 				store.failWrite, store.failFill, store.failCoins, store.failAfterCoins, store.writeCalls = 0, false, false, false, 0
+
+				// A dry run names the recorded segment the next run finishes, never a fresh numbering.
+				out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+				require.NoError(t, err, out)
+				require.Contains(t, out, "conversion segment 1")
+				require.NotContains(t, out, "would number")
 			} else {
 				require.NoError(t, err, out)
 				require.Contains(t, out, "wrote ")
@@ -486,6 +492,11 @@ func TestRunLaneConversionNumbersAboveAReopenedSegment(t *testing.T) {
 	reopened := c.segments()
 	txid := store.add("mempool", 0, false)
 
+	// Killed after the new segment's manifest, before the segment: the next run continues it.
+	out, err = c.runWith(&failingChain{SQL: c.chain, failInsert: true}, store.scan(), laneConversionOptions{manifest: c.dir + "/m2", writes: true, writer: store})
+	require.ErrorContains(t, err, "killed", out)
+	require.FileExists(t, c.dir+"/m2")
+
 	finish("m2")
 
 	segs := c.segments()
@@ -590,6 +601,23 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		_, err = c.runWriting(c.chain, store, "m")
 		require.ErrorContains(t, err, "mined step has not run", "the writing run refuses the same")
 		require.Empty(t, c.segments())
+	})
+
+	t.Run("the best block moves during the scan", func(t *testing.T) {
+		c, store := setup(t)
+		scan := store.scan()
+		moving := func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+			c.storeBlock(true, true)
+			return scan(ctx, chain, numbering)
+		}
+
+		out, err := c.runWith(c.chain, moving, laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store})
+		require.ErrorContains(t, err, "the best block moved", out)
+		require.NotContains(t, out, "repair: block ", "teranode is running, so the run stops before the repair")
+
+		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
+		require.NoError(t, err)
+		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing repaired")
 	})
 
 	t.Run("a store whose conversion writes nothing", func(t *testing.T) {

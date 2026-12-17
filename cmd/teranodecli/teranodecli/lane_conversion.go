@@ -41,9 +41,10 @@ losers) in txid order. Within a block the order is subtree by subtree, in txid o
 from the block and subtree index an Aerospike record names. On utxoset each block is one subtree in
 txid order: its coins name no subtree, and a transaction known only from its coins must take the
 place it would with its containment row. Positions are this node's own, so the two stores need not
-order a block alike. --count-only writes the numbering to the assignment manifest at --manifest; a
-run without it writes the manifest only when the store needs nothing numbered, and a dry run never
-writes one. A store synced at shadow numbers nothing.
+order a block alike. --count-only writes the numbering to the assignment manifest at --manifest. On
+Aerospike a run without it writes the manifest only when the store needs nothing numbered; on
+utxoset a run that writes writes it before any position (step 2 below). A dry run never writes one.
+A store synced at shadow numbers nothing.
 
 On Aerospike a run without --dry-run or --count-only also fills what a store synced at shadow can
 still lack, on each record as it reads it: an empty spent slot takes its spender's position, or
@@ -63,7 +64,7 @@ with the same --manifest:
      gets it added, with one "repair:" line per block and lane giving the positions its rows listed
      before and after. The positions come from containment rows naming the block or, for a block
      no containment row names any more, from unspent outputs and spend journal rows whose stored
-     block it is, 1,440 or more below the best block. A position another main-chain block's rows already list stops the
+     block it is, 1,440 or more below the best block; and from preserved rows naming it. A position another main-chain block's rows already list stops the
      run.
   2. The manifest is written and its segment recorded before any position, so every lane 255
      value a killed run leaves lies inside a recorded segment. A recorded segment is written again
@@ -80,8 +81,9 @@ with the same --manifest:
      value first and putting it back when the step ends, or on the next run after a kill; that
      needs a superuser, or a user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER
      max_wal_size and EXECUTE ON FUNCTION pg_reload_conf(). Without them it stops first.
-  7. Parent copies, from a record's inputs when each parent's rows hold one position. A record
-     written below the checkpoint stores no inputs and gets none.
+  7. Parent copies, from a record's inputs when each parent's rows hold one position, with lane
+     255 position 1 for a parent with no rows, after writing the genesis row that lists it. A
+     record written below the checkpoint stores no inputs and gets none.
 Lines starting "write:" and "coins:" count what was written. The run then stops: run it again with
 the same --manifest, every process still stopped, to audit the written store and record the
 segment complete.
@@ -121,8 +123,9 @@ in the blockchain database, reads the best block again, and records the segment 
 digest of the audit's counts. Each step can be repeated: run again after a failure at any point
 and it continues. A segment already complete at the same best block is left as it is: the run,
 with or without --dry-run or --count-only, stops before the scan. If the best block moved after a
-segment was recorded but before it completed, the run records a new segment above it, and needs a
-new --manifest path.
+segment that assigns nothing was recorded but before it completed, the run records a new segment
+above it, and needs a new --manifest path. On utxoset a segment that assigned positions is not
+replaced: the node is reset (step 2).
 
 --count-only writes the manifest of the numbering when the scan finds no fault and no read fails,
 gaps or not, prints how many positions it assigns in how many blocks and lists the gaps, and records
@@ -765,17 +768,17 @@ func checkEmptyManifest(path string, m *backfill.Manifest, h backfill.Header) er
 	}
 
 	if len(m.Blocks()) > 0 || m.HasSuffix() {
-		return errors.NewProcessingError("manifest %s assigns positions; this build records only a segment that assigns nothing", path)
+		return errors.NewProcessingError("manifest %s assigns positions; this store's conversion records only a segment that assigns nothing", path)
 	}
 
 	return nil
 }
 
 // checkManifestPath refuses, before the scan and writing nothing, a --manifest path the run would
-// refuse after it: a manifest there for another segment or best block, one that assigns positions
-// unless the run only counts (which continues it), or a directory that does not exist. A file
-// there it cannot read as a manifest is left to the run, which resumes the manifest if it can.
-func checkManifestPath(path string, h backfill.Header, countOnly bool) error {
+// refuse after it: a manifest there for none of the headers the run may record, one that assigns
+// positions unless the run only counts (which continues it), or a directory that does not exist. A
+// file there it cannot read as a manifest is left to the run, which resumes the manifest if it can.
+func checkManifestPath(path string, headers []backfill.Header, countOnly bool) error {
 	_, statErr := os.Stat(path)
 
 	switch {
@@ -787,11 +790,25 @@ func checkManifestPath(path string, h backfill.Header, countOnly bool) error {
 
 		defer func() { _ = m.Close() }()
 
-		if countOnly {
-			return checkManifestHeader(path, m, h)
+		var first error
+
+		for _, h := range headers {
+			check := checkEmptyManifest
+			if countOnly {
+				check = checkManifestHeader
+			}
+
+			err = check(path, m, h)
+			if err == nil {
+				return nil
+			}
+
+			if first == nil {
+				first = err
+			}
 		}
 
-		return checkEmptyManifest(path, m, h)
+		return first
 	case !os.IsNotExist(statErr):
 		return errors.NewStorageError("could not read manifest %s", path, statErr)
 	}
@@ -853,8 +870,17 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if !opts.dryRun {
-		// A run that writes continues a manifest that assigns positions, as a count does.
-		if err = checkManifestPath(opts.manifest, plan.header, opts.countOnly || opts.writer != nil); err != nil {
+		// A run that writes continues a manifest that assigns positions, as a count does. A run that
+		// continues an empty segment may number the next one instead (see plan.continued below), so a
+		// manifest for either passes here; the run checks the one it uses once the scan decides.
+		headers := []backfill.Header{plan.header}
+		if c := plan.continued; c != nil && c.ID != ^uint32(0) {
+			next := plan.header
+			next.Segment = c.ID + 1
+			headers = append(headers, next)
+		}
+
+		if err = checkManifestPath(opts.manifest, headers, opts.countOnly || opts.writer != nil); err != nil {
 			return err
 		}
 	}
@@ -894,6 +920,12 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return err
 	}
 
+	// A best block that moved during the scan means teranode is running: stop before the repair
+	// writes. It narrows the window rather than closing it; the check after the row check repeats it.
+	if err = sameBestBlock(ctx, src, tip, "the scan"); err != nil {
+		return err
+	}
+
 	// The repair writes rows only on a run that writes; otherwise it lists them in view, so the
 	// audit counts each block as a run leaves it.
 	view := asDryRunRows(src)
@@ -919,7 +951,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return err
 	}
 
-	if err = sameBestBlock(ctx, src, tip, "the scan"); err != nil {
+	if err = sameBestBlock(ctx, src, tip, "the repair and the row check"); err != nil {
 		return err
 	}
 
@@ -1012,7 +1044,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		}
 
 		if len(gaps) > 0 {
-			return dryRunWrites(tally, plan, tip, gaps, out)
+			return dryRunWrites(tally, plan, out)
 		}
 	}
 

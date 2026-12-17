@@ -23,7 +23,7 @@ Usage: teranode-cli <command> [options]
     checkblockassembly   Check block assembly state by validating unmined transaction inputs (read-only)
     checkblocktemplate   Check block template
     clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
-    convert-lane-history Record the historical lane conversion complete for a store synced at shadow, after a full audit (node must be stopped; see --help)
+    convert-lane-history Record the historical lane conversion complete after a full audit, writing the numbering first on utxoset (node must be stopped; see --help)
     diagnose             Diagnose node health and validate configuration
     export-blocks        Export blockchain to CSV
     filereader           File Reader
@@ -124,9 +124,9 @@ Usage: teranode-cli <command> [options]
 |                      | mined transaction's records (TX_LOCKED or      | `--block` - Block hash: every transaction of the block          |
 |                      | TX_CREATING refusals; see --help)              | `--check-only` - Report and clear nothing (default: false)      |
 | `convert-lane-history`| Record the historical lane conversion        | `--manifest` - Assignment manifest path (required unless       |
-|                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
-|                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
-|                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
+|                      | complete after a full audit, writing the       | `--dry-run`)                                                     |
+|                      | numbering first on utxoset (node must be       | `--dry-run` - Print the segment, record nothing                 |
+|                      | stopped; see --help)                           | `--reopen` - Record an empty, unfinished segment so off may start |
 |                      |                                                | `--count-only` - Write the numbering's manifest, no segment      |
 |                      |                                                | `--work-dir` - Scratch directory (default: the manifest's)      |
 |                      |                                                | `--seen-cache-mib` - Placed-set block cache (default: 64)       |
@@ -516,8 +516,8 @@ coinbase, is given a lane 255 position. `--count-only` writes that numbering to 
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
 main-chain block's mined step is unfinished (`mined_set` false), since it would count that block's
 transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
-(`--help` lists them). A run without it that finds transactions to number lists them as gaps and
-writes no manifest.
+(`--help` lists them). On Aerospike, a run without it that finds transactions to number lists them
+as gaps and writes no manifest.
 
 A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
 and a run that numbers a manifest from that index also builds a set of placed transactions there.

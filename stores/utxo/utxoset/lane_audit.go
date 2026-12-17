@@ -243,8 +243,12 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 
 		record.BlockIDs = blockIDList(blockIDs)
 
-		if table == "tx_mined" && len(record.BlockIDs) == 1 {
+		switch {
+		case len(record.BlockIDs) != 1:
+		case table == "tx_mined":
 			tally.RepairFromRecord(record.BlockIDs[0], record.Own)
+		case table == "preserved_parent":
+			tally.RepairFromPreserved(record.BlockIDs[0], record.Own)
 		}
 
 		if number != nil {

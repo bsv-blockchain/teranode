@@ -13,18 +13,22 @@ import (
 const CoinRepairDepth = 1_440
 
 // repairSet gathers the positions the conversion's repair may add to a main-chain block's rows. A
-// block named by any containment row takes its positions from those rows alone; a block no
-// containment row names, which the containment table no longer reaches, takes them from the coins
-// whose stored block it is.
+// block named by any containment row takes its positions from those rows rather than its coins; a
+// block no containment row names, which the containment table no longer reaches, takes them from the
+// coins whose stored block it is. Preserved rows add theirs either way.
 type repairSet struct {
-	fromRecords map[uint32]lane.LaneBitmaps
-	fromCoins   map[uint32]lane.LaneBitmaps
-	named       *roaring.Bitmap // blocks a containment row names, with a position or without
+	fromRecords   map[uint32]lane.LaneBitmaps
+	fromCoins     map[uint32]lane.LaneBitmaps
+	fromPreserved map[uint32]lane.LaneBitmaps
+	named         *roaring.Bitmap // blocks a containment row names, with a position or without
 }
 
 func (t *Tally) repairs() *repairSet {
 	if t.repair == nil {
-		t.repair = &repairSet{fromRecords: map[uint32]lane.LaneBitmaps{}, fromCoins: map[uint32]lane.LaneBitmaps{}, named: roaring.New()}
+		t.repair = &repairSet{
+			fromRecords: map[uint32]lane.LaneBitmaps{}, fromCoins: map[uint32]lane.LaneBitmaps{}, fromPreserved: map[uint32]lane.LaneBitmaps{},
+			named: roaring.New(),
+		}
 	}
 
 	return t.repair
@@ -32,7 +36,7 @@ func (t *Tally) repairs() *repairSet {
 
 // RepairFromRecord notes a containment row (utxoset tx_mined) that says block blockID took own. A
 // row naming a block off the walked main chain, or holding no position in lanes 0 to 253, adds no
-// position; a main-chain block it names still takes its positions from containment rows only.
+// position; a main-chain block it names still takes no positions from its coins.
 func (t *Tally) RepairFromRecord(blockID uint32, own uint64) {
 	if !t.repairable(blockID) {
 		return
@@ -43,6 +47,15 @@ func (t *Tally) RepairFromRecord(blockID uint32, own uint64) {
 
 	if l, p := lane.Unpack(own); lane.Valid(own) && l < lane.CoinbaseLane {
 		addRepair(r.fromRecords, blockID, l, p)
+	}
+}
+
+// RepairFromPreserved notes a preserved row (utxoset preserved_parent) that says block blockID took
+// own. Such a row can outlive its transaction's containment row, so its position joins whichever
+// source the block takes; it does not make the block one a containment row names.
+func (t *Tally) RepairFromPreserved(blockID uint32, own uint64) {
+	if l, p := lane.Unpack(own); t.repairable(blockID) && lane.Valid(own) && l < lane.CoinbaseLane {
+		addRepair(t.repairs().fromPreserved, blockID, l, p)
 	}
 }
 
@@ -86,7 +99,8 @@ func addRepair(m map[uint32]lane.LaneBitmaps, blockID uint32, l uint8, p uint64)
 }
 
 // Repairs returns, per main-chain block, the positions in lanes 0 to 253 the store says it took:
-// from containment rows for a block they name, otherwise from the coins whose stored block it is.
+// from containment rows for a block they name, otherwise from the coins whose stored block it is,
+// and from preserved rows either way.
 func (t *Tally) Repairs() map[uint32]lane.LaneBitmaps {
 	out := map[uint32]lane.LaneBitmaps{}
 	if t.repair == nil {
@@ -94,14 +108,33 @@ func (t *Tally) Repairs() map[uint32]lane.LaneBitmaps {
 	}
 
 	for id, lanes := range t.repair.fromRecords {
-		out[id] = lanes
+		mergeRepair(out, id, lanes)
 	}
 
 	for id, lanes := range t.repair.fromCoins {
 		if !t.repair.named.Contains(id) {
-			out[id] = lanes
+			mergeRepair(out, id, lanes)
 		}
 	}
 
+	for id, lanes := range t.repair.fromPreserved {
+		mergeRepair(out, id, lanes)
+	}
+
 	return out
+}
+
+// mergeRepair adds a block's positions to out without changing the noted sets.
+func mergeRepair(out map[uint32]lane.LaneBitmaps, blockID uint32, lanes lane.LaneBitmaps) {
+	if out[blockID] == nil {
+		out[blockID] = lane.LaneBitmaps{}
+	}
+
+	for l, bm := range lanes {
+		if have := out[blockID][l]; have != nil {
+			have.Or(bm)
+		} else {
+			out[blockID][l] = bm.Clone()
+		}
+	}
 }

@@ -982,7 +982,7 @@ func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fro
 		return err
 	}
 
-	if _, err := conn.Exec(ctx, `DROP TABLE `+laneWalSettingTable); err != nil {
+	if _, err := conn.Exec(ctx, `DROP TABLE IF EXISTS `+laneWalSettingTable); err != nil {
 		return errors.NewStorageError("[utxoset] forget the recorded max_wal_size", err)
 	}
 
@@ -1023,7 +1023,7 @@ func RecoverLaneCoinStep(ctx context.Context, pool *pgxpool.Pool, out io.Writer)
 	err = conn.QueryRow(ctx, `SELECT setting, from_alter_system FROM `+laneWalSettingTable+` WHERE id = 1`).Scan(&setting, &fromAlter)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Killed between creating the record and writing it, so before the setting was lowered.
-		if _, err = conn.Exec(ctx, `DROP TABLE `+laneWalSettingTable); err != nil {
+		if _, err = conn.Exec(ctx, `DROP TABLE IF EXISTS `+laneWalSettingTable); err != nil {
 			return errors.NewStorageError("[utxoset] forget the empty max_wal_size record", err)
 		}
 

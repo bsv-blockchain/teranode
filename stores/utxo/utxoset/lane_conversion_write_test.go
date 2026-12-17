@@ -455,6 +455,14 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass('lane_conversion_coin_positions') IS NOT NULL`).Scan(&left))
 	require.False(t, left, "the coin positions table is dropped")
 
+	// A put-back run again, after its reply was lost, finds the record already dropped.
+	again, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	err = putBackWalSize(ctx, again, original, true, &out)
+	again.Release()
+	require.NoError(t, err)
+	walBack()
+
 	out.Reset()
 	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
 	require.Empty(t, out.String())
