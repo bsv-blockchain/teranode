@@ -62,8 +62,8 @@ with the same --manifest:
   1. Repairs. A main-chain block whose rows miss a lane 0 to 253 position the store says it took
      gets it added, with one "repair:" line per block and lane giving the positions its rows listed
      before and after. The positions come from containment rows naming the block or, for a block
-     no containment row names any more, from unspent outputs whose stored block it is, 1,440 or
-     more below the best block. A position another main-chain block's rows already list stops the
+     no containment row names any more, from unspent outputs and spend journal rows whose stored
+     block it is, 1,440 or more below the best block. A position another main-chain block's rows already list stops the
      run.
   2. The manifest is written and its segment recorded before any position, so every lane 255
      value a killed run leaves lies inside a recorded segment. A recorded segment is written again
@@ -112,7 +112,9 @@ command exits 1, recording no segment, and can be run again.
 On utxoset, completion also accepts what its writes leave: lane 255 positions inside recorded
 segments, coinbases stored before coinbases took lane 254 (each checked against its block's rows),
 records with neither a parent copy nor stored inputs, and any number of main-chain blocks without
-rows, or with only lane 254 and 255 rows, below the first block with lane 0 to 253 rows.
+rows, or with only lane 254 and 255 rows, below the first block with lane 0 to 253 rows, and
+main-chain blocks with mined_set and no rows above it that no record or coin names a position in
+(such as a block of only a coinbase, mined before coinbases took lane 254).
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a

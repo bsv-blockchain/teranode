@@ -483,7 +483,9 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 		default:
 			present++
 
-			if table == "utxo" && minedHeight > 0 {
+			// The rows check below queues journal rows as well as unspent outputs, so the repair reads
+			// both: a creator whose outputs are all spent keeps its position on its journal rows only.
+			if minedHeight > 0 {
 				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
 			}
 

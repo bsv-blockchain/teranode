@@ -329,7 +329,7 @@ func TestCompareCountsBlocksHoldingOnlyConversionRowsAsBeforeShadow(t *testing.T
 		writes bool
 		want   map[Count]int64
 	}{
-		{true, map[Count]int64{BlocksBefore: 2, BlocksReservedOnly: 2, BlocksWithRows: 1, BlocksGap: 1, BlocksGapMined: 1}},
+		{true, map[Count]int64{BlocksBefore: 2, BlocksReservedOnly: 2, BlocksWithRows: 1, BlocksGapNothingQueued: 1}},
 		{false, map[Count]int64{BlocksBefore: 1, BlocksWithRows: 3, BlocksGap: 2, BlocksGapMined: 2}},
 	} {
 		tally := NewTally(chain)
@@ -338,6 +338,43 @@ func TestCompareCountsBlocksHoldingOnlyConversionRowsAsBeforeShadow(t *testing.T
 		_, err := Compare(context.Background(), rows, tally, 10)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, tally.Counts, "conversion writes %v", tc.writes)
+	}
+}
+
+// On a store whose conversion writes positions, a mined block without rows above the first with rows
+// that nothing is queued against (mainnet's coinbase-only blocks from before lane 254) is numbered
+// like one below; a queued position or an unfinished mined step keeps it a gap, as on other stores.
+func TestCompareCountsAMinedBlockNothingIsQueuedAgainst(t *testing.T) {
+	chain := NewChain([]Block{{ID: 1, Height: 0}, {ID: 2, Height: 1, MinedSet: true}, {ID: 3, Height: 2, MinedSet: true}, {ID: 4, Height: 3}}, 0)
+
+	for _, tc := range []struct {
+		name   string
+		writes bool
+		queued bool
+		want   map[Count]int64
+		faults int64
+	}{
+		{"conversion writes", true, false, map[Count]int64{BlocksGapNothingQueued: 1, BlocksGap: 1}, 0},
+		{"conversion writes, a position queued", true, true, map[Count]int64{BlocksGap: 2, BlocksGapMined: 1, CoverNoRows: 1}, 1},
+		{"conversion writes nothing", false, false, map[Count]int64{BlocksGap: 2, BlocksGapMined: 1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tally := NewTally(chain)
+			tally.ConversionWrites = tc.writes
+
+			if tc.queued {
+				tally.Add(Record{Own: lane.Pack(3, 2), BlockIDs: []uint32{3}, Parents: ParentsPresent})
+			}
+
+			_, err := Compare(context.Background(), fakeRows{2: mustRows(t, 3, 1)}, tally, 10)
+			require.NoError(t, err)
+
+			for _, c := range []Count{BlocksGapNothingQueued, BlocksGap, BlocksGapMined, CoverNoRows} {
+				require.Equal(t, tc.want[c], tally.Counts[c], string(c))
+			}
+
+			require.Equal(t, tc.faults, tally.Faults())
+		})
 	}
 }
 

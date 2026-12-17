@@ -9,7 +9,7 @@ import (
 // CoinRepairDepth is the conversion's fixed minimum depth below the best block before a coin's
 // stored block is trusted as where its creator was mined. A coin's block is written at its create or
 // by utxoset's stamp, and the stamp completes before the containment rows naming the block are
-// dropped. The containment partition width is the database's own, set from its retention.
+// dropped; a spend journal row copies its output's block when the output is spent. The containment partition width is the database's own, set from its retention.
 const CoinRepairDepth = 1_440
 
 // repairSet gathers the positions the conversion's repair may add to a main-chain block's rows. A
@@ -46,8 +46,8 @@ func (t *Tally) RepairFromRecord(blockID uint32, own uint64) {
 	}
 }
 
-// RepairFromCoin notes a coin (a utxoset utxo row) whose stored block is blockID and whose creator
-// holds own. Only a main-chain block at least CoinRepairDepth below the best walked block counts.
+// RepairFromCoin notes a coin (a utxoset unspent output or spend journal row) whose stored block is
+// blockID and whose creator holds own. Only a main-chain block at least CoinRepairDepth below the best walked block counts.
 func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
 	l, p := lane.Unpack(own)
 	if t.chain == nil || !lane.Valid(own) || l >= lane.CoinbaseLane || len(t.chain.Blocks) == 0 {

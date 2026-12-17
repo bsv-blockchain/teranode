@@ -449,6 +449,63 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 	})
 }
 
+// A mined block without rows above the first with rows that no record or coin names a position in, as
+// mainnet's coinbase-only blocks mined before coinbases took lane 254, is numbered like a block before
+// shadow, whether the store still holds its transactions or not; a store that writes nothing refuses it.
+func TestRunLaneConversionNumbersAMinedBlockWithoutRows(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		held  func(store *fakeConversionStore, block uint32)
+		lanes map[uint8]bool
+	}{
+		{name: "its coinbase long spent", held: func(*fakeConversionStore, uint32) {}},
+		{name: "its coinbase held", held: func(s *fakeConversionStore, b uint32) { s.add("coinbase", b, true) }, lanes: map[uint8]bool{lane.CoinbaseLane: true}},
+		{name: "a transaction held", held: func(s *fakeConversionStore, b uint32) { s.add("a", b, false) }, lanes: map[uint8]bool{lane.BackfillLane: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			_, rowless := c.storeBlock(true, true)
+
+			store := newFakeConversionStore(c)
+			tc.held(store, rowless)
+
+			out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+			require.NoError(t, err, out)
+			require.Contains(t, out, "faults: 0")
+			require.Contains(t, out, string(audit.BlocksGapNothingQueued))
+
+			for i := 0; i < 3 && !c.finished(); i++ {
+				out, err = c.runWriting(c.chain, store, "m")
+				require.NoError(t, err, out)
+			}
+
+			require.True(t, c.finished(), out)
+
+			rows, err := c.chain.LaneMapRows(c.ctx, rowless)
+			require.NoError(t, err)
+
+			lanes := map[uint8]bool{}
+			for _, r := range rows {
+				lanes[r.Lane] = true
+			}
+
+			if tc.lanes == nil {
+				require.Empty(t, lanes, "nothing held, so nothing to list")
+			} else {
+				require.Equal(t, tc.lanes, lanes, "its transactions are numbered in its rows")
+			}
+		})
+	}
+
+	c := newLaneConversionHarness(t)
+	c.storeBlock(true, true)
+
+	out, err := c.run(c.chain, c.scan(), "m", false)
+	require.Error(t, err, out)
+	require.Contains(t, out, string(audit.BlocksGapMined), "a store whose conversion writes nothing")
+	require.Empty(t, c.segments())
+}
+
 // A dry run on a store whose conversion writes positions says what a run would write, and writes
 // nothing.
 func TestRunLaneConversionDryRunWrites(t *testing.T) {

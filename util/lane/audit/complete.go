@@ -55,6 +55,9 @@ var conversionWritesAccepts = map[Count]bool{
 	// outside lane 254 (counted as skipped), is checked on its own against its block's rows, so the
 	// block itself needs no row.
 	BlocksBefore: true, BlocksReservedOnly: true,
+	// A mined block above the first with rows that the store queues no position against: its
+	// transactions held none when it was mined, so the conversion numbers them as below the first.
+	BlocksGapNothingQueued: true,
 }
 
 // Gap is a count that keeps a store from completing an empty conversion segment, and how many.

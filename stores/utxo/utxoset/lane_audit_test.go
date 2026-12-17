@@ -295,6 +295,24 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	}, tally.Counts)
 	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7 + int64(len(children)+len(families)), "utxoset preserved_parent": 3}, tally.Kinds)
 
+	// With block 11 1,440 deep, the repair reads both coin tables: spentStamped's journal row as well
+	// as the unspent outputs. identTx's coins name genesis's block ID 0 but no mined block, so add none.
+	deep := audit.NewTally(audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0))
+	for _, table := range []string{"utxo", "spend_journal"} {
+		_, err = auditCoinTable(ctx, pool, deep, nil, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
+		require.NoError(t, err)
+	}
+
+	repaired := map[uint32]map[uint8][]uint64{}
+	for id, lanes := range deep.Repairs() {
+		repaired[id] = map[uint8][]uint64{}
+		for l, bm := range lanes {
+			repaired[id][l] = bm.ToArray()
+		}
+	}
+
+	require.Equal(t, map[uint32]map[uint8][]uint64{11: {3: {5, 7, 9}}}, repaired)
+
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
 	_, coinbasePosition := lane.Unpack(lane.CoinbasePosition(11))
