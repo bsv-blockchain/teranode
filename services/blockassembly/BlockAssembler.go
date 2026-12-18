@@ -6416,10 +6416,24 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
 	laneToday.expect(0)
 
-	// the records over the cap were judged as they were read; they are locked before the drain judges
-	// their descendants, so those come only from the roots that locked
+	// the records over the cap were judged as they were read; they are locked before their descendants
+	// are judged, so those come only from the roots that locked
 	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
 		return err
+	}
+
+	// Every descendant of a skipped record, whatever its CreatedAt, before the drain adds any record:
+	// one walk in CreatedAt order adds a child stamped before its parent before it sees the parent.
+	closeStart := time.Now()
+
+	closeReads, err := reloadCap.closeSkippedOver(ctx, sorter, b.heartbeat.BeatIfStarted)
+	if err != nil {
+		return err
+	}
+
+	if closeReads > 0 {
+		b.logger.Infof("[loadUnminedTransactionsWithDiskSort] found the descendants of the records the running cap skips in %d reads of %d sorted records, %s; %d skipped in all",
+			closeReads, sorter.Len(), time.Since(closeStart).Truncate(time.Millisecond), len(reloadCap.skipped))
 	}
 
 	// Fix data inconsistencies
@@ -6453,8 +6467,8 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		// a record spending one the running cap skipped, before the era filter as on the in-memory
-		// path, so one the era filter would also keep out is still locked
+		// a record spending one the running cap skipped (closeSkippedOver found them all), before the era
+		// filter as on the in-memory path, so one the era filter would also keep out is still locked
 		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)

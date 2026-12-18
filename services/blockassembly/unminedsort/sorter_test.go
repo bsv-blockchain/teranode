@@ -106,6 +106,36 @@ func drainAll(t *testing.T, s *Sorter, batchSize int) ([]drained, [][]int64) {
 	return out, batches
 }
 
+// requireScansAsDrained scans s twice and requires each scan to give the records in the order, and
+// with the CreatedAt, node and parents, that a drain then gives them in.
+func requireScansAsDrained(t *testing.T, s *Sorter, drainBatch int) ([]drained, [][]int64) {
+	t.Helper()
+
+	var scans [2][]drained
+
+	for i := range scans {
+		require.NoError(t, s.Scan(context.Background(), func(tx *utxo.UnminedTransaction) error {
+			scans[i] = append(scans[i], drained{createdAt: int64(tx.CreatedAt), node: *tx.Node, inpoints: tx.TxInpoints})
+
+			return nil
+		}))
+	}
+
+	out, batches := drainAll(t, s, drainBatch)
+
+	for _, scan := range scans {
+		require.Len(t, scan, len(out))
+
+		for pos := range out {
+			require.Equal(t, out[pos].createdAt, scan[pos].createdAt, "createdAt at %d", pos)
+			require.Equal(t, out[pos].node, scan[pos].node, "node at %d", pos)
+			require.Equal(t, out[pos].inpoints.GetParentTxHashes(), scan[pos].inpoints.GetParentTxHashes(), "parents at %d", pos)
+		}
+	}
+
+	return out, batches
+}
+
 func requireOrder(t *testing.T, in []input, out []drained, withInpoints bool) {
 	t.Helper()
 
@@ -183,7 +213,7 @@ func TestSorter_InMemory(t *testing.T) {
 	addAll(t, s, in, false)
 	require.Equal(t, len(in), s.Len())
 
-	out, batches := drainAll(t, s, 1000)
+	out, batches := requireScansAsDrained(t, s, 1000)
 	requireOrder(t, in, out, false)
 	requireBatchesCutAtGroupBoundaries(t, batches)
 }
@@ -200,7 +230,7 @@ func TestSorter_SpillsAndMerges(t *testing.T) {
 			addAll(t, s, in, withInpoints)
 			require.Positive(t, countRunFiles(t, dir), "expected spilled run files")
 
-			out, batches := drainAll(t, s, 777)
+			out, batches := requireScansAsDrained(t, s, 777)
 			requireOrder(t, in, out, withInpoints)
 			requireBatchesCutAtGroupBoundaries(t, batches)
 
@@ -322,9 +352,9 @@ func TestSorter_CallbackErrorAborts(t *testing.T) {
 }
 
 func TestSorter_ContextCancelAborts(t *testing.T) {
-	in := makeInputs(10_000, false)
+	in := makeInputs(2*scanCheckEvery, false)
 
-	s, err := New(Options{Dirs: []string{t.TempDir()}, BufferRecords: 1_000})
+	s, err := New(Options{Dirs: []string{t.TempDir()}, BufferRecords: 10_000})
 	require.NoError(t, err)
 
 	defer s.Close()
@@ -333,6 +363,24 @@ func TestSorter_ContextCancelAborts(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+
+	require.ErrorIs(t, s.Scan(ctx, func(*utxo.UnminedTransaction) error { return nil }), context.Canceled)
+
+	// a scan cancelled while it reads stops at its next check
+	scanCtx, scanCancel := context.WithCancel(context.Background())
+	defer scanCancel()
+
+	seen := 0
+
+	err = s.Scan(scanCtx, func(*utxo.UnminedTransaction) error {
+		if seen++; seen == 10 {
+			scanCancel()
+		}
+
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, scanCheckEvery-1, seen)
 
 	err = s.Drain(ctx, 100, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
 	require.ErrorIs(t, err, context.Canceled)
@@ -529,6 +577,7 @@ func TestSorter_AddAndDrainAfterDrain(t *testing.T) {
 	require.NoError(t, s.Drain(context.Background(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil }))
 	require.Error(t, s.Add(1, subtreepkg.Node{}, nil, 0), "Add after Drain")
 	require.Error(t, s.Drain(context.Background(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil }), "second Drain")
+	require.Error(t, s.Scan(context.Background(), func(*utxo.UnminedTransaction) error { return nil }), "Scan after Drain")
 }
 
 // A spill that can't be written must fail the sorter, not lose the run.
@@ -831,6 +880,22 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 				byHash[in[i].node.Hash] = positionOf(i)
 				heightByHash[in[i].node.Hash] = uint32(i + 1) //nolint:gosec // small test index
 			}
+
+			scanned := 0
+
+			require.NoError(t, s.Scan(context.Background(), func(tx *utxo.UnminedTransaction) error {
+				want := byHash[tx.Hash]
+				if !tc.withPositions {
+					want = 0
+				}
+
+				require.Equal(t, want, tx.LanePosition, "scanned tx %s", tx.Hash)
+
+				scanned++
+
+				return nil
+			}))
+			require.Equal(t, len(in), scanned)
 
 			drainedCount := 0
 

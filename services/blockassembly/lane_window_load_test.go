@@ -297,6 +297,10 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 
 			ba, store := setupLaneWindowReload(t, diskSort, idx, 1005, laneWindowIDs(900, 1005))
 			ba.settings.UtxoStore.LaneMigration = tc.step
+			// One record a drained batch, and a sort that spills, so a descendant stamped before its
+			// parent is drained in an earlier batch than the parent.
+			ba.settings.BlockAssembly.UnminedLoadingBatchSize = 1
+			ba.settings.BlockAssembly.UnminedTxSortBufferRecords = 2
 			p := chainhash.HashH([]byte("window-parent"))
 
 			// A lost handoff: created locked, never handed to block assembly, inside the cap. Its
@@ -339,6 +343,11 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			wide := store.add(t, p, 17, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
 				r.ParentLanePositions, r.ParentsNotCarried = nil, true
 			})
+			// Its descendants, each stamped before its parent: a record written again, or validators
+			// whose clocks disagree. Every one of them is skipped and locked with wide.
+			wideChild := store.add(t, wide, 32, lane.Pack(1, 47), false, nil)
+			wideGrandchild := store.add(t, wideChild, 31, lane.Pack(1, 48), false, nil)
+			wideGreatGrandchild := store.add(t, wideGrandchild, 30, lane.Pack(1, 49), false, nil)
 			// Mined and still locked, by a row and below the floor: a crash after block assembly's move
 			// onto the block, before its queued unlock. At lanes no block unlocks it, so the reload does.
 			minedLocked := store.add(t, p, 15, lane.Pack(1, 62), true, nil)
@@ -364,6 +373,11 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			}
 
 			require.True(t, laneWindowLocked(t, store, wide), "a record whose parents are not carried is locked where the cap acts")
+
+			for _, h := range []chainhash.Hash{wideChild, wideGrandchild, wideGreatGrandchild} {
+				require.False(t, pool.Exists(h), "a descendant of a skipped record is not loaded, whatever its timestamp: %s", h)
+				require.True(t, laneWindowLocked(t, store, h), "a descendant of a skipped record is locked, whatever its timestamp: %s", h)
+			}
 
 			require.False(t, laneWindowLocked(t, store, lost), "a lost handoff is unlocked")
 			require.True(t, laneWindowLocked(t, store, idle), "a capped record is locked")
@@ -514,6 +528,36 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 
 		require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "cannot read a row that may take parent")
 	})
+
+	// Where the cap acts it routes a record whose parents are not carried to itself, whether or not the
+	// parent check judges parents by the rows and removes what it rejects: skipped and locked with its
+	// child, and the reload does not fail.
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		for _, remove := range []bool{false, true} {
+			t.Run(fmt.Sprintf("a record whose parents are not carried goes to the cap, %s, removing invalid %t", step, remove), func(t *testing.T) {
+				idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}})
+				ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+				ba.settings.UtxoStore.LaneMigration = step
+				ba.settings.BlockAssembly.OnRestartValidateParentChain = true
+				ba.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = remove
+
+				p := chainhash.HashH([]byte("window-parent"))
+				wide := store.add(t, p, 1, lane.Pack(1, 37), false, func(r *utxo.LaneWindowRecord) {
+					r.ParentLanePositions, r.ParentsNotCarried = nil, true
+				})
+				childOfWide := store.add(t, wide, 2, lane.Pack(1, 38), false, func(r *utxo.LaneWindowRecord) {
+					r.ParentLanePositions = []uint64{lane.Pack(1, 37)}
+				})
+				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+				pool := ba.subtreeProcessor.GetCurrentTxMap()
+				require.False(t, pool.Exists(wide))
+				require.False(t, pool.Exists(childOfWide))
+				require.True(t, laneWindowLocked(t, store, wide), "the cap locks it")
+				require.True(t, laneWindowLocked(t, store, childOfWide), "and its child")
+			})
+		}
+	}
 
 	// After a restart the overflow cache is empty: block 1003's row spilled, and the first lookup of
 	// a position it may hold only queues its read. The reload waits for it, and judges each record by
