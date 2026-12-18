@@ -254,6 +254,58 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	require.Positive(t, byRow)
 }
 
+// WaitRead wakes once the reader has settled more blocks than the count it is given: at once when it
+// already has, so a read that lands before a wait starts is not missed, and not before otherwise.
+func TestOverflowWaitReadWakesPastASettledCount(t *testing.T) {
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+
+	c := newSpillChain(t, 100, 0)
+	c.over = NewOverflow(0, func(ctx context.Context, id uint32) ([]MapRow, error) {
+		if id == 2 {
+			<-never
+		}
+
+		return c.store.read(ctx, id)
+	}, time.Minute)
+	c.idx = NewIndexWithOverflow(100, c.over)
+	c.add(1, 0, 1, holed(t, 3, 1, 100))
+	c.add(2, 1, 2, holed(t, 4, 1, 100))
+	c.tip(2)
+
+	idle, err := c.over.WaitRead(t.Context(), 0)
+	require.NoError(t, err)
+	require.True(t, idle, "no reader runs")
+
+	v := c.idx.Snapshot().Main()
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 16)))
+	waitIdle(t, c.over)
+	require.Equal(t, uint64(1), c.over.Settled(), "one block read; the reader ending counts none")
+
+	// The reader is now held on block 2.
+	seen := c.over.Settled()
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(4, 16)))
+
+	settledCtx, cancelSettled := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelSettled()
+
+	idle, err = c.over.WaitRead(settledCtx, seen-1)
+	require.NoError(t, err, "a block already settled past the count wakes the wait at once")
+	require.False(t, idle)
+
+	ended, end := context.WithCancel(t.Context())
+	end()
+
+	_, err = c.over.WaitRead(ended, seen-1)
+	require.ErrorIs(t, err, context.Canceled, "an ended context wins over a block already settled")
+
+	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err = c.over.WaitRead(short, seen)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "no block settles past the count")
+}
+
 // TestOverflowLookupNeverWaits checks that a lookup answers at once while its block's read hangs, that
 // a block is queued once however many lookups ask, that a full queue turns requests away, and that one
 // read offers every spilled row of its block to the cache.
