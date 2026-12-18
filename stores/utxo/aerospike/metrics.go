@@ -144,7 +144,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "aerospike",
 			Name:      "conflicting_children_refused",
-			Help:      "Parents that refused a conflicting child in their conflictingChildren list for good (record too big, or the bin is not a list), so the child was marked without that edge",
+			Help:      "Parents that refused a conflicting child in their conflictingChildren list for good (record too big, or the bin is not a list); that refusal alone does not stop the child's mark or create",
 		},
 	)
 	prometheusConflictWALFallbackScans = promauto.NewCounter(
