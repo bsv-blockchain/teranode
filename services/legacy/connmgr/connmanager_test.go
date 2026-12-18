@@ -265,6 +265,9 @@ func TestTargetOutbound(t *testing.T) {
 func TestRetryPermanent(t *testing.T) {
 	connected := make(chan *ConnReq)
 	disconnected := make(chan *ConnReq)
+	// The state each OnDisconnection sees. Only a removed request's is fixed before the callback;
+	// a retried one can already be redialled by the time the callback reads it.
+	disconnectedState := make(chan ConnState, 2)
 
 	cmgr, err := New(ulogger.TestLogger{}, &Config{
 		RetryDuration:  time.Millisecond,
@@ -274,6 +277,7 @@ func TestRetryPermanent(t *testing.T) {
 			connected <- c
 		},
 		OnDisconnection: func(c *ConnReq) {
+			disconnectedState <- c.State()
 			disconnected <- c
 		},
 	})
@@ -317,6 +321,8 @@ func TestRetryPermanent(t *testing.T) {
 		t.Fatalf("retry: %v - want ID %v, got ID %v", cr.GetAddr(), wantID, gotID)
 	}
 
+	<-disconnectedState
+
 	// Intermediate ConnPending state is not observable deterministically:
 	// OnDisconnection is invoked from its own goroutine with no happens-before
 	// relation to the ConnPending update that precedes the retry dial. With
@@ -346,6 +352,10 @@ func TestRetryPermanent(t *testing.T) {
 
 	if gotID != wantID {
 		t.Fatalf("retry: %v - want ID %v, got ID %v", cr.GetAddr(), wantID, gotID)
+	}
+
+	if state := <-disconnectedState; state != ConnDisconnected {
+		t.Fatalf("retry: %v - OnDisconnection saw state %v, want %v", cr.GetAddr(), state, ConnDisconnected)
 	}
 
 	gotState = cr.State()
