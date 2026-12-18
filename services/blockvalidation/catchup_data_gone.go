@@ -278,6 +278,13 @@ func (u *Server) peerSkippedForGoneData(peerID string) bool {
 	return gone != nil && time.Now().Before(gone.recheckAt) && slices.Contains(gone.sourcePeers, peerID)
 }
 
+// primarySkippedForGoneData reports whether a catchup primary is skipped as a fallback source on
+// the terms the walks use for their own sources: a verdict in walk named the peer's own block as
+// naming the gone subtree, or a stop walk recorded skips the peer.
+func (u *Server) primarySkippedForGoneData(walk catchupWalk, peerID string) bool {
+	return slices.Contains(walk.goneSources, peerID) || (walk.goneStop && u.peerSkippedForGoneData(peerID))
+}
+
 // unionPeerIDs returns the peer IDs in either list, each once.
 func unionPeerIDs(previous, current []string) []string {
 	union := slices.Clone(previous)
