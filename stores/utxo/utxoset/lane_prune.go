@@ -727,10 +727,11 @@ type laneRetirement struct {
 // the rest. ok is false when the lane rule cannot run here (no lane_position on tx_ident, no
 // Reader, or an index not ready), and then it has read nothing and the caller carries as today.
 //
-// The judge's depth is the lane depth (settings.LaneDepth), so a settled row's block is at least the
-// UTXO store retention deep, and the coinbase maturity deep when that is larger. At lanes journalKeep
-// is at least the retention, and at least 100 unless utxostore_allowRetentionBelowReorgDepth is on, so
-// the depth is never longer than the undo copies a retirement stops carrying live.
+// The judge's depth is the lane depth (settings.LaneDepth), so a settled row's block is at least
+// the UTXO store retention deep, and the coinbase maturity deep when that is larger unless
+// utxostore_allowRetentionBelowReorgDepth is on. At lanes journalKeep is at least the retention,
+// and at least 100 unless utxostore_allowRetentionBelowReorgDepth is on, so the depth is never
+// longer than the undo copies a retirement stops carrying live.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
 		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)

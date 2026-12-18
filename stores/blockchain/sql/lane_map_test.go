@@ -1414,6 +1414,16 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint64(2), late)
 
+			// Block 70 is 33 below the top, but a floor is anchored on block 70 itself: its rows are late.
+			require.NoError(t, s.InsertLaneFloors(ctx, id(70), 2, []lane.Floor{{Lane: 7, Position: 700}}))
+			require.Equal(t, 2, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(70), holedRows(t, 7, 800)))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), late)
+
 			// At a lane depth of 50, block 62, 41 below the top, is not late either; block 53, exactly 50
 			// below, is, with no floor above it: a floor computed at that depth may have folded it.
 			s.laneDepth = 50
@@ -1422,7 +1432,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
-			require.Equal(t, uint64(3), late)
+			require.Equal(t, uint64(4), late)
 		})
 	}
 }

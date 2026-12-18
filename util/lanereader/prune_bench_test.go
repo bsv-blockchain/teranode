@@ -12,9 +12,10 @@ import (
 
 // The pruner's lane rule per parent, task P4's cost mark: the rule must add under one core at the
 // design rate of 1.5 million transactions a second. Each benchmark builds an index as P3's lookup
-// benchmarks do (17 lanes, settle depth 100) and times Judge, the whole per-parent cost: the lookups
-// of the parent and each spender, the depth test, and counting. ns/op is per parent; the cores the
-// rule adds are ns/op times parents a second, divided by 10^9.
+// benchmarks do (17 lanes), at its case's lane depth (100, or 10 for the scale cases), and times
+// Judge, the whole per-parent cost: the lookups of the parent and each spender, the depth test, and
+// counting. ns/op is per parent; the cores the rule adds are ns/op times parents a second, divided
+// by 10^9.
 
 const pruneBenchLanes = 17
 
