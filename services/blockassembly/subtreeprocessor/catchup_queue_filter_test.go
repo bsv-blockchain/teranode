@@ -157,6 +157,7 @@ func TestReorgBlocks_CatchUp_FiltersQueueAgainstEveryBlock(t *testing.T) {
 			// the backlog before the first block and the queue after the last both drain on every
 			// core, as a fork reorg's do: on one goroutine a large backlog held a catch-up for minutes
 			require.Equal(t, []bool{true, true}, modes)
+			require.False(t, f.stp.parallelReorgDrain, "a drain after the catch-up must not stay on the parallel path")
 
 			hashes := collectSubtreeHashes(f.stp)
 			require.NotContains(t, hashes, f.txA, "queued tx mined in an earlier catch-up block must not re-enter the subtrees")
