@@ -10,7 +10,8 @@
 // The Reader builds its index at start from the floors the blockchain database holds (build): per
 // lane the newest stored floor whose anchor is an ancestor of the tip, then it walks the chain down
 // from the tip to the lowest of those anchors, at least two days, holding the rows of the blocks
-// above the settle depth and folding every deeper block's rows straight into the floors, so the
+// above the fold depth (lane.FoldDepth: the coinbase maturity or the UTXO store retention, whichever
+// is deeper) and folding every deeper block's rows straight into the floors, so the
 // floors it holds rest on stored floors and rows alone. A lane with no valid floor, or a start with
 // no stored floor at all, sends the walk to genesis, folding every row of the chain. The older rows
 // of the chain ending above a stored floor send the walk down to their blocks. Then it follows the
@@ -22,7 +23,7 @@
 // between the header read and the row read, or after it was loaded, keeps its rows in use until the
 // next tip move, and is then off the main chain (counted off_chain where a height names it) until
 // the floors pass it; a rewind runs with the node stopped. A reorg moves the tip to the new chain;
-// one deeper than the settle depth, past rows already folded into the floors, builds the index
+// one deeper than the fold depth, past rows already folded into the floors, builds the index
 // again from the stored floors, and a new tip beyond the walk's reach builds it again from the
 // index's own floors when the new chain holds its anchor. The follower reads the best block one second after each step finishes, so
 // while it is idle it is about a second behind; during a load of many blocks or a rebuild, readers
@@ -100,7 +101,10 @@ type Source interface {
 type Reader struct {
 	logger      ulogger.Logger
 	source      Source
+	// settleDepth is the coinbase maturity: the deepest PruneJudge's rule asks for, and how long a
+	// side index lives. foldDepth is how deep the index folds a block (lane.FoldDepth), never less.
 	settleDepth uint32
+	foldDepth   uint32
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
 	// looks for a held block, and buildBatch and buildChunk a build's header batch and row chunk;
 	// the constants outside tests.
@@ -190,6 +194,8 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, settleDepth)
+	r.foldDepth = lane.FoldDepth(settleDepth, tSettings.GetUtxoStoreBlockHeightRetention())
+	r.idx.Store(lane.NewIndex(r.foldDepth))
 	r.over = r.newOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, readTimeout)
 	context.AfterFunc(ctx, r.over.Close)
 	current.Store(r)
@@ -223,6 +229,7 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 // index they built; Start at off removes it.
 func InstallIndex(logger ulogger.Logger, idx *lane.Index, settleDepth uint32) *Reader {
 	r := newReader(logger, nil, settleDepth)
+	r.foldDepth = max(settleDepth, idx.FoldDepth())
 	r.idx.Store(idx)
 	current.Store(r)
 
@@ -232,7 +239,7 @@ func InstallIndex(logger ulogger.Logger, idx *lane.Index, settleDepth uint32) *R
 func newReader(logger ulogger.Logger, source Source, settleDepth uint32) *Reader {
 	initMetrics()
 
-	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
+	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, foldDepth: settleDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
 	r.idx.Store(lane.NewIndex(settleDepth))
 
 	return r
@@ -374,7 +381,7 @@ type Placement struct {
 	BlockID uint32
 	Height  uint32
 	// Settled is set for a floor answer: a main-chain block at or below AnchorHeight, at least the
-	// settle depth deep, took the position.
+	// fold depth deep, took the position.
 	Settled      bool
 	AnchorHeight uint32
 	// Rowless is set, on the main chain with Mined false, while a main-chain block is held without
@@ -679,7 +686,7 @@ var errAnchorOffChain = errors.NewProcessingError("a lane floor's anchor is not 
 // whose anchor is an ancestor of tip and settled (newestFloors). The walk goes down from tip to the
 // lowest of those anchors, past each to prove it is on the chain, at least startBlocks blocks, and
 // down to the block of any older row of the chain that ends above a stored floor. The blocks above
-// the settle depth are held; every deeper block's rows fold straight into the floors, which take a
+// the fold depth are held; every deeper block's rows fold straight into the floors, which take a
 // row twice or in any order with the same result, so a block below a lane's anchor changes nothing
 // in that lane's floor. With no stored floor, a stored floor gone before it was read, or a row of a
 // lane with no floor, the walk goes to genesis and every floor then holds its lane from position 1.
@@ -695,11 +702,11 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 
 	tipHeight := tipMeta.Height
 	idx := r.newIndex()
-	hasAnchor := tipHeight >= r.settleDepth
+	hasAnchor := tipHeight >= r.foldDepth
 
 	var anchorHeight uint32
 	if hasAnchor {
-		anchorHeight = tipHeight - r.settleDepth
+		anchorHeight = tipHeight - r.foldDepth
 	}
 
 	// The walk reads every block above stop, -1 for genesis. prove holds, by height, each anchor the
@@ -1650,10 +1657,10 @@ func overflowStats() lane.OverflowStats {
 // newIndex is an empty index under the Reader's budget.
 func (r *Reader) newIndex() *lane.Index {
 	if r.over == nil {
-		return lane.NewIndex(r.settleDepth)
+		return lane.NewIndex(r.foldDepth)
 	}
 
-	return lane.NewIndexWithOverflow(r.settleDepth, r.over)
+	return lane.NewIndexWithOverflow(r.foldDepth, r.over)
 }
 
 // newOverflow is the Reader's overflow under budget, reading spilled rows with readSpilled (watch).

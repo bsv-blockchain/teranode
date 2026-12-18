@@ -754,9 +754,9 @@ func TestJournalDropReadsNothingBeforeTheIndexIsReady(t *testing.T) {
 }
 
 // retirePositions are the own positions of the identity-retirement tests, in lane 7: block 150 takes
-// the parent's and the settled child's, below the floor of an index whose tip is 300; block 250, 50
-// deep, takes the shallow child's; only fork block 5000 takes the fork child's; no block takes the
-// unmined child's.
+// the parent's and the settled child's, below the floor of an index whose tip is 450; block 300, 150
+// deep (past the coinbase maturity, short of the 288 retention), takes the shallow child's; only fork
+// block 5000 takes the fork child's; no block takes the unmined child's.
 var (
 	retireParentPos  = lane.Pack(7, 400)
 	retireSettledPos = lane.Pack(7, 401)
@@ -767,8 +767,8 @@ var (
 	retireCoinbasePos = lane.Pack(7, 405)
 )
 
-// installRetireLaneIndex installs a lane index of a main chain of heights 1 to 300, block ID = height,
-// settle depth 100, holding retirePositions, with fork block 5000 at height 260 off block 259.
+// installRetireLaneIndex installs a lane index of a main chain of heights 1 to 450, block ID = height,
+// folding at the 288 retention, holding retirePositions, with fork block 5000 at height 410 off 409.
 func installRetireLaneIndex(t *testing.T) {
 	t.Helper()
 
@@ -804,18 +804,18 @@ func installRetireLaneIndex(t *testing.T) {
 		return rows
 	}
 
-	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos}, 250: {retireShallowPos}}
+	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos}, 300: {retireShallowPos}}
 
-	idx := lane.NewIndex(100)
+	idx := lane.NewIndex(288)
 
-	for h := uint32(1); h <= 300; h++ {
+	for h := uint32(1); h <= 450; h++ {
 		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: hash(h), Parent: hash(h - 1)},
 			rowsOf(append([]uint64{lane.Pack(250, uint64(h))}, took[h]...)...)))
 	}
 
-	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 5_000, Height: 260, Hash: hash(5_000), Parent: hash(259)},
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 5_000, Height: 410, Hash: hash(5_000), Parent: hash(409)},
 		rowsOf(lane.Pack(250, 5_000), retireForkPos)))
-	require.NoError(t, idx.SetTip(hash(300)))
+	require.NoError(t, idx.SetTip(hash(450)))
 
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })

@@ -732,10 +732,10 @@ type laneRetirement struct {
 // the rest. ok is false when the lane rule cannot run here (no lane_position on tx_ident, no
 // Reader, or an index not ready), and then it has read nothing and the caller carries as today.
 //
-// The judge's depth is min(settle depth, journalKeep). The settle depth is the network's coinbase
-// maturity. At lanes journalKeep is at least the retention, so the depth is below the settle depth
-// only when global_blockHeightRetention is below it. Retiring a spender ends the carry of its undo
-// copies, which live journalKeep, so the depth is never longer than that.
+// The judge's depth is the retention (RetireJudge), as the stamp at off waits about a retention
+// before it deletes an identity row: a row is retired only once its block is that deep, so a reorg or
+// an operator's invalidateblock the store undoes still finds it. The lane index folds at least that
+// deep (lane.FoldDepth), so a floor answer proves the depth too.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
 		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
@@ -743,7 +743,7 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 		return 0, false, nil
 	}
 
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity, s.journalKeep())
+	j := lanereader.Current().RetireJudge(s.replayRetention())
 	if j == nil {
 		s.logger.Warnf("[utxoset] lane rule: no lane reader runs in this process, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
 

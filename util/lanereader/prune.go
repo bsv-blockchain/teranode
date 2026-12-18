@@ -291,7 +291,8 @@ type PruneJudge struct {
 	r     *Reader
 	store string
 	snap  *lane.IndexSnapshot
-	// depth is min(settle depth, retention); a row's block this deep or deeper is settled.
+	// depth is min(settle depth, retention), or the retention for RetireJudge; a row's block this deep
+	// or deeper is settled.
 	depth uint32
 	// noRows is whether the main chain holds a loaded block with no rows.
 	noRows bool
@@ -332,6 +333,18 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 	}
 
 	j.Time(start)
+
+	return j
+}
+
+// RetireJudge returns the judge of utxoset's identity rule (Retire), whose depth is retention itself
+// rather than PruneJudge's min(settle depth, retention): a row's block must be that deep, and a floor
+// answer counts only while the index's anchor is that deep. It returns nil on a nil Reader.
+func (r *Reader) RetireJudge(retention uint32) *PruneJudge {
+	j := r.PruneJudge(PruneStoreUtxosetIdentity, retention)
+	if j != nil {
+		j.depth = retention
+	}
 
 	return j
 }
@@ -510,8 +523,15 @@ func (j *PruneJudge) retire(pos uint64, coinbase bool, height uint32) (int, prun
 		}
 	case lane.ViaFloor:
 		// An index that has folded nothing has no anchor to bound its floors by.
-		if anchor := j.snap.AnchorHeight(); anchor == 0 || anchor > height {
+		anchor := j.snap.AnchorHeight()
+		if anchor == 0 || anchor > height {
 			return lanesKeep, reasonUnarchived
+		}
+
+		// A floor holds blocks at or below the anchor, so it proves only the anchor's depth. An index
+		// folding shallower than the retention cannot say the block is the retention deep.
+		if tip := j.snap.TipHeight(); tip < anchor || tip-anchor < j.depth {
+			return lanesKeep, unsettledBase(false) + kindShallow
 		}
 	}
 
@@ -549,8 +569,8 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		// A row spilled past the index's budget was not in memory (its read queued or failed).
 		return reasonNotLoaded, a
 	case lane.ViaFloor:
-		// The floor holds only positions of blocks at least the settle depth deep, which is at least
-		// the rule's depth.
+		// The floor holds only positions of blocks at least the fold depth deep, which is at least
+		// PruneJudge's depth; retire checks RetireJudge's against the anchor.
 		return reasonNone, a
 	case lane.ViaRow:
 		if tip := j.snap.TipHeight(); a.Height <= tip && tip-a.Height >= j.depth {

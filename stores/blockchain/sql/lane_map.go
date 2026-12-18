@@ -966,12 +966,14 @@ func (s *SQL) insertLaneFloorsTx(ctx context.Context, tx *sql.Tx, anchorBlockID 
 	return s.deleteOldLaneFloors(ctx, tx, anchorBlockID)
 }
 
-// laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: twice the
-// settle depth (200), or the retention height (global_blockHeightRetention) where that is longer.
-// A reader judges a block at most 100 below the tip, a fork's depth, against a floor up to 100
-// below that, the settle depth, so no reader reaches a floor 200 below the newest one.
+// laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: the fold
+// depth (lane.FoldDepth of the settle depth and the UTXO store retention) plus the settle depth. The
+// pruner writes the newest floor the settle depth below the tip, and a reader building its index needs
+// one at least the fold depth below its tip. At the 288 retention with the tip at 10,000, the newest
+// floor is at 9,900, floors down to 9,512 stay, and a reader needs one at or below 9,712: 200 blocks
+// of floors to choose from, as when the index folded at the settle depth and the keep was 200.
 func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
-	return max(2*lane.DefaultSettleDepth, tSettings.GlobalBlockHeightRetention)
+	return lane.FoldDepth(lane.DefaultSettleDepth, tSettings.GetUtxoStoreBlockHeightRetention()) + lane.DefaultSettleDepth
 }
 
 // deleteOldLaneFloors deletes the floors anchored more than laneFloorKeep blocks below anchorBlockID
