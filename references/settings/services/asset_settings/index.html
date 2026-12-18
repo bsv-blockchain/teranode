@@ -7446,7 +7446,7 @@
 <td>string</td>
 <td>""</td>
 <td>asset_legacyPeerPoolToken</td>
-<td>Shared secret the legacy service sends in X-Teranode-Internal-Token to use the peer pool; set the same value on legacy and Asset. Empty disables the peer pool. Redacted in settings output</td>
+<td>Shared secret the legacy service sends in X-Teranode-Internal-Token to use the peer pool; set the same value on legacy and Asset. A matching token also skips the per-IP heavy rate limit on GET /block_legacy/:hash?wire=1. Empty disables both. Redacted in settings output</td>
 </tr>
 <tr>
 <td>SubtreeDataStreamingChunkSize</td>
