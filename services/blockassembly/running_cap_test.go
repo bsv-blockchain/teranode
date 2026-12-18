@@ -68,6 +68,8 @@ type capPositionStore struct {
 	// pruneBeforeUnlock deletes its records at the first unlock, as the pruner may after a read
 	unlockMissing     bool
 	pruneBeforeUnlock []chainhash.Hash
+	// decorateDelay slows each BatchDecorate that succeeds and has it ignore its context, as Aerospike's does
+	decorateDelay time.Duration
 }
 
 // SetLocked fails an unlock naming a missing record, while unlockMissing is set, and unlocks nothing.
@@ -166,9 +168,16 @@ func (s *capPositionStore) BatchDecorate(ctx context.Context, unresolved []*utxo
 		return s.decorateFail
 	}
 
-	if err := s.Store.BatchDecorate(ctx, unresolved, fieldNames...); err != nil {
+	readCtx := ctx
+	if s.decorateDelay > 0 {
+		readCtx = context.WithoutCancel(ctx)
+	}
+
+	if err := s.Store.BatchDecorate(readCtx, unresolved, fieldNames...); err != nil {
 		return err
 	}
+
+	time.Sleep(s.decorateDelay)
 
 	// Aerospike returns only the bins asked for; the SQL store reads conflicting on every read
 	if !slices.Contains(fieldNames, fields.Conflicting) {
@@ -568,6 +577,16 @@ func TestRunningCapReloadUnlockPassesOverADeletedRecord(t *testing.T) {
 
 	utxoStore.decorateTarget, utxoStore.decorateFail = held, errors.NewStorageError("read failed")
 	require.Error(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}), "a failed read keeps the unlock's error")
+
+	// reads past the deadline stop between batches and keep the unlock's error
+	utxoStore.decorateFail = nil
+	keys, timeout := reloadHeldReadKeys, reloadCapLockTimeout
+	reloadHeldReadKeys, reloadCapLockTimeout, utxoStore.decorateDelay = 1, 50*time.Millisecond, 60*time.Millisecond
+
+	t.Cleanup(func() { reloadHeldReadKeys, reloadCapLockTimeout = keys, timeout })
+
+	require.Error(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}))
+	require.True(t, capRecordLocked(t, utxoStore, held), "nothing is unlocked")
 }
 
 // The drain's age rule: a record is dated by the highest block it is mined in, else unmined_since; it

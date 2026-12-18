@@ -1563,8 +1563,8 @@ var capReadmitReadKeys = 4096
 // outside order is in the pool, mined by a block the processor moved onto (from), or mined on the
 // longest chain in the store. One the store does not hold, or a parent it does not hold, may not. It
 // reads the store in batches of at most capReadmitReadKeys keys; tip is the block the pool sits on.
-// waiting marks one that may not yet only because the lane index cannot judge a parent until it
-// holds more rows (judgeParent): it is tried again at the next block.
+// waiting marks one that may not yet only because the lane index cannot judge its own position or a
+// parent's now (judge, judgeParent): it is tried again at the next block.
 func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]bool) (ok, waiting []bool, err error) {
 	inOrder := make(map[chainhash.Hash]struct{}, len(order))
 	for _, hash := range order {
