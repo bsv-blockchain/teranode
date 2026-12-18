@@ -1174,7 +1174,7 @@ var conversionWritesClose = map[audit.Count]bool{
 // same, so it never promises writes the writing run would not make.
 func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Chain, tally *audit.Tally, out io.Writer, recorded, left string) error {
 	if n := unfinishedBlocks(chain); n > 0 {
-		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; %s, and nothing was numbered", n, recorded)
+		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; %s, nothing was numbered, and %s", n, recorded, left)
 	}
 
 	if err := refuseGapsNoWriteCloses(tally, out, recorded, left); err != nil {
@@ -1350,7 +1350,7 @@ var laneConversionGapHints = map[audit.Count]string{
 // laneConversionWriteHints replace laneConversionGapHints on a store whose conversion writes
 // positions, which has no fill.
 var laneConversionWriteHints = map[audit.Count]string{
-	audit.ParentsMissing: "parent copies not yet written: a writing run writes each one whose parents' rows hold one position or none, and leaves a parent whose rows hold no position or positions in more than one block, or inputs that do not decode",
+	audit.ParentsMissing: "parent copies not yet written: a writing run writes each one whose parents each have rows holding one position, or no rows at all, and leaves one where a parent's rows hold no position or positions in more than one block, or whose inputs do not decode",
 }
 
 // sameBestBlock fails when the best block is no longer tip, which means teranode is running.
