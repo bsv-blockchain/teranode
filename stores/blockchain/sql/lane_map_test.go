@@ -1292,8 +1292,8 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 	return listed
 }
 
-// A row insert at least the lane depth below the highest block deletes its lanes' floors at or above the block
-// and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
+// A row insert at least the late-row depth below the highest block, or under a stored floor's anchor
+// on its chain, deletes its lanes' floors at or above the block and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
 // insert and delete) or an unreadable count leaves neither the rows, the delete nor the count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	// Not parallel: a case holds laneWriteMu, which every SQLite store in the package shares, for 500 ms.
@@ -1313,7 +1313,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
 			ctx := t.Context()
 
-			_, id := floorTestChain(t, s)
+			chain, id := floorTestChain(t, s)
 			s.lateRowDepth, s.laneFloorKeep = 100, 200
 
 			// Lane 7 has floors at heights 2, 3 and 50, lane 9 one at 50.
@@ -1327,7 +1327,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 				refuseLaneFloorDeletes(t, s)
 			}
 
-			// Block 3 is 100 below block 103, the lane depth, so its lane 7 rows are late.
+			// Block 3 is 100 below block 103, the late-row depth, so its lane 7 rows are late.
 			rows := holedRows(t, 7, 5, 9)
 
 			if tc.corruptCount {
@@ -1397,25 +1397,53 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1`, int64(id(60))))
 			require.NoError(t, s.InsertLaneFloors(ctx, id(60), 1, []lane.Floor{{Lane: 7, Position: 200}}))
 
-			// Block 4 is 99 below the top, one short of the late-row depth: not late, though the floor at
-			// 60 is anchored above it, since no floor writer anchors shallower than that depth.
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(4), holedRows(t, 7, 300)))
-			require.Equal(t, 2, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+			// A fork block at height 70 is not under the floor anchored on main block 70: it is not late.
+			fork := makeMTPTestBlock(t, 70, chain[69].Hash(), 1_700_000_070)
+			forkID, _, err := s.StoreBlock(ctx, fork, "")
+			require.NoError(t, err)
+			require.NoError(t, s.InsertLaneFloors(ctx, id(70), 1, []lane.Floor{{Lane: 7, Position: 210}}))
+			require.NoError(t, s.InsertLaneMapRows(ctx, uint32(forkID), holedRows(t, 7, 900))) //nolint:gosec // a test block ID
+			require.Equal(t, 3, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), late)
 
-			// At a late-row depth of 50, block 62, 41 below the top, is not late either; block 53, exactly
-			// 50 below, is, and the floor at 60 above it goes.
-			s.lateRowDepth = 50
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(62), holedRows(t, 7, 500)))
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(53), holedRows(t, 7, 600)))
+			// Block 4 is 99 below the top, one short of the late-row depth, but the floors at 60 and 70
+			// are anchored above it on its chain, as a floor stored at a lower retention or before a
+			// rewind is: its rows are late, those floors go and the count moves.
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(4), holedRows(t, 7, 300)))
 			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
 			require.Equal(t, uint64(2), late)
+
+			// Block 61 is 42 below the top with no floor at or above it: not late, nothing counts.
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(61), holedRows(t, 7, 400)))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), late)
+
+			// A floor anchored on block 72 itself makes block 72's rows late.
+			require.NoError(t, s.InsertLaneFloors(ctx, id(72), 2, []lane.Floor{{Lane: 7, Position: 700}}))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(72), holedRows(t, 7, 800)))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), late)
+
+			// At a late-row depth of 50, block 62, 41 below the top, is not late; block 53, exactly 50
+			// below, is, with no floor above it.
+			s.lateRowDepth = 50
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(62), holedRows(t, 7, 500)))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(53), holedRows(t, 7, 600)))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(4), late)
 		})
 	}
 }

@@ -36,10 +36,10 @@ import (
 // at its own tip and walks the blocks it skipped.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
-// insert at least the lane depth deep bumps the count and deletes the floors above its block, and
-// the store refuses floors computed before that bump. The next cycle computes again, and because
-// the count moved it asks about every lane with no floor, so a lane the delete left with none is
-// rebuilt.
+// insert at least the late-row depth (settings.LaneLateRowDepth) deep, or under a stored floor's
+// anchor on its chain, bumps the count and deletes the floors above its block, and the store
+// refuses floors computed before that bump. The next cycle computes again, and because the count
+// moved it asks about every lane with no floor, so a lane the delete left with none is rebuilt.
 //
 // No run holds back the pruning phases, however long its walk: a first run walks to genesis, and so
 // does a run that finds a lane with rows and no stored floor, until that lane is stored. A failed run is logged and counted, and

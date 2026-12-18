@@ -139,8 +139,8 @@ type ClientI interface {
 	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
 
 	// LaneLateRows returns how many lane map row inserts so far were late: for a block at least the
-	// late-row depth (settings.LaneLateRowDepth) below the highest stored block. A floor writer reads
-	// it before it computes floors.
+	// late-row depth (settings.LaneLateRowDepth) below the highest stored block, or under a stored
+	// floor's anchor on its chain. A floor writer reads it before it computes floors.
 	LaneLateRows(ctx context.Context) (uint64, error)
 
 	// LaneFloorAnchors returns the lane and anchor of every lane floor whose anchor block is stored
