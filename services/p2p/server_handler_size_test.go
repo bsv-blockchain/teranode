@@ -3,6 +3,8 @@ package p2p
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"net/url"
 	"testing"
 	"time"
 
@@ -159,5 +161,67 @@ func TestTopicKindCaps_WithinGossipCeiling(t *testing.T) {
 	for kind, capBytes := range topicKindCaps {
 		require.LessOrEqual(t, capBytes, maxGossipMessageSize, "topic %s cap exceeds the gossip ceiling", kind)
 		require.Positive(t, capBytes, "topic %s cap must be positive", kind)
+	}
+}
+
+// TestGossipTopicValidators_CapEveryTopicBeforeRelay pins that every gossip
+// topic gets a pre-relay validator carrying the same cap the handlers apply,
+// keyed by the full wire topic name. A topic left out would go back to being
+// relayed up to libp2p's 1MiB default before any Teranode check runs.
+func TestGossipTopicValidators_CapEveryTopicBeforeRelay(t *testing.T) {
+	names := map[topicKind]string{
+		topicKindBlock:      "test-block",
+		topicKindSubtree:    "test-subtree",
+		topicKindRejectedTx: "test-rejected_tx",
+		topicKindNodeStatus: "test-node_status",
+	}
+
+	validators := gossipTopicValidators(names)
+
+	require.Len(t, validators, len(topicKindCaps))
+
+	for kind, name := range names {
+		require.Contains(t, validators, name)
+		require.Equal(t, topicKindCaps[kind], validators[name].MaxPayloadSize, "topic %s", kind)
+	}
+}
+
+// TestNewServerInstallsGossipTopicValidators drives the real constructor and
+// publishes on each topic it built: a payload at the cap is accepted and one
+// byte over is refused by the node's own pre-relay validator.
+func TestNewServerInstallsGossipTopicValidators(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	tSettings := settings.NewSettings()
+	tSettings.P2P.Port = port
+	tSettings.P2P.ListenAddresses = []string{"0.0.0.0"}
+	tSettings.P2P.PeerCacheDir = t.TempDir()
+	tSettings.P2P.DHTMode = "off"
+	tSettings.P2P.BootstrapPeers = nil
+	tSettings.P2P.StaticPeers = nil
+	tSettings.BlockChain.StoreURL, err = url.Parse("sqlitememory://")
+	require.NoError(t, err)
+
+	ResetBanListSingleton()
+	t.Cleanup(ResetBanListSingleton)
+
+	s, err := NewServer(t.Context(), ulogger.TestLogger{}, tSettings, nil, nil, nil, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.P2PClient.Close() })
+
+	topics := map[topicKind]string{
+		topicKindBlock:      s.blockTopicName,
+		topicKindSubtree:    s.subtreeTopicName,
+		topicKindRejectedTx: s.rejectedTxTopicName,
+		topicKindNodeStatus: s.nodeStatusTopicName,
+	}
+
+	for kind, name := range topics {
+		capBytes := topicKindCaps[kind]
+		require.NoError(t, s.P2PClient.Publish(t.Context(), name, make([]byte, capBytes)), "topic %s at cap", kind)
+		require.Error(t, s.P2PClient.Publish(t.Context(), name, make([]byte, capBytes+1)), "topic %s over cap", kind)
 	}
 }
