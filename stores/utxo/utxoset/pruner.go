@@ -198,20 +198,21 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	}
 
 	// Undo partitions first, then tx_mined partitions, for the reason above. The undo drop is
-	// gated on journalRetention: below it nothing has aged out. That gate does NOT extend to
+	// gated on the journal retention kept (journalKeep, raised at lanes to the retention when the
+	// setting is lower): below it nothing has aged out. That gate does NOT extend to
 	// the UTXO-index rebuild -- a UTXO index can already be bloated on a chain three blocks
 	// deep, and every dev/test net and every from-scratch sync spends most of its life below
 	// the journal retention.
-	if !p.store.retainIndefinitely && height > p.store.journalRetention {
+	if keep := p.store.journalKeep(); !p.store.retainIndefinitely && height > keep {
 		started = time.Now()
-		leaves, err := p.store.dropSpendJournalPartitionsBelow(ctx, height-p.store.journalRetention)
+		leaves, err := p.store.dropSpendJournalPartitionsBelow(ctx, height-keep)
 		timed("undo", started)
 
 		if err != nil {
 			fail("undo", err)
 		} else if leaves > 0 {
 			p.store.logger.Infof("[utxoset] pruner dropped %d spend-journal and conflict partitions below height %d",
-				leaves, height-p.store.journalRetention)
+				leaves, height-keep)
 		}
 	}
 
@@ -380,7 +381,7 @@ func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (fr
 			return from, 0
 		}
 
-		return from, overdueBlocks(heightLess(height, s.journalRetention), from+s.widths.SpendJournal)
+		return from, overdueBlocks(heightLess(height, s.journalKeep()), from+s.widths.SpendJournal)
 	}
 }
 

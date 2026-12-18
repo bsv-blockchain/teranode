@@ -67,8 +67,8 @@ var todayNames = [3]string{PruneDelete, PruneKeep, PruneKeepUndo}
 // too.
 const PruneCannotJudge = "cannot_judge"
 
-// Reasons, the reason label. ReasonSettled goes with lanes=delete; the next seven with lanes=keep,
-// naming the first position found unsettled; the last six with lanes=cannot_judge.
+// Reasons, the reason label. ReasonSettled goes with lanes=delete; the next eight with lanes=keep,
+// the first seven naming the first position found unsettled; the last six with lanes=cannot_judge.
 const (
 	ReasonSettled = "settled"
 
@@ -79,20 +79,21 @@ const (
 	ReasonSpenderOffChain = "spender_off_chain"
 	ReasonSpenderShallow  = "spender_shallow"
 	ReasonConflicting     = "conflicting"
-	ReasonNoPosition      = "no_position"
-	ReasonNotReady        = "not_ready"
-	ReasonNotLoaded       = "not_loaded"
-	ReasonNoRows          = "no_rows"
-	ReasonSpenderUnread   = "spender_unread"
+	// ReasonUnarchived, with lanes=keep, is a transaction whose own position is settled but whose
+	// block is above the height the pruner prunes at, which with the default pruner trigger means
+	// the block persister may not have archived it yet (PruneJudge.Retire).
+	ReasonUnarchived = "unarchived"
+
+	ReasonNoPosition    = "no_position"
+	ReasonNotReady      = "not_ready"
+	ReasonNotLoaded     = "not_loaded"
+	ReasonNoRows        = "no_rows"
+	ReasonSpenderUnread = "spender_unread"
 	// ReasonCoinbase is a coinbase parent with a valid position outside the coinbase lane that no
 	// loaded row or the floor takes: one stored before coinbases took the coinbase lane, or one the
 	// seeder imported. The mined step does not list such a position, so the rule cannot say it is
 	// unmined. It keeps, as any cannot_judge does.
 	ReasonCoinbase = "coinbase"
-	// ReasonUnarchived, with lanes=keep, is a transaction whose own position is settled but whose
-	// block is above the height the pruner prunes at, which with the default pruner trigger means
-	// the block persister may not have archived it yet (PruneJudge.Retire).
-	ReasonUnarchived = "unarchived"
 )
 
 // Disagreement directions, for the log.

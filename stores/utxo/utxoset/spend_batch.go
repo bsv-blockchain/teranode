@@ -845,8 +845,10 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 // recreateProbeSQL returns the place in its arrays of each transaction the store holds nothing of:
 // no identity row, no containment row at or above the claim floor ($6, inlined), and no output.
 // Each probe share-locks what it finds, so the pruner cannot retire that identity row and a
-// spender cannot take that output before the create's claim reads them. The rows come in txid
-// order, which is the order the caller sorts them in, so two creates lock in the same order.
+// spender cannot take that output before the create's claim reads them. The caller sorts the rows
+// by leaf and then txid; the identity-row writers lock leaf by leaf too. A cycle through rows of other
+// tables (this call's spends hold output rows) is still possible; postgres breaks it, and the
+// single path runs again (withDeadlockRetry) while a failed batch falls back to single calls.
 const recreateProbeSQL = `
 SELECT t.k
   FROM unnest($1::int[], $2::smallint[], $3::bytea[], $4::uuid[], $5::uuid[]) AS t(k, leaf, txid, lo, hi)
@@ -874,8 +876,9 @@ SELECT t.k
 // historical (retireBatch), so a replay after a retirement is refused.
 //
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
-// Only an item with a historical replayed input and no failed input is probed, so a first spend,
-// which is the usual case, costs nothing here. It runs inside the caller's database transaction, after the spend
+// Only an item with a historical replayed input is probed, so a first spend, which is the usual
+// case, costs nothing here. An item with another failed input is probed too: the refusal stops the
+// caller saving it as conflicting, as on the Aerospike and Sql stores. It runs inside the caller's database transaction, after the spend
 // and before the create's claim, with the item's advisory lock already held.
 func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPlan, ids []*chainhash.Hash) error {
 	if len(p.replayed) == 0 {
@@ -913,10 +916,6 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 			continue
 		}
 
-		if failures, _ := countSpendFailures(p.perItem[i]); failures > 0 {
-			continue
-		}
-
 		items = append(items, i)
 	}
 
@@ -924,7 +923,7 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		return nil
 	}
 
-	sort.Slice(items, func(a, b int) bool { return bytes.Compare(ids[items[a]][:], ids[items[b]][:]) < 0 })
+	probeOrder(items, ids)
 
 	ks := make([]int32, 0, len(items))
 	leaves := make([]int16, 0, len(items))
@@ -981,10 +980,24 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 	return nil
 }
 
-// replayRetention is the retention the replay refusal's age rule and the pruner's wait before it
-// retires a spender both read: the store's own, global_blockHeightRetention without the adjustment
-// this store does not apply (deriveHorizons), so one value drives the horizons, the refusal and the
-// wait. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
+// probeOrder sorts items, places in ids, by leaf and then txid: leaf first, as the identity-row
+// writers lock (leafGroups, deleteLeafGroups), so a replay probe and a writer on two transactions in
+// different leaves cannot wait on each other in a cycle.
+func probeOrder(items []int, ids []*chainhash.Hash) {
+	sort.Slice(items, func(a, b int) bool {
+		ia, ib := ids[items[a]][:], ids[items[b]][:]
+		if la, lb := LeafFor(ia), LeafFor(ib); la != lb {
+			return la < lb
+		}
+
+		return bytes.Compare(ia, ib) < 0
+	})
+}
+
+// replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
+// retires a spender and the journal's floor at lanes (journalKeep) all read: the store's own,
+// global_blockHeightRetention without the adjustment this store does not apply (deriveHorizons), so
+// one value drives the horizons, the refusal, the wait and the floor. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
 func (s *Store) replayRetention() uint32 {
 	return s.bodyRetention
 }

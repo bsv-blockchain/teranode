@@ -367,9 +367,9 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "laneAuditOwnPositionsSQL", sql: inline(laneAuditOwnPositionsSQL, lit{2, pinLeaf}), leaf: true},
 		{name: "laneAuditTxBlocksSQL", sql: laneAuditTxBlocksSQL},
 		{name: "laneCarrySQL", sql: laneCarrySQL},
-		{name: "laneIdentsSQL", sql: inline(laneIdentsSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "laneIdentsSQL", sql: first(laneIdentsCall(int16(pinLeaf), nil, 0)), leaf: true},
 		{name: "laneInpointsSQL", sql: inline(laneInpointsSQL, lit{1, pinLeaf}), leaf: true},
-		{name: "laneRetireSQL", sql: inline(laneRetireSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "laneRetireSQL", sql: first(laneRetireCall(int16(pinLeaf), nil, nil)), leaf: true},
 		{name: "laneJournalKeptSQL", sql: fmt.Sprintf(laneJournalKeptSQL, ", lane_position", parts.journal)},
 		{name: "laneJournalRowsSQL", sql: laneJournalRowsSQL},
 		{name: "laneJournalScanSQL", sql: fmt.Sprintf(laneJournalScanSQL, ", lane_position", parts.journal), scanByDesign: true},
@@ -1023,3 +1023,6 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 		}
 	}
 }
+
+// first is the statement text of a (statement, arguments) pair, for planning what a caller runs.
+func first(sql string, _ []any) string { return sql }

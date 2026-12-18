@@ -16,12 +16,14 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -1060,10 +1062,115 @@ func TestLanesRetiredFullySpentTransactionIsNotCreatedAgain(t *testing.T) {
 	}
 }
 
-// A settled spender whose spends the copy-forward carried within half the retention stays until they
-// are historical, so a replay just after it would have retired is refused rather than created.
+// A settled spender stays until its carried spends are a retention old; a replay from 143 blocks below
+// its retirement then gets 78 while the undo copy is kept, else not found, and is never created. At lanes
+// the journal is kept a retention, or the carry would restamp the spends and nothing would retire.
 func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
+	for _, tc := range []struct {
+		chunk   int
+		journal uint32
+		// copyKept: the undo copy outlives the pass that retires the spender, so a replay meets 78;
+		// otherwise that pass's journal drop takes it and a replay finds its parent retired too.
+		copyKept bool
+	}{{youngSpendChunk, 0, false}, {1, 0, false}, {youngSpendChunk, 50, false}, {youngSpendChunk, 150, false}, {youngSpendChunk, 600, true}} {
+		t.Run(fmt.Sprintf("probe chunk %d, journal retention %d", tc.chunk, tc.journal), func(t *testing.T) {
+			prev := youngSpendChunk
+			youngSpendChunk = tc.chunk
+
+			t.Cleanup(func() { youngSpendChunk = prev })
+
+			retirementWaitsForCarriedSpendsToAge(t, tc.journal, tc.copyKept)
+		})
+	}
+}
+
+// A read of input lists takes the transactions whose lists before them come to less than the budget,
+// and always one, so a list larger than the budget is read alone.
+func TestInputsPage(t *testing.T) {
+	prev := laneInputsBudget
+	t.Cleanup(func() { laneInputsBudget = prev })
+
+	for _, tc := range []struct {
+		sizes  []int64
+		budget int64
+		want   int
+	}{
+		{[]int64{5, 5, 5}, 1, 1},
+		{[]int64{5, 5, 5}, 10, 2},
+		{[]int64{5, 5, 5}, 11, 3},
+		{[]int64{20, 1}, 10, 1},
+		{[]int64{0, 0, 0}, 1, 3},
+	} {
+		laneInputsBudget = tc.budget
+		require.Equal(t, tc.want, inputsPage(tc.sizes), "sizes %v, budget %d", tc.sizes, tc.budget)
+	}
+}
+
+// The young-spend probe runs on a one-connection pool with a chunk of one input, reading the inputs
+// whole and one transaction per read: each read must release the connection before its probes, or the
+// pruner pass waits on itself.
+func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
+	for _, budget := range []int64{laneInputsBudget, 1} {
+		t.Run(fmt.Sprintf("input budget %d", budget), func(t *testing.T) {
+			s, ctx, f := newLanesRetireStore(t)
+
+			prevChunk, prevBudget := youngSpendChunk, laneInputsBudget
+			youngSpendChunk, laneInputsBudget = 1, budget
+
+			t.Cleanup(func() { youngSpendChunk, laneInputsBudget = prevChunk, prevBudget })
+
+			cfg := s.pool.Config().Copy()
+			cfg.MaxConns = 1
+
+			one, err := pgxpool.NewWithConfig(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(one.Close)
+
+			base := s.pool
+			s.pool = one
+
+			t.Cleanup(func() { s.pool = base })
+
+			var byLeaf [8]laneLeafKeys
+
+			// Three spenders, two of them in one leaf, so a one-transaction read leaves a rest there.
+			shared := false
+
+			for _, tx := range []*bt.Tx{f.settled, f.shallow, f.forkOnly} {
+				id := hashBytes(tx)
+				k := &byLeaf[LeafFor(id)&7]
+				k.txids = append(k.txids, id)
+				k.inputs = append(k.inputs, 1) // each list's size, as the page read gives it
+				shared = shared || len(k.txids) > 1
+			}
+
+			require.True(t, shared, "two of the spenders share a leaf")
+
+			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			held, err := s.youngSpenders(bounded, byLeaf[:], 1_000)
+			require.NoError(t, err, "the probe gets the pool's one connection")
+			require.Len(t, held, 3, "every spend at 1,010 is younger than the cut at 1,000")
+		})
+	}
+}
+
+// retirementWaitsForCarriedSpendsToAge is the body of TestLanesRetirementWaitsForCarriedSpendsToAge.
+func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32, copyKept bool) {
 	s, ctx, f := newLanesRetireStore(t)
+	if journal > 0 {
+		s.journalRetention = journal // as New resolves utxostore_spendJournalRetentionBlocks
+	}
+
+	shadow := *s.settings
+	shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	atLanes := s.settings
+	s.settings = &shadow
+	require.Equal(t, s.journalRetention, s.journalKeep(), "below lanes the journal keeps what is configured")
+	s.settings = atLanes
+	require.Equal(t, max(s.journalRetention, s.replayRetention()), s.journalKeep(), "at lanes it keeps at least the retention")
+	require.Equal(t, s.journalKeep()+s.widths.SpendJournal, s.undoMaxLife(), "containment drops wait for the journal kept")
 
 	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
 
@@ -1075,24 +1182,126 @@ func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&carriedAt))
 	require.EqualValues(t, 1_700, carriedAt, "the copy-forward restamped the settled transaction's spend")
 
-	age := utxo.HistoricalSpendAge(s.replayRetention())
+	retention := s.replayRetention()
+	age := utxo.HistoricalSpendAge(retention)
 
-	retireAt := func(h uint32) {
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	retiredAt := uint32(0)
+
+	for h := uint32(1_701); retiredAt == 0 && h <= 1_700+retention+s.widths.TxBody; h++ {
 		require.NoError(t, s.SetBlockHeight(h))
-		_, err := s.carryBodiesAhead(ctx, h, true)
+		_, err = svc.Prune(ctx, h, "test")
 		require.NoError(t, err)
+
+		if rowCount(t, s, ctx, "tx_ident", f.settled) == 0 {
+			retiredAt = h
+		}
 	}
 
-	retireAt(1_700 + age - 1)
-	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "settled, but its carried spend is not yet historical")
+	require.NotZero(t, retiredAt, "retired within one body partition of its spend reaching the full retention")
+	require.GreaterOrEqual(t, retiredAt, 1_700+retention, "kept until its carried spend is a full retention old")
+	var kept *int32
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", f.settled.TxIDChainHash()[:]).Scan(&kept))
+	require.Equal(t, copyKept, kept != nil, "whether the undo copy outlived the retiring pass")
 
-	retireAt(1_700 + age)
-	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "retired once its spend is historical")
+	if kept != nil {
+		require.EqualValues(t, 1_700, *kept, "never restamped past the height it was carried to")
+	}
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "51 blocks deep is shallow: at lanes the depth is the settle depth")
 
-	_, _, err = s.SpendAndCreate(ctx, f.settled, 1_700+age, utxo.WithLanePosition(retireSettledPos))
-	require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "the first replay it could meet is refused")
-	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
-	require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
+	for _, h := range []uint32{retiredAt - (age - 1), retiredAt - 1, retiredAt} {
+		_, _, err = s.SpendAndCreate(ctx, f.settled, h, utxo.WithLanePosition(retireSettledPos))
+		if copyKept {
+			require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "a replay at %d, %d below the retirement, is refused", h, retiredAt-h)
+		} else {
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "a replay at %d, %d below the retirement, finds its parent retired too", h, retiredAt-h)
+		}
+
+		require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
+		require.Zero(t, rowCount(t, s, ctx, "utxo", f.settled))
+	}
+}
+
+// At lanes, unspending a waiting spender of a retired transaction's output restores that output with
+// no identity row behind it, rather than rolling the call back, so the output can be spent again.
+func TestLanesUnspendAfterARetirement(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	child := childOf(t, f.settled, 0)
+	_, err := s.Create(ctx, child, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+	require.NoError(t, err)
+
+	spends, err := spendOnly(ctx, s, child, 1_010)
+	require.NoError(t, err)
+	require.NoError(t, spends[0].Err)
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction is retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", child), "its waiting spender stays")
+
+	require.NoError(t, s.Unspend(ctx, spends))
+
+	other := spendOutput(t, f.settled, 0, 2)
+	spends, err = spendOnly(ctx, s, other, 1_729)
+	require.NoError(t, err, "the restored output is spendable")
+	require.NoError(t, spends[0].Err)
+}
+
+// A retired transaction whose parent keeps live outputs, replayed once its undo copy is gone, finds its
+// input spent by an unknown spender, and a conflicting create-only call writes it again; the PR states
+// this as a limit. This pins that behaviour, so a change to it is a deliberate one.
+func TestLanesRetiredTransactionReplayWithALiveParent(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	parent := mkTx(t, 6, 5_000)
+	_, err := s.Create(ctx, parent, 1_000, utxo.WithLanePosition(retireParentPos))
+	require.NoError(t, err)
+
+	settled := spendWith(t, s, ctx, parent, 0, 1_010, utxo.WithLanePosition(retireSettledPos))
+	moveToLanes(s)
+	spendWith(t, s, ctx, settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+
+	require.NoError(t, s.SetBlockHeight(1_700))
+	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+	require.NoError(t, err)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	retiredAt := uint32(0)
+
+	for h := uint32(1_701); retiredAt == 0 && h <= 1_700+s.replayRetention()+s.widths.TxBody; h++ {
+		require.NoError(t, s.SetBlockHeight(h))
+		_, err = svc.Prune(ctx, h, "test")
+		require.NoError(t, err)
+
+		if rowCount(t, s, ctx, "tx_ident", settled) == 0 {
+			retiredAt = h
+		}
+	}
+
+	require.NotZero(t, retiredAt, "the settled transaction retires")
+	var copies int
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT count(*) FROM spend_journal WHERE spending_txid = $1", hashBytes(settled)).Scan(&copies))
+	require.Zero(t, copies, "the retiring pass dropped its undo copy")
+	require.Equal(t, 5, rowCount(t, s, ctx, "utxo", parent), "the parent keeps its five unspent outputs")
+
+	_, _, err = s.SpendAndCreate(ctx, settled, retiredAt-1, utxo.WithLanePosition(retireSettledPos))
+	require.ErrorIs(t, err, errors.ErrSpent, "the parent is known, so its spent output reads as spent by someone unknown")
+	require.NotErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", settled), "the refused replay writes nothing")
+
+	// The validator's fallback for a block's transaction whose every failed spend is a double spend.
+	_, _, err = s.SpendAndCreate(ctx, settled, retiredAt-1, utxo.WithCreateOnly(), utxo.WithConflicting(true), utxo.WithIgnoreLocked(true))
+	require.NoError(t, err)
+
+	var md meta.Data
+	require.NoError(t, s.GetMeta(ctx, settled.TxIDChainHash(), &md))
+	require.True(t, md.Conflicting, "the copy written again is conflicting")
 }
 
 // A below-checkpoint list that holds a retired transaction's parent creates the transaction before any
@@ -1206,6 +1415,27 @@ func TestLanesRetirementReadsEveryLeafInPages(t *testing.T) {
 	}
 }
 
+// A young-spend probe that fails keeps every settled row of the batch rather than retiring them
+// unchecked: a spend the probe could not read may be young enough for a replay to need the row.
+func TestLanesRetirementKeepsTheRowsWhenTheSpendProbeFails(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	young := youngSpendQuery
+	t.Cleanup(func() { youngSpendQuery = young })
+
+	youngSpendQuery = "SELECT x FROM no_such_table WHERE $1::bytea[] IS NULL AND $2::bytea[] IS NULL AND $3::bytea[] IS NULL AND $4::int IS NULL"
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled row stays")
+
+	youngSpendQuery = young
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_776)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "a probe that reads retires it")
+}
+
 // TestLanesRetirementDeleteFailureCarriesTheRows: a retirement delete that fails keeps its rows and
 // carries their bodies, so the pass goes on and the next one judges them again.
 func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
@@ -1215,7 +1445,7 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	idents := laneIdentsQuery
 	t.Cleanup(func() { laneIdentsQuery = idents })
 
-	laneIdentsQuery = "SELECT broken"
+	laneIdentsQuery = "SELECT broken WHERE $1::smallint IS NULL"
 	_, readOK, readErr := s.retireAndCarry(ctx, 1_728, 1_728)
 	require.Error(t, readErr)
 	require.True(t, readOK)
@@ -1226,7 +1456,7 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	retire := laneRetireQuery
 	t.Cleanup(func() { laneRetireQuery = retire })
 
-	laneRetireQuery = "SELECT broken"
+	laneRetireQuery = "SELECT broken WHERE $1::smallint IS NULL"
 
 	retired := retiredTotal(t)
 

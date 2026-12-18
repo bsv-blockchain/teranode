@@ -568,8 +568,7 @@ func unwindFixture(t *testing.T, s *Store, ctx context.Context) (p, c *bt.Tx) {
 // or a refusal never leaves the inputs free while the record survives, or the record gone while
 // the inputs stay taken. After an unwind the same transaction is accepted again.
 func TestDeleteCompleteAndUnspend(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
+	// Sequential: it swaps the package-level unwindCommit hook, which a parallel store would see.
 	s, ctx := newTestStore(t)
 
 	commit0 := unwindCommit
@@ -590,6 +589,7 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 		{name: "spend-only", offer: offerSpendOnly, undone: true},
 		{name: "spend-only with a record it did not create", offer: offerCreated, outcome: utxo.UnwindUnownedRecord},
 		{name: "a restore that cannot account rolls back", created: true, offer: offerCreated, extra: true, outcome: utxo.UnwindDeleteFailed},
+		{name: "a spend-only restore that cannot account failed the unspend", offer: offerSpendOnly, extra: true, outcome: utxo.UnwindUnspendFailed},
 		{name: "a failed commit of a delete is unverified", created: true, offer: offerCreated, fault: "commit", outcome: utxo.UnwindDeleteUnverified},
 		{name: "a failed commit of a spend-only unwind is unverified", offer: offerSpendOnly, fault: "commit", outcome: utxo.UnwindAbsenceUnverified},
 		{name: "a spend-only unwind that never read the store is unverified", offer: offerSpendOnly, fault: "cancel", outcome: utxo.UnwindAbsenceUnverified},

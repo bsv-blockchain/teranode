@@ -9,6 +9,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -324,6 +325,30 @@ func TestSpendAndCreateBatchHoldsARepeatedTransactionOnce(t *testing.T) {
 	h := c.TxIDChainHash()
 	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, h[:]).Scan(&bodies))
 	require.Equal(t, 1, bodies, "one body row, not two")
+}
+
+// Two copies of one transaction in one flush, at heights the age rule calls historical, where the
+// lower copy fails a locked input: the higher copy finds its other input taken by the lower copy's
+// rolled-back spend, which is no pruned transaction's, so it is decided again after the flush.
+func TestSpendAndCreateBatchCopyBesideAFailedCopyIsNotRefusedAsAReplay(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	ps := parents(t, s, ctx, 2, 100)
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*ps[1].TxIDChainHash()}, true))
+
+	c := spendOutput(t, ps[0], 0, 2)
+	require.NoError(t, c.FromUTXOs(&bt.UTXO{TxIDHash: ps[1].TxIDChainHash(), Vout: 0,
+		LockingScript: ps[1].Outputs[0].LockingScript, Satoshis: ps[1].Outputs[0].Satoshis}))
+
+	res := flush(t, s, batchItem(c, 800), batchItem(c, 1_000, utxo.WithIgnoreLocked(true)))
+
+	require.NotErrorIs(t, res[0].err, errors.ErrUtxoSpendingTxPruned)
+	require.NoError(t, res[1].err, "the copy that may spend the locked output is stored")
+	require.Equal(t, 1, identityCount(t, s, ctx, c))
+	require.Zero(t, utxoCount(t, s, ctx, ps[0]), "both inputs spent")
+	require.Zero(t, utxoCount(t, s, ctx, ps[1]))
 }
 
 // TestSpendAndCreateBatchReplaysAnAppliedBatch is crash recovery through the batched path: a

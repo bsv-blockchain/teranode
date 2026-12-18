@@ -351,7 +351,7 @@ The Aerospike and Sql stores refuse a spend as a replay of a pruned transaction 
 
 One case is not a replay. An earlier attempt spent the parent output, then failed before it created the spender's record, and nothing undid the spend. If the same transaction is then mined at least that threshold later, the store refuses it. Legacy sync keeps the block parked as a local UTXO fault, above or below the checkpoint. It logs an Error line saying the UTXO set needs an operator, and once the block has been parked for two minutes, the park sweep retries it about every 30 seconds, or later when a sweep runs out of parent lookups. Every retry gets the same answer until the output is freed.
 
-The age rule logs one Warn line per refused input, in the two formats below. On Aerospike, a refusal from an older pruner's `deletedChildren` marker is also error 78 but does not log this line; legacy sync's Error line for the parked block is what shows it. Sql:
+On Aerospike and Sql the age rule logs one Warn line per refused input, in the two formats below. On Aerospike, a refusal from an older pruner's `deletedChildren` marker is also error 78 but does not log this line; legacy sync's Error line for the parked block is what shows it. Sql:
 
 ```text
 [Spend] refusing <parent>:<vout> as a replay of pruned transaction <spender>: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
@@ -363,13 +363,13 @@ Aerospike:
 [SPEND][<spender>] refusing vout <vout> of <parent> as a replay of a pruned transaction: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
 ```
 
-The utxoset store applies the same age rule, against the newest height its spend journal recorded the spend at, and refuses only when the store holds no identity row, containment row or output of the spender. It logs one Warn line per refused input:
+The utxoset store applies the same age rule with three differences. Its retention is `global_blockHeightRetention` alone: it does not apply `utxostore_blockHeightRetentionAdjustment`, and it refuses to start below a retention of 2, so the rule is never off. It measures from the newest height its spend journal recorded the spend at. It refuses only a call that creates the spender, and only when the store holds no identity row, no output and no containment row at or above its claim floor for the spender; a spend-only call that replays a spend passes. It logs one Warn line per refused input:
 
 ```text
 [utxoset][Spend] refusing <parent>:<vout> as a replay of pruned transaction <spender>: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
 ```
 
-On utxoset the recorded height can be later than the original spend: the pruner's journal copy-forward moves the spends of a waiting or recently mined spender into a newer partition and records them at the height it moved them. At the lanes stage the pruner retires a settled spender only once every spend of it is at least half the retention old, so a replay after a retirement meets the rule.
+On utxoset the recorded height can be later than the original spend: the pruner's journal copy-forward moves the spends of a waiting or recently mined spender into a newer partition and records them at the height it moved them. At the lanes stage the pruner retires a settled spender only once every spend of it is at least the full retention below the pruner's height, while Aerospike and Sql delete a spender no sooner than the retention plus `utxostore_unminedTxRetention` (432 blocks at the defaults) after the block that mined it. While the undo copy is kept, a replay arriving up to half the retention below the pruner's height, from a short fork or a validator behind the pruner, meets the age rule and gets error 78. A copy stamped late in its journal partition can drop in the same pruner pass that retires the spender; a replay then finds the spender's parent gone and gets `TX_NOT_FOUND`. Two routes create the transaction again after a retirement: a below-checkpoint list that also holds its parent creates it before any spend is read, and a create-only call marked conflicting writes it again when its parent keeps live outputs.
 
 `<parent>` and `<vout>` name the output. `<spender>` is the transaction being refused. The recorded height is the block height stored with the spend the output already names, whether that is the original confirmed spend or one an earlier attempt left behind. The incoming height is the block being validated now.
 
@@ -378,13 +378,13 @@ On utxoset the recorded height can be later than the original spend: the pruner'
 - If the network's chain has that block at that height and it contains `<spender>`, this is the first time the spender is mined. The refusal is the left-behind spend, so free the output.
 - If the network does not have that block, keep the refusal. The peer's block is not on the chain the rest of the network follows.
 
-**Free the output with `teranode-cli free-spent-output`, on either store.** Stop every service that writes to the UTXO store first: the command checks that `<spender>` has no record and then unspends in a separate step, and a running node could retry the parked block in between, create `<spender>` and spend the output, which the command would then free. Run it with the node's settings context, and the parent, output index and spender from the log line, in the hex the log prints:
+**Free the output with `teranode-cli free-spent-output`, on any of the three stores.** Stop every service that writes to the UTXO store first: the command checks that `<spender>` has no record and then unspends in a separate step, and a running node could retry the parked block in between, create `<spender>` and spend the output, which the command would then free. Run it with the node's settings context, and the parent, output index and spender from the log line, in the hex the log prints:
 
 ```bash
 SETTINGS_CONTEXT=<context> ./teranode-cli free-spent-output --parent <parent> --vout <vout> --spender <spender>
 ```
 
-It refuses when `<spender>` has a record in the store, because the output is then spent by a stored transaction. It calls the store's `Unspend`, which clears the spend only while the output still names `<spender>`, and with it the recorded spend height, `spentUtxos` on Aerospike and the parent's delete-at-height. It then reads the output back and fails if the spend is still there. Start the services. Legacy sync retries the parked block by itself, and the spend is written fresh. `cmd/reconsiderblock` is not needed, because the block was never marked invalid.
+It refuses when `<spender>` has a record in the store, because the output is then spent by a stored transaction. It calls the store's `Unspend`, which clears the spend only while the output still names `<spender>`. On Aerospike and Sql that clears the recorded spend height, `spentUtxos` on Aerospike and the parent's delete-at-height. On utxoset it restores the output from the spend journal row naming `<spender>` and deletes that row. It then reads the output back and fails if the spend is still there. Start the services. Legacy sync retries the parked block by itself, and the spend is written fresh. `cmd/reconsiderblock` is not needed, because the block was never marked invalid.
 
 **By hand on Sql (PostgreSQL or SQLite), if the command cannot run.** Stop the services that write to the UTXO store, then run one transaction. Hashes are stored in internal byte order, the reverse of the hex in the log line. Reverse a txid with `echo <txid> | fold -w2 | tac | tr -d '\n'`. On PostgreSQL write each as `decode('<reversed hex>', 'hex')`; on SQLite write it as `X'<reversed hex>'` and use `substr` in place of `substring`.
 

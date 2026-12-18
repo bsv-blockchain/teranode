@@ -1944,8 +1944,11 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					// master-first cascade gives two shapes: an unwind that stops while a
 					// record is readable reverses nothing, while a delete that failed after the
 					// master was already gone leaves nothing to reload — the inputs are
-					// then unspent unless that unspend itself fails, and only unreachable
-					// residue can survive, counted by shed_unwind_residue_total.
+					// then unspent, unless the read before the unspend finds a record again or
+					// cannot confirm its absence, or the unspend itself fails, and only what the
+					// cascade did not reach can survive (orphan pagination children, locked until a
+					// create of the same transaction adopts them, and an external blob), counted by
+					// shed_unwind_residue_total.
 					//
 					// A record this attempt only rolled forward (the store found it creating
 					// and completed it) is not this call's work: another attempt created it
@@ -4162,10 +4165,10 @@ func (v *Validator) handoffFloor() time.Duration {
 // Failure is best-effort and never fatal: every arm logs the txid AND the outpoints
 // and meters. What it falls back to depends on where the delete failed: while a
 // record is readable the unwind reverses nothing, but once the master is gone there is nothing left to leave Locked — the inputs are
-// then unspent, unless a record is readable again by the read before the unspend or the unspend
-// itself fails, and only unreachable residue (orphan
-// pagination children, an external blob) can survive, counted by
-// shed_unwind_residue_total. The error returned to the validation caller stays the
+// then unspent, unless the read before the unspend finds a record again or cannot confirm its
+// absence, or the unspend itself fails, and only what the cascade did not reach can
+// survive (orphan pagination children, locked until a create of the same
+// transaction adopts them, and an external blob), counted by shed_unwind_residue_total. The error returned to the validation caller stays the
 // shed in every case, so the 503 mapping is unchanged. The returned error is for
 // callers that want to observe the unwind outcome; the shed path deliberately
 // ignores it.
@@ -4204,15 +4207,17 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	// One unwind, one failure: a delete failure and a later unspend failure in the same unwind
 	// count once, because the metrics reference pairs this counter with the residue and aborted
 	// counters.
-	if unwindErr.DeleteErr != nil || unwindErr.Outcome == utxo.UnwindUnspendFailed {
+	if unwindErr.DeleteErr != nil || unwindErr.Outcome == utxo.UnwindDeleteFailed || unwindErr.Outcome == utxo.UnwindUnspendFailed {
 		prometheusValidatorShedUnwindFailures.Inc()
 	}
 
-	// A delete that failed after a read showed the master record gone leaves only unreachable residue,
-	// whatever the unwind did next; the arm below says what that was.
+	// A delete that failed after a read showed the master record gone leaves only what its cascade did
+	// not reach: orphan pagination children, which answer a spend of their outputs TX_LOCKED until a
+	// create of the same transaction adopts them, and an external blob. The arm below says what the
+	// unwind did next.
 	if masterGoneAfterFailedDelete(unwindErr) {
 		prometheusValidatorShedUnwindResidue.Inc()
-		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only unreachable residue can remain: orphan pagination children until a create of the same transaction adopts them, and an external blob that such a create keeps, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
+		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only what the cascade did not reach can remain: orphan pagination children, locked until a create of the same transaction adopts them, and an external blob that such a create keeps, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
 	}
 
 	switch unwindErr.Outcome {
@@ -4962,7 +4967,8 @@ func (v *Validator) bip68Active(blockHeight uint32) bool {
 // dropped the spends. It is reached only while the validator can still read every spent parent
 // output, which on utxoset is from the journal or the parent's body, about 288 blocks. After that
 // the parent-output read refuses the resubmission first, as a missing output or a missing
-// parent, and this lookup never runs.
+// parent, and this lookup never runs. At the utxoset lanes stage the pruner also retires a mined
+// transaction's identity row once all its spends are a full retention old, and the lookup then misses.
 //
 // It answers the way the ErrTxExists path above does, because that is the answer the same
 // resubmission gets while the journal still has the spends (the store reads them as a replay
