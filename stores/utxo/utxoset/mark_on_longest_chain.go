@@ -56,14 +56,14 @@ SELECT k.txid, p.flags
 // not start at all once one such transaction was in the store, which is exactly the state an
 // ordinary sync produces.
 //
-// It writes ONE nullable integer on the identity row, and, while lane positions are kept, mark-on
-// also releases the transactions' locks (markOnUnlockingOnce). It used to move rows between the
-// identity table and the containment table in both directions and reset UTXOs on the way back;
-// none of that exists any more, because containment has one home and the identity row stays put
-// through mining until the deep stamp of build step 5 deletes it.
+// Below lanes it writes ONE nullable integer on the identity row. While lane positions are kept,
+// mark-on also releases the transactions' locks (markOnUnlockingOnce), including at lanes. It used
+// to move rows between the identity table and the containment table in both directions and reset
+// UTXOs on the way back; none of that exists any more, because containment has one home and the
+// identity row stays put through mining until the deep stamp of build step 5 deletes it.
 //
-// onLongestChain true clears the marker. False sets it to the CURRENT tip rather than to the
-// transaction's creation height, which is the same rule the un-mine path follows: a
+// Below lanes, onLongestChain true clears the marker. False sets it to the CURRENT tip rather
+// than to the transaction's creation height, which is the same rule the un-mine path follows: a
 // transaction created at height 100 and put back in the unmined set while the tip is 5,000
 // must wait from 5,000, or the preservation pass fires on it immediately. It is set
 // unconditionally rather than only when NULL: a stale marker from long ago would make a valid
@@ -78,21 +78,32 @@ SELECT k.txid, p.flags
 // means a reorg has touched something that should be beyond a reorg's reach.
 //
 // A hash with neither row is handled the way the sql and aerospike stores handle it since PR
-// 1934. Mark-on logs and skips it: the transaction is mined, so there is no marker to clear,
-// and its rows can be gone legitimately once the stamp and the partition drop have passed it,
+// 1934. Below lanes, mark-on logs and skips it: the transaction is mined, so there is no marker
+// to clear, and its rows can be gone legitimately once the stamp and partition drop have passed it,
 // which a reorg can reach on a chain at height 1,000 or less, where block assembly takes reorgs
 // deeper than coinbase maturity. Block assembly makes this call after its reorg is committed,
 // so an error there cancels nothing. Mark-off still reports it: block assembly would put that
 // transaction back into its templates with no record behind it.
+//
+// At utxostore_laneMigration lanes neither direction changes the marker: lane rows say which chain
+// mined a transaction. Mark-on still releases a running-cap lock retained from before the switch.
+// Mark-off returns before any read, so it does not report a hash with neither row at lanes, where
+// Aerospike's mark-off still does.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash,
 	onLongestChain bool) error {
-	if len(txHashes) == 0 {
+	if len(txHashes) == 0 || (s.stopsMinedWrites() && !onLongestChain) {
 		return nil
 	}
 
 	txids := make([][]byte, 0, len(txHashes))
 	for i := range txHashes {
 		txids = append(txids, txHashes[i][:])
+	}
+	if s.stopsMinedWrites() {
+		return withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
+			_, err := s.markOnUnlockingOnce(ctx, txids, false)
+			return err
+		})
 	}
 
 	var (
@@ -187,7 +198,7 @@ func (s *Store) markOn(ctx context.Context, txids [][]byte) ([]chainhash.Hash, e
 		err = withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
 			var err error
 
-			reached, err = s.markOnUnlockingOnce(ctx, txids)
+			reached, err = s.markOnUnlockingOnce(ctx, txids, true)
 
 			return err
 		})
@@ -242,11 +253,12 @@ func (s *Store) markOnOnly(ctx context.Context, txids [][]byte) ([]chainhash.Has
 	return reached, nil
 }
 
-// markOnUnlockingOnce clears the markers and then releases the locks, in one database transaction,
-// in the mine's order (recordMined): clearing a marker takes the identity row's lock, so a
-// LockUnmined either waits and finds the marker clear, or locked first and is released here. The
-// release is releaseLocksOnMine's and releaseUTXOLocks', narrowed to the identity rows it unlocked.
-func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
+// markOnUnlockingOnce clears markers below lanes, then releases locks in one database transaction.
+// Below lanes, clearing a marker takes the identity row's lock, so LockUnmined either waits and
+// finds the marker clear, or locked first and is released here. At lanes it keeps the marker and
+// only releases locks left by the cap before the switch. The release is releaseLocksOnMine's and
+// releaseUTXOLocks', narrowed to the identity rows it unlocked.
+func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte, clearMarker bool) ([]chainhash.Hash, error) {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] begin", err)
@@ -256,13 +268,15 @@ func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte) ([]chai
 
 	var reached []chainhash.Hash
 
-	for _, g := range leafGroups(txids) {
-		marked, err := queryTxids(ctx, dbTx, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
-		if err != nil {
-			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
-		}
+	if clearMarker {
+		for _, g := range leafGroups(txids) {
+			marked, err := queryTxids(ctx, dbTx, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
+			if err != nil {
+				return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+			}
 
-		reached = append(reached, marked...)
+			reached = append(reached, marked...)
+		}
 	}
 
 	// The cap's lock (LockUnmined) always sets the identity row's bit, so only a transaction whose

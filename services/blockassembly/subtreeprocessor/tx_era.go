@@ -112,7 +112,7 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			b.positions = nil
 		}
 
-		// At shadow before the conversion, and at lanes, the cap only counts, which the batch scan does.
+		// At shadow before the conversion the cap only counts, which the batch scan does.
 		if capMode == capCount {
 			if over := capView.countOver(b.positions); over > 0 {
 				prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted).Add(float64(over))

@@ -2,7 +2,9 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -31,7 +33,7 @@ func drainAll(t *testing.T, s *Store, ctx context.Context, anc *chainancestry.An
 
 	completed := 0
 
-	for wLo := floors.StampCompleteFloor; ; wLo += TxMinedPartitionBlocks {
+	for wLo := floors.StampCompleteFloor; ; wLo += s.widths.TxMined {
 		state, err := drain.BeginWindow(ctx, wLo, anc)
 		require.NoError(t, err)
 
@@ -61,7 +63,7 @@ func drainAll(t *testing.T, s *Store, ctx context.Context, anc *chainancestry.An
 func stampThrough(t *testing.T, s *Store, ctx context.Context, through uint32, ids map[uint32]uint32) uint32 {
 	t.Helper()
 
-	tip := (through+1)*TxMinedPartitionBlocks - 1 + s.stampDepth
+	tip := (through+1)*s.widths.TxMined - 1 + s.stampDepth
 	require.NoError(t, s.SetBlockHeight(tip))
 
 	floors, err := s.Floors(ctx)
@@ -98,7 +100,7 @@ func retireWindows(t *testing.T, s *Store, ctx context.Context, through uint32, 
 func dropStamped(t *testing.T, s *Store, ctx context.Context, tip uint32) int {
 	t.Helper()
 
-	dropAt := tip + stampMarginBlocks + s.undoMaxLife()
+	dropAt := tip + s.stampMargin() + s.undoMaxLife()
 	require.NoError(t, s.SetBlockHeight(dropAt))
 
 	if dropAt > s.journalRetention {
@@ -149,8 +151,9 @@ func TestStampDepthIsDerivedFromCoinbaseMaturity(t *testing.T) {
 	require.Equal(t, uint32(288), s.stampDepth, "mainnet's maturity of 100")
 
 	require.Equal(t, uint32(576), s.undoMaxLife(), "retention plus one undo partition")
-	require.Equal(t, uint32(SpendJournalPartitionBlocks), uint32(stampMarginBlocks), "the margin is one undo partition")
-	require.Greater(t, uint32(claimReach), uint32(MaxSpendJournalRetentionBlocks+SpendJournalPartitionBlocks),
+	require.Equal(t, uint32(SpendJournalPartitionBlocks), s.stampMargin(), "the margin is one undo partition")
+	require.Equal(t, uint32(referenceClaimReach), s.claimReach, "the default retention keeps the 2,016-block reach")
+	require.Greater(t, s.claimReach, uint32(MaxSpendJournalRetentionBlocks+SpendJournalPartitionBlocks),
 		"the create claim reaches past every undo copy even at the largest retention the setting allows")
 }
 
@@ -354,7 +357,7 @@ func TestStampBelowTheCheckpointHasNoWorkAndStillCompletes(t *testing.T) {
 	_, ok = stampedAtOf(t, s, ctx, 288)
 	require.False(t, ok, "partition 1 was not deep enough at tip %d", tip)
 
-	dropAt := tip + stampMarginBlocks + s.undoMaxLife()
+	dropAt := tip + s.stampMargin() + s.undoMaxLife()
 	require.NoError(t, s.SetBlockHeight(dropAt))
 
 	dropped, err := s.dropStampedTxMinedWindows(ctx, dropAt)
@@ -524,6 +527,104 @@ func TestWindowDropWaitsForTheUndoPartitionsBelowItsStampedAt(t *testing.T) {
 	// Undo partition 0 went first. Left are the leaf the spend was carried to, its spender still
 	// unmined (TestJournalDropCarriesForward...), and the empty leaf the pass keeps one range ahead.
 	require.Equal(t, 2, journalLeaves(t, s, ctx), "undo partition 0 went first; the carried copy's leaf and the range ahead remain")
+}
+
+// A mined, fully spent transaction replayed through the real pruner, one block before and right after
+// its containment partition drops, is never created twice: copies carry until below m + J + 288, the
+// partition drops at m + 576 + J + 288 or later, so a copy left then is older than the 144-block age limit.
+func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		journal  uint32
+		outlives bool // an undo copy of the transaction outlives its containment partition
+	}{{0, false}, {600, false}, {MaxSpendJournalRetentionBlocks, true}} {
+		journal := tc.journal
+
+		t.Run(fmt.Sprintf("journal retention %d", journal), func(t *testing.T) {
+			s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+				withCheckpoints(ts, nil)
+				ts.UtxoStore.SpendJournalRetentionBlocks = journal
+			})
+			require.Equal(t, s.settings.GetUtxoStoreBlockHeightRetention(), s.replayRetention())
+
+			parent := mkTx(t, 2, 5_000)
+			_, err := s.Create(ctx, parent, 99)
+			require.NoError(t, err)
+			_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+			require.NoError(t, err)
+
+			tx := childOf(t, parent, 0)
+			_, _, err = s.SpendAndCreate(ctx, tx, 101)
+			require.NoError(t, err)
+			// Mined in containment partition 1, so the first journal drop carries its spend forward.
+			_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 8, BlockHeight: 400, OnLongestChain: true})
+			require.NoError(t, err)
+			spendWith(t, s, ctx, tx, 0, 401)
+
+			tip := stampThrough(t, s, ctx, 1, map[uint32]uint32{100: 7, 400: 8})
+
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
+
+			carried, dropped, refused := false, false, false
+
+			stampedAt, ok := stampedAtOf(t, s, ctx, s.widths.TxMined)
+			require.True(t, ok)
+
+			earliest := stampedAt + s.undoMaxLife()
+			attachedBefore := false
+
+			// Every 16 blocks up to the earliest drop the rule allows, then every block, so the replays
+			// one block before and right after the drop both run.
+			for h := tip; h <= earliest+2*s.widths.SpendJournal; h = nextReplayHeight(h, earliest) {
+				require.NoError(t, s.SetBlockHeight(h))
+				_, err = svc.Prune(ctx, h, "test")
+				require.NoError(t, err)
+
+				var newest *int32
+				require.NoError(t, s.pool.QueryRow(ctx, "SELECT max(spent_height) FROM spend_journal WHERE spending_txid = $1", tx.TxIDChainHash()[:]).Scan(&newest))
+				carried = carried || (newest != nil && *newest > 101)
+
+				// A replay meets the containment row (exists), a historical undo copy (78), or no
+				// undo copy at all (already spent); it never creates the transaction again.
+				_, _, err = s.SpendAndCreate(ctx, tx, h)
+				if !errors.Is(err, errors.ErrTxExists) && !errors.Is(err, errors.ErrUtxoSpendingTxPruned) {
+					require.ErrorIs(t, err, errors.ErrSpent, "at height %d: %v", h, err)
+				}
+
+				require.Zero(t, identityCount(t, s, ctx, tx), "at height %d", h)
+				require.Zero(t, utxoCount(t, s, ctx, tx), "no second set of outputs at height %d", h)
+
+				attached := windowAttached(t, s, ctx, 1)
+				if !attached && !dropped {
+					require.True(t, attachedBefore, "the replay one block before the drop, at %d, ran", h-1)
+				}
+
+				attachedBefore = attached && h+1 == nextReplayHeight(h, earliest)
+				dropped = dropped || !attached
+
+				if dropped && newest != nil {
+					require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "an undo copy outlived the containment partition at %d", h)
+					require.GreaterOrEqual(t, h-uint32(*newest), utxo.HistoricalSpendAge(s.replayRetention())) //nolint:gosec // a height is never negative
+
+					refused = true
+				}
+			}
+
+			require.True(t, carried, "the copy-forward restamped the transaction's spend")
+			require.True(t, dropped, "the containment partition dropped within the walk")
+			require.Equal(t, tc.outlives, refused, "whether an undo copy outlived the containment partition")
+		})
+	}
+}
+
+// nextReplayHeight steps 16 blocks at a time while the next step stays below earliest, and one at a
+// time from there.
+func nextReplayHeight(h, earliest uint32) uint32 {
+	if h+16 < earliest {
+		return h + 16
+	}
+
+	return h + 1
 }
 
 // TestWindowDropIsRefusedWhileAnIdentityRowIsJoinedToIt is the design's ST-4: the pre-drop
@@ -728,4 +829,103 @@ func TestStampPageWithNoIdentityRowReadsNoContainmentRows(t *testing.T) {
 	require.Zero(t, res.Rows, "the page read the partition's tx_mined slab with no identity row to stamp")
 	require.Zero(t, res.UTXOs)
 	require.Zero(t, res.Transactions)
+}
+
+// The statistics refresh after a stamped partition runs once per 288 blocks on a narrow database, as
+// it did at the reference width, and after every partition of a wider one.
+func TestStatisticsRefreshCadence(t *testing.T) {
+	for _, c := range []struct {
+		lo, hi uint32
+		due    bool
+	}{
+		{lo: 0, hi: 288, due: true},
+		{lo: 288, hi: 576, due: true},
+		{lo: 0, hi: 8, due: false},
+		{lo: 280, hi: 288, due: true},
+		{lo: 288, hi: 296, due: false},
+		{lo: 280, hi: 290, due: true},
+		{lo: 290, hi: 300, due: false},
+		{lo: 0, hi: 576, due: true},
+	} {
+		require.Equal(t, c.due, statisticsDue(c.lo, c.hi), "partition %d-%d", c.lo, c.hi-1)
+	}
+}
+
+// On a narrow database the stamp analyzes after the partition that reaches a multiple of 288 blocks,
+// not after the others, and a refresh an index rebuild made it skip runs after the next partition.
+func TestStampRefreshesStatisticsOnItsCadence(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+		withCheckpoints(ts, nil)
+		ts.GlobalBlockHeightRetention = 8
+		ts.UtxoStore.AllowRetentionBelowReorgDepth = true
+	})
+
+	analyzed := func() int64 {
+		_, err := s.pool.Exec(ctx, `SELECT pg_stat_clear_snapshot()`)
+		require.NoError(t, err)
+
+		var n int64
+		require.NoError(t, s.pool.QueryRow(ctx, `
+			SELECT coalesce(sum(st.analyze_count), 0)::bigint
+			  FROM pg_stat_all_tables st JOIN pg_inherits i ON i.inhrelid = st.relid
+			 WHERE i.inhparent = 'utxo'::regclass`).Scan(&n))
+
+		return n
+	}
+
+	// A partition with no table is skipped without completing, so mine one transaction into each.
+	ids := map[uint32]uint32{275: 1, 284: 2, 290: 3}
+
+	for h, id := range ids {
+		tx := mkTx(t, int(id)+1, 5_000)
+		_, err := s.Create(ctx, tx, h)
+		require.NoError(t, err)
+		_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: id, BlockHeight: h, OnLongestChain: true})
+		require.NoError(t, err)
+	}
+
+	before := analyzed()
+
+	stampThrough(t, s, ctx, 34, ids)
+
+	s.indexMaintenance.Lock()
+	stampThrough(t, s, ctx, 35, ids)
+	s.indexMaintenance.Unlock()
+	require.True(t, s.statisticsPending.Load(), "partition 280-287 reaches 288; its refresh was skipped for the rebuild")
+
+	stampThrough(t, s, ctx, 36, ids)
+	require.False(t, s.statisticsPending.Load())
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.False(t, s.refreshStatistics(cancelled, 36), "a failed analyze is not a refresh that ran")
+
+	// Statistics reach pg_stat_all_tables asynchronously, so wait for the one refresh, then make
+	// sure no other partition added a second.
+	require.Eventually(t, func() bool { return analyzed() > before }, 15*time.Second, 200*time.Millisecond)
+	time.Sleep(2 * time.Second)
+	require.Equal(t, before+int64(len(utxoLeaves(t, s, ctx))), analyzed(), "one refresh, after partition 288-295")
+}
+
+func utxoLeaves(t *testing.T, s *Store, ctx context.Context) []string {
+	t.Helper()
+
+	rows, err := s.pool.Query(ctx, `SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'utxo'::regclass`)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var leaves []string
+
+	for rows.Next() {
+		var l string
+		require.NoError(t, rows.Scan(&l))
+		leaves = append(leaves, l)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return leaves
 }

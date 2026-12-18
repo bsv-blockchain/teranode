@@ -53,6 +53,10 @@ type unlockSpy struct {
 	unlockCalls  int
 	unspendCalls int
 
+	// unwindErr, when set, is what DeleteCompleteAndUnspend returns, as a store that names its own
+	// outcome would.
+	unwindErr error
+
 	// deleteErr, when set, is returned by Delete instead of delegating.
 	deleteErr error
 
@@ -155,6 +159,16 @@ func (s *unlockSpy) Delete(ctx context.Context, hash *chainhash.Hash) error {
 // deletedHash knobs would go dead — the call would promote straight to the
 // embedded real store and the failure-path and verify-after-delete tests would
 // silently stop testing what they claim.
+// DeleteCompleteAndUnspend runs the stepwise unwind through the spy, so its delete, read and
+// unspend knobs reach every step.
+func (s *unlockSpy) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxostore.Spend, created bool) error {
+	if s.unwindErr != nil {
+		return s.unwindErr
+	}
+
+	return utxostore.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 func (s *unlockSpy) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	if s.beforeDeleteComplete != nil {
 		s.beforeDeleteComplete()
@@ -857,6 +871,66 @@ func TestValidate_ShedUnwindCountsOneFailurePerUnwind(t *testing.T) {
 	require.Contains(t, logger.joined(), outpointOf(parentTx, 0), "the failed unspend names the outpoints to recover")
 }
 
+// Each outcome a store can name moves its own counters. Residue counts whenever the delete failed
+// after a read showed the master gone, including when the unwind then stopped; every error wraps a
+// cause, as a real store's does.
+func TestUnwindShedCountsEachOutcome(t *testing.T) {
+	cause := func(msg string) error {
+		return errors.NewStorageError(msg, errors.NewNetworkError("connection reset"))
+	}
+
+	type counts struct{ failures, residue, aborted, unverified, reappeared, unowned float64 }
+
+	read := func() counts {
+		return counts{
+			testutil.ToFloat64(prometheusValidatorShedUnwindFailures),
+			testutil.ToFloat64(prometheusValidatorShedUnwindResidue),
+			testutil.ToFloat64(prometheusValidatorShedUnwindAborted),
+			testutil.ToFloat64(prometheusValidatorShedUnwindUnverified),
+			testutil.ToFloat64(prometheusValidatorShedUnwindReappeared),
+			testutil.ToFloat64(prometheusValidatorShedUnwindUnownedRecord),
+		}
+	}
+
+	rows := []struct {
+		name string
+		err  *utxostore.UnwindError
+		want counts
+	}{
+		{"residue", &utxostore.UnwindError{Outcome: utxostore.UnwindResidue, DeleteErr: cause("child"), Err: cause("child")}, counts{failures: 1, residue: 1}},
+		{"unspend failed after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindUnspendFailed, DeleteErr: cause("child"), Err: cause("unspend")}, counts{failures: 1, residue: 1}},
+		{"reappeared after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, DeleteErr: cause("child"), Err: cause("back")}, counts{failures: 1, residue: 1, reappeared: 1}},
+		{"absence unverified after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, DeleteErr: cause("child"), Err: cause("read")}, counts{failures: 1, residue: 1, unverified: 1}},
+		{"delete failed, record present", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, DeleteErr: cause("master"), Err: cause("master")}, counts{failures: 1}},
+		{"delete failed before the delete ran", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, Err: cause("request")}, counts{failures: 1}},
+		{"delete unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteUnverified, DeleteErr: cause("master"), Err: cause("read")}, counts{failures: 1, unverified: 1}},
+		{"reappeared", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, Err: cause("back")}, counts{reappeared: 1}},
+		{"absence unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, Err: cause("read")}, counts{unverified: 1}},
+		{"unowned record", &utxostore.UnwindError{Outcome: utxostore.UnwindUnownedRecord, Err: cause("present")}, counts{unowned: 1}},
+		{"record survived", &utxostore.UnwindError{Outcome: utxostore.UnwindRecordSurvived, Err: cause("survived")}, counts{aborted: 1}},
+		{"unspend failed", &utxostore.UnwindError{Outcome: utxostore.UnwindUnspendFailed, Err: cause("unspend")}, counts{failures: 1}},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			v, spy, _, _, childTx, _ := recoverySetup(t, "queue_shed_outcome_counts")
+			spy.unwindErr = row.err
+
+			initPrometheusMetrics()
+
+			before := read()
+			err := v.unwindShed(context.Background(), childTx, childTx.TxID(), nil, true)
+			require.ErrorIs(t, err, row.err)
+
+			after := read()
+			require.Equal(t, row.want, counts{
+				after.failures - before.failures, after.residue - before.residue, after.aborted - before.aborted,
+				after.unverified - before.unverified, after.reappeared - before.reappeared, after.unowned - before.unowned,
+			})
+		})
+	}
+}
+
 // Test 11c — the verify-after-delete guard. A store whose Delete returns nil while
 // leaving the record readable (exactly TxMetaCache's documented cache-only
 // behaviour) must NOT get its inputs unspent: that is the one intermediate state
@@ -907,7 +981,7 @@ func TestValidate_ShedUnwindFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	// Fail every read-back, so the bounded retry is exhausted.
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()
@@ -2288,7 +2362,7 @@ func TestValidate_SpendOnlyShedFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	spy.verifyHashOverride = childTx.TxIDChainHash()
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()

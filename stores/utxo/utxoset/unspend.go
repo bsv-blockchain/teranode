@@ -469,6 +469,13 @@ func (s *Store) restoreIn(ctx context.Context, dbTx pgx.Tx, req unspendRequest) 
 		return unspendResult{}, errors.NewStorageError("[utxoset][Unspend] restore", err)
 	}
 
+	// At utxostore_laneMigration lanes a UTXO restored at (0,0) with no containment row and no
+	// identity row is a settled transaction's, which nothing stamps and the lookup answers with no
+	// block (readUTXOFacts), so it is restored as it is.
+	if s.stopsMinedWrites() {
+		noSource = 0
+	}
+
 	// One bad UTXO fails the whole call, before the commit, so no UTXO of the call is restored
 	// and no undo copy is consumed. The accounting check in Unspend runs after the commit and so
 	// does NOT behave this way: what it reports missing was never restored, and what was

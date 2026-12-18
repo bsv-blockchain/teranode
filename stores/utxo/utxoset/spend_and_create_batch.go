@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-batcher/v2"
@@ -305,7 +306,7 @@ func (s *Store) ensurePartitionsFor(ctx context.Context, batch []*spendAndCreate
 
 	for _, item := range batch {
 		if !item.options.CreateOnly {
-			if leaf := item.blockHeight / SpendJournalPartitionBlocks; !has(leaves, leaf) {
+			if leaf := item.blockHeight / s.widths.SpendJournal; !has(leaves, leaf) {
 				leaves[leaf] = struct{}{}
 
 				if err := s.ensureSpendJournalPartition(ctx, item.blockHeight); err != nil {
@@ -315,7 +316,7 @@ func (s *Store) ensurePartitionsFor(ctx context.Context, batch []*spendAndCreate
 		}
 
 		if !item.options.SpendOnly && !s.seedingCreate(item.options) {
-			if win := item.blockHeight / TxBodyPartitionBlocks; !has(windows, win) {
+			if win := item.blockHeight / s.widths.TxBody; !has(windows, win) {
 				windows[win] = struct{}{}
 
 				if err := s.ensureTxBodyPartition(ctx, item.blockHeight); err != nil {
@@ -324,7 +325,7 @@ func (s *Store) ensurePartitionsFor(ctx context.Context, batch []*spendAndCreate
 			}
 
 			if mi, isMined := minedBlock(item.options.MinedBlockInfos); isMined {
-				if win := mi.BlockHeight / TxMinedPartitionBlocks; !has(mined, win) {
+				if win := mi.BlockHeight / s.widths.TxMined; !has(mined, win) {
 					mined[win] = struct{}{}
 
 					if err := s.ensureTxMinedPartition(ctx, mi.BlockHeight); err != nil {
@@ -355,6 +356,24 @@ func batchCreateLockIDs(batch []*spendAndCreateItem) [][]byte {
 	}
 
 	return lockIDs
+}
+
+// batchCreateIDs is the id each active item creates under, in the spend plan's item order, and nil
+// for an item that creates nothing.
+func batchCreateIDs(batch []*spendAndCreateItem, active []int) []*chainhash.Hash {
+	ids := make([]*chainhash.Hash, len(active))
+
+	for k, i := range active {
+		item := batch[i]
+		if item.tx == nil || item.options.SpendOnly || item.options.CreateOnly {
+			continue
+		}
+
+		id := createTxID(item.tx, item.options)
+		ids[k] = &id
+	}
+
+	return ids
 }
 
 // countSpendFailures is how many of an item's spends failed, and the first failure's error.
@@ -418,10 +437,15 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 	deferred := make([]bool, len(batch))
 
 	siblings := make(map[chainhash.Hash]struct{}, len(batch))
+	// copies counts the items creating each transaction. A copy's spends write journal rows that
+	// name the transaction, so another copy's spend of the same input reads as a replay of it.
+	copies := make(map[chainhash.Hash]int, len(batch))
 
 	for _, item := range batch {
 		if item.tx != nil {
-			siblings[createTxID(item.tx, item.options)] = struct{}{}
+			id := createTxID(item.tx, item.options)
+			siblings[id] = struct{}{}
+			copies[id]++
 		}
 	}
 
@@ -498,6 +522,13 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 			return results, rejected, false, err
 		}
 
+		if len(plan.replayed) > 0 {
+			if err = s.refuseRecreatedReplays(ctx, dbTx, plan, batchCreateIDs(batch, active)); err != nil {
+				rollback()
+				return results, rejected, false, err
+			}
+		}
+
 		survivors := active[:0]
 
 		for k, i := range active {
@@ -513,6 +544,14 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 			}
 
 			if lostToASibling(batch[i].tx, spends, siblings) {
+				deferred[i] = true
+				continue
+			}
+
+			// A replay refusal while another copy of the transaction is in the batch may be a replay
+			// of that copy's spend in this statement, which a failed copy rolls back: it is decided
+			// again against the committed state (spendAndCreateOne), as a spend lost to a sibling is.
+			if copies[createTxID(batch[i].tx, batch[i].options)] > 1 && slices.ContainsFunc(spends, refusedAsReplay) {
 				deferred[i] = true
 				continue
 			}
@@ -618,6 +657,11 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 	}
 
 	return results, final, false, nil
+}
+
+// refusedAsReplay reports whether a spend was refused as a replay of a pruned transaction.
+func refusedAsReplay(sp *utxo.Spend) bool {
+	return sp != nil && utxo.IsReplayAnswer(sp.Err)
 }
 
 // lostToASibling reports whether any failure on an item is a UTXO taken by another item of the

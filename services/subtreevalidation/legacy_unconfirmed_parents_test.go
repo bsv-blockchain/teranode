@@ -300,7 +300,7 @@ func TestCheckSubtreeFromBlockLegacyUnconfirmedParents(t *testing.T) {
 			AllowFailFast: false,
 		}
 
-		_, err := server.ValidateSubtreeInternal(context.Background(), v, blockHeight, nil,
+		_, err := server.ValidateSubtreeInternal(context.Background(), v, blockHeight, nil, nil,
 			validator.WithSkipPolicyChecks(true),
 			validator.WithCreateConflicting(true),
 			validator.WithIgnoreLocked(true),

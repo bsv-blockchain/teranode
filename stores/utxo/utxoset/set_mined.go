@@ -367,10 +367,18 @@ RETURNING i.txid`
 // states is met: every hash asked about appears, or the call fails. A transaction with neither
 // an identity row nor an existing containment row has no payload to copy and is not inserted,
 // so it is absent from the read-back and reported as not found.
+//
+// At utxostore_laneMigration lanes it refuses, mine and un-mine alike, and writes nothing: block
+// validation writes the block's lane rows instead and makes no mined write, so a call that still
+// arrives comes from a caller the lanes gates missed, and fails rather than write containment.
 func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 	info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
 	if len(hashes) == 0 {
 		return map[chainhash.Hash][]uint32{}, nil
+	}
+
+	if s.stopsMinedWrites() {
+		return nil, errors.NewProcessingError("[utxoset][SetMinedMulti] utxostore_laneMigration=lanes stops the mined write; block %d's lane rows record its transactions", info.BlockID)
 	}
 
 	// Built once and used by every statement, so the set a write acted on and the set the
@@ -393,7 +401,7 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 	// holding this block, so the call always sees the row it has just written, or the row a
 	// fenced replay found, even when the stamp is more than a partition late.
 	floor := s.lookupFloor()
-	if w := int32(info.BlockHeight / TxMinedPartitionBlocks * TxMinedPartitionBlocks); w < floor { //nolint:gosec // a height fits int32
+	if w := int32(info.BlockHeight / s.widths.TxMined * s.widths.TxMined); w < floor { //nolint:gosec // a height fits int32
 		floor = w
 	}
 

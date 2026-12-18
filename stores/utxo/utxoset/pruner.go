@@ -133,9 +133,11 @@ func (journalPruner) Start(_ context.Context) {
 //
 // It reports ZERO records processed, and that is exact rather than evasive. The caller adds
 // the return value to a counter of child transaction records deleted by a delete-at-height
-// sweep, which this store does not have: nothing here deletes a row at all, it drops
-// partitions. Reporting dropped partitions in that counter would put two different units in
-// one metric, so they are logged and counted in utxoset_prune_partitions_dropped_total instead.
+// sweep, which this store does not have: it drops partitions, and at utxostore_laneMigration
+// lanes deletes the identity rows of settled transactions, which are not child records.
+// Reporting either in that counter would put two different units in one metric, so dropped
+// partitions are counted in utxoset_prune_partitions_dropped_total and retired identity rows in
+// utxoset_prune_identities_retired_total instead.
 func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int64, error) {
 	var first error
 
@@ -196,20 +198,21 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	}
 
 	// Undo partitions first, then tx_mined partitions, for the reason above. The undo drop is
-	// gated on journalRetention: below it nothing has aged out. That gate does NOT extend to
+	// gated on the journal retention kept (journalKeep, raised at lanes to the retention when the
+	// setting is lower): below it nothing has aged out. That gate does NOT extend to
 	// the UTXO-index rebuild -- a UTXO index can already be bloated on a chain three blocks
 	// deep, and every dev/test net and every from-scratch sync spends most of its life below
 	// the journal retention.
-	if !p.store.retainIndefinitely && height > p.store.journalRetention {
+	if keep := p.store.journalKeep(); !p.store.retainIndefinitely && height > keep {
 		started = time.Now()
-		leaves, err := p.store.dropSpendJournalPartitionsBelow(ctx, height-p.store.journalRetention)
+		leaves, err := p.store.dropSpendJournalPartitionsBelow(ctx, height-keep)
 		timed("undo", started)
 
 		if err != nil {
 			fail("undo", err)
 		} else if leaves > 0 {
 			p.store.logger.Infof("[utxoset] pruner dropped %d spend-journal and conflict partitions below height %d",
-				leaves, height-p.store.journalRetention)
+				leaves, height-keep)
 		}
 	}
 
@@ -300,7 +303,7 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 
 	defer rollbackScanTx(dbTx)
 
-	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
+	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(s.widths.TxMined))
 	if err != nil {
 		return errors.NewStorageError(readHorizonsErr, err)
 	}
@@ -360,12 +363,12 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (from, overdue uint32) {
 	switch table {
 	case "tx_body":
-		from = h.oldest * TxBodyPartitionBlocks
+		from = h.oldest * s.widths.TxBody
 
-		return from, overdueBlocks(heightLess(height, s.bodyRetention), from+TxBodyPartitionBlocks)
+		return from, overdueBlocks(heightLess(height, s.bodyRetention), from+s.widths.TxBody)
 
 	case "tx_mined":
-		from = h.oldest * TxMinedPartitionBlocks
+		from = h.oldest * s.widths.TxMined
 		if s.retainIndefinitely || !h.stamped {
 			return from, 0
 		}
@@ -373,12 +376,12 @@ func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (fr
 		return from, overdueBlocks(height, h.stampedAt+s.undoMaxLife())
 
 	default:
-		from = h.oldest * SpendJournalPartitionBlocks
+		from = h.oldest * s.widths.SpendJournal
 		if s.retainIndefinitely {
 			return from, 0
 		}
 
-		return from, overdueBlocks(heightLess(height, s.journalRetention), from+SpendJournalPartitionBlocks)
+		return from, overdueBlocks(heightLess(height, s.journalKeep()), from+s.widths.SpendJournal)
 	}
 }
 

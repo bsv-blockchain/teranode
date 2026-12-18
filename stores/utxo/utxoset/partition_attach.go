@@ -64,7 +64,7 @@ SELECT c.relispartition,
 func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, error) {
 	done := 0
 
-	if leaf := height/SpendJournalPartitionBlocks + 1; s.aheadJournal.Load() != leaf+1 {
+	if leaf := height/s.widths.SpendJournal + 1; s.aheadJournal.Load() != leaf+1 {
 		if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
 			return done, err
 		}
@@ -73,7 +73,7 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 		done += 2
 	}
 
-	if window := height/TxBodyPartitionBlocks + 1; s.aheadBody.Load() != window+1 {
+	if window := height/s.widths.TxBody + 1; s.aheadBody.Load() != window+1 {
 		if err := s.ensureTxBodyWindowPartition(ctx, window); err != nil {
 			return done, err
 		}
@@ -83,7 +83,7 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 	}
 
 	// A rewind can put this height behind the stamp-complete floor.
-	if window := height/TxMinedPartitionBlocks + 1; s.aheadMined.Load() != window+1 {
+	if window := height/s.widths.TxMined + 1; s.aheadMined.Load() != window+1 {
 		if err := s.ensureTxMinedWindowAhead(ctx, window); err != nil {
 			return done, err
 		}

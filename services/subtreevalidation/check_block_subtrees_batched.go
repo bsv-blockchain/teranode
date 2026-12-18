@@ -14,8 +14,10 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 )
@@ -93,7 +95,7 @@ func (u *Server) checkBlockBodyBound(ctx context.Context, request *subtreevalida
 //     descendants, through processTransactionsInLevels, which handles missing
 //     parents, conflicts and already-mined records exactly as today.
 func (u *Server) processTransactionsBatched(ctx context.Context, checker validator.BlockBatchChecker, allTransactions []*bt.Tx,
-	blockHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool) error {
+	blockHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, laneChain *lanereader.ParentJudge) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "processTransactionsBatched",
 		tracing.WithParentStat(u.stats),
 		tracing.WithDebugLogMessage(u.logger, "[processTransactionsBatched] Processing %d transactions at block height %d", len(allTransactions), blockHeight),
@@ -136,17 +138,17 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 	}
 
 	if missed > 0 {
-		missed, err = u.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, blockIds, u.settings.SubtreeValidation.BatchMissingTransactions, false, true)
+		missed, err = u.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, blockIds, laneChain, u.settings.SubtreeValidation.BatchMissingTransactions, false, true)
 		if err != nil {
 			return errors.NewProcessingError("[processTransactionsBatched] Failed to check txMeta store", err)
 		}
 	}
 
-	storedConflictingOptions := validator.ProcessOptions(
+	storedConflictingOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCandidateBlockTime(candidateBlockTime),
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	if err = u.checkStoredConflictingAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, storedConflictingOptions); err != nil {
 		return err
@@ -165,6 +167,10 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		heights:  make([][]uint32, len(allTransactions)),
 		parents:  make([][]int, len(allTransactions)),
 		fallback: make([]bool, len(allTransactions)),
+	}
+
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		b.laneHeights, b.laneChain, b.settings = true, laneChain, u.settings
 	}
 
 	if u.laneShadow() {
@@ -189,6 +195,8 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		}
 	}
 
+	// No candidate parent: CheckExtendedTransaction reads no parent, so the lane rows' heights come
+	// from applyParentOutput (laneHeights), and the per-transaction path below sets its own options.
 	validatorOptions := validator.ProcessOptions(
 		validator.WithSkipPolicyChecks(true),
 		validator.WithInBlock(true),
@@ -244,7 +252,7 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		prometheusSubtreeValidationBatchStep.WithLabelValues("fallback").Observe(time.Since(start).Seconds())
 	}()
 
-	return u.processTransactionsInLevels(ctx, fallbackTxs, blockHash, chainhash.Hash{}, blockHeight, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, false)
+	return u.processTransactionsInLevels(ctx, fallbackTxs, blockHash, chainhash.Hash{}, blockHeight, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, laneChain, false)
 }
 
 // batchState is one load batch on the batch path. Indices are positions in txs.
@@ -265,6 +273,13 @@ type batchState struct {
 	// created, and zero for any other.
 	storeLanes [][]uint64
 	own        []uint64
+
+	// At utxostore_laneMigration lanes, where the mined write has stopped, laneHeights is set and
+	// each parent's height is the lane rows' answer on laneChain, the candidate's parent's chain
+	// (validator.LaneParentHeight), the rule the per-transaction path's parent read uses.
+	laneHeights bool
+	laneChain   *lanereader.ParentJudge
+	settings    *settings.Settings
 }
 
 // parentLanes is the lane position of each distinct parent of created transaction i, in
@@ -627,6 +642,27 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	if strict && !lane.Valid(answer.LanePosition) {
 		sentBack[ref.tx].Store(true)
 		return nil
+	}
+
+	// At lanes a record mined since the switch lists no block, so the height comes from the lane rows,
+	// by the per-transaction path's own rule. A position the index cannot judge goes to that path, which
+	// reads the parent again and refuses it before any spend if it still cannot judge it. This error is
+	// dropped, so it names no transaction, and no txid is formatted per input. A candidate chain whose
+	// load failed fails the batch instead: the block's already-mined checks judge on that same chain, so
+	// the per-transaction path would fail the block after spending.
+	if b.laneHeights {
+		height, err := validator.LaneParentHeight(b.settings, "", op.TxID, answer, b.laneChain)
+		if err != nil {
+			if b.laneChain != nil && b.laneChain.LoadFailed() {
+				return err
+			}
+
+			sentBack[ref.tx].Store(true)
+
+			return nil
+		}
+
+		b.heights[ref.tx][ref.input] = height
 	}
 
 	// Kept for the child's txmeta entry, for when its spend answers no position (parentLanes).

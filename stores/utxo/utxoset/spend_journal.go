@@ -10,7 +10,9 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 )
 
-// SpendJournalPartitionBlocks is the width of one journal leaf. The pruner drops whole leaves,
+// SpendJournalPartitionBlocks is the width of one journal leaf at the reference retention of 288; a
+// database's own width scales with the retention it was created at (see PartitionWidths), and the
+// conflict_children partitions share it. The reasoning below is at the reference. The pruner drops whole leaves,
 // so retention is granular to this. At MEASURED mainnet rates near height 945,000, about
 // 55,000 transactions a block, a leaf holds on the order of 16 million rows.
 //
@@ -43,8 +45,9 @@ const SpendJournalPartitionBlocks = 288
 // 1 keeps the unsplit leaf. It is a variable only so the benchmarks can compare widths.
 var spendJournalHashWays = 1
 
-// DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable, unless
-// utxostore_spendJournalRetentionBlocks says otherwise.
+// DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable at the reference
+// retention, unless utxostore_spendJournalRetentionBlocks says otherwise. At any other retention the
+// default follows the UTXO store retention (see deriveHorizons).
 //
 // 288: the journal's jobs are putting coins back on a reorg and letting a block interrupted
 // part-way be applied again, and both need far less than a day. It was 1440, to match
@@ -53,20 +56,24 @@ var spendJournalHashWays = 1
 // the validator, which looks the transaction up by its own txid when a spend finds its coins
 // gone (Validator.knownTxResubmission): an unmined transaction keeps its identity row while it
 // waits, and a mined one keeps its block on its unspent coins. That lookup is reached only while
-// the spent parent outputs can still be read, about 288 blocks on this store, so a resubmission
-// older than that is refused by the parent-output read either way. At mainnet heights near 876,000
-// a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and filled a
-// disk on 2026-09-27.
+// the spent parent outputs can still be read, from the journal or the parent's body: about 288
+// blocks at the default retention, longer with a longer journal. A resubmission older than that is
+// refused by the parent-output read either way. At the lanes stage the pruner can also retire a
+// mined transaction's identity row (retireBatch), and the lookup then misses it. At mainnet heights
+// near 876,000 a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and
+// filled a disk on 2026-09-27.
 //
 // Steady-state leaf count is retention/SpendJournalPartitionBlocks + 1 = 2 tables.
 const DefaultSpendJournalRetentionBlocks = 288
 
-// MaxSpendJournalRetentionBlocks caps the setting. The create claims' containment probe reads
+// MaxSpendJournalRetentionBlocks caps the setting at the reference retention; the cap scales with
+// the UTXO store retention, five retentions. The create claims' containment probe reads
 // claimReach blocks back and must reach past every undo copy, which lives up to retention plus
 // one partition (see undoMaxLife), so retention plus one partition must stay under claimReach.
 const MaxSpendJournalRetentionBlocks = 1440
 
-// MinSpendJournalRetentionBlocks is the floor of the setting. A reorg rewinds spends from the
+// MinSpendJournalRetentionBlocks is the floor of the journal retention, whatever the retention; below
+// it the store refuses to start unless utxostore_allowRetentionBelowReorgDepth is on. A reorg rewinds spends from the
 // journal, and the node accepts a chain switch as deep as coinbase maturity, 100 blocks on
 // mainnet. Below that, a reorg the node accepted would find part of its undo rows dropped and
 // stop with the UTXO set half rewound.
@@ -185,7 +192,7 @@ var spendJournalLaneSQL = laneStatement(spendJournalSQL,
 // EXISTS is both, and a leaf covers SpendJournalPartitionBlocks heights so this is a no-op for
 // all but one spend in that many.
 func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) error {
-	leaf := height / SpendJournalPartitionBlocks
+	leaf := height / s.widths.SpendJournal
 
 	// Only touch the catalog when the leaf actually changes -- once every
 	// SpendJournalPartitionBlocks heights, not once per spend.
@@ -269,8 +276,8 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 // partition for leaf, each only if absent. It touches no cache: the spend path's ensure and the
 // pruner's early creation (createPartitionsAhead) both call it.
 func (s *Store) ensureJournalLeafPartitions(ctx context.Context, leaf uint32) error {
-	lo := leaf * SpendJournalPartitionBlocks
-	hi := lo + SpendJournalPartitionBlocks
+	lo := leaf * s.widths.SpendJournal
+	hi := lo + s.widths.SpendJournal
 	journal := fmt.Sprintf("spend_journal_%d", leaf)
 
 	if err := s.ensureAttachedPartition(ctx, partitionSpec{
@@ -460,7 +467,7 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 		return leaves[i].parent < leaves[j].parent
 	})
 
-	cutoff := height / SpendJournalPartitionBlocks
+	cutoff := height / s.widths.SpendJournal
 	dropped := 0
 
 	// The spenders to carry are read once for the pass, when the first journal leaf retires,
@@ -482,7 +489,7 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 		// Before the partition goes, carry forward the spends of transactions still waiting to
 		// be mined. The table exists in every state below until the DROP, attached or not.
 		if l.parent == "spend_journal" {
-			keepFrom := cutoff * SpendJournalPartitionBlocks
+			keepFrom := cutoff * s.widths.SpendJournal
 
 			if carry == nil {
 				c, err := s.collectCopyForward(ctx, keepFrom)

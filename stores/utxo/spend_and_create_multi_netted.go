@@ -89,7 +89,10 @@ const (
 // left, and create-first's healers end it. Its lease is released unless a spend, claim or finalize
 // it sent may still land; a finalize that may still land keeps its in-list parents' leases too. The
 // setMined pre-flight completes it when its block is mined, and the pruner's creating sweep rolls
-// it forward or back once it is old enough, parents before children. The third round sends its
+// it forward or back once it is old enough, parents before children. At utxostore_laneMigration
+// lanes there is no setMined: a record left tentative is never answered MultiTxCreated, so its
+// caller's validator completes it or fails the block before the block's lane rows are written, and
+// the sweep's answer that it belongs to no block is the true one. The third round sends its
 // finalizes together, so a child can be final while its parent's finalize failed. That parent has
 // every spend in place, so its roll-forward is not refused for a lost input, and the age rule
 // leaves it alone when the sweep reads one of its outputs as spent. A claim still being retried can

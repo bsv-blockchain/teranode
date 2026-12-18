@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/asset/repository"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util/merkleproof"
 	lru "github.com/hashicorp/golang-lru/v2"
 )
@@ -63,6 +64,8 @@ type merkleProofAdapter struct {
 	repo       repository.Interface
 	cache      *mainChainCache
 	blockRoots *blockRootsCache
+	// byLanes reads the metadata with GetTxMetaPlaced, at utxostore_laneMigration lanes.
+	byLanes bool
 }
 
 // newMerkleProofAdapter creates a new adapter that allows the repository to be used with merkleproof functions.
@@ -89,9 +92,24 @@ func (a *merkleProofAdapter) SetBlockRoots(blockHash *chainhash.Hash, roots *mer
 
 // GetTxMeta retrieves transaction metadata and converts it to the simplified format
 func (a *merkleProofAdapter) GetTxMeta(txHash *chainhash.Hash) (*merkleproof.TxMetaData, error) {
-	txMeta, err := a.repo.GetTxMeta(a.ctx, txHash)
+	var (
+		txMeta  *meta.Data
+		settled bool
+		err     error
+	)
+
+	if a.byLanes {
+		txMeta, settled, err = a.repo.GetTxMetaPlaced(a.ctx, txHash)
+	} else {
+		txMeta, err = a.repo.GetTxMeta(a.ctx, txHash)
+	}
+
 	if err != nil {
 		return nil, err
+	}
+
+	if settled {
+		return nil, errors.NewNotFoundError("transaction %s is mined in a settled block below the lane floor, which names no block, so there is no merkle proof", txHash.String())
 	}
 
 	// The store can return no metadata and no error — the aerospike batch path

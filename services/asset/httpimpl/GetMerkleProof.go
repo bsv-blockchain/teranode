@@ -166,6 +166,7 @@ func (h *HTTP) GetMerkleProof(mode ReadMode) func(c echo.Context) error {
 
 		// Create adapter to use merkleproof helper functions
 		adapter := newMerkleProofAdapter(ctx, h.repository, h.mainChainCache)
+		adapter.byLanes = h.byLanes()
 
 		// BRC-74 proofs start at transaction leaves, never at interior subtree roots.
 		proof, err := merkleproof.ConstructMerkleProof(txHash, adapter)

@@ -67,6 +67,8 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
@@ -4823,4 +4825,201 @@ func TestEnsureMTPLoaded_ComputesMediansFromTheWalkedChain(t *testing.T) {
 	for h := uint32(12); h <= 40; h++ {
 		require.Equal(t, medianBelow(h, timeAt), v.mtpStore[h], "height %d", h)
 	}
+}
+
+// Before the lane follower publishes its first snapshot, as on every restart, a validation against a
+// candidate block at lanes answers not ready, never panics on the judge cache it has not made yet.
+func TestLaneJudgeBeforeTheFirstSnapshot(t *testing.T) {
+	r := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+	require.Nil(t, r.Snapshot(), "an index with no tip has no snapshot")
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	v := &Validator{settings: tSettings, logger: ulogger.TestLogger{}}
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	child := txs[1]
+	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
+	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
+		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
+			Status: utxostore.ParentOutputNotMined, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+		},
+	}
+
+	candidate := lanetest.Hash(lanetest.Tip)
+
+	for range 2 {
+		_, _, err := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, &candidate, nil)
+		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.ErrorContains(t, err, lanereader.KindNotReady)
+	}
+}
+
+// At utxostore_laneMigration lanes a parent's height and a locked record's mined state come from its
+// own lane position on the main chain's rows. A floor answer stands in the anchor height only past
+// Genesis, and a position the index cannot judge is never read as unconfirmed.
+func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{})
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	v := &Validator{settings: tSettings, logger: ulogger.TestLogger{}}
+
+	unloadedTip := lanetest.Hash(9_999)
+
+	preGenesis := test.CreateBaseTestSettings(t)
+	params := *preGenesis.ChainCfgParams
+	params.GenesisActivationHeight = lanetest.Anchor + 1
+	preGenesis.ChainCfgParams = &params
+	vPreGenesis := &Validator{settings: preGenesis}
+
+	parent := chainhash.Hash{1}
+	mined := func(pos uint64, height uint32) utxostore.ParentOutput {
+		return utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: height, LanePosition: pos}
+	}
+	unmined := func(pos uint64) utxostore.ParentOutput {
+		return utxostore.ParentOutput{Status: utxostore.ParentOutputNotMined, LanePosition: pos}
+	}
+
+	forkTip := lanetest.Hash(lanetest.ForkBlock)
+
+	for _, tc := range []struct {
+		name      string
+		v         *Validator
+		answer    utxostore.ParentOutput
+		want      uint32
+		wantErr   bool
+		candidate *chainhash.Hash
+	}{
+		{"a row gives its block's height", v, unmined(lanetest.RowPos), lanetest.RowHeight, false, nil},
+		{"a lower recorded height wins over the row, as at off", v, mined(lanetest.RowPos, 7), 7, false, nil},
+		{"a higher recorded height loses to the row", v, mined(lanetest.RowPos, lanetest.Tip), lanetest.RowHeight, false, nil},
+		{"a fork block on the candidate's chain gives its height", v, unmined(lanetest.ForkPos), lanetest.ForkHeight, false, &forkTip},
+		{"a fork block's position recorded before the switch keeps the record", v, mined(lanetest.ForkPos, 7), 7, false, nil},
+		{"the candidate's chain cannot be loaded is an error", v, unmined(lanetest.RowPos), 0, true, &unloadedTip},
+		{"a floor keeps the record's height", v, mined(lanetest.FloorPos, lanetest.FloorHeight), lanetest.FloorHeight, false, nil},
+		{"a floor with no recorded height stands in the anchor", v, unmined(lanetest.FloorPos), lanetest.Anchor, false, nil},
+		{"a floor with no recorded height before Genesis is an error", vPreGenesis, unmined(lanetest.FloorPos), 0, true, nil},
+		{"not mined keeps the record's height, as at off", v, mined(lanetest.UnminedPos, 7), 7, false, nil},
+		{"not mined with no record is the unconfirmed sentinel", v, unmined(lanetest.UnminedPos), unconfirmedParentHeight, false, nil},
+		{"a fork block's position is unconfirmed on main", v, unmined(lanetest.ForkPos), unconfirmedParentHeight, false, nil},
+		{"a position the index cannot judge is an error", v, unmined(lanetest.UnloadedPos), 0, true, nil},
+		{"a coinbase outside the coinbase lane keeps its record", v, utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, 9, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var judge *lanereader.ParentJudge
+			if tc.candidate != nil {
+				judge = tc.v.laneJudge(context.Background(), *tc.candidate)
+			}
+
+			got, err := tc.v.laneParentHeight("tx", parent, tc.answer, judge)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	// Validations against one candidate share one lane judge while the index snapshot holds, unless
+	// its load failed: that judge is dropped, so the next validation tries the load again.
+	require.Same(t, v.laneJudge(context.Background(), forkTip), v.laneJudge(context.Background(), forkTip))
+
+	neverLoaded := lanetest.Hash(9_998)
+	failed := v.laneJudge(context.Background(), neverLoaded)
+	require.False(t, failed.LoadFailed(), "a judge never tried has not failed")
+
+	// The resolution itself takes those heights at lanes, and the record's at off.
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	child := txs[1]
+	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
+	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
+		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
+			Status: utxostore.ParentOutputMined, Height: lanetest.Tip, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+		},
+	}
+
+	off := &Validator{settings: test.CreateBaseTestSettings(t), logger: ulogger.TestLogger{}}
+	v.logger = ulogger.TestLogger{}
+
+	for _, tc := range []struct {
+		v    *Validator
+		want uint32
+	}{{v, lanetest.RowHeight}, {off, lanetest.Tip}} {
+		heights, _, err := tc.v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, []uint32{tc.want}, heights)
+	}
+
+	// A candidate chain the index cannot load fails the resolution, and its judge, shared by every
+	// input of it, is then dropped so the next validation tries the load again.
+	_, _, resolveErr := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, &neverLoaded, nil)
+	require.ErrorIs(t, resolveErr, errors.ErrProcessing)
+	require.True(t, failed.LoadFailed())
+	require.NotSame(t, failed, v.laneJudge(context.Background(), neverLoaded))
+
+	// A coinbase's height source: the lane index's block at lanes, the chain for a block it does not
+	// hold, and none at off.
+	require.Nil(t, LaneCoinbaseHeights(off.settings, nil))
+
+	chainMock := &blockchain.Mock{}
+	chainMock.On("GetBlockByID", mock.Anything, uint64(9_999)).Return(&model.Block{Height: 4_242}, nil)
+
+	coinbaseHeight := LaneCoinbaseHeights(tSettings, chainMock)
+	height, err := coinbaseHeight(context.Background(), lanetest.RowHeight)
+	require.NoError(t, err)
+	require.Equal(t, lanetest.RowHeight, height)
+
+	height, err = coinbaseHeight(context.Background(), 9_999)
+	require.NoError(t, err)
+	require.Equal(t, uint32(4_242), height)
+	chainMock.AssertExpectations(t)
+
+	// A chain call that never answers is cut off, on every try, so no caller holds its lock forever.
+	restore := coinbaseHeightTimeout
+	coinbaseHeightTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { coinbaseHeightTimeout = restore })
+
+	stalled := &blockchain.Mock{}
+	stalled.On("GetBlockByID", mock.Anything, uint64(9_998)).Run(func(args mock.Arguments) {
+		<-args.Get(0).(context.Context).Done()
+	}).Return(nil, context.DeadlineExceeded)
+
+	for range 2 {
+		_, err = LaneCoinbaseHeights(tSettings, stalled)(context.Background(), 9_998)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		v      *Validator
+		record *meta.Data
+		want   bool
+	}{
+		{"off: locked with no block is unmined", off, &meta.Data{Locked: true, LanePosition: lanetest.RowPos}, true},
+		{"off: locked with a block is mined", off, &meta.Data{Locked: true, BlockIDs: []uint32{1}}, false},
+		{"lanes: locked, a row took it", v, &meta.Data{Locked: true, LanePosition: lanetest.RowPos}, false},
+		{"lanes: locked, the floor took it", v, &meta.Data{Locked: true, LanePosition: lanetest.FloorPos}, false},
+		{"lanes: locked, a stale list, not mined", v, &meta.Data{Locked: true, BlockIDs: []uint32{1}, LanePosition: lanetest.UnminedPos}, true},
+		{"lanes: locked, the index cannot judge it, counts unmined", v, &meta.Data{Locked: true, LanePosition: lanetest.UnloadedPos}, true},
+		{"lanes: locked, the index cannot judge it, its list names a block, counts unmined", v, &meta.Data{Locked: true, BlockIDs: []uint32{1}, LanePosition: lanetest.UnloadedPos}, true},
+		{"lanes: not locked", v, &meta.Data{LanePosition: lanetest.UnminedPos}, false},
+		{"lanes: conflicting", v, &meta.Data{Locked: true, Conflicting: true, LanePosition: lanetest.UnminedPos}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.v.lockedUnmined(context.Background(), &parent, tc.record))
+		})
+	}
+
+	// A record without its position whose position read fails counts unmined, whatever its list says.
+	storeURL, err := url.Parse("sqlitememory:///locked_unmined_read")
+	require.NoError(t, err)
+	store, err := sql.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+	require.NoError(t, err)
+	unread := &Validator{settings: tSettings, logger: ulogger.TestLogger{}, utxoStore: store}
+	require.True(t, unread.lockedUnmined(context.Background(), &chainhash.Hash{0xEE}, &meta.Data{Locked: true, BlockIDs: []uint32{1}}))
 }

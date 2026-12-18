@@ -153,6 +153,20 @@ func newNettedStore(t *testing.T, configure ...func(*settings.Settings)) (*uaero
 	return client, store
 }
 
+// newNettedStoreAt is newNettedStore at a lane migration step. Off and lanes write the same workload,
+// so lanes gets a set of its own, and there every create takes a lane position, as on a node.
+func newNettedStoreAt(t *testing.T, step settings.LaneMigration) *teranode_aerospike.Store {
+	t.Helper()
+
+	if !step.Stamps() {
+		_, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = step })
+
+		return store
+	}
+
+	return newMultiStore(t, true, step)
+}
+
 // rawRecord is the bins of a record that a spend writes, the txids inside the utxos entries left out
 // (they differ between two workloads of the same shape).
 type rawRecord struct {
@@ -375,32 +389,37 @@ func TestNettedListWrite(t *testing.T) {
 		}
 	})
 	t.Run("a repeat of a stopped list rolls its tentative records forward level by level", func(t *testing.T) {
-		_, store := newNettedStore(t)
-		ctx := context.Background()
+		for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+			t.Run(string(step), func(t *testing.T) {
+				store := newNettedStoreAt(t, step)
 
-		const height = 1500
+				ctx := context.Background()
 
-		w := deepWorkload(t, 0x62, 4, 2)
-		w.StoreRoots(t, store, height-1)
+				const height = 1500
 
-		stalled := newNettedRecorder(store)
-		stalled.failFinalize = true
+				w := deepWorkload(t, 0x62, 4, 2)
+				w.StoreRoots(t, store, height-1)
 
-		_, err := utxostore.DefaultSpendAndCreateMulti(ctx, stalled, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
-		require.NoError(t, err)
+				stalled := newNettedRecorder(store)
+				stalled.failFinalize = true
 
-		rec := newNettedRecorder(store)
+				_, err := utxostore.DefaultSpendAndCreateMulti(ctx, stalled, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
+				require.NoError(t, err)
 
-		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
-		require.NoError(t, err)
-		require.Zero(t, rec.count(callClaims), "a repeat that finds records writes no claims")
+				rec := newNettedRecorder(store)
 
-		for i, r := range results {
-			require.Equal(t, utxostore.MultiTxExisted, r.Status, "tx %d: %v", i, r.Err)
+				results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
+				require.NoError(t, err)
+				require.Zero(t, rec.count(callClaims), "a repeat that finds records writes no claims")
 
-			got := &meta.Data{}
-			require.NoError(t, store.GetMeta(ctx, w.Txs[i].TxIDChainHash(), got))
-			require.False(t, got.Creating, "tx %d is final", i)
+				for i, r := range results {
+					require.Equal(t, utxostore.MultiTxExisted, r.Status, "tx %d: %v", i, r.Err)
+
+					got := &meta.Data{}
+					require.NoError(t, store.GetMeta(ctx, w.Txs[i].TxIDChainHash(), got))
+					require.False(t, got.Creating, "tx %d is final", i)
+				}
+			})
 		}
 	})
 
@@ -494,37 +513,41 @@ func TestNettedListWrite(t *testing.T) {
 	})
 
 	t.Run("a list cancelled after its creates leaves its records tentative without leases", func(t *testing.T) {
-		_, store := newNettedStore(t)
+		for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+			t.Run(string(step), func(t *testing.T) {
+				store := newNettedStoreAt(t, step)
 
-		const height = 1700
+				const height = 1700
 
-		w := deepWorkload(t, 0x64, 3, 1)
-		w.StoreRoots(t, store, height-1)
+				w := deepWorkload(t, 0x64, 3, 1)
+				w.StoreRoots(t, store, height-1)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-		rec := newNettedRecorder(store)
-		rec.onCreate = cancel
+				rec := newNettedRecorder(store)
+				rec.onCreate = cancel
 
-		_, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
-		require.ErrorIs(t, err, context.Canceled)
-		require.Zero(t, rec.count(callClaims), "nothing is spent after the cancel")
+				_, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, rec.count(callClaims), "nothing is spent after the cancel")
 
-		created := 0
+				created := 0
 
-		for _, tx := range w.Txs[1:] {
-			got := &meta.Data{}
-			if err := store.GetMeta(context.Background(), tx.TxIDChainHash(), got); errors.Is(err, errors.ErrTxNotFound) {
-				continue
-			}
+				for _, tx := range w.Txs[1:] {
+					got := &meta.Data{}
+					if err := store.GetMeta(context.Background(), tx.TxIDChainHash(), got); errors.Is(err, errors.ErrTxNotFound) {
+						continue
+					}
 
-			requireTentativeWithoutLease(t, context.Background(), store, tx)
+					requireTentativeWithoutLease(t, context.Background(), store, tx)
 
-			created++
+					created++
+				}
+
+				require.Positive(t, created, "precondition: a create landed before the cancel")
+			})
 		}
-
-		require.Positive(t, created, "precondition: a create landed before the cancel")
 	})
 }
 

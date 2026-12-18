@@ -11,9 +11,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,7 +185,7 @@ func TestProcessTransactionsBatched_RepeatedParentFallsBackWithChild(t *testing.
 	winner := opTrueTx(t, 2, []*bt.Tx{roots[1]}, []uint32{0})
 	child := opTrueTx(t, 3, []*bt.Tx{loser, winner, loser}, []uint32{0, 0, 1})
 
-	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner, child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner, child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), f.store.multiCalls.Load(), "the child's list is never sent: the child falls back before it")
 
@@ -211,6 +215,18 @@ func TestCheckBlockSubtrees_LevelPathRejectsSpendOfMissingOutput(t *testing.T) {
 	requireAbsent(t, f, []*bt.Tx{child})
 }
 
+// oneInputBatch is a batch of one missing transaction with one input whose parent is outside it, for
+// applyParentOutput to fill: the batch, that input's outpoint, and the batch's sent-back flags.
+func oneInputBatch(t *testing.T) (*batchState, utxo.Outpoint, []atomic.Bool) {
+	t.Helper()
+
+	child := outsideTx(t, 7, 1)
+	b := parentsBatch([]*bt.Tx{child})
+	b.heights[0] = make([]uint32, len(child.Inputs))
+
+	return b, utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}, make([]atomic.Bool, 1)
+}
+
 // Under strict lane input a store answer without a lane position sends its transaction to the
 // per-transaction path, whose parent read refuses it; a position, or non-strict input, keeps it here.
 func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *testing.T) {
@@ -225,19 +241,14 @@ func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *te
 		{name: "not strict, no position", position: lane.None},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			child := outsideTx(t, 7, 1)
-			b := parentsBatch([]*bt.Tx{child})
-			b.heights[0] = make([]uint32, len(child.Inputs))
-			sentBack := make([]atomic.Bool, 1)
-
+			b, op, sentBack := oneInputBatch(t)
 			answer := utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: 5, Satoshis: 1000, LockingScript: opTrue, LanePosition: tc.position}
-			op := utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}
 
 			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, answer, sentBack, tc.strict))
 			require.Equal(t, tc.wantSentBack, sentBack[0].Load())
 
 			// With lane positions on, a parent the input keeps is kept with its position.
-			b.storeLanes = [][]uint64{make([]uint64, len(child.Inputs))}
+			b.storeLanes = [][]uint64{make([]uint64, len(b.txs[0].Inputs))}
 			sentBack[0].Store(false)
 
 			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, answer, sentBack, tc.strict))
@@ -246,6 +257,70 @@ func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *te
 				require.Equal(t, lane.None, b.storeLanes[0][0])
 			} else {
 				require.Equal(t, tc.position, b.storeLanes[0][0])
+			}
+		})
+	}
+}
+
+// At lanes the batch path takes each parent's height from the lane rows of the candidate's parent's
+// chain, by the per-transaction path's rule, and sends back a position the index cannot judge; at off
+// it keeps the record's height.
+func TestApplyParentOutput_LaneHeights(t *testing.T) {
+	r := lanetest.Install(t, lanetest.Options{})
+
+	atLanes := test.CreateBaseTestSettings(t)
+	atLanes.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	mainChain := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip))
+	forkChain := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.ForkBlock))
+	unloadable := r.ParentJudge(context.Background(), lanetest.Hash(9_999))
+
+	mined := func(pos uint64, height uint32) utxo.ParentOutput {
+		return utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: height, LanePosition: pos, Satoshis: 1000, LockingScript: opTrue}
+	}
+	unmined := func(pos uint64) utxo.ParentOutput {
+		return utxo.ParentOutput{Status: utxo.ParentOutputNotMined, LanePosition: pos, Satoshis: 1000, LockingScript: opTrue}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		lanes        bool
+		chain        *lanereader.ParentJudge
+		answer       utxo.ParentOutput
+		want         uint32
+		wantSentBack bool
+		wantErr      bool
+	}{
+		{name: "a row gives its block's height", lanes: true, chain: mainChain, answer: unmined(lanetest.RowPos), want: lanetest.RowHeight},
+		{name: "a higher recorded height loses to the row", lanes: true, chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.RowHeight},
+		{name: "a fork block on the candidate's chain gives its height", lanes: true, chain: forkChain, answer: unmined(lanetest.ForkPos), want: lanetest.ForkHeight},
+		{name: "a fork block's position is unconfirmed on main", lanes: true, chain: mainChain, answer: unmined(lanetest.ForkPos), want: unconfirmedParentHeight},
+		{name: "a floor with no recorded height stands in the anchor", lanes: true, chain: mainChain, answer: unmined(lanetest.FloorPos), want: lanetest.Anchor},
+		{name: "not mined with no record is the unconfirmed sentinel", lanes: true, chain: mainChain, answer: unmined(lanetest.UnminedPos), want: unconfirmedParentHeight},
+		{name: "a position the index cannot judge is sent back", lanes: true, chain: mainChain, answer: unmined(lanetest.UnloadedPos), wantSentBack: true},
+		{name: "a candidate chain that failed to load fails the batch", lanes: true, chain: unloadable, answer: unmined(lanetest.RowPos), wantErr: true},
+		{name: "at off the record's height stands", chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.Tip},
+		{name: "at off not mined is the unconfirmed sentinel", chain: mainChain, answer: unmined(lanetest.RowPos), want: unconfirmedParentHeight},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, op, sentBack := oneInputBatch(t)
+			if tc.lanes {
+				b.laneHeights, b.laneChain, b.settings = true, tc.chain, atLanes
+			}
+
+			err := applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, tc.answer, sentBack, false)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.False(t, sentBack[0].Load(), "the batch fails rather than sending it back")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSentBack, sentBack[0].Load())
+
+			if !tc.wantSentBack {
+				require.Equal(t, tc.want, b.heights[0][0])
 			}
 		})
 	}

@@ -28,6 +28,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -662,7 +664,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_equivalence(t *testing.T) {
 
 					want, sawNotFound := perTxVerdict(t, ctx, s, conflicting, blockIds)
 
-					_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, conflicting, blockIds, failOnMissingRecords)
+					_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, conflicting, blockIds, nil, failOnMissingRecords)
 					got, differs := requireBatchMatchesPerTx(t, ctx, store, conflicting, blockIds, seed, want, err)
 
 					mu.Lock()
@@ -830,7 +832,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_notFoundDropped(t *testing.
 		store, conflictingTxs := newFixture(t)
 		s, block, cachedSubtrees := newCachedCheckServer(t, store, tSettings, conflictingTxs, []uint32{77})
 
-		notFound, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxs, map[uint32]bool{77: true}, skipMissingRecords)
+		notFound, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxs, map[uint32]bool{77: true}, nil, skipMissingRecords)
 		require.NoError(t, err)
 		require.ElementsMatch(t, conflictingTxs[:2], notFound)
 
@@ -844,6 +846,88 @@ func Test_checkCounterConflictingOnCurrentChainBatch_notFoundDropped(t *testing.
 		err := s.checkCachedSubtreesAgainstCandidateChain(ctx, block, cachedSubtrees)
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 	})
+}
+
+// At utxostore_laneMigration lanes a counter-conflicting member mined since the switch lists no block:
+// its own lane position on the rows of the candidate chain's block IDs answers, and a position the
+// index cannot judge is that member's error, never "not mined".
+func Test_firstMinedOnChain_byLanes(t *testing.T) {
+	ctx := context.Background()
+	lanetest.Install(t, lanetest.Options{RowlessTip: true})
+
+	store := newSQLUtxoStore(t, ctx, test.CreateBaseTestSettings(t))
+
+	chainIDs := make(map[uint32]bool)
+	for id := uint32(1); id <= lanetest.Tip; id++ {
+		chainIDs[id] = true
+	}
+
+	member := func(seed uint32, pos uint64) chainhash.Hash {
+		tx := buildTx(t, []outpoint{{tx: parentTx1, vout: 0}}, 1, seed)
+		_, _, err := store.SpendAndCreate(ctx, tx, 122, utxo.WithCreateOnly(), utxo.WithLanePosition(pos))
+		require.NoError(t, err)
+
+		return *tx.TxIDChainHash()
+	}
+
+	row, floor, unmined, unloaded := member(8101, lanetest.RowPos), member(8102, lanetest.FloorPos), member(8103, lanetest.UnminedPos), member(8104, lanetest.UnloadedPos)
+	fork := member(8105, lanetest.ForkPos)
+
+	recordedTx := buildTx(t, []outpoint{{tx: parentTx1, vout: 0}}, 1, 8106)
+	_, _, err := store.SpendAndCreate(ctx, recordedTx, 122, utxo.WithCreateOnly(), utxo.WithLanePosition(lanetest.UnloadedPos),
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1}))
+	require.NoError(t, err)
+
+	recorded := *recordedTx.TxIDChainHash()
+	mainTip, forkTip := lanetest.Hash(lanetest.Tip), lanetest.Hash(lanetest.ForkBlock)
+	rowlessTip := lanetest.Hash(lanetest.Tip + 1)
+
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		members   []chainhash.Hash
+		blockIDs  map[uint32]bool
+		tip       *chainhash.Hash
+		mined     *chainhash.Hash
+		wantErr   bool
+	}{
+		{"lanes, a row took it", settings.LaneMigrationLanes, []chainhash.Hash{row, unmined}, chainIDs, &mainTip, &row, false},
+		{"lanes, the floor took it", settings.LaneMigrationLanes, []chainhash.Hash{floor}, chainIDs, &mainTip, &floor, false},
+		{"lanes, not mined", settings.LaneMigrationLanes, []chainhash.Hash{unmined}, chainIDs, &mainTip, nil, false},
+		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{unloaded}, chainIDs, &mainTip, nil, true},
+		{"lanes, not mined while a block of the chain holds no rows is retried", settings.LaneMigrationLanes, []chainhash.Hash{unmined}, chainIDs, &rowlessTip, nil, true},
+		{"lanes, a mined member wins over an unjudged one", settings.LaneMigrationLanes, []chainhash.Hash{row, unloaded}, chainIDs, &mainTip, &row, true},
+		{"lanes, no candidate chain is not mined", settings.LaneMigrationLanes, []chainhash.Hash{row}, map[uint32]bool{}, nil, nil, false},
+		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{recorded}, chainIDs, &mainTip, &recorded, false},
+		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, []chainhash.Hash{fork}, chainIDs, &forkTip, &fork, false},
+		{"lanes, only a fork block took it", settings.LaneMigrationLanes, []chainhash.Hash{fork}, chainIDs, &mainTip, nil, false},
+		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, []chainhash.Hash{row}, chainIDs, &mainTip, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = tc.migration
+			s := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
+
+			members := make(map[chainhash.Hash]struct{})
+			for _, h := range tc.members {
+				members[h] = struct{}{}
+			}
+
+			var judge *lanereader.ParentJudge
+			if tc.tip != nil {
+				judge = lanereader.Current().ParentJudge(ctx, *tc.tip)
+			}
+
+			mined, err := s.firstMinedOnChain(ctx, members, tc.blockIDs, judge, failOnMissingRecords)
+			require.Equal(t, tc.mined, mined)
+
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 // Decision for records missing further out than a transaction and its parents:
@@ -988,7 +1072,7 @@ func Test_processTxMetaUsingStore_batchedConflictCheck(t *testing.T) {
 	}
 
 	run := func(s *Server, txHashes []chainhash.Hash) error {
-		_, err := s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), map[uint32]bool{77: true}, true, false, true)
+		_, err := s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), map[uint32]bool{77: true}, nil, true, false, true)
 		return err
 	}
 
@@ -1137,7 +1221,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_recordWithoutInpoints(t *te
 		store := &inpointlessRecordStore{Store: sqlStore, stripped: map[chainhash.Hash]struct{}{chain[0]: {}}}
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
-		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, failOnMissingRecords)
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, nil, failOnMissingRecords)
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 		require.Contains(t, err.Error(), counter.TxIDChainHash().String())
 	})
@@ -1161,7 +1245,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_recordWithoutInpoints(t *te
 		}
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
-		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, failOnMissingRecords)
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, nil, failOnMissingRecords)
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 		require.Contains(t, err.Error(), counter.TxIDChainHash().String())
 		require.Equal(t, int32(len(chain)), store.bodyReads.Load(), "one body read per record") //nolint:gosec // a test chain length fits
@@ -1174,7 +1258,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_recordWithoutInpoints(t *te
 		store := &inpointlessRecordStore{Store: sqlStore, stripped: map[chainhash.Hash]struct{}{chain[0]: {}}, noBody: true}
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
-		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, failOnMissingRecords)
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, nil, failOnMissingRecords)
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.NotErrorIs(t, err, errors.ErrTxInvalid)
 	})

@@ -1,0 +1,13 @@
+diff --git a/services/legacy/netsync/handle_block.go b/services/legacy/netsync/handle_block.go
+index b985d182fd..70c3c76c34 100644
+--- a/services/legacy/netsync/handle_block.go
++++ b/services/legacy/netsync/handle_block.go
+@@ -295,4 +295,8 @@ func (sm *SyncManager) HandleConvertedBlock(ctx context.Context, peer *peer.Peer
+ 	// give-up is a ServiceError, which the park reads as retry-later.
+ 	if err = blockassemblyutil.WaitForBlockAssemblyReady(ctx, sm.logger, sm.blockAssembly, blockHeight, sm.settings.BlockValidation.MaxBlocksBehindBlockAssembly); err != nil {
++		if !sm.unifiedRoute(blockHeight) { // mutant: only the quick route wraps the give-up
++			return err
++		}
++
+ 		return errors.NewServiceError("[HandleConvertedBlock][%s] block assembly not ready for height %d", blockHash.String(), blockHeight, err)
+ 	}
