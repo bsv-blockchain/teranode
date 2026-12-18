@@ -766,8 +766,10 @@ var (
 	retireUnminedPos = lane.Pack(7, 404)
 	// retireCoinbasePos is a coinbase's position outside the coinbase lane that no block takes.
 	retireCoinbasePos = lane.Pack(7, 405)
-	// retireLatePos is block 150's position for a transaction the store creates late, as on catch-up.
+	// retireLatePos and retireEdgePos are block 150's positions for transactions the store creates
+	// inside the retention and exactly one retention below the pruner's height.
 	retireLatePos = lane.Pack(7, 407)
+	retireEdgePos = lane.Pack(7, 408)
 )
 
 // installRetireLaneIndex installs a lane index of a main chain of heights 1 to 450, block ID = height,
@@ -807,7 +809,7 @@ func installRetireLaneIndex(t *testing.T) {
 		return rows
 	}
 
-	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos, retireLatePos}, 300: {retireShallowPos}}
+	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos, retireLatePos, retireEdgePos}, 300: {retireShallowPos}}
 
 	idx := lane.NewIndex(288)
 
@@ -1313,8 +1315,8 @@ func TestLanesReorgPastTheSettleDepthReplaysAKeptTransaction(t *testing.T) {
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
 }
 
-// A transaction created within the retention stays even when its block is settled, as on catch-up,
-// where the store creates a block's transactions long after the block's height.
+// A settled transaction created fewer than the retention blocks below the pruner's height stays; one
+// created exactly the retention below it is retired.
 func TestLanesRetirementKeepsARecentlyCreatedSettledTransaction(t *testing.T) {
 	s, ctx, f := newLanesRetireStore(t)
 
@@ -1322,10 +1324,15 @@ func TestLanesRetirementKeepsARecentlyCreatedSettledTransaction(t *testing.T) {
 	_, err := s.Create(ctx, late, 1_460, utxo.WithLanePosition(retireLatePos))
 	require.NoError(t, err)
 
+	edge := mkTx(t, 1, 7_600)
+	_, err = s.Create(ctx, edge, 1_440, utxo.WithLanePosition(retireEdgePos))
+	require.NoError(t, err)
+
 	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
 	require.NoError(t, err)
 	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction created at 1,000 is retired")
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", late), "created 268 blocks below 1,728, inside the 288 retention, it stays")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", edge), "created exactly 288 blocks below 1,728, it is retired")
 }
 
 // A retired transaction whose parent keeps live outputs, replayed once its undo copy is gone, finds its
