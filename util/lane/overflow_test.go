@@ -293,6 +293,12 @@ func TestOverflowWaitReadWakesPastASettledCount(t *testing.T) {
 	require.NoError(t, err, "a block already settled past the count wakes the wait at once")
 	require.False(t, idle)
 
+	ended, end := context.WithCancel(t.Context())
+	end()
+
+	_, err = c.over.WaitRead(ended, seen-1)
+	require.ErrorIs(t, err, context.Canceled, "an ended context wins over a block already settled")
+
 	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 

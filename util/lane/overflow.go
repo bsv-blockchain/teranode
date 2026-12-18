@@ -308,11 +308,16 @@ func (o *Overflow) Settled() uint64 {
 }
 
 // WaitRead waits until the background reader has settled more than after blocks (Settled), or ends,
-// or ctx ends, and reports whether no reader runs after it. With more settled already, or no reader
-// running, it returns at once. Unlike Wait it does not wait for the whole queue, which other lookups
+// or ctx ends, and reports whether no reader runs after it. An ended ctx returns its error first, so
+// a caller that loops on it keeps its deadline while blocks keep settling. Otherwise, with more
+// settled already, or no reader running, it returns at once. Unlike Wait it does not wait for the whole queue, which other lookups
 // can keep from emptying: a caller after one row takes Settled before it looks, and asks again after
 // each read, so a read that lands between its look and its wait is not missed.
 func (o *Overflow) WaitRead(ctx context.Context, after uint64) (idle bool, err error) {
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
+
 	o.mu.Lock()
 
 	if o.settled > after || o.idle == nil {
