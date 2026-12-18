@@ -196,6 +196,11 @@ func (m *MockStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) er
 	return args.Error(0)
 }
 
+func (m *MockStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	args := m.Called(ctx, hash, spends, created)
+	return args.Error(0)
+}
+
 func (m *MockStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	args := m.Called(ctx, hash, attempt)
 	return args.Error(0)

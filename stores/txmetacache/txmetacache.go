@@ -1387,6 +1387,17 @@ func (t *TxMetaCache) DeleteComplete(ctx context.Context, hash *chainhash.Hash) 
 	return err
 }
 
+// DeleteCompleteAndUnspend runs the call on the underlying store and evicts the cache entry
+// whatever the outcome, for the same reason DeleteComplete does.
+func (t *TxMetaCache) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	err := t.utxoStore.DeleteCompleteAndUnspend(ctx, hash, spends, created)
+
+	t.cache.Del(hash[:])
+	t.metrics.evictions.Add(1)
+
+	return err
+}
+
 // EndCreateFirstRollback ends the rollback of a record in the underlying store and evicts the
 // cache entry whatever the outcome, for the same reason DeleteComplete does.
 func (t *TxMetaCache) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {

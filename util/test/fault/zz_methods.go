@@ -32,6 +32,7 @@ var methodErrors = map[string]map[string]bool{
 	"Delete":                               {StoreUTXO: true},
 	"DeleteBlock":                          {StoreBlockchainStore: true},
 	"DeleteComplete":                       {StoreUTXO: true},
+	"DeleteCompleteAndUnspend":             {StoreUTXO: true},
 	"EndCreateFirstRollback":               {StoreUTXO: true},
 	"Exists":                               {StoreBlob: true},
 	"ExportBlockDB":                        {StoreBlockchainStore: true},

@@ -237,7 +237,7 @@ func TestBodyCarryIsIdempotent(t *testing.T) {
 	bound := uint32(carryTestHeight/TxBodyPartitionBlocks+1) * TxBodyPartitionBlocks
 
 	for i := 0; i < 2; i++ {
-		n, err := s.carryUnminedBodies(ctx, bound)
+		n, err := s.carryUnminedBodies(ctx, bound, bound)
 		require.NoError(t, err)
 
 		if i == 0 {

@@ -343,6 +343,7 @@ Sets or unsets the locked status of a transaction.
 **Parameters:**
 - `rec`: The transaction record
 - `setValue`: Boolean to set/unset locked status
+- `keepDAH`: Optional; when true, a lock keeps the record's `deleteAtHeight` instead of clearing it. The running cap's lock (`LockUnmined`) sends it at `utxostore_laneMigration` `lanes`, where no mined write stamps the record again after the unlock.
 
 **Returns:**
 ```lua
@@ -924,7 +925,7 @@ the legacy cleanup still clears it.
 
 ### Lua package version and re-registration
 
-The Lua package name carries a version (`teranode_v78`). A UDF registered under the same
+The Lua package name carries a version (`teranode_v79`). A UDF registered under the same
 filename is no longer trusted: at startup the registered body is read back (`udf-get`) and
 compared byte for byte with the embedded script. On a mismatch the store logs a warning with
 both SHA-1 digests and the listed hash, and registers the embedded script again

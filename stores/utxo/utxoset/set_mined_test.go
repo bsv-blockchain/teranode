@@ -624,3 +624,34 @@ func TestSetMinedOnAOneConnectionPoolFinishes(t *testing.T) {
 	require.Equal(t, []uint32{77}, got[*first.TxIDChainHash()])
 	require.Equal(t, []uint32{77}, got[*second.TxIDChainHash()])
 }
+
+// At lanes the store refuses the mined write, mine and un-mine alike, and writes nothing: block
+// validation writes lane rows there instead, so a call comes from a caller the lanes gates missed.
+func TestSetMinedMultiRefusesAtLanes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, tx, 700_100)
+	require.NoError(t, err)
+
+	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 700_101})
+	require.NoError(t, err)
+
+	marker := markerOf(t, s, ctx, tx)
+	require.NotNil(t, marker, "a fork-block mine keeps the marker")
+
+	atLanes(t, s)
+
+	for _, info := range []utxo.MinedBlockInfo{
+		{BlockID: 8, BlockHeight: 700_102, OnLongestChain: true},
+		{BlockID: 7, BlockHeight: 700_101, UnsetMined: true},
+	} {
+		_, err := s.SetMinedMulti(ctx, hashes(tx), info)
+		require.ErrorIs(t, err, errors.ErrProcessing, "unset %t", info.UnsetMined)
+		require.Equal(t, 1, countWhere(t, s, ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND block_id = 7`, hashBytes(tx)), "unset %t", info.UnsetMined)
+		require.Zero(t, countWhere(t, s, ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND block_id = 8`, hashBytes(tx)), "unset %t", info.UnsetMined)
+		require.Equal(t, *marker, *markerOf(t, s, ctx, tx), "unset %t", info.UnsetMined)
+	}
+}

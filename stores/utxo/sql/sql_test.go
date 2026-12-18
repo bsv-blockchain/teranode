@@ -5069,6 +5069,7 @@ func TestWrapDriverFault(t *testing.T) {
 	notFound := errors.NewTxNotFoundError("no such transaction")
 	processing := errors.NewProcessingError("refused")
 	storage := errors.NewStorageError("already a storage error")
+	recoveredPanic := errors.NewUnknownError("panic in Spend: %v", "boom")
 
 	for _, tc := range []struct {
 		name    string
@@ -5081,6 +5082,8 @@ func TestWrapDriverFault(t *testing.T) {
 		{name: "storage error", in: storage},
 		{name: "specific code", in: notFound},
 		{name: "processing error", in: processing},
+		{name: "recovered panic", in: recoveredPanic},
+		{name: "generic error", in: errors.NewError("generic"), wrapped: true},
 		{name: "bare driver error", in: sql.ErrConnDone, wrapped: true},
 		{name: "open circuit breaker", in: usql.ErrCircuitOpen, wrapped: true},
 	} {
@@ -5097,4 +5100,10 @@ func TestWrapDriverFault(t *testing.T) {
 			require.Contains(t, got.Error(), tc.in.Error())
 		})
 	}
+}
+
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	db, _ := setup(context.Background(), t)
+
+	tests.DeleteCompleteAndUnspendContract(t, db)
 }

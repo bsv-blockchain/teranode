@@ -464,7 +464,8 @@ func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32
 // teranode code, or only the generic one: a database/sql or driver fault (a closed pool, a dropped
 // connection, a failed commit) or the pool's open circuit breaker. Callers read a storage error as
 // a local fault to retry later. Bare, the legacy sync read a closed database as a verdict on the
-// block and dropped a good one. Context errors, transient codes and specific codes pass unchanged.
+// block and dropped a good one. Context errors, transient codes and specific codes pass unchanged,
+// and so does ERR_UNKNOWN: the store sets it only on a recovered Spend panic, which a retry repeats.
 // It runs only at the exit, so the store's own classifiers (isLockError, classifyInsertError,
 // pgCreateMayHaveCommitted, usql's retry check) still see the driver's typed error.
 func wrapDriverFault(err *error) {
@@ -474,7 +475,7 @@ func wrapDriverFault(err *error) {
 	}
 
 	var coded *errors.Error
-	if errors.As(e, &coded) && coded.Code() != errors.ERR_UNKNOWN && coded.Code() != errors.ERR_ERROR {
+	if errors.As(e, &coded) && coded.Code() != errors.ERR_ERROR {
 		return
 	}
 
@@ -2472,7 +2473,8 @@ func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignore
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
 
-	// Runs before the panic handler, so a recovered panic stays an unknown error, not a store fault.
+	// Runs before the panic handler. A recovered panic stays an unknown error, not a store fault,
+	// here and in the wrapDriverFault of every caller such as SpendAndCreate.
 	defer wrapDriverFault(&err)
 
 	if blockHeight == 0 {
@@ -4921,6 +4923,12 @@ func (s *Store) deleteOnce(ctx context.Context, hash *chainhash.Hash) error {
 // whole transaction; DeleteComplete is therefore equivalent to Delete here.
 func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	return s.Delete(ctx, hash)
+}
+
+// DeleteCompleteAndUnspend runs the delete and the reversal as separate calls
+// (utxo.DeleteCompleteThenUnspend).
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
 }
 
 // EndCreateFirstRollback is DeleteComplete here. The SQL store has no tentative state, so

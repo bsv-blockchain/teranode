@@ -59,8 +59,11 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 // not conflicting, deciding in the server with a filter expression on the same write, and returns
 // them. setMined on the longest chain removes the bin and unlocks the master in one write, so
 // whichever lands second sees the other. A record filtered out or not stored is skipped; a
-// conflicting one is skipped because the lock would clear the deleteAtHeight it must keep. Its
-// pagination records are not locked.
+// conflicting one is skipped because the lock would clear the deleteAtHeight it must keep. At lanes
+// the lock keeps the master's deleteAtHeight, since no mined write stamps it again after the unlock;
+// the pruner's lane rule keeps an unmined record whatever its stamp. Its pagination records are not
+// locked. On an error it returns only once every write it sent has
+// finished, or ctx or the batcher wait has ended.
 //
 // It reports which locked ones a fork block contains (forkMinedOf), from a second read.
 func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
@@ -149,12 +152,13 @@ func (s *Store) setLockedItems(ctx context.Context, txHashes []chainhash.Hash, s
 	items := make([]*batchLocked, len(txHashes))
 	group := completion.NewGroup(int32(len(txHashes)))
 
-	// Restore the errgroup.WithContext fail-fast: cancel the wait the moment the
-	// first hash fails, so a partial failure returns immediately instead of
-	// blocking on the remaining in-flight hashes. Only the caller-side wait is
-	// cancelled — waitCtx is never handed to the dispatcher, so in-flight
-	// Aerospike writes for the other hashes are left to finish; we just stop
-	// waiting on them. The first captured error is returned (matching
+	// SetLocked fails fast, as errgroup.WithContext did: the first failing hash
+	// cancels the wait, so a partial failure returns at once instead of blocking
+	// on the remaining in-flight hashes. Only the caller-side wait is cancelled —
+	// waitCtx is never handed to the dispatcher, so in-flight Aerospike writes for
+	// the other hashes are left to finish; it just stops waiting on them.
+	// LockUnmined does not cancel: it waits for every hash until ctx or the
+	// batcher wait ends. The first captured error is returned (matching
 	// errgroup.Wait's "first non-nil error" contract).
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -164,11 +168,16 @@ func (s *Store) setLockedItems(ctx context.Context, txHashes []chainhash.Hash, s
 		firstErr error
 	)
 
+	// LockUnmined waits for every write it dispatched even after one fails: its caller undoes a
+	// failed lock (subtreeprocessor.undoCapLock), and an unlock must not land before a late lock.
 	failFast := func(err error) {
 		mu.Lock()
 		if firstErr == nil {
 			firstErr = err
-			cancel()
+
+			if !unminedOnly {
+				cancel()
+			}
 		}
 		mu.Unlock()
 	}
@@ -255,7 +264,7 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 	)
 
 	// The unmined-only lock (LockUnmined) writes a master only while it carries unminedSince and is
-	// not conflicting: the lock clears deleteAtHeight, which a conflicting record must keep.
+	// not conflicting: below lanes the lock clears deleteAtHeight, which a conflicting record must keep.
 	unminedOnlyPolicy := aerospike.NewBatchUDFPolicy()
 	unminedOnlyPolicy.FilterExpression = aerospike.ExpAnd(
 		aerospike.ExpBinExists(fields.UnminedSince.String()),
@@ -280,6 +289,14 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 
 			handled[idx] = true
 			batchRecords[idx] = aerospike.NewBatchRead(nil, placeholderKey, nil)
+
+			continue
+		}
+
+		if batchItem.unminedOnly && s.lanesDAH() {
+			// At lanes the cap's lock keeps the master's deleteAtHeight: no mined write stamps it
+			// again after the unlock. It takes the Lua path, which reads the keep argument.
+			batchRecords[idx] = s.teranodeBatchUDFRecord(unminedOnlyPolicy, LuaPackage, key, "setLocked", []any{batchItem.setValue, true})
 
 			continue
 		}

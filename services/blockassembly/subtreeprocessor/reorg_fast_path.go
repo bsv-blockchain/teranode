@@ -657,8 +657,10 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		}()
 	}
 
-	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten.
-	if forgotten := stp.forgetMinedCapDrops(plan.winners); forgotten != nil {
+	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten. Their
+	// positions are recorded once under the tip, so a later reorg that moves back only the tip loses
+	// the earlier winners' as well, as keepMinedSet below does.
+	if forgotten := stp.forgetMinedCapDrops(plan.winners, moveForwardBlocks[len(moveForwardBlocks)-1].Header.Hash(), moveForwardBlocks[0].Header.HashPrevBlock); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)

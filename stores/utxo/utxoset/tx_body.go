@@ -19,7 +19,7 @@ import (
 const TxBodyPartitionBlocks = 48
 
 // DefaultTxBodyRetentionBlocks is how long the serialized bytes are kept at the reference retention.
-// The store keeps them for global_blockHeightRetention, whatever it is set to (see deriveHorizons).
+// The store keeps them for the UTXO store retention, whatever it is set to (see deriveHorizons).
 //
 // 288, which is global_blockHeightRetention, and it is not a number this store chose. It is
 // the horizon at which subtree files are deleted, past which the node physically cannot
@@ -288,7 +288,7 @@ func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool)
 		return false, nil
 	}
 
-	if _, err := s.carryUnminedBodies(ctx, bound*s.widths.TxBody); err != nil {
+	if _, err := s.carryUnminedBodies(ctx, bound*s.widths.TxBody, height); err != nil {
 		return false, err
 	}
 
@@ -333,8 +333,16 @@ SELECT i.txid, b.raw_tx
 ON CONFLICT (txid) DO NOTHING`
 
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
-// tx_body_carry, and returns how many it copied. See carryUnminedBodySQL.
-func (s *Store) carryUnminedBodies(ctx context.Context, bound uint32) (int64, error) {
+// tx_body_carry, and returns how many it copied. See carryUnminedBodySQL. At
+// utxostore_laneMigration lanes the same read first retires the identity rows the lane index says
+// are settled at or below height, the pruner's height, and carries only the rest (retireAndCarry).
+func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (int64, error) {
+	if s.laneRuleDecides() {
+		if n, ok, err := s.retireAndCarry(ctx, bound, height); ok || err != nil {
+			return n, err
+		}
+	}
+
 	tag, err := s.pool.Exec(ctx, carryUnminedBodySQL, int32(bound)) //nolint:gosec // a height fits int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] carry bodies of unmined transactions below height %d", bound, err)

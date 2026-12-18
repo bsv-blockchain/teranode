@@ -11,6 +11,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -550,4 +552,195 @@ func TestDeleteCutWhileWaitingOnARowDeletesNothing(t *testing.T) {
 		"the unspent output is still there")
 	require.Equal(t, 1, countWhere(t, s, ctx, `SELECT count(*) FROM spend_journal WHERE txid = $1`, h[:]),
 		"the undo record of the spent output is still there")
+}
+
+// unwindFixture is a parent with one output and a child spending it, the shape of a shed
+// transaction the validator unwinds.
+func unwindFixture(t *testing.T, s *Store, ctx context.Context) (p, c *bt.Tx) {
+	t.Helper()
+
+	p = parents(t, s, ctx, 1, 100)[0]
+
+	return p, spendOutput(t, p, 0, 2)
+}
+
+// TestDeleteCompleteAndUnspend: the record and the spends go together or not at all, so a crash
+// or a refusal never leaves the inputs free while the record survives, or the record gone while
+// the inputs stay taken. After an unwind the same transaction is accepted again.
+func TestDeleteCompleteAndUnspend(t *testing.T) {
+	// Sequential: it swaps the package-level unwindCommit hook, which a parallel store would see.
+	s, ctx := newTestStore(t)
+
+	commit0 := unwindCommit
+	t.Cleanup(func() { unwindCommit = commit0 })
+
+	cases := []struct {
+		name    string
+		created bool
+		// offer is how the shed transaction reached the store; it returns its spends.
+		offer func(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend
+		extra bool // add a spend of an outpoint that does not exist, so the restore cannot account for it
+		// fault breaks the call: "commit" fails the commit after rolling back, "cancel" cancels its context.
+		fault   string
+		outcome utxo.UnwindOutcome
+		undone  bool
+	}{
+		{name: "created", created: true, offer: offerCreated, undone: true},
+		{name: "spend-only", offer: offerSpendOnly, undone: true},
+		{name: "spend-only with a record it did not create", offer: offerCreated, outcome: utxo.UnwindUnownedRecord},
+		{name: "a restore that cannot account rolls back", created: true, offer: offerCreated, extra: true, outcome: utxo.UnwindDeleteFailed},
+		{name: "a spend-only restore that cannot account failed the unspend", offer: offerSpendOnly, extra: true, outcome: utxo.UnwindUnspendFailed},
+		{name: "a failed commit of a delete is unverified", created: true, offer: offerCreated, fault: "commit", outcome: utxo.UnwindDeleteUnverified},
+		{name: "a failed commit of a spend-only unwind is unverified", offer: offerSpendOnly, fault: "commit", outcome: utxo.UnwindAbsenceUnverified},
+		{name: "a spend-only unwind that never read the store is unverified", offer: offerSpendOnly, fault: "cancel", outcome: utxo.UnwindAbsenceUnverified},
+		{name: "a delete that never ran failed", created: true, offer: offerCreated, fault: "cancel", outcome: utxo.UnwindDeleteFailed},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, c := unwindFixture(t, s, ctx)
+			spends := tc.offer(t, s, ctx, c)
+			held := identityCount(t, s, ctx, c)
+
+			if tc.extra {
+				spends = append(spends, &utxo.Spend{TxID: c.TxIDChainHash(), Vout: 9, UTXOHash: &chainhash.Hash{1}, SpendingData: spends[0].SpendingData})
+			}
+
+			callCtx := ctx
+
+			switch tc.fault {
+			case "commit":
+				unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error {
+					require.NoError(t, dbTx.Rollback(ctx))
+
+					return errors.NewStorageError("commit lost")
+				}
+			case "cancel":
+				cancelled, cancel := context.WithCancel(ctx)
+				cancel()
+
+				callCtx = cancelled
+			}
+
+			err := s.DeleteCompleteAndUnspend(callCtx, c.TxIDChainHash(), spends, tc.created)
+			if tc.fault == "commit" {
+				unwindCommit = commit0
+			}
+
+			if tc.undone {
+				require.NoError(t, err)
+				require.Zero(t, identityCount(t, s, ctx, c))
+				require.Zero(t, utxoCount(t, s, ctx, c))
+				require.Equal(t, 1, utxoCount(t, s, ctx, p), "the input is free again")
+
+				_, _, err = s.SpendAndCreate(ctx, c, 102)
+				require.NoError(t, err, "an unwound transaction is accepted again")
+
+				return
+			}
+
+			unwind, ok := utxo.AsUnwindError(err)
+			require.True(t, ok, "%v", err)
+			require.Equal(t, tc.outcome, unwind.Outcome)
+
+			if tc.extra {
+				require.ErrorContains(t, err, "restore failed", "the error names the step that failed")
+			}
+			require.Equal(t, held, identityCount(t, s, ctx, c), "the record is as it was")
+			require.Zero(t, utxoCount(t, s, ctx, p), "the input stays spent")
+		})
+	}
+}
+
+func offerCreated(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend {
+	t.Helper()
+
+	_, spends, err := s.SpendAndCreate(ctx, c, 101)
+	require.NoError(t, err)
+
+	return spends
+}
+
+func offerSpendOnly(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend {
+	t.Helper()
+
+	spends, err := spendOnly(ctx, s, c, 101)
+	require.NoError(t, err)
+
+	return spends
+}
+
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, _ := newUncheckpointedStore(t)
+	tests.DeleteCompleteAndUnspendContract(t, s)
+}
+
+// TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction: the unwind takes the transaction's
+// advisory lock before it reads or writes a row, the lock every create of the transaction takes
+// first, so a create in flight finishes before the unwind looks.
+func TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	p, c := unwindFixture(t, s, ctx)
+	spends := offerCreated(t, s, ctx, c)
+	h := c.TxIDChainHash()
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(context.Background()) }()
+
+	require.NoError(t, s.lockTxids(ctx, holder, [][]byte{h[:]}))
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.DeleteCompleteAndUnspend(ctx, h, spends, true) }()
+
+	waitForLockWait(t, s, ctx, "pg_advisory_xact_lock")
+	require.Equal(t, 1, identityCount(t, s, ctx, c), "nothing is deleted while the create holds the lock")
+
+	require.NoError(t, holder.Commit(ctx))
+	require.NoError(t, <-done)
+
+	require.Zero(t, identityCount(t, s, ctx, c))
+	require.Equal(t, 1, utxoCount(t, s, ctx, p))
+}
+
+// TestDeleteCompleteAndUnspendAgainstARecreate races a re-offer of the transaction against its
+// unwind. Whichever goes first, the store ends with the record and its spend, or with neither.
+func TestDeleteCompleteAndUnspendAgainstARecreate(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	for range 10 {
+		p, c := unwindFixture(t, s, ctx)
+		spends := offerCreated(t, s, ctx, c)
+
+		unwound, offered := make(chan error, 1), make(chan error, 1)
+
+		go func() { unwound <- s.DeleteCompleteAndUnspend(ctx, c.TxIDChainHash(), spends, true) }()
+		go func() {
+			_, _, err := s.SpendAndCreate(ctx, c, 102)
+			offered <- err
+		}()
+
+		require.NoError(t, <-unwound)
+
+		if err := <-offered; err != nil {
+			require.ErrorIs(t, err, errors.ErrTxExists, "the re-offer came first and found the record")
+		}
+
+		if identityCount(t, s, ctx, c) == 1 {
+			require.Equal(t, 2, utxoCount(t, s, ctx, c))
+			require.Zero(t, utxoCount(t, s, ctx, p), "a held record keeps its input spent")
+		} else {
+			require.Zero(t, utxoCount(t, s, ctx, c))
+			require.Equal(t, 1, utxoCount(t, s, ctx, p), "a gone record frees its input")
+		}
+	}
 }

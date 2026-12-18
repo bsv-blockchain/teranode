@@ -12,7 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ReferenceRetentionBlocks is the global_blockHeightRetention at which this store's widths and
+// ReferenceRetentionBlocks is the UTXO store retention (global_blockHeightRetention plus
+// utxostore_blockHeightRetentionAdjustment) at which this store's widths and
 // horizons were chosen: the partition widths, retentions, stamp depth and create-probe reach named
 // by the constants of this package are their values at 288. At any other retention R a new
 // database's widths, and the defaults derived from them, start from today's value x R / 288,
@@ -20,14 +21,14 @@ import (
 // maturity on top. At 288 on a 288-wide database nothing moves.
 const ReferenceRetentionBlocks = 288
 
-// MinRetentionBlocks is the lowest global_blockHeightRetention the store runs at, even with
+// MinRetentionBlocks is the lowest UTXO store retention the store runs at, even with
 // utxostore_allowRetentionBelowReorgDepth. The stamp depth follows the retention, and a reorg
 // deeper than the stamp depth reaches UTXOs whose block is written on them for good, so the
 // retention must cover the deepest fork the network can see. A scaling environment never forks
 // deeper than 2.
 const MinRetentionBlocks = 2
 
-// MaxRetentionBlocks is the highest global_blockHeightRetention the store runs at: the create
+// MaxRetentionBlocks is the highest UTXO store retention the store runs at: the create
 // probe's reach, about seven times the retention, must stay a height a postgres INTEGER holds.
 const MaxRetentionBlocks = math.MaxInt32 / 8
 
@@ -81,11 +82,25 @@ func roundUpTo(v, width uint32) uint32 {
 
 // retentionConfig is what the horizons are derived from.
 type retentionConfig struct {
-	retention      uint32 // global_blockHeightRetention
+	// retention is the UTXO store retention, global_blockHeightRetention plus
+	// utxostore_blockHeightRetentionAdjustment (settings.GetUtxoStoreBlockHeightRetention), the value
+	// block assembly's deep-reorg halt and reset also use.
+	retention      uint32
+	global         uint32 // global_blockHeightRetention, for naming the settings in messages
+	adjustment     int32  // utxostore_blockHeightRetentionAdjustment, for naming the settings in messages
 	journalSetting uint32 // utxostore_spendJournalRetentionBlocks; 0 follows retention
 	maturity       uint32 // the network's coinbase maturity
 	allowLow       bool   // utxostore_allowRetentionBelowReorgDepth
-	adjustment     int32  // utxostore_blockHeightRetentionAdjustment, which this store does not apply
+}
+
+// name names the retention by the settings that make it, so a refusal points at the one to change.
+func (c retentionConfig) name() string {
+	if c.adjustment == 0 {
+		return fmt.Sprintf("global_blockHeightRetention=%d", c.retention)
+	}
+
+	return fmt.Sprintf("the UTXO store retention %d (global_blockHeightRetention=%d with utxostore_blockHeightRetentionAdjustment=%d)",
+		c.retention, c.global, c.adjustment)
 }
 
 // horizons are the store's retention-derived heights, in blocks.
@@ -124,23 +139,17 @@ func deriveHorizons(cfg retentionConfig, w PartitionWidths) (horizons, []string,
 
 	if r < MinRetentionBlocks {
 		return horizons{}, nil, errors.NewConfigurationError(
-			"[utxoset] global_blockHeightRetention=%d is below %d, the lowest this store runs at even with %s=true: its stamp depth follows the retention and must cover the deepest fork",
-			r, MinRetentionBlocks, allowLowRetentionSetting)
+			"[utxoset] %s is below %d, the lowest this store runs at even with %s=true: its stamp depth follows the retention and must cover the deepest fork",
+			cfg.name(), MinRetentionBlocks, allowLowRetentionSetting)
 	}
 
 	if r > MaxRetentionBlocks {
 		return horizons{}, nil, errors.NewConfigurationError(
-			"[utxoset] global_blockHeightRetention=%d is above %d, the highest this store runs at: its create probe reaches about seven retentions below the tip, and that must stay a height postgres can store",
-			r, MaxRetentionBlocks)
+			"[utxoset] %s is above %d, the highest this store runs at: its create probe reaches about seven retentions below the tip, and that must stay a height postgres can store",
+			cfg.name(), MaxRetentionBlocks)
 	}
 
 	var warnings []string
-
-	if cfg.adjustment != 0 {
-		warnings = append(warnings, fmt.Sprintf(
-			"utxostore_blockHeightRetentionAdjustment=%d is not applied by this store: it reads global_blockHeightRetention=%d without the adjustment",
-			cfg.adjustment, r))
-	}
 
 	h := horizons{
 		retention:     r,
@@ -163,8 +172,8 @@ func deriveHorizons(cfg retentionConfig, w PartitionWidths) (horizons, []string,
 
 	if journal > h.journalCap {
 		warnings = append(warnings, fmt.Sprintf(
-			"spend journal retention %d is above the %d the create probe covers at global_blockHeightRetention=%d; using %d",
-			journal, h.journalCap, r, h.journalCap))
+			"spend journal retention %d is above the %d the create probe covers at %s; using %d",
+			journal, h.journalCap, cfg.name(), h.journalCap))
 		journal = h.journalCap
 	}
 
@@ -208,8 +217,8 @@ func deriveHorizons(cfg retentionConfig, w PartitionWidths) (horizons, []string,
 		}
 
 		return horizons{}, nil, errors.NewConfigurationError(
-			"[utxoset] global_blockHeightRetention=%d is too low for the reorg depth the node accepts: %s. Set %s=true to start anyway, accepting that such a reorg cannot be undone",
-			r, strings.Join(parts, "; "), allowLowRetentionSetting)
+			"[utxoset] %s is too low for the reorg depth the node accepts: %s. Set %s=true to start anyway, accepting that such a reorg cannot be undone",
+			cfg.name(), strings.Join(parts, "; "), allowLowRetentionSetting)
 	}
 
 	for _, b := range low {

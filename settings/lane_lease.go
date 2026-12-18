@@ -73,11 +73,11 @@ func (u *UtxoStoreSettings) LaneStrict() bool {
 }
 
 // RunningCapActs reports whether block assembly's running cap locks and drops what is over it, rather
-// than only counting it: under strict lane input, except at lanes. The cap's lock takes a record whose
-// unmined mark is still set as unmined, and at lanes a block no longer clears that mark
-// (StopsMinedWrites), so the lock could take a transaction a block already mined.
+// than only counting it: under strict lane input. At lanes, where a block no longer clears the unmined
+// mark or unlocks a record (StopsMinedWrites), the cap judges "mined" from the lane index and block
+// assembly unlocks what a block it moves onto mines (services/blockassembly/subtreeprocessor).
 func (u *UtxoStoreSettings) RunningCapActs() bool {
-	return u.LaneStrict() && !u.LaneMigration.StopsMinedWrites()
+	return u.LaneStrict()
 }
 
 // SetLaneConversionFinished records whether the newest historical lane conversion segment is
@@ -118,17 +118,6 @@ func (s *Settings) CheckLaneCap() error {
 
 	if s.UtxoStore.UnminedTxRetention >= s.GlobalBlockHeightRetention {
 		return errors.NewConfigurationError("utxostore_unminedTxRetention (%d) must be below global_blockHeightRetention (%d) at utxostore_laneMigration=%s", s.UtxoStore.UnminedTxRetention, s.GlobalBlockHeightRetention, s.UtxoStore.LaneMigration)
-	}
-
-	return nil
-}
-
-// CheckNettedListWrite refuses utxostore_nettedListWrite at utxostore_laneMigration=lanes, where
-// create-first's recovery is not designed yet. CheckLaneMigration refuses lanes in this build too;
-// this check keeps the pair refused once a build accepts lanes.
-func (u *UtxoStoreSettings) CheckNettedListWrite() error {
-	if u.NettedListWrite && u.LaneMigration == LaneMigrationLanes {
-		return errors.NewConfigurationError("utxostore_nettedListWrite is not supported at utxostore_laneMigration=lanes; set it to false")
 	}
 
 	return nil
