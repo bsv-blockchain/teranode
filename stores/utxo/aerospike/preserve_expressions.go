@@ -128,8 +128,9 @@ func (s *Store) preserveChunkExpressions(ctx context.Context, txIDs []chainhash.
 				continue
 			}
 
-			// A refused record is a failed preserve, as a failed batch is: the pruner must not
-			// delete in the same cycle a parent whose deleteAtHeight was never cleared.
+			// A refused record is a failed preserve, as a failed batch is: the pruner skips its
+			// deletion phase in every cycle whose preserve fails, so a refusal that keeps coming
+			// back holds deletion back until it stops.
 			s.logger.Warnf("[PreserveTransactions] Failed to preserve tx %s: %v", txIDs[validIndexes[j]].String(), batchRec.Err)
 			tally.otherErrors++
 			refusedErrs = append(refusedErrs, errors.NewStorageError("[PreserveTransactions][%s] the server refused the preserve", txIDs[validIndexes[j]].String(), batchRec.Err))
