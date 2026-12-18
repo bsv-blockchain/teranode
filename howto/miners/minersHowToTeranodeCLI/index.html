@@ -7899,7 +7899,7 @@
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="w">    </span>checkblockassembly<span class="w">   </span>Check<span class="w"> </span>block<span class="w"> </span>assembly<span class="w"> </span>state<span class="w"> </span>by<span class="w"> </span>validating<span class="w"> </span>unmined<span class="w"> </span>transaction<span class="w"> </span>inputs<span class="w"> </span><span class="o">(</span>read-only<span class="o">)</span>
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="w">    </span>checkblocktemplate<span class="w">   </span>Check<span class="w"> </span>block<span class="w"> </span>template
 </span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="w">    </span>clear-stuck-flags<span class="w">    </span>Clear<span class="w"> </span>the<span class="w"> </span>locked<span class="w"> </span>and<span class="w"> </span>creating<span class="w"> </span>flags<span class="w"> </span>left<span class="w"> </span>on<span class="w"> </span>a<span class="w"> </span>mined<span class="w"> </span>transaction<span class="s1">'s records, for one transaction or a block (see --help)</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="s1">    convert-lane-history Record the historical lane conversion complete for a store synced at shadow, after a full audit (node must be stopped; see --help)</span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="s1">    convert-lane-history Record the historical lane conversion complete after a full audit, writing the numbering first on utxoset (node must be stopped; see --help)</span>
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="s1">    diagnose             Diagnose node health and validate configuration</span>
 </span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="s1">    export-blocks        Export blockchain to CSV</span>
 </span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="s1">    filereader           File Reader</span>
@@ -8226,17 +8226,17 @@
 </tr>
 <tr>
 <td></td>
-<td>complete for a store synced at shadow, after</td>
+<td>complete after a full audit, writing the</td>
 <td><code>--dry-run</code>)</td>
 </tr>
 <tr>
 <td></td>
-<td>a full audit (node must be stopped; see</td>
+<td>numbering first on utxoset (node must be</td>
 <td><code>--dry-run</code> - Print the segment, record nothing</td>
 </tr>
 <tr>
 <td></td>
-<td>--help)</td>
+<td>stopped; see --help)</td>
 <td><code>--reopen</code> - Record an empty, unfinished segment so off may start</td>
 </tr>
 <tr>
@@ -8614,26 +8614,42 @@ create-if-missing schema steps.</p>
 <li><code>--parent-samples</code>: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)</li>
 </ul>
 <p>A run limited with <code>--partitions</code> or <code>--tables</code> counts only what it read; the report prints its scope.</p>
+<p>On a store with a recorded lane conversion segment, the command checks lane 255 positions against
+the recorded segments. On utxoset it also accepts what <code>convert-lane-history</code> writes, as that
+command's own audit does. It prints a line saying so.</p>
 <h3 id="convert-lane-history">Convert Lane History<a class="headerlink" href="#convert-lane-history" title="Permanent link">&para;</a></h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a>teranode-cli<span class="w"> </span>convert-lane-history<span class="w"> </span>--manifest<span class="w"> </span>&lt;path&gt;<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Records the historical lane conversion complete, which makes lane input strict at
-<code>utxostore_laneMigration=shadow</code> from the next start of every process. This build converts only a
-store synced at shadow, where every record already holds its lane position: it runs the
-<code>audit-lane-coverage</code> scan over the whole store and records an empty conversion segment at the best
-block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+<code>utxostore_laneMigration=shadow</code> from the next start of every process. It runs the
+<code>audit-lane-coverage</code> scan over the whole store. On Aerospike it converts only a store synced at
+shadow, where every record already holds its lane position, and records an empty conversion segment
+at the best block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
 record, or a parent copy entry whose parent has no record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
 <code>--dry-run</code> fills nothing and writes no lane map row, manifest or segment; opening the stores
 still makes their normal startup writes (see <code>--help</code>). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.</p>
+<p>On utxoset a run writes the numbering. It first repairs blocks whose lane rows miss positions the
+store says they took (one <code>repair:</code> line per block and lane), records the segment, then writes lane
+255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
+rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
+partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
+<code>max_wal_size</code> to 4GB for that step only and puts it back after; after a kill, the next writing run
+puts it back first, once its stores are open. That needs a superuser, or a user
+granted <code>pg_read_all_settings</code>, <code>ALTER SYSTEM ON PARAMETER max_wal_size</code> and
+<code>EXECUTE ON FUNCTION pg_reload_conf()</code>; without them the step stops before changing anything. Run it
+on the database's host. Every write is made
+only where a row holds nothing, so a killed run is resumed by running it again with the same
+<code>--manifest</code>. The run then stops; a second run with the same <code>--manifest</code> audits the written store
+and records the segment complete.</p>
 <p>The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. <code>--count-only</code> writes that numbering to the assignment
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
 main-chain block's mined step is unfinished (<code>mined_set</code> false), since it would count that block's
 transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
-(<code>--help</code> lists them). A run without it that finds transactions to number lists them as gaps and
-writes no manifest.</p>
+(<code>--help</code> lists them). On Aerospike, a run without it that finds transactions to number lists them
+as gaps and writes no manifest.</p>
 <p>A run that scans builds a scratch index under <code>--work-dir</code>, by default the manifest's directory,
 and a run that numbers a manifest from that index also builds a set of placed transactions there.
 A dry run builds only the index. A run that stops before the scan, because the newest segment is
