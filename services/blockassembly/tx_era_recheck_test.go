@@ -21,26 +21,27 @@ const recheckTipMedianTime = 1_700_000_000
 
 // recheckFixture is a bare assembler whose tip is 199 under an era of [200, 299], with a
 // TxRechecker that records each call, refuses the hashes in refuse, faults those in fault and
-// answers RecheckLaterError for those in later.
+// answers RecheckLaterError for those in later, not before the height in notBefore.
 type recheckFixture struct {
 	b    *BlockAssembler
 	stp  *subtreeprocessor.MockSubtreeProcessor
 	mu   sync.Mutex
 	call [][]chainhash.Hash
 	// at is the block of every call.
-	at      []TxRecheckAt
-	beats   int
-	refuse  map[chainhash.Hash]bool
-	fault   map[chainhash.Hash]bool
-	later   map[chainhash.Hash]bool
-	failErr error
-	short   bool
+	at        []TxRecheckAt
+	beats     int
+	refuse    map[chainhash.Hash]bool
+	fault     map[chainhash.Hash]bool
+	later     map[chainhash.Hash]bool
+	notBefore map[chainhash.Hash]uint32
+	failErr   error
+	short     bool
 }
 
 func newRecheckFixture() *recheckFixture {
 	initPrometheusMetrics()
 
-	f := &recheckFixture{stp: &subtreeprocessor.MockSubtreeProcessor{}, refuse: map[chainhash.Hash]bool{}, fault: map[chainhash.Hash]bool{}, later: map[chainhash.Hash]bool{}}
+	f := &recheckFixture{stp: &subtreeprocessor.MockSubtreeProcessor{}, refuse: map[chainhash.Hash]bool{}, fault: map[chainhash.Hash]bool{}, later: map[chainhash.Hash]bool{}, notBefore: map[chainhash.Hash]uint32{}}
 	f.stp.Era.Store(&[2]uint32{200, 299})
 
 	f.b = &BlockAssembler{
@@ -93,7 +94,7 @@ func (f *recheckFixture) recheck(_ context.Context, txs []TxToRecheck, at TxRech
 		case f.fault[hash]:
 			verdicts[i] = errors.NewProcessingError("blob missing")
 		case f.later[hash]:
-			verdicts[i] = NewRecheckLaterError(errors.NewTxInvalidError("relative lock not met"))
+			verdicts[i] = NewRecheckLaterErrorFrom(errors.NewTxInvalidError("relative lock not met"), f.notBefore[hash])
 		}
 	}
 
@@ -190,20 +191,24 @@ func TestRecheckOutOfEra(t *testing.T) {
 	})
 
 	// A fault, or a lock or maturity not reached yet, holds for this block only: the transaction
-	// is kept out, not remembered, and handed to the probe.
+	// is kept out, held for the probe, and checked again by the next reload.
 	notRemembered := []struct {
 		name  string
 		mark  func(f *recheckFixture, hash chainhash.Hash)
-		check func(t *testing.T, rl *txEraReload, set *txEraRetrySet)
+		check func(t *testing.T, rl *txEraReload, set *txEraRetrySet, tx TxToRecheck)
 	}{
-		{name: "a fault", mark: func(f *recheckFixture, hash chainhash.Hash) { f.fault[hash] = true }, check: func(t *testing.T, rl *txEraReload, set *txEraRetrySet) {
+		{name: "a fault", mark: func(f *recheckFixture, hash chainhash.Hash) { f.fault[hash] = true }, check: func(t *testing.T, rl *txEraReload, set *txEraRetrySet, tx TxToRecheck) {
 			require.Equal(t, 1, rl.faulted)
 			require.Error(t, rl.fault)
-			require.Equal(t, 1, set.faulted)
+			require.Equal(t, []TxToRecheck{tx}, set.faulted)
+			require.Empty(t, set.later)
 		}},
-		{name: "a lock not met yet", mark: func(f *recheckFixture, hash chainhash.Hash) { f.later[hash] = true }, check: func(t *testing.T, rl *txEraReload, set *txEraRetrySet) {
+		{name: "a lock not met yet", mark: func(f *recheckFixture, hash chainhash.Hash) {
+			f.later[hash], f.notBefore[hash] = true, 230
+		}, check: func(t *testing.T, rl *txEraReload, set *txEraRetrySet, tx TxToRecheck) {
 			require.Equal(t, 1, rl.later)
-			require.Equal(t, 1, set.later)
+			require.Equal(t, []txEraLaterTx{{tx: tx, notBefore: 230}}, set.later)
+			require.Empty(t, set.faulted)
 			require.Equal(t, uint32(199), set.tip, "checked at the tip")
 		}},
 	}
@@ -220,13 +225,13 @@ func TestRecheckOutOfEra(t *testing.T) {
 			require.Equal(t, []uint32{199, 200}, heights)
 			require.Zero(t, rl.failed)
 
-			_, seen := f.stp.Verdicts.Lookup(200, txs[0].Node.Hash)
-			require.False(t, seen, "no verdict remembered")
+			passed, seen := f.stp.Verdicts.Lookup(200, txs[0].Node.Hash)
+			require.True(t, seen && !passed, "held: a late copy is dropped without asking for a reset")
 
 			set := f.b.txEraRetry.Load()
-			require.NotNil(t, set)
-			require.Equal(t, []TxToRecheck{txToRecheck(txs[0])}, set.txs, "handed to the probe")
-			tt.check(t, rl, set)
+			require.NotNil(t, set, "handed to the probe")
+			require.Zero(t, set.backoff, "a new set starts with no backoff")
+			tt.check(t, rl, set, txToRecheck(txs[0]))
 
 			// The next reload checks it again.
 			f.fault, f.later = map[chainhash.Hash]bool{}, map[chainhash.Hash]bool{}
@@ -239,6 +244,24 @@ func TestRecheckOutOfEra(t *testing.T) {
 			require.Nil(t, f.b.txEraRetry.Load(), "a reload with nothing kept out clears the set")
 		})
 	}
+
+	t.Run("at most txEraRetryMax are held, the rest left for a reset", func(t *testing.T) {
+		f := newRecheckFixture()
+		txs := unminedTxs("held", "not-held")
+		f.fault[txs[0].Node.Hash], f.fault[txs[1].Node.Hash] = true, true
+
+		saved := txEraRetryMax
+		txEraRetryMax = 1
+
+		t.Cleanup(func() { txEraRetryMax = saved })
+
+		_, _, err := f.run(context.Background(), txs, []uint32{199, 199})
+		require.NoError(t, err)
+		require.Equal(t, []TxToRecheck{txToRecheck(txs[0])}, f.b.txEraRetry.Load().faulted)
+
+		_, seen := f.stp.Verdicts.Lookup(200, txs[1].Node.Hash)
+		require.False(t, seen, "not held: its late copy asks for a reset")
+	})
 
 	t.Run("an era set before the tip it reads checks at the era's lowest height", func(t *testing.T) {
 		f := newRecheckFixture()
@@ -457,11 +480,22 @@ func TestPollTxEraRecheck(t *testing.T) {
 	// interval only.
 	<-b.resetCh
 	b.txEraRecheckMinInterval = time.Minute
-	b.txEraProbeBackoff.Store(int64(maxTxEraRecheckBackoff))
+	b.txEraRetry.Store(&txEraRetrySet{lo: 200, faulted: []TxToRecheck{{}}, backoff: maxTxEraRecheckBackoff, faultChecked: time.Now()})
 	f.stp.TxEraRecheckRequested.Store(true)
 	b.lastResetDone = time.Now().Add(-2 * time.Minute)
 	b.pollTxEraRecheck(ctx)
 	require.Equal(t, 1, queued())
+	require.Zero(t, f.calls(), "the faults are not due")
+
+	// Both requests on one tick: both taken, one reset.
+	<-b.resetCh
+	f.stp.TxEraRecheckRequested.Store(true)
+	b.txEraProbeFound.Store(true)
+	b.lastResetDone = time.Now().Add(-2 * time.Minute)
+	b.pollTxEraRecheck(ctx)
+	require.Equal(t, 1, queued())
+	require.False(t, f.stp.TxEraRecheckRequested.Load())
+	require.False(t, b.txEraProbeFound.Load(), "neither is left for a later tick")
 
 	// Without a rechecker the request is left for nobody.
 	b.txRechecker = nil
@@ -474,9 +508,9 @@ func TestPollTxEraRecheck(t *testing.T) {
 	require.False(t, b.txEraRecheckPending)
 }
 
-// TestProbeTxEraRetries pins how transactions a reload kept out for a fault or until later are
-// checked again: outside any reload, with no reset until one has a verdict; a fault after a wait
-// that doubles while it persists, a lock not met yet on the next block.
+// TestProbeTxEraRetries pins how transactions a reload held for a fault or until later are checked
+// again: outside any reload, the faulted ones after a backoff of their own that doubles while they
+// fault, a later one on a block that reaches its NotBefore; only a pass asks for a reset.
 func TestProbeTxEraRetries(t *testing.T) {
 	// poll runs one tick and waits for the probe it started.
 	poll := func(t *testing.T, f *recheckFixture) {
@@ -486,13 +520,12 @@ func TestProbeTxEraRetries(t *testing.T) {
 		require.Eventually(t, func() bool { return !f.b.txEraProbing.Load() }, 5*time.Second, time.Millisecond)
 	}
 
-	// due makes the set's last check older than any wait.
+	// due makes the faulted ones' last check older than any wait.
 	due := func(f *recheckFixture) {
-		set := f.b.txEraRetry.Load()
-		set.checked = time.Now().Add(-2 * maxTxEraRecheckBackoff)
+		f.b.txEraRetry.Load().faultChecked = time.Now().Add(-2 * maxTxEraRecheckBackoff)
 	}
 
-	t.Run("a fault: checked again after a wait that doubles, and a verdict resets", func(t *testing.T) {
+	t.Run("a fault: checked again after a backoff that doubles, and a pass resets", func(t *testing.T) {
 		f := newRecheckFixture()
 		f.b.txEraRecheckMinInterval = time.Minute
 		txs := unminedTxs("fault", "pass")
@@ -505,23 +538,23 @@ func TestProbeTxEraRetries(t *testing.T) {
 		poll(t, f)
 		require.Equal(t, 1, f.calls())
 
-		// past it, still faulting: no reset, and the wait doubles up to the cap
+		// past it, still faulting: no reset, and the wait doubles
 		for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
 			due(f)
 			poll(t, f)
-			require.Equal(t, want, time.Duration(f.b.txEraProbeBackoff.Load()))
-			require.Equal(t, []chainhash.Hash{txs[0].Node.Hash}, f.call[len(f.call)-1], "only the kept-out transaction")
+			require.Equal(t, want, f.b.txEraRetry.Load().backoff)
+			require.Equal(t, []chainhash.Hash{txs[0].Node.Hash}, f.call[len(f.call)-1], "only the held transaction")
 		}
 
 		require.Zero(t, len(f.b.resetCh), "a fault that persists resets nothing")
 		require.False(t, f.b.txEraRecheckPending)
 
-		f.b.txEraProbeBackoff.Store(int64(maxTxEraRecheckBackoff))
+		f.b.txEraRetry.Load().backoff = maxTxEraRecheckBackoff
 		due(f)
 		poll(t, f)
-		require.Equal(t, maxTxEraRecheckBackoff, time.Duration(f.b.txEraProbeBackoff.Load()), "capped")
+		require.Equal(t, maxTxEraRecheckBackoff, f.b.txEraRetry.Load().backoff, "capped")
 
-		// the fault ends: its verdict is remembered, and the next tick resets to admit it
+		// the fault ends: its pass is recorded, and the next tick resets to admit it
 		delete(f.fault, txs[0].Node.Hash)
 		due(f)
 		poll(t, f)
@@ -529,18 +562,18 @@ func TestProbeTxEraRetries(t *testing.T) {
 		passed, seen := f.stp.Verdicts.Lookup(200, txs[0].Node.Hash)
 		require.True(t, passed && seen)
 		require.Nil(t, f.b.txEraRetry.Load(), "nothing left to check")
-		require.Zero(t, f.b.txEraProbeBackoff.Load())
 
 		f.b.pollTxEraRecheck(t.Context())
-		require.Equal(t, 1, len(f.b.resetCh), "a verdict found resets")
+		require.Equal(t, 1, len(f.b.resetCh), "a pass found resets")
 	})
 
-	t.Run("a lock not met yet: checked again once a block arrives", func(t *testing.T) {
+	t.Run("a lock not met yet: checked again on a block that reaches its NotBefore", func(t *testing.T) {
 		f := newRecheckFixture()
-		txs := unminedTxs("locked")
-		f.later[txs[0].Node.Hash] = true
+		txs := unminedTxs("each-block", "from-205")
+		f.later[txs[0].Node.Hash], f.later[txs[1].Node.Hash] = true, true
+		f.notBefore[txs[1].Node.Hash] = 205
 
-		_, _, err := f.run(t.Context(), txs, []uint32{199})
+		_, _, err := f.run(t.Context(), txs, []uint32{199, 199})
 		require.NoError(t, err)
 
 		poll(t, f)
@@ -549,14 +582,20 @@ func TestProbeTxEraRetries(t *testing.T) {
 		f.setTip(200)
 		poll(t, f)
 		require.Equal(t, 2, f.calls())
+		require.Equal(t, []chainhash.Hash{txs[0].Node.Hash}, f.call[1], "the one not before 205 waits")
 		require.Equal(t, uint32(201), f.at[1].Height, "at the new next block")
 		require.Equal(t, uint32(200), f.b.txEraRetry.Load().tip)
 
 		poll(t, f)
 		require.Equal(t, 2, f.calls(), "once per block")
 
+		f.setTip(204)
+		poll(t, f)
+		require.ElementsMatch(t, []chainhash.Hash{txs[0].Node.Hash, txs[1].Node.Hash}, f.call[2], "205 reached")
+
 		delete(f.later, txs[0].Node.Hash)
-		f.setTip(201)
+		delete(f.later, txs[1].Node.Hash)
+		f.setTip(205)
 		poll(t, f)
 		require.Nil(t, f.b.txEraRetry.Load())
 
@@ -564,7 +603,21 @@ func TestProbeTxEraRetries(t *testing.T) {
 		require.Equal(t, 1, len(f.b.resetCh))
 	})
 
-	t.Run("a refusal found is remembered and resets too: the reload keeps the transaction out without asking", func(t *testing.T) {
+	t.Run("a block due for a later one does not check the faulted ones", func(t *testing.T) {
+		f := newRecheckFixture()
+		txs := unminedTxs("fault", "locked")
+		f.fault[txs[0].Node.Hash], f.later[txs[1].Node.Hash] = true, true
+
+		_, _, err := f.run(t.Context(), txs, []uint32{199, 199})
+		require.NoError(t, err)
+
+		f.setTip(200)
+		poll(t, f)
+		require.Equal(t, []chainhash.Hash{txs[1].Node.Hash}, f.call[1])
+		require.Equal(t, []TxToRecheck{txToRecheck(txs[0])}, f.b.txEraRetry.Load().faulted, "still held, its backoff untouched")
+	})
+
+	t.Run("a refusal found is recorded and resets nothing", func(t *testing.T) {
 		f := newRecheckFixture()
 		txs := unminedTxs("locked")
 		f.later[txs[0].Node.Hash] = true
@@ -580,10 +633,11 @@ func TestProbeTxEraRetries(t *testing.T) {
 		passed, seen := f.stp.Verdicts.Lookup(200, txs[0].Node.Hash)
 		require.True(t, seen)
 		require.False(t, passed)
-		require.True(t, f.b.txEraProbeFound.Load())
+		require.False(t, f.b.txEraProbeFound.Load(), "the reset would admit nothing")
+		require.Nil(t, f.b.txEraRetry.Load())
 	})
 
-	t.Run("a failed check keeps the set for a fault, and backs off", func(t *testing.T) {
+	t.Run("a failed check holds the set for a fault, from now", func(t *testing.T) {
 		f := newRecheckFixture()
 		txs := unminedTxs("locked-1", "locked-2")
 		f.later[txs[0].Node.Hash], f.later[txs[1].Node.Hash] = true, true
@@ -593,12 +647,14 @@ func TestProbeTxEraRetries(t *testing.T) {
 
 		f.failErr = errors.NewStorageError("store down")
 		f.setTip(200)
+		f.b.txEraRetry.Load().faultChecked = time.Now().Add(-2 * maxTxEraRecheckBackoff)
 		poll(t, f)
 
 		set := f.b.txEraRetry.Load()
-		require.Equal(t, 2, set.faulted)
-		require.Zero(t, set.later)
-		require.Equal(t, defaultTxEraRecheckMinInterval, time.Duration(f.b.txEraProbeBackoff.Load()))
+		require.Len(t, set.faulted, 2)
+		require.Empty(t, set.later)
+		require.Zero(t, set.backoff)
+		require.False(t, set.faultsDue(time.Minute), "the first faults of the set wait from now")
 		require.False(t, f.b.txEraProbeFound.Load())
 	})
 
@@ -615,14 +671,42 @@ func TestProbeTxEraRetries(t *testing.T) {
 		// a reload completed while the probe ran: its set stays
 		own := &txEraRetrySet{lo: 200}
 		f.b.txEraRetry.Store(own)
-		f.b.probeTxEraRetries(t.Context(), set)
+		f.b.probeTxEraRetries(t.Context(), set, true, false)
 		require.Same(t, own, f.b.txEraRetry.Load())
 
 		// another era: its reload rechecks them anew
 		f.b.txEraRetry.Store(set)
 		f.stp.Era.Store(&[2]uint32{300, 399})
-		f.b.probeTxEraRetries(t.Context(), set)
+		f.b.probeTxEraRetries(t.Context(), set, true, false)
 		require.Nil(t, f.b.txEraRetry.Load())
+
+		f.b.txEraRetry.Store(set)
+		f.b.startTxEraProbe(t.Context())
+		require.Nil(t, f.b.txEraRetry.Load(), "and is dropped before a probe starts")
+	})
+
+	t.Run("a probe that outlives an era change records nothing, and leaves the new era's verdicts", func(t *testing.T) {
+		f := newRecheckFixture()
+		txs := unminedTxs("fault")
+		f.fault[txs[0].Node.Hash] = true
+
+		_, _, err := f.run(t.Context(), txs, []uint32{199})
+		require.NoError(t, err)
+
+		// the next era's reload starts, and records a verdict, while the probe checks
+		verdicts := &f.stp.Verdicts
+		gen := verdicts.NextGen(300)
+		other := chainhash.HashH([]byte("other"))
+		verdicts.Record(300, gen, other, true)
+
+		delete(f.fault, txs[0].Node.Hash)
+		out := &txEraRetrySet{lo: 200}
+		passed, _, err := f.b.recheckTxEraRetries(t.Context(), []TxToRecheck{txToRecheck(txs[0])}, TxRecheckAt{Height: 200}, out)
+		require.NoError(t, err)
+		require.Zero(t, passed, "nothing to admit")
+
+		ok, seen := verdicts.Lookup(300, other)
+		require.True(t, ok && seen, "the new era's verdicts stay")
 	})
 }
 
@@ -647,7 +731,7 @@ func (s *unlockFailingStore) SetLocked(context.Context, []chainhash.Hash, bool) 
 }
 
 // TestLoadUnminedTransactionsFinishesTheRecheckOnlyOnSuccess pins that a load's recheck record
-// (the verdicts it keeps, the transactions it hands to the probe) is applied only once every step
+// (the verdicts it keeps, the transactions it holds for the probe) is applied only once every step
 // of it, the last unlock included, has succeeded; the start-up load's as a reset's.
 func TestLoadUnminedTransactionsFinishesTheRecheckOnlyOnSuccess(t *testing.T) {
 	tests := []struct {
@@ -666,18 +750,27 @@ func TestLoadUnminedTransactionsFinishesTheRecheckOnlyOnSuccess(t *testing.T) {
 
 			items := setupBlockAssemblyTest(t)
 			ba := items.blockAssembler
-			ba.utxoStore = &unlockFailingStore{Store: items.utxoStore, fail: tt.fail, batch: []*utxostore.UnminedTransaction{
-				{Node: &subtree.Node{Hash: chainhash.HashH([]byte("locked")), Fee: 1, SizeInBytes: 250}, TxInpoints: &subtree.TxInpoints{}, Locked: true, UnminedSince: 1},
-			}}
+			locked := &utxostore.UnminedTransaction{Node: &subtree.Node{Hash: chainhash.HashH([]byte("locked")), Fee: 1, SizeInBytes: 250}, TxInpoints: &subtree.TxInpoints{}, Locked: true, UnminedSince: 2}
+			ba.utxoStore = &unlockFailingStore{Store: items.utxoStore, fail: tt.fail, batch: []*utxostore.UnminedTransaction{locked}}
+
+			// every check faults, so the load holds what it rechecks
+			ba.txRechecker = func(_ context.Context, txs []TxToRecheck, _ TxRecheckAt, _ func()) ([]error, error) {
+				verdicts := make([]error, len(txs))
+				for i := range verdicts {
+					verdicts[i] = errors.NewProcessingError("blob missing")
+				}
+
+				return verdicts, nil
+			}
 
 			before := &txEraRetrySet{lo: 1}
 			ba.txEraRetry.Store(before)
 
-			// an era, so the load runs the recheck's filter
-			_, tip := ba.CurrentBlock()
-			ba.subtreeProcessor.SetTxEra(tip + 1)
-			_, _, hasEra := ba.subtreeProcessor.TxEra()
+			// a later era than the transaction's, so the load rechecks it
+			ba.subtreeProcessor.SetTxEra(ba.settings.ChainCfgParams.GenesisActivationHeight)
+			lo, _, hasEra := ba.subtreeProcessor.TxEra()
 			require.True(t, hasEra)
+			require.Greater(t, lo, uint32(2))
 
 			err := ba.loadUnminedTransactions(t.Context(), tt.isReload)
 			require.Nil(t, ba.txEraReload, "the record is dropped either way")
@@ -688,7 +781,10 @@ func TestLoadUnminedTransactionsFinishesTheRecheckOnlyOnSuccess(t *testing.T) {
 				require.Same(t, before, ba.txEraRetry.Load(), "a failed reload applies nothing")
 			} else {
 				require.NoError(t, err)
-				require.Nil(t, ba.txEraRetry.Load(), "a load that succeeded applies its record")
+
+				set := ba.txEraRetry.Load()
+				require.NotNil(t, set, "a load that succeeded applies its record")
+				require.Equal(t, []TxToRecheck{txToRecheck(locked)}, set.faulted, "and holds the transaction it kept out for the probe")
 			}
 		})
 	}

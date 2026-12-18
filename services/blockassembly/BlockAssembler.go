@@ -139,14 +139,11 @@ type BlockAssembler struct {
 	// txEraReload is the recheck record of the reload in progress (loadUnminedTransactions).
 	txEraReload *txEraReload
 	// txEraRetry is what the last completed reload kept out for a fault or until later, which
-	// probeTxEraRetries checks again; txEraProbing is set while a probe runs, txEraProbeBackoff is
-	// the wait before the next while probes keep faulting, and txEraProbeFound is set when a probe
-	// recorded a verdict, for pollTxEraRecheck to reset on. Atomics: a reload finishes on the
-	// subtree processor's goroutine, and a probe runs on its own.
-	txEraRetry        atomic.Pointer[txEraRetrySet]
-	txEraProbing      atomic.Bool
-	txEraProbeBackoff atomic.Int64
-	txEraProbeFound   atomic.Bool
+	// probeTxEraRetries checks again; txEraProbing is set while a probe runs, and txEraProbeFound
+	// when a probe found a transaction that passed, which a reset then admits.
+	txEraRetry      atomic.Pointer[txEraRetrySet]
+	txEraProbing    atomic.Bool
+	txEraProbeFound atomic.Bool
 
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than

@@ -56,9 +56,12 @@ type TxRechecker func(ctx context.Context, txs []TxToRecheck, at TxRecheckAt, be
 
 // RecheckLaterError is a TxRechecker verdict that holds only for the block checked: the
 // transaction is not valid there for a reason the chain's growth can end, such as a relative or
-// absolute lock, or a coinbase maturity, not reached yet.
+// absolute lock, or a coinbase maturity, not reached yet. NotBefore is the lowest height it may be
+// valid at, when the reason gives one (a height lock or a maturity), else 0: block assembly does
+// not check it again before that height.
 type RecheckLaterError struct {
-	Err error
+	Err       error
+	NotBefore uint32
 }
 
 // NewRecheckLaterError marks err as a verdict that holds only for the block checked.
@@ -66,27 +69,37 @@ func NewRecheckLaterError(err error) *RecheckLaterError {
 	return &RecheckLaterError{Err: err}
 }
 
+// NewRecheckLaterErrorFrom is NewRecheckLaterError for a transaction not valid before notBefore.
+func NewRecheckLaterErrorFrom(err error, notBefore uint32) *RecheckLaterError {
+	return &RecheckLaterError{Err: err, NotBefore: notBefore}
+}
+
 func (e *RecheckLaterError) Error() string { return "not yet: " + e.Err.Error() }
 
 func (e *RecheckLaterError) Unwrap() error { return e.Err }
 
-// IsRecheckLater reports whether verdict is, or wraps, a RecheckLaterError. It walks the chain
-// itself: errors.As stops at the first *errors.Error it meets.
+// IsRecheckLater reports whether verdict is, or wraps, a RecheckLaterError.
 func IsRecheckLater(verdict error) bool {
+	return asRecheckLater(verdict) != nil
+}
+
+// asRecheckLater returns the RecheckLaterError verdict is or wraps, or nil. It walks the chain
+// itself: errors.As stops at the first *errors.Error it meets.
+func asRecheckLater(verdict error) *RecheckLaterError {
 	for err := verdict; err != nil; {
-		if _, ok := err.(*RecheckLaterError); ok {
-			return true
+		if later, ok := err.(*RecheckLaterError); ok {
+			return later
 		}
 
 		wrapper, ok := err.(interface{ Unwrap() error })
 		if !ok {
-			return false
+			return nil
 		}
 
 		err = wrapper.Unwrap()
 	}
 
-	return false
+	return nil
 }
 
 // A TxRechecker call checks at most txEraRecheckChunk transactions, and no more than
@@ -110,6 +123,11 @@ const defaultTxEraRecheckMinInterval = 30 * time.Second
 // again: it doubles from txEraRecheckMinInterval while their checks keep faulting.
 const maxTxEraRecheckBackoff = 30 * time.Minute
 
+// txEraRetryMax caps the transactions a reload hands to the probe (txEraRetrySet). One past it is
+// not held (subtreeprocessor.TxEraVerdicts.Hold): a late copy of it asks for a reset, whose reload
+// checks it again, as before the probe. Tests lower it.
+var txEraRetryMax = 1 << 16
+
 // WithTxRechecker makes block assembly recheck, under the next block's rules, each unmined
 // transaction a reload would keep out for being validated under an earlier era's rules, and
 // admit the ones that pass. Without it they stay out.
@@ -130,6 +148,8 @@ type txEraReload struct {
 	// reload meets (subtreeprocessor.TxEraVerdicts). Set by the first batch.
 	lo, next, gen uint32
 	started       bool
+	// tip is the tip the reload checked on.
+	tip uint32
 	// below counts the transactions validated below the era.
 	below    int
 	checked  int
@@ -139,9 +159,35 @@ type txEraReload struct {
 	admitted int
 	sample   error
 	fault    error
-	// retry is every transaction kept out for a fault or a RecheckLaterError, checked again
-	// later (probeTxEraRetries).
-	retry []TxToRecheck
+	// faultedTxs and laterTxs are the transactions kept out for a fault and until later, held for
+	// probeTxEraRetries, at most txEraRetryMax together.
+	faultedTxs []TxToRecheck
+	laterTxs   []txEraLaterTx
+}
+
+// txEraLaterTx is a transaction kept out until later, and the lowest height it may be valid at
+// (RecheckLaterError.NotBefore).
+type txEraLaterTx struct {
+	tx        TxToRecheck
+	notBefore uint32
+}
+
+// hold holds tx for the probe, while the reload holds fewer than txEraRetryMax, and reports
+// whether it did.
+func (rl *txEraReload) hold(verdicts *subtreeprocessor.TxEraVerdicts, tx TxToRecheck, later bool, notBefore uint32) bool {
+	if len(rl.faultedTxs)+len(rl.laterTxs) >= txEraRetryMax {
+		return false
+	}
+
+	if later {
+		rl.laterTxs = append(rl.laterTxs, txEraLaterTx{tx: tx, notBefore: notBefore})
+	} else {
+		rl.faultedTxs = append(rl.faultedTxs, tx)
+	}
+
+	verdicts.Hold(rl.lo, rl.gen, tx.Hash)
+
+	return true
 }
 
 // newTxEraReload starts the recheck record of one reload.
@@ -195,8 +241,8 @@ func (b *BlockAssembler) finishTxEraReload(rl *txEraReload) {
 	b.subtreeProcessor.TxEraVerdicts().Prune(rl.lo, rl.gen)
 
 	var retry *txEraRetrySet
-	if len(rl.retry) > 0 {
-		retry = &txEraRetrySet{lo: rl.lo, txs: rl.retry, faulted: rl.faulted, later: rl.later, tip: rl.next - 1, checked: time.Now()}
+	if len(rl.faultedTxs)+len(rl.laterTxs) > 0 {
+		retry = &txEraRetrySet{lo: rl.lo, faulted: rl.faultedTxs, later: rl.laterTxs, faultChecked: time.Now(), tip: rl.tip}
 	}
 
 	b.txEraRetry.Store(retry)
@@ -231,7 +277,7 @@ func (b *BlockAssembler) recheckOutOfEra(ctx context.Context, rl *txEraReload, t
 	tipHeader, tip := b.CurrentBlock()
 
 	if !rl.started {
-		rl.lo, rl.next, rl.gen, rl.started = lo, txEraRecheckHeight(tip, lo, hi), verdicts.NextGen(lo), true
+		rl.lo, rl.next, rl.tip, rl.gen, rl.started = lo, txEraRecheckHeight(tip, lo, hi), tip, verdicts.NextGen(lo), true
 	}
 
 	passed := make(map[chainhash.Hash]struct{})
@@ -420,7 +466,7 @@ func classifyTxEraVerdict(verdict error) txEraVerdict {
 
 // recordTxEraVerdicts remembers the verdicts of the transactions of chunk, indexes in heights, for
 // the era, and moves the ones that passed to the next height. A fault or a RecheckLaterError is
-// not remembered: its transaction goes to rl.retry.
+// held instead (txEraReload.hold), for probeTxEraRetries.
 func (b *BlockAssembler) recordTxEraVerdicts(verdicts *subtreeprocessor.TxEraVerdicts, rl *txEraReload, heights []uint32, chunk []int, txs []TxToRecheck, results []error, passed map[chainhash.Hash]struct{}) {
 	for j, i := range chunk {
 		hash := txs[j].Hash
@@ -434,7 +480,7 @@ func (b *BlockAssembler) recordTxEraVerdicts(verdicts *subtreeprocessor.TxEraVer
 			passed[hash] = struct{}{}
 		case txEraFaulted:
 			rl.faulted++
-			rl.retry = append(rl.retry, txs[j])
+			rl.hold(verdicts, txs[j], false, 0)
 
 			if rl.fault == nil {
 				rl.fault = verdict
@@ -444,7 +490,7 @@ func (b *BlockAssembler) recordTxEraVerdicts(verdicts *subtreeprocessor.TxEraVer
 		case txEraLater:
 			rl.checked++
 			rl.later++
-			rl.retry = append(rl.retry, txs[j])
+			rl.hold(verdicts, txs[j], true, asRecheckLater(verdict).NotBefore)
 
 			b.logger.Debugf("[recheckOutOfEra][%s] not valid yet under the rules of height %d; kept out until a block arrives: %v", hash, rl.next, verdict)
 		default:
@@ -461,38 +507,59 @@ func (b *BlockAssembler) recordTxEraVerdicts(verdicts *subtreeprocessor.TxEraVer
 	}
 }
 
-// txEraRetrySet is what the last completed reload kept out for a fault or until later
-// (finishTxEraReload), for probeTxEraRetries; a probe replaces it with what is still kept out.
+// txEraRetrySet is what the last completed reload held for a fault or until later
+// (finishTxEraReload), for probeTxEraRetries; a probe replaces it with what is still held. Each
+// kind is due on its own: the faulted ones once their backoff has passed, a later one once a block
+// has arrived and the next height reaches its NotBefore.
 type txEraRetrySet struct {
-	lo  uint32
-	txs []TxToRecheck
-	// faulted and later count the transactions of txs kept out for a fault and until later.
-	faulted, later int
-	// tip and checked are the tip and the time txs were last checked at.
-	tip     uint32
-	checked time.Time
+	lo      uint32
+	faulted []TxToRecheck
+	later   []txEraLaterTx
+	// backoff is the wait, past txEraRecheckMinInterval, before the faulted ones are checked again,
+	// and faultChecked when they last were. A new set starts with none.
+	backoff      time.Duration
+	faultChecked time.Time
+	// tip is the tip the later ones were last checked on.
+	tip uint32
 }
 
-// txEraProbeDue reports whether the set is due for another check: one kept out for a fault once
-// wait has passed since the last check, one kept out until later once a block has arrived.
-func (s *txEraRetrySet) txEraProbeDue(tip uint32, wait time.Duration) bool {
-	return s.faulted > 0 && time.Since(s.checked) >= wait || s.later > 0 && tip != s.tip
+// faultsDue reports whether the faulted ones are due: wait has passed since they were checked.
+func (s *txEraRetrySet) faultsDue(interval time.Duration) bool {
+	return len(s.faulted) > 0 && time.Since(s.faultChecked) >= max(interval, s.backoff)
+}
+
+// laterDue reports whether a later one is due on tip, with next the height checked at.
+func (s *txEraRetrySet) laterDue(tip, next uint32) bool {
+	if tip == s.tip {
+		return false
+	}
+
+	for _, l := range s.later {
+		if l.notBefore <= next {
+			return true
+		}
+	}
+
+	return false
 }
 
 // pollTxEraRecheck runs on the heartbeat tick of the main loop. It takes a request from the
-// dequeue (TakeTxEraRecheckRequested), or from a probe that found a verdict for a transaction kept
-// out (probeTxEraRetries), and, once txEraRecheckMinInterval has passed since the last reset,
-// queues a reset whose reload rechecks the transaction. A request stays pending until a reset
-// completes, so a failed one is retried on a later tick. When resetCh is full a reset is already
-// queued, and its reload rechecks too. While halted on a deep reorg it waits, as
-// requeueRefusedReset does: the halt would refuse the reset. It also starts a probe when one is
-// due.
+// dequeue (TakeTxEraRecheckRequested), and one from a probe that found a transaction that passed
+// (probeTxEraRetries), and, once txEraRecheckMinInterval has passed since the last reset, queues
+// a reset whose reload admits the transaction. A request stays pending until a reset completes, so
+// a failed one is retried on a later tick. When resetCh is full a reset is already queued, and its
+// reload rechecks too. While halted on a deep reorg it waits, as requeueRefusedReset does: the halt
+// would refuse the reset. It also starts a probe when one is due.
 func (b *BlockAssembler) pollTxEraRecheck(ctx context.Context) {
 	if b.txRechecker == nil {
 		return
 	}
 
-	if b.subtreeProcessor.TakeTxEraRecheckRequested() || b.txEraProbeFound.Swap(false) {
+	// both taken, so neither stays set for a later tick
+	requested := b.subtreeProcessor.TakeTxEraRecheckRequested()
+	found := b.txEraProbeFound.Swap(false)
+
+	if requested || found {
 		b.txEraRecheckPending = true
 	}
 
@@ -512,113 +579,151 @@ func (b *BlockAssembler) pollTxEraRecheck(ctx context.Context) {
 	b.lastResetDone = time.Now()
 }
 
-// startTxEraProbe starts probeTxEraRetries when the retry set is due and no probe is running.
+// startTxEraProbe starts probeTxEraRetries when part of the retry set is due and no probe is
+// running. A set for another era than the current one is dropped: that era's reload rechecks its
+// transactions anew. The probe runs in b.wg, so Wait waits for it.
 func (b *BlockAssembler) startTxEraProbe(ctx context.Context) {
 	set := b.txEraRetry.Load()
 	if set == nil {
 		return
 	}
 
-	_, tip := b.CurrentBlock()
-	wait := max(b.txEraRecheckInterval(), time.Duration(b.txEraProbeBackoff.Load()))
-
-	if !set.txEraProbeDue(tip, wait) || !b.txEraProbing.CompareAndSwap(false, true) {
-		return
-	}
-
-	go func() {
-		defer b.txEraProbing.Store(false)
-
-		b.probeTxEraRetries(ctx, set)
-	}()
-}
-
-// probeTxEraRetries checks again the transactions the last reload kept out for a fault or until
-// later, outside any reload, so a fault that persists or a lock not met yet costs a check of those
-// transactions, not a reset. A verdict that holds for the era is remembered, and asks for a reset
-// (txEraProbeFound), whose reload admits the ones that passed and their descendants. The others
-// stay in the set for the next probe. While checks keep faulting with no verdict found, the wait
-// before the next probe doubles, up to maxTxEraRecheckBackoff.
-func (b *BlockAssembler) probeTxEraRetries(ctx context.Context, set *txEraRetrySet) {
 	lo, hi, ok := b.subtreeProcessor.TxEra()
 	if !ok || lo != set.lo {
-		// another era: its reload rechecks them anew
 		b.txEraRetry.CompareAndSwap(set, nil)
 		return
 	}
 
-	next, found, err := b.recheckTxEraRetries(ctx, set, lo, hi)
+	_, tip := b.CurrentBlock()
+	faults := set.faultsDue(b.txEraRecheckInterval())
+	laters := set.laterDue(tip, txEraRecheckHeight(tip, lo, hi))
 
-	stillOut := next
-	if len(next.txs) == 0 {
-		stillOut = nil
+	if !faults && !laters || !b.txEraProbing.CompareAndSwap(false, true) {
+		return
+	}
+
+	b.wg.Add(1)
+
+	go func() {
+		defer b.wg.Done()
+		defer b.txEraProbing.Store(false)
+
+		b.probeTxEraRetries(ctx, set, faults, laters)
+	}()
+}
+
+// probeTxEraRetries checks again, outside any reload, the held transactions of set that are due:
+// the faulted ones when faults is set, and when laters is set the later ones whose NotBefore the
+// next height reaches. A fault that persists or a lock not met yet so costs a check of those
+// transactions, not a reset. A verdict that holds for the era is recorded
+// (subtreeprocessor.TxEraVerdicts.Resolve); a pass asks for a reset (txEraProbeFound), whose
+// reload admits it and its descendants, and a refusal keeps it out with no reset. The others stay
+// held. While the faulted ones keep faulting their backoff doubles, up to maxTxEraRecheckBackoff.
+func (b *BlockAssembler) probeTxEraRetries(ctx context.Context, set *txEraRetrySet, faults, laters bool) {
+	lo, hi, ok := b.subtreeProcessor.TxEra()
+	if !ok || lo != set.lo {
+		b.txEraRetry.CompareAndSwap(set, nil)
+		return
+	}
+
+	tipHeader, tip := b.CurrentBlock()
+	next := txEraRecheckHeight(tip, lo, hi)
+	out := &txEraRetrySet{lo: lo, faulted: set.faulted, later: set.later, backoff: set.backoff, faultChecked: set.faultChecked, tip: set.tip}
+
+	var check []TxToRecheck
+
+	if faults {
+		check = append(check, set.faulted...)
+		out.faulted, out.faultChecked = nil, time.Now()
+	}
+
+	if laters {
+		out.later, out.tip = nil, tip
+
+		for _, l := range set.later {
+			if l.notBefore <= next {
+				check = append(check, l.tx)
+			} else {
+				out.later = append(out.later, l)
+			}
+		}
+	}
+
+	at, err := b.txEraRecheckAt(ctx, tipHeader, tip, next)
+	passed, refused := 0, 0
+
+	if err == nil {
+		passed, refused, err = b.recheckTxEraRetries(ctx, check, at, out)
+	} else {
+		out.faulted = append(out.faulted, check...)
+	}
+
+	switch {
+	case faults && len(out.faulted) > 0:
+		out.backoff = min(max(2*set.backoff, b.txEraRecheckInterval()), maxTxEraRecheckBackoff)
+	case faults:
+		out.backoff = 0
+	case len(set.faulted) == 0 && len(out.faulted) > 0:
+		// the first faults of the set wait from now
+		out.backoff, out.faultChecked = 0, time.Now()
+	}
+
+	stillHeld := out
+	if len(out.faulted)+len(out.later) == 0 {
+		stillHeld = nil
 	}
 
 	// a reload completed meanwhile has its own set
-	b.txEraRetry.CompareAndSwap(set, stillOut)
+	b.txEraRetry.CompareAndSwap(set, stillHeld)
 
-	switch {
-	case found > 0:
-		b.txEraProbeBackoff.Store(0)
+	if passed > 0 {
 		b.txEraProbeFound.Store(true)
-	case next.faulted > 0:
-		backoff := min(max(2*time.Duration(b.txEraProbeBackoff.Load()), b.txEraRecheckInterval()), maxTxEraRecheckBackoff)
-		b.txEraProbeBackoff.Store(int64(backoff))
 	}
 
-	if found > 0 || err != nil {
-		b.logger.Infof("[recheckOutOfEra] checked again %d transactions kept out: %d have a verdict now, so a reset admits the ones that passed; %d still not valid yet, %d still kept out for a fault (%v)",
-			len(set.txs), found, next.later, next.faulted, err)
+	if passed > 0 || refused > 0 || err != nil {
+		b.logger.Infof("[recheckOutOfEra] checked again %d transactions held: %d passed, so a reset admits them; %d not valid; %d still not valid yet, %d still held for a fault (%v)",
+			len(check), passed, refused, len(out.later), len(out.faulted), err)
 	}
 }
 
-// recheckTxEraRetries checks the transactions of set at the next block, records the verdicts that
-// hold for the era, and returns what is still kept out and how many verdicts it recorded. A check
-// of a whole chunk that fails keeps it, and the rest, out for a fault.
-func (b *BlockAssembler) recheckTxEraRetries(ctx context.Context, set *txEraRetrySet, lo, hi uint32) (*txEraRetrySet, int, error) {
-	tipHeader, tip := b.CurrentBlock()
+// recheckTxEraRetries checks txs at at, resolves the verdicts that hold for the era, and adds the
+// ones still held to out. It returns how many passed and how many were refused. A check of a whole
+// chunk that fails holds it, and the rest, for a fault.
+func (b *BlockAssembler) recheckTxEraRetries(ctx context.Context, txs []TxToRecheck, at TxRecheckAt, out *txEraRetrySet) (passed, refused int, err error) {
 	verdicts := b.subtreeProcessor.TxEraVerdicts()
-	gen := verdicts.Gen(lo)
-	next := &txEraRetrySet{lo: lo, tip: tip, checked: time.Now()}
-	found := 0
 
-	at, err := b.txEraRecheckAt(ctx, tipHeader, tip, txEraRecheckHeight(tip, lo, hi))
+	for start := 0; start < len(txs); {
+		end := txEraRecheckChunkEnd(txs, start)
 
-	for start := 0; start < len(set.txs); {
-		end := txEraRecheckChunkEnd(set.txs, start)
-
-		var results []error
-		if err == nil {
-			results, err = b.callTxRechecker(ctx, set.txs[start:end], at, nil)
-		}
-
-		if err != nil {
-			next.txs = append(next.txs, set.txs[start:]...)
-			next.faulted += len(set.txs) - start
-
-			return next, found, err
+		results, callErr := b.callTxRechecker(ctx, txs[start:end], at, nil)
+		if callErr != nil {
+			out.faulted = append(out.faulted, txs[start:]...)
+			return passed, refused, callErr
 		}
 
 		for j, verdict := range results {
-			tx := set.txs[start+j]
+			tx := txs[start+j]
 
 			switch classifyTxEraVerdict(verdict) {
-			case txEraPassed, txEraRefused:
-				verdicts.Record(lo, gen, tx.Hash, verdict == nil)
-				found++
+			case txEraPassed:
+				if verdicts.Resolve(out.lo, tx.Hash, true) {
+					passed++
+				}
+			case txEraRefused:
+				if verdicts.Resolve(out.lo, tx.Hash, false) {
+					refused++
+				}
 			case txEraLater:
-				next.txs = append(next.txs, tx)
-				next.later++
+				out.later = append(out.later, txEraLaterTx{tx: tx, notBefore: asRecheckLater(verdict).NotBefore})
 			default:
-				next.txs = append(next.txs, tx)
-				next.faulted++
+				out.faulted = append(out.faulted, tx)
 			}
 		}
 
 		start = end
 	}
 
-	return next, found, nil
+	return passed, refused, nil
 }
 
 // txEraRecheckInterval is txEraRecheckMinInterval, or its default.

@@ -254,7 +254,7 @@ func ApplyParentOutputs(tx *bt.Tx, answers []utxo.ParentOutput) ([]uint32, error
 }
 
 // BatchInputParents is InputParents for many transactions: it reads each distinct parent once,
-// with one BatchDecorate, and resolves it once. errs has, per transaction, a processing error when
+// with BatchDecorateInChunks, and resolves it once. errs has, per transaction, a processing error when
 // a read of one of its parents failed, or else TX_MISSING_PARENT when the store does not hold one;
 // a fault on one input wins over a missing parent on another, as in the validator. err is set only
 // when the store call itself failed. coinbaseHeight is as for InputParents.
@@ -275,10 +275,8 @@ func BatchInputParents(ctx context.Context, utxoStore utxo.Store, txs []*bt.Tx, 
 		}
 	}
 
-	if len(unresolved) > 0 {
-		if err = utxoStore.BatchDecorate(ctx, unresolved, read...); err != nil {
-			return nil, nil, errors.NewProcessingError("[BatchInputParents] failed to read %d parents", len(unresolved), err)
-		}
+	if err = BatchDecorateInChunks(ctx, utxoStore, unresolved, read...); err != nil {
+		return nil, nil, errors.NewProcessingError("[BatchInputParents] failed to read %d parents", len(unresolved), err)
 	}
 
 	resolved := make([]batchParent, len(unresolved))
@@ -294,6 +292,21 @@ func BatchInputParents(ctx context.Context, utxoStore utxo.Store, txs []*bt.Tx, 
 	}
 
 	return parents, errs, nil
+}
+
+// MaxBatchReadKeys is the most keys BatchDecorateInChunks asks the store for in one call, below
+// Aerospike's default batch-max-requests of 5,000, which refuses a larger batch whole.
+const MaxBatchReadKeys = 4096
+
+// BatchDecorateInChunks is utxoStore.BatchDecorate of items, in calls of at most MaxBatchReadKeys.
+func BatchDecorateInChunks(ctx context.Context, utxoStore utxo.Store, items []*utxo.UnresolvedMetaData, read ...fields.FieldName) error {
+	for start := 0; start < len(items); start += MaxBatchReadKeys {
+		if err := utxoStore.BatchDecorate(ctx, items[start:min(start+MaxBatchReadKeys, len(items))], read...); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // batchParent is one distinct parent BatchInputParents read: missing when the store does not hold

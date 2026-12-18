@@ -118,11 +118,12 @@ func TestTxEra_DequeueDropsOtherRulesAndDescendants(t *testing.T) {
 func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 	tests := []struct {
 		name string
-		// height is the dequeued parent's; passed and failed its verdict for the era; inMap that
-		// the template holds it already.
+		// height is the dequeued parent's; passed, failed and held its verdict for the era; inMap
+		// that the template holds it already.
 		height        uint32
 		passed        bool
 		failed        bool
+		held          bool
 		inMap         bool
 		wantAdmitted  bool
 		wantRequested bool
@@ -131,6 +132,7 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 		{name: "above the era: dropped, no recheck", height: 250},
 		{name: "below the era, refused: dropped, not asked again", height: 99, failed: true},
 		{name: "below the era, passed: a late copy is admitted", height: 99, passed: true, wantAdmitted: true},
+		{name: "below the era, held for block assembly's probe: dropped, not asked again", height: 99, held: true},
 		{name: "below the era, in the template: a late copy is admitted", height: 99, inMap: true, wantAdmitted: true},
 	}
 
@@ -141,8 +143,13 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 
 			f := newTxEraFixture()
 
-			if tt.passed || tt.failed {
-				stp.TxEraVerdicts().Record(100, 0, f.parent, tt.passed)
+			gen := stp.TxEraVerdicts().NextGen(100)
+
+			switch {
+			case tt.passed || tt.failed:
+				stp.TxEraVerdicts().Record(100, gen, f.parent, tt.passed)
+			case tt.held:
+				stp.TxEraVerdicts().Hold(100, gen, f.parent)
 			}
 
 			if tt.inMap {
@@ -171,6 +178,10 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 		var v TxEraVerdicts
 
 		a, b, c := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}
+
+		v.Record(100, 0, a, true)
+		require.Zero(t, v.Len(), "no reload started an era: nothing is recorded")
+
 		gen := v.NextGen(100)
 		v.Record(100, gen, a, true)
 		v.Record(100, gen, b, false)
@@ -184,14 +195,13 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 
 		// the next reload meets b, and records c again
 		next := v.NextGen(100)
-		require.Equal(t, next, v.Gen(100))
 
-		ok, seen = v.Mark(100, next, b)
-		require.True(t, seen)
+		ok, known := v.Mark(100, next, b)
+		require.True(t, known)
 		require.False(t, ok)
 
-		_, seen = v.Mark(100, next, chainhash.Hash{4})
-		require.False(t, seen, "no verdict to mark")
+		_, known = v.Mark(100, next, chainhash.Hash{4})
+		require.False(t, known, "no verdict to mark")
 
 		v.Record(100, next, c, true)
 		v.Prune(100, next)
@@ -200,8 +210,41 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 		_, seen = v.Lookup(100, a)
 		require.False(t, seen)
 
+		// writes for another era than the latest reload's are dropped, and leave its verdicts
+		v.Record(200, next, a, true)
+		v.Hold(200, next, a)
+		require.False(t, v.Resolve(200, b, true))
+		v.Prune(200, next)
+		require.Equal(t, 2, v.Len())
+
 		v.Prune(200, v.NextGen(200))
 		require.Zero(t, v.Len(), "a new era starts empty")
+	})
+
+	t.Run("a held verdict: seen by the dequeue, unknown to a reload, resolved by the probe", func(t *testing.T) {
+		var v TxEraVerdicts
+
+		held, other := chainhash.Hash{1}, chainhash.Hash{2}
+		gen := v.NextGen(100)
+		v.Hold(100, gen, held)
+
+		ok, seen := v.Lookup(100, held)
+		require.True(t, seen && !ok, "the dequeue drops a late copy without asking")
+
+		_, known := v.Mark(100, gen, held)
+		require.False(t, known, "a reload checks it again")
+
+		require.False(t, v.Resolve(100, other, true), "only a held one is resolved")
+
+		// a reload starts while the probe checks: the probe's pass is stamped as that reload, so
+		// its prune keeps it
+		next := v.NextGen(100)
+		require.True(t, v.Resolve(100, held, true))
+		v.Prune(100, next)
+
+		ok, seen = v.Lookup(100, held)
+		require.True(t, ok && seen)
+		require.False(t, v.Resolve(100, held, false), "resolved once")
 	})
 
 	t.Run("a reload takes the recheck request before its scan, and a failed one puts it back", func(t *testing.T) {
@@ -368,7 +411,7 @@ func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 
 			if tt.verdict != nil {
 				for _, node := range st.Nodes[1:] {
-					stp.TxEraVerdicts().Record(100, 0, node.Hash, *tt.verdict)
+					stp.TxEraVerdicts().Record(100, stp.TxEraVerdicts().NextGen(100), node.Hash, *tt.verdict)
 				}
 			}
 

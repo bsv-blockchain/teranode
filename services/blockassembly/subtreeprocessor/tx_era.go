@@ -201,8 +201,9 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 // whether it asks block assembly to recheck it. A transaction validated below the era that block
 // assembly's recheck passed (TxEraVerdicts), or that is in the template already, takes the era's
 // lowest height: a late copy still carrying its old height must not drop it, and with it its
-// descendants, after the recheck admitted it. One whose recheck failed keeps its height and is
-// dropped without asking again; any other below the era asks for a recheck.
+// descendants, after the recheck admitted it. One whose recheck failed, or that is held for
+// block assembly's probe, keeps its height and is dropped without asking again: the probe is its
+// way back. Any other below the era asks for a recheck.
 func (stp *SubtreeProcessor) rechecked(era *txEra, hash chainhash.Hash, height uint32) (uint32, bool) {
 	if !era.below(height) {
 		return height, false
@@ -220,24 +221,40 @@ func (stp *SubtreeProcessor) rechecked(era *txEra, hash chainhash.Hash, height u
 	}
 }
 
+// txEraPassed reports whether a transaction validated at height below era passed block assembly's
+// recheck under era's rules.
+func (stp *SubtreeProcessor) txEraPassed(era *txEra, hash chainhash.Hash, height uint32) bool {
+	if !era.below(height) {
+		return false
+	}
+
+	passed, _ := stp.txEraVerdicts.Lookup(era.lo, hash)
+
+	return passed
+}
+
 // TxEraVerdicts returns block assembly's recheck verdicts for the current era.
 func (stp *SubtreeProcessor) TxEraVerdicts() *TxEraVerdicts {
 	return &stp.txEraVerdicts
 }
 
-// TxEraVerdicts remembers, for the era starting at lo, whether each transaction block assembly
-// rechecked under that era's rules passed. Block assembly records only verdicts that hold for the
-// era: a refusal that depends on the height or time (finality, coinbase maturity, a relative lock)
-// is not recorded, and is checked again once a block arrives. Each reload stamps the verdicts of
-// the transactions it meets below the era (NextGen, Mark, Record), and keeps only those (Prune),
-// so it holds the unmined transactions validated below the era, not every one ever rechecked; the
-// dequeue reads them (rechecked).
+// TxEraVerdicts remembers, for the era starting at lo, what block assembly's recheck under that
+// era's rules found for each transaction: passed, refused, or held (kept out for a fault or for a
+// lock or maturity not reached yet, and checked again later by block assembly's probe). Block
+// assembly records a refusal only when it holds for the era: one that depends on the height or
+// time is held instead. Each reload stamps the verdicts of the transactions it meets below the era
+// (NextGen, Mark, Record, Hold), and keeps only those (Prune), so it holds the unmined transactions
+// validated below the era, not every one ever rechecked; the dequeue reads them (rechecked), and
+// so does the running cap's readmission.
+//
+// It holds one era at a time, the one the latest reload started (NextGen); a write for another,
+// from a probe that outlived an era change, is dropped.
 //
 // A pass holds for the whole era, wherever it is read: by a reload, by the dequeue for a late copy
-// of the transaction, and by a block moved back. It is not checked again after a reset or reorg
-// onto a fork in the same era with a lower median time, so a transaction final against the old
-// tip's can enter a template on a tip it is not final against. Block assembly has the same limit
-// for an in-era transaction, which it never rechecks.
+// of the transaction, by a block moved back, and by the running cap. It is not checked again after
+// a reset or reorg onto a fork in the same era that unmines one of its parents or has a lower
+// median time, so a transaction valid on the old tip can enter a template on a tip it is not valid
+// on. Block assembly has the same limit for an in-era transaction, which it never rechecks.
 type TxEraVerdicts struct {
 	mu   sync.Mutex
 	lo   uint32
@@ -247,89 +264,137 @@ type TxEraVerdicts struct {
 
 // txEraVerdict is one transaction's verdict, and the stamp of the last reload that met it.
 type txEraVerdict struct {
-	passed bool
-	gen    uint32
+	state txEraState
+	gen   uint32
 }
 
-// eraLocked readies the verdicts for the era starting at lo: emptied if they were for another.
-// v.mu is held.
-func (v *TxEraVerdicts) eraLocked(lo uint32) {
-	if v.byTx == nil || v.lo != lo {
-		v.lo, v.gen = lo, 0
-		v.byTx = make(map[chainhash.Hash]txEraVerdict)
-	}
+// txEraState is what a recheck found for a transaction.
+type txEraState uint8
+
+const (
+	txEraRefused txEraState = iota
+	txEraPassed
+	txEraHeld
+)
+
+// currentLocked reports whether the verdicts are for the era starting at lo. v.mu is held.
+func (v *TxEraVerdicts) currentLocked(lo uint32) bool {
+	return v.byTx != nil && v.lo == lo
 }
 
-// NextGen starts a reload's stamp for the era starting at lo, and returns it.
+// NextGen starts a reload's stamp for the era starting at lo, and returns it. A reload for another
+// era than the verdicts' empties them.
 func (v *TxEraVerdicts) NextGen(lo uint32) uint32 {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	v.eraLocked(lo)
+	if !v.currentLocked(lo) {
+		v.lo, v.gen = lo, 0
+		v.byTx = make(map[chainhash.Hash]txEraVerdict)
+	}
+
 	v.gen++
 
 	return v.gen
 }
 
-// Gen returns the stamp of the latest reload for the era starting at lo.
-func (v *TxEraVerdicts) Gen(lo uint32) uint32 {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	v.eraLocked(lo)
-
-	return v.gen
-}
-
 // Mark returns whether hash passed its recheck for the era starting at lo, and whether it has a
-// verdict at all; one it has is stamped gen.
-func (v *TxEraVerdicts) Mark(lo, gen uint32, hash chainhash.Hash) (passed, seen bool) {
+// verdict that holds for the era (a pass or a refusal); one it has is stamped gen. A held one has
+// none: the reload checks it again.
+func (v *TxEraVerdicts) Mark(lo, gen uint32, hash chainhash.Hash) (passed, known bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	v.eraLocked(lo)
-
-	verdict, seen := v.byTx[hash]
-	if seen {
-		verdict.gen = gen
-		v.byTx[hash] = verdict
+	if !v.currentLocked(lo) {
+		return false, false
 	}
 
-	return verdict.passed, seen
+	verdict, ok := v.byTx[hash]
+	if !ok || verdict.state == txEraHeld {
+		return false, false
+	}
+
+	verdict.gen = gen
+	v.byTx[hash] = verdict
+
+	return verdict.state == txEraPassed, true
 }
 
 // Record remembers hash's verdict for the era starting at lo, stamped gen.
 func (v *TxEraVerdicts) Record(lo, gen uint32, hash chainhash.Hash, passed bool) {
+	state := txEraRefused
+	if passed {
+		state = txEraPassed
+	}
+
+	v.set(lo, gen, hash, state)
+}
+
+// Hold remembers that hash is kept out until checked again, for the era starting at lo, stamped
+// gen.
+func (v *TxEraVerdicts) Hold(lo, gen uint32, hash chainhash.Hash) {
+	v.set(lo, gen, hash, txEraHeld)
+}
+
+func (v *TxEraVerdicts) set(lo, gen uint32, hash chainhash.Hash, state txEraState) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	v.eraLocked(lo)
-	v.byTx[hash] = txEraVerdict{passed: passed, gen: gen}
+	if v.currentLocked(lo) {
+		v.byTx[hash] = txEraVerdict{state: state, gen: gen}
+	}
 }
 
-// Lookup returns whether hash passed its recheck for the era starting at lo, and whether it was
-// rechecked for it at all.
+// Resolve records the verdict a later check found for hash, held for the era starting at lo, and
+// reports whether it did. It is stamped as the latest reload, so a reload that ends meanwhile keeps
+// it. A hash no longer held (a reload since met it, or forgot it) is left as it is.
+func (v *TxEraVerdicts) Resolve(lo uint32, hash chainhash.Hash, passed bool) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if !v.currentLocked(lo) {
+		return false
+	}
+
+	if verdict, ok := v.byTx[hash]; !ok || verdict.state != txEraHeld {
+		return false
+	}
+
+	state := txEraRefused
+	if passed {
+		state = txEraPassed
+	}
+
+	v.byTx[hash] = txEraVerdict{state: state, gen: v.gen}
+
+	return true
+}
+
+// Lookup returns whether hash passed its recheck for the era starting at lo, and whether it has
+// a verdict at all, a held one included.
 func (v *TxEraVerdicts) Lookup(lo uint32, hash chainhash.Hash) (passed, seen bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if v.lo != lo {
+	if !v.currentLocked(lo) {
 		return false, false
 	}
 
 	verdict, seen := v.byTx[hash]
 
-	return verdict.passed, seen
+	return verdict.state == txEraPassed, seen
 }
 
-// Prune forgets every verdict of the era starting at lo not stamped gen, and every verdict of
-// another era. The ones kept move to a new map, so the memory of verdicts forgotten (a mempool
-// drained since the activation) is returned.
+// Prune forgets every verdict of the era starting at lo not stamped gen. The ones kept move to a
+// new map, so the memory of verdicts forgotten (a mempool drained since the activation) is
+// returned. A prune for another era than the verdicts' does nothing.
 func (v *TxEraVerdicts) Prune(lo, gen uint32) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	v.eraLocked(lo)
+	if !v.currentLocked(lo) {
+		return
+	}
 
 	kept := 0
 

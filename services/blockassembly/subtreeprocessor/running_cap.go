@@ -1561,7 +1561,9 @@ var capReadmitReadKeys = 4096
 // the store says: it is still unmined on the longest chain, not in a conflict, and validated under
 // the next block's rules (capValidatedHeight, as admitTxLocked judges an arrival), and each parent
 // outside order is in the pool, mined by a block the processor moved onto (from), or mined on the
-// longest chain in the store. One the store does not hold, or a parent it does not hold, may not. It
+// longest chain in the store. One validated below the era that block assembly's recheck passed
+// (TxEraVerdicts) is under the next block's rules, as rechecked has it for an arrival. One the store
+// does not hold, or a parent it does not hold, may not. It
 // reads the store in batches of at most capReadmitReadKeys keys; tip is the block the pool sits on.
 // waiting marks one that may not yet only because the lane index cannot judge its own position or a
 // parent's now (judge, judgeParent): it is tried again at the next block.
@@ -1666,7 +1668,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 				return nil, nil, err
 			}
 
-			ok[i] = validated == 0 || (validated >= era.lo && validated <= era.hi)
+			ok[i] = !era.excludes(validated) || stp.txEraPassed(era, hash, validated)
 		}
 
 		for _, parent := range drops[i].inpoints.ParentTxHashes {
