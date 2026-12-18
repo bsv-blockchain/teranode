@@ -340,7 +340,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			creating := store.add(t, p, 14, lane.Pack(1, 45), false, func(r *utxo.LaneWindowRecord) { r.Creating = true })
 			// More distinct parents than a create carries positions for. The cap cannot tell whether a
 			// parent is over it, so it skips and locks it.
-			wide := store.add(t, p, 17, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
+			wide := store.add(t, p, 33, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
 				r.ParentLanePositions, r.ParentsNotCarried = nil, true
 			})
 			// Its descendants, each stamped before its parent: a record written again, or validators

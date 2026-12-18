@@ -127,7 +127,7 @@ func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Ha
 		return true
 	}
 
-	// judged already, by filterRoots where the cap only counts
+	// judged already: by filterRoots where the cap only counts, or by closeSkippedOver before the drain
 	if _, ok := r.skipped[hash]; ok {
 		return !r.acts
 	}
@@ -269,15 +269,19 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 // parent ahead of its children by CreatedAt, but a child comes first when its parent's record was
 // written again after it or the validators' clocks disagree, so one read in that order can miss a
 // descendant: it reads sorted again until a read skips nothing new. It reads the sort's local runs,
-// not the store. beat is called every reloadCloseBeatEvery records.
+// not the store. beat is called at the start of each read and every reloadCloseBeatEvery records
+// read, counted across reads.
 func (r *reloadCap) closeSkippedOver(ctx context.Context, sorted *unminedsort.Sorter, beat func()) (reads int, err error) {
 	if r == nil || !r.acts || len(r.skipped) == 0 {
 		return 0, nil
 	}
 
+	n := 0
+
 	for {
 		before := len(r.skipped)
-		n := 0
+
+		beat()
 
 		err = sorted.Scan(ctx, func(tx *utxo.UnminedTransaction) error {
 			if n++; n%reloadCloseBeatEvery == 0 {
@@ -315,7 +319,7 @@ func (r *reloadCap) closeSkippedOver(ctx context.Context, sorted *unminedsort.So
 
 // reloadCloseBeatEvery is how many sorted records closeSkippedOver reads between heartbeats, about
 // half a second's reading.
-const reloadCloseBeatEvery = 1 << 20
+var reloadCloseBeatEvery = 1 << 20
 
 // filterDescendants returns batch and its validated heights, in load order, without the records
 // that spend one the cap skipped. Their lock state did not go through the sort, so each is locked.

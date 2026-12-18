@@ -364,7 +364,10 @@ func TestSorter_ContextCancelAborts(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	require.ErrorIs(t, s.Scan(ctx, func(*utxo.UnminedTransaction) error { return nil }), context.Canceled)
+	scannedCancelled := 0
+
+	require.ErrorIs(t, s.Scan(ctx, func(*utxo.UnminedTransaction) error { scannedCancelled++; return nil }), context.Canceled)
+	require.Zero(t, scannedCancelled, "a scan with a cancelled context reads nothing")
 
 	// a scan cancelled while it reads stops at its next check
 	scanCtx, scanCancel := context.WithCancel(context.Background())
@@ -659,6 +662,8 @@ func TestSorter_CorruptInpoints(t *testing.T) {
 	for i := range s.cur.arena {
 		s.cur.arena[i] = 0xFF
 	}
+
+	require.Error(t, s.Scan(context.Background(), func(*utxo.UnminedTransaction) error { return nil }), "a scan decodes the inpoints too")
 
 	err = s.Drain(context.Background(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
 	require.Error(t, err)

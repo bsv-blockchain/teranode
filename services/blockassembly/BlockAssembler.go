@@ -6286,8 +6286,9 @@ func unminedSortDirs(paths []string) []string {
 // to the subtree processor in batches. isReload is as in
 // loadUnminedTransactionsWithDiskSort.
 func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool) error {
-	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
-	// skipped record as the sorted records drain, parents first.
+	// The running cap (running_cap.go): a record over it is judged as it is read. Where the cap acts,
+	// one spending a skipped record is found by reading the sorted records before the drain
+	// (closeSkippedOver) and left out as they drain; where it only counts, it is counted as they drain.
 	header, height := b.CurrentBlock()
 
 	reloadCap, err := b.newReloadCap(ctx, header, height)
