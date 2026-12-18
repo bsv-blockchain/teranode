@@ -531,8 +531,9 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 	// a position it may hold only queues its read. The reload waits for it, and judges each record by
 	// the one answer its parents were read or left by.
 	t.Run("a cold cache is read back at lanes", func(t *testing.T) {
-		// Lane 3 caps nothing, so only the parent check asks about block 1002's row.
-		takes := map[uint32]map[uint8][]uint64{1002: {3: {18, 20, 22}}, 1003: {1: {40, 42, 44}}}
+		// Lane 3 caps nothing, so only the parent check asks about block 1002's row; lane 2 is capped
+		// below 1,000, so the cap's parent check asks about block 1001's.
+		takes := map[uint32]map[uint8][]uint64{1001: {2: {300, 302}}, 1002: {3: {18, 20, 22}}, 1003: {1: {40, 42, 44}}}
 		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
 			return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
 		}, time.Second)), 900, takes)
@@ -555,6 +556,13 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 		child := store.add(t, parent, 4, lane.Pack(1, 43), false, func(r *utxo.LaneWindowRecord) {
 			r.ParentLanePositions = []uint64{lane.Pack(1, 41)}
 		})
+		// Its parent is below lane 2's cap grant, taken by block 1001, whose row spilled.
+		cappedParent := store.add(t, chainhash.HashH([]byte("capped-parent")), 5, lane.Pack(2, 300), false, nil)
+		store.records = store.records[:len(store.records)-1]
+
+		cappedParentChild := store.add(t, cappedParent, 6, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
+			r.ParentLanePositions = []uint64{lane.Pack(2, 300)}
+		})
 
 		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
@@ -562,6 +570,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 		require.True(t, pool.Exists(parent))
 		require.True(t, pool.Exists(child))
 		require.False(t, pool.Exists(mined))
+		require.True(t, pool.Exists(cappedParentChild), "a capped parent's spilled row is read back: it is mined")
 	})
 }
 
