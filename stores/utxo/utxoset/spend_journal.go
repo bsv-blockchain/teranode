@@ -47,7 +47,7 @@ var spendJournalHashWays = 1
 
 // DefaultSpendJournalRetentionBlocks is how far back a spend stays undoable at the reference
 // retention, unless utxostore_spendJournalRetentionBlocks says otherwise. At any other retention the
-// default follows global_blockHeightRetention (see deriveHorizons).
+// default follows the UTXO store retention (see deriveHorizons).
 //
 // 288: the journal's jobs are putting coins back on a reorg and letting a block interrupted
 // part-way be applied again, and both need far less than a day. It was 1440, to match
@@ -56,8 +56,9 @@ var spendJournalHashWays = 1
 // the validator, which looks the transaction up by its own txid when a spend finds its coins
 // gone (Validator.knownTxResubmission): an unmined transaction keeps its identity row while it
 // waits, and a mined one keeps its block on its unspent coins. That lookup is reached only while
-// the spent parent outputs can still be read, about 288 blocks on this store, so a resubmission
-// older than that is refused by the parent-output read either way. At mainnet heights near 876,000
+// the spent parent outputs can still be read, from the journal or the parent's body: about 288
+// blocks at the default retention, longer with a longer journal. A resubmission older than that is
+// refused by the parent-output read either way. At mainnet heights near 876,000
 // a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and filled a
 // disk on 2026-09-27.
 //
@@ -65,7 +66,7 @@ var spendJournalHashWays = 1
 const DefaultSpendJournalRetentionBlocks = 288
 
 // MaxSpendJournalRetentionBlocks caps the setting at the reference retention; the cap scales with
-// global_blockHeightRetention, five retentions. The create claims' containment probe reads
+// the UTXO store retention, five retentions. The create claims' containment probe reads
 // claimReach blocks back and must reach past every undo copy, which lives up to retention plus
 // one partition (see undoMaxLife), so retention plus one partition must stay under claimReach.
 const MaxSpendJournalRetentionBlocks = 1440
