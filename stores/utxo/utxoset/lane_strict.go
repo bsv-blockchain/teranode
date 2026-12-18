@@ -23,6 +23,13 @@ func (s *Store) laneStrict() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneStrict()
 }
 
+// stopsMinedWrites reports whether this process is at utxostore_laneMigration lanes, where the mined
+// write stops and the lane rows say which block mined a transaction. It is read at each call, as
+// laneStrict is.
+func (s *Store) stopsMinedWrites() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+}
+
 // validLanePosition reports whether a lane_position column holds a valid position (lane.Valid).
 func validLanePosition(position *int64) bool {
 	return position != nil && lane.Valid(lane.FromSigned(*position))

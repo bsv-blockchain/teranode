@@ -13,9 +13,8 @@ import (
 //  2. Iterate conflicting transactions (GetConflictingTxIterator) and do
 //     the same.
 //
-// Both iterators are Aerospike-partition-parallel. Accumulated batch
-// operations (RemoveFromConflictingChildren, RemoveBlockIDs) are flushed
-// once per batch for Aerospike throughput.
+// Both iterators are Aerospike-partition-parallel. Accumulated RemoveBlockIDs
+// trims are flushed once per batch for Aerospike throughput.
 func (e *env) phase1Unmined(ctx context.Context, pf *preflightResult) error {
 	if err := e.runCleanupIterator(ctx, pf, iteratorModeUnmined); err != nil {
 		return err

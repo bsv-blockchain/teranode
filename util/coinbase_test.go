@@ -1,10 +1,12 @@
 package util
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -843,4 +845,27 @@ func TestExtractCoinbaseHeight_AcceptsExactlyTheBitcoinSVPrefix(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestExtractCoinbaseHeight_ReadsOnlyTheHeightPush: callers run this before the block is
+// validated, so its allocation must not grow with the bytes after the height push.
+func TestExtractCoinbaseHeight_ReadsOnlyTheHeightPush(t *testing.T) {
+	const tail = 4 << 20
+
+	script := append(EncodeCoinbaseHeightPush(980000), bytes.Repeat([]byte{'a'}, tail)...)
+	unlocking := bscript.Script(script)
+	tx := &bt.Tx{Inputs: []*bt.Input{{UnlockingScript: &unlocking}}}
+
+	var before, after runtime.MemStats
+
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	height, err := ExtractCoinbaseHeight(tx)
+
+	runtime.ReadMemStats(&after)
+
+	require.NoError(t, err)
+	require.Equal(t, uint32(980000), height)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(tail/16), "the bytes after the height push must not be copied")
 }
