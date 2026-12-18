@@ -4978,4 +4978,10 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 	require.NoError(t, err)
 	unread := &Validator{settings: tSettings, logger: ulogger.TestLogger{}, utxoStore: store}
 	require.True(t, unread.lockedUnmined(context.Background(), &chainhash.Hash{0xEE}, &meta.Data{Locked: true, BlockIDs: []uint32{1}}))
+
+	// Not mined while a block of the candidate's chain holds no rows is an error, as block validation's
+	// parent check refuses it: the block without rows may hold the parent.
+	rowless := lanetest.Install(t, lanetest.Options{RowlessTip: true}).ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip+1))
+	_, err = v.laneParentHeight("tx", parent, mined(lanetest.UnminedPos, 7), rowless)
+	require.ErrorIs(t, err, errors.ErrProcessing)
 }

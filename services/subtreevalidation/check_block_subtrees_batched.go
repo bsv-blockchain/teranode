@@ -647,11 +647,18 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	// At lanes a record mined since the switch lists no block, so the height comes from the lane rows,
 	// by the per-transaction path's own rule. A position the index cannot judge goes to that path, which
 	// reads the parent again and refuses it before any spend if it still cannot judge it. This error is
-	// dropped, so it names no transaction, and no txid is formatted per input.
+	// dropped, so it names no transaction, and no txid is formatted per input. A candidate chain whose
+	// load failed fails the batch instead: the block's already-mined checks judge on that same chain, so
+	// the per-transaction path would fail the block after spending.
 	if b.laneHeights {
 		height, err := validator.LaneParentHeight(b.settings, "", op.TxID, answer, b.laneChain)
 		if err != nil {
+			if b.laneChain != nil && b.laneChain.LoadFailed() {
+				return err
+			}
+
 			sentBack[ref.tx].Store(true)
+
 			return nil
 		}
 

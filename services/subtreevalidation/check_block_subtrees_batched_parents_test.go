@@ -273,6 +273,8 @@ func TestApplyParentOutput_LaneHeights(t *testing.T) {
 
 	mainChain := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip))
 	forkChain := r.ParentJudge(context.Background(), lanetest.Hash(lanetest.ForkBlock))
+	unloadable := r.ParentJudge(context.Background(), lanetest.Hash(9_999))
+	rowlessChain := lanetest.Install(t, lanetest.Options{RowlessTip: true}).ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip+1))
 
 	mined := func(pos uint64, height uint32) utxo.ParentOutput {
 		return utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: height, LanePosition: pos, Satoshis: 1000, LockingScript: opTrue}
@@ -288,6 +290,7 @@ func TestApplyParentOutput_LaneHeights(t *testing.T) {
 		answer       utxo.ParentOutput
 		want         uint32
 		wantSentBack bool
+		wantErr      bool
 	}{
 		{name: "a row gives its block's height", lanes: true, chain: mainChain, answer: unmined(lanetest.RowPos), want: lanetest.RowHeight},
 		{name: "a higher recorded height loses to the row", lanes: true, chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.RowHeight},
@@ -296,6 +299,8 @@ func TestApplyParentOutput_LaneHeights(t *testing.T) {
 		{name: "a floor with no recorded height stands in the anchor", lanes: true, chain: mainChain, answer: unmined(lanetest.FloorPos), want: lanetest.Anchor},
 		{name: "not mined with no record is the unconfirmed sentinel", lanes: true, chain: mainChain, answer: unmined(lanetest.UnminedPos), want: unconfirmedParentHeight},
 		{name: "a position the index cannot judge is sent back", lanes: true, chain: mainChain, answer: unmined(lanetest.UnloadedPos), wantSentBack: true},
+		{name: "not mined while a block of the chain holds no rows is sent back", lanes: true, chain: rowlessChain, answer: unmined(lanetest.UnminedPos), wantSentBack: true},
+		{name: "a candidate chain that failed to load fails the batch", lanes: true, chain: unloadable, answer: unmined(lanetest.RowPos), wantErr: true},
 		{name: "at off the record's height stands", chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.Tip},
 		{name: "at off not mined is the unconfirmed sentinel", chain: mainChain, answer: unmined(lanetest.RowPos), want: unconfirmedParentHeight},
 	} {
@@ -305,7 +310,15 @@ func TestApplyParentOutput_LaneHeights(t *testing.T) {
 				b.laneHeights, b.laneChain, b.settings = true, tc.chain, atLanes
 			}
 
-			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, tc.answer, sentBack, false))
+			err := applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, tc.answer, sentBack, false)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.False(t, sentBack[0].Load(), "the batch fails rather than sending it back")
+
+				return
+			}
+
+			require.NoError(t, err)
 			require.Equal(t, tc.wantSentBack, sentBack[0].Load())
 
 			if !tc.wantSentBack {
