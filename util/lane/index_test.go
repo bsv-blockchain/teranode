@@ -10,8 +10,14 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/stretchr/testify/require"
 )
+
+// testFoldDepth is the fold depth most index tests run at: the lane depth at mainnet's coinbase
+// maturity with a retention at or below it.
+const testFoldDepth uint32 = 100
 
 // testChain builds blocks for index tests: block hashes are derived from IDs, so a test names
 // blocks by ID alone.
@@ -192,6 +198,76 @@ func TestIndexReorgMovesTheAnswer(t *testing.T) {
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 106, Height: 6}, c.main().Lookup(Pack(3, 4)))
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 106, Height: 6}, c.main().Lookup(Pack(3, 2)))
 	require.False(t, c.idx.Snapshot().OnMain(6))
+}
+
+// A 101-block reorg, inside the 288 blocks block assembly accepts at the default retention, moves the
+// answer in place at that retention's lane depth; folding at the coinbase maturity it could not.
+func TestIndexTakesA101BlockReorgAtTheLaneDepth(t *testing.T) {
+	params := chaincfg.MainNetParams
+
+	for _, tc := range []struct {
+		retention uint32
+		deep      bool
+	}{{retention: 288}, {retention: 100, deep: true}} {
+		s := &settings.Settings{ChainCfgParams: &params, GlobalBlockHeightRetention: tc.retention}
+		c := newTestChain(t, s.LaneDepth())
+
+		c.line(1, 399)
+		c.add(400, 399, 400, rowsOf(t, 3, 1))
+		c.tip(400)
+
+		// A rival branch from block 299, its blocks at heights 300 to 401: 101 blocks move back.
+		c.add(1300, 299, 300, rowsOf(t, 3, 2))
+
+		for h := uint32(301); h <= 401; h++ {
+			c.add(1000+h, 999+h, h)
+		}
+
+		err := c.idx.SetTip(blockHash(1401))
+		if tc.deep {
+			require.ErrorIs(t, err, ErrDeepReorg, "retention %d", tc.retention)
+
+			continue
+		}
+
+		require.NoError(t, err)
+		require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 1)), "the old branch's row no longer counts")
+		require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 1300, Height: 300}, c.main().Lookup(Pack(3, 2)))
+	}
+}
+
+// An index keeps its anchor block whatever its fold depth, past KeepFoldedBlocks too, so growing
+// past the fold depth never reads as a deep reorg; a fold depth of 0 folds as 1.
+func TestIndexKeepsItsAnchorAtAnyFoldDepth(t *testing.T) {
+	require.Equal(t, uint32(1), NewIndex(0).FoldDepth())
+
+	const depth = KeepFoldedBlocks + 100
+
+	c := newTestChain(t, depth)
+
+	// Block IDs differ from heights, so a keep or anchor check that used the ID would fail.
+	const off = 1_000_000
+
+	for h := uint32(1); h <= depth+50; h++ {
+		if h == 1 {
+			c.add(off+h, 0, h, rowsOf(t, 3, 1))
+		} else {
+			c.add(off+h, off+h-1, h)
+		}
+
+		if h == 50 {
+			c.add(2*off+h, off+h-1, h) // a fork block beside block 50, forgotten once the anchor reaches it
+		}
+
+		c.tip(off + h)
+	}
+
+	require.Equal(t, uint32(50), c.idx.Snapshot().AnchorHeight())
+	require.True(t, c.idx.Snapshot().ForkAt(50), "a forgotten fork height at the anchor is kept past KeepFoldedBlocks")
+	height, ok := c.main().Height(off + 50)
+	require.True(t, ok)
+	require.Equal(t, uint32(50), height)
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, c.main().Lookup(Pack(3, 1)))
 }
 
 func TestIndexViewFromAForkBlock(t *testing.T) {

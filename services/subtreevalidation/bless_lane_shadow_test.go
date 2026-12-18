@@ -92,10 +92,11 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
-	// A copy of the chain parameters with the usual 100-block settle depth, so b1 stays a row.
+	// A lane depth of 100, the coinbase maturity above the test retention of 10, so b1 stays a row.
 	params := *tSettings.ChainCfgParams
 	params.CoinbaseMaturity = 100
 	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 
 	chain, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
 	require.NoError(t, err)

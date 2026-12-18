@@ -424,7 +424,7 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 	require.NoError(t, err)
 
 	// The rows judge must read the process's lane reader.
-	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100))
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
 	cases := []struct {

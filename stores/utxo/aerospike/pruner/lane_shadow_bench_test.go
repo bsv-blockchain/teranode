@@ -11,12 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// BenchmarkLaneShadowRun times the lane rule's whole per-record cost on Aerospike outside the rule's
-// lookups: reading the parent's position, the spent output count and each slot position from the
-// query's bins, then judging. The index answers every lookup from the floor, the cheap case, so
-// ns/op less BenchmarkPruneJudgeDesignRate/retention=288 (three floor lookups) is the decoding the
-// store adds to the rule. Each record holds two outputs, both spent, by two spenders. ns/op is per
-// record.
+// BenchmarkLaneShadowRun times the lane rule's whole per-record cost on Aerospike outside the
+// rule's lookups: reading the parent's position, the spent output count and each slot position from
+// the query's bins, then judging. The index answers every lookup from the floor, the cheap case, so
+// ns/op less BenchmarkPruneJudgeDesignRate/depth=100/uniform (three floor lookups) is the decoding
+// the store adds to the rule. Each record holds two outputs, both spent, by two spenders. ns/op is
+// per record.
 func BenchmarkLaneShadowRun(b *testing.B) {
 	installLaneIndex(b, laneIndexForTests(b))
 
@@ -27,7 +27,7 @@ func BenchmarkLaneShadowRun(b *testing.B) {
 		fieldUtxos:          fields.Utxos.String(),
 		fieldTotalExtraRecs: fields.TotalExtraRecs.String(),
 		fieldConflicting:    fields.Conflicting.String(),
-		laneRetention:       288,
+		laneDepth:           288,
 	}
 
 	chunk := make([]*aerospike.Result, 1_000)
