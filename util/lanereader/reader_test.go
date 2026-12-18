@@ -2304,6 +2304,105 @@ func TestReaderFoldsTheLateRowsOfAFoldedBlock(t *testing.T) {
 	})
 }
 
+type longFloorSource struct {
+	Source
+	headers []*model.BlockHeader
+	metas   []*model.BlockHeaderMeta
+	byHash  map[chainhash.Hash]uint32
+	rows    map[uint32][]lane.MapRow
+}
+
+func (s *longFloorSource) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	h := s.byHash[*hash]
+	return s.headers[h], s.metas[h], nil
+}
+
+func (s *longFloorSource) GetBlockHeaders(_ context.Context, hash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	from := s.byHash[*hash]
+	var headers []*model.BlockHeader
+	var metas []*model.BlockHeaderMeta
+	for h := from; len(headers) < int(n); h-- {
+		headers = append(headers, s.headers[h])
+		metas = append(metas, s.metas[h])
+		if h == 0 {
+			break
+		}
+	}
+	return headers, metas, nil
+}
+
+func (s *longFloorSource) LaneMapRows(_ context.Context, id uint32) ([]lane.MapRow, error) {
+	return s.rows[id], nil
+}
+
+func (s *longFloorSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return []lane.FloorAnchor{{Lane: 0, AnchorBlockID: 1, AnchorHeight: 1, AnchorHash: *s.headers[1].Hash()}}, nil
+}
+
+func (s *longFloorSource) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
+	return &lane.StoredFloor{Floor: lane.Floor{Lane: 0, Position: 1}, AnchorBlockID: 1, AnchorHeight: 1, AnchorHash: *s.headers[1].Hash()}, nil
+}
+
+func (s *longFloorSource) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	return true, nil
+}
+
+func (s *longFloorSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+
+func (s *longFloorSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	return false, nil
+}
+
+func TestReaderFloorsStartRereadsUnfinishedBlockPastMetadataWindow(t *testing.T) {
+	const tipHeight = lane.KeepFoldedBlocks + 4
+	source := &longFloorSource{
+		headers: make([]*model.BlockHeader, tipHeight+1),
+		metas:   make([]*model.BlockHeaderMeta, tipHeight+1),
+		byHash:  make(map[chainhash.Hash]uint32, tipHeight+1),
+		rows:    map[uint32][]lane.MapRow{},
+	}
+	for h := uint32(0); h <= tipHeight; h++ {
+		header := &model.BlockHeader{Nonce: h, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
+		if h > 0 {
+			header.HashPrevBlock = source.headers[h-1].Hash()
+		}
+		source.headers[h] = header
+		source.metas[h] = &model.BlockHeaderMeta{ID: h, Height: h, TxCount: 1, MinedSet: true}
+		source.byHash[*header.Hash()] = h
+	}
+	source.metas[2].TxCount, source.metas[2].MinedSet = 2, false
+
+	r := newReader(ulogger.TestLogger{}, source, 2)
+	r.startBlocks = 0
+	idx, due, stats, err := r.build(t.Context(), *source.headers[tipHeight].Hash(), nil)
+	require.NoError(t, err)
+	require.Equal(t, "stored floors", stats.from)
+	require.Equal(t, map[uint32]chainhash.Hash{2: *source.headers[2].Hash()}, due)
+	state, _ := idx.Snapshot().Block(2)
+	require.Equal(t, lane.BlockNoRows, state)
+	require.Equal(t, 1, idx.Snapshot().Main().BlocksWithoutRows())
+
+	source.rows[2] = takes(t, 9, 1)
+	source.metas[2].MinedSet = true
+	require.True(t, r.rereadInto(t.Context(), idx, due))
+	require.Empty(t, due)
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, idx.Snapshot().Main().Lookup(lane.Pack(9, 1)))
+
+	// A mined step that finishes without rows releases the old block on the next tip update.
+	delete(source.rows, 2)
+	source.metas[2].MinedSet = false
+	idx, due, _, err = r.build(t.Context(), *source.headers[tipHeight].Hash(), nil)
+	require.NoError(t, err)
+	source.metas[2].MinedSet = true
+	require.False(t, r.rereadInto(t.Context(), idx, due))
+	require.Empty(t, due)
+	require.NoError(t, idx.SetTip(*source.headers[tipHeight].Hash()))
+	state, _ = idx.Snapshot().Block(2)
+	require.Equal(t, lane.BlockNotLoaded, state)
+}
+
 // A fork that joins the main chain below the newest stored floor's anchor is judged on a side index
 // that starts from the older floor on its chain: the main chain's rows up to the fork point count,
 // the rows above it do not.

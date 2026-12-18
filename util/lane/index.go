@@ -55,7 +55,8 @@ import (
 const DefaultSettleDepth = 100
 
 // KeepFoldedBlocks is how many folded blocks below the tip an index keeps the metadata of, so a
-// reader can still say a block an old mined list names was loaded and folded. About four weeks.
+// reader can still say a block an old mined list names was loaded and folded. An unfinished block
+// without rows stays until its mined step finishes. About four weeks otherwise.
 const KeepFoldedBlocks = 4_032
 
 // Via says what answered a lookup.
@@ -1342,6 +1343,17 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	return true, nil
 }
 
+// FinishRowsWithoutRows records that a block's mined step finished without adding rows. A folded
+// block held past the metadata window can then leave it on the next tip update.
+func (x *Index) FinishRowsWithoutRows(id uint32) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	if b := x.blocks[id]; b != nil && !b.hasRows {
+		b.RowsPending = false
+	}
+}
+
 // loadRow parses one row. Rows come from the blockchain store, which checked them, so this parses
 // without checking the encoding again.
 func loadRow(blockID uint32, r MapRow) (*indexRow, error) {
@@ -1507,9 +1519,9 @@ func (x *Index) Anchor() (id, height uint32, ok bool) {
 // of blocks[i]. Each must be a block on the chain the index's tip will be, at least the settle depth
 // below it, so a start that walks the chain down from its tip holds only the blocks above the
 // anchor. The newest becomes the anchor if it is above the current one. A block below keepFrom is
-// folded and not remembered, so a long walk holds no metadata of blocks far below the tip; one
-// remembered with RowsPending and no rows takes its late rows through FillRows. A block already
-// loaded is skipped.
+// folded and not remembered unless its rows are pending, so a long walk holds no metadata of
+// finished blocks far below the tip. One remembered with RowsPending and no rows takes its late
+// rows through FillRows. A block already loaded is skipped.
 func (x *Index) FoldSettled(blocks []IndexBlock, rows [][]MapRow, keepFrom uint32) error {
 	if len(rows) != len(blocks) {
 		return errors.NewProcessingError("folding %d blocks with the rows of %d", len(blocks), len(rows))
@@ -1547,7 +1559,7 @@ func (x *Index) FoldSettled(blocks []IndexBlock, rows [][]MapRow, keepFrom uint3
 
 		all, allLanes = append(all, loaded[i]...), append(allLanes, lanes[i]...)
 
-		if b.Height >= keepFrom {
+		if b.Height >= keepFrom || (b.RowsPending && len(loaded[i]) == 0) {
 			x.blocks[b.ID] = &indexBlockState{IndexBlock: b, hasRows: len(loaded[i]) > 0 || (b.TxCount == 1 && !b.RowsPending), folded: true}
 			x.byHash[b.Hash] = b.ID
 		}
@@ -1663,6 +1675,14 @@ func (x *Index) SetTip(hash chainhash.Hash) error {
 	if x.anchored {
 		if _, ok := main[x.anchorID]; !ok {
 			return ErrDeepReorg
+		}
+	}
+	for id, b := range x.blocks {
+		if b.folded && b.Height <= x.anchorH {
+			_, wasMain := x.main[id]
+			if wasMain || b.RowsPending {
+				main[id] = b.Height
+			}
 		}
 	}
 
@@ -1827,7 +1847,7 @@ func (x *Index) forget() {
 			continue
 		}
 
-		if b.folded && x.tipHeight > KeepFoldedBlocks && b.Height < x.tipHeight-KeepFoldedBlocks {
+		if b.folded && (b.hasRows || !b.RowsPending) && x.tipHeight > KeepFoldedBlocks && b.Height < x.tipHeight-KeepFoldedBlocks {
 			delete(x.blocks, id)
 			delete(x.byHash, b.Hash)
 			delete(x.main, id)

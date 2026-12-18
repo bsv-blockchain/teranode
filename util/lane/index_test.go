@@ -598,6 +598,34 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessBlock(t *testing.T) {
 	require.Equal(t, 0, c.idx.Snapshot().Stats().Rows, "the folded block's rows are not held")
 }
 
+func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) {
+	idx := NewIndex(2)
+	const tipHeight = KeepFoldedBlocks + 3
+	keepFrom := uint32(tipHeight - KeepFoldedBlocks)
+
+	pending := IndexBlock{ID: 1, Height: 1, Hash: blockHash(1), TxCount: 2, RowsPending: true}
+	anchor := IndexBlock{ID: 2, Height: keepFrom, Hash: blockHash(2), Parent: blockHash(99), TxCount: 1}
+	require.NoError(t, idx.FoldSettled([]IndexBlock{pending, anchor}, [][]MapRow{nil, nil}, keepFrom))
+	require.NoError(t, idx.AddBlock(IndexBlock{ID: 3, Height: tipHeight, Hash: blockHash(3), Parent: anchor.Hash, TxCount: 2}, rowsOf(t, 3, 3)))
+	idx.FromGenesis()
+	require.NoError(t, idx.SetTip(blockHash(3)))
+
+	state, _ := idx.Snapshot().Block(pending.ID)
+	require.Equal(t, BlockNoRows, state)
+	require.Equal(t, 1, idx.Snapshot().MainBlocksWithoutRows())
+	require.Equal(t, 1, idx.Snapshot().Main().BlocksWithoutRows())
+
+	got, err := idx.FillRows(pending.ID, rowsOf(t, 4, 1))
+	require.NoError(t, err)
+	require.True(t, got)
+	idx.Publish()
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, idx.Snapshot().Main().Lookup(Pack(4, 1)))
+
+	require.NoError(t, idx.SetTip(blockHash(3)))
+	state, _ = idx.Snapshot().Block(pending.ID)
+	require.Equal(t, BlockNotLoaded, state, "completed old blocks can leave the metadata window")
+}
+
 // A row whose hole data does not parse is refused.
 func TestIndexRefusesHoleDataThatDoesNotParse(t *testing.T) {
 	idx := NewIndex(100)

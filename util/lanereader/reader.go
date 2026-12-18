@@ -873,8 +873,9 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 					return nil, nil, st, err
 				}
 
-				// A folded block is remembered from keepFrom up, so its late rows can be given to it.
-				if waitsForRows(m, rows[k-done], pending[k-done]) && (m.Height > anchorHeight || m.Height >= keepFrom) {
+				// A folded block is remembered from keepFrom up, or at any depth while its mined step
+				// is unfinished, so its late rows can be given to it.
+				if waitsForRows(m, rows[k-done], pending[k-done]) && (pending[k-done] || m.Height > anchorHeight || m.Height >= keepFrom) {
 					due[m.ID] = *hs[k].Hash()
 				}
 
@@ -1312,6 +1313,7 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 				continue
 			}
 
+			idx.FinishRowsWithoutRows(id)
 			delete(due, id)
 			prometheusLaneReaderLoads.WithLabelValues("mined_without_rows").Inc()
 
