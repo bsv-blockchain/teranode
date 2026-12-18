@@ -207,13 +207,16 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 	// The client reports a record the server rejected on the record, not in the batch error.
 	// A missing record is not a refusal: its spends and children, read before the write, are kept,
-	// as the Lua path's TX_NOT_FOUND status is below.
+	// as the Lua path's TX_NOT_FOUND status is below. A refused record keeps only its children, so
+	// a cascade still marks its descendants; its spends are left out, as its own flag was not written.
 	for i, record := range batchRecords {
 		if recErr := record.BatchRec().Err; recErr != nil {
 			s.demoteNativeOnUnsupported(recErr)
 
 			if !isKeyNotFound(recErr) {
 				recordErrs = append(recordErrs, errors.NewStorageError("could not write the conflicting flag of %s", batchTxHashes[i].String(), recErr))
+				spendingTxHashes = append(spendingTxHashes, txChildren[i]...)
+
 				continue
 			}
 		}
@@ -226,9 +229,9 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		recordErrs = append(recordErrs, err)
 	}
 
-	// Every transaction whose flag write was not refused still returns its spends and children with
-	// the error, a record gone before the write included, so a cascade can go on past a refused
-	// record (utxo.MarkConflictingRecursively). errors.Join
+	// With the error, every transaction whose parents were updated still returns its children, and
+	// its spends too unless its flag write was refused, so a cascade can go on past a refused record
+	// (utxo.MarkConflictingRecursively). errors.Join
 	// keeps the first error's code only when that error is not nil, so the errors are joined once,
 	// and capped, since a wide level can refuse many records.
 	if len(recordErrs) > 0 {

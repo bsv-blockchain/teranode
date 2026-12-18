@@ -1592,8 +1592,8 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 		}
 	}
 
-	// A level with a refused record still returns the children of the records not refused, so the
-	// walk goes on through them and reports the refusals once it ends. A level that returns no
+	// A level with a refused record still returns the children it read, a refused flag write's
+	// included, so the walk goes on through them and reports the refusals once it ends. A level that returns no
 	// children (a failed read, a cancelled context) ends the walk.
 	var levelErrs []error
 

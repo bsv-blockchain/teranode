@@ -117,9 +117,9 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		require.InDelta(t, refusedBefore+1, teranode_aerospike.ConflictingChildrenRefusedForTest(), 0, "the dropped edge is counted")
 	})
 
-	// A record refused part-way through a cascade stops only its own branch: its siblings'
-	// descendants are still marked, and the refusal is returned once the walk ends.
-	t.Run("a refused record in a cascade level does not stop its siblings' descendants", func(t *testing.T) {
+	// A record refused part-way through a cascade stays unmarked, but the walk goes on through its
+	// children and its siblings', and the refusal is returned once the walk ends.
+	t.Run("a refused record in a cascade level does not stop the descendants", func(t *testing.T) {
 		*fx = *newTxFixtures(t)
 
 		grandparent := uniqueTx(tests.ParentTx.Clone())
@@ -169,7 +169,7 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			{childA, true},
 			{grandchildA, true},
 			{childB, false},
-			{grandchildB, false},
+			{grandchildB, true},
 		} {
 			meta, err := store.Get(ctx, want.tx.TxIDChainHash(), fields.Conflicting)
 			require.NoError(t, err)
