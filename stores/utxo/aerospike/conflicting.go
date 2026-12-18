@@ -96,8 +96,8 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		}
 	}
 
-	// The spends and spending children of each transaction are kept apart, so the ones whose
-	// parents or flag the server refused can be left out of what is returned.
+	// The spends and spending children of each transaction are kept apart, so a transaction whose
+	// parent update failed, or whose flag write the server refused, can be left out of what is returned.
 	var (
 		txSpends   [][]*utxo.Spend
 		txChildren [][]chainhash.Hash
@@ -114,8 +114,9 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			return nil, nil, errors.NewProcessingError("[SetConflicting] stopped before marking the rest of the batch", errors.JoinCapped(10, append(recordErrs, err)...))
 		}
 
-		// The parents record this transaction before it is marked. A parent the server refuses
-		// leaves the transaction unmarked: it is reported and the rest of the batch goes on.
+		// The parents record this transaction before it is marked. A parent update that fails
+		// leaves the transaction unmarked: it is reported and the rest of the batch goes on. A
+		// parent that will always refuse is counted and does not block the mark on its own.
 		// A batch that failed as a whole (a timeout, a node down) stops the call, as later ones
 		// would most likely fail the same way.
 		recordErr, batchErr := s.updateParentConflictingChildren(tx)
