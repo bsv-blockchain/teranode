@@ -422,6 +422,7 @@ func TestRetryBatchOnOverload(t *testing.T) {
 		{"an in-doubt refusal with an earlier attempt missing from its chain is not resubmitted", types.MAX_ERROR_RATE, &aerospike.AerospikeError{ResultCode: types.MAX_ERROR_RATE, Iteration: 2, InDoubt: true}, true},
 		{"a breaker-refused record after a timeout is not resubmitted", types.MAX_ERROR_RATE, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_ERROR_RATE)}}, false},
 		{"an in-doubt record the device refused on a retry is not resubmitted", types.DEVICE_OVERLOAD, &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD, InDoubt: true}, true},
+		{"a refused record whose error is a timeout is not resubmitted", types.DEVICE_OVERLOAD, &aerospike.AerospikeError{ResultCode: types.TIMEOUT}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
