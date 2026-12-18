@@ -1008,7 +1008,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		// A failed read can hide a transaction, so a run that numbers needs a whole scan; and a block
 		// whose mined step has not run would put its transactions in the suffix.
 		if incomplete > 0 {
-			return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was numbered, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, left)
+			return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; %s, nothing was numbered, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, recorded, left)
 		}
 
 		if err = refuseUnwritable(ctx, src, chain, tally, out, recorded, left); err != nil {
@@ -1174,10 +1174,10 @@ var conversionWritesClose = map[audit.Count]bool{
 // same, so it never promises writes the writing run would not make.
 func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Chain, tally *audit.Tally, out io.Writer, recorded, left string) error {
 	if n := unfinishedBlocks(chain); n > 0 {
-		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was numbered", n)
+		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; %s, and nothing was numbered", n, recorded)
 	}
 
-	if err := refuseGapsNoWriteCloses(tally, out, left); err != nil {
+	if err := refuseGapsNoWriteCloses(tally, out, recorded, left); err != nil {
 		return err
 	}
 
@@ -1204,7 +1204,7 @@ func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Cha
 
 // refuseGapsNoWriteCloses refuses, before the segment is recorded or any position written, a store
 // holding a gap the conversion's writes do not close: a segment recorded for it could never complete.
-func refuseGapsNoWriteCloses(tally *audit.Tally, out io.Writer, left string) error {
+func refuseGapsNoWriteCloses(tally *audit.Tally, out io.Writer, recorded, left string) error {
 	gaps, err := tally.EmptySegmentGaps()
 	if err != nil {
 		return err
@@ -1219,7 +1219,7 @@ func refuseGapsNoWriteCloses(tally *audit.Tally, out io.Writer, left string) err
 		_, _ = fmt.Fprintf(out, "gap no write closes: %s: %d\n", g.What, g.N)
 	}
 
-	return errors.NewProcessingError("the store holds %d kinds of gap that the conversion's writes do not close, so a segment recorded now could never complete; no segment was recorded and nothing numbered, and %s", len(open), left)
+	return errors.NewProcessingError("the store holds %d kinds of gap that the conversion's writes do not close, so a segment recorded now could never complete; %s, nothing was numbered, and %s", len(open), recorded, left)
 }
 
 // unfinishedBlocks counts the walked main-chain blocks without mined_set.
@@ -1350,7 +1350,7 @@ var laneConversionGapHints = map[audit.Count]string{
 // laneConversionWriteHints replace laneConversionGapHints on a store whose conversion writes
 // positions, which has no fill.
 var laneConversionWriteHints = map[audit.Count]string{
-	audit.ParentsMissing: "parent copies the run could not write: a parent whose rows hold positions in more than one block, or inputs that do not decode; this build cannot write them",
+	audit.ParentsMissing: "parent copies not yet written: a writing run writes each one whose parents' rows hold one position or none, and leaves a parent whose rows hold no position or positions in more than one block, or inputs that do not decode",
 }
 
 // sameBestBlock fails when the best block is no longer tip, which means teranode is running.

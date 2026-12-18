@@ -320,6 +320,15 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	require.Equal(t, map[uint32]map[uint8][]uint64{11: {3: {5, 7, 9}}}, repaired)
 
+	// A coin scan that numbers nothing notes nothing to repair.
+	plain := audit.NewTally(audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0))
+	for _, table := range []string{"utxo", "spend_journal"} {
+		_, err = auditCoinTable(ctx, pool, plain, nil, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
+		require.NoError(t, err)
+	}
+
+	require.Empty(t, plain.Repairs())
+
 	// A preserved row whose containment row is gone still says its block took its position.
 	preserved := chainhash.HashH([]byte("preserved, its containment row dropped"))
 	_, err = s.pool.Exec(ctx, `INSERT INTO preserved_parent (txid, mined_height, block_id, subtree_idx, created_height, preserve_until, lane_position)

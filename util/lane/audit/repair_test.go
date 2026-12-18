@@ -94,6 +94,9 @@ func TestRepairs(t *testing.T) {
 			}
 
 			require.Equal(t, tc.want, got(), "a caller changing the result leaves the noted positions")
+
+			tally.DropRepairs()
+			require.Empty(t, got(), "dropped repairs are gone")
 		})
 	}
 

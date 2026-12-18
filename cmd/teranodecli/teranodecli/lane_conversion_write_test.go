@@ -852,7 +852,7 @@ func TestRunLaneConversionDryRunWrites(t *testing.T) {
 	store.counts = map[audit.Count]int64{audit.ParentsMissing: 1}
 	out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
 	require.NoError(t, err, out)
-	require.Contains(t, out, "what to do: parent copies the run could not write")
+	require.Contains(t, out, "what to do: parent copies not yet written")
 	require.NotContains(t, out, "fill: lines")
 }
 
