@@ -523,7 +523,8 @@ const (
 // unlockLoaded unlocks the records a load read locked. At lanes the cap's lock keeps a record's delete
 // height, so the pruner can delete a mined record the load read locked before the unlock reaches it,
 // and an unlock batch holding one fails whole: then the records the store still holds are unlocked
-// again, and a read of them that fails returns the unlock's error.
+// again. A batch read of them that fails returns the unlock's error; a record whose own read fails is
+// unlocked again with those held.
 func (b *BlockAssembler) unlockLoaded(ctx context.Context, hashes []chainhash.Hash) error {
 	err := b.utxoStore.SetLocked(ctx, hashes, false)
 	if err == nil || !errors.Is(err, errors.ErrTxNotFound) {

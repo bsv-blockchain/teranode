@@ -64,12 +64,24 @@ type capPositionStore struct {
 	// more hashes than it, while set
 	lockHang     bool
 	lockHangOver int
-	// unlockMissing fails an unlock that names a record the store does not hold, as Aerospike does
-	unlockMissing bool
+	// unlockMissing fails an unlock that names a record the store does not hold, as Aerospike does;
+	// pruneBeforeUnlock deletes its records at the first unlock, as the pruner may after a read
+	unlockMissing     bool
+	pruneBeforeUnlock []chainhash.Hash
 }
 
 // SetLocked fails an unlock naming a missing record, while unlockMissing is set, and unlocks nothing.
 func (s *capPositionStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, setValue bool) error {
+	if !setValue {
+		for _, hash := range s.pruneBeforeUnlock {
+			if err := s.Store.Delete(ctx, &hash); err != nil {
+				return err
+			}
+		}
+
+		s.pruneBeforeUnlock = nil
+	}
+
 	if s.unlockMissing && !setValue {
 		for _, hash := range hashes {
 			if _, err := s.Store.Get(ctx, &hash, fields.Locked); errors.Is(err, errors.ErrTxNotFound) {
@@ -531,6 +543,19 @@ func newCapReloadTest(t *testing.T, strict, diskSort bool, client capReloadClien
 // A record the pruner deleted after the load read it locked fails the unlock batch; the records the
 // store still holds are unlocked anyway, so block assembly starts.
 func TestRunningCapReloadUnlockPassesOverADeletedRecord(t *testing.T) {
+	for _, diskSort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk sort %t", diskSort), func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, false, diskSort, capReloadClient{})
+
+			gone := createCapRecord(t, utxoStore, chainhash.HashH([]byte("gone-parent")), 1, lane.Pack(3, 5), true)
+			held := createCapRecord(t, utxoStore, chainhash.HashH([]byte("held-parent")), 2, lane.Pack(3, 6), true)
+			utxoStore.unlockMissing, utxoStore.pruneBeforeUnlock = true, []chainhash.Hash{gone}
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.False(t, capRecordLocked(t, utxoStore, held))
+		})
+	}
+
 	ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
 
 	gone := createCapRecord(t, utxoStore, chainhash.HashH([]byte("gone-parent")), 1, lane.Pack(3, 5), true)
@@ -540,8 +565,6 @@ func TestRunningCapReloadUnlockPassesOverADeletedRecord(t *testing.T) {
 	utxoStore.unlockMissing = true
 
 	require.Error(t, utxoStore.SetLocked(t.Context(), []chainhash.Hash{gone, held}, false), "the batch fails whole")
-	require.NoError(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}))
-	require.False(t, capRecordLocked(t, utxoStore, held))
 
 	utxoStore.decorateTarget, utxoStore.decorateFail = held, errors.NewStorageError("read failed")
 	require.Error(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}), "a failed read keeps the unlock's error")
