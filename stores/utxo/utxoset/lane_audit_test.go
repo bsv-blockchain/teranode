@@ -298,9 +298,15 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	// With block 11 1,440 deep, the repair reads both coin tables: spentStamped's journal row as well
 	// as the unspent outputs. identTx's coins name genesis's block ID 0 but no mined block, so add none.
+	// Only a scan that numbers, as the conversion's does, notes what to repair.
+	repairIndex, err := backfill.OpenSourceIndex(filepath.Join(t.TempDir(), "repair"))
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, repairIndex.Close()) }()
+
 	deep := audit.NewTally(audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0))
 	for _, table := range []string{"utxo", "spend_journal"} {
-		_, err = auditCoinTable(ctx, pool, deep, nil, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
+		_, err = auditCoinTable(ctx, pool, deep, repairIndex.Writer(), table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
 		require.NoError(t, err)
 	}
 
@@ -321,9 +327,15 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.NoError(t, err)
 
 	kept := audit.NewTally(audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0))
-	_, err = auditRecordTable(ctx, pool, kept, audit.NewSampler(0), nil, "preserved_parent", "ARRAY[r.block_id]", nil)
+	_, err = auditRecordTable(ctx, pool, kept, audit.NewSampler(0), repairIndex.Writer(), "preserved_parent", "ARRAY[r.block_id]", nil)
 	require.NoError(t, err)
 	require.Len(t, kept.Repairs(), 1)
+
+	// The standalone audit, which numbers nothing, notes nothing to repair.
+	notNumbering := audit.NewTally(audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0))
+	_, err = auditRecordTable(ctx, pool, notNumbering, audit.NewSampler(0), nil, "preserved_parent", "ARRAY[r.block_id]", nil)
+	require.NoError(t, err)
+	require.Empty(t, notNumbering.Repairs())
 	require.Equal(t, []uint64{11}, kept.Repairs()[11][3].ToArray())
 
 	_, err = s.pool.Exec(ctx, `DELETE FROM preserved_parent WHERE txid = $1`, preserved[:])
@@ -545,6 +557,29 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 	}
 
 	require.Equal(t, int64(2), written.Counts[audit.OwnConversionLane], "seeded's identity and containment rows")
+
+	// The standalone audit of the converted store judges it as the conversion does once a segment
+	// is recorded, and without one counts the seeded coinbase as a fault.
+	for _, recorded := range []bool{true, false} {
+		chain.Namespace = nil
+		if recorded {
+			chain.Namespace = &audit.Namespace{Segments: []lane.ConversionSegment{{ID: 1, First: 2, PrefixLast: 9, Last: 9}}}
+		}
+
+		standalone, err := AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, nil, nil)
+		require.NoError(t, err)
+
+		_, err = audit.Compare(ctx, laneAuditRowStore(t, map[uint32]map[uint8][]uint64{11: {3: {5}}, 12: {lane.BackfillLane: {9}, lane.CoinbaseLane: {12}}}), standalone, 0)
+		require.NoError(t, err)
+
+		if recorded {
+			require.Zero(t, standalone.Faults(), "segment recorded; counts %v", standalone.Counts)
+		} else {
+			require.NotZero(t, standalone.Counts[audit.OwnCoinbaseLaneWrong], "no segment recorded; counts %v", standalone.Counts)
+		}
+	}
+
+	chain.Namespace = nil
 }
 
 // laneAuditRowStore is a sqlitememory blockchain store whose map rows list, per block ID, the

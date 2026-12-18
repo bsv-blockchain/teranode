@@ -72,7 +72,17 @@ func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
 		return
 	}
 
+	// A block a containment row names takes no positions from its coins (Repairs).
+	if t.repair != nil && t.repair.named.Contains(blockID) {
+		return
+	}
+
 	addRepair(t.repairs().fromCoins, blockID, l, p)
+}
+
+// DropRepairs frees what the repair noted, once its rows are written.
+func (t *Tally) DropRepairs() {
+	t.repair = nil
 }
 
 // repairable reports whether a repair may add rows to block blockID: a main-chain block whose mined

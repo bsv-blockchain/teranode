@@ -108,9 +108,10 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 // subtree for numbering, in txid order.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
-	// Only the conversion builds a numbering index, and only its scan judges the store as one whose
-	// conversion writes positions; the standalone audit keeps the verdict of a store as it stands.
-	tally.ConversionWrites = numbering != nil
+	// The conversion's scan builds a numbering index, and an audit of a store with a recorded
+	// conversion segment checks the segments (chain.Namespace): both judge the store as one whose
+	// conversion writes positions. An audit of a store never converted keeps its verdict as it stands.
+	tally.ConversionWrites = numbering != nil || chain.Namespace != nil
 
 	if err := CheckLaneAuditTables(tables); err != nil {
 		return tally, err
@@ -247,8 +248,9 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 
 		record.BlockIDs = blockIDList(blockIDs)
 
+		// Only the conversion repairs rows, so only its scan, which numbers, notes what to repair.
 		switch {
-		case len(record.BlockIDs) != 1:
+		case number == nil, len(record.BlockIDs) != 1:
 		case table == "tx_mined":
 			tally.RepairFromRecord(record.BlockIDs[0], record.Own)
 		case table == "preserved_parent":
@@ -495,7 +497,7 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 
 			// The rows check below queues journal rows as well as unspent outputs, so the repair reads
 			// both: a creator whose outputs are all spent keeps its position on its journal rows only.
-			if minedHeight > 0 {
+			if minedHeight > 0 && number != nil {
 				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
 			}
 

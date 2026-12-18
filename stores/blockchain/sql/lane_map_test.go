@@ -1427,10 +1427,12 @@ func TestAddLaneMapPositions(t *testing.T) {
 		require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 8`), "block 3 is late, so lane 8's floor above it goes")
 		require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 9`), "a lane the addition takes nothing in keeps its floor")
 
-		// Positions the rows already list write nothing.
+		// Positions the rows already list write nothing, so a floor of that lane computed since stays.
+		require.NoError(t, s.InsertLaneFloors(ctx, id(51), 2, []lane.Floor{{Lane: 8, Position: 100}}))
 		before, after, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.BitmapOf(4, 20))
 		require.NoError(t, err)
 		require.Equal(t, [2]uint64{11, 11}, [2]uint64{before, after})
+		require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 8`), "an addition that writes nothing keeps the lane's floor")
 
 		// No positions, a value no row can list, and a cancelled context are refused, writing nothing.
 		_, _, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.New())

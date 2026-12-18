@@ -63,6 +63,7 @@ func TestRunLaneAudit(t *testing.T) {
 		moved      bool
 		switched   bool // the best block changes to another block at the same height
 		failed     int  // reads the scan counts as failed
+		converted  bool // a conversion segment is recorded
 		records    []record
 		wantErr    string
 		wantHeight string
@@ -81,6 +82,8 @@ func TestRunLaneAudit(t *testing.T) {
 		{name: "a read failed", records: []record{{0, 5}}, failed: 2, wantErr: "is incomplete: 2 reads failed, one of them: ", wantHeight: "at height 1; 2 main-chain blocks from height 0",
 			wantOut: []string{"incomplete: 2 reads failed"}},
 		{name: "a fault and a failed read", records: []record{{0, 9}}, failed: 1, wantErr: "found 1 faults, and 1 reads failed", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
+		{name: "a conversion segment is recorded", records: []record{{0, 5}}, converted: true, wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{"1 lane conversion segments recorded, so the store is judged as converted"}},
 	}
 
 	for _, tc := range cases {
@@ -102,7 +105,15 @@ func TestRunLaneAudit(t *testing.T) {
 				require.NoError(t, err)
 			}
 
+			if tc.converted {
+				header, _, err := h.chain.GetBestBlockHeaderUncached(h.ctx)
+				require.NoError(t, err)
+				require.NoError(t, h.chain.InsertLaneConversionSegment(h.ctx, lane.ConversionSegment{ID: 1, First: 2, PrefixLast: 1, Last: 1, SourceTipBlockID: first, SourceTipHash: *header.Hash()}))
+			}
+
 			scan := func(_ context.Context, chain *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
+				require.Equal(t, tc.converted, chain.Namespace != nil, "the audit checks the recorded segments")
+
 				for _, id := range blocks {
 					require.True(t, chain.OnMain(id))
 				}

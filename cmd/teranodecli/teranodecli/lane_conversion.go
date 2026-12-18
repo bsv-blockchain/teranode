@@ -79,7 +79,7 @@ with the same --manifest:
      pg_wal and the tablespaces, read on this host, so run it on the database's host) and stops if
      that is below 20 GiB. It lowers max_wal_size to 4GB for this step only, recording the server's
      value first and putting it back when the step ends; after a kill, the next writing run puts it
-     back before any check that can stop it (a dry run leaves it). That needs a superuser, or a
+     back first, once its stores are open (a dry run leaves it). That needs a superuser, or a
      user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON
      FUNCTION pg_reload_conf(). Without them it stops first.
   7. Parent copies, from a record's inputs when each parent's rows hold one position, with lane
@@ -853,20 +853,20 @@ func refuseReservedGrants(ctx context.Context, src laneConversionChain, height u
 func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAuditScan, opts laneConversionOptions, out io.Writer) error {
 	started := time.Now()
 
+	// A coin step killed before its end leaves max_wal_size lowered server-wide. A writing run puts
+	// it back first, before it reads the chain, so no check that stops it later leaves it lowered.
+	if opts.writer != nil && !opts.dryRun && !opts.countOnly {
+		if err := opts.writer.RecoverCoinStep(ctx, out); err != nil {
+			return err
+		}
+	}
+
 	chain, tip, err := audit.WalkMainChain(ctx, src, 0)
 	if err != nil {
 		return err
 	}
 
 	tipID := chain.Blocks[len(chain.Blocks)-1].ID
-
-	// A coin step killed before its end leaves max_wal_size lowered server-wide. A writing run puts
-	// it back before anything that may stop it, as a moved best block does in planSegment.
-	if opts.writer != nil && !opts.dryRun && !opts.countOnly {
-		if err = opts.writer.RecoverCoinStep(ctx, out); err != nil {
-			return err
-		}
-	}
 
 	plan, err := planSegment(ctx, src, tipID, tip.Hash, opts.writes)
 	if err != nil {
@@ -951,6 +951,8 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return err
 	}
 
+	tally.DropRepairs()
+
 	if repaired > 0 && !writing && !opts.dryRun && !opts.countOnly {
 		return errors.NewProcessingError("%d block lanes need repairing and this store's run writes none; nothing was recorded", repaired)
 	}
@@ -968,13 +970,25 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return err
 	}
 
+	// A utxoset store has no fill: only the repair writes before the segment is recorded.
 	left := "what the fill wrote stays"
-	if repairWrite && repaired > 0 {
+
+	switch {
+	case opts.writes && repairWrite && repaired > 0:
+		left = "what the repair wrote stays"
+	case opts.writes:
+		left = "this run wrote nothing"
+	case repairWrite && repaired > 0:
 		left = "what the fill and the repair wrote stays"
 	}
 
+	recorded := "no conversion segment was recorded"
+	if plan.resume != nil {
+		recorded = fmt.Sprintf("conversion segment %d stays recorded and unfinished", plan.resume.ID)
+	}
+
 	if n := tally.Faults(); n > 0 {
-		return errors.NewProcessingError("%s found %d faults; no conversion segment was recorded, and %s", laneConversionCommand, n, left)
+		return errors.NewProcessingError("%s found %d faults; %s, and %s", laneConversionCommand, n, recorded, left)
 	}
 
 	// A segment recorded as assigning nothing cannot take a numbering under its ID, so transactions
@@ -1041,7 +1055,12 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	for _, g := range gaps {
 		_, _ = fmt.Fprintf(out, "gap: %s: %d\n", g.What, g.N)
 
-		if hint, ok := laneConversionGapHints[g.What]; ok {
+		hint, ok := laneConversionGapHints[g.What]
+		if w, has := laneConversionWriteHints[g.What]; has && opts.writes {
+			hint, ok = w, true
+		}
+
+		if ok {
 			_, _ = fmt.Fprintf(out, "  what to do: %s\n", hint)
 		}
 	}
@@ -1064,11 +1083,11 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 			failed = fmt.Sprintf(", and %d reads failed", incomplete)
 		}
 
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled that this run did not do%s; no segment was recorded, and %s", len(gaps), failed, left)
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled that this run did not do%s; %s, and %s", len(gaps), failed, recorded, left)
 	}
 
 	if incomplete > 0 {
-		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; no segment was recorded, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, left)
+		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; %s, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, recorded, left)
 	}
 
 	// A main-chain block without mined_set has not finished its mined step, so its transactions may
@@ -1160,6 +1179,19 @@ func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Cha
 
 	if err := refuseGapsNoWriteCloses(tally, out, left); err != nil {
 		return err
+	}
+
+	// A slot or parent copy holding the conversion's marker needs the genesis row that lists it, and
+	// the parent copy step writes that row only for a parent it finds with no rows.
+	if n := tally.Counts[audit.SlotConversionMarker] + tally.Counts[audit.ParentsConversionMarker]; n > 0 && len(chain.Blocks) > 0 {
+		held, err := holdsSentinelRow(ctx, src, chain.Blocks[0].ID)
+		if err != nil {
+			return err
+		}
+
+		if !held {
+			return errors.NewProcessingError("%d spent slots and parent copies hold lane %d position %d, and the genesis block has no row for it, which happens when the blockchain database is restored apart from the UTXO store; restore both from the same point; no segment was recorded and nothing numbered, and %s", n, lane.BackfillLane, lane.BackfillSlotSentinel, left)
+		}
 	}
 
 	if tally.Counts[audit.ParentsMissing] > 0 && len(chain.Blocks) > 0 {
@@ -1313,6 +1345,12 @@ var laneConversionGapHints = map[audit.Count]string{
 	audit.OwnCoinbaseElsewhere: "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
 	audit.OwnConversionLane:    "transaction records hold conversion lane 255 positions, which only a numbering conversion assigns; this build cannot complete the store",
 	audit.BlocksBefore:         "more than genesis has no rows below the first block with rows, so the store holds blocks from before shadow; it needs the numbering conversion of a later build",
+}
+
+// laneConversionWriteHints replace laneConversionGapHints on a store whose conversion writes
+// positions, which has no fill.
+var laneConversionWriteHints = map[audit.Count]string{
+	audit.ParentsMissing: "parent copies the run could not write: a parent whose rows hold positions in more than one block, or inputs that do not decode; this build cannot write them",
 }
 
 // sameBestBlock fails when the best block is no longer tip, which means teranode is running.

@@ -481,6 +481,10 @@ Options:
 
 A run limited with `--partitions` or `--tables` counts only what it read; the report prints its scope.
 
+On a store with a recorded lane conversion segment, the command checks lane 255 positions against
+the recorded segments. On utxoset it also accepts what `convert-lane-history` writes, as that
+command's own audit does. It prints a line saying so.
+
 ### Convert Lane History
 
 ```bash
@@ -504,7 +508,7 @@ store says they took (one `repair:` line per block and lane), records the segmen
 rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
 partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
 `max_wal_size` to 4GB for that step only and puts it back after; after a kill, the next writing run
-puts it back before any check that can stop it. That needs a superuser, or a user
+puts it back first, once its stores are open. That needs a superuser, or a user
 granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
 `EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
 on the database's host. Every write is made

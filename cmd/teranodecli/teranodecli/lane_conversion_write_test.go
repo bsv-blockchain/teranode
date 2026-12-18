@@ -2,6 +2,7 @@ package teranodecli
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -275,6 +277,15 @@ func (k *killChain) AddLaneMapPositions(ctx context.Context, blockID uint32, l u
 	return k.SQL.AddLaneMapPositions(ctx, blockID, l, positions)
 }
 
+// unreadableTipChain fails every read of the best block.
+type unreadableTipChain struct {
+	laneConversionChain
+}
+
+func (unreadableTipChain) GetBestBlockHeaderUncached(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	return nil, nil, errors.NewStorageError("the best block could not be read")
+}
+
 func (c *laneConversionHarness) runWriting(src laneConversionChain, store *fakeConversionStore, manifest string) (string, error) {
 	return c.runWith(src, store.scan(), laneConversionOptions{manifest: c.dir + "/" + manifest, writes: true, writer: store})
 }
@@ -329,11 +340,20 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 
 				store.failWrite, store.failFill, store.failCoins, store.failAfterCoins, store.writeCalls = 0, false, false, false, 0
 
-				// A writing run that stops early, here on a fault, still puts max_wal_size back first.
+				// A writing run that stops at its first read of the chain still puts max_wal_size back first.
+				out, err = c.runWriting(unreadableTipChain{laneConversionChain: c.chain}, store, "m")
+				require.ErrorContains(t, err, "the best block could not be read", out)
+				require.False(t, store.walLowered, "max_wal_size is put back before a run stops")
+
+				// A run that stops on a fault says whether the killed run's segment stays recorded.
 				store.counts = map[audit.Count]int64{audit.CoverMissed: 1}
 				out, err = c.runWriting(c.chain, store, "m")
-				require.ErrorContains(t, err, "faults", out)
-				require.False(t, store.walLowered, "max_wal_size is put back before a run stops")
+				if len(c.segments()) > 0 {
+					require.ErrorContains(t, err, "stays recorded and unfinished, and this run wrote nothing", out)
+				} else {
+					require.ErrorContains(t, err, "no conversion segment was recorded, and this run wrote nothing", out)
+				}
+
 				store.counts = nil
 
 				// A dry run names the recorded segment the next run finishes, never a fresh numbering.
@@ -434,21 +454,87 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 	})
 }
 
-// A gap the conversion's writes do not close is refused before anything is recorded or written,
-// on a dry run too, since a segment recorded for it could never complete.
-func TestRunLaneConversionRefusesAGapNoWriteCloses(t *testing.T) {
-	for _, dryRun := range []bool{false, true} {
-		c := newLaneConversionHarness(t)
-		store := newFakeConversionStore(c)
-		txid := store.add("a", c.first, false)
-		store.counts = map[audit.Count]int64{audit.CoverNoRows: 1}
+// A run that stopped after recording a segment that assigns positions is resumed only from that
+// segment's manifest and at its best block; otherwise the next run refuses and writes nothing.
+func TestRunLaneConversionRefusesAResumeItCannotMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		alter   func(t *testing.T, c *laneConversionHarness)
+		wantErr string
+	}{
+		{name: "the best block moved", alter: func(_ *testing.T, c *laneConversionHarness) { c.storeBlock(true, true) },
+			wantErr: "the best block moved since"},
+		{name: "the manifest is of another numbering", alter: func(t *testing.T, c *laneConversionHarness) {
+			_, err := c.chain.GetDB().ExecContext(c.ctx, "UPDATE lane_conversion_segment SET manifest_digest = $1", make([]byte, 32))
+			require.NoError(t, err)
+		}, wantErr: "gives segment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			store := newFakeConversionStore(c)
+			txid := store.add("a", c.first, false)
 
-		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store, dryRun: dryRun})
-		require.ErrorContains(t, err, "do not close", "dry run %v: %s", dryRun, out)
-		require.Contains(t, out, "gap no write closes: "+string(audit.CoverNoRows)+": 1")
-		require.Empty(t, c.segments(), "dry run %v", dryRun)
-		require.Zero(t, store.writeCalls, "dry run %v", dryRun)
-		require.False(t, lane.Valid(store.txs[txid].pos))
+			out, err := c.runWriting(&killChain{SQL: c.chain, failBlocks: true}, store, "m")
+			require.ErrorContains(t, err, "killed", out)
+			require.Len(t, c.segments(), 1)
+
+			tc.alter(t, c)
+			store.writeCalls = 0
+
+			out, err = c.runWriting(c.chain, store, "m")
+			require.ErrorContains(t, err, tc.wantErr, out)
+			require.Zero(t, store.writeCalls)
+			require.False(t, lane.Valid(store.txs[txid].pos))
+			require.False(t, c.finished())
+		})
+	}
+}
+
+// What the conversion's writes cannot make complete is refused before anything is recorded or
+// written, on a dry run too, since a segment recorded for it could never complete.
+func TestRunLaneConversionRefusesWhatNoWriteCloses(t *testing.T) {
+	cases := []struct {
+		name   string
+		counts map[audit.Count]int64
+		// genesisRows stores genesis with a lane 255 row besides position 1.
+		genesisRows bool
+		markGone    bool
+		wantErr     string
+		wantOut     string
+	}{
+		{name: "a gap no write closes", counts: map[audit.Count]int64{audit.CoverNoRows: 1}, wantErr: "do not close",
+			wantOut: "gap no write closes: " + string(audit.CoverNoRows) + ": 1"},
+		{name: "genesis rows the marker cannot join", counts: map[audit.Count]int64{audit.ParentsMissing: 1}, genesisRows: true, markGone: true,
+			wantErr: "genesis block ID"},
+		{name: "parent copies holding the marker with no genesis row", counts: map[audit.Count]int64{audit.ParentsConversionMarker: 2},
+			wantErr: "the genesis block has no row for it"},
+	}
+
+	for _, tc := range cases {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, dry run %v", tc.name, dryRun), func(t *testing.T) {
+				c := newLaneConversionHarness(t)
+				store := newFakeConversionStore(c)
+				txid := store.add("a", c.first, false)
+				store.counts = tc.counts
+				store.markGone = tc.markGone
+
+				if tc.genesisRows {
+					walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+					require.NoError(t, err)
+					rows, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel, 2))
+					require.NoError(t, err)
+					require.NoError(t, c.chain.InsertLaneMapRows(c.ctx, walked.Blocks[0].ID, rows))
+				}
+
+				out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store, dryRun: dryRun})
+				require.ErrorContains(t, err, tc.wantErr, out)
+				require.Contains(t, out, tc.wantOut)
+				require.Empty(t, c.segments())
+				require.Zero(t, store.writeCalls)
+				require.False(t, lane.Valid(store.txs[txid].pos))
+			})
+		}
 	}
 
 	// --count-only writes no position, so a count-only dry run checks what --count-only does.
@@ -461,29 +547,6 @@ func TestRunLaneConversionRefusesAGapNoWriteCloses(t *testing.T) {
 	require.NoError(t, err, out)
 	require.Contains(t, out, "no manifest written, no segment recorded")
 	require.NotContains(t, out, "gap no write closes")
-}
-
-// A genesis block holding rows other than the lane 255 position 1 row is refused before anything is
-// written when a parent copy may need that row, since the parent copy step only inserts it.
-func TestRunLaneConversionRefusesGenesisRowsTheMarkerCannotJoin(t *testing.T) {
-	for _, dryRun := range []bool{false, true} {
-		c := newLaneConversionHarness(t)
-		store := newFakeConversionStore(c)
-		store.add("a", c.first, false)
-		store.counts = map[audit.Count]int64{audit.ParentsMissing: 1}
-		store.markGone = true
-
-		walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
-		require.NoError(t, err)
-		rows, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel, 2))
-		require.NoError(t, err)
-		require.NoError(t, c.chain.InsertLaneMapRows(c.ctx, walked.Blocks[0].ID, rows))
-
-		out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store, dryRun: dryRun})
-		require.ErrorContains(t, err, "genesis block ID", "dry run %v: %s", dryRun, out)
-		require.Empty(t, c.segments(), "dry run %v", dryRun)
-		require.Zero(t, store.writeCalls, "dry run %v", dryRun)
-	}
 }
 
 // After --reopen records an empty, unfinished segment at the best block, a run that finds
@@ -770,6 +833,13 @@ func TestRunLaneConversionDryRunWrites(t *testing.T) {
 	require.Contains(t, out, "dry run: a run would number 1 transactions in main-chain blocks and 0 in the suffix as segment 1 from position 2, give 1 coinbases")
 	require.Zero(t, store.writeCalls)
 	require.Empty(t, c.segments())
+
+	// A store whose conversion writes positions has no fill, so a missing parent copy's hint names none.
+	store.counts = map[audit.Count]int64{audit.ParentsMissing: 1}
+	out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+	require.NoError(t, err, out)
+	require.Contains(t, out, "what to do: parent copies the run could not write")
+	require.NotContains(t, out, "fill: lines")
 }
 
 func holedOrWhole(t *testing.T, l uint8, positions ...uint64) []lane.MapRow {
