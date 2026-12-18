@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/unminedsort"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -126,7 +127,7 @@ func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Ha
 		return true
 	}
 
-	// judged already, by filterRoots where the cap only counts
+	// judged already: by filterRoots where the cap only counts, or by closeSkippedOver before the drain
 	if _, ok := r.skipped[hash]; ok {
 		return !r.acts
 	}
@@ -263,11 +264,67 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 	}
 }
 
+// closeSkippedOver adds to the records the cap skipped, where it acts and skipped any, every record
+// in sorted that descends from one, before the drain adds any record to the pool. The sort puts a
+// parent ahead of its children by CreatedAt, but a child comes first when its parent's record was
+// written again after it or the validators' clocks disagree, so one read in that order can miss a
+// descendant: it reads sorted again until a read skips nothing new. It reads the sort's local runs,
+// not the store. beat is called at the start of each read and every reloadCloseBeatEvery records
+// read, counted across reads.
+func (r *reloadCap) closeSkippedOver(ctx context.Context, sorted *unminedsort.Sorter, beat func()) (reads int, err error) {
+	if r == nil || !r.acts || len(r.skipped) == 0 {
+		return 0, nil
+	}
+
+	n := 0
+
+	for {
+		before := len(r.skipped)
+
+		beat()
+
+		err = sorted.Scan(ctx, func(tx *utxo.UnminedTransaction) error {
+			if n++; n%reloadCloseBeatEvery == 0 {
+				beat()
+			}
+
+			if _, ok := r.skipped[tx.Node.Hash]; ok {
+				return nil
+			}
+
+			var parents []chainhash.Hash
+			if tx.TxInpoints != nil {
+				parents = tx.TxInpoints.ParentTxHashes
+			}
+
+			// its own position was judged as it was read
+			if !r.keep(tx.Node.Hash, 0, parents, false) {
+				r.skipped[tx.Node.Hash] = ownedUnmined(tx)
+			}
+
+			return nil
+		})
+
+		reads++
+
+		if err != nil {
+			return reads, errors.NewProcessingError("[loadUnminedTransactions] reading the sorted records for the descendants of %d records the running cap skips", before, err)
+		}
+
+		if len(r.skipped) == before {
+			return reads, nil
+		}
+	}
+}
+
+// reloadCloseBeatEvery is how many sorted records closeSkippedOver reads between heartbeats, about
+// half a second's reading.
+var reloadCloseBeatEvery = 1 << 20
+
 // filterDescendants returns batch and its validated heights, in load order, without the records
 // that spend one the cap skipped. Their lock state did not go through the sort, so each is locked.
-// It makes one pass, unlike filter: the sort puts a parent ahead of its children by CreatedAt, equal
-// runs parents first, so a child comes first only when its parent's record was written again after it
-// or the validators' clocks disagree.
+// Where the cap acts closeSkippedOver has already found every such record, whatever its CreatedAt,
+// so this finds none it did not; where the cap only counts it makes the one pass that counts them.
 func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights []uint32) ([]*utxo.UnminedTransaction, []uint32) {
 	if r == nil || len(r.skipped) == 0 {
 		return batch, heights
