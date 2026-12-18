@@ -24,7 +24,9 @@ import (
 // row means the parent has no output there. No transaction row is TxNotFound.
 // A failed chunk marks each of its outpoints with the error rather than
 // failing the call, so one slow chunk never reads as a missing parent.
-func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo.Outpoint, _ ...utxo.ParentOutputOption) ([]utxo.ParentOutput, error) {
+func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo.Outpoint, _ ...utxo.ParentOutputOption) (_ []utxo.ParentOutput, err error) {
+	defer wrapDriverFault(&err)
+
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "sql:ParentOutputsForValidation")
 	defer deferFn()
 

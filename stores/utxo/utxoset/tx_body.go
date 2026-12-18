@@ -10,13 +10,16 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// TxBodyPartitionBlocks is the width of one tx_body partition. Reclaim drops whole partitions, so
+// TxBodyPartitionBlocks is the width of one tx_body partition at the reference retention of 288;
+// a database's own width scales with the retention it was created at (see PartitionWidths). The
+// reasoning below is at the reference. Reclaim drops whole partitions, so
 // retention is granular to this. It is narrower than the spend journal's 288-block partition
 // (SpendJournalPartitionBlocks), so body retention is granular to 48 blocks and journal retention
 // to 288. The same pruner session reclaims both.
 const TxBodyPartitionBlocks = 48
 
-// DefaultTxBodyRetentionBlocks is how long the serialized bytes are kept.
+// DefaultTxBodyRetentionBlocks is how long the serialized bytes are kept at the reference retention.
+// The store keeps them for the UTXO store retention, whatever it is set to (see deriveHorizons).
 //
 // 288, which is global_blockHeightRetention, and it is not a number this store chose. It is
 // the horizon at which subtree files are deleted, past which the node physically cannot
@@ -34,7 +37,7 @@ const DefaultTxBodyRetentionBlocks = 288
 // pool_max_conns concurrent writers every connection ends up held by a transaction waiting
 // for a connection, and that deadlock has no timeout.
 func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error {
-	window := height / TxBodyPartitionBlocks
+	window := height / s.widths.TxBody
 
 	// Only touch the catalog when the partition actually changes. The cache holds its number plus one, so
 	// its zero value means "nothing cached yet" rather than "partition 0 is already created",
@@ -65,8 +68,8 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 // ensureTxBodyWindowPartition creates and attaches the tx_body partition for window, if absent. It
 // touches no cache: the create path's ensure and the pruner's early creation both call it.
 func (s *Store) ensureTxBodyWindowPartition(ctx context.Context, window uint32) error {
-	lo := window * TxBodyPartitionBlocks
-	hi := lo + TxBodyPartitionBlocks
+	lo := window * s.widths.TxBody
+	hi := lo + s.widths.TxBody
 
 	// raw_tx is forced out of line on each partition. Keep it for the genuinely large tail,
 	// but NOT for the reason the design doc gave: an inline body is not rewritten by an
@@ -148,7 +151,7 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 		return 0, nil
 	}
 
-	cutoff := (height - s.bodyRetention) / TxBodyPartitionBlocks
+	cutoff := (height - s.bodyRetention) / s.widths.TxBody
 
 	rows, err := s.pool.Query(ctx, txBodyWindowSQL)
 	if err != nil {
@@ -206,7 +209,7 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 		// And carry every body whose block is still inside the body horizon of the pruner's
 		// height, on every pass that drops, whatever ran before it. See
 		// carryRecentlyMinedBodySQL.
-		if _, err := s.carryRecentlyMinedBodies(ctx, cutoff*TxBodyPartitionBlocks, height-s.bodyRetention); err != nil {
+		if _, err := s.carryRecentlyMinedBodies(ctx, cutoff*s.widths.TxBody, height-s.bodyRetention); err != nil {
 			return 0, err
 		}
 	}
@@ -269,22 +272,23 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 // lost its unmined marker, and this pass sees it while it waits only if the pruner happened to
 // run then. The drop pass carries those by their block instead (carryRecentlyMinedBodySQL).
 //
-// The band is entered once per 48 blocks, and that is the only time the unmined set is read
-// for it; the drop pass reads it a second time (see dropTxBodyWindowsBelow).
+// The band is entered once per body partition (every 48 blocks at retention 288, every 2 at
+// retention 8), and that is the only time the unmined set is read for it; the drop pass reads it
+// a second time (see dropTxBodyWindowsBelow).
 func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool) (bool, error) {
 	tip := max(s.GetBlockHeight(), height)
 
-	if tip+TxBodyPartitionBlocks <= s.bodyRetention {
+	if tip+s.widths.TxBody <= s.bodyRetention {
 		return false, nil
 	}
 
 	// Every partition below bound drops once the tip is one more partition along.
-	bound := (tip + TxBodyPartitionBlocks - s.bodyRetention) / TxBodyPartitionBlocks
+	bound := (tip + s.widths.TxBody - s.bodyRetention) / s.widths.TxBody
 	if bound == 0 || (!force && s.carryBound.Load() == bound+1) {
 		return false, nil
 	}
 
-	if _, err := s.carryUnminedBodies(ctx, bound*TxBodyPartitionBlocks); err != nil {
+	if _, err := s.carryUnminedBodies(ctx, bound*s.widths.TxBody); err != nil {
 		return false, err
 	}
 

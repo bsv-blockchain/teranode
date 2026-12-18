@@ -6,6 +6,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +44,17 @@ func dropIdentityRow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) {
 
 	_, err := s.pool.Exec(ctx, `DELETE FROM tx_ident WHERE txid = $1`, hashBytes(tx))
 	require.NoError(t, err)
+}
+
+// atLanes runs the rest of the test with s at utxostore_laneMigration lanes, which New refuses: the
+// store reads the step at each call.
+func atLanes(t *testing.T, s *Store) {
+	t.Helper()
+
+	prev := s.settings.UtxoStore.LaneMigration
+	s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	t.Cleanup(func() { s.settings.UtxoStore.LaneMigration = prev })
 }
 
 // spendOneOutput builds a transaction taking one of parent's outputs and applies the spend at

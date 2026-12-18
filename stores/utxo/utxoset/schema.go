@@ -54,6 +54,8 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -412,7 +414,8 @@ CREATE TABLE IF NOT EXISTS tx_mined (
 -- partition whose deep stamp has started and completed respectively. They are created now and
 -- written by nothing until the stamp of build step 5 exists, except by the interim drop, which
 -- raises all three together so that the ordering constraint holds on a database the interim
--- build made: 288 x floor <= stamp_complete_floor <= stamp_fence. The constraint is in the DDL
+-- build made: W x floor <= stamp_complete_floor <= stamp_fence, W being the database's tx_mined
+-- partition width (288 at the default retention, written in by schemaFor). The constraint is in the DDL
 -- from the first build that has the columns because there is no migration, so a constraint
 -- added later would never reach a database an earlier build created.
 CREATE TABLE IF NOT EXISTS tx_mined_floor (
@@ -700,9 +703,16 @@ CREATE INDEX IF NOT EXISTS tx_ident_off_chain_idx ON tx_ident (off_chain_since)
 
 `
 
-// CreateSchema installs the M1 schema. Idempotent.
-func CreateSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, schemaSQL); err != nil {
+// CreateSchema installs the M1 schema with the database's partition widths. Idempotent. The widths
+// reach only a database whose tables it creates: an existing table keeps the constraints it was
+// created with, which is why the widths are the database's and never change.
+func CreateSchema(ctx context.Context, pool *pgxpool.Pool, widths PartitionWidths) error {
+	schema, err := schemaFor(widths)
+	if err != nil {
+		return err
+	}
+
+	if _, err := pool.Exec(ctx, schema); err != nil {
 		return err
 	}
 
@@ -719,6 +729,31 @@ func CreateSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 
 	return assertSchemaShape(ctx, pool)
+}
+
+// widthLiterals are the two constraints in schemaSQL that name the tx_mined width, in the form the
+// schema writes them at the reference width.
+var widthLiterals = []string{
+	"floor * 288 <= stamp_complete_floor",
+	"window_start % 288 = 0",
+}
+
+// schemaFor is schemaSQL with the database's tx_mined width written into the constraints that name
+// it. A constraint that holds only at 288 would refuse the first partition drop, or the first
+// completion record, of a narrower database.
+func schemaFor(widths PartitionWidths) (string, error) {
+	schema := schemaSQL
+	width := strconv.FormatUint(uint64(widths.TxMined), 10)
+
+	for _, lit := range widthLiterals {
+		if n := strings.Count(schema, lit); n != 1 {
+			return "", errors.NewProcessingError("[utxoset] the schema names %q %d times, not once; the width cannot be written into it", lit, n)
+		}
+
+		schema = strings.Replace(schema, lit, strings.Replace(lit, "288", width, 1), 1)
+	}
+
+	return schema, nil
 }
 
 // openLaneColumns reports whether this database has lane_position on its identity tables, adding

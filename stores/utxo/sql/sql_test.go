@@ -70,6 +70,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -4573,4 +4574,530 @@ func TestSQLStore_CreateFirstNoOps(t *testing.T) {
 	hashes, err := store.QueryStaleCreatingTxs(ctx, 100, 0)
 	require.NoError(t, err)
 	require.Nil(t, hashes)
+}
+
+// sweepSeq makes every sweep fixture's transactions distinct, so one store holds many fixtures.
+var sweepSeq atomic.Uint32
+
+// sweepFixture is what one driver-fault run works on, written before the fault is armed: parent is
+// created and unmined, child spends both of parent's outputs and is not created, bare is child with
+// its inputs' previous outputs cleared, fresh spends nothing the store holds, and spends are
+// parent's outputs as child spends them.
+type sweepFixture struct {
+	parent, child, bare, fresh *bt.Tx
+	spends                     []*utxo.Spend
+	id                         chainhash.Hash
+}
+
+func newSweepTx(t *testing.T) *bt.Tx {
+	t.Helper()
+
+	var seed [4]byte
+	binary.BigEndian.PutUint32(seed[:], sweepSeq.Add(1))
+	prev := chainhash.HashH(append([]byte("driver-fault-sweep"), seed[:]...))
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From(prev.String(), 0, "51", 30000))
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+
+	return tx
+}
+
+func newSweepFixture(t *testing.T, ctx context.Context, store *Store) *sweepFixture {
+	t.Helper()
+
+	f := &sweepFixture{parent: newSweepTx(t), fresh: newSweepTx(t)}
+	f.id = chainhash.HashH(f.fresh.Bytes())
+
+	_, err := store.Create(ctx, f.parent, 1)
+	require.NoError(t, err)
+
+	f.child = bt.NewTx()
+	f.bare = bt.NewTx()
+
+	for vout, out := range f.parent.Outputs {
+		require.NoError(t, f.child.From(f.parent.TxID(), uint32(vout), out.LockingScript.String(), out.Satoshis)) //nolint:gosec // two outputs
+		require.NoError(t, f.bare.From(f.parent.TxID(), uint32(vout), out.LockingScript.String(), out.Satoshis))  //nolint:gosec // two outputs
+	}
+
+	for i := range f.child.Inputs {
+		f.child.Inputs[i].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+		f.bare.Inputs[i].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+		f.bare.Inputs[i].PreviousTxScript = nil
+		f.bare.Inputs[i].PreviousTxSatoshis = 0
+	}
+
+	require.NoError(t, f.child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 7000))
+	require.NoError(t, f.bare.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 7000))
+
+	for vout, out := range f.parent.Outputs {
+		utxoHash, err := util.UTXOHashFromOutput(f.parent.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // two outputs
+		require.NoError(t, err)
+
+		f.spends = append(f.spends, &utxo.Spend{
+			TxID:         f.parent.TxIDChainHash(),
+			Vout:         uint32(vout), //nolint:gosec // two outputs
+			UTXOHash:     utxoHash,
+			SpendingData: spendpkg.NewSpendingData(f.child.TxIDChainHash(), vout),
+		})
+	}
+
+	return f
+}
+
+// unspent is spends without their spending data, as the alert system names an output.
+func (f *sweepFixture) unspent() []*utxo.Spend {
+	out := make([]*utxo.Spend, len(f.spends))
+	for i, s := range f.spends {
+		out[i] = &utxo.Spend{TxID: s.TxID, Vout: s.Vout, UTXOHash: s.UTXOHash}
+	}
+
+	return out
+}
+
+// driverFaultRow is one exported store method, called on a fixture with one driver call failed.
+// prepare, when set, runs before the fault is armed.
+type driverFaultRow struct {
+	name    string
+	prepare func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture)
+	run     func(ctx context.Context, store *Store, f *sweepFixture) error
+	// shared is set on a read-only method: one fixture serves every run, so what it reads does not
+	// grow from run to run.
+	shared bool
+	// keepsContext is set on a method that must return a cancellation bare, not inside a storage
+	// error.
+	keepsContext bool
+	// bestEffortCall is the number of a call whose failure the method logs and carries on past by
+	// design; zero means none.
+	bestEffortCall int
+	// skipsBadRows is set on a method that logs a row it cannot scan and reads on, by design.
+	skipsBadRows bool
+}
+
+func drainUnmined(ctx context.Context, it utxo.UnminedTxIterator, err error) error {
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = it.Close() }()
+
+	for {
+		batch, nextErr := it.Next(ctx)
+		if nextErr != nil {
+			return nextErr
+		}
+
+		if len(batch) == 0 {
+			return it.Err()
+		}
+	}
+}
+
+func firstSpendErr(spends []*utxo.Spend, err error) error {
+	if err != nil {
+		return err
+	}
+
+	for _, s := range spends {
+		if s != nil && s.Err != nil {
+			return s.Err
+		}
+	}
+
+	return nil
+}
+
+func driverFaultRows() []driverFaultRow {
+	spendChild := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		_, err := store.Spend(ctx, f.child, 2)
+		require.NoError(t, err)
+	}
+
+	freeze := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		require.NoError(t, store.FreezeUTXOs(ctx, f.unspent(), store.settings))
+	}
+
+	beginIntent := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		require.NoError(t, store.BeginConflictIntent(ctx, sweepIntent(f)))
+	}
+
+	createChild := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		_, _, err := store.SpendAndCreate(ctx, f.child, 2)
+		require.NoError(t, err)
+	}
+
+	return []driverFaultRow{
+		{name: "Create", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.Create(ctx, f.fresh, 1)
+			return err
+		}},
+		{name: "SpendAndCreate", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, _, err := s.SpendAndCreate(ctx, f.child, 2)
+			return err
+		}},
+		{name: "SpendAndCreateMulti", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			results, err := s.SpendAndCreateMulti(ctx, []*bt.Tx{f.child}, 2)
+			if err != nil {
+				return err
+			}
+
+			for _, r := range results {
+				if r.Err != nil {
+					return r.Err
+				}
+			}
+
+			return nil
+		}},
+		{name: "Spend", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return firstSpendErr(s.Spend(ctx, f.child, 2))
+		}},
+		{name: "Unspend", prepare: spendChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.Unspend(ctx, f.spends)
+		}},
+		{name: "Get", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.Get(ctx, f.parent.TxIDChainHash(), fields.Tx, fields.Fee, fields.BlockIDs)
+			return err
+		}},
+		{name: "GetMeta", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.GetMeta(ctx, f.parent.TxIDChainHash(), &meta.Data{})
+		}},
+		{name: "GetSpend", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.GetSpend(ctx, f.spends[0])
+			return err
+		}},
+		{name: "BatchDecorate", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			items := []*utxo.UnresolvedMetaData{{Hash: *f.parent.TxIDChainHash(), Idx: 0}}
+			if err := s.BatchDecorate(ctx, items, fields.Tx, fields.Fee); err != nil {
+				return err
+			}
+
+			return items[0].Err
+		}},
+		{name: "PreviousOutputsDecorate", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.PreviousOutputsDecorate(ctx, f.bare)
+		}},
+		{name: "BatchPreviousOutputsDecorate", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{f.bare})
+		}},
+		{name: "ParentOutputsForValidation", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			outs, err := s.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *f.parent.TxIDChainHash(), Vout: 0}})
+			if err != nil {
+				return err
+			}
+
+			for _, o := range outs {
+				if o.Err != nil {
+					return o.Err
+				}
+			}
+
+			return nil
+		}},
+		{name: "Delete", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.Delete(ctx, f.parent.TxIDChainHash())
+		}},
+		{name: "SetMinedMulti", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{f.parent.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 5, OnLongestChain: true})
+			return err
+		}},
+		{name: "SetConflicting", prepare: createChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, _, err := s.SetConflicting(ctx, []chainhash.Hash{*f.child.TxIDChainHash()}, true)
+			return err
+		}},
+		{name: "SetLocked true", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetLocked(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, true)
+		}},
+		{name: "SetLocked false", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetLocked(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
+		{name: "MarkTransactionsOnLongestChain", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
+		{name: "FreezeUTXOs", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.FreezeUTXOs(ctx, f.unspent(), s.settings)
+		}},
+		{name: "UnFreezeUTXOs", prepare: freeze, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.UnFreezeUTXOs(ctx, f.unspent(), s.settings)
+		}},
+		{name: "ReAssignUTXO", prepare: freeze, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			newHash, err := util.UTXOHashFromOutput(f.fresh.TxIDChainHash(), f.fresh.Outputs[0], 0)
+			if err != nil {
+				return err
+			}
+
+			return s.ReAssignUTXO(ctx, f.unspent()[0], &utxo.Spend{TxID: f.fresh.TxIDChainHash(), Vout: 0, UTXOHash: newHash}, s.settings)
+		}},
+		{name: "GetCounterConflicting", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.GetCounterConflicting(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "GetConflictingChildren", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.GetConflictingChildren(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "RemoveBlockIDs", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.RemoveBlockIDs(ctx, []utxo.BlockIDsRemoval{{TxHash: f.parent.TxIDChainHash(), BlockIDs: []uint32{5}}})
+		}},
+		{name: "RemoveFromConflictingChildren", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.RemoveFromConflictingChildren(ctx, []utxo.ConflictingChildRemoval{{ParentHash: f.parent.TxIDChainHash(), ChildHash: f.child.TxIDChainHash()}})
+		}},
+		{name: "SaveConflictRecovery", prepare: beginIntent, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SaveConflictRecovery(ctx, sweepIntent(f).IntentID(), &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryPlanning})
+		}},
+		{name: "LoadConflictRecovery", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			beginIntent(t, ctx, s, f)
+			require.NoError(t, s.SaveConflictRecovery(ctx, sweepIntent(f).IntentID(), &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryPlanning}))
+		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.LoadConflictRecovery(ctx, sweepIntent(f).IntentID())
+			return err
+		}},
+		{name: "RestoreConflictSpends", prepare: spendChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.RestoreConflictSpends(ctx, f.spends, 2)
+		}},
+		{name: "SetConflictLocks", keepsContext: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true)
+		}},
+		{name: "SetConflictLocks unlock", keepsContext: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
+		{name: "ReleaseConflictLocks", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			require.NoError(t, s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true))
+		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.ReleaseConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()})
+		}},
+		{name: "BeginConflictIntent", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.BeginConflictIntent(ctx, sweepIntent(f))
+		}},
+		{name: "CompleteConflictIntent", prepare: beginIntent, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.CompleteConflictIntent(ctx, sweepIntent(f).IntentID())
+		}},
+		{name: "PendingConflictIntents", shared: true, prepare: beginIntent, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, err := s.PendingConflictIntents(ctx)
+			return err
+		}},
+		{name: "ConflictingTxHashes", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, _, err := s.ConflictingTxHashes(ctx)
+			return err
+		}},
+		{name: "GetConflictingTxIterator", shared: true, prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			createChild(t, ctx, s, f)
+			_, _, err := s.SetConflicting(ctx, []chainhash.Hash{*f.child.TxIDChainHash()}, true)
+			require.NoError(t, err)
+		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.GetConflictingTxIterator()
+			return drainUnmined(ctx, it, err)
+		}},
+		{name: "QueryOldUnminedTransactions", shared: true, skipsBadRows: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, err := s.QueryOldUnminedTransactions(ctx, 10)
+			return err
+		}},
+		{name: "PreserveTransactions", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.PreserveTransactions(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, 100)
+		}},
+		{name: "ProcessExpiredPreservations", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			require.NoError(t, s.PreserveTransactions(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, 2))
+		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			return s.ProcessExpiredPreservations(ctx, 100)
+		}},
+		{name: "SpendsMadeBy", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.SpendsMadeBy(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "ReadStuckFlags", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.ReadStuckFlags(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "ClearStuckFlags", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, true))
+		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, _, err := s.ClearStuckFlags(ctx, *f.parent.TxIDChainHash(), func(context.Context, *utxo.StuckFlagState) error { return nil })
+			return err
+		}},
+		{name: "GetUnminedTxIterator", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.GetUnminedTxIterator()
+			return drainUnmined(ctx, it, err)
+		}},
+		{name: "GetPrunableUnminedTxIterator", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.GetPrunableUnminedTxIterator(10)
+			return drainUnmined(ctx, it, err)
+		}},
+		{name: "ScanUnminedRecords", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			return s.ScanUnminedRecords(ctx, func(*utxo.UnminedTransaction) error { return nil })
+		}},
+		{name: "ScanInconsistentUnminedTxs", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.ScanInconsistentUnminedTxs()
+			if err != nil || it == nil {
+				return err
+			}
+
+			defer func() { _ = it.Close() }()
+
+			for {
+				batch, nextErr := it.Next(ctx)
+				if nextErr != nil {
+					return nextErr
+				}
+
+				if len(batch) == 0 {
+					return it.Err()
+				}
+			}
+		}},
+		{name: "Health", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, _, err := s.Health(ctx, true)
+			return err
+		}},
+		{name: "PrepareLaneSchema", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			return s.PrepareLaneSchema(ctx)
+		}},
+		// Call 1 is clearUnminedDeleteAtHeight, housekeeping the delete does not depend on; failing the
+		// prune there would let one slow statement stop every cycle's deletes.
+		{name: "pruner Prune", bestEffortCall: 1, prepare: func(*testing.T, context.Context, *Store, *sweepFixture) {
+			ResetPrunerServiceForTests()
+		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			svc, err := s.GetPrunerService()
+			if err != nil {
+				return err
+			}
+
+			_, err = svc.Prune(ctx, 1000, "driver-fault-sweep")
+
+			return err
+		}},
+	}
+}
+
+func sweepIntent(f *sweepFixture) utxo.ConflictIntent {
+	return utxo.ConflictIntent{
+		Kind:        utxo.ConflictIntentReverse,
+		BlockHash:   f.id,
+		BlockHeight: 2,
+		TxHashes:    []chainhash.Hash{*f.parent.TxIDChainHash()},
+		StartedAt:   1,
+		Recovery:    &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryPlanning},
+	}
+}
+
+// failEachCall runs row once for each of its driver calls, failing that call, and hands check the
+// call's number, whether the method reached that call, and the method's error. It stops after the
+// first run that made fewer calls than the one it failed, so every call the method makes is failed once.
+func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *driverFaults, row driverFaultRow, check func(n int, reached bool, err error)) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	var f *sweepFixture
+
+	for n := 1; ; n++ {
+		require.Less(t, n, 400, "the method must finish within 400 driver calls")
+
+		if f == nil || !row.shared {
+			faults.withPlainPool(store, func() {
+				f = newSweepFixture(t, ctx, store)
+				if row.prepare != nil {
+					row.prepare(t, ctx, store, f)
+				}
+			})
+		}
+
+		faults.arm(n)
+		err := row.run(ctx, store, f)
+		calls := faults.callCount()
+		faults.arm(0)
+
+		require.NoError(t, ctx.Err(), "the run with call %d failed did not finish in time", n)
+		check(n, calls >= n, err)
+
+		if calls < n {
+			return
+		}
+	}
+}
+
+// Fails each driver call of every exported method with a driver fault, a cancellation and a row no
+// Scan accepts. Each must reach the caller as a storage or context error: a swallowed or bare fault
+// becomes a verdict on a good block.
+func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
+	for _, backend := range faultBackends() {
+		for _, kind := range []struct {
+			name    string
+			err     error
+			corrupt bool
+		}{{name: "fault"}, {name: "cancelled", err: context.Canceled}, {name: "corrupt", corrupt: true}} {
+			t.Run(backend.name+"/"+kind.name, func(t *testing.T) {
+				for _, row := range driverFaultRows() {
+					if !backend.runs(row.name) {
+						continue
+					}
+
+					t.Run(row.name, func(t *testing.T) {
+						store, faults, ctx := backend.open(t)
+						t.Cleanup(ResetPrunerServiceForTests)
+
+						faults.failWith = kind.err
+						faults.corrupt = kind.corrupt
+
+						var leaks []string
+
+						failEachCall(t, ctx, store, faults, row, func(n int, reached bool, err error) {
+							switch {
+							case !reached, n == row.bestEffortCall, kind.corrupt && row.skipsBadRows:
+							case err == nil:
+								leaks = append(leaks, fmt.Sprintf("call %d: swallowed", n))
+							case !errors.IsTransientLocalError(err) && !errors.IsContextError(err):
+								leaks = append(leaks, fmt.Sprintf("call %d: %v", n, err))
+							case kind.err != nil && row.keepsContext && errors.Is(err, errors.ErrStorageError):
+								leaks = append(leaks, fmt.Sprintf("call %d: cancellation became a store fault: %v", n, err))
+							}
+						})
+
+						require.Empty(t, leaks, "a failed call must reach the caller as a storage or context error")
+					})
+				}
+			})
+		}
+	}
+}
+
+// TestWrapDriverFault pins which errors the exported methods' exit wrap turns into a storage error:
+// only uncoded or generic ones. A context error must stay one, so a cancelled caller is not retried.
+func TestWrapDriverFault(t *testing.T) {
+	notFound := errors.NewTxNotFoundError("no such transaction")
+	processing := errors.NewProcessingError("refused")
+	storage := errors.NewStorageError("already a storage error")
+	recoveredPanic := errors.NewUnknownError("panic in Spend: %v", "boom")
+
+	for _, tc := range []struct {
+		name    string
+		in      error
+		wrapped bool
+	}{
+		{name: "nil", in: nil},
+		{name: "context canceled", in: context.Canceled},
+		{name: "context deadline", in: context.DeadlineExceeded},
+		{name: "storage error", in: storage},
+		{name: "specific code", in: notFound},
+		{name: "processing error", in: processing},
+		{name: "recovered panic", in: recoveredPanic},
+		{name: "generic error", in: errors.NewError("generic"), wrapped: true},
+		{name: "bare driver error", in: sql.ErrConnDone, wrapped: true},
+		{name: "open circuit breaker", in: usql.ErrCircuitOpen, wrapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.in
+			wrapDriverFault(&got)
+
+			if !tc.wrapped {
+				require.Equal(t, tc.in, got)
+				return
+			}
+
+			require.True(t, errors.Is(got, errors.ErrStorageError), "got %v", got)
+			require.Contains(t, got.Error(), tc.in.Error())
+		})
+	}
 }

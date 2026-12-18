@@ -226,6 +226,116 @@ func TestChainProtectedStore_CheckUnconfirmedFailures(t *testing.T) {
 	require.ErrorContains(t, err, "current-chain lookup failed")
 }
 
+// At utxostore_laneMigration lanes the mined write has stopped, so a loser or winner mined since the
+// switch lists no block, or only a stale one: each guard asks its own lane position when its block
+// list does not confirm it. Without a lanes judge (off, shadow) the same records answer by list alone.
+func TestConflictGuards_ByLanes(t *testing.T) {
+	ctx := t.Context()
+	minedPos, forkOnlyPos, unminedPos, ownPos := uint64(101), uint64(102), uint64(103), uint64(104)
+	lanesMined := map[uint64]LanePlace{minedPos: {BlockID: 250, Mined: true}, ownPos: {BlockID: 300, Mined: true}}
+	noneOnChain := func(context.Context, []uint32) (bool, error) { return false, nil }
+	judge := func(_ context.Context, positions []uint64) ([]LanePlace, error) {
+		places := make([]LanePlace, len(positions))
+		for i, pos := range positions {
+			places[i] = lanesMined[pos]
+		}
+
+		return places, nil
+	}
+	failingJudge := func(context.Context, []uint64) ([]LanePlace, error) { return nil, errInjected }
+
+	stale, fresh, forkOnly, unmined, own := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}, chainhash.Hash{5}
+	records := map[chainhash.Hash]*meta.Data{
+		stale:    {BlockIDs: []uint32{77}, LanePosition: minedPos}, // listed in a fork block, mined on main since
+		fresh:    {LanePosition: minedPos},
+		forkOnly: {BlockIDs: []uint32{77}, LanePosition: forkOnlyPos},
+		unmined:  {LanePosition: unminedPos},
+		own:      {LanePosition: ownPos},
+	}
+	store := errStore{batchDecorate: func(u []*UnresolvedMetaData) error {
+		for _, item := range u {
+			item.Data = records[item.Hash]
+		}
+
+		return nil
+	}}
+
+	byList := NewCurrentChainGuard(noneOnChain)
+	byLanes := byList.WithLanes(judge)
+	losers := []chainhash.Hash{stale, fresh, forkOnly, unmined}
+	withWinner := []chainhash.Hash{stale, fresh, forkOnly, unmined, own}
+
+	confirmed, err := byList.confirmedLosers(ctx, store, losers, nil)
+	require.NoError(t, err)
+	require.Empty(t, confirmed, "off and shadow: no list names a current-chain block")
+
+	confirmed, err = byLanes.confirmedLosers(ctx, store, losers, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []chainhash.Hash{stale, fresh}, confirmed, "a stale list does not hide a position mined since")
+
+	_, err = byList.WithLanes(failingJudge).confirmedLosers(ctx, store, losers, nil)
+	require.ErrorIs(t, err, errInjected)
+
+	require.NoError(t, byList.checkTransactions(ctx, store, []chainhash.Hash{stale, fresh}))
+	require.ErrorContains(t, byLanes.checkTransactions(ctx, store, []chainhash.Hash{forkOnly, unmined, fresh}), "is confirmed on the current chain")
+	require.NoError(t, byLanes.checkTransactions(ctx, store, []chainhash.Hash{forkOnly, unmined}))
+	require.ErrorContains(t, byList.WithLanes(failingJudge).checkTransactions(ctx, store, []chainhash.Hash{unmined}), "current-chain lane lookup failed")
+
+	// A forward rollback's winner mined in the operation's own block is exempt, by row as by list.
+	forward := byLanes.WithBlockID(func(context.Context, chainhash.Hash) (uint32, error) { return 300, nil })
+	require.NoError(t, forward.protectForward(ctx, store, []chainhash.Hash{own}, chainhash.Hash{9}).checkUnconfirmed(ctx, []chainhash.Hash{own}))
+	require.ErrorContains(t, forward.protectForward(ctx, store, []chainhash.Hash{fresh}, chainhash.Hash{9}).checkUnconfirmed(ctx, []chainhash.Hash{own}), "is confirmed on the current chain")
+
+	for _, tc := range []struct {
+		name   string
+		guard  CurrentChainGuard
+		record *meta.Data
+		want   bool
+	}{
+		{"by list, stale list", byList, records[stale], false},
+		{"by lanes, stale list", byLanes, records[stale], true},
+		{"by lanes, no list", byLanes, records[fresh], true},
+		{"by lanes, not mined", byLanes, records[unmined], false},
+	} {
+		got, err := tc.guard.confirmed(ctx, tc.record.BlockIDs, tc.record.LanePosition)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, got, tc.name)
+	}
+
+	// The ancestry guard asks the applying block's chain, once, for every loser its lists keep.
+	notAncestor := NewAncestryGuard(func(context.Context, []uint32, *chainhash.Hash) (bool, error) { return false, nil })
+	asked := 0
+	var askedChain *chainhash.Hash
+	ancestry := notAncestor.WithLanes(func(_ context.Context, positions []uint64, chain *chainhash.Hash) ([]bool, error) {
+		asked++
+		askedChain = chain
+		onChain := make([]bool, len(positions))
+		for i, pos := range positions {
+			onChain[i] = lanesMined[pos].Mined
+		}
+
+		return onChain, nil
+	})
+	winners := map[chainhash.Hash]struct{}{own: {}}
+
+	kept, refused, err := filterAncestryConfirmedLosers(ctx, store, withWinner, winners, chainhash.Hash{9}, notAncestor)
+	require.NoError(t, err)
+	require.ElementsMatch(t, withWinner, kept)
+	require.Empty(t, refused)
+
+	kept, refused, err = filterAncestryConfirmedLosers(ctx, store, withWinner, winners, chainhash.Hash{9}, ancestry)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []chainhash.Hash{forkOnly, unmined, own}, kept, "the winner is never asked")
+	require.ElementsMatch(t, []chainhash.Hash{stale, fresh}, refused)
+	require.Equal(t, 1, asked)
+	require.Equal(t, &chainhash.Hash{9}, askedChain, "judged on the applying block's chain")
+
+	_, _, err = filterAncestryConfirmedLosers(ctx, store, losers, nil, chainhash.Hash{9}, notAncestor.WithLanes(func(context.Context, []uint64, *chainhash.Hash) ([]bool, error) {
+		return nil, errInjected
+	}))
+	require.ErrorIs(t, err, errInjected)
+}
+
 func TestCompleteConflictIntent_CountsFailure(t *testing.T) {
 	err := CompleteConflictIntent(t.Context(), errStore{complete: func(chainhash.Hash) error { return errInjected }}, chainhash.Hash{1})
 	require.ErrorContains(t, err, "failed to complete conflict WAL intent")

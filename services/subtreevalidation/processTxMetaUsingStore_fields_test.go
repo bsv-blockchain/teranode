@@ -85,7 +85,7 @@ func TestProcessTxMetaUsingStore_BlockValidationOmitsTxInpoints(t *testing.T) {
 	txHashes := []chainhash.Hash{{1}}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, txMetaSlice, map[uint32]bool{}, true, false, true)
+	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, txMetaSlice, map[uint32]bool{}, nil, true, false, true)
 	require.NoError(t, err)
 
 	requested := store.requested(t)
@@ -110,7 +110,7 @@ func TestProcessTxMetaUsingStore_PeerAnnouncedPathKeepsTxInpoints(t *testing.T) 
 	txHashes := []chainhash.Hash{{1}}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, txMetaSlice, map[uint32]bool{}, true, false, false)
+	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, txMetaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.NoError(t, err)
 
 	requested := store.requested(t)
@@ -160,7 +160,7 @@ func TestProcessTxMetaUsingStore_UnwrappableCacheKeepsFullFields(t *testing.T) {
 	txHashes := []chainhash.Hash{{1}}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, txMetaSlice, map[uint32]bool{}, true, false, true)
+	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, txMetaSlice, map[uint32]bool{}, nil, true, false, true)
 	require.NoError(t, err)
 
 	requested := store.requested(t)
@@ -224,7 +224,7 @@ func TestProcessTxMetaUsingStore_StrictLaneInput(t *testing.T) {
 
 				txMetaSlice := make([]metaSliceItem, 1)
 
-				missed, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{*tx.TxIDChainHash()}, txMetaSlice, map[uint32]bool{}, batched, false, false)
+				missed, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{*tx.TxIDChainHash()}, txMetaSlice, map[uint32]bool{}, nil, batched, false, false)
 
 				if tc.wantErr {
 					require.Error(t, err)

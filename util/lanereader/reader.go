@@ -363,6 +363,116 @@ func (r *Reader) MinedOnMainChainWait(ctx context.Context, pos uint64) (mined bo
 	return mined, reason
 }
 
+// Placement is where a lane position was mined on one chain, as a reader at utxostore_laneMigration
+// lanes needs it: the mined write has stopped there, so a record mined since the switch lists no
+// block, and the lane rows are the only record of where it was mined.
+type Placement struct {
+	// Mined is set when a block of the chain took the position, by a row or below its lane's floor.
+	Mined bool
+	// BlockID and Height name the block whose row took the position. Both are zero for a floor
+	// answer, which names no block.
+	BlockID uint32
+	Height  uint32
+	// Settled is set for a floor answer: a main-chain block at or below AnchorHeight, at least the
+	// settle depth deep, took the position.
+	Settled      bool
+	AnchorHeight uint32
+	// Rowless is set, on the main chain with Mined false, while a main-chain block is held without
+	// rows: its mined step has not inserted them yet, and it may have taken the position.
+	Rowless bool
+	// Unjudged names why the index cannot say, as a reader kind (not_ready, no_position,
+	// not_loaded); empty when it can. Mined is then false. A caller deciding a verdict treats it as an
+	// error; the validator's locked-and-unmined test reads it as unmined.
+	Unjudged string
+}
+
+// PlaceOnMain answers where the main chain mined lane position pos, from the newest snapshot. It
+// never waits for a load: it is one lookup, for callers on a transaction's hot path.
+func (r *Reader) PlaceOnMain(pos uint64) Placement {
+	p := r.place(r.MainView(), pos)
+
+	if !p.Mined && p.Unjudged == "" {
+		p.Rowless = r.Snapshot().MainBlocksWithoutRows() > 0
+	}
+
+	return p
+}
+
+// PlaceOnChain answers where the chain ending at the stored block hash mined lane position pos,
+// loading that chain first as block validation's checks do (lanesView). It waits for the load, up
+// to prepareTimeout; Rowless is set when a block of that chain is held without rows.
+func (r *Reader) PlaceOnChain(ctx context.Context, hash chainhash.Hash, pos uint64) Placement {
+	return r.PlaceAllOnChain(ctx, hash, []uint64{pos})[0]
+}
+
+// BlocksTaking returns every block in the index, on the main chain or off it, whose row takes the
+// packed lane position pos. unjudged names why the index cannot list them all: not ready, no
+// position, or a spilled row not read. A settled block below a floor keeps no row, and a block whose
+// mined step has not inserted its rows yet has none, so neither is listed, as a record's block list
+// does not list a block before its mined write lands.
+func (r *Reader) BlocksTaking(pos uint64) (ids []uint32, unjudged string) {
+	if r == nil {
+		return nil, KindNotReady
+	}
+
+	s := r.Snapshot()
+
+	switch {
+	case s == nil:
+		return nil, KindNotReady
+	case !lane.Valid(pos):
+		return nil, KindNoPosition
+	}
+
+	ids, judged := s.Takers(pos)
+	if !judged {
+		return nil, KindNotLoaded
+	}
+
+	return ids, ""
+}
+
+// PlaceAllOnChain is PlaceOnChain for each position of positions, on one load of the chain ending at
+// the stored block hash.
+func (r *Reader) PlaceAllOnChain(ctx context.Context, hash chainhash.Hash, positions []uint64) []Placement {
+	judge := r.ParentJudge(ctx, hash)
+	places := make([]Placement, len(positions))
+
+	for i, pos := range positions {
+		places[i] = judge.Place(pos)
+	}
+
+	return places
+}
+
+// place answers pos on v. "Not mined" is given only where nothing the index holds could hide the
+// position: not on a chain the floors do not hold on, nor below everything the index saw of the
+// position's lane. Those, an invalid position and a spilled row not in memory leave it unjudged.
+func (r *Reader) place(v *lane.ChainView, pos uint64) Placement {
+	if r == nil || v == nil {
+		return Placement{Unjudged: KindNotReady}
+	}
+
+	if !lane.Valid(pos) {
+		return Placement{Unjudged: KindNoPosition}
+	}
+
+	a := r.lookup(v, pos)
+
+	switch {
+	case a.Via == lane.ViaUnread:
+		return Placement{Unjudged: KindNotLoaded}
+	case a.Via == lane.ViaRow:
+		return Placement{Mined: true, BlockID: a.BlockID, Height: a.Height}
+	case a.Mined:
+		return Placement{Mined: true, Settled: true, AnchorHeight: v.Snapshot().AnchorHeight()}
+	case !v.FloorValid() || v.Snapshot().BeforeStart(pos):
+		return Placement{Unjudged: KindNotLoaded}
+	}
+
+	return Placement{}
+}
+
 // follow builds the index, then keeps its tip on the main chain's until ctx ends.
 func (r *Reader) follow(ctx context.Context) {
 	var tip chainhash.Hash
@@ -1357,6 +1467,11 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 		return nil, KindNotLoaded
 	}
 
+	// A reader installed without a block source (InstallIndex) holds only what it was given.
+	if r.source == nil {
+		return nil, KindNotLoaded
+	}
+
 	idx := r.idx.Load()
 
 	found, err := r.loadAncestry(ctx, idx, hash, s.StartHeight())
@@ -1423,6 +1538,11 @@ func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.Ch
 // step can run again and insert rows after such a read. rereadInto drops from each index's map the
 // blocks that index does not hold.
 func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Hash) {
+	// A reader installed without a block source (InstallIndex) holds only what it was given.
+	if r.source == nil {
+		return
+	}
+
 	if !r.lockLoad(ctx) {
 		return
 	}

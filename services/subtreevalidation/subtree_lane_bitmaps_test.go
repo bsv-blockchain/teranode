@@ -261,7 +261,7 @@ func TestProcessTxMetaUsingStore_ReadsTheLanePositionAtShadow(t *testing.T) {
 			server := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
 
 			txMetaSlice := make([]metaSliceItem, len(hashes))
-			missed, err := server.processTxMetaUsingStore(context.Background(), hashes, txMetaSlice, nil, true, false, true)
+			missed, err := server.processTxMetaUsingStore(context.Background(), hashes, txMetaSlice, nil, nil, true, false, true)
 			require.NoError(t, err)
 			require.Zero(t, missed)
 
@@ -315,7 +315,7 @@ func TestProcessTxMetaUsingStore_ReadsTheLanePositionOneByOneAtShadow(t *testing
 			server := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
 
 			txMetaSlice := make([]metaSliceItem, len(hashes))
-			missed, err := server.processTxMetaUsingStore(context.Background(), hashes, txMetaSlice, nil, false, false, true)
+			missed, err := server.processTxMetaUsingStore(context.Background(), hashes, txMetaSlice, nil, nil, false, false, true)
 			require.NoError(t, err)
 			require.Zero(t, missed)
 			require.True(t, txMetaSlice[0].isSet)
@@ -367,7 +367,7 @@ func TestProcessTxMetaUsingStore_OneByOneReadFailsWhenTheStoreFindsNothingAtShad
 			server := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
 
 			txMetaSlice := make([]metaSliceItem, 1)
-			_, readErr := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{0x01}}, txMetaSlice, nil, false, false, true)
+			_, readErr := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{0x01}}, txMetaSlice, nil, nil, false, false, true)
 			require.ErrorIs(t, readErr, tc.want, "the store's own reason comes back")
 			require.False(t, txMetaSlice[0].isSet)
 		})
@@ -399,7 +399,7 @@ func TestProcessTxMetaUsingStore_OneByOneReadRetriesWithAFreshRequest(t *testing
 	server := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
 
 	txMetaSlice := make([]metaSliceItem, 1)
-	_, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{0x01}}, txMetaSlice, nil, false, false, true)
+	_, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{0x01}}, txMetaSlice, nil, nil, false, false, true)
 	require.NoError(t, err)
 	require.Equal(t, 2, calls, "the transient failure was retried")
 	require.Equal(t, lane.Pack(4, 9), txMetaSlice[0].lanePosition)
@@ -432,7 +432,7 @@ func TestProcessTxMetaUsingStore_OneByOneReadFillsTheCacheAtShadow(t *testing.T)
 	hashes := []chainhash.Hash{{0x01}}
 	txMetaSlice := make([]metaSliceItem, len(hashes))
 
-	_, err = server.processTxMetaUsingStore(context.Background(), hashes, txMetaSlice, nil, false, false, false)
+	_, err = server.processTxMetaUsingStore(context.Background(), hashes, txMetaSlice, nil, nil, false, false, false)
 	require.NoError(t, err)
 	require.Equal(t, lane.Pack(4, 1), txMetaSlice[0].lanePosition)
 
@@ -454,7 +454,7 @@ func TestBlessMissingTransactions_KeepsThePositionTheCreateReturns(t *testing.T)
 	missing := []missingTx{{tx: txs[1], idx: 0}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	require.NoError(t, server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true))
+	require.NoError(t, server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, true))
 	require.True(t, txMetaSlice[0].isSet)
 	require.Equal(t, lane.Pack(8, 14), txMetaSlice[0].lanePosition)
 }
@@ -534,7 +534,7 @@ func TestBlessMissingTransactions_FillsThePositionTheAnswerLacks(t *testing.T) {
 	missing := []missingTx{{tx: txs[1], idx: 0}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	require.NoError(t, server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true))
+	require.NoError(t, server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, true))
 	require.Equal(t, lane.Pack(8, 21), txMetaSlice[0].lanePosition)
 }
 
@@ -878,7 +878,7 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 				BaseURL:     "http://localhost:8000",
 				TxHashes:    []chainhash.Hash{*subtreepkg.CoinbasePlaceholderHash, *hash1, *hash2, *hash3, *hash4},
 				FromBlock:   true,
-			}, chaincfg.GenesisActivationHeight, nil)
+			}, chaincfg.GenesisActivationHeight, nil, nil)
 			require.NoError(t, err)
 
 			data, err := subtreeStore.Get(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
@@ -993,7 +993,7 @@ func TestValidateSubtreeInternal_AnOwnPositionEntryReachesTheLaneBitmaps(t *test
 				BaseURL:     "http://localhost:8000",
 				TxHashes:    []chainhash.Hash{*hash1, *hash2},
 				FromBlock:   true,
-			}, chaincfg.GenesisActivationHeight, nil)
+			}, chaincfg.GenesisActivationHeight, nil, nil)
 			require.NoError(t, err)
 
 			data, err := subtreeStore.Get(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)

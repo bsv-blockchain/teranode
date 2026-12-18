@@ -202,6 +202,18 @@ func TestStore_LockUnmined(t *testing.T) {
 		require.False(t, recordLocked(t, client, store, hash, 0))
 	})
 
+	dahOf := func(t *testing.T, hash *chainhash.Hash) any {
+		t.Helper()
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
+		require.NoError(t, err)
+
+		rec, err := client.Get(nil, key)
+		require.NoError(t, err)
+
+		return rec.Bins[fields.DeleteAtHeight.String()]
+	}
+
 	t.Run("conflicting: not locked, and it keeps its delete-at-height", func(t *testing.T) {
 		require.NoError(t, store.SetBlockHeight(200))
 
@@ -209,22 +221,46 @@ func TestStore_LockUnmined(t *testing.T) {
 		_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*hash}, true)
 		require.NoError(t, err)
 
-		dah := func() any {
-			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
-			require.NoError(t, err)
-
-			rec, err := client.Get(nil, key)
-			require.NoError(t, err)
-
-			return rec.Bins[fields.DeleteAtHeight.String()]
-		}
-
-		before := dah()
+		before := dahOf(t, hash)
 		require.NotNil(t, before, "a conflicting record is stamped for deletion")
 
 		require.Empty(t, lockUnmined(t, hash), "a conflicting record is skipped like a mined one")
 		require.False(t, recordLocked(t, client, store, hash, 0))
-		require.Equal(t, before, dah())
+		require.Equal(t, before, dahOf(t, hash))
+	})
+
+	// At lanes no mined write stamps a record after the cap unlocks it, so the lock must keep the
+	// delete height its last spend gave it, or the fully spent record is never pruned.
+	t.Run("at lanes the lock keeps a fully spent record's delete-at-height through the unlock", func(t *testing.T) {
+		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+		require.NoError(t, store.SetBlockHeight(200))
+
+		tx := bt.NewTx()
+		require.NoError(t, tx.From("6666666666666666666666666666666666666666666666666666666666666666", 0, "76a914000000000000000000000000000000000000000088ac", 100_000))
+		require.NoError(t, tx.PayToAddress(deleteCompleteAddress, 1_000))
+
+		tx = uniqueTx(tx)
+		_, err := store.Create(ctx, tx, 101)
+		require.NoError(t, err)
+
+		spender := bt.NewTx()
+		require.NoError(t, spender.FromUTXOs(&bt.UTXO{TxIDHash: tx.TxIDChainHash(), Vout: 0, LockingScript: tx.Outputs[0].LockingScript, Satoshis: tx.Outputs[0].Satoshis}))
+		spender.Inputs[0].UnlockingScript = deleteCompleteUnlockingScript
+		require.NoError(t, spender.PayToAddress(deleteCompleteAddress, tx.Outputs[0].Satoshis))
+
+		_, err = store.Spend(ctx, spender, store.GetBlockHeight()+1)
+		require.NoError(t, err)
+
+		hash := tx.TxIDChainHash()
+		stamp := dahOf(t, hash)
+		require.NotNil(t, stamp, "the last spend at lanes stamps it")
+
+		require.Equal(t, []chainhash.Hash{*hash}, lockUnmined(t, hash))
+		require.True(t, recordLocked(t, client, store, hash, 0))
+		require.Equal(t, stamp, dahOf(t, hash), "the lock keeps it")
+
+		require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*hash}, false))
+		require.Equal(t, stamp, dahOf(t, hash), "the unlock leaves it to be pruned")
 	})
 
 	// The validator's creation lock covers every record, unlike the cap's, so no child spends an

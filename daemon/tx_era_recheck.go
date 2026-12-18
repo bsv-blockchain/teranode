@@ -29,9 +29,11 @@ const (
 	txEraRecheckMaxGroup   = 1024
 )
 
-// chainMedianTimes is what the recheck reads from the blockchain service for BIP68: the median
-// time past of main-chain heights, and whether a block is on the main chain.
+// chainMedianTimes is what the recheck reads from the blockchain service: for BIP68, the median
+// time past of main-chain heights and whether a block is on the main chain; and at
+// utxostore_laneMigration lanes, a block's height by ID (validator.LaneCoinbaseHeights).
 type chainMedianTimes interface {
+	validator.BlockByID
 	GetMedianTimePastForHeights(ctx context.Context, heights []uint32) ([]uint32, error)
 	GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	CheckBlockIsInCurrentChain(ctx context.Context, blockIDs []uint32) (bool, error)
@@ -50,12 +52,13 @@ func newTxEraRechecker(logger ulogger.Logger, tSettings *settings.Settings, utxo
 	}
 
 	r := &eraRechecker{
-		tSettings:   tSettings,
-		utxoStore:   utxoStore,
-		chain:       chain,
-		txValidator: validator.NewTxValidator(logger, tSettings),
-		workers:     runtime.GOMAXPROCS(0),
-		readBytes:   txEraRecheckReadBytes,
+		tSettings:      tSettings,
+		utxoStore:      utxoStore,
+		chain:          chain,
+		coinbaseHeight: validator.LaneCoinbaseHeights(tSettings, chain),
+		txValidator:    validator.NewTxValidator(logger, tSettings),
+		workers:        runtime.GOMAXPROCS(0),
+		readBytes:      txEraRecheckReadBytes,
 	}
 
 	return r.recheck
@@ -63,11 +66,13 @@ func newTxEraRechecker(logger ulogger.Logger, tSettings *settings.Settings, utxo
 
 // eraRechecker is what every batch's checks share.
 type eraRechecker struct {
-	tSettings   *settings.Settings
-	utxoStore   utxo.Store
-	chain       chainMedianTimes
-	txValidator validator.TxValidatorI
-	workers     int
+	tSettings *settings.Settings
+	utxoStore utxo.Store
+	chain     chainMedianTimes
+	// coinbaseHeight is validator.LaneCoinbaseHeights: nil until utxostore_laneMigration lanes.
+	coinbaseHeight validator.BlockHeightOf
+	txValidator    validator.TxValidatorI
+	workers        int
 	// readBytes is the group budget, txEraRecheckReadBytes outside tests.
 	readBytes int
 }
@@ -133,7 +138,7 @@ func (r *eraRechecker) recheckGroup(ctx context.Context, hashes []chainhash.Hash
 
 	read += answerBytes
 
-	parents, parentVerdicts, err := validator.BatchInputParents(ctx, r.utxoStore, nonNil(txs))
+	parents, parentVerdicts, err := validator.BatchInputParents(ctx, r.utxoStore, nonNil(txs), r.coinbaseHeight)
 	if err != nil {
 		return 0, err
 	}

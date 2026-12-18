@@ -62,11 +62,11 @@ type LaneAuditBlobs interface {
 }
 
 // laneAuditBins are the only bins the audit reads. It reads the inputs, to count a record's
-// parents, but never the outputs.
+// parents, and the marker of a record stored without them, but never the outputs.
 var laneAuditBins = []string{
 	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.Utxos.String(),
 	fields.LanePosition.String(), fields.ParentLanePositions.String(), fields.SpendingLanePositions.String(),
-	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(),
+	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(), binBodySkipped,
 }
 
 // laneNumberingBins are the bins numbering reads beside laneAuditBins. A scan without numbering
@@ -337,6 +337,10 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 	}
 
 	parents, entries := parentCopy(coinbase, bins[fields.ParentLanePositions.String()])
+
+	if parents == audit.ParentsMissing && bodyNotRetained(bins) {
+		parents = audit.ParentsNotNeededBodyless
+	}
 
 	if parents == audit.ParentsPresent {
 		parents = tally.ParentCopyCount(entries)

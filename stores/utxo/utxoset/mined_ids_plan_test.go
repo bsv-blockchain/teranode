@@ -302,6 +302,10 @@ var notPlannedStatements = map[string]string{
 	"partitionSQL":           "DDL",
 	"txIdentIndexSQL":        "DDL",
 	"scanByDesignSQL":        "sets the planner switches and reads no table",
+	"widthsTableSQL":         "DDL",
+	"widthsPresentSQL":       "reads the catalog once at startup",
+	"readWidthsSQL":          "reads the one-row width record at startup",
+	"writeWidthsSQL":         "writes the one-row width record at startup",
 }
 
 func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
@@ -368,6 +372,8 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "lanePositionsSQL", sql: lanePositionsSQL},
 		{name: "laneWindowCarrySQL", sql: laneWindowCarrySQL},
 		{name: "laneWindowFirstSQL", sql: laneWindowFirstSQL},
+		{name: "laneWindowBlockIDsSQL", sql: laneWindowBlockIDsSQL},
+		{name: "laneWindowIdentParentSQL", sql: inline(laneWindowIdentParentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowIdentSQL", sql: inline(laneWindowIdentSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "laneWindowNextSQL", sql: laneWindowNextSQL},
 		{name: "lockUnminedIdentSQL", sql: inline(lockUnminedIdentSQL, lit{1, pinLeaf}), leaf: true},
@@ -443,6 +449,10 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "spentParentFactsLaneSQL", sql: inline(spentParentFactsLaneSQL, litBool(4, false))},
 		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, true))},
 		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, false))},
+		{name: "spentParentAnyFactsLaneSQL", sql: inline(spentParentAnyFactsLaneSQL, litBool(4, true))},
+		{name: "spentParentAnyFactsLaneSQL", sql: inline(spentParentAnyFactsLaneSQL, litBool(4, false))},
+		{name: "spentParentAnyFactsSQL", sql: inline(spentParentAnyFactsSQL, litBool(4, true))},
+		{name: "spentParentAnyFactsSQL", sql: inline(spentParentAnyFactsSQL, litBool(4, false))},
 		{name: "stampSuspectMarkerSQL", sql: inline(stampSuspectMarkerSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "stampPageSQL", sql: inline(stampPageSQL, lit{3, pinLeaf}, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true, leaf: true},
 		{name: "stampUTXOsSQL", sql: stampUTXOsSQL},
@@ -470,6 +480,10 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, false))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, false))},
+		{name: "utxoFactsAnyLaneSQL", sql: inline(utxoFactsAnyLaneSQL, litBool(5, true))},
+		{name: "utxoFactsAnyLaneSQL", sql: inline(utxoFactsAnyLaneSQL, litBool(5, false))},
+		{name: "utxoFactsAnySQL", sql: inline(utxoFactsAnySQL, litBool(5, true))},
+		{name: "utxoFactsAnySQL", sql: inline(utxoFactsAnySQL, litBool(5, false))},
 		{name: "utxoIndexStatsSQL", sql: utxoIndexStatsSQL},
 		{name: "zeroUndoProbeSQL", sql: zeroUndoProbeSQL},
 	}
