@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -150,7 +151,7 @@ func laneWindowBlockID(height uint32) uint32 { return height + 10_000 }
 func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uint64, extra ...lane.IndexBlock) *lane.Index {
 	t.Helper()
 
-	return fillLaneWindowIndex(t, lane.NewIndex(lane.DefaultSettleDepth), from, takes, extra...)
+	return fillLaneWindowIndex(t, lane.NewIndex(lanetest.Depth), from, takes, extra...)
 }
 
 // fillLaneWindowIndex adds laneWindowIndex's blocks to idx.
@@ -437,7 +438,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 
 	// The index spills block 1003's row and cannot read it back, so it cannot judge position 41.
 	t.Run("a parent the index cannot judge fails the reload at lanes", func(t *testing.T) {
-		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 			return nil, context.DeadlineExceeded
 		}, time.Second)), 900, map[uint32]map[uint8][]uint64{1003: {1: {40, 42}}})
 
@@ -566,7 +567,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 		{
 			name: "a cap block without rows",
 			index: func(t *testing.T) *lane.Index {
-				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				idx := lane.NewIndex(lanetest.Depth)
 				for h := uint32(900); h <= 1010; h++ {
 					var rows []lane.MapRow
 					if h != 1000 {

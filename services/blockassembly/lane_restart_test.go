@@ -25,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jellydator/ttlcache/v3"
@@ -147,7 +148,7 @@ func laneTestHash(id uint32) chainhash.Hash {
 func laneTestIndex(t *testing.T) *lane.Index {
 	t.Helper()
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(lanetest.Depth)
 
 	takes := map[uint32][]uint64{905: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1003: {20}, 1004: {61}, 1008: {60}}
 
@@ -422,7 +423,7 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 
 	// unreadIdx spills every row with holes and cannot read one back: block 1009 took 40 and 42.
-	unreadIdx := lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+	unreadIdx := lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 		return nil, context.DeadlineExceeded
 	}, time.Second))
 

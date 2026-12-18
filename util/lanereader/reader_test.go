@@ -26,6 +26,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testFoldDepth is the fold depth most reader tests run at: the lane depth at mainnet's coinbase
+// maturity with a retention at or below it.
+const testFoldDepth uint32 = 100
+
 const coinbaseHex = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff17030100002f6d312d65752f29c267ffea1adb87f33b398fffffffff03ac505763000000001976a914c362d5af234dd4e1f2a1bfbcab90036d38b0aa9f88acaa505763000000001976a9143c22b6d9ba7b50b6d6e615c69d11ecb2ba3db14588acaa505763000000001976a914b7177c7deb43f3869eabc25cfd9f618215f34d5588ac00000000"
 
 // engineTimeout bounds each engine's case, store setup included.
@@ -2754,7 +2758,7 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 // MinedOnMainChain is the stuck-flag clear's judge at rows and lanes: a position in a row of a block on
 // the main chain is mined, and an index not built yet, a missing position or an unlisted one is not.
 func TestReaderMinedOnMainChain(t *testing.T) {
-	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
 
 	mined, reason := r.MinedOnMainChain(lane.Pack(3, 2))
 	require.False(t, mined)
@@ -2770,7 +2774,7 @@ func TestReaderMinedOnMainChain(t *testing.T) {
 	require.False(t, mined)
 	require.Equal(t, "not_ready", reason, "a nil Reader")
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)},
 		[]lane.MapRow{{Lane: 3, First: 1, Last: 5, Tag: lane.RowTagRange}}))
 	require.NoError(t, idx.SetTip(benchBlockHash(1)))
@@ -2849,7 +2853,7 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			// Below the first hole the entry answers without a read.
 			require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: 250, Height: 250}, r.MainView().Lookup(lane.Pack(9, 39)))
 
-			j := r.PruneJudge(PruneStoreUtxoset, 288)
+			j := r.PruneJudge(PruneStoreUtxoset)
 			unread := testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String()))
 			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
 			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(11, 62))), "only a fork block took it, and its row cannot be read")
@@ -2943,7 +2947,7 @@ func TestJudgeTaken(t *testing.T) {
 			return snap, v
 		}
 
-		idx := lane.NewIndex(lane.DefaultSettleDepth)
+		idx := lane.NewIndex(testFoldDepth)
 		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 100, Height: 100, Hash: benchBlockHash(100), Parent: benchBlockHash(99), TxCount: 1}, takes(t, 1, 5, 6)))
 
 		tip, from := benchBlockHash(100), benchBlockHash(100)

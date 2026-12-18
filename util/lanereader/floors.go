@@ -31,7 +31,7 @@ import (
 // that passed it would never fold. Such a block fails the call, and no floor is made at the anchor.
 // A later floor reads again only the rows ending above the floor before it, so rows added to a block
 // at or below a stored floor's anchor, ending at or below that floor, would never be folded. The
-// store prevents it: a row insert for a block at least 100 deep deletes its lanes' floors anchored at
+// store prevents it: a row insert for a block at least the lane depth deep deletes its lanes' floors anchored at
 // or above the block and bumps the late-rows count, which refuses floors computed before it
 // (stores/blockchain/sql markLateRows), whichever writer inserts the rows. A lane the delete left
 // with no floor is computed from position 1 when the caller asks about lanes with no floor
@@ -91,31 +91,30 @@ func rowBytesEstimate(txCount uint64) int64 {
 	return int64(txCount)*perPosition + allowance //nolint:gosec // bounded above
 }
 
-// FloorAnchor returns the anchor for floors computed at tip: its ancestor settleDepth blocks
-// below it, the coinbase maturity (lane.DefaultSettleDepth, 100). It returns false when the
-// chain is not that long.
-func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, settleDepth uint32) (chainhash.Hash, bool, error) {
-	headers, metas, err := src.GetBlockHeaders(ctx, &tip, uint64(settleDepth)+1)
+// FloorAnchor returns the anchor for floors computed at tip: its ancestor depth blocks below it, the
+// lane depth (settings.LaneDepth) outside tests. It returns false when the chain is not that long.
+func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, depth uint32) (chainhash.Hash, bool, error) {
+	headers, metas, err := src.GetBlockHeaders(ctx, &tip, uint64(depth)+1)
 	if err != nil {
-		return chainhash.Hash{}, false, errors.NewServiceError("reading the %d headers below tip %s", settleDepth, tip.String(), err)
+		return chainhash.Hash{}, false, errors.NewServiceError("reading the %d headers below tip %s", depth, tip.String(), err)
 	}
 
 	if len(headers) == 0 || len(headers) != len(metas) {
 		return chainhash.Hash{}, false, errors.NewProcessingError("tip %s is not stored", tip.String())
 	}
 
-	if metas[0].Height < settleDepth {
+	if metas[0].Height < depth {
 		return chainhash.Hash{}, false, nil
 	}
 
 	last := len(headers) - 1
-	if last != int(settleDepth) || metas[last].Height != metas[0].Height-settleDepth || *headers[0].Hash() != tip {
-		return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+	if last != int(depth) || metas[last].Height != metas[0].Height-depth || *headers[0].Hash() != tip {
+		return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", depth, tip.String())
 	}
 
 	for i := 1; i <= last; i++ {
 		if headers[i-1].HashPrevBlock == nil || *headers[i].Hash() != *headers[i-1].HashPrevBlock {
-			return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+			return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", depth, tip.String())
 		}
 	}
 

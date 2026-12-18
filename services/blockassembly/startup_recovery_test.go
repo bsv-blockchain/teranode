@@ -37,6 +37,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -263,11 +264,11 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			if tc.index {
 				rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5))
 				require.NoError(t, err)
-				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				idx := lane.NewIndex(lanetest.Depth)
 				best := model.GenesisBlockHeader
 				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: 1, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
 				require.NoError(t, idx.SetTip(*best.Hash()))
-				lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+				lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 			}
 
 			mockStore := new(utxostore.MockUtxostore)
@@ -400,17 +401,17 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	const confirmedBlockID = uint32(42)
 
 	takes := map[uint32][]uint64{905: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1003: {20}, 1004: {61}}
-	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 0) }
+	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lanetest.Depth, nil, takes, 0) }
 	// Settle depth 5: blocks up to 1005 are folded, so the floors are anchored above block 1003.
 	foldedIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, 5, nil, takes, 0) }
 	// Block 1009 took 40 and 42; its row's hole at 41 spills and cannot be read back.
 	unreadIdx := func(t *testing.T) *lane.Index {
-		return counterLaneIndex(t, lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return counterLaneIndex(t, lanetest.Depth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 			return nil, context.DeadlineExceeded
 		}, time.Second), map[uint32][]uint64{1009: {40, 42}}, 0)
 	}
 	// Block 1006's rows have not come.
-	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 1006) }
+	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lanetest.Depth, nil, takes, 1006) }
 
 	for _, tc := range []struct {
 		name        string
@@ -455,7 +456,7 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
 			if tc.index != nil {
-				lanereader.InstallIndex(ulogger.TestLogger{}, tc.index(t), lane.DefaultSettleDepth)
+				lanereader.InstallIndex(ulogger.TestLogger{}, tc.index(t))
 			}
 
 			mockStore := new(utxostore.MockUtxostore)

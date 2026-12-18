@@ -122,7 +122,7 @@ func installJournalLaneIndex(t *testing.T, took map[uint32][]uint64) {
 
 	require.NoError(t, idx.SetTip(hash(300)))
 
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 }
 
@@ -722,7 +722,7 @@ func TestJournalDropReadsNoPositionWithoutTheLaneColumn(t *testing.T) {
 func TestJournalDropReadsNothingBeforeTheIndexIsReady(t *testing.T) {
 	s, ctx := newLaneCopyStore(t)
 
-	lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100))
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
 	parent := mkTx(t, 2, 5_000)

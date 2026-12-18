@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -49,8 +50,7 @@ func newFloorChainOn(t testing.TB, storeURL string, height uint32, extraLanes ui
 	u, err := url.Parse(storeURL)
 	require.NoError(t, err)
 
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.GlobalBlockHeightRetention = 10
+	tSettings := lanetest.DepthCase{Retention: lanetest.Depth}.Apply(test.CreateBaseTestSettings(t))
 
 	store, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
 	require.NoError(t, err)
@@ -198,7 +198,31 @@ func newFloorServer(client blockchain.ClientI, migration settings.LaneMigration)
 		pruneNotify:      make(chan pruneSignal, 1),
 		blobNotify:       make(chan pruneSignal, 1),
 		laneFloorNotify:  make(chan pruneSignal, 1),
-		settings:         &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: migration}},
+		settings:         floorSettings(migration),
+	}
+}
+
+// floorSettings are a floor writer's settings at migration, at the lane depth lanetest.Depth.
+func floorSettings(migration settings.LaneMigration) *settings.Settings {
+	s := lanetest.DepthCase{Retention: lanetest.Depth}.Settings()
+	s.UtxoStore.LaneMigration = migration
+
+	return s
+}
+
+// The floor writer anchors its floors the lane depth below the tip, the depth the index folds at.
+func TestLaneFloorAnchorIsTheLaneDepthBelowTheTip(t *testing.T) {
+	for _, c := range lanetest.DepthCases {
+		t.Run(c.Name, func(t *testing.T) {
+			s := &Server{settings: c.Settings()}
+
+			anchor, ok := s.laneFloorAnchorHeight(1_000)
+			require.True(t, ok)
+			require.Equal(t, 1_000-c.Want, anchor)
+
+			_, ok = s.laneFloorAnchorHeight(c.Want)
+			require.False(t, ok, "no anchor until the tip is above the lane depth")
+		})
 	}
 }
 
@@ -234,7 +258,7 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 	run := func(height uint32) int32 {
 		client.probes.Store(0)
 		s.writeLaneFloors(ctx, c.sig(height))
-		require.True(t, c.laneFloorAt(t, 9, height-lane.DefaultSettleDepth), "lane 9 stored at height %d", height)
+		require.True(t, c.laneFloorAt(t, 9, height-lanetest.Depth), "lane 9 stored at height %d", height)
 
 		return client.probes.Load()
 	}
@@ -605,7 +629,7 @@ func BenchmarkLaneFloorWriter(b *testing.B) {
 			for i := range b.N {
 				s.writeLaneFloors(b.Context(), c.sig(from+1+uint32(i))) //nolint:gosec // b.N is small
 
-				if !s.laneFloorsWritten || s.laneFloorsAnchor != from+1+uint32(i)-lane.DefaultSettleDepth { //nolint:gosec // b.N is small
+				if !s.laneFloorsWritten || s.laneFloorsAnchor != from+1+uint32(i)-lanetest.Depth { //nolint:gosec // b.N is small
 					b.Fatal("no floors written")
 				}
 			}

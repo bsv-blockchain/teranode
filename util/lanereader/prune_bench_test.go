@@ -25,7 +25,7 @@ var pruneBenchCandidates = 100_000
 func buildPruneBenchReader(b *testing.B, blocks uint32, takes func(laneNum uint8, block uint32) *roaring64.Bitmap) *Reader {
 	b.Helper()
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(testFoldDepth)
 
 	for blk := uint32(1); blk <= blocks; blk++ {
 		var rows []lane.MapRow
@@ -46,7 +46,7 @@ func buildPruneBenchReader(b *testing.B, blocks uint32, takes func(laneNum uint8
 		require.NoError(b, idx.SetTip(pruneBlockHash(blk)))
 	}
 
-	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
 	r.idx.Store(idx)
 
 	return r
@@ -57,7 +57,7 @@ func buildPruneBenchReader(b *testing.B, blocks uint32, takes func(laneNum uint8
 func runPruneBench(b *testing.B, r *Reader, retention uint32, candidates []*PruneCandidate) {
 	b.Helper()
 
-	j := r.PruneJudge(PruneStoreAerospike, retention)
+	j := r.PruneJudge(PruneStoreAerospike)
 	i := 0
 
 	b.ResetTimer()

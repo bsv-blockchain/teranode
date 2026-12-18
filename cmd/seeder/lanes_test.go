@@ -1653,10 +1653,12 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	f := newSeedFixture(t, settings.LaneMigrationShadow, tipHeight, []uint32{50, 200, 250, 390, 395, 300, 50})
 	require.NoError(t, f.seed(false))
 
-	// Mainnet's settle depth: blocks 100 or more deep fold into the floor.
+	// A lane depth of 100, mainnet's coinbase maturity: blocks 100 or more deep fold into the floor.
 	params := *f.settings.ChainCfgParams
 	params.CoinbaseMaturity = 100
 	f.settings.ChainCfgParams = &params
+	f.settings.UtxoStore.AllowRetentionBelowReorgDepth = false
+	require.Equal(t, uint32(100), f.settings.LaneDepth())
 
 	grant := f.recordedGrant()
 	want := f.wantPositions()
@@ -1693,7 +1695,7 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	shallow := v.Lookup(pos(of(395, false)))
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: shallow.BlockID, Height: 395, Seeded: true}, shallow)
 
-	judge := r.PruneJudge(lanereader.PruneStoreUtxoset, 288)
+	judge := r.PruneJudge(lanereader.PruneStoreUtxoset)
 	defer judge.Done()
 
 	verdict := func(c lanereader.PruneCandidate) lanereader.PruneVerdict {

@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/stretchr/testify/require"
@@ -1291,7 +1292,7 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 	return listed
 }
 
-// A row insert at least 100 below the highest block deletes its lanes' floors at or above the block
+// A row insert at least the lane depth below the highest block deletes its lanes' floors at or above the block
 // and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
 // insert and delete) or an unreadable count leaves neither the rows, the delete nor the count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
@@ -1313,6 +1314,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			ctx := t.Context()
 
 			_, id := floorTestChain(t, s)
+			s.laneDepth, s.laneFloorKeep = 100, 200
 
 			// Lane 7 has floors at heights 2, 3 and 50, lane 9 one at 50.
 			for _, h := range []int{2, 3, 50} {
@@ -1325,7 +1327,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 				refuseLaneFloorDeletes(t, s)
 			}
 
-			// Block 3 is 100 below block 103, so its lane 7 rows are late.
+			// Block 3 is 100 below block 103, the lane depth, so its lane 7 rows are late.
 			rows := holedRows(t, 7, 5, 9)
 
 			if tc.corruptCount {
@@ -1462,16 +1464,21 @@ func holdFloorLock(t *testing.T, s *SQL) func() {
 }
 
 // A floor insert deletes its lanes' floors more than laneFloorKeep blocks below it and leaves other
-// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is twice the settle
-// depth (200), or the retention height where that is longer.
+// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is twice the lane
+// depth, and the store's late-row depth is the lane depth itself.
 func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
-	retention := test.CreateBaseTestSettings(t)
-	retention.GlobalBlockHeightRetention = 10
-	require.Equal(t, uint32(200), laneFloorKeepBlocks(retention), "a short retention still keeps 200 blocks")
-	retention.GlobalBlockHeightRetention = 288
-	require.Equal(t, uint32(288), laneFloorKeepBlocks(retention))
+	storeURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
+
+	for _, c := range lanetest.DepthCases {
+		require.Equal(t, 2*c.Want, laneFloorKeepBlocks(c.Settings()), c.Name)
+
+		s, err := New(ulogger.TestLogger{}, storeURL, c.Apply(test.CreateBaseTestSettings(t)))
+		require.NoError(t, err, c.Name)
+		require.Equal(t, [2]uint32{c.Want, 2 * c.Want}, [2]uint32{s.laneDepth, s.laneFloorKeep}, c.Name)
+	}
 
 	runLaneHandoutTests(t, "old floors", func(t *testing.T, s *SQL) {
 		ctx := t.Context()

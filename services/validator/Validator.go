@@ -3023,16 +3023,17 @@ func (v *Validator) stopsMinedWrites() bool {
 
 // laneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
 // (judge, of its parent's chain) or, with none, as for a mempool transaction, of the main chain, by
-// the parent's own lane position. It is the lowest of the record's height and the chain's answer, as
-// the record's chain-blind lowest height is at off. A row gives its block's height. A floor answer,
-// mined at least the settle depth deep, gives the record's height when it has one (mined before the
-// switch), else the index's anchor height: past the last era start (Chronicle) every height from the
-// switch to the anchor selects the same script-era flags, so the stand-in is exact for them, and
-// BIP68 runs only below Genesis, where a floor answer with no recorded height is an error rather than
-// a guess. Not mined keeps the record's height; with none, a block still without rows included, it is
-// the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
-// judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
-// coinbase lane, created before lanes with its block in its record, keeps the record's answer.
+// the parent's own lane position. It is the lowest of the record's height and the chain's answer,
+// as the record's chain-blind lowest height is at off. A row gives its block's height. A floor
+// answer, mined at least the lane depth deep (settings.LaneDepth), gives the record's height when
+// it has one (mined before the switch), else the index's anchor height: past the last era start
+// (Chronicle) every height from the switch to the anchor selects the same script-era flags, so the
+// stand-in is exact for them, and BIP68 runs only below Genesis, where a floor answer with no
+// recorded height is an error rather than a guess. Not mined keeps the record's height; with none,
+// a block still without rows included, it is the unconfirmed sentinel, as today before a block's
+// mined write lands. A position the index cannot judge, or a candidate chain it cannot load, is an
+// error, never "not mined". A coinbase outside the coinbase lane, created before lanes with its
+// block in its record, keeps the record's answer.
 func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
 	recorded := unconfirmedParentHeight
 	if answer.Status == utxo.ParentOutputMined {

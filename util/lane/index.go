@@ -20,12 +20,12 @@ import (
 //
 // Take lane 7 at a tip of height 1,200. Block 1,150 took positions 1 to 1,000 with a hole at 977,
 // and block 1,160 took 977 and 1,001 to 1,400. Both rows are in lane 7's interval tree, keyed by
-// their ranges, so a lookup of 977 finds both rows and their bitmaps decide: block 1,150 says
-// hole, block 1,160 says taken. Once block 1,160 is 100 blocks deep (settled, the coinbase
-// maturity depth), its rows and every older block's are folded into lane 7's floor: the floor
-// moves to 1,401 and every position below it that no folded row took stays listed. A lookup below
-// the floor that is not listed is answered with one comparison and one bitmap test: mined, in a
-// settled main-chain block, which block not said. The rows themselves leave memory.
+// their ranges, so a lookup of 977 finds both rows and their bitmaps decide: block 1,150 says hole,
+// block 1,160 says taken. Once block 1,160 is the fold depth deep (settled; 288 blocks at the
+// default retention, settings.LaneDepth), its rows and every older block's are folded into lane 7's
+// floor: the floor moves to 1,401 and every position below it that no folded row took stays listed.
+// A lookup below the floor that is not listed is answered with one comparison and one bitmap test:
+// mined, in a settled main-chain block, which block not said. The rows themselves leave memory.
 //
 // Rows are folded by block, never by position. A transaction mined a day late, at position 600
 // below the floor, keeps its row in the tree until its own block settles; only then does 600 leave
@@ -49,10 +49,6 @@ import (
 // validation loading a block's own ancestry. They take turns, one load at a time, and every change
 // is made under the Index's mutex and published as an immutable IndexSnapshot, so a lookup takes
 // no lock.
-
-// DefaultSettleDepth is how deep a main-chain block must be before its rows fold into the floor:
-// the coinbase maturity, the same depth the fork-depth check accepts.
-const DefaultSettleDepth = 100
 
 // KeepFoldedBlocks is how many folded blocks below the tip an index keeps the metadata of, so a
 // reader can still say a block an old mined list names was loaded and folded. About four weeks.
@@ -1068,14 +1064,14 @@ func (s *IndexSnapshot) Folded(id uint32) bool {
 
 // ErrDeepReorg is SetTip's answer, returned unwrapped, so a caller compares it by identity:
 // teranode's errors.Is matches every processing error. It means the new main chain no longer holds the anchor: a reorg
-// deeper than the settle depth, past rows already folded. The index must be rebuilt.
+// deeper than the fold depth, past rows already folded. The index must be rebuilt.
 var ErrDeepReorg = errors.NewProcessingError("lane index: the main chain no longer holds the floor's anchor block")
 
 // Index is the writer's side: it loads blocks and moves the tip, and publishes snapshots.
 type Index struct {
-	mu          sync.Mutex
-	settleDepth uint32
-	cur         atomic.Pointer[IndexSnapshot]
+	mu        sync.Mutex
+	foldDepth uint32
+	cur       atomic.Pointer[IndexSnapshot]
 
 	blocks    map[uint32]*indexBlockState
 	byHash    map[chainhash.Hash]uint32
@@ -1112,27 +1108,31 @@ type indexBlockState struct {
 
 // NewIndexWithOverflow returns an empty index like NewIndex that keeps at most over's budget of hole
 // data in memory: past it, the oldest held rows drop theirs and are read back through over.
-func NewIndexWithOverflow(settleDepth uint32, over *Overflow) *Index {
-	x := NewIndex(settleDepth)
+func NewIndexWithOverflow(foldDepth uint32, over *Overflow) *Index {
+	x := NewIndex(foldDepth)
 	x.over = over
 
 	return x
 }
 
-// NewIndex returns an empty index whose blocks fold settleDepth blocks below the tip.
-func NewIndex(settleDepth uint32) *Index {
-	if settleDepth == 0 {
-		settleDepth = DefaultSettleDepth
+// NewIndex returns an empty index whose blocks fold foldDepth blocks below the tip: the lane depth,
+// settings.LaneDepth, outside tests. A depth of 0 folds as 1, so the tip's own rows are always held.
+func NewIndex(foldDepth uint32) *Index {
+	if foldDepth == 0 {
+		foldDepth = 1
 	}
 
 	return &Index{
-		settleDepth: settleDepth,
+		foldDepth:   foldDepth,
 		blocks:      map[uint32]*indexBlockState{},
 		byHash:      map[chainhash.Hash]uint32{},
 		main:        map[uint32]uint32{},
 		forkHeights: map[uint32]struct{}{},
 	}
 }
+
+// FoldDepth is how deep a main-chain block is when the index folds its rows into the floors.
+func (x *Index) FoldDepth() uint32 { return x.foldDepth }
 
 // Snapshot is the newest published snapshot, nil before the first SetTip.
 func (x *Index) Snapshot() *IndexSnapshot { return x.cur.Load() }
@@ -1503,7 +1503,7 @@ func (x *Index) Anchor() (id, height uint32, ok bool) {
 }
 
 // FoldSettled folds blocks straight into the floors without holding their rows: rows[i] is every row
-// of blocks[i]. Each must be a block on the chain the index's tip will be, at least the settle depth
+// of blocks[i]. Each must be a block on the chain the index's tip will be, at least the fold depth
 // below it, so a start that walks the chain down from its tip holds only the blocks above the
 // anchor. The newest becomes the anchor if it is above the current one. A block below keepFrom is
 // folded and not remembered, so a long walk holds no metadata of blocks far below the tip; one
@@ -1616,7 +1616,7 @@ func (x *Index) replaceLane(l uint8, add []*indexRow, drop map[*indexRow]bool) {
 }
 
 // SetTip makes the loaded block hash the main chain's tip, folds every main-chain block at least
-// the settle depth below it into the floors, forgets the rows of fork blocks the floors pass, and
+// the fold depth below it into the floors, forgets the rows of fork blocks the floors pass, and
 // publishes a snapshot. The tip's ancestry must be loaded back to the anchor, or to the first block
 // loaded. It returns ErrDeepReorg if the new chain does not hold the anchor; the index is then
 // unchanged and must be rebuilt.
@@ -1681,13 +1681,13 @@ func (x *Index) SetTip(hash chainhash.Hash) error {
 	return nil
 }
 
-// due is every unfolded block of main at least the settle depth below tipHeight, lowest first.
+// due is every unfolded block of main at least the fold depth below tipHeight, lowest first.
 func (x *Index) due(main map[uint32]uint32, tipHeight uint32) []*indexBlockState {
-	if tipHeight < x.settleDepth {
+	if tipHeight < x.foldDepth {
 		return nil
 	}
 
-	limit := tipHeight - x.settleDepth
+	limit := tipHeight - x.foldDepth
 
 	var due []*indexBlockState
 

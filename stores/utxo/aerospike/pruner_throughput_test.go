@@ -450,7 +450,7 @@ func startLaneReader(t *testing.T, s *settings.Settings, shadow bool, children i
 
 	require.NoError(t, idx.SetTip(hash(300)))
 
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 	require.NotNil(t, lanereader.Current())
 }
 

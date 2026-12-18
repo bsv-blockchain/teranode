@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -335,10 +336,10 @@ func TestCheckMarkNotOnLongestChain_AtLanesJudgesByLaneRows(t *testing.T) {
 	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5, 6))
 	require.NoError(t, err)
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(lanetest.Depth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 99, Height: 1, Hash: parent, Parent: h("lanes-invalid-grandparent"), TxCount: 1}, rows))
 	require.NoError(t, idx.SetTip(parent))
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 
 	invalidBlock := &model.Block{
 		ID:     invalidBlockID,

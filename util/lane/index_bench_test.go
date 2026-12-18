@@ -57,7 +57,7 @@ func buildBenchIndexUnder(b *testing.B, budget uint64, takes func(laneNum uint8,
 
 	store := benchRows{}
 	over := NewOverflow(budget, store.read, time.Minute)
-	idx := NewIndexWithOverflow(DefaultSettleDepth, over)
+	idx := NewIndexWithOverflow(testFoldDepth, over)
 
 	for blk := uint32(1); blk <= benchBlocks; blk++ {
 		var rows []MapRow
@@ -300,7 +300,7 @@ func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 
 	store := benchRows{}
 	over := NewOverflow(benchBudget, store.read, time.Minute)
-	idx := NewIndexWithOverflow(DefaultSettleDepth, over)
+	idx := NewIndexWithOverflow(testFoldDepth, over)
 	rng := rand.New(rand.NewPCG(3, 4))
 
 	var lookups []uint64

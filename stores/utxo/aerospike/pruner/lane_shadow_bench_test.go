@@ -27,7 +27,7 @@ func BenchmarkLaneShadowRun(b *testing.B) {
 		fieldUtxos:          fields.Utxos.String(),
 		fieldTotalExtraRecs: fields.TotalExtraRecs.String(),
 		fieldConflicting:    fields.Conflicting.String(),
-		laneRetention:       288,
+		laneDepth:           288,
 	}
 
 	chunk := make([]*aerospike.Result, 1_000)

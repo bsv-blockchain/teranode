@@ -105,7 +105,7 @@ type lanePaged struct {
 // newLaneShadow returns the judge of a chunk the pass prunes at height, nil when the process has no
 // lane reader (at off).
 func (s *Service) newLaneShadow(chunk []*aerospike.Result, height uint32) *laneShadow {
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, s.laneRetention)
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)
 	if j == nil {
 		return nil
 	}

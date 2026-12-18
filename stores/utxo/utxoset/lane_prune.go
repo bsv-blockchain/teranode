@@ -121,12 +121,7 @@ func retiringJournalLeaves(leaves []leafState, cutoff uint32) int {
 // keep set, for a pass retiring retiring journal partitions. It returns nil at off, where no Reader
 // exists.
 func (s *Store) newLaneJournalJudge(carry *copyForwardSet, retiring int) *laneJournalJudge {
-	var retention uint32
-	if s.settings != nil {
-		retention = s.settings.GlobalBlockHeightRetention
-	}
-
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxoset, retention)
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxoset)
 	if j == nil {
 		return nil
 	}

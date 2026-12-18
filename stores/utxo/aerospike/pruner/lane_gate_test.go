@@ -115,8 +115,9 @@ func gateTestServiceAt(t *testing.T, step settings.LaneMigration) (*Service, *ga
 	svc.settings.Pruner.SkipDeletions = false
 	svc.settings.UtxoStore.LaneMigration = step
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
-	svc.blockHeightRetention = 288
+	svc.laneDepth = 288
+	// Below the lane depth, so a push-back that moved by the retention would show.
+	svc.blockHeightRetention = 8
 	svc.laneGate = gatesOnLaneRule(step)
 	svc.unminedSinceStale = stopsMinedWrite(step)
 
@@ -731,7 +732,7 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 
 // A real pass at rows, and at lanes where every master keeps unminedSince: settled records, a loser
 // and an orphan page go; an unmined parent and a paged parent with an unmined spender stay, pushed to
-// the pass's height plus retention, a page with the version the query read and a master the next.
+// the pass's height plus the lane depth, a page with the version the query read and a master the next.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
 		t.Run(string(step), func(t *testing.T) {
@@ -802,6 +803,8 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 // store page write still on its way cannot lower it after the master is pushed.
 func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 	service, client, put := gateOnAerospike(t)
+	// Below the lane depth (288), so a push-back that moved by the retention would show.
+	service.blockHeightRetention = 8
 
 	dahBin, versionBin := fields.DeleteAtHeight.String(), fields.DAHVersion.String()
 
@@ -952,7 +955,7 @@ func BenchmarkLaneGateChunk(b *testing.B) {
 				fieldTotalExtraRecs: fields.TotalExtraRecs.String(),
 				fieldUnminedSince:   fields.UnminedSince.String(),
 				fieldConflicting:    fields.Conflicting.String(),
-				laneRetention:       288,
+				laneDepth:           288,
 				laneGate:            gatesOnLaneRule(step),
 				batchOperateFn:      rec.batchOperate,
 			}
