@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
 )
@@ -44,9 +45,16 @@ import (
 // Bounded by the journal's retention. Beyond it the store genuinely cannot say who took a
 // UTXO, and that is a stated limit of delete-on-spend rather than a gap to paper over.
 const spenderSQL = `
-SELECT k.vin, j.spending_txid, j.satoshis, j.script, j.hash_override
+SELECT k.vin, j.spending_txid, j.spent_height, j.satoshis, j.script, j.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
-  JOIN spend_journal j ON j.ukey = k.ukey AND j.txid = k.txid`
+  JOIN spend_journal j ON j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid`
+
+// spenderLaneSQL is spenderSQL on a database with lane_position on spend_journal
+// (Store.laneCoinColumn). The last column is the spent output's lane position, which a replay
+// answers as the parent's position, as the first spend did.
+var spenderLaneSQL = laneStatement(spenderSQL,
+	"j.script, j.hash_override\n  FROM", "j.script, j.hash_override, j.lane_position\n  FROM",
+)
 
 // hash_override travels with the flags because the classifier needs it to tell one hold from
 // another. spendable_from carries both coinbase maturity and the alert system's reassignment
@@ -56,7 +64,7 @@ SELECT k.vin, j.spending_txid, j.satoshis, j.script, j.hash_override
 const classifySQL = `
 SELECT k.vin, u.flags, u.spendable_from, u.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
-  JOIN utxo u ON u.leaf = k.leaf AND u.ukey = k.ukey AND u.txid = k.txid`
+  JOIN utxo u ON u.leaf = k.leaf AND u.ukey >= k.ukey AND u.ukey <= k.ukey AND u.txid = k.txid`
 
 // spendIn consumes every input of tx, inside a caller-supplied database transaction.
 //
@@ -74,7 +82,10 @@ SELECT k.vin, u.flags, u.spendable_from, u.hash_override
 // It is a batch of one, deliberately sharing planSpends and runSpendPlan with the multi-item
 // form. The predicates that authorise a spend are consensus rules, and two copies of them is a
 // defect waiting for one to be edited alone.
-func (s *Store) spendIn(ctx context.Context, q pgx.Tx, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
+//
+// createID is the id the caller creates tx under after the spend, or nil for a spend-only call; a
+// creating call's replayed spends are checked by refuseRecreatedReplays.
+func (s *Store) spendIn(ctx context.Context, q pgx.Tx, tx *bt.Tx, blockHeight uint32, createID *chainhash.Hash, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	if tx == nil || tx.IsCoinbase() {
 		return nil, nil
 	}
@@ -87,6 +98,10 @@ func (s *Store) spendIn(ctx context.Context, q pgx.Tx, tx *bt.Tx, blockHeight ui
 	plan := planSpends([]*spendItem{{tx: tx, blockHeight: blockHeight, ignoreFlags: flags}})
 
 	if err := s.runSpendPlan(ctx, q, plan); err != nil {
+		return nil, err
+	}
+
+	if err := s.refuseRecreatedReplays(ctx, q, plan, []*chainhash.Hash{createID}); err != nil {
 		return nil, err
 	}
 

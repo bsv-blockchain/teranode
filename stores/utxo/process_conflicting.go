@@ -273,7 +273,7 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		if h.Equal(subtree.CoinbasePlaceholderHashValue) {
 			return nil, nil, errors.NewProcessingError("[ProcessConflicting][%s] tx is frozen", h.String())
 		}
-		m, e := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, e := s.Get(ctx, &h, options.currentChainGuard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if e != nil {
 			return nil, nil, errors.NewProcessingError("[ProcessConflicting][%s] error getting tx", h.String(), e)
 		}
@@ -358,6 +358,11 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		// A confirmed loser that turns out to be a child of a loser being demoted is not in the plan,
 		// so the descendant check below aborts and rolls back rather than erase its edge.
 		affected = affected.without(confirmed)
+	}
+	// Under strict lane input a winner spending a parent without a lane position is refused here,
+	// before the forward step below unspends the original owners.
+	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
+		return nil, nil, err
 	}
 	recovery, err = prepareConflictRecovery(ctx, s, affected.order, winningSpends)
 	if err != nil {
@@ -516,6 +521,10 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 //     moveForwardBlock pass skips ProcessConflicting on these hashes —
 //     re-running it would double-apply the UTXO swap and fail.
 func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockHash chainhash.Hash, demotedTxHashes []chainhash.Hash, guards ...CurrentChainGuard) (cascadedToConflicting []chainhash.Hash, allTouched []chainhash.Hash, err error) {
+	// The strict lane check only reads, so it takes the store as given: the chain guard's wrapper
+	// does not pass on whether lane input is strict.
+	unguarded := s
+
 	for _, guard := range guards {
 		s = guard.protect(s)
 	}
@@ -667,6 +676,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			continue
 		}
 
+		// Under strict lane input a counter spending a parent without a lane position is refused
+		// here, before D is marked or unspent: refused after the unspend, the output would have no owner.
+		if laneErr := checkConflictLanes(ctx, unguarded, counterInputSpends(counterTxs)); laneErr != nil {
+			return nil, nil, laneErr
+		}
+
 		// Step 2: re-mark D + descendants Conflicting=true.
 		_, markedOrder, markErr := MarkConflictingRecursively(ctx, s, []chainhash.Hash{demotedHash})
 
@@ -737,6 +752,20 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	}
 
 	return cascadedToConflicting, allTouched, nil
+}
+
+// counterInputSpends names the outputs the counters spend, for the strict lane check
+// (checkConflictLanes), which reads only each spend's parent and output index.
+func counterInputSpends(counterTxs []*bt.Tx) []*Spend {
+	var spends []*Spend
+
+	for _, tx := range counterTxs {
+		for _, in := range tx.Inputs {
+			spends = append(spends, &Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+		}
+	}
+
+	return spends
 }
 
 // isReverseFullyApplied returns true iff every input of the demoted tx D has
@@ -1099,7 +1128,7 @@ func dropAppliedExtraWinners(ctx context.Context, s Store, blockHash chainhash.H
 			continue
 		}
 
-		m, err := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, err := s.Get(ctx, &h, guard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if err != nil {
 			return nil, errors.NewProcessingError("[ProcessConflicting][%s] error getting tx", h.String(), err)
 		}
@@ -1206,7 +1235,10 @@ func refuseConfirmedWinningInputOwner(ctx context.Context, s Store, winningSpend
 	refused.add(confirmed...)
 
 	for _, sp := range winningSpends {
-		response, err := s.GetSpend(ctx, sp)
+		// Only the recorded spender matters here; an outpoint-only spend carries a zero hash marker.
+		query := *sp
+		query.UTXOHash = nil
+		response, err := s.GetSpend(ctx, &query)
 		if err != nil {
 			return errors.NewProcessingError("[ProcessConflicting] cannot read the spender of winning input %s:%d", sp.TxID.String(), sp.Vout, err)
 		}
@@ -1423,7 +1455,7 @@ func splitConfirmedConflictWinners(ctx context.Context, s Store, winners []chain
 	}
 
 	for _, h := range winners {
-		m, err := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, err := s.Get(ctx, &h, guard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if err != nil {
 			return false, nil, errors.NewProcessingError("[splitConfirmedConflictWinners][%s] error getting tx", h.String(), err)
 		}
@@ -1433,8 +1465,8 @@ func splitConfirmedConflictWinners(ctx context.Context, s Store, winners []chain
 		}
 
 		isConfirmed := false
-		if !m.Conflicting && len(m.BlockIDs) > 0 {
-			if isConfirmed, err = guard.check(ctx, m.BlockIDs); err != nil {
+		if !m.Conflicting {
+			if isConfirmed, err = guard.confirmed(ctx, m.BlockIDs, m.LanePosition); err != nil {
 				return false, nil, errors.NewProcessingError("[splitConfirmedConflictWinners][%s] current-chain lookup failed", h.String(), err)
 			}
 		}
@@ -1467,7 +1499,7 @@ func conflictWinnersSettled(ctx context.Context, s Store, winners []chainhash.Ha
 	settled := true
 
 	for _, h := range winners {
-		m, err := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, err := s.Get(ctx, &h, guard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if err != nil {
 			return false, errors.NewProcessingError("[conflictWinnersSettled][%s] error getting tx", h.String(), err)
 		}
@@ -1500,10 +1532,10 @@ func conflictWinnersSettled(ctx context.Context, s Store, winners []chainhash.Ha
 func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *meta.Data, guard CurrentChainGuard) (bool, error) {
 	confirmed := false
 
-	if guard.check != nil && len(m.BlockIDs) > 0 {
+	if guard.check != nil {
 		var err error
 
-		confirmed, err = guard.check(ctx, m.BlockIDs)
+		confirmed, err = guard.confirmed(ctx, m.BlockIDs, m.LanePosition)
 		if err != nil {
 			return false, err
 		}
@@ -1515,6 +1547,11 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 	}
 
 	return winnerInputsOwned(ctx, s, h, m.Tx, absent)
+}
+
+// ConflictMarker is the store subset MarkConflictingRecursively needs.
+type ConflictMarker interface {
+	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 }
 
 // MarkConflictingRecursively marks the given transactions as conflicting, and iteratively marks all their spending
@@ -1536,7 +1573,7 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 //     Those stay conflicting in the store, so callers evict them from the txmeta
 //     cache on error too; a retry may never re-flip them.
 //   - An error if any issues occur during the process.
-func MarkConflictingRecursively(ctx context.Context, s Store, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
+func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "MarkConflictingRecursively")
 
 	defer deferFn()

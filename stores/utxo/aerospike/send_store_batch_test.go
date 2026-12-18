@@ -368,6 +368,7 @@ func TestSendStoreBatch_InDoubtWriteLeavesOutcomeUnknown(t *testing.T) {
 		{name: "per-record const timeout", perRecord: aerospike.ErrTimeout, wantUnknown: true},
 		// The wrapper's wait for a connection permit ran out before anything was sent.
 		{name: "top-level permit timeout", topLevel: &uaerospike.PermitTimeoutError{AerospikeError: &aerospike.AerospikeError{ResultCode: types.TIMEOUT}}},
+		{name: "top-level server out of memory", topLevel: &aerospike.AerospikeError{ResultCode: types.SERVER_MEM_ERROR}},
 	}
 
 	for _, tc := range cases {
@@ -403,6 +404,9 @@ func TestSendStoreBatch_InDoubtWriteLeavesOutcomeUnknown(t *testing.T) {
 			require.Error(t, batch[0].result)
 			require.False(t, errors.Is(batch[0].result, errors.ErrTxExists))
 			require.Equal(t, tc.wantUnknown, utxo.IsCreateOutcomeUnknown(batch[0].result), "result: %v", batch[0].result)
+			// Every failed write is this node's store fault: retried, and never read as a verdict on a block.
+			require.True(t, errors.IsRetryableError(batch[0].result), "result: %v", batch[0].result)
+			require.True(t, errors.IsTransientLocalError(batch[0].result), "result: %v", batch[0].result)
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/validator/validator_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -29,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -49,6 +52,10 @@ type unlockSpy struct {
 	utxostore.Store
 	unlockCalls  int
 	unspendCalls int
+
+	// unwindErr, when set, is what DeleteCompleteAndUnspend returns, as a store that names its own
+	// outcome would.
+	unwindErr error
 
 	// deleteErr, when set, is returned by Delete instead of delegating.
 	deleteErr error
@@ -152,6 +159,16 @@ func (s *unlockSpy) Delete(ctx context.Context, hash *chainhash.Hash) error {
 // deletedHash knobs would go dead — the call would promote straight to the
 // embedded real store and the failure-path and verify-after-delete tests would
 // silently stop testing what they claim.
+// DeleteCompleteAndUnspend runs the stepwise unwind through the spy, so its delete, read and
+// unspend knobs reach every step.
+func (s *unlockSpy) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxostore.Spend, created bool) error {
+	if s.unwindErr != nil {
+		return s.unwindErr
+	}
+
+	return utxostore.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 func (s *unlockSpy) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	if s.beforeDeleteComplete != nil {
 		s.beforeDeleteComplete()
@@ -382,6 +399,9 @@ type recoveryBAStore struct {
 	// arrived inside a block.
 	inBlockSeen []bool
 
+	// lanePositions records the lane position each hand-off carried.
+	lanePositions []uint64
+
 	blockUntilCtxDone bool
 	blockAfter        int
 	shedAfter         time.Duration
@@ -425,7 +445,9 @@ func (f *recoveryBAStore) ResetBlockAssembly(_ context.Context) error {
 
 var _ blockassembly.Store = (*recoveryBAStore)(nil)
 
-func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32) (bool, error) {
+func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, lanePosition uint64, _ []uint64) (bool, error) {
+	f.lanePositions = append(f.lanePositions, lanePosition)
+
 	if f.onStore != nil {
 		f.onStoreOnce.Do(f.onStore)
 	}
@@ -478,6 +500,38 @@ func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uin
 }
 
 func (f *recoveryBAStore) RemoveTx(_ context.Context, _ *chainhash.Hash) error { return nil }
+
+// nextLanePosition hands out positions in lane 5, one after another.
+type nextLanePosition struct{ taken atomic.Uint64 }
+
+func (s *nextLanePosition) Next(context.Context) (uint64, error) {
+	return lane.Pack(5, s.taken.Add(1)), nil
+}
+
+// withLanePositions puts v at utxostore_laneMigration shadow, with store taking each created
+// record's position from a source as a leased store does.
+func withLanePositions(t *testing.T, v *Validator, store *sql.Store) {
+	t.Helper()
+
+	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	taker, ok := utxostore.As[utxostore.LanePositionTaker](store)
+	require.True(t, ok)
+
+	taker.SetLanePositionSource(&nextLanePosition{})
+	t.Cleanup(func() { taker.SetLanePositionSource(nil) })
+}
+
+// storedLanePosition is the lane position of the record store holds for hash.
+func storedLanePosition(t *testing.T, store *sql.Store, hash *chainhash.Hash) uint64 {
+	t.Helper()
+
+	md, err := store.Get(context.Background(), hash, fields.LanePosition)
+	require.NoError(t, err)
+	require.True(t, lane.Valid(md.LanePosition), "the record has a lane position")
+
+	return md.LanePosition
+}
 
 // recoverySetup builds a validator backed by a real sqlitememory store (wrapped
 // in unlockSpy) and a controllable block-assembly store, plus a confirmed parent
@@ -817,6 +871,66 @@ func TestValidate_ShedUnwindCountsOneFailurePerUnwind(t *testing.T) {
 	require.Contains(t, logger.joined(), outpointOf(parentTx, 0), "the failed unspend names the outpoints to recover")
 }
 
+// Each outcome a store can name moves its own counters. Residue counts whenever the delete failed
+// after a read showed the master gone, including when the unwind then stopped; every error wraps a
+// cause, as a real store's does.
+func TestUnwindShedCountsEachOutcome(t *testing.T) {
+	cause := func(msg string) error {
+		return errors.NewStorageError(msg, errors.NewNetworkError("connection reset"))
+	}
+
+	type counts struct{ failures, residue, aborted, unverified, reappeared, unowned float64 }
+
+	read := func() counts {
+		return counts{
+			testutil.ToFloat64(prometheusValidatorShedUnwindFailures),
+			testutil.ToFloat64(prometheusValidatorShedUnwindResidue),
+			testutil.ToFloat64(prometheusValidatorShedUnwindAborted),
+			testutil.ToFloat64(prometheusValidatorShedUnwindUnverified),
+			testutil.ToFloat64(prometheusValidatorShedUnwindReappeared),
+			testutil.ToFloat64(prometheusValidatorShedUnwindUnownedRecord),
+		}
+	}
+
+	rows := []struct {
+		name string
+		err  *utxostore.UnwindError
+		want counts
+	}{
+		{"residue", &utxostore.UnwindError{Outcome: utxostore.UnwindResidue, DeleteErr: cause("child"), Err: cause("child")}, counts{failures: 1, residue: 1}},
+		{"unspend failed after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindUnspendFailed, DeleteErr: cause("child"), Err: cause("unspend")}, counts{failures: 1, residue: 1}},
+		{"reappeared after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, DeleteErr: cause("child"), Err: cause("back")}, counts{failures: 1, residue: 1, reappeared: 1}},
+		{"absence unverified after residue", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, DeleteErr: cause("child"), Err: cause("read")}, counts{failures: 1, residue: 1, unverified: 1}},
+		{"delete failed, record present", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, DeleteErr: cause("master"), Err: cause("master")}, counts{failures: 1}},
+		{"delete failed before the delete ran", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteFailed, Err: cause("request")}, counts{failures: 1}},
+		{"delete unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindDeleteUnverified, DeleteErr: cause("master"), Err: cause("read")}, counts{failures: 1, unverified: 1}},
+		{"reappeared", &utxostore.UnwindError{Outcome: utxostore.UnwindReappeared, Err: cause("back")}, counts{reappeared: 1}},
+		{"absence unverified", &utxostore.UnwindError{Outcome: utxostore.UnwindAbsenceUnverified, Err: cause("read")}, counts{unverified: 1}},
+		{"unowned record", &utxostore.UnwindError{Outcome: utxostore.UnwindUnownedRecord, Err: cause("present")}, counts{unowned: 1}},
+		{"record survived", &utxostore.UnwindError{Outcome: utxostore.UnwindRecordSurvived, Err: cause("survived")}, counts{aborted: 1}},
+		{"unspend failed", &utxostore.UnwindError{Outcome: utxostore.UnwindUnspendFailed, Err: cause("unspend")}, counts{failures: 1}},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			v, spy, _, _, childTx, _ := recoverySetup(t, "queue_shed_outcome_counts")
+			spy.unwindErr = row.err
+
+			initPrometheusMetrics()
+
+			before := read()
+			err := v.unwindShed(context.Background(), childTx, childTx.TxID(), nil, true)
+			require.ErrorIs(t, err, row.err)
+
+			after := read()
+			require.Equal(t, row.want, counts{
+				after.failures - before.failures, after.residue - before.residue, after.aborted - before.aborted,
+				after.unverified - before.unverified, after.reappeared - before.reappeared, after.unowned - before.unowned,
+			})
+		})
+	}
+}
+
 // Test 11c — the verify-after-delete guard. A store whose Delete returns nil while
 // leaving the record readable (exactly TxMetaCache's documented cache-only
 // behaviour) must NOT get its inputs unspent: that is the one intermediate state
@@ -867,7 +981,7 @@ func TestValidate_ShedUnwindFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	// Fail every read-back, so the bounded retry is exhausted.
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()
@@ -1077,9 +1191,12 @@ func TestValidate_ExistingTxHandling(t *testing.T) {
 		initPrometheusMetrics()
 
 		observedBefore := testutil.ToFloat64(prometheusValidatorExistingTxLockedUnmined)
+		existingBefore := testutil.ToFloat64(prometheusValidatorExistingTx)
 
 		_, err = v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true))
 		require.NoError(t, err, "the contract is unchanged: the resubmit still returns success")
+		require.Equal(t, existingBefore+1, testutil.ToFloat64(prometheusValidatorExistingTx),
+			"a transaction the store already holds is counted as skipped")
 		require.Equal(t, 0, baStore.calls, "the resubmit must not re-drive the handoff")
 		require.Equal(t, 0, spy.unlockCalls, "the resubmit must not mutate lock state")
 
@@ -1103,10 +1220,14 @@ func TestValidate_KafkaIngestRetriesUntilHandoffSucceeds(t *testing.T) {
 	// The first send sheds (queue full); the retry then succeeds.
 	baStore.shedFirst = 1
 
+	withLanePositions(t, v, realStore)
+
 	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithWaitForBlockAssembly(true))
 	require.NoError(t, err, "the Kafka ingest path retries the shed until the handoff succeeds")
 
 	require.Equal(t, 2, baStore.calls, "one shed then one successful handoff")
+	position := storedLanePosition(t, realStore, childTx.TxIDChainHash())
+	require.Equal(t, []uint64{position, position}, baStore.lanePositions, "the retry hands over the position the record was created with")
 	require.Equal(t, 1, spy.unlockCalls, "the 2PC unlock runs after a successful handoff")
 
 	md := metaLocked(t, realStore, childTx.TxIDChainHash())
@@ -1174,10 +1295,14 @@ func TestValidate_KafkaIngestCtxCancelLeavesTxLocked(t *testing.T) {
 	// Cancel once validation has reached the retry loop.
 	time.AfterFunc(100*time.Millisecond, cancel)
 
+	withLanePositions(t, v, realStore)
+
 	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithWaitForBlockAssembly(true))
 	require.Error(t, err, "a cancelled retry surfaces as an error")
 
 	require.GreaterOrEqual(t, baStore.calls, 1, "the send was attempted at least once")
+	position := storedLanePosition(t, realStore, childTx.TxIDChainHash())
+	require.Equal(t, slices.Repeat([]uint64{position}, baStore.calls), baStore.lanePositions, "every attempt hands over the record's position")
 	require.Equal(t, 0, spy.unlockCalls, "no 2PC unlock runs when the retry is cancelled")
 
 	md := metaLocked(t, realStore, childTx.TxIDChainHash())
@@ -2237,7 +2362,7 @@ func TestValidate_SpendOnlyShedFailsClosedWhenVerifyReadFails(t *testing.T) {
 	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
 
 	spy.verifyHashOverride = childTx.TxIDChainHash()
-	spy.verifyErr = errors.NewStorageError("utxo store read unavailable")
+	spy.verifyErr = errors.NewStorageError("utxo store read unavailable", errors.NewNetworkError("connection reset"))
 	spy.verifyFailures = shedUnwindVerifyAttempts + 5
 
 	initPrometheusMetrics()

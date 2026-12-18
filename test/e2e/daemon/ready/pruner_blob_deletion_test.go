@@ -44,7 +44,8 @@ func TestBlobDeletionScheduling(t *testing.T) {
 				s.Pruner.SkipBlobDeletion = false
 				s.Pruner.BlobDeletionSafetyWindow = 0
 				s.Pruner.BlobDeletionBatchSize = 100
-				s.Pruner.BlobDeletionMaxRetries = 3
+				// The blobs here are not on the pruner's disk: 0 drops a deletion whose file is missing at once.
+				s.Pruner.BlobDeletionMaxRetries = 0
 				s.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockMined
 			},
 		),
@@ -191,7 +192,8 @@ func TestBlobDeletionSchedulingViaBlobStore(t *testing.T) {
 				s.Pruner.SkipBlobDeletion = false
 				s.Pruner.BlobDeletionSafetyWindow = 0
 				s.Pruner.BlobDeletionBatchSize = 100
-				s.Pruner.BlobDeletionMaxRetries = 3
+				// The blobs here are not on the pruner's disk: 0 drops a deletion whose file is missing at once.
+				s.Pruner.BlobDeletionMaxRetries = 0
 				s.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockMined
 			},
 		),
@@ -351,7 +353,8 @@ func TestBlobDeletionSafetyWindow(t *testing.T) {
 				s.Pruner.SkipBlobDeletion = false
 				s.Pruner.BlobDeletionSafetyWindow = 2
 				s.Pruner.BlobDeletionBatchSize = 100
-				s.Pruner.BlobDeletionMaxRetries = 3
+				// The blobs here are not on the pruner's disk: 0 drops a deletion whose file is missing at once.
+				s.Pruner.BlobDeletionMaxRetries = 0
 				s.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockPersisted
 				s.ChainCfgParams.CoinbaseMaturity = 5
 				s.GlobalBlockHeightRetention = 100
@@ -506,7 +509,8 @@ func TestBlobDeletionOnBlockPersistedTrigger(t *testing.T) {
 				s.Pruner.SkipBlobDeletion = false
 				s.Pruner.BlobDeletionSafetyWindow = 0
 				s.Pruner.BlobDeletionBatchSize = 100
-				s.Pruner.BlobDeletionMaxRetries = 3
+				// The blobs here are not on the pruner's disk: 0 drops a deletion whose file is missing at once.
+				s.Pruner.BlobDeletionMaxRetries = 0
 				s.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockPersisted
 				s.ChainCfgParams.CoinbaseMaturity = 5
 				s.GlobalBlockHeightRetention = 100

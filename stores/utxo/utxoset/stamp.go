@@ -33,8 +33,8 @@ import (
 //     leave a UTXO at (0,0) with no identity row behind it.
 //  3. CompleteWindow. A sampled audit, then the completion record and the completion floor in
 //     one transaction. The record carries the tip at which the partition was stamped plus one undo
-//     partition (stampMarginBlocks), and the drop waits undoMaxLife past it, the journal retention
-//     plus one partition (576 blocks at the default retention, 1,728 at the maximum), which is
+//     partition (stampMarginBlocks), and the drop waits undoMaxLife past it, the journal retention kept
+//     (journalKeep) plus one partition (576 blocks at the default retention, 1,728 at the maximum), which is
 //     what keeps a UTXO spent before its stamp answerable for as long as its undo copy can live.
 //
 // The work list is the identity table (decision 2): only a transaction seen before its block can
@@ -48,29 +48,46 @@ import (
 // and 3x heavier on reads; which wins on the mainnet box depends on whether the identity key and
 // the UTXO index fit its buffer pool, and that is unmeasured, so the slab driver ships first.
 
-// StampDepthFor is the depth, in blocks, at which a partition may be stamped: twice the coinbase
-// maturity, rounded up to a whole partition. Maturity is the depth past which the node already
+// StampDepthFor is the depth, in blocks, at which a partition may be stamped at the reference
+// retention of 288: twice the coinbase maturity, rounded up to a whole partition. Maturity is the depth past which the node already
 // refuses a chain switch, so twice it is room for an operator invalidation or a block on an
 // uncapped path to reach deeper than maturity and be admitted, and a whole partition because the
 // stamp works one partition at a time. On every network with a maturity of 100 that is 288.
 func StampDepthFor(coinbaseMaturity uint32) uint32 {
 	depth := 2 * coinbaseMaturity
 
-	return (depth + TxMinedPartitionBlocks - 1) / TxMinedPartitionBlocks * TxMinedPartitionBlocks
+	return roundUpTo(depth, TxMinedPartitionBlocks)
 }
 
-// stampMarginBlocks is added to the tip at which a partition completes to give stamped_at: one undo
+// stampMargin is added to the tip at which a partition completes to give stamped_at: one undo
 // partition, which is how far above the tip a spend's undo copy can be journalled while the
 // partition is being published. It is defined as the undo width so the two change together.
-const stampMarginBlocks = SpendJournalPartitionBlocks
+func (s *Store) stampMargin() uint32 { return s.widths.SpendJournal }
 
-// undoMaxLife is the longest an undo copy can live with an on-time pruner: retention plus one
-// partition width. A partition drops no earlier than stamped_at plus this.
+// undoMaxLife is the longest an undo copy can live with an on-time pruner: the journal retention
+// kept (journalKeep) plus one partition width. A partition drops no earlier than stamped_at plus this.
 func (s *Store) undoMaxLife() uint32 {
-	return s.journalRetention + SpendJournalPartitionBlocks
+	return s.journalKeep() + s.widths.SpendJournal
 }
 
-// The three fixed advisory-lock keys, all in the two-integer form. The store's per-transaction
+// journalKeep is how far back the pruner keeps undo copies: the journal retention, raised at lanes to
+// the retention when it is below it. At lanes a settled row retires only once every undo copy of it
+// is a retention old (retireBatch), and each journal drop restamps a waiting row's copies to the
+// store's height, so a copy must outlive a retention before the next drop moves it.
+func (s *Store) journalKeep() uint32 {
+	if !s.laneRuleDecides() || s.journalRetention >= s.replayRetention() {
+		return s.journalRetention
+	}
+
+	s.journalRaised.Do(func() {
+		s.logger.Infof("[utxoset] at utxostore_laneMigration lanes the spend journal keeps %d blocks, the UTXO store retention, not the %d of utxostore_spendJournalRetentionBlocks: a settled transaction retires only once its undo copies are a retention old",
+			s.replayRetention(), s.journalRetention)
+	})
+
+	return s.replayRetention()
+}
+
+// The fixed advisory-lock keys, all in the two-integer form. The store's per-transaction
 // locks are single bigints keyed on the first eight bytes of a txid, and postgres keeps the two
 // forms in separate key spaces, so these cannot collide with a transaction.
 const (
@@ -82,6 +99,11 @@ const (
 	// so two drains cannot run at once. Always the try form: a second drain is skipped, never
 	// queued.
 	stampSessionLockKey1, stampSessionLockKey2 = 0x75747873, 0x7374616d // "utxs", "stam"
+	// The class of the partition-creation locks. Key 2 is a hash of the partition's name, so it
+	// has a class of its own rather than sharing "utxs" with the two fixed locks above.
+	partitionLockKey1 = 0x75747870 // "utxp"
+	// Serializes mined floor advances against ahead creation at any partition.
+	floorLockKey1, floorLockKey2 = 0x75747873, 0x666c6f72 // "utxs", "flor"
 )
 
 // fenceLockTimeout is how long the stamp's step 1 waits for the exclusive fence lock before
@@ -120,14 +142,16 @@ const floorsSQL = `SELECT floor, stamp_fence, stamp_complete_floor FROM tx_mined
 func (s *Store) StampDepth() uint32 { return s.stampDepth }
 
 // WindowBlocks is the tx_mined partition width.
-func (s *Store) WindowBlocks() uint32 { return TxMinedPartitionBlocks }
+func (s *Store) WindowBlocks() uint32 { return s.widths.TxMined }
 
 // Floors is one read of the tx_mined_floor row, as heights.
 func (s *Store) Floors(ctx context.Context) (pruner.StampFloors, error) {
-	return readFloors(ctx, s.pool)
+	return readFloors(ctx, s.pool, s.widths.TxMined)
 }
 
-func readFloors(ctx context.Context, q querier) (pruner.StampFloors, error) {
+// readFloors reads the floors, turning the dropped partition number into a height with width, the
+// database's tx_mined width.
+func readFloors(ctx context.Context, q querier, width uint32) (pruner.StampFloors, error) {
 	var floor, fence, complete int32
 
 	if err := q.QueryRow(ctx, floorsSQL).Scan(&floor, &fence, &complete); err != nil {
@@ -135,9 +159,9 @@ func readFloors(ctx context.Context, q querier) (pruner.StampFloors, error) {
 	}
 
 	return pruner.StampFloors{
-		DroppedFloor:       uint32(floor) * TxMinedPartitionBlocks, //nolint:gosec // a partition number is never negative
-		StampFence:         uint32(fence),                          //nolint:gosec // a height is never negative
-		StampCompleteFloor: uint32(complete),                       //nolint:gosec // a height is never negative
+		DroppedFloor:       uint32(floor) * width, //nolint:gosec // a partition number is never negative
+		StampFence:         uint32(fence),         //nolint:gosec // a height is never negative
+		StampCompleteFloor: uint32(complete),      //nolint:gosec // a height is never negative
 	}, nil
 }
 
@@ -209,12 +233,12 @@ func (s *Store) checkCompletionRecords(ctx context.Context) (pruner.StampFloors,
 			continue
 		}
 
-		hi := (w.window + 1) * TxMinedPartitionBlocks
+		hi := (w.window + 1) * s.widths.TxMined
 		if hi > floors.StampCompleteFloor {
 			continue
 		}
 
-		if _, ok := records[w.window*TxMinedPartitionBlocks]; !ok {
+		if _, ok := records[w.window*s.widths.TxMined]; !ok {
 			stampCompletionMissing.Inc()
 			s.logger.Errorf("[utxoset][stamp] partition %s is below the stamp-complete floor %d and has no completion record; it can never drop", w.name, floors.StampCompleteFloor)
 		}
@@ -291,14 +315,13 @@ SELECT m.txid, m.mined_height, m.block_id
   FROM tx_mined m
  WHERE m.mined_height >= $1::int AND m.mined_height < $2::int
    AND m.block_id <> 0
-   AND NOT EXISTS (SELECT 1 FROM unnest($3::int[], $4::int[]) AS a(h, b)
-                    WHERE a.h = m.mined_height AND a.b = m.block_id)`
+   AND ((m.mined_height, m.block_id) IN (SELECT a.h, a.b FROM unnest($3::int[], $4::int[]) AS a(h, b))) IS NOT TRUE`
 
 // deleteLosersSQL deletes a known list of rows by their full primary key.
 const deleteLosersSQL = `
 DELETE FROM tx_mined m
  USING unnest($1::bytea[], $2::int[], $3::int[]) AS k(txid, h, b)
- WHERE m.txid = k.txid AND m.mined_height = k.h AND m.block_id = k.b`
+ WHERE m.txid >= k.txid AND m.txid <= k.txid AND m.mined_height = k.h AND m.block_id = k.b`
 
 // loser is one losing containment row.
 type loser struct {
@@ -311,12 +334,12 @@ type loser struct {
 func (d *stampDrain) BeginWindow(ctx context.Context, wLo uint32, anc *chainancestry.Ancestry) (pruner.StampWindowState, error) {
 	s := d.store
 
-	if wLo%TxMinedPartitionBlocks != 0 {
+	if wLo%s.widths.TxMined != 0 {
 		return 0, errors.NewProcessingError("[utxoset][stamp] %d is not a partition start", wLo)
 	}
 
-	wEnd := wLo + TxMinedPartitionBlocks - 1
-	wHi := wLo + TxMinedPartitionBlocks
+	wEnd := wLo + s.widths.TxMined - 1
+	wHi := wLo + s.widths.TxMined
 
 	floors, err := s.Floors(ctx)
 	if err != nil {
@@ -350,14 +373,14 @@ func (d *stampDrain) BeginWindow(ctx context.Context, wLo uint32, anc *chainance
 	// what a seed leaves, since a seed writes no containment rows, so those partitions are skipped
 	// quietly. A missing partition above an existing one is counted and logged, because it can
 	// also be a partition dropped by mistake.
-	state, err := s.txMinedWindowState(ctx, wLo/TxMinedPartitionBlocks)
+	state, err := s.txMinedWindowState(ctx, wLo/s.widths.TxMined)
 	if err != nil {
 		return 0, err
 	}
 
 	switch {
 	case state == nil:
-		leading, err := s.belowLowestTxMinedWindow(ctx, wLo/TxMinedPartitionBlocks)
+		leading, err := s.belowLowestTxMinedWindow(ctx, wLo/s.widths.TxMined)
 		if err != nil {
 			return 0, err
 		}
@@ -492,12 +515,11 @@ SELECT count(*)
   FROM (SELECT DISTINCT txid FROM unnest($1::bytea[]) AS k(txid)) AS k
  WHERE EXISTS (SELECT 1 FROM tx_ident i
                 WHERE i.leaf = (get_byte(k.txid, 0) & 7)::smallint AND i.txid = k.txid
-                  AND i.off_chain_since IS NOT NULL)
+                  AND (i.off_chain_since + 0) IS NOT NULL OFFSET 0)
    AND NOT EXISTS (SELECT 1 FROM tx_mined m
                     WHERE m.txid = k.txid
                       AND m.mined_height >= $2::int AND m.mined_height < $3::int
-                      AND EXISTS (SELECT 1 FROM unnest($4::int[], $5::int[]) AS a(h, b)
-                                   WHERE a.h = m.mined_height AND a.b = m.block_id)
+                      AND ((m.mined_height, m.block_id) IN (SELECT a.h, a.b FROM unnest($4::int[], $5::int[]) AS a(h, b))) IS TRUE
                    OFFSET 0)`
 
 // countForkOnly gauges the first no-winner case of the design: a transaction only a losing block
@@ -514,7 +536,7 @@ func (s *Store) countForkOnly(ctx context.Context, wLo, wHi uint32, heights, ids
 	}
 
 	var n int64
-	if err := s.pool.QueryRow(ctx, forkOnlySQL, txids, int32(wLo), int32(wHi), heights, ids).Scan(&n); err != nil { //nolint:gosec // heights fit int32
+	if err := s.pool.QueryRow(ctx, inline(forkOnlySQL, lit{2, int64(wLo)}, lit{3, int64(wHi)}), txids, heights, ids).Scan(&n); err != nil { //nolint:gosec // heights fit int32
 		return errors.NewStorageError("[utxoset][stamp] count fork-only transactions", err)
 	}
 
@@ -582,7 +604,7 @@ func (d *stampDrain) tryRaiseFence(ctx context.Context, wLo, wHi uint32, heights
 }
 
 func (s *Store) findLosers(ctx context.Context, q querier, wLo, wHi uint32, heights, ids []int32) ([]loser, error) {
-	rows, err := q.Query(ctx, findLosersSQL, int32(wLo), int32(wHi), heights, ids) //nolint:gosec // heights fit int32
+	rows, err := q.Query(ctx, inline(findLosersSQL, lit{1, int64(wLo)}, lit{2, int64(wHi)}), heights, ids) //nolint:gosec // heights fit int32
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][stamp] find losers in partition %d", wLo, err)
 	}
@@ -654,9 +676,9 @@ WITH win AS MATERIALIZED (
 m AS MATERIALIZED (
     SELECT m.txid, m.mined_height, m.block_id
       FROM tx_mined m
-      JOIN win ON win.h = m.mined_height AND win.b = m.block_id
      WHERE m.mined_height >= $6::int AND m.mined_height < $7::int
        AND m.txid >= $1::bytea AND m.txid <= $2::bytea
+       AND ((m.mined_height, m.block_id) IN (SELECT win.h, win.b FROM win)) IS TRUE
      ORDER BY m.txid
 ),
 del AS (
@@ -666,9 +688,10 @@ del AS (
     RETURNING i.txid, (i.off_chain_since IS NOT NULL) AS marker_set
 ),
 w AS MATERIALIZED (
-    SELECT m.txid, m.mined_height AS h, m.block_id AS b, del.marker_set
-      FROM del
-      JOIN m ON m.txid = del.txid
+    SELECT m.txid, m.mined_height AS h, m.block_id AS b,
+           (m.txid IN (SELECT d.txid FROM del d WHERE d.marker_set)) IS TRUE AS marker_set
+      FROM m
+     WHERE (m.txid IN (SELECT d.txid FROM del d)) IS TRUE
 ),
 hit AS MATERIALIZED (
     SELECT c.ukey, w.txid, w.h, w.b
@@ -687,7 +710,7 @@ hit AS MATERIALIZED (
 upd AS (
     UPDATE utxo u SET mined_height = hit.h, block_id = hit.b
       FROM hit
-     WHERE u.leaf = $3::smallint AND u.ukey = hit.ukey AND u.txid = hit.txid
+     WHERE u.leaf = $3::smallint AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid
        AND u.mined_height = 0
     RETURNING 1
 )
@@ -729,8 +752,7 @@ SELECT k.txid
           AND m.mined_height >= $2::int
           AND (m.mined_height < $3::int
                OR m.mined_height > $6::int
-               OR EXISTS (SELECT 1 FROM unnest($4::int[], $5::int[]) AS a(h, b)
-                           WHERE a.h = m.mined_height AND a.b = m.block_id))
+               OR ((m.mined_height, m.block_id) IN (SELECT a.h, a.b FROM unnest($4::int[], $5::int[]) AS a(h, b))) IS TRUE)
        OFFSET 0)`
 
 // slabBounds is the txid range of one page: every txid whose first byte is the page number.
@@ -756,7 +778,7 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 		return pruner.StampPageResult{}, errors.NewProcessingError("[utxoset][stamp] page %d out of range", page)
 	}
 
-	wHi := wLo + TxMinedPartitionBlocks
+	wHi := wLo + s.widths.TxMined
 	lo, hi, leaf := slabBounds(page)
 	heights, ids := anc.Pairs(wLo, wHi-1)
 
@@ -776,7 +798,7 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 	// create carries its block and tx_ident is empty: on mainnet near height 875,000 the
 	// statement read about 30 GB of tx_mined for each partition, to change no row.
 	var hasIdentity bool
-	if err := dbTx.QueryRow(ctx, slabHasIdentitySQL, lo, hi, leaf).Scan(&hasIdentity); err != nil {
+	if err := dbTx.QueryRow(ctx, inline(slabHasIdentitySQL, lit{3, int64(leaf)}), lo, hi).Scan(&hasIdentity); err != nil {
 		return pruner.StampPageResult{}, errors.NewStorageError("[utxoset][stamp] identity check for page %d of partition %d", page, wLo, err)
 	}
 
@@ -797,8 +819,8 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 		return res, nil
 	}
 
-	if err := dbTx.QueryRow(ctx, stampPageSQL, lo, hi, leaf, heights, ids, int32(wLo), int32(wHi)). //nolint:gosec // heights fit int32
-													Scan(&res.Rows, &res.Transactions, &res.UTXOs, &res.MarkerSetWinners, &distinct); err != nil {
+	if err := dbTx.QueryRow(ctx, inline(stampPageSQL, lit{3, int64(leaf)}, lit{6, int64(wLo)}, lit{7, int64(wHi)}), lo, hi, heights, ids). //nolint:gosec // heights fit int32
+																		Scan(&res.Rows, &res.Transactions, &res.UTXOs, &res.MarkerSetWinners, &distinct); err != nil {
 		return pruner.StampPageResult{}, errors.NewStorageError("[utxoset][stamp] page %d of partition %d", page, wLo, err)
 	}
 
@@ -833,6 +855,10 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 	return res, nil
 }
 
+const stampSuspectMarkerSQL = `
+	UPDATE tx_ident i SET off_chain_since = $3::int
+	 WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[]) AND i.off_chain_since IS NULL`
+
 // judgeSuspects is the second case of a transaction with no winner: an identity row that
 // believes itself mined, was first seen before this partition, and has no containment row the
 // chain confirms anywhere. Left alone it leaks for ever, because the stamp never matches it and
@@ -843,7 +869,7 @@ func (d *stampDrain) StampPage(ctx context.Context, wLo uint32, anc *chainancest
 func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi uint32, anc *chainancestry.Ancestry, lo, hi []byte, leaf int16) (int64, error) {
 	s := d.store
 
-	rows, err := dbTx.Query(ctx, suspectsInSlabSQL, lo, hi, leaf, int32(wLo)) //nolint:gosec // a height fits int32
+	rows, err := dbTx.Query(ctx, inline(suspectsInSlabSQL, lit{3, int64(leaf)}, lit{4, int64(wLo)}), lo, hi)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] list suspects", err)
 	}
@@ -879,15 +905,15 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 		}
 	}
 
-	floors, err := readFloors(ctx, dbTx)
+	floors, err := readFloors(ctx, dbTx, s.widths.TxMined)
 	if err != nil {
 		return 0, err
 	}
 
 	heights, ids := anc.Pairs(wHi, anc.Hi())
 
-	judged, err := queryTxids(ctx, dbTx, judgeSuspectsSQL, suspects,
-		int32(floors.DroppedFloor), int32(wHi), heights, ids, int32(anc.Hi())) //nolint:gosec // heights fit int32
+	judged, err := queryTxids(ctx, dbTx, inline(judgeSuspectsSQL, lit{2, int64(floors.DroppedFloor)}, lit{3, int64(wHi)}), suspects,
+		heights, ids, int32(anc.Hi())) //nolint:gosec // heights fit int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] judge suspects", err)
 	}
@@ -901,10 +927,8 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 		txids = append(txids, judged[i][:])
 	}
 
-	tag, err := dbTx.Exec(ctx, `
-		UPDATE tx_ident i SET off_chain_since = $3::int
-		 WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[]) AND i.off_chain_since IS NULL`,
-		leaf, txids, int32(anc.Hi())) //nolint:gosec // a height fits int32
+	tag, err := dbTx.Exec(ctx, inline(stampSuspectMarkerSQL, lit{1, int64(leaf)}),
+		txids, int32(anc.Hi())) //nolint:gosec // a height fits int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset][stamp] mark suspects unmined", err)
 	}
@@ -919,7 +943,7 @@ func (d *stampDrain) judgeSuspects(ctx context.Context, dbTx pgx.Tx, wLo, wHi ui
 // and the completion floor in one transaction, or neither.
 func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chainancestry.Ancestry, liveTip uint32) error {
 	s := d.store
-	wHi := wLo + TxMinedPartitionBlocks
+	wHi := wLo + s.widths.TxMined
 
 	if err := s.auditWindow(ctx, wLo, wHi, anc); err != nil {
 		return err
@@ -940,7 +964,7 @@ func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chaina
 		tip = h
 	}
 
-	stampedAt := tip + stampMarginBlocks
+	stampedAt := tip + s.stampMargin()
 
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -973,19 +997,31 @@ func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chaina
 	stampWindows.Inc()
 	s.logger.Infof("[utxoset][stamp] partition %d-%d complete at tip %d, stamped_at %d", wLo, wHi-1, tip, stampedAt)
 
-	s.refreshStatistics(ctx, wLo)
+	if statisticsDue(wLo, wHi) || s.statisticsPending.Load() {
+		s.statisticsPending.Store(!s.refreshStatistics(ctx, wLo))
+	}
 
 	return nil
 }
 
+// statisticsDue reports whether the stamped partition [wLo, wHi) reaches a multiple of the reference
+// tx_mined width, so the refresh runs after the first partition to reach each multiple of 288 blocks.
+// Partitions narrower than 288 blocks refresh about as often as at the reference width, with gaps that
+// vary with the width; partitions 288 blocks or wider refresh after every one.
+func statisticsDue(wLo, wHi uint32) bool {
+	return wHi/TxMinedPartitionBlocks > wLo/TxMinedPartitionBlocks
+}
+
 // refreshStatistics analyzes tx_ident and utxo after a stamped partition, and reports whether
-// it ran. Stale statistics flipped the UTXO probe to a bitmap plan 5.7x slower in the bench.
+// the analyze ran and succeeded. Stale statistics flipped the UTXO probe to a bitmap plan 5.7x slower in the bench.
 // ANALYZE samples, so it is cheap on any size.
 //
 // It is skipped while the pruner is rebuilding a UTXO index. Run alongside that rebuild it
 // deadlocks, and PostgreSQL kills the rebuild: five times in three hours on mainnet on
 // 2026-09-26. Waiting instead would hold the stamp worker for the rebuild's fifteen
-// minutes, and the next stamped partition analyzes anyway.
+// minutes. A skipped or failed refresh stays pending in this process, and each later stamped
+// partition tries it again until one succeeds. A restart forgets it, and the next partition to reach a multiple
+// of 288 blocks refreshes anyway.
 func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 	if !s.indexMaintenance.TryLock() {
 		s.logger.Infof("[utxoset][stamp] statistics refresh after partition %d skipped: a UTXO index rebuild is running", window)
@@ -997,6 +1033,8 @@ func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 
 	if _, err := s.pool.Exec(ctx, `ANALYZE tx_ident; ANALYZE utxo`); err != nil {
 		s.logger.Warnf("[utxoset][stamp] analyze after partition %d: %v", window, err)
+
+		return false
 	}
 
 	return true
@@ -1021,6 +1059,8 @@ SELECT k.txid, u.mined_height, u.block_id
     WHERE u.leaf = k.leaf AND u.ukey >= k.lo AND u.ukey <= k.hi AND u.txid = k.txid
    OFFSET 0
  ) AS u`
+
+const auditIdentitySQL = `SELECT count(*) FROM tx_ident i WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[])`
 
 // auditWindow is the sampled detector for invariant I1, run after the last page and before the
 // completion record. For each sampled winner it checks that no identity row is left and that
@@ -1099,8 +1139,7 @@ func (s *Store) auditWindow(ctx context.Context, wLo, wHi uint32, anc *chainance
 	// No identity row may be left for a winner.
 	for _, g := range leafGroups(txids) {
 		var n int
-		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_ident i WHERE i.leaf = $1::smallint AND i.txid = ANY($2::bytea[])`,
-			g.leaf, g.txids).Scan(&n); err != nil {
+		if err := s.pool.QueryRow(ctx, inline(auditIdentitySQL, lit{1, int64(g.leaf)}), g.txids).Scan(&n); err != nil {
 			return errors.NewStorageError("[utxoset][stamp] audit identity", err)
 		}
 

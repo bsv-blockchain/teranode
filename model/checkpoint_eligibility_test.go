@@ -16,9 +16,13 @@ import (
 type eligibilityStore struct {
 	utxo.Store
 	supports bool
+	// unproven is a server that has not proven the outpoint-only skip (Aerospike).
+	unproven bool
 }
 
 func (s *eligibilityStore) SupportsOutpointOnlySpend() bool { return s.supports }
+
+func (s *eligibilityStore) OutpointOnlySpendReady() bool { return !s.unproven }
 
 // TestBelowCheckpoint: the single boundary definition. highest>0 (no checkpoints
 // = never below), height>0 (genesis excluded), height <= highest inclusive.
@@ -96,6 +100,7 @@ func TestOutpointOnlyEligible(t *testing.T) {
 
 	supported := &eligibilityStore{supports: true}
 	unsupported := &eligibilityStore{supports: false}
+	unproven := &eligibilityStore{supports: true, unproven: true}
 
 	tests := []struct {
 		name     string
@@ -108,6 +113,7 @@ func TestOutpointOnlyEligible(t *testing.T) {
 		{name: "all conjuncts hold, below", settings: newSettings(true), store: supported, params: &params, height: 1000, want: true},
 		{name: "at checkpoint", settings: newSettings(true), store: supported, params: &params, height: 2000, want: true},
 		{name: "above checkpoint", settings: newSettings(true), store: supported, params: &params, height: 2001, want: false},
+		{name: "server has not proven the skip", settings: newSettings(true), store: unproven, params: &params, height: 1000, want: false},
 		{name: "height 0 (genesis)", settings: newSettings(true), store: supported, params: &params, height: 0, want: false},
 		{name: "flag off", settings: newSettings(false), store: supported, params: &params, height: 1000, want: false},
 		{name: "store does not support", settings: newSettings(true), store: unsupported, params: &params, height: 1000, want: false},

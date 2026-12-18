@@ -1,11 +1,15 @@
 package netsync
 
 import (
+	"bytes"
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
@@ -17,59 +21,110 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault proves that when the
-// block-assembly gate fails for a block on the unified below-checkpoint route, the error
-// HandleConvertedBlock returns is a local fault (errors.IsTransientLocalError), not
-// a bare passthrough of WaitForBlockAssemblyReady's error — so a parked gate
-// throttles re-delivery through the local-fault path instead of churning the
-// sync peer as if the block itself were bad.
-//
-// Ported from the deleted HandleBlockDirect route: HandleConvertedBlock carries
-// the identical unifiedRoute wrap (handle_block.go), so the same gate-failure
-// classification is exercised here through the converted-record route instead.
-func TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault(t *testing.T) {
+// TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault proves that legacy sync's own
+// block-assembly wait, ended by a deadline or given up after its tries, reaches the park as
+// retry-later on every route. The bare give-up would make the park delete its only copy.
+func TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gate blockAssemblyGate
+	}{
+		{name: "unified route, deadline", gate: blockAssemblyGate{quickValidate: true, deadline: true}},
+		{name: "unified route, gives up", gate: blockAssemblyGate{quickValidate: true}},
+		{name: "below the checkpoint with quick validation off, gives up"},
+		{name: "above the checkpoint, gives up", gate: blockAssemblyGate{quickValidate: true, aboveCheckpoint: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := handleBlockWithBlockAssemblyBehind(t, tc.gate)
+			require.Error(t, err)
+
+			if !tc.gate.deadline {
+				require.False(t, errors.IsContextError(err), "precondition: the wait gave up, no deadline ended it: %v", err)
+				require.Contains(t, err.Error(), "block assembly is behind")
+			}
+
+			require.Equal(t, parkDispositionRetryLater.name, parkCommitFailure(err).name, "a block assembly that is behind says nothing about the block: %v", err)
+			require.Equal(t, parkDispositionRetryLater, parkCommitFailure(err))
+			require.Contains(t, err.Error(), "block assembly not ready")
+		})
+	}
+}
+
+// blockAssemblyGate is the route a block takes to legacy sync's block-assembly wait, and whether a
+// deadline ends the wait. Without one the wait runs out of retries on fake time and gives up.
+type blockAssemblyGate struct {
+	quickValidate, aboveCheckpoint, deadline bool
+}
+
+// handleBlockWithBlockAssemblyBehind runs HandleConvertedBlock on a block at height 500 while block
+// assembly reports height 0, so the wait never opens, and returns its error. The wait runs on
+// synctest's fake clock, so its 6.6 minutes take milliseconds.
+func handleBlockWithBlockAssemblyBehind(t *testing.T, gate blockAssemblyGate) error {
+	t.Helper()
 	initPrometheusMetrics()
 
 	const checkpointHeight = int32(1000)
 	const parentHeight = uint32(499)
 	const blockHeight = parentHeight + 1 // 500, below checkpointHeight
 
-	tSettings, params := newOutpointOnlySettings(t, true, true, checkpointHeight)
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	var handleErr error
 
-	blockchainClient := &blockchain.Mock{}
-	blockchainClient.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
-	blockchainClient.On("GetBlockHeader", mock.Anything, mock.Anything).Return(&model.BlockHeader{}, &model.BlockHeaderMeta{Height: parentHeight}, nil)
+	synctest.Test(t, func(t *testing.T) {
+		tSettings, params := newOutpointOnlySettings(t, true, true, checkpointHeight)
+		tSettings.BlockValidation.QuickValidateBelowCheckpoint = gate.quickValidate
 
-	// Block assembly reports a height far behind the block under test, so the
-	// gate never opens. The bound on how long the test waits for that to give
-	// up comes from the short context below, not from these mocked calls —
-	// WaitForBlockAssemblyReady retries up to 100 times on a linear backoff.
-	blockAssembly := blockassembly.NewMock()
-	blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{CurrentHeight: 0}, nil)
+		blockchainClient := &blockchain.Mock{}
+		blockchainClient.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		blockchainClient.On("GetBlockHeader", mock.Anything, mock.Anything).Return(&model.BlockHeader{}, &model.BlockHeaderMeta{Height: parentHeight}, nil)
 
-	sm := &SyncManager{
-		settings:         tSettings,
-		logger:           ulogger.TestLogger{},
-		chainParams:      params,
-		blockchainClient: blockchainClient,
-		blockAssembly:    blockAssembly,
-		utxoStore:        &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}},
-	}
+		blockAssembly := blockassembly.NewMock()
+		blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{CurrentHeight: 0}, nil)
 
-	require.True(t, sm.unifiedRoute(blockHeight), "precondition: this block must take the unified route")
+		sm := &SyncManager{
+			settings:         tSettings,
+			logger:           ulogger.TestLogger{},
+			chainParams:      params,
+			blockchainClient: blockchainClient,
+			blockAssembly:    blockAssembly,
+			utxoStore:        &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}},
+		}
 
-	header := &model.BlockHeader{
-		HashPrevBlock:  &chainhash.Hash{0x02},
-		HashMerkleRoot: &chainhash.Hash{0x03},
-	}
-	blk, err := model.NewBlock(header, coinbaseTx(t), nil, 1, 0, 0, 0)
-	require.NoError(t, err)
+		wireHeader := wire.BlockHeader{PrevBlock: chainhash.Hash{0x02}, MerkleRoot: chainhash.Hash{0x03}}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
+		var headerBytes bytes.Buffer
+		require.NoError(t, wireHeader.Serialize(&headerBytes))
 
-	err = sm.HandleConvertedBlock(ctx, nil, *header.Hash(), blk)
-	require.Error(t, err)
-	require.True(t, errors.IsTransientLocalError(err), "a parked gate on the unified route must be a local fault, got: %v", err)
+		header, err := model.NewBlockHeaderFromBytes(headerBytes.Bytes())
+		require.NoError(t, err)
+
+		hash := *header.Hash()
+		if gate.aboveCheckpoint {
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: int32(parentHeight), Hash: &wireHeader.PrevBlock}}
+			sm.headerCache = newHeaderCache().WithCheckpoints(params.Checkpoints)
+		} else {
+			// Proven, so the record passes the unproven-record refusal, which is also a
+			// ServiceError, and reaches the gate.
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: int32(blockHeight), Hash: &hash}}
+			sm.headerCache = newHeaderCache().WithCheckpoints(params.Checkpoints)
+			require.True(t, sm.headerCache.Fill(wireHeader.PrevBlock, int32(blockHeight), []*wire.BlockHeader{&wireHeader}))
+			require.True(t, sm.blockOrigin(hash).headerProven, "precondition: the block must be proven")
+		}
+
+		require.Equal(t, gate.quickValidate && !gate.aboveCheckpoint, sm.unifiedRoute(blockHeight), "precondition: the route")
+
+		blk, err := model.NewBlock(header, coinbaseTx(t), nil, 1, 0, 0, 0)
+		require.NoError(t, err)
+
+		ctx := context.Background()
+		if gate.deadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 150*time.Millisecond)
+			defer cancel()
+		}
+
+		handleErr = sm.HandleConvertedBlock(ctx, nil, hash, blk)
+		blockAssembly.AssertCalled(t, "GetBlockAssemblyState", mock.Anything)
+	})
+
+	return handleErr
 }

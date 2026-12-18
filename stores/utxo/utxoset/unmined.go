@@ -155,13 +155,14 @@ UPDATE preserved_parent p
 const preserveClassifySQL = `
 SELECT k.txid,
        EXISTS (SELECT 1 FROM tx_ident i
-                WHERE i.leaf = $1::smallint AND i.txid = k.txid) AS has_ident,
+                WHERE i.leaf = $1::smallint AND i.txid = k.txid
+               OFFSET 0) AS has_ident,
        EXISTS (SELECT 1 FROM tx_mined m
                 WHERE m.txid = k.txid
                   AND m.mined_height >= $3::int
                 LIMIT 1 OFFSET 0) AS waiting
   FROM unnest($2::bytea[]) AS k(txid)
- WHERE NOT EXISTS (SELECT 1 FROM preserved_parent p WHERE p.txid = k.txid)`
+ WHERE NOT EXISTS (SELECT 1 FROM preserved_parent p WHERE p.txid = k.txid OFFSET 0)`
 
 // PreserveTransactions keeps a parent answerable past the tx_mined partition that would
 // otherwise have retired it, because a still-unmined child needs its facts to be validated
@@ -176,8 +177,8 @@ SELECT k.txid,
 // pruner names exactly those (PreserveParentsOfOldUnminedTransactions). This is where the
 // answer for them survives.
 //
-// It is one statement for the whole batch, because the pruner hands over every parent of every
-// old unmined transaction at once -- thousands of hashes on a node whose mempool has stalled.
+// It is one statement for the whole call. The pruner calls it with at most utxo.PreserveChunkSize
+// parents at a time, so that statement stays bounded.
 //
 // The hashes are deduplicated first. ON CONFLICT DO UPDATE cannot touch the same row twice in
 // one statement, so a repeated hash is a hard error from postgres rather than a wasted probe.
@@ -212,8 +213,9 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 
 	leaves, ids, los, his := liveUTXOArgs(txids)
 
-	if _, err := s.pool.Exec(ctx, s.preserveParentForm(), leaves, ids, los, his, until,
-		int32(floors.DroppedFloor), int32(floors.StampCompleteFloor), FlagLocked); err != nil { //nolint:gosec // heights fit int32
+	if _, err := s.pool.Exec(ctx,
+		inline(s.preserveParentForm(), lit{6, int64(floors.DroppedFloor)}, lit{7, int64(floors.StampCompleteFloor)}),
+		leaves, ids, los, his, until, FlagLocked); err != nil {
 		return errors.NewStorageError("[utxoset][PreserveTransactions] preserve %d parents until %d",
 			len(txids), preserveUntilHeight, err)
 	}
@@ -226,7 +228,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 	// The classification of what was not preserved is off the block path and exists for the
 	// two counters; a failure there is logged and does not fail the pass.
 	for _, g := range leafGroups(txids) {
-		rows, err := s.pool.Query(ctx, preserveClassifySQL, g.leaf, g.txids, int32(floors.StampCompleteFloor)) //nolint:gosec // a height fits int32
+		rows, err := s.pool.Query(ctx, inline(preserveClassifySQL, lit{1, int64(g.leaf)}, lit{3, int64(floors.StampCompleteFloor)}), g.txids) //nolint:gosec // a height fits int32
 		if err != nil {
 			s.logger.Warnf("[utxoset][PreserveTransactions] classify unpreserved parents: %v", err)
 
@@ -270,6 +272,8 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 	return nil
 }
 
+const expirePreservationsSQL = `DELETE FROM preserved_parent WHERE preserve_until < $1::int`
+
 // ProcessExpiredPreservations drops the preservations that have run out.
 //
 // A preservation is a promise with a deadline, and this is the only thing that ends it. Left
@@ -290,8 +294,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
 	height := int32(currentHeight) //nolint:gosec // a height fits an int32
 
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM preserved_parent WHERE preserve_until < $1::int`, height)
+	tag, err := s.pool.Exec(ctx, expirePreservationsSQL, height)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][ProcessExpiredPreservations] expire below %d", currentHeight, err)
 	}

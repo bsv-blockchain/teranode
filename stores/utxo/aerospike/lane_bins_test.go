@@ -1,8 +1,13 @@
 package aerospike
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -115,5 +120,87 @@ func TestCountLaneSpendsOnlyOnARouteThatRecords(t *testing.T) {
 			require.InDelta(t, yes+tc.carried, laneSpendCount(t, "yes"), 0)
 			require.InDelta(t, no+2-tc.carried, laneSpendCount(t, "no"), 0)
 		})
+	}
+}
+
+// A spend that did not answer the parent's position is counted under the first reason that
+// explains it: no spender position sent, a server that does not report it, then an old page.
+func TestCountLaneParentPositionsReasons(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	pageVout := uint32(130) //nolint:gosec // past the batch size below
+
+	for _, tc := range []struct {
+		name           string
+		carried, reply bool
+		noPosition     bool
+		want           string
+	}{
+		{name: "no spender position sent", carried: false, reply: true, want: utxo.LaneParentPositionUnasked},
+		{name: "a server that does not report it", carried: true, reply: false, want: utxo.LaneParentPositionServer},
+		{name: "a page that answered none", carried: true, reply: true, want: utxo.LaneParentPositionPage},
+		{name: "a record that holds none", carried: true, reply: true, noPosition: true, want: utxo.LaneParentPositionRecord},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Store{settings: tSettings, utxoBatchSize: 128}
+			s.laneParentReplies.Store(tc.reply)
+
+			before := laneParentReasonCount(t, tc.want)
+			s.countLaneParentPositions([]*utxo.Spend{{Vout: pageVout, ParentHasNoLanePosition: tc.noPosition}}, tc.carried)
+			require.InDelta(t, 1, laneParentReasonCount(t, tc.want)-before, 0)
+		})
+	}
+}
+
+func TestRepairParentLanePositionsNeedsACopyPerRecord(t *testing.T) {
+	s := &Store{settings: test.CreateBaseTestSettings(t)}
+
+	require.Error(t, s.RepairParentLanePositions(t.Context(), []chainhash.Hash{{1}}, []uint64{lane.Pack(1, 1)}, nil, nil))
+	require.Error(t, s.RepairParentLanePositions(t.Context(), []chainhash.Hash{{1}}, nil, [][]uint64{{lane.Pack(1, 1)}}, nil))
+}
+
+// The repair and the read of a list's stored records are sent with their batch timeouts cut to the
+// caller's deadline, so a stalled server cannot hold a list past it.
+func TestListLaneBatchesRunUnderTheDeadline(t *testing.T) {
+	var sent *aerospike.BatchPolicy
+
+	s := &Store{settings: test.CreateBaseTestSettings(t), namespace: "test", setName: "txs",
+		batchOperateFn: func(policy *aerospike.BatchPolicy, _ []aerospike.BatchRecordIfc) aerospike.Error {
+			sent = policy
+			return nil
+		}}
+
+	for name, send := range map[string]func(ctx context.Context) error{
+		"repair": func(ctx context.Context) error {
+			return s.RepairParentLanePositions(ctx, []chainhash.Hash{{1}}, []uint64{lane.Pack(2, 2)}, [][]uint64{{lane.Pack(1, 1)}}, nil)
+		},
+		"read": func(ctx context.Context) error {
+			_, err := s.ReadListLanes(ctx, []chainhash.Hash{{1}})
+			return err
+		},
+	} {
+		// 10 s is the deadline the list's read and repair run under.
+		for _, deadline := range []time.Duration{300 * time.Millisecond, 2 * time.Second, 10 * time.Second} {
+			t.Run(name+" "+deadline.String(), func(t *testing.T) {
+				sent = nil
+
+				ctx, cancel := context.WithTimeout(t.Context(), deadline)
+				defer cancel()
+
+				end, _ := ctx.Deadline()
+				before := time.Until(end)
+
+				require.NoError(t, send(ctx))
+
+				after := time.Until(end)
+
+				require.NotNil(t, sent)
+				// Both timeouts are the time left when the batch was sent: no more, and no
+				// fixed cap below it.
+				for _, sentTimeout := range []time.Duration{sent.TotalTimeout, sent.SocketTimeout} {
+					require.LessOrEqual(t, sentTimeout, before)
+					require.GreaterOrEqual(t, sentTimeout, after)
+				}
+			})
+		}
 	}
 }

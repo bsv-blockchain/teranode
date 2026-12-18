@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -26,6 +27,8 @@ import (
 // entry point once in each batcher mode: the batched create and spend-and-create (the default
 // settings) and the direct path (a batcher size of one turns both batchers off).
 func TestCreateReturnsWrittenState(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	modes := []struct {
 		name string
 		tune func(*settings.Settings)
@@ -103,6 +106,8 @@ func TestCreateReturnsWrittenState(t *testing.T) {
 // netted write and builds its records in planCreates; a locked list is refused by canNet and
 // goes one SpendAndCreate at a time. Both must return what they wrote.
 func TestSpendAndCreateMultiReturnsWrittenState(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	for _, tc := range []struct {
 		name   string
 		opts   []utxo.CreateOption
@@ -150,4 +155,30 @@ func spendingChild(t *testing.T, parent *bt.Tx, sats uint64) *bt.Tx {
 	child.AddOutput(&bt.Output{Satoshis: sats, LockingScript: script})
 
 	return child
+}
+
+// A create stamps createdAt after the parents' latest createdAt it is given, and the parent read
+// returns it, so a child sorts after its parent on the unmined reload whatever the clocks say.
+func TestCreateStampsAfterCreatedAfter(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	ahead := time.Now().Add(time.Minute).UnixMilli()
+	parent := mkTx(t, 1, 4_000)
+	_, err := s.Create(ctx, parent, 100, utxo.WithCreatedAfter(ahead))
+	require.NoError(t, err)
+
+	answers, err := s.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *parent.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.Equal(t, ahead+1, answers[0].CreatedAt, "a floor ahead of this clock sets the stamp")
+
+	before := time.Now().UnixMilli()
+	other := mkTx(t, 2, 4_000)
+	_, err = s.Create(ctx, other, 100, utxo.WithCreatedAfter(1))
+	require.NoError(t, err)
+
+	answers, err = s.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *other.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, answers[0].CreatedAt, before, "a floor in the past leaves this clock's stamp")
 }

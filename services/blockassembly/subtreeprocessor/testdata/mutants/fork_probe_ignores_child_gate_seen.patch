@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/fork_lost_delta.go b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+index 73c61c24c..1a4686c17 100644
+--- a/services/blockassembly/subtreeprocessor/fork_lost_delta.go
++++ b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+@@ -159,7 +159,7 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
+ 		return errors.NewProcessingError("the probe was let go before its memory gate")
+ 	}
+ 
+-	if seen {
++	if false && seen {
+ 		return errors.NewProcessingError("the child's gate went before the probe's bound was set")
+ 	}
+ 

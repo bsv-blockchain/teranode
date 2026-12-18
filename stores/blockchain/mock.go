@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -697,7 +698,7 @@ func (m *MockStore) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen
 	panic(implementMe)
 }
 
-func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, error) {
+func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, bool, error) {
 	panic(implementMe)
 }
 
@@ -713,15 +714,59 @@ func (m *MockStore) InsertLaneMapRows(ctx context.Context, blockID uint32, rows 
 	panic(implementMe)
 }
 
+func (m *MockStore) AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (uint64, uint64, error) {
+	panic(implementMe)
+}
+
 func (m *MockStore) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
 	panic(implementMe)
 }
 
-func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
+func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneLateRows(ctx context.Context) (uint64, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
 	panic(implementMe)
 }
 
 func (m *MockStore) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
 	panic(implementMe)
 }
 

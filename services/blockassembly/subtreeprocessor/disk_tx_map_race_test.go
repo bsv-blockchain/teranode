@@ -15,6 +15,8 @@ import (
 // Run under -race; reverting bytesWritten to plain += / read makes this fail
 // with a data-race report.
 func TestDiskTxMap_StatsRaceWithWriters(t *testing.T) {
+	t.Parallel()
+
 	m := newTestDiskTxMap(t)
 
 	const iterations = 5000

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -133,6 +134,8 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 	// Create local error group for better error handling and cancellation
 	g, gCtx := errgroup.WithContext(ctx)
 
+	cutoff := newGoneCutoff()
+
 	// Start worker pool for parallel subtree data fetching
 	for i := 0; i < numWorkers; i++ {
 		workerID := i
@@ -147,7 +150,7 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 
 	g.Go(func() (err error) {
 		defer recoverChildPanic(u.logger, recoveredPanicPathCatchupFetch, &err, nil, "[catchup][%s] orderedDelivery", blockUpTo.Hash().String())
-		return u.orderedDelivery(gCtx, resultQueue, validateBlocksChan, len(blockHeaders), blockUpTo, size)
+		return u.orderedDelivery(gCtx, resultQueue, validateBlocksChan, len(blockHeaders), blockUpTo, size, cutoff)
 	})
 
 	// Start batch fetching and work distribution
@@ -164,7 +167,7 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 		// from the front of the list
 		startingHeight := catchupFirstBlockHeight(catchupCtx)
 
-		return u.batchFetchAndDistribute(gCtx, blockHeaders, workQueue, peerID, baseURL, blockUpTo, largeBatchSize, startingHeight)
+		return u.batchFetchAndDistribute(gCtx, blockHeaders, workQueue, peerID, baseURL, blockUpTo, largeBatchSize, startingHeight, cutoff)
 	})
 
 	// Wait for all goroutines to complete
@@ -177,7 +180,7 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 }
 
 // batchFetchAndDistribute fetches blocks in large batches and immediately distributes them to workers
-func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*model.BlockHeader, workQueue chan<- workItem, peerID string, baseURL string, blockUpTo *model.Block, batchSize int, startingHeight uint32) error {
+func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*model.BlockHeader, workQueue chan<- workItem, peerID string, baseURL string, blockUpTo *model.Block, batchSize int, startingHeight uint32, cutoff *goneCutoff) error {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "batchFetchAndDistribute",
 		tracing.WithParentStat(u.stats),
 	)
@@ -187,6 +190,10 @@ func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*mo
 
 	currentIndex := 0
 	for i := 0; i < len(blockHeaders); i += batchSize {
+		if cutoff.passed(currentIndex) {
+			return nil
+		}
+
 		end := i + batchSize
 		if end > len(blockHeaders) {
 			end = len(blockHeaders)
@@ -219,6 +226,12 @@ func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*mo
 
 		// Immediately distribute blocks to workers
 		for _, block := range blocks {
+			// A block past one whose data the peers asked answered 404 for cannot be validated in this run.
+			if cutoff.passed(currentIndex) {
+				u.logger.Infof("[catchup:batchFetchAndDistribute][%s] stopping at index %d, past a block whose data the peers asked answered 404 for", blockUpTo.Hash().String(), currentIndex)
+				return nil
+			}
+
 			// Set block height based on its position in the chain
 			block.Height = startingHeight + uint32(currentIndex)
 
@@ -307,7 +320,7 @@ func (u *Server) blockWorker(ctx context.Context, workerID int, workQueue <-chan
 					if err == nil && !alreadyStored {
 						fetchFn := u.fetchSubtreeDataForBlockFn
 						if fetchFn == nil {
-							fetchFn = u.fetchSubtreeDataForBlock
+							fetchFn = u.fetchSubtreeDataForCatchup
 						}
 
 						contributingPeers, freshlyWritten, err = fetchFn(ctx, work.block, peerID, baseURL)
@@ -387,7 +400,7 @@ func (u *Server) blockStoredSinceHeaders(ctx context.Context, block *model.Block
 }
 
 // orderedDelivery ensures blocks are delivered to validateBlocksChan in strict order
-func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan resultItem, validateBlocksChan chan<- blockForValidation, totalBlocks int, blockUpTo *model.Block, size *atomic.Int64) error {
+func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan resultItem, validateBlocksChan chan<- blockForValidation, totalBlocks int, blockUpTo *model.Block, size *atomic.Int64, cutoff *goneCutoff) error {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(gCtx, "orderedDelivery",
 		tracing.WithParentStat(u.stats),
 		tracing.WithDebugLogMessage(u.logger, "[catchup:orderedDelivery][%s] starting ordered delivery for %d blocks", blockUpTo.Hash().String(), totalBlocks),
@@ -402,6 +415,13 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 	nextIndex := 0
 	receivedCount := 0
 
+	// A block whose data every peer asked answered 404 for ends the run, but the blocks before it can still be
+	// validated, so its error is held until they are delivered, and the distributor stops handing
+	// out blocks past it. Any other error received before then ends the run at once; as before, an
+	// error still queued when the run ends is not read.
+	var goneErr error
+	goneIndex := -1
+
 	for receivedCount < totalBlocks {
 		select {
 		case result, ok := <-resultQueue:
@@ -412,7 +432,30 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 			receivedCount++
 
 			if result.err != nil {
-				return errors.NewProcessingError("[catchup:orderedDelivery][%s] worker failed for block %s", blockUpTo.Hash().String(), result.block.Hash().String(), result.err)
+				err := errors.NewProcessingError("[catchup:orderedDelivery][%s] worker failed for block %s", blockUpTo.Hash().String(), result.block.Hash().String(), result.err)
+				if blockDataGoneFrom(result.err) == nil || result.index <= nextIndex {
+					return err
+				}
+
+				if goneIndex < 0 || result.index < goneIndex {
+					u.logger.Infof("[catchup:orderedDelivery][%s] block %s at index %d has no data on the peers asked; delivering the %d blocks before it first", blockUpTo.Hash().String(), result.block.Hash().String(), result.index, result.index-nextIndex)
+
+					goneErr, goneIndex = err, result.index
+					cutoff.set(goneIndex)
+
+					for index := range results {
+						if index > goneIndex {
+							delete(results, index)
+						}
+					}
+				}
+
+				continue
+			}
+
+			if goneIndex >= 0 && result.index > goneIndex {
+				// Past the gone block: it can never be validated in this run.
+				continue
 			}
 
 			// Store result for ordered delivery
@@ -438,6 +481,10 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 				}
 			}
 
+			if goneIndex >= 0 && nextIndex == goneIndex {
+				return goneErr
+			}
+
 			// Check if we've delivered all blocks (not just received)
 			if nextIndex == totalBlocks {
 				u.logger.Debugf("[catchup:orderedDelivery][%s] completed ordered delivery of %d blocks", blockUpTo.Hash().String(), totalBlocks)
@@ -460,6 +507,21 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 // locally — for removeCatchupSubtreeFiles to later restrict deletion to on a corrupt verdict
 // (bitcoin-sv/teranode#4692).
 func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
+	return u.fetchSubtreeDataForBlockWith(gCtx, block, peerID, baseURL, newSubtreeFreshness())
+}
+
+// fetchSubtreeDataForCatchup is fetchSubtreeDataForBlock for catch-up's block workers. A subtree
+// data body whose block another path stored during the fetch is not written: see
+// fetchAndStoreSubtreeData.
+func (u *Server) fetchSubtreeDataForCatchup(gCtx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
+	freshness := newSubtreeFreshness()
+	freshness.skipStoredBlock = true
+
+	return u.fetchSubtreeDataForBlockWith(gCtx, block, peerID, baseURL, freshness)
+}
+
+// fetchSubtreeDataForBlockWith is fetchSubtreeDataForBlock with the attempt's freshness tracker.
+func (u *Server) fetchSubtreeDataForBlockWith(gCtx context.Context, block *model.Block, peerID, baseURL string, freshness *subtreeFreshness) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(gCtx, "fetchSubtreeDataForBlock",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[catchup:fetchSubtreeDataForBlock][%s] fetching subtree data for block with %d subtrees", block.Hash().String(), len(block.Subtrees)),
@@ -472,9 +534,8 @@ func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Blo
 		return nil, nil, nil
 	}
 
-	// Scoped to this single fetch attempt for this block — never reused across blocks or
-	// across attempts (bitcoin-sv/teranode#4692).
-	freshness := newSubtreeFreshness()
+	// freshness is scoped to this single fetch attempt for this block, never reused across
+	// blocks or across attempts.
 
 	// Track which peers contributed subtree data for this block
 	var peersMu sync.Mutex
@@ -524,7 +585,7 @@ func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Blo
 
 		g.Go(func() (err error) {
 			defer recoverChildPanic(u.logger, recoveredPanicPathCatchupFetch, &err, nil, "[catchup:fetchSubtreeDataForBlock][%s] subtree %s", block.Hash().String(), subtreeHashCopy.String())
-			servingPeerID, err := u.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHashCopy, capturedPeerID, capturedBaseURL, freshness)
+			servingPeerID, err := u.fetchAndStoreAssignedSubtree(ctx, block, &subtreeHashCopy, capturedPeerID, capturedBaseURL, peerID, baseURL, freshness)
 			if err != nil {
 				return err
 			}
@@ -545,15 +606,39 @@ func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Blo
 	return contributingPeers, freshness.snapshot(), nil
 }
 
+// peerFetch is how fetchAndStoreSubtreeWith fetches and stores a subtree list.
+type peerFetch struct {
+	// bypassCache adds a cache-busting query parameter to the request.
+	bypassCache bool
+	// strike charges a wrong body to the peer. Catch-up strikes only on its cache-busted retry.
+	strike bool
+	// dah is the delete-at height of the stored file.
+	dah uint32
+	// nodes, when not zero, is the node count the subtree must have. A list with another count or
+	// with a zero node is refused before it is stored: a repeated last node or a zero node after it
+	// keeps the root, so the root check alone cannot refuse it.
+	nodes uint64
+}
+
+// catchupFetch is the peerFetch catch-up uses: strike only on the cache-busted retry, and keep the
+// file for the retention counted from the block's height.
+func (u *Server) catchupFetch(block *model.Block, bypassCache bool) peerFetch {
+	return peerFetch{bypassCache: bypassCache, strike: bypassCache, dah: block.Height + u.settings.GetSubtreeValidationBlockHeightRetention()}
+}
+
 // fetchAndStoreSubtree fetches and stores only the subtree (for subtreeToCheck)
 func (u *Server) fetchAndStoreSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness) (*subtreepkg.Subtree, error) {
+	return u.fetchAndStoreSubtreeWith(ctx, block, subtreeHash, peerID, baseURL, freshness, u.catchupFetch(block, bypassCache))
+}
+
+// fetchAndStoreSubtreeWith is fetchAndStoreSubtree with the request, strike and delete-at height
+// given by fetch.
+func (u *Server) fetchAndStoreSubtreeWith(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, peerID, baseURL string, freshness *subtreeFreshness, fetch peerFetch) (*subtreepkg.Subtree, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "fetchAndStoreSubtree",
 		tracing.WithParentStat(u.stats),
 		// tracing.WithDebugLogMessage(u.logger, "[catchup:fetchAndStoreSubtree] fetching subtree for %s", subtreeHash.String()),
 	)
 	defer deferFn()
-
-	dah := block.Height + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	// Check if we already have the subtree, under either FileTypeSubtreeToCheck
 	// (peer-fetched, pending validation) or FileTypeSubtree (already validated).
@@ -581,7 +666,7 @@ func (u *Server) fetchAndStoreSubtree(ctx context.Context, block *model.Block, s
 	}
 
 	// Fetch subtree from peer
-	subtreeNodeBytes, subtreeErr := u.fetchSubtreeFromPeer(ctx, subtreeHash, peerID, baseURL, bypassCache)
+	subtreeNodeBytes, subtreeErr := u.fetchSubtreeFromPeer(ctx, subtreeHash, peerID, baseURL, fetch.bypassCache)
 	if subtreeErr != nil {
 		return nil, errors.NewServiceError("[catchup:fetchAndStoreSubtree] Failed to fetch subtree for %s", subtreeHash.String(), subtreeErr)
 	}
@@ -687,7 +772,7 @@ func (u *Server) fetchAndStoreSubtree(ctx context.Context, block *model.Block, s
 		// penalizeCorruptBlockPeer already returns early for a nil p2pClient, an empty peerID and a
 		// legacy-namespaced peerID, so no further guard is needed; the u.blockValidation nil check is,
 		// because several get_blocks tests construct a bare Server.
-		if bypassCache && u.blockValidation != nil {
+		if fetch.strike && u.blockValidation != nil {
 			u.blockValidation.penalizeCorruptBlockPeer(ctx, peerID, block, "subtree root hash mismatch on catchup fetch")
 		}
 
@@ -697,6 +782,10 @@ func (u *Server) fetchAndStoreSubtree(ctx context.Context, block *model.Block, s
 		// fault) and is preserved, as is non-IsLocalError so tryPeerForSubtree's peer-failure charge
 		// still lands.
 		return nil, markCacheBypassRetryable(errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtree] peer %s served subtree bytes for %s that hash to %s", peerID, subtreeHash.String(), computed))
+	}
+
+	if fetch.nodes != 0 && !hasNodes(subtree, fetch.nodes) {
+		return nil, markCacheBypassRetryable(errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtree] peer %s served subtree %s with %d nodes or a zero node, the block needs %d nodes", peerID, subtreeHash.String(), numberOfNodes, fetch.nodes))
 	}
 
 	subtreeBytes, err := subtree.Serialize()
@@ -710,7 +799,7 @@ func (u *Server) fetchAndStoreSubtree(ctx context.Context, block *model.Block, s
 		fileformat.FileTypeSubtreeToCheck,
 		subtreeBytes,
 		options.WithAllowOverwrite(true),
-		options.WithDeleteAt(dah),
+		options.WithDeleteAt(fetch.dah),
 	); err != nil {
 		return nil, errors.NewStorageError("[catchup:fetchAndStoreSubtree] Failed to store subtreeToCheck for %s", subtreeHash.String(), err)
 	}
@@ -1080,6 +1169,22 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
 		return newMismatchedSubtreeDataError(peerID, baseURL, subtreeHash, idx, expected, got)
 	}
 
+	// Catch-up's fetch of a large body can take minutes, and legacy sync may store the same block
+	// meanwhile. Validation then finds the block stored and never reads this body, and its delete
+	// height has usually passed already, so it is not written. A failed lookup writes it, as before.
+	if freshness.skipsStoredBlock() {
+		stored, storedErr := u.blockStoredSinceHeaders(ctx, block)
+
+		switch {
+		case storedErr != nil:
+			u.logger.Warnf("[catchup:fetchAndStoreSubtreeData][%s] could not check whether the block was stored while subtree data %s was fetched, writing it: %v", block.Hash().String(), subtreeHash.String(), storedErr)
+		case stored:
+			u.logger.Infof("[catchup:fetchAndStoreSubtreeData][%s] block was stored while subtree data %s was fetched, not writing it", block.Hash().String(), subtreeHash.String())
+
+			return nil
+		}
+	}
+
 	// Stream the transactions straight into the store instead of building a second complete
 	// in-memory copy with Serialize() and handing that to Set: the parsed []*bt.Tx is already
 	// resident, and one more full serialized copy per in-flight subtree_data is exactly the
@@ -1244,8 +1349,11 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 
 	if !isCacheBypassRetryable(err) {
 		// recordCatchupPeerFailure itself skips errors.IsLocalError — a local failure
-		// (context cancellation, storage) is ours, not the peer's.
-		u.recordCatchupPeerFailure(peerID, err)
+		// (context cancellation, storage) is ours, not the peer's. A 404 is charged by
+		// fetchAndStoreSubtreeAndSubtreeData, which knows whether every peer answered one.
+		if !isPeerNotFound(err) {
+			u.chargeSubtreePeerUnlessCancelled(ctx, peerID, err)
+		}
 
 		return err
 	}
@@ -1253,11 +1361,22 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 	u.logger.Warnf("[catchup:fetchAndStoreSubtreeAndSubtreeData] Peer %s served an unusable response for subtree %s, retrying with cache bypass: %v", peerID, subtreeHash.String(), err)
 
 	bypassErr := u.fetchSubtreeAndDataFromPeer(ctx, block, subtreeHash, peerID, baseURL, true, freshness)
-	if bypassErr != nil {
-		u.recordCatchupPeerFailure(peerID, bypassErr)
+	if bypassErr != nil && !isPeerNotFound(bypassErr) {
+		u.chargeSubtreePeerUnlessCancelled(ctx, peerID, bypassErr)
 	}
 
 	return bypassErr
+}
+
+// chargeSubtreePeerUnlessCancelled charges peerID for a failed subtree fetch unless ctx is done. A
+// sibling subtree's failure ends the fetch group, and the HTTP helper reports that cancellation as a
+// network timeout, which is ours and not the peer's.
+func (u *Server) chargeSubtreePeerUnlessCancelled(ctx context.Context, peerID string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	u.recordCatchupPeerFailure(peerID, err)
 }
 
 // fetchAndStoreSubtreeAndSubtreeData fetches both subtree and subtreeData for a single subtree hash
@@ -1266,6 +1385,15 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 // Returns the peer ID that actually served the data and any error.
 func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash,
 	peerID, baseURL string, freshness *subtreeFreshness) (string, error) {
+	return u.fetchAndStoreAssignedSubtree(ctx, block, subtreeHash, peerID, baseURL, peerID, baseURL, freshness)
+}
+
+// fetchAndStoreAssignedSubtree is fetchAndStoreSubtreeAndSubtreeData for a subtree that parallel
+// fetch assigned to peerID while the catch-up run's own peer is sourcePeerID. When every peer asked
+// answered 404 and the run's own peer was not among them, it is asked before the data counts as
+// gone: the alternatives are the peers at the top advertised height, which can leave it out.
+func (u *Server) fetchAndStoreAssignedSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash,
+	peerID, baseURL, sourcePeerID, sourceBaseURL string, freshness *subtreeFreshness) (string, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "fetchAndStoreSubtreeAndSubtreeData",
 		tracing.WithParentStat(u.stats),
 		// tracing.WithDebugLogMessage(u.logger, "[catchup:fetchAndStoreSubtreeAndSubtreeData] fetching subtree and data for %s", subtreeHash.String()),
@@ -1294,11 +1422,34 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	attempts := make([]subtreeFetchAttempt, 0, 4)
 	attempts = append(attempts, subtreeFetchAttempt{peerID: peerID, baseURL: baseURL, role: "primary", err: err})
 
+	// tryPeerForSubtree leaves a 404 uncharged. Charge it here unless every peer asked answered
+	// one, which points at data gone from the network rather than at a failing peer.
+	chargeNotFound := func() {
+		// Our own cancellation, such as a gone verdict for a sibling subtree ending the fetch, says
+		// nothing about the peers' 404s.
+		if ctx.Err() != nil {
+			return
+		}
+
+		for _, attempt := range attempts {
+			if isPeerNotFound(attempt.err) {
+				u.recordCatchupPeerFailure(attempt.peerID, attempt.err)
+			}
+		}
+	}
+
+	// peersAsked is set once the peer lookup succeeded, so every peer that lookup returned was asked.
+	peersAsked := false
+
 	if u.p2pClient != nil {
 		alternativePeers, getPeersErr := GetPeersAtMaxHeight(ctx, u.logger, u.p2pClient, peerID)
 		if getPeersErr != nil {
 			u.logger.Warnf("[catchup:fetchAndStoreSubtreeAndSubtreeData] Failed to get alternative peers: %v", getPeersErr)
-		} else if len(alternativePeers) > 0 {
+		} else {
+			peersAsked = true
+		}
+
+		if getPeersErr == nil && len(alternativePeers) > 0 {
 			u.logger.Infof("[catchup:fetchAndStoreSubtreeAndSubtreeData] Trying %d alternative peers for subtree %s", len(alternativePeers), subtreeHash.String())
 
 			for _, altPeer := range alternativePeers {
@@ -1312,6 +1463,8 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 				altErr := u.tryPeerForSubtree(ctx, block, subtreeHash, altPeerID, altBaseURL, freshness)
 				if altErr == nil {
 					u.logger.Infof("[catchup:fetchAndStoreSubtreeAndSubtreeData] Successfully fetched subtree %s from alternative peer %s", subtreeHash.String(), altPeerID)
+					chargeNotFound()
+
 					return altPeerID, nil
 				}
 
@@ -1320,9 +1473,30 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 				attempts = append(attempts, subtreeFetchAttempt{peerID: altPeerID, baseURL: altBaseURL, role: "alternative", err: altErr})
 
 				if errors.IsLocalError(altErr) || isLocalProcessingFault(altErr) {
+					chargeNotFound()
+
 					return "", errors.NewServiceError("[catchup:fetchAndStoreSubtreeAndSubtreeData] Local error fetching subtree %s (aborting peer retry)", subtreeHash.String(), altErr)
 				}
 			}
+		}
+	}
+
+	if sourcePeerID != "" && sourceBaseURL != "" && everyAttemptNotFound(attempts) &&
+		!slices.ContainsFunc(attempts, func(attempt subtreeFetchAttempt) bool { return attempt.peerID == sourcePeerID }) {
+		sourceErr := u.tryPeerForSubtree(ctx, block, subtreeHash, sourcePeerID, sourceBaseURL, freshness)
+		if sourceErr == nil {
+			u.logger.Infof("[catchup:fetchAndStoreSubtreeAndSubtreeData] Fetched subtree %s from the catchup peer %s after the peers asked answered 404", subtreeHash.String(), sourcePeerID)
+			chargeNotFound()
+
+			return sourcePeerID, nil
+		}
+
+		attempts = append(attempts, subtreeFetchAttempt{peerID: sourcePeerID, baseURL: sourceBaseURL, role: "catchup peer", err: sourceErr})
+
+		if errors.IsLocalError(sourceErr) || isLocalProcessingFault(sourceErr) {
+			chargeNotFound()
+
+			return "", errors.NewServiceError("[catchup:fetchAndStoreSubtreeAndSubtreeData] Local error fetching subtree %s (aborting peer retry)", subtreeHash.String(), sourceErr)
 		}
 	}
 
@@ -1350,7 +1524,33 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	// error variable that each alternative overwrote, so the reported cause was
 	// whichever alternative failed last, unrelated to the primary; primaryErr replaced
 	// it precisely so the primary's error survives).
-	return "", markCatchupFailureReported(errors.NewExternalError("[catchup:fetchAndStoreSubtreeAndSubtreeData] all %d peer attempts failed to fetch subtree %s [%s]", len(attempts), subtreeHash.String(), formatSubtreeFetchAttempts(attempts), primaryErr))
+	allPeersErr := errors.NewExternalError("[catchup:fetchAndStoreSubtreeAndSubtreeData] all %d peer attempts failed to fetch subtree %s [%s]", len(attempts), subtreeHash.String(), formatSubtreeFetchAttempts(attempts), primaryErr)
+
+	allNotFound := peersAsked && block != nil && block.Header != nil && block.Header.HashPrevBlock != nil &&
+		everyAttemptNotFound(attempts)
+
+	if allNotFound {
+		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, len(attempts), sourcePeerID)
+	}
+
+	// A lone 404 is weaker evidence: the only peer asked may be lagging or lying, so it is charged
+	// even though catch-up still stops on it.
+	if !allNotFound || len(attempts) == 1 {
+		chargeNotFound()
+	}
+
+	return "", markCatchupFailureReported(allPeersErr)
+}
+
+// everyAttemptNotFound reports whether every attempt failed with the peer's 404.
+func everyAttemptNotFound(attempts []subtreeFetchAttempt) bool {
+	for _, attempt := range attempts {
+		if !isPeerNotFound(attempt.err) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // fetchSubtreeFromPeer fetches subtree (for subtreeToCheck) from a peer via HTTP
@@ -1379,7 +1579,7 @@ func (u *Server) fetchSubtreeFromPeer(ctx context.Context, subtreeHash *chainhas
 	// the peer's limiter (issue 1174).
 	subtreeBytes, err := util.DoHTTPRequestBoundedWithRetry(ctx, url, maxSubtreeBytes)
 	if err != nil {
-		return nil, errors.NewServiceError("[catchup:fetchSubtreeFromPeer] failed to fetch subtree from %s", url, err)
+		return nil, markPeerNotFound(errors.NewServiceError("[catchup:fetchSubtreeFromPeer] failed to fetch subtree from %s", url, err), err)
 	}
 
 	// Track bytes downloaded from peer
@@ -1446,7 +1646,7 @@ func (u *Server) fetchSubtreeDataFromPeer(ctx context.Context, subtreeHash *chai
 	// Retry-After header.
 	subtreeDataReader, err := util.DoHTTPRequestBodyReaderWithRetry(ctx, url)
 	if err != nil {
-		return nil, errors.NewServiceError("[catchup:fetchSubtreeDataFromPeer] failed to fetch subtree data from %s", url, err)
+		return nil, markPeerNotFound(errors.NewServiceError("[catchup:fetchSubtreeDataFromPeer] failed to fetch subtree data from %s", url, err), err)
 	}
 
 	// Wrap with counting reader to track bytes when stream is consumed

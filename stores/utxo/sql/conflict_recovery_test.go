@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -32,7 +33,7 @@ func TestConflictRecoveryForwardOwnBlock(t *testing.T) {
 
 func TestConflictRecoveryConfirmedLoserNotDemoted(t *testing.T) {
 	store, _ := newTestStore(t)
-	tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store)
+	tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store, false)
 }
 
 func TestConflictRecoveryConfirmedLoserOwnsWinningInput(t *testing.T) {
@@ -347,6 +348,8 @@ func TestConflictRecoveryBlockKeyedIntent(t *testing.T) {
 // row lock of the output, so the restore statement waits. It must return when ctx ends, and its
 // transaction must roll back, so no write lands after the restore returns.
 func TestRestoreConflictSpendsHonoursDeadline_Postgres(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -445,7 +448,12 @@ func TestConflictRecovery_SQLErrorBranches(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.SetConflictLocks(ctx, id, []chainhash.Hash{*parent.TxIDChainHash()}, false))
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
-	require.ErrorContains(t, store.SetConflictLocks(ctx, id, []chainhash.Hash{*parent.TxIDChainHash()}, false), "does not own parent lock")
+	err = store.SetConflictLocks(ctx, id, []chainhash.Hash{*parent.TxIDChainHash()}, false)
+	require.ErrorContains(t, err, "does not own parent lock")
+	require.True(t, errors.Is(err, errors.ErrProcessing), "a lock another operation owns is not a store fault: %v", err)
+
+	err = store.SetConflictLocks(ctx, id, []chainhash.Hash{{2}}, false)
+	require.True(t, errors.Is(err, errors.ErrProcessing), "a parent with no row is not a store fault: %v", err)
 	require.NoError(t, store.ReleaseConflictLocks(ctx, id, []chainhash.Hash{*parent.TxIDChainHash()}), "a lock of another holder is left alone")
 
 	require.NoError(t, store.db.Close())

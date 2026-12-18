@@ -151,6 +151,8 @@ func TestReValidateBlock_InvalidAncestorVerdictNeverStoredBlockStillPublishes(t 
 // below C, past the 11-header window, so the ancestor check resolves it with the store's ancestor
 // walk from C's parent F12.
 func TestReValidateBlock_HonestBlockOnForkChainRevalidatesClean(t *testing.T) {
+	t.Parallel()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -364,6 +366,7 @@ func newAncestorVerdictFixture(ctx context.Context, t *testing.T, opts ancestorV
 
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 	subtreeStore := blobmemory.New()
 	txStore := blobmemory.New()

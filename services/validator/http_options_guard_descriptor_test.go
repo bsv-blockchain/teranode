@@ -15,7 +15,7 @@ import (
 // by hand, a second copy of what optionsFromValidateRequest already lists, with no
 // compile-time link to the proto. It is complete today; the next field wired into
 // the projection without a matching branch here becomes a silent hole in the
-// guard — the same hole issue 4840 exists to close.
+// guard — the same hole the guard exists to close.
 //
 // So walk the descriptor instead of trusting a list: for every wire-settable field
 // except the transaction payload, set it to a non-default value and require the
@@ -48,12 +48,18 @@ func TestNonDefaultValidationOptions_CoversEveryWireField(t *testing.T) {
 				value = protoreflect.ValueOfBool(fd.Name() != "add_tx_to_block_assembly")
 			case protoreflect.Uint32Kind:
 				value = protoreflect.ValueOfUint32(1)
+			case protoreflect.BytesKind:
+				value = protoreflect.ValueOfBytes(make([]byte, 32))
 			default:
 				t.Fatalf("a new field kind reached ValidateTransactionRequest: extend nonDefaultValidationOptions and this test (field %s, kind %s)", fd.Name(), fd.Kind())
 			}
 
 			req := &validator_api.ValidateTransactionRequest{}
-			req.ProtoReflect().Set(fd, value)
+			if fd.IsList() {
+				req.ProtoReflect().Mutable(fd).List().Append(value)
+			} else {
+				req.ProtoReflect().Set(fd, value)
+			}
 
 			require.NotEmpty(t, nonDefaultValidationOptions(req),
 				"field %s is settable on the wire but the guard does not reject it", fd.Name())
@@ -62,6 +68,6 @@ func TestNonDefaultValidationOptions_CoversEveryWireField(t *testing.T) {
 
 	// Without this the walk would pass vacuously on an empty or truncated
 	// descriptor, which is the failure mode the test exists to prevent.
-	require.Equal(t, 12, covered,
-		"the guard is expected to cover 12 wire-settable fields; update this count deliberately when the proto changes")
+	require.Equal(t, 17, covered,
+		"the guard is expected to cover 17 wire-settable fields; update this count deliberately when the proto changes")
 }

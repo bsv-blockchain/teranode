@@ -6,8 +6,57 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
+
+type rollbackDeadlineTx struct {
+	pgx.Tx
+	bounded bool
+}
+
+type scanContextTracer struct{ ctx context.Context }
+
+func (tr *scanContextTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == conflictingSQL {
+		tr.ctx = ctx
+	}
+	return ctx
+}
+
+func (*scanContextTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type closeContextRows struct {
+	pgx.Rows
+	ctx       context.Context
+	cancelled bool
+}
+
+func (rows *closeContextRows) Close() {
+	rows.cancelled = rows.ctx.Err() != nil
+	rows.Rows.Close()
+}
+
+func TestConflictingIteratorCancelsScanBeforeClosingRows(t *testing.T) {
+	tracer := &scanContextTracer{}
+	poolTracer = tracer
+	t.Cleanup(func() { poolTracer = nil })
+	s, _ := newTestStore(t)
+	it, err := s.GetConflictingTxIterator()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = it.Close() })
+	require.NotNil(t, tracer.ctx)
+	iterator := it.(*unminedIterator)
+	rows := &closeContextRows{Rows: iterator.rows, ctx: tracer.ctx}
+	iterator.rows = rows
+	require.NoError(t, it.Close())
+	require.True(t, rows.cancelled, "scan must be cancelled before rows are closed")
+}
+
+func (tx *rollbackDeadlineTx) Rollback(ctx context.Context) error {
+	_, tx.bounded = ctx.Deadline()
+	return tx.Tx.Rollback(ctx)
+}
 
 func hashOf(b []byte) *chainhash.Hash {
 	var h chainhash.Hash
@@ -27,6 +76,8 @@ func hashOf(b []byte) *chainhash.Hash {
 // contested parent is usually mined, and this bookkeeping is keyed on the txid rather than
 // hanging off a mempool row.
 func TestRemoveFromConflictingChildrenDropsOnlyWhatIsNamed(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parentA := idBytes(0x71)
@@ -54,6 +105,8 @@ func TestRemoveFromConflictingChildrenDropsOnlyWhatIsNamed(t *testing.T) {
 // height still inside the journal's retention, and the caller has no way to know which, so a
 // removal that only looked in the current partition would silently leave the route in place.
 func TestRemoveFromConflictingChildrenSearchesEveryWindow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent := idBytes(0x75)
@@ -75,6 +128,8 @@ func TestRemoveFromConflictingChildrenSearchesEveryWindow(t *testing.T) {
 // TestRemoveFromConflictingChildrenIsIdempotentAndSilent. A rewind is re-run after a crash, and
 // the interface asks for a silent no-op rather than an error when there is nothing to remove.
 func TestRemoveFromConflictingChildrenIsIdempotentAndSilent(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent := idBytes(0x73)
@@ -105,6 +160,8 @@ func TestRemoveFromConflictingChildrenIsIdempotentAndSilent(t *testing.T) {
 // untouched: a rewind names blocks the caller has stopped believing in, and the identity row
 // records only that the store saw the transaction before any block did.
 func TestRemoveBlockIDsStripsEveryNamedBlock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	txA := idBytes(0xa1)
@@ -161,6 +218,8 @@ func minedBlockIDsOf(t *testing.T, s *Store, ctx context.Context, txid []byte) [
 // and it is still conflicting. Filtering on the marker would hide exactly what a rewind exists
 // to purge.
 func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	conflicting := idBytes(0xb1)
@@ -186,8 +245,23 @@ func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing
 
 	it, err := s.GetConflictingTxIterator()
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, it.Close()) })
+	iterator := it.(*unminedIterator)
+	trackedTx := &rollbackDeadlineTx{Tx: iterator.tx}
+	iterator.tx = trackedTx
 
-	got := drain(t, it, ctx)
+	acquired := s.pool.Stat().AcquiredConns()
+	var got []*utxo.UnminedTransaction
+	for {
+		batch, nextErr := it.Next(ctx)
+		require.NoError(t, nextErr)
+		if batch == nil {
+			break
+		}
+		got = append(got, batch...)
+	}
+	require.Equal(t, acquired-1, s.pool.Stat().AcquiredConns(), "exhaustion releases the scan connection")
+	require.True(t, trackedTx.bounded, "rollback must have a deadline")
 
 	names := make(map[string]bool, len(got))
 	for _, tx := range got {
@@ -205,6 +279,8 @@ func TestConflictingTxIteratorListsConflictingNonCoinbaseTransactions(t *testing
 // TestRemoveBlockIDsReachesMembershipRows: a block-path transaction has no identity row at all,
 // and its containment is what the rewind removes.
 func TestRemoveBlockIDsReachesMembershipRows(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -225,6 +301,8 @@ func TestRemoveBlockIDsReachesMembershipRows(t *testing.T) {
 // TestRemoveBlockIDsLeavesAMembershipRowNamingAnotherBlock: the tool removes the blocks the
 // caller has stopped believing in and nothing else.
 func TestRemoveBlockIDsLeavesAMembershipRowNamingAnotherBlock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -251,6 +329,8 @@ func TestRemoveBlockIDsLeavesAMembershipRowNamingAnotherBlock(t *testing.T) {
 // TestRemoveBlockIDsIsIdempotentOnMembershipRows, because a rewind re-run after a crash must
 // not fail on the work it already did.
 func TestRemoveBlockIDsIsIdempotentOnMembershipRows(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)

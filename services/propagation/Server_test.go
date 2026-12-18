@@ -3,6 +3,7 @@ package propagation
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,8 +18,12 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/internal/banlist"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/propagation/propagation_api"
@@ -669,6 +674,79 @@ func TestStartHTTPServer(t *testing.T) {
 	})
 }
 
+// TestStartHTTPServerBanListKey pins which address the ban list checks: a
+// banned client must not dodge its ban by sending X-Forwarded-For straight to
+// the node, while a ban still reaches a client behind a trusted proxy.
+func TestStartHTTPServerBanListKey(t *testing.T) {
+	const banned = "198.51.100.66"
+
+	tests := []struct {
+		name           string
+		trustedProxies string
+		remoteAddr     string
+		xff            string
+		wantCode       int
+		wantErr        string
+	}{
+		{name: "default: banned public client spoofing X-Forwarded-For stays banned", remoteAddr: banned + ":1111", xff: "198.51.100.7", wantCode: http.StatusForbidden},
+		{name: "default: public client cannot borrow a banned IP", remoteAddr: "198.51.100.7:1111", xff: banned, wantCode: http.StatusOK},
+		{name: "default: private proxy forwarding a banned client", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusForbidden},
+		{name: "default: private proxy forwarding another client", remoteAddr: "10.0.0.5:1111", xff: "198.51.100.7", wantCode: http.StatusOK},
+		{name: "CIDRs: listed public proxy forwarding a banned client", trustedProxies: "203.0.113.0/24", remoteAddr: "203.0.113.5:1111", xff: banned, wantCode: http.StatusForbidden},
+		{name: "CIDRs: unlisted private proxy is the client", trustedProxies: "203.0.113.0/24", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusOK},
+		{name: "direct: private proxy is the client", trustedProxies: "direct", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusOK},
+		{name: "invalid value fails startup and names the setting", trustedProxies: "10.0.0.0/8|not-a-cidr", wantErr: "http_trustedProxies"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PropagationServer{
+				logger:  ulogger.TestLogger{},
+				banList: bannedIPs{banned: true},
+				settings: &settings.Settings{
+					Context:            t.Name(), // util.GetListener caches listeners per settings context
+					HTTPTrustedProxies: tt.trustedProxies,
+					Policy:             &settings.PolicySettings{},
+				},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			err := ps.startHTTPServer(ctx, "")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.RemoteAddr = tt.remoteAddr
+			req.Header.Set(echo.HeaderXForwardedFor, tt.xff)
+
+			rec := httptest.NewRecorder()
+			ps.httpServer.ServeHTTP(rec, req)
+
+			require.Equal(t, tt.wantCode, rec.Code)
+		})
+	}
+}
+
+// bannedIPs is a ban list that answers IsBanned from a fixed set; the HTTP ban
+// middleware calls nothing else.
+type bannedIPs map[string]bool
+
+func (b bannedIPs) IsBanned(ip string) bool { return b[ip] }
+
+func (bannedIPs) Add(context.Context, string, time.Time) error { return nil }
+func (bannedIPs) Remove(context.Context, string) error         { return nil }
+func (bannedIPs) ListBanned() []string                         { return nil }
+func (bannedIPs) Subscribe() chan banlist.BanEvent             { return nil }
+func (bannedIPs) Unsubscribe(chan banlist.BanEvent)            {}
+func (bannedIPs) Init(context.Context) error                   { return nil }
+func (bannedIPs) Clear()                                       {}
+
 // Test_handleMultipleTx tests the handleMultipleTx function.
 //
 // The batch endpoint processes transactions concurrently and the caller
@@ -680,34 +758,8 @@ func TestStartHTTPServer(t *testing.T) {
 func Test_handleMultipleTx(t *testing.T) {
 	initPrometheusMetrics()
 
-	logger := ulogger.NewErrorTestLogger(t)
-	tSettings := test.CreateBaseTestSettings(t)
-	// Clear the default addresses since we're not starting the servers in tests
-	tSettings.Propagation.GRPCListenAddress = ""
-	tSettings.Propagation.HTTPListenAddress = ""
-	tSettings.BlockAssembly.Disabled = true
-
 	t.Run("Test handleMultipleTx with valid sibling transactions", func(t *testing.T) {
-		ctx := context.Background()
-
-		utxoStoreURL, err := url.Parse("sqlitememory:///test")
-		require.NoError(t, err)
-
-		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
-		require.NoError(t, err)
-
-		_ = utxoStore.SetBlockHeight(101)
-		_ = utxoStore.SetMedianBlockTime(1700000000)
-
-		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, nil, nil)
-		require.NoError(t, err)
-
-		// Create a PropagationServer
-		ps := &PropagationServer{
-			logger:    logger,
-			validator: validatorInstance,
-			settings:  tSettings,
-		}
+		ps, utxoStore := newLocallyValidatingServer(t, ulogger.NewErrorTestLogger(t), "test")
 
 		handler := ps.handleMultipleTx(t.Context())
 
@@ -721,7 +773,7 @@ func Test_handleMultipleTx(t *testing.T) {
 			transactions.WithP2PKHOutputs(numSiblings, 50e6, pubKey),
 		)
 
-		_, err = utxoStore.Create(t.Context(), coinbaseTx, 1)
+		_, err := utxoStore.Create(t.Context(), coinbaseTx, 1)
 		require.NoError(t, err)
 
 		// N siblings, each spending a different coinbase output. No tx in the
@@ -756,6 +808,33 @@ func Test_handleMultipleTx(t *testing.T) {
 
 		assert.Equal(t, "OK", string(responseBody))
 	})
+}
+
+// newLocallyValidatingServer returns a server that validates in-process, as a
+// node with no Kafka validator does, against an empty sqlitememory UTXO store
+// named storeName at height 101. logger serves the store, validator and server.
+func newLocallyValidatingServer(t *testing.T, logger ulogger.Logger, storeName string) (*PropagationServer, *sql.Store) {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	// Clear the default addresses since we're not starting the servers in tests
+	tSettings.Propagation.GRPCListenAddress = ""
+	tSettings.Propagation.HTTPListenAddress = ""
+	tSettings.BlockAssembly.Disabled = true
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///" + storeName)
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(t.Context(), logger, tSettings, utxoStoreURL)
+	require.NoError(t, err)
+
+	require.NoError(t, utxoStore.SetBlockHeight(101))
+	require.NoError(t, utxoStore.SetMedianBlockTime(1700000000))
+
+	validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	return &PropagationServer{logger: logger, validator: validatorInstance, settings: tSettings}, utxoStore
 }
 
 // orderedErrValidator returns a Validator whose Validate method fails with an
@@ -1273,7 +1352,7 @@ func testProcessTransactionInternal(t *testing.T, utxoStoreURL string) {
 		}
 
 		blockAssemblyClient := blockassembly.NewMock()
-		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 
 		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, blockAssemblyClient, nil)
 		require.NoError(t, err)
@@ -1302,7 +1381,7 @@ func testProcessTransactionInternal(t *testing.T, utxoStoreURL string) {
 		}
 
 		blockAssemblyClient := blockassembly.NewMock()
-		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 
 		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, blockAssemblyClient, nil)
 		require.NoError(t, err)
@@ -2024,7 +2103,7 @@ func TestProcessTransaction_RefusedWhileSyncing(t *testing.T) {
 				settings:      test.CreateBaseTestSettings(t),
 				validator:     validatorInstance,
 				txStore:       txStore,
-				unminedTxGate: blockchain.NewUnminedTxGate(ulogger.TestLogger{}, blockchainClient, blockchain.UnminedTxRoutePropagation),
+				unminedTxGate: blockchain.NewUnminedTxGate(ulogger.TestLogger{}, blockchainClient, nil, blockchain.UnminedTxRoutePropagation),
 			}
 
 			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
@@ -2088,7 +2167,7 @@ func newGatedPropagationServer(t *testing.T, state blockchain.FSMStateType, logg
 		settings:      tSettings,
 		validator:     &orderedErrValidator{},
 		txStore:       txStore,
-		unminedTxGate: blockchain.NewUnminedTxGate(ulogger.TestLogger{}, blockchainClient, blockchain.UnminedTxRoutePropagation),
+		unminedTxGate: blockchain.NewUnminedTxGate(ulogger.TestLogger{}, blockchainClient, nil, blockchain.UnminedTxRoutePropagation),
 	}
 }
 
@@ -2137,10 +2216,9 @@ func TestHandleMultipleTx_RefusedWhileSyncing(t *testing.T) {
 	}
 }
 
-// TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx pins that the gRPC
-// intakes write no ERROR line for a transaction the gate refuses; the gate's
-// own throttled line covers it. The RUNNING case proves the counting logger
-// does see the ERROR lines a real failure still writes.
+// The gRPC and UDP intakes write no ERROR line for a syncing refusal or a plain
+// missing parent, which have their own bounded lines; real failures, a node
+// fault under a missing parent included, still write theirs.
 func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
@@ -2153,20 +2231,36 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
+		name       string
 		state      blockchain.FSMStateType
+		validator  validator.Interface // nil keeps the gated server's invalid-tx validator
 		wantCode   errors.ERR
 		wantErrors int32
+		// wantUDPErrors counts ProcessTransaction's line and the UDP worker's own,
+		// which skips a repeat of a line ProcessTransaction already wrote.
+		wantUDPErrors int32
 	}{
-		{blockchain.FSMStateCATCHINGBLOCKS, errors.ERR_SERVICE_UNAVAILABLE, 0},
+		{"syncing", blockchain.FSMStateCATCHINGBLOCKS, nil, errors.ERR_SERVICE_UNAVAILABLE, 0, 0},
 		// One line from ProcessTransaction plus one per batch item.
-		{blockchain.FSMStateRUNNING, errors.ERR_TX_INVALID, int32(1 + len(items))},
+		{"invalid", blockchain.FSMStateRUNNING, nil, errors.ERR_TX_INVALID, int32(1 + len(items)), 2},
+		// Missing parents go to the bounded line instead.
+		{"missing parent", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("parent not in utxo store")), errors.ERR_TX_MISSING_PARENT, 0, 0},
+		// Unless a DAH-grace fault rides under it: that is the node's, and keeps its ERROR line.
+		{"missing parent over a storage fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewStorageError("meta read failed"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
+		{"missing parent over a service fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewServiceUnavailableError("blockchain unavailable"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
 	} {
-		t.Run(tt.state.String(), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			logger := &errorCountingLogger{}
 			ps := newGatedPropagationServer(t, tt.state, logger)
 
+			if tt.validator != nil {
+				ps.validator = tt.validator
+			}
+
 			_, err := ps.ProcessTransaction(t.Context(), &propagation_api.ProcessTransactionRequest{Tx: txs[1].ExtendedBytes()})
 			require.Error(t, err)
+			// The UDP listener keys its own skip on this, through the gRPC wrapping.
+			require.True(t, errors.Is(err, errors.New(tt.wantCode, "")), "gRPC error must keep code %s: %v", tt.wantCode, err)
 
 			resp, err := ps.ProcessTransactionBatch(t.Context(), &propagation_api.ProcessTransactionBatchRequest{Items: items})
 			require.NoError(t, err)
@@ -2178,6 +2272,89 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 			}
 
 			require.Equal(t, tt.wantErrors, logger.errorLines.Load())
+
+			logger.errorLines.Store(0)
+			ps.processUDPTransaction(t.Context(), txs[1].ExtendedBytes())
+			require.Equal(t, tt.wantUDPErrors, logger.errorLines.Load(), "UDP worker")
 		})
 	}
+}
+
+// datagramParser is the least PropagationServer parseDatagram runs on.
+func datagramParser() *PropagationServer {
+	return &PropagationServer{logger: ulogger.TestLogger{}}
+}
+
+// datagramHeader is a 24-byte wire header for command cmd declaring a payload of
+// length bytes, with no payload after it.
+func datagramHeader(cmd string, length uint32) []byte {
+	hdr := make([]byte, wire.MessageHeaderSize)
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(wire.MainNet))
+	copy(hdr[4:16], cmd)
+	binary.LittleEndian.PutUint32(hdr[16:20], length)
+
+	return hdr
+}
+
+// go-wire's buffered read allocates the length a header declares before it reads
+// a byte of payload, capped only by the message type's limit, which the legacy
+// service raises to 4 GB in an all-in-one process. A datagram is at most
+// maxDatagramSize bytes and is already in memory, so a declared length above what
+// it carries is refused before go-wire sees it. The error is the pre-check's, not
+// go-wire's, which proves the allocating read never ran.
+func TestParseDatagram_ADeclaredLengthAboveTheDatagramIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length uint32
+	}{
+		{name: "30 MB in a 24-byte datagram", length: 30_000_000},
+		{name: "one byte more than carried", length: 1},
+		{name: "the extended-format marker", length: 0xffffffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := datagramParser().parseDatagram(datagramHeader(wire.CmdExtendedTx, tc.length))
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrInvalidArgument), "want the pre-check's error, got %v", err)
+		})
+	}
+}
+
+func TestParseDatagram_AShortDatagramIsRefused(t *testing.T) {
+	_, _, err := datagramParser().parseDatagram(make([]byte, wire.MessageHeaderSize-1))
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrInvalidArgument), "want the pre-check's error, got %v", err)
+}
+
+func TestParseDatagram_AnExtendedTransactionDecodes(t *testing.T) {
+	tx := wire.NewMsgExtendedTx(1)
+	tx.AddTxIn(wire.NewExtendedTxIn(wire.NewOutPoint(&chainhash.Hash{0x01}, 0), []byte{0x51}, 1000, []byte{0x51}))
+	tx.AddTxOut(wire.NewTxOut(900, []byte{0x51}))
+
+	var buf bytes.Buffer
+	require.NoError(t, wire.WriteMessage(&buf, tx, wire.ProtocolVersion, wire.MainNet))
+	require.LessOrEqual(t, buf.Len(), maxDatagramSize)
+
+	msg, _, err := datagramParser().parseDatagram(buf.Bytes())
+	require.NoError(t, err)
+
+	got, ok := msg.(*wire.MsgExtendedTx)
+	require.True(t, ok, "want *wire.MsgExtendedTx, got %T", msg)
+	require.Equal(t, tx.TxHash(), got.TxHash())
+}
+
+// New must hand its settings to the unmined transaction gate, or the checkpoint
+// rule is off on this intake.
+func TestNew_UnminedTxGateTakesSettings(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: 100}}
+	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "utxoset", Host: "localhost"}
+
+	// The gate starts its first height read when it is built.
+	client := &blockchain.Mock{}
+	client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down")).Maybe()
+
+	ps := New(ulogger.TestLogger{}, tSettings, nil, nil, client, nil, nil)
+	require.Equal(t, uint32(100), ps.unminedTxGate.CheckpointHeight())
 }

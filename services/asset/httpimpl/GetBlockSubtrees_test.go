@@ -3,9 +3,12 @@ package httpimpl
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -208,6 +211,62 @@ func TestGetBlockSubtrees(t *testing.T) {
 
 		// Check response body
 		assert.Equal(t, "INVALID_ARGUMENT (1): invalid limit format -> UNKNOWN (0): strconv.Atoi: parsing \"invalid\": invalid syntax", echoErr.Message)
+	})
+
+	// The page is sized from the block's subtrees, never from the requested limit or offset.
+	t.Run("Oversized limit and offset are clamped to the block", func(t *testing.T) {
+		threeSubtreeBlock := &model.Block{
+			Header:   testBlockHeader,
+			Subtrees: []*chainhash.Hash{{0x01}, {0x02}, {0x03}},
+		}
+
+		tests := []struct {
+			name      string
+			block     *model.Block
+			limit     string
+			offset    string
+			wantLimit int
+			wantRows  int
+		}{
+			{name: "limit far above the cap", block: testBlock, limit: "1000000000", offset: "0", wantLimit: 100, wantRows: len(testBlock.Subtrees)},
+			{name: "offset past the last subtree", block: testBlock, limit: "100", offset: "1000000000", wantLimit: 100, wantRows: 0},
+			{name: "middle page keeps block indexes", block: threeSubtreeBlock, limit: "1", offset: "1", wantLimit: 1, wantRows: 1},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				httpServer, mockRepo, echoContext, responseRecorder := GetMockHTTP(t, nil)
+
+				mockRepo.On("GetBlockByHash", mock.Anything, mock.Anything).Return(tt.block, nil)
+				mockRepo.On("GetSubtreeHead", mock.Anything, mock.Anything).Return(testSubtree, 4, nil)
+
+				echoContext.SetPath("/block/subtrees/:hash")
+				echoContext.SetParamNames("hash")
+				echoContext.SetParamValues("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+				echoContext.QueryParams().Set("limit", tt.limit)
+				echoContext.QueryParams().Set("offset", tt.offset)
+
+				require.NoError(t, httpServer.GetBlockSubtrees(JSON)(echoContext))
+				require.Equal(t, http.StatusOK, responseRecorder.Code)
+
+				var response ExtendedResponse
+				require.NoError(t, json.Unmarshal(responseRecorder.Body.Bytes(), &response))
+				require.Equal(t, tt.wantLimit, response.Pagination.Limit)
+
+				rows, ok := response.Data.([]interface{})
+				require.True(t, ok || response.Data == nil, "unexpected data type %T", response.Data)
+				require.Len(t, rows, tt.wantRows)
+
+				offset, err := strconv.Atoi(tt.offset)
+				require.NoError(t, err)
+
+				for j, row := range rows {
+					fields := row.(map[string]interface{})
+					require.Equal(t, float64(offset+j), fields["index"])
+					require.Equal(t, tt.block.Subtrees[offset+j].String(), fields["hash"])
+				}
+			})
+		}
 	})
 
 	t.Run("Invalid read mode", func(t *testing.T) {

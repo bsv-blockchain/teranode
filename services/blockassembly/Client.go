@@ -349,7 +349,7 @@ func (s *Client) Health(ctx context.Context, checkLiveness bool) (int, string, e
 // Returns:
 //   - bool: True if storage was successful
 //   - error: Any error encountered during storage
-func (s *Client) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32) (bool, error) {
+func (s *Client) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error) {
 	txInpointsBytes, err := txInpoints.Serialize()
 	if err != nil {
 		return false, err
@@ -364,6 +364,12 @@ func (s *Client) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint
 		TxInpoints:      txInpointsBytes,
 		InBlock:         inBlock,
 		ValidatedHeight: validatedHeight,
+		// Zero, which proto3 does not send, unless the validator runs at utxostore_laneMigration
+		// shadow, so at off the request is the same on the wire.
+		LanePosition: lanePosition,
+		// Nil, which proto3 does not send, unless the validator runs under strict lane input and
+		// the transaction has a parent still unmined on the longest chain.
+		UnminedParentLanePositions: unminedParentLanePositions,
 	}
 
 	if s.batchSize <= 0 {
@@ -765,7 +771,56 @@ func (s *Client) convertToColumnarFormat(batch []*batchItem) (*blockassembly_api
 		VoutIdxsTxOffsets:    voutIdxsTxOffsets,
 		InBlock:              batchIsInBlock(batch),
 		ValidatedHeights:     validatedHeights,
+		LanePositions:        batchLanePositions(batch),
+		// Nil, which is not sent, unless a transaction in the batch carries the column.
+		UnminedParentLanePositions: batchUnminedParentLanePositions(batch, parentTxOffsets),
 	}, nil
+}
+
+// batchUnminedParentLanePositions returns the batch's unmined parent lane positions, one per parent
+// hash in parent_tx_hashes_packed order, or nil when no transaction in it carries any, which is every
+// batch below strict lane input. A transaction whose list does not have one entry per parent sends
+// zeros for its parents.
+func batchUnminedParentLanePositions(batch []*batchItem, parentTxOffsets []uint32) []uint64 {
+	var positions []uint64
+
+	for i, item := range batch {
+		list := item.req.UnminedParentLanePositions
+		from, to := parentTxOffsets[i], parentTxOffsets[i+1]
+
+		if len(list) == 0 || uint32(len(list)) != to-from { //nolint:gosec // a parent count
+			continue
+		}
+
+		if positions == nil {
+			positions = make([]uint64, parentTxOffsets[len(batch)])
+		}
+
+		copy(positions[from:to], list)
+	}
+
+	return positions
+}
+
+// batchLanePositions returns the batch's own lane positions in batch order, or nil when no
+// transaction in it has one, which is every batch at utxostore_laneMigration off: an empty
+// repeated field is not sent, so the request is then the same on the wire as without lanes.
+func batchLanePositions(batch []*batchItem) []uint64 {
+	var positions []uint64
+
+	for i, item := range batch {
+		if item.req.LanePosition == 0 {
+			continue
+		}
+
+		if positions == nil {
+			positions = make([]uint64, len(batch))
+		}
+
+		positions[i] = item.req.LanePosition
+	}
+
+	return positions
 }
 
 // ResetBlockAssembly triggers a reset of the block assembly state.
@@ -866,6 +921,43 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 		HeldCount:         stats.HeldCount,
 		MaxHeld:           stats.MaxHeld,
 	}, nil
+}
+
+// ReadProcessedBlock reads block assembly's processed block through GetBlockAssemblyState.
+// A block assembly built with the processed block answers without waiting on its
+// subtree-processor main loop; an older one can still wait on it.
+func ReadProcessedBlock(ctx context.Context, client ClientI) (ProcessedBlock, error) {
+	state, err := client.GetBlockAssemblyState(ctx)
+	if err != nil {
+		return ProcessedBlock{}, err
+	}
+
+	return processedBlockFromState(state)
+}
+
+// processedBlockFromState returns the processed block a GetBlockAssemblyState reply
+// carries. A block assembly that reports one but has not finished starting returns a
+// service-unavailable error, which a readiness wait retries. A block assembly that does
+// not report one gives its current block, with GenerationKnown false.
+func processedBlockFromState(state *blockassembly_api.StateMessage) (ProcessedBlock, error) {
+	if state == nil {
+		return ProcessedBlock{}, errors.NewProcessingError("[ReadProcessedBlock] no block assembly state")
+	}
+
+	if state.ProcessedBlock == nil {
+		if state.ReportsProcessedBlock {
+			return ProcessedBlock{}, errors.NewServiceUnavailableError("[ReadProcessedBlock] block assembly has not finished starting")
+		}
+
+		return ProcessedBlock{Height: state.CurrentHeight}, nil
+	}
+
+	hash, err := chainhash.NewHash(state.ProcessedBlock.Hash)
+	if err != nil {
+		return ProcessedBlock{}, errors.NewProcessingError("[ReadProcessedBlock] invalid processed block hash", err)
+	}
+
+	return ProcessedBlock{Hash: *hash, Height: state.ProcessedBlock.Height, Generation: state.ProcessedBlock.Generation, GenerationKnown: true}, nil
 }
 
 // BlockAssemblyAPIClient returns the underlying gRPC client for block assembly API.

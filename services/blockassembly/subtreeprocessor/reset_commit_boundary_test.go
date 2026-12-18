@@ -216,6 +216,8 @@ func resetTestHeader(nonce uint32) *model.BlockHeader {
 // failure). BlockAssembler decides the degraded state and the pre-rotation
 // retry from this response, never from state a previous reset left behind.
 func TestRunReset_StorageOutcome(t *testing.T) {
+	t.Parallel()
+
 	clean := func() error { return nil }
 
 	t.Run("clean reset", func(t *testing.T) {

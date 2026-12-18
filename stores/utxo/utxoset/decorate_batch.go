@@ -78,10 +78,11 @@ func (s *Store) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaD
 
 // setLockedSQL flips the locked bit on the transaction row AND on every UTXO it created.
 //
-// Each arm writes only a row whose bit differs from the value asked for, as releaseIdentLockSQL
-// does. The end state is the same, and an update locks only the rows it writes: a release of a
-// transaction a block has already unlocked then locks nothing, which removes most of the lock
-// conflicts with a concurrent mine, and writes no dead tuple or WAL for an unchanged row.
+// A release writes only a row whose bit is set, as releaseIdentLockSQL does. The end state is the
+// same, and an update locks only the rows it writes: a release of a transaction a block has already
+// unlocked then locks nothing, which removes most of the lock conflicts with a concurrent mine, and
+// writes no dead tuple or WAL for an unchanged row. A lock writes every row, those already locked
+// included (see SetLocked).
 //
 // Both, because they are read by different things. The transaction row is what a caller sees
 // through Get; the UTXO row is what the spend path reads, and the spend path never looks at
@@ -156,8 +157,8 @@ UPDATE utxo u SET flags = CASE WHEN $5::boolean
                                THEN u.flags | $6::smallint
                                ELSE u.flags & ~$6::smallint END
   FROM hit
- WHERE u.leaf = hit.leaf AND u.ukey = hit.ukey AND u.txid = hit.txid
-   AND ((u.flags & $6::smallint) <> 0) <> $5::boolean`
+ WHERE u.leaf = hit.leaf AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid
+   AND ($5::boolean OR (u.flags & $6::smallint) <> 0)`
 
 // setLockedMinedSQL is the membership arm of SetLocked, run before setLockedSQL in the same
 // transaction. See setLockedSQL's comment for why it is a statement of its own.
@@ -167,8 +168,9 @@ UPDATE utxo u SET flags = CASE WHEN $5::boolean
 // shape setConflictingSQL's UTXO arm takes, so it can only be planned as a keyed scan. Planned
 // with nested loops off, the plain UPDATE ... FROM unnest join this replaced hash-joined the keys
 // against a Seq Scan of the containment partitions, and so did an UPDATE ... FROM the fenced
-// probe. The changed-bit test is repeated on the update so READ COMMITTED's recheck, after
-// waiting on a row, applies it to the row as it now stands.
+// probe. The flag test (every row for a lock, a locked row for a release; see SetLocked) is
+// repeated on the update so READ COMMITTED's recheck, after waiting on a row, applies it to the row
+// as it now stands.
 const setLockedMinedSQL = `
 UPDATE tx_mined m SET flags = CASE WHEN $2::boolean
                                    THEN m.flags | $3::smallint
@@ -181,11 +183,11 @@ UPDATE tx_mined m SET flags = CASE WHEN $2::boolean
               FROM tx_mined m2
              WHERE m2.txid = k.txid
                AND m2.mined_height >= $4::int
-               AND ((m2.flags & $3::smallint) <> 0) <> $2::boolean
+               AND ($2::boolean OR (m2.flags & $3::smallint) <> 0)
             OFFSET 0
           ) AS c))
    AND m.mined_height >= $4::int
-   AND ((m.flags & $3::smallint) <> 0) <> $2::boolean`
+   AND ($2::boolean OR (m.flags & $3::smallint) <> 0)`
 
 // setLockedIdentSQL is the ident arm on its own, in the leaf-scalar shape: LEAF AS A SCALAR
 // and the txids as an array, run once per leaf group (leafGroups, set_mined.go) rather than
@@ -197,9 +199,16 @@ UPDATE tx_ident i SET flags = CASE WHEN $3::boolean
                                    ELSE i.flags & ~$4::smallint END
  WHERE i.leaf = $1::smallint
    AND i.txid = ANY($2::bytea[])
-   AND ((i.flags & $4::smallint) <> 0) <> $3::boolean`
+   AND ($3::boolean OR (i.flags & $4::smallint) <> 0)`
 
 // SetLocked marks transactions as locked for spending, or releases them.
+//
+// A lock rewrites every row of the transaction, those already locked included, so it waits for any
+// writer holding them. The stuck-flag clear (stuck_flags.go) holds them while it judges and clears; a
+// lock that skipped an already-locked row would return at once, and the clear would then undo it.
+// Every arm does this, not only the identity arm that runs first, because stamping deletes a mined
+// transaction's identity row and leaves only its membership and UTXO rows. A release still writes
+// only rows whose bit changes.
 //
 // The release is the two-phase commit path: a transaction created for the mempool is locked,
 // and unlocked once it commits. That is one call per transaction on a hot path, which is why
@@ -228,6 +237,107 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 	}
 
 	return s.setLockedDirect(ctx, txHashes, value)
+}
+
+// lockUnminedIdentSQL takes the row lock of each listed identity row that still carries the
+// unmined marker, and returns their transactions. A mine clears the marker before it releases the
+// lock, in one transaction (recordMined), so the two orders are: this waits for the mine and then
+// finds the marker clear, or the mine waits for this and then releases the lock this writes.
+const lockUnminedIdentSQL = `
+SELECT i.txid
+  FROM tx_ident i
+ WHERE i.leaf = $1::smallint
+   AND i.txid = ANY($2::bytea[])
+   AND i.off_chain_since IS NOT NULL
+   FOR UPDATE`
+
+// forkMinedSQL returns which of the listed transactions have a containment row at or above the
+// lookup floor ($2). It runs after lockUnminedIdentSQL in the same transaction, on transactions
+// that still carry the unmined marker, so a row it finds is a block off the longest chain. A
+// fork mine that releases the lock writes the identity row, so it either committed before the
+// row lock and is seen here, or waits for this transaction. The probe is the fenced LATERAL every
+// by-txid probe of tx_mined takes.
+const forkMinedSQL = `
+SELECT k.txid
+  FROM unnest($1::bytea[]) AS k(txid)
+ CROSS JOIN LATERAL (
+   SELECT 1
+     FROM tx_mined m
+    WHERE m.txid = k.txid
+      AND m.mined_height >= $2::int
+    LIMIT 1
+   OFFSET 0
+ ) AS c`
+
+// LockUnmined locks the listed transactions whose identity row carries the unmined marker, and
+// returns them, with those a fork block contains. One with no identity row (mined and stamped, or
+// not stored) or a clear marker is skipped.
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if len(txHashes) == 0 {
+		return nil, nil, nil
+	}
+
+	var locked, forkMined []chainhash.Hash
+
+	err := withDeadlockRetry(ctx, "lock_unmined", func() error {
+		var err error
+
+		locked, forkMined, err = s.lockUnminedOnce(ctx, txHashes)
+
+		return err
+	})
+
+	return locked, forkMined, err
+}
+
+// lockUnminedOnce is one attempt of LockUnmined, in one database transaction.
+func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	txids := make([][]byte, len(txHashes))
+	for i := range txHashes {
+		txids[i] = txHashes[i][:]
+	}
+
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] begin", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	var unmined []chainhash.Hash
+
+	for _, g := range leafGroups(txids) {
+		hashes, err := queryTxids(ctx, dbTx, inline(lockUnminedIdentSQL, lit{1, int64(g.leaf)}), g.txids)
+		if err != nil {
+			return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] ident", err)
+		}
+
+		unmined = append(unmined, hashes...)
+	}
+
+	if len(unmined) == 0 {
+		return nil, nil, nil
+	}
+
+	if err := s.setLockedIn(ctx, dbTx, unmined, true); err != nil {
+		return nil, nil, err
+	}
+
+	unminedIDs := make([][]byte, len(unmined))
+	for i := range unmined {
+		unminedIDs[i] = unmined[i][:]
+	}
+
+	forkMined, err := queryTxids(ctx, dbTx, inline(forkMinedSQL, lit{2, int64(s.lookupFloor())}), unminedIDs)
+	if err != nil {
+		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] fork mined", err)
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] commit", err)
+	}
+
+	return unmined, forkMined, nil
 }
 
 // setLockedDirect issues the update, and is what both the direct and the batched path end at.
@@ -272,6 +382,12 @@ func (s *Store) setLockedOnce(ctx context.Context, txHashes []chainhash.Hash, va
 // begins. Sent one round trip each, the membership statement the split added made a one-hash
 // release about a third slower.
 func (s *Store) setLockedIn(ctx context.Context, dbTx pgx.Tx, txHashes []chainhash.Hash, value bool) error {
+	return s.setLockedInFloor(ctx, dbTx, txHashes, value, s.lookupFloor())
+}
+
+// setLockedInFloor is setLockedIn with the containment arm's lookup floor given, so a caller that
+// locked the rows at one floor writes the same rows.
+func (s *Store) setLockedInFloor(ctx context.Context, dbTx pgx.Tx, txHashes []chainhash.Hash, value bool, floor int32) error {
 	leaves := make([]int16, 0, len(txHashes))
 	txids := make([][]byte, 0, len(txHashes))
 	los := make([][16]byte, 0, len(txHashes))
@@ -288,14 +404,14 @@ func (s *Store) setLockedIn(ctx context.Context, dbTx pgx.Tx, txHashes []chainha
 	sites := make([]string, 0, 10)
 
 	for _, g := range leafGroups(txids) {
-		batch.Queue(setLockedIdentSQL, g.leaf, g.txids, value, FlagLocked)
+		batch.Queue(inline(setLockedIdentSQL, lit{1, int64(g.leaf)}), g.txids, value, FlagLocked)
 		sites = append(sites, "[utxoset][SetLocked] ident")
 	}
 
 	// The containment arm carries the lookup floor, so it plans and locks the same partitions
 	// at any stamp lag. A row below the floor never supplies the locked bit to a reader (see
 	// the tier-2 read, which masks it), so a copy of the bit left stale there loses nothing.
-	batch.Queue(setLockedMinedSQL, txids, value, FlagLocked, s.lookupFloor())
+	batch.Queue(inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, value, FlagLocked)
 	sites = append(sites, "[utxoset][SetLocked] containment")
 
 	batch.Queue(setLockedSQL, leaves, txids, los, his, value, FlagLocked)

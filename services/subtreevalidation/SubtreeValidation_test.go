@@ -30,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/legacy/testdata"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -39,6 +40,8 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka" //nolint:gci
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	teranodetestutil "github.com/bsv-blockchain/teranode/util/testutil"
 	"github.com/jarcoal/httpmock"
@@ -116,7 +119,7 @@ func TestBlockValidationValidateSubtree(t *testing.T) {
 			TxHashes:      nil,
 			AllowFailFast: false,
 		}
-		_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil)
+		_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil, nil)
 		require.NoError(t, err)
 	})
 }
@@ -208,7 +211,7 @@ func TestBlockValidationValidateSubtreeInternalWithMissingTx(t *testing.T) {
 	}
 
 	// Call the ValidateSubtreeInternal method
-	_, err = subtreeValidation.ValidateSubtreeInternal(ctx, v, chaincfg.GenesisActivationHeight, nil)
+	_, err = subtreeValidation.ValidateSubtreeInternal(ctx, v, chaincfg.GenesisActivationHeight, nil, nil)
 	require.NoError(t, err)
 }
 
@@ -268,7 +271,7 @@ func TestBlockValidationValidateSubtreeInternalLegacy(t *testing.T) {
 	}
 
 	// Call the ValidateSubtreeInternal method
-	_, err = subtreeValidation.ValidateSubtreeInternal(ctx, v, chaincfg.GenesisActivationHeight, nil)
+	_, err = subtreeValidation.ValidateSubtreeInternal(ctx, v, chaincfg.GenesisActivationHeight, nil, nil)
 	require.NoError(t, err)
 }
 
@@ -299,7 +302,7 @@ func TestValidateSubtreeInternal_DuplicateTxid(t *testing.T) {
 		AllowFailFast: false,
 	}
 
-	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil)
+	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil, nil)
 	require.Error(t, err)
 	// bitcoin-sv/teranode#4692: a duplicate tx in the received subtree is body-derived corruption →
 	// corrupt (re-download + strike peer), not invalid (poison).
@@ -338,7 +341,7 @@ func TestValidateSubtreeInternal_RetryBackoffAndMetrics(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil)
+	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil, nil)
 	elapsed := time.Since(start)
 
 	require.Error(t, err)
@@ -381,7 +384,7 @@ func TestValidateSubtreeInternal_StoreMissesRetryThenFetch(t *testing.T) {
 		AllowFailFast: true,
 	}
 
-	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil)
+	_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v, chaincfg.GenesisActivationHeight, nil, nil)
 
 	// Neither tx exists anywhere, so the final attempt's network fetch fails. What matters is
 	// that it got there: the store-miss threshold did not end validation early.
@@ -1006,7 +1009,7 @@ func TestSubtreeValidationWhenBlessMissingTransactions(t *testing.T) {
 			TxHashes:      nil,
 			AllowFailFast: false,
 		}
-		_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v1, 100, nil)
+		_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v1, 100, nil, nil)
 		require.NoError(t, err)
 
 		// Verify initial cache state
@@ -1030,7 +1033,7 @@ func TestSubtreeValidationWhenBlessMissingTransactions(t *testing.T) {
 			TxHashes:      nil,
 			AllowFailFast: false,
 		}
-		_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v2, 100, nil)
+		_, err = subtreeValidation.ValidateSubtreeInternal(context.Background(), v2, 100, nil, nil)
 		require.NoError(t, err)
 
 		// Verify final cache state
@@ -1857,11 +1860,12 @@ func (l *warnCaptureLogger) warned() []string {
 // minedValidator accepts every transaction and reports it mined in blockIDs.
 type minedValidator struct {
 	validator.Interface
-	blockIDs []uint32
+	blockIDs     []uint32
+	lanePosition uint64
 }
 
 func (v minedValidator) ValidateWithOptions(context.Context, *bt.Tx, uint32, *validator.Options) (*meta.Data, error) {
-	return &meta.Data{BlockIDs: v.blockIDs}, nil
+	return &meta.Data{BlockIDs: v.blockIDs, LanePosition: v.lanePosition}, nil
 }
 
 // TestBlessMissing_AlreadyMinedNamesNoStoreID: a transaction already mined on this
@@ -1878,12 +1882,75 @@ func TestBlessMissing_AlreadyMinedNamesNoStoreID(t *testing.T) {
 	server.validatorClient = minedValidator{Interface: server.validatorClient, blockIDs: []uint32{77123}}
 
 	_, _, err := server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2,
-		map[uint32]bool{77123: true}, validator.ProcessOptions())
+		map[uint32]bool{77123: true}, nil, validator.ProcessOptions())
 	require.ErrorIs(t, err, errors.ErrTxInvalid)
 	require.Contains(t, err.Error(), "transaction is already mined on our chain")
 	require.NotContains(t, err.Error(), "77123")
 
 	require.Contains(t, fmt.Sprint(logger.warned()), "77123", "the id is still recorded")
+}
+
+// At utxostore_laneMigration lanes the record lists no block it was mined in since the switch: its
+// own lane position on the rows of the chain's block IDs answers, and a position the index cannot
+// judge is retried, never blessed as not mined.
+func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{RowlessTip: true})
+
+	// The list checks still read blockIds; at lanes the chain ending at the tip answers.
+	chainIDs := make(map[uint32]bool)
+	for id := uint32(1); id <= lanetest.Tip; id++ {
+		chainIDs[id] = true
+	}
+
+	mainTip, forkTip := lanetest.Hash(lanetest.Tip), lanetest.Hash(lanetest.ForkBlock)
+	rowlessTip := lanetest.Hash(lanetest.Tip + 1)
+	belowRow, unloaded := lanetest.Hash(lanetest.RowHeight-1), lanetest.Hash(9_999)
+
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		position  uint64
+		tip       *chainhash.Hash
+		want      error
+		recorded  []uint32
+	}{
+		{"lanes, a row of the chain took it", settings.LaneMigrationLanes, lanetest.RowPos, &mainTip, errors.ErrTxInvalid, nil},
+		{"lanes, the floor took it", settings.LaneMigrationLanes, lanetest.FloorPos, &mainTip, errors.ErrTxInvalid, nil},
+		{"lanes, its block is not on this chain", settings.LaneMigrationLanes, lanetest.RowPos, &belowRow, nil, nil},
+		{"lanes, only a fork block took it", settings.LaneMigrationLanes, lanetest.ForkPos, &mainTip, nil, nil},
+		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, lanetest.ForkPos, &forkTip, errors.ErrTxInvalid, nil},
+		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, &mainTip, nil, nil},
+		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrProcessing, nil},
+		{"lanes, not mined while a block of the chain holds no rows", settings.LaneMigrationLanes, lanetest.UnminedPos, &rowlessTip, nil, nil},
+		{"lanes, the index cannot load the chain", settings.LaneMigrationLanes, lanetest.RowPos, &unloaded, errors.ErrProcessing, nil},
+		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrTxInvalid, []uint32{1}},
+		{"lanes, no chain given", settings.LaneMigrationLanes, lanetest.RowPos, nil, errors.ErrProcessing, nil},
+		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, lanetest.RowPos, &mainTip, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, txs, _ := newUnlockFailureServer(t, false, alwaysFail)
+			server.settings.UtxoStore.LaneMigration = tc.migration
+			server.validatorClient = minedValidator{Interface: server.validatorClient, blockIDs: tc.recorded, lanePosition: tc.position}
+
+			var judge *lanereader.ParentJudge
+			if tc.tip != nil {
+				judge = lanereader.Current().ParentJudge(context.Background(), *tc.tip)
+			}
+
+			_, _, err := server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, chainIDs, judge, validator.ProcessOptions())
+			if tc.want == nil {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, tc.want)
+
+			if tc.want == errors.ErrProcessing {
+				require.NotErrorIs(t, err, errors.ErrTxInvalid)
+			}
+		})
+	}
 }
 
 // metaRefusingStore fails every .subtreeMeta write and passes everything else through.

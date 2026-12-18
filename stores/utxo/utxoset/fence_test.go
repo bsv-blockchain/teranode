@@ -2,6 +2,8 @@ package utxoset
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +54,8 @@ func finishes(fn func(), d time.Duration) bool {
 // writer and has its own test below, because on a store with no checkpoints a block-carrying
 // create takes the identity route and writes no containment.
 func TestFenceLockBlocksTheContainmentWritersAndNotSpends(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newUncheckpointedStore(t)
 
 	parent := mkTx(t, 3, 5_000)
@@ -110,6 +114,8 @@ func TestFenceLockBlocksTheContainmentWritersAndNotSpends(t *testing.T) {
 // TestFenceLockBlocksTheBlockPathCreate is the fourth writer of ST-25, on a store with
 // checkpoints so that a create carrying a block below the checkpoint writes containment.
 func TestFenceLockBlocksTheBlockPathCreate(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	release := holdFenceExclusive(t, s, ctx)
@@ -152,10 +158,35 @@ func TestUnspendRepairsAZeroPairFromTheOneRowBelowTheFence(t *testing.T) {
 	require.False(t, identExists(t, s, ctx, parent))
 
 	before := testutil.ToFloat64(unspendRepaired)
-
-	require.NoError(t, s.Unspend(ctx, []*utxo.Spend{{
+	spends := []*utxo.Spend{{
 		TxID: parent.TxIDChainHash(), Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0),
-	}}))
+	}}
+	req, err := newUnspendRequest(spends, false)
+	require.NoError(t, err)
+	tx, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	fence, err := s.takeFenceShared(ctx, tx)
+	require.NoError(t, err)
+	stmt := inline(unspendSQL, lit{5, int64(fence.droppedFloor)}, lit{6, int64(fence.fence)}, lit{8, int64(s.lookupFloor())})
+	var raw []byte
+	require.NoError(t, tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+stmt,
+		req.ukeys, req.ptxids, req.stxids, req.extraFlags, FlagConflicting, FlagLocked).Scan(&raw))
+	var plans []struct {
+		Plan planNode `json:"Plan"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &plans))
+	require.Len(t, plans, 1)
+	probes := 0
+	walkPlan(plans[0].Plan, func(n planNode) {
+		if strings.HasPrefix(n.RelationName, "tx_mined_w") && strings.HasPrefix(n.Alias, "m") {
+			probes += n.ActualLoops
+		}
+	})
+	require.Equal(t, 2, probes, "one repair probe and one lock/flag probe per restored output")
+	require.NoError(t, tx.Rollback(ctx))
+
+	require.NoError(t, s.Unspend(ctx, spends))
 
 	require.Equal(t, [][2]int32{{100, 7}, {100, 7}}, pairsOf(t, s, ctx, parent), "the restored UTXO carries the winner, never the loser")
 	require.Equal(t, before+1, testutil.ToFloat64(unspendRepaired))
@@ -204,6 +235,15 @@ func TestUnspendRefusesARestoreItCannotRepair(t *testing.T) {
 	var undoRows int
 	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM spend_journal WHERE txid = $1`, hashBytes(parent)).Scan(&undoRows))
 	require.Equal(t, 1, undoRows, "the undo copy was not consumed")
+
+	// At lanes the same coin is a settled transaction's, restored at (0,0) and not counted.
+	atLanes(t, s)
+
+	require.NoError(t, s.Unspend(ctx, undo, false))
+	require.Equal(t, noSourceBefore+1, testutil.ToFloat64(unspendRepairNoSource))
+	require.Equal(t, [][2]int32{{0, 0}}, pairsOf(t, s, ctx, parent))
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM spend_journal WHERE txid = $1`, hashBytes(parent)).Scan(&undoRows))
+	require.Zero(t, undoRows, "the undo copy was consumed")
 }
 
 // TestSecondTierAnswersAnUnstampedParentBelowTheLookupFloor is the stamp-backlog case: the
@@ -282,14 +322,19 @@ func TestPreservationSkipsAParentInAnUncompletedWindow(t *testing.T) {
 // the fence: an off-chain record inserts nothing and returns success with the submitted id; an
 // on-chain record whose rows all exist is a quiet replay; an on-chain record with a row absent
 // is the boundary error; an un-mine of an existing row is the boundary error; an un-mine of an
-// absent row is allowed and counted.
+// absent row is allowed and counted. Each outcome counts once per call, however many leaves it spans.
 func TestFencedRecordMinedAndUnMine(t *testing.T) {
 	s, ctx := newUncheckpointedStore(t)
 
-	tx := mkTx(t, 1, 5_000)
-	_, err := s.Create(ctx, tx, 99)
-	require.NoError(t, err)
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	tx, other := twoLeafTxs(t)
+	both := []*chainhash.Hash{tx.TxIDChainHash(), other.TxIDChainHash()}
+
+	for _, created := range []*bt.Tx{tx, other} {
+		_, err := s.Create(ctx, created, 99)
+		require.NoError(t, err)
+	}
+
+	_, err := s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 
 	stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
@@ -302,25 +347,28 @@ func TestFencedRecordMinedAndUnMine(t *testing.T) {
 	// success, the submitted id reported so the caller's coverage check passes.
 	offBefore := testutil.ToFloat64(fenceNoops.WithLabelValues("off_chain_insert"))
 
-	ids, err := s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100})
+	ids, err := s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100})
 	require.NoError(t, err)
 	require.Contains(t, ids[*tx.TxIDChainHash()], uint32(9))
 	require.Equal(t, 1, minedRows(t, s, ctx, tx), "no row was inserted")
-	require.Equal(t, offBefore+1, testutil.ToFloat64(fenceNoops.WithLabelValues("off_chain_insert")))
+	require.Equal(t, 1, minedRows(t, s, ctx, other), "no row was inserted")
+	require.Equal(t, offBefore+1, testutil.ToFloat64(fenceNoops.WithLabelValues("off_chain_insert")),
+		"one call of two leaves counts once")
 
 	// A replay of the winner: quiet success.
-	ids, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	ids, err = s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 	require.Equal(t, []uint32{7}, ids[*tx.TxIDChainHash()])
 
 	// A main-chain block below the fence with an absent row: the boundary error.
 	refusedBefore := testutil.ToFloat64(boundaryRefusals.WithLabelValues("record_mined"))
 
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
+	_, err = s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "[utxoset][boundary]")
 	require.Equal(t, refusedBefore+1, testutil.ToFloat64(boundaryRefusals.WithLabelValues("record_mined")))
 	require.Equal(t, 1, minedRows(t, s, ctx, tx))
+	require.Equal(t, 1, minedRows(t, s, ctx, other), "no leaf wrote below the fence")
 
 	// An un-mine of the winner: the boundary error, nothing deleted.
 	unmineRefused := testutil.ToFloat64(boundaryRefusals.WithLabelValues("un_mine"))

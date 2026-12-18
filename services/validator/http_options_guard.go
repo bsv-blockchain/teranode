@@ -5,8 +5,8 @@ This file holds the guard that keeps validation options off the validator's HTTP
 transport. The HTTP /tx endpoint is unauthenticated (no auth middleware is installed
 in startHTTPServer), so a flag set there is a caller assertion from an arbitrary
 peer, not a trust basis. Consensus-affecting options — SkipScriptValidation,
-OutpointOnlySpend, SkipPolicyChecks, InBlock, the candidate times, an asserted block
-height — are only expressible over the validator's gRPC API. That listener is not
+OutpointOnlySpend, SkipPolicyChecks, InBlock, IgnoreLocked, the candidate times, an
+asserted block height — are only expressible over the validator's gRPC API. That listener is not
 itself authenticated on the shipped profile (security_level_grpc defaults to 0 and
 no auth interceptor is installed), so this guard removes the HTTP route rather than
 removing the capability from unauthenticated callers.
@@ -29,7 +29,7 @@ import (
 // MAINTENANCE CONTRACT: every field of ValidateTransactionRequest that can change
 // validation behaviour must appear below. A new field on the proto message must be
 // added here in the same change, or it becomes a silent hole in this guard — the
-// same hole issue 4840 (finding B-022) exists to close. The only fields deliberately
+// same hole this guard exists to close. The only fields deliberately
 // absent are TransactionData, which is the payload this transport exists to carry,
 // and the protobuf-internal bookkeeping fields.
 func nonDefaultValidationOptions(req *validator_api.ValidateTransactionRequest) string {
@@ -37,7 +37,7 @@ func nonDefaultValidationOptions(req *validator_api.ValidateTransactionRequest) 
 		return ""
 	}
 
-	// An asserted height is the attacker's lever in B-022: it satisfies the
+	// An asserted height is the attacker's lever: it satisfies the
 	// below-checkpoint guard by construction. Zero makes the validator derive the
 	// height from its own chain state.
 	if req.BlockHeight != 0 {
@@ -88,6 +88,26 @@ func nonDefaultValidationOptions(req *validator_api.ValidateTransactionRequest) 
 
 	if req.OutpointOnlySpend != nil && *req.OutpointOnlySpend {
 		return "outpointOnlySpend"
+	}
+
+	if req.IgnoreLocked != nil && *req.IgnoreLocked {
+		return "ignoreLocked"
+	}
+
+	if req.CandidateForkStartHeight != nil && *req.CandidateForkStartHeight != 0 {
+		return "candidateForkStartHeight"
+	}
+
+	if len(req.CandidateForkMtps) > 0 {
+		return "candidateForkMtps"
+	}
+
+	if req.CandidateBaseId != nil {
+		return "candidateBaseId"
+	}
+
+	if req.CandidateParentHash != nil {
+		return "candidateParentHash"
 	}
 
 	return ""

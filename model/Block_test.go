@@ -140,7 +140,7 @@ func TestZeroCoverageFunctions(t *testing.T) {
 			txHash:       *txHash,
 		}
 
-		txMeta, err := getParentTxMetaBlockIDs(context.Background(), createTestUTXOStore(t), parentTxStruct)
+		txMeta, err := getParentTxMetaBlockIDs(context.Background(), createTestUTXOStore(t), parentTxStruct, nil, nil)
 		// This may or may not error depending on implementation
 		_ = err
 		_ = txMeta
@@ -2697,6 +2697,42 @@ func TestBlock_GetSubtrees(t *testing.T) {
 		// With timeout, we get context deadline exceeded instead of file not found
 		assert.True(t, err != nil)
 	})
+
+	// setMined fetches a subtree from a peer on not found, so a fault reading the to-check file
+	// must reach it as the fault it is.
+	t.Run("a fault reading the to-check file is not reported as not found", func(t *testing.T) {
+		tSettings := test.CreateBaseTestSettings(t)
+		blockHeaderBytes, _ := hex.DecodeString(block1Header)
+		blockHeader, err := NewBlockHeaderFromBytes(blockHeaderBytes)
+		require.NoError(t, err)
+
+		coinbase, err := bt.NewTxFromString(CoinbaseHex)
+		require.NoError(t, err)
+
+		subtreeHash, _ := chainhash.NewHashFromStr("9daba5e5c8ecdb80e811ef93558e960a6ffed0c481182bd47ac381547361ff25")
+
+		block, err := NewBlock(blockHeader, coinbase, []*chainhash.Hash{subtreeHash}, 1, 123, 0, 0)
+		require.NoError(t, err)
+
+		fault := errors.NewStorageError("injected fault reading the to-check file")
+
+		_, err = block.GetSubtrees(context.Background(), ulogger.TestLogger{}, &toCheckFaultStore{fault: fault}, tSettings.Block.GetAndValidateSubtreesConcurrency)
+		require.ErrorIs(t, err, fault)
+		require.NotErrorIs(t, err, errors.ErrNotFound)
+	})
+}
+
+// toCheckFaultStore has no validated subtree file and fails reading the to-check one with fault.
+type toCheckFaultStore struct {
+	fault error
+}
+
+func (s *toCheckFaultStore) GetIoReader(_ context.Context, _ []byte, fileType fileformat.FileType, _ ...options.FileOption) (io.ReadCloser, error) {
+	if fileType == fileformat.FileTypeSubtreeToCheck {
+		return nil, s.fault
+	}
+
+	return nil, errors.ErrNotFound
 }
 
 func TestBlock_ValidOrderAndBlessed_ErrorCases(t *testing.T) {
@@ -6307,10 +6343,23 @@ func TestGetParentTxMetaBlockIDs_MissingParentIsTransient(t *testing.T) {
 		txHash:       *txHash,
 	}
 
-	_, err := getParentTxMetaBlockIDs(context.Background(), createTestUTXOStore(t), parentTxStruct)
+	_, err := getParentTxMetaBlockIDs(context.Background(), createTestUTXOStore(t), parentTxStruct, nil, nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrBlockIncomplete),
 		"missing parent tx is a catchup-state condition and must be transient (incomplete)")
 	require.False(t, errors.Is(err, errors.ErrBlockInvalid),
 		"missing parent tx must NOT be classified as a consensus violation")
+
+	// Block validation labels its verdict from these, so they must name both transactions.
+	missing, ok := MissingParentFrom(errors.NewServiceError("wrapped", err))
+	require.True(t, ok, "got %v", err)
+	require.Equal(t, MissingParentError{TxHash: *txHash, ParentTxHash: *parentHash}, *missing)
+	require.ErrorContains(t, err, "parent transaction "+parentHash.String()+" of tx "+txHash.String()+" not found in txMetaStore")
+
+	// A parent whose record lists no block is told apart from one with no record.
+	_, err = getParentTxMetaBlockIDs(context.Background(), &fieldsRecordingStore{data: &meta.Data{}}, parentTxStruct, nil, nil)
+	missing, ok = MissingParentFrom(err)
+	require.True(t, ok, "got %v", err)
+	require.Equal(t, MissingParentError{TxHash: *txHash, ParentTxHash: *parentHash, ParentUnmined: true}, *missing)
+	require.ErrorContains(t, err, "parent transaction "+parentHash.String()+" of tx "+txHash.String()+" has no block IDs")
 }

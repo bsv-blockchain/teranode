@@ -13,6 +13,12 @@ func TestCheckPosition(t *testing.T) {
 	require.NoError(t, CheckPosition(Pack(255, MaxPosition)))
 	require.Error(t, CheckPosition(None))
 	require.Error(t, CheckPosition(Pack(7, 0)), "a lane with position 0 is not a position")
+	require.Error(t, CheckPosition(CheckpointSpender), "the checkpoint marker is not a position")
+
+	require.NoError(t, CheckSpenderPosition(CheckpointSpender))
+	require.NoError(t, CheckSpenderPosition(Pack(255, 1)))
+	require.Error(t, CheckSpenderPosition(None))
+	require.Error(t, CheckSpenderPosition(Pack(7, 0)), "only lane 255 at position 0 is the marker")
 }
 
 func TestTxPositionsCheck(t *testing.T) {

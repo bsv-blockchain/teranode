@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net/url"
-	"os"
-	"os/exec"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -109,18 +107,14 @@ func TestPrepareLaneSchemaChecksTheColumnsAfterTheInstall(t *testing.T) {
 // long help and exits 0, where an unknown command exits 1. Start exits the process, so it runs in
 // a child copy of this test binary.
 func TestPrepareLaneSchemaIsDispatched(t *testing.T) {
-	if os.Getenv("TERANODE_CLI_DISPATCH_CHILD") == "1" {
-		Start([]string{"prepare-lane-schema", "--help"}, "test", "test")
+	if startCLIChild() {
 		return
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestPrepareLaneSchemaIsDispatched$") //nolint:gosec // re-runs this test binary
-	cmd.Env = append(os.Environ(), "TERANODE_CLI_DISPATCH_CHILD=1")
-
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
-	require.Contains(t, string(out), "Usage of prepare-lane-schema")
-	require.Contains(t, string(out), "Installs the lane columns")
+	out, err := runCLIChild("TestPrepareLaneSchemaIsDispatched", "prepare-lane-schema", "--help")
+	require.NoError(t, err, out)
+	require.Contains(t, out, "Usage of prepare-lane-schema")
+	require.Contains(t, out, "Installs the lane columns")
 }
 
 func TestPrepareLaneSchemaOnAStoreWithoutOne(t *testing.T) {

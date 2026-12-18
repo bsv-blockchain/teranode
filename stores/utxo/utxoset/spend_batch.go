@@ -3,6 +3,7 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sort"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -12,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -64,6 +66,11 @@ type spendPlan struct {
 	// (planRecordedSpends) rather than from transactions. Its items carry no input, so the
 	// claim is the record's UTXO hash, checked by recordedClaimMismatch.
 	recorded bool
+	// replayed[i] lists the rows (global indexes) of item i that namePlanSpenders accepted as a
+	// replay of the item's own earlier spend, and replayedAt[k] is the newest height the journal
+	// recorded that spend at. refuseRecreatedReplays reads both.
+	replayed   map[int][]int32
+	replayedAt map[int32]int32
 }
 
 // spendGuardMask is the set of UTXO flags that refuse a spend for one caller's options.
@@ -462,18 +469,20 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 	// The spends whose journal row carries the output's lane position, and those whose does not.
 	var lanesCarried, lanesMissing int
 
+	strict := s.laneStrict()
+
 	for rows.Next() {
 		var (
 			k            int32
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
-			laneCarried  bool
+			lanePosition *int64
 		)
 
 		var err error
 		if s.laneCoinColumn {
-			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &laneCarried)
+			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &lanePosition)
 		} else {
 			err = rows.Scan(&k, &satoshis, &script, &hashOverride)
 		}
@@ -485,7 +494,7 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 		done[k] = struct{}{}
 
-		if laneCarried {
+		if lanePosition != nil {
 			lanesCarried++
 		} else {
 			lanesMissing++
@@ -496,6 +505,12 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		item := p.owner[k]
 		vin := p.ownerVin[k]
 
+		// At shadow the spend answers its parent's lane position, the coin row's copy of it, so a
+		// child spending a parent it never read still gets its copy (utxo.SpendLanePositions).
+		if s.laneShadow && lanePosition != nil {
+			p.perItem[item][vin].ParentLanePosition = lane.FromSigned(*lanePosition)
+		}
+
 		// Before the overwrite, and it has to be: the overwrite is what destroys the claim this
 		// is checking. A recorded spend with no input is checked by its UTXO hash instead
 		// (recordedClaimMismatch), the same way namePlanSpenders checks it on a replay.
@@ -503,6 +518,15 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		if err := p.claimMismatch(in, p.perItem[item][vin], satoshis, script, hashOverride,
 			p.skipClaim[item]); err != nil {
 			p.perItem[item][vin].Err = err
+		}
+
+		// Under strict lane input a parent without a lane position is a fault, so the spend is
+		// refused like any other failed input, and its caller rolls the transaction back. A
+		// conflict resolution's own records (recorded) are not: utxo.ProcessConflicting refused
+		// its winners before unspending anything, and a rollback must put the owners back.
+		if strict && !p.recorded && !validLanePosition(lanePosition) && p.perItem[item][vin].Err == nil {
+			sp := p.perItem[item][vin]
+			sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 		}
 
 		if in != nil {
@@ -681,7 +705,12 @@ func (s *Store) classifyPlanMisses(ctx context.Context, q pgx.Tx, p *spendPlan, 
 // that old cannot be recognised either, which is a stated limit of delete-on-spend rather than
 // a gap to paper over.
 func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, done map[int32]struct{}) error {
-	rows, err := q.Query(ctx, spenderSQL, p.leaves, p.ukeys, p.txids, p.idx)
+	stmt := spenderSQL
+	if s.laneCoinColumn {
+		stmt = spenderLaneSQL
+	}
+
+	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] find spender", err)
 	}
@@ -697,12 +726,21 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 		var (
 			k            int32
 			spender      []byte
+			spentHeight  int32
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
+			lanePosition *int64
 		)
 
-		if err := rows.Scan(&k, &spender, &satoshis, &script, &hashOverride); err != nil {
+		var err error
+		if s.laneCoinColumn {
+			err = rows.Scan(&k, &spender, &spentHeight, &satoshis, &script, &hashOverride, &lanePosition)
+		} else {
+			err = rows.Scan(&k, &spender, &spentHeight, &satoshis, &script, &hashOverride)
+		}
+
+		if err != nil {
 			return errors.NewStorageError("[utxoset][Spend] spender scan", err)
 		}
 
@@ -721,6 +759,12 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 		}
 
 		if _, settled := replayed[k]; settled {
+			// A spend restored and taken again by the same spender has a row for each time; the
+			// newest is the one the age rule reads.
+			if at, ok := p.replayedAt[k]; ok && spentHeight > at && bytes.Equal(spender, p.spenders[k]) {
+				p.replayedAt[k] = spentHeight
+			}
+
 			continue
 		}
 
@@ -738,8 +782,29 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 
 			sp.Err = p.claimMismatch(in, sp, satoshis, script, hashOverride, p.skipClaim[p.owner[k]])
 
+			// A replay answers its parent's lane position from the journal row, as the first
+			// spend answered it from the coin row, and under strict lane input is refused without
+			// one, as the first spend was.
+			if s.laneShadow && lanePosition != nil {
+				sp.ParentLanePosition = lane.FromSigned(*lanePosition)
+			}
+
+			if sp.Err == nil && s.laneStrict() && !p.recorded && !validLanePosition(lanePosition) {
+				sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
+			}
+
 			if in != nil {
 				decorateInput(in, satoshis, script, hashOverride)
+			}
+
+			if sp.Err == nil {
+				if p.replayed == nil {
+					p.replayed = make(map[int][]int32)
+					p.replayedAt = make(map[int32]int32)
+				}
+
+				p.replayed[p.owner[k]] = append(p.replayed[p.owner[k]], k)
+				p.replayedAt[k] = spentHeight
 			}
 
 			continue
@@ -775,6 +840,163 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 	}
 
 	return s.nameUnknownParents(ctx, q, p)
+}
+
+// recreateProbeSQL returns the place in its arrays of each transaction the store holds nothing of:
+// no identity row, no containment row at or above the claim floor ($6, inlined), and no output.
+// Each probe share-locks what it finds, so the pruner cannot retire that identity row and a
+// spender cannot take that output before the create's claim reads them. The caller sorts the rows
+// by leaf and then txid; the identity-row writers lock leaf by leaf too. A cycle through rows of other
+// tables (this call's spends hold output rows) is still possible; postgres breaks it, and the
+// single path runs again (withDeadlockRetry) while a failed batch falls back to single calls.
+const recreateProbeSQL = `
+SELECT t.k
+  FROM unnest($1::int[], $2::smallint[], $3::bytea[], $4::uuid[], $5::uuid[]) AS t(k, leaf, txid, lo, hi)
+ WHERE NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM tx_ident i
+                                   WHERE i.leaf = t.leaf AND i.txid = t.txid
+                                     FOR SHARE OF i) AS a)
+   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM tx_mined m
+                                   WHERE m.txid = t.txid AND m.mined_height >= $6::int
+                                   LIMIT 1 FOR SHARE OF m) AS b)
+   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM utxo u
+                                   WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
+                                   ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
+
+// refuseRecreatedReplays refuses the create of an item that replayed a historical spend of its own
+// while the store holds no identity row or output of it, and no containment row at or above the
+// claim floor (claimFloor). A replayed spend is historical when the newest height the journal
+// recorded it at is at least half the retention below the incoming height (utxo.IsHistoricalSpend),
+// the age rule the Aerospike and Sql stores apply; the recorded height can be a carry height
+// (copyForwardSQL), which reads younger. A refused item's historical replayed inputs get
+// ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing of it; its other inputs keep
+// their answers. An item whose replayed spends are all younger is not probed.
+//
+// ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
+// Only an item with a historical replayed input is probed, so a first spend, which is the usual
+// case, costs nothing here. An item with another failed input is probed too: the refusal stops the
+// caller saving it as conflicting, as on the Aerospike and Sql stores. It runs inside the caller's database transaction, after the spend
+// and before the create's claim, with the item's advisory lock already held.
+func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPlan, ids []*chainhash.Hash) error {
+	if len(p.replayed) == 0 {
+		return nil
+	}
+
+	// A transaction offered twice in one batch: the copy that replayed none of its spends creates it
+	// below, and the other copy's spends read as a replay of them. That copy gets ErrTxExists from
+	// the claim, so it is not probed.
+	takenHere := make(map[chainhash.Hash]bool)
+
+	for i, id := range ids {
+		if id == nil || len(p.replayed[i]) != 0 {
+			continue
+		}
+
+		if failures, _ := countSpendFailures(p.perItem[i]); failures == 0 {
+			takenHere[*id] = true
+		}
+	}
+
+	retention := s.replayRetention()
+	historical := func(k int32) bool {
+		return utxo.IsHistoricalSpend(uint32(p.replayedAt[k]), true, uint32(p.heights[k]), retention) //nolint:gosec // heights are never negative
+	}
+
+	items := make([]int, 0, len(p.replayed))
+
+	for i, rows := range p.replayed {
+		if len(rows) == 0 || i >= len(ids) || ids[i] == nil || takenHere[*ids[i]] {
+			continue
+		}
+
+		if !slices.ContainsFunc(rows, historical) {
+			continue
+		}
+
+		items = append(items, i)
+	}
+
+	if len(items) == 0 {
+		return nil
+	}
+
+	probeOrder(items, ids)
+
+	ks := make([]int32, 0, len(items))
+	leaves := make([]int16, 0, len(items))
+	txids := make([][]byte, 0, len(items))
+	los := make([][16]byte, 0, len(items))
+	his := make([][16]byte, 0, len(items))
+
+	for _, i := range items {
+		id := ids[i]
+		ks = append(ks, int32(i)) //nolint:gosec // bounded by batch size
+		leaves = append(leaves, LeafFor(id[:]))
+		txids = append(txids, id[:])
+		los = append(los, Pack(id[:], 0))
+		his = append(his, Pack(id[:], ^uint32(0)))
+	}
+
+	rows, err := q.Query(ctx, inline(recreateProbeSQL, lit{6, int64(s.claimFloor())}), ks, leaves, txids, los, his)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Spend] probe replayed transactions", err)
+	}
+
+	defer rows.Close()
+
+	var gone []int
+
+	for rows.Next() {
+		var k int32
+		if err := rows.Scan(&k); err != nil {
+			return errors.NewStorageError("[utxoset][Spend] probe replayed transactions scan", err)
+		}
+
+		gone = append(gone, int(k))
+	}
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][Spend] probe replayed transactions rows", err)
+	}
+
+	for _, i := range gone {
+		for _, k := range p.replayed[i] {
+			if !historical(k) {
+				continue
+			}
+
+			sp := p.perItem[i][p.ownerVin[k]]
+			s.logger.Warnf("[utxoset][Spend] refusing %s:%d as a replay of pruned transaction %s: spend recorded at %d, incoming at %d, spender has no record",
+				sp.TxID, sp.Vout, ids[i], p.replayedAt[k], p.heights[k])
+
+			sp.Err = errors.NewUtxoSpendingTxPrunedError("[utxoset] utxo %s:%d was spent by %s, whose record the store no longer holds",
+				sp.TxID, sp.Vout, ids[i])
+		}
+	}
+
+	return nil
+}
+
+// probeOrder sorts items, places in ids, by leaf and then txid: leaf first, as the identity-row
+// writers lock (leafGroups, deleteLeafGroups), so a replay probe and a writer on two transactions in
+// different leaves cannot wait on each other in a cycle.
+func probeOrder(items []int, ids []*chainhash.Hash) {
+	sort.Slice(items, func(a, b int) bool {
+		ia, ib := ids[items[a]][:], ids[items[b]][:]
+		if la, lb := LeafFor(ia), LeafFor(ib); la != lb {
+			return la < lb
+		}
+
+		return bytes.Compare(ia, ib) < 0
+	})
+}
+
+// replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
+// retires a spender and the journal's floor at lanes (journalKeep) all read: the store's own, the
+// UTXO store retention with utxostore_blockHeightRetentionAdjustment applied (deriveHorizons), so one
+// value drives the horizons, the refusal, the wait and the floor. New refuses a retention below
+// MinRetentionBlocks, so on an opened store the rule is never off.
+func (s *Store) replayRetention() uint32 {
+	return s.bodyRetention
 }
 
 // parentKnownSQL asks, for a set of outpoints, whether the store holds the parent transaction

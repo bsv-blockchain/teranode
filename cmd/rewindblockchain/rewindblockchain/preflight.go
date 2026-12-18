@@ -130,6 +130,12 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 		persisterHeightKnown: persisterHeightKnown,
 	}
 
+	// 6b. A transaction whose parents' spends cannot be undone stops the run here, before phase 0
+	// writes anything, and in a dry run too.
+	if err = e.refuseUnrecordedInputs(ctx, res); err != nil {
+		return nil, err
+	}
+
 	// 7. Interactive confirmation.
 	if !e.opts.AssumeYes && !e.opts.DryRun {
 		if err = e.confirmPrompt(res); err != nil {

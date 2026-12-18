@@ -70,6 +70,44 @@ func ValidateSubtreeMatchesKey(subtree *subtreepkg.Subtree, key *chainhash.Hash)
 // right key; only this one catches a rewritten header over an unrelated node
 // list (bitcoin-sv/teranode#4838).
 func ValidateSubtreeNodesMatchKey(subtree *subtreepkg.Subtree, key *chainhash.Hash) error {
+	return validateSubtreeNodesMatchKey(subtree, key, subtreepkg.BuildMerkleTreeStoreFromBytes)
+}
+
+// ValidateSubtreeNodesMatchKeySerial checks the same root without allowing the
+// go-subtree builder to fan out hashing goroutines for a large node list.
+func ValidateSubtreeNodesMatchKeySerial(subtree *subtreepkg.Subtree, key *chainhash.Hash) error {
+	return validateSubtreeNodesMatchKey(subtree, key, buildMerkleTreeStoreSerial)
+}
+
+// buildMerkleTreeStoreSerial hashes fixed-size groups, then hashes their roots.
+// Padding the last group to the same height preserves the subtree's odd-leaf rule.
+func buildMerkleTreeStoreSerial(nodes []subtreepkg.Node) (*[]chainhash.Hash, error) {
+	// go-subtree does not start workers for groups of this size.
+	const groupSize = 1024
+	if len(nodes) <= groupSize {
+		return subtreepkg.BuildMerkleTreeStoreFromBytes(nodes)
+	}
+
+	roots := make([]subtreepkg.Node, (len(nodes)+groupSize-1)/groupSize)
+	for i := range roots {
+		group := nodes[i*groupSize : min((i+1)*groupSize, len(nodes))]
+		if len(group) < groupSize {
+			padded := make([]subtreepkg.Node, groupSize)
+			copy(padded, group)
+			group = padded
+		}
+
+		store, err := subtreepkg.BuildMerkleTreeStoreFromBytes(group)
+		if err != nil {
+			return nil, err
+		}
+		roots[i].Hash = (*store)[len(*store)-1]
+	}
+
+	return buildMerkleTreeStoreSerial(roots)
+}
+
+func validateSubtreeNodesMatchKey(subtree *subtreepkg.Subtree, key *chainhash.Hash, build func([]subtreepkg.Node) (*[]chainhash.Hash, error)) error {
 	if subtree == nil {
 		return errors.NewProcessingError("subtree is nil")
 	}
@@ -84,7 +122,7 @@ func ValidateSubtreeNodesMatchKey(subtree *subtreepkg.Subtree, key *chainhash.Ha
 		return errors.NewProcessingError("subtree has no nodes, so it cannot be matched against key %s", key.String())
 	}
 
-	store, err := subtreepkg.BuildMerkleTreeStoreFromBytes(subtree.Nodes)
+	store, err := build(subtree.Nodes)
 	if err != nil {
 		return errors.NewProcessingError("failed to recompute merkle root of subtree for key %s", key.String(), err)
 	}

@@ -51,9 +51,15 @@ const (
 
 	// registryFlushTimeout bounds a single flush cycle so a wedged registry
 	// cannot hang the flush goroutine forever. Updates still pending after a
-	// timeout are dropped; the next cycle starts from the freshly coalesced
-	// state.
+	// timeout are requeued (subject to the pending cap and tombstones) so a
+	// transient stall does not silently lose coalesced heights, freshness and
+	// storage intents; under sustained saturation the cap drops the excess.
 	registryFlushTimeout = 30 * time.Second
+
+	// registryCompensateTimeout bounds the compensating RemovePeer issued for
+	// a peer whose removal raced its in-flight RegisterPeer, when the flush
+	// budget itself is already spent.
+	registryCompensateTimeout = 5 * time.Second
 )
 
 // pendingPeerUpdate accumulates every registry-affecting observation for one
@@ -174,6 +180,13 @@ type peerRegistryBatcher struct {
 	// fresh post-removal data flushes next cycle. Nil when no flush is
 	// running; reset at the end of each cycle.
 	removedDuringFlush map[string]struct{}
+	// reenqueuedDuringFlush records peers that received a fresh observation
+	// while a flush cycle is running. A peer that was forgotten and then
+	// re-enqueued inside one cycle has a legitimate pending registration for
+	// the next cycle, so the compensating RemovePeer for its raced
+	// RegisterPeer must be skipped. Nil when no flush is running; reset at
+	// the end of each cycle. Bounded at registryBatcherMaxPending.
+	reenqueuedDuringFlush map[string]struct{}
 	// assertForgottenDuringFlush records forgetAssertState calls that arrive
 	// while a flush cycle is processing its snapshot, so the cycle's re-record
 	// step does not resurrect the pre-forget assert state it read earlier.
@@ -253,7 +266,7 @@ func (b *peerRegistryBatcher) stop(ctx context.Context) {
 				return
 			}
 		}
-		b.flushOnce(ctx)
+		b.flush(ctx, true)
 	})
 }
 
@@ -275,6 +288,9 @@ func (b *peerRegistryBatcher) enqueue(peerID string, from *pendingPeerUpdate) bo
 	u.merge(from)
 	// A fresh observation supersedes a pending removal tombstone.
 	delete(b.removed, peerID)
+	if b.reenqueuedDuringFlush != nil && len(b.reenqueuedDuringFlush) < registryBatcherMaxPending {
+		b.reenqueuedDuringFlush[peerID] = struct{}{}
+	}
 	b.mu.Unlock()
 
 	if b.flushInterval <= 0 {
@@ -349,6 +365,10 @@ func (b *peerRegistryBatcher) forget(peerID string) {
 	b.mu.Lock()
 	delete(b.lastAsserted, peerID)
 	delete(b.pending, peerID)
+	// A forget supersedes an earlier re-enqueue in the same flush cycle: the
+	// pending registration that justified skipping the compensating
+	// RemovePeer is gone with it. Delete on a nil map is a no-op.
+	delete(b.reenqueuedDuringFlush, peerID)
 	if _, exists := b.removed[peerID]; !exists && len(b.removed) >= registryBatcherMaxPending {
 		// Sweep expired tombstones to make room; if the map is still full the
 		// tombstone is skipped — bounded memory wins, and the lastAsserted
@@ -377,8 +397,15 @@ func (b *peerRegistryBatcher) forget(peerID string) {
 // (they must survive parent cancellation during shutdown), the final flush in
 // stop passes the service stop budget.
 func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
+	b.flush(ctx, false)
+}
+
+// flush runs one flush cycle. final marks the shutdown flush in stop: nothing
+// flushes after it, so updates it could not deliver are reported as dropped.
+func (b *peerRegistryBatcher) flush(ctx context.Context, final bool) {
 	b.flushMu.Lock()
 	defer b.flushMu.Unlock()
+	callerCancelable := ctx.Done() != nil
 
 	b.mu.Lock()
 	pending := b.pending
@@ -390,6 +417,7 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 		// persistent tombstone, but must not let this loop push the peer's
 		// stale pre-removal snapshot.
 		b.removedDuringFlush = make(map[string]struct{})
+		b.reenqueuedDuringFlush = make(map[string]struct{})
 		b.assertForgottenDuringFlush = make(map[string]struct{})
 	}
 	b.mu.Unlock()
@@ -397,6 +425,7 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 	defer func() {
 		b.mu.Lock()
 		b.removedDuringFlush = nil
+		b.reenqueuedDuringFlush = nil
 		b.assertForgottenDuringFlush = nil
 		b.mu.Unlock()
 	}()
@@ -415,20 +444,32 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 
 	now := time.Now()
 	rpcErrs := 0
-	unflushed := len(pending)
+	timedOut := false
+	unflushed := 0
+	requeued := 0
 
 	for peerID, u := range pending {
-		if ctx.Err() != nil {
-			b.logger.Warnf("[peerRegistryBatcher] flush cut short (%v) with updates for %d of %d peers unflushed", ctx.Err(), unflushed, len(pending))
-			return
+		// Once the budget is spent, put every remaining update back rather
+		// than dropping it: the entries were already swapped out of b.pending,
+		// so returning here would lose them. requeue honours tombstones and
+		// the pending cap. The merge with any newer observation follows
+		// merge()'s rules, so a requeued snapshot's higher advertised tip can
+		// win over a newer, lower one (a reorg) until the peer's next message.
+		if !timedOut && ctx.Err() != nil {
+			timedOut = true
+		}
+		if timedOut {
+			unflushed++
+			if !final && b.requeue(peerID, u) {
+				requeued++
+			}
+			continue
 		}
 
 		b.mu.Lock()
 		isRemoved := b.isRemovedLocked(peerID)
 		st := b.lastAsserted[peerID]
 		b.mu.Unlock()
-
-		unflushed--
 
 		// The peer was removed after these updates were coalesced; pushing
 		// them now would resurrect it in the registry.
@@ -453,6 +494,17 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 			if err := b.registry.RegisterPeer(ctx, info); err != nil {
 				rpcErrs++
 				b.requeue(peerID, u)
+				// An error does not prove the write was skipped: the registry's
+				// gRPC handler ignores the request ctx, so a deadline or
+				// transport error can follow an applied RegisterPeer. A
+				// removal that raced it needs the same compensation.
+				b.mu.Lock()
+				removedMidFlight := b.isRemovedLocked(peerID)
+				_, reenqueued := b.reenqueuedDuringFlush[peerID]
+				b.mu.Unlock()
+				if removedMidFlight && !reenqueued && !b.compensateRacedRemoval(ctx, peerID, callerCancelable) {
+					rpcErrs++
+				}
 				continue // registry ignores updates for unknown peers, retry next flush
 			}
 			st.registeredAt = now
@@ -498,29 +550,49 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 			b.requeue(peerID, failed)
 		}
 
-		if sendRegister || sendConnected {
-			b.mu.Lock()
-			// Re-check the tombstones: a forget() may have raced the RPCs
-			// above, and recording the assertion would suppress the peer's
-			// re-registration for registryReassertTTL after its next message.
-			if !b.isRemovedLocked(peerID) {
-				// A forgetAssertState() may also have raced the RPCs. Zero the
-				// whole snapshot, including the halves this cycle sent: the
-				// reconciler's clear may have landed AFTER this cycle's
-				// UpdateConnectionState(true), in which case the registry holds
-				// false and keeping connectedAt would suppress the re-assert on
-				// the peer's next message for registryReassertTTL. The batcher
-				// cannot tell from inside the cycle which write landed last, so
-				// forgetting everything is the only safe reading; the cost is
-				// one redundant RegisterPeer + UpdateConnectionState on the
-				// peer's next message, bounded by real reconciler clears.
-				if _, forgotten := b.assertForgottenDuringFlush[peerID]; forgotten {
-					st = registryAssertState{}
-				}
-				b.recordAssertStateLocked(peerID, st)
+		// Re-check the tombstones under one lock hold: a forget() may have
+		// raced the RPCs above. Recording the assertion would suppress the
+		// peer's re-registration for registryReassertTTL after its next
+		// message, and a RegisterPeer issued before the tombstone may have
+		// been applied by the registry after removePeer's own RemovePeer,
+		// resurrecting the peer as a live entry that no later message will
+		// reconcile (a banned peer's gossip is dropped). Only RegisterPeer can
+		// resurrect: the follow-up RPCs no-op on an unknown peer.
+		b.mu.Lock()
+		removedMidFlight := b.isRemovedLocked(peerID)
+		_, reenqueued := b.reenqueuedDuringFlush[peerID]
+		if !removedMidFlight && (sendRegister || sendConnected) {
+			// A forgetAssertState() may also have raced the RPCs. Zero the
+			// whole snapshot, including the halves this cycle sent: the
+			// reconciler's clear may have landed AFTER this cycle's
+			// UpdateConnectionState(true), in which case the registry holds
+			// false and keeping connectedAt would suppress the re-assert on
+			// the peer's next message for registryReassertTTL. The batcher
+			// cannot tell from inside the cycle which write landed last, so
+			// forgetting everything is the only safe reading; the cost is
+			// one redundant RegisterPeer + UpdateConnectionState on the
+			// peer's next message, bounded by real reconciler clears.
+			if _, forgotten := b.assertForgottenDuringFlush[peerID]; forgotten {
+				st = registryAssertState{}
 			}
-			b.mu.Unlock()
+			b.recordAssertStateLocked(peerID, st)
 		}
+		b.mu.Unlock()
+
+		// Skip the compensation when a fresh observation for the peer arrived
+		// during the cycle: it re-registers next cycle anyway, and removing
+		// it now would also wipe any registry write another path (catchup
+		// penalties, sync coordinator peer info) made in the meantime.
+		if removedMidFlight && sendRegister && !reenqueued && !b.compensateRacedRemoval(ctx, peerID, callerCancelable) {
+			rpcErrs++
+		}
+	}
+
+	switch {
+	case timedOut && final:
+		b.logger.Warnf("[peerRegistryBatcher] final flush cut short (%v): %d of %d peers unflushed, dropped at shutdown", ctx.Err(), unflushed, len(pending))
+	case timedOut:
+		b.logger.Warnf("[peerRegistryBatcher] flush cut short (%v): %d of %d peers unflushed, %d requeued", ctx.Err(), unflushed, len(pending), requeued)
 	}
 
 	if rpcErrs > 0 {
@@ -528,6 +600,49 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 	}
 
 	b.pruneAssertState()
+}
+
+// compensateRacedRemoval issues the compensating RemovePeer for a peer whose
+// forget() raced this cycle's RegisterPeer, logging the outcome and, when the
+// stop budget ran out, handing the removal to one bounded async retry.
+// Returns false when the RemovePeer failed.
+func (b *peerRegistryBatcher) compensateRacedRemoval(ctx context.Context, peerID string, callerCancelable bool) bool {
+	if err := b.compensateRemove(ctx, peerID, callerCancelable); err != nil {
+		b.logger.Warnf("[peerRegistryBatcher] compensating RemovePeer %s after mid-flush removal failed: %v", peerID, err)
+		if callerCancelable && ctx.Err() != nil {
+			go b.retryCompensatingRemove(ctx, peerID)
+		}
+		return false
+	}
+	b.logger.Infof("[peerRegistryBatcher] removed peer %s again: its removal raced this cycle's RegisterPeer", peerID)
+	return true
+}
+
+// compensateRemove re-issues RemovePeer for a peer whose forget() raced this
+// cycle's RegisterPeer. Ordering is what makes it correct when RegisterPeer
+// succeeded: the registry has applied it, so this RemovePeer is ordered after
+// it regardless of how removePeer's own RemovePeer interleaved. After a failed
+// RegisterPeer it is best effort: a write the server applies only after the
+// client gave up can still land after this removal. A final stop flush honors
+// its caller's budget. A periodic flush can use a detached budget to avoid
+// leaving the peer registered.
+func (b *peerRegistryBatcher) compensateRemove(ctx context.Context, peerID string, callerCancelable bool) error {
+	if dl, ok := ctx.Deadline(); !callerCancelable && (!ok || time.Until(dl) < registryCompensateTimeout) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), registryCompensateTimeout)
+		defer cancel()
+	}
+	return b.registry.RemovePeer(ctx, peerID)
+}
+
+// retryCompensatingRemove gives a stop-budget-expired removal one bounded,
+// best-effort chance to finish without holding up Server.Stop.
+func (b *peerRegistryBatcher) retryCompensatingRemove(ctx context.Context, peerID string) {
+	retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registryCompensateTimeout)
+	defer cancel()
+	if err := b.registry.RemovePeer(retryCtx, peerID); err != nil {
+		b.logger.Warnf("[peerRegistryBatcher] compensating RemovePeer retry for %s failed: %v", peerID, err)
+	}
 }
 
 // isRemovedLocked reports whether the peer has a removal tombstone, either
@@ -545,33 +660,36 @@ func (b *peerRegistryBatcher) isRemovedLocked(peerID string) bool {
 }
 
 // requeue puts the failed portion of a peer's coalesced update back into the
-// pending map — the whole update after a failed RegisterPeer, or just the
-// failed intents when individual follow-up RPCs error — so accumulated bytes,
-// last-message freshness, and storage intents are retried on the next flush
-// instead of being silently dropped. Called from flushOnce only; must not
-// trigger a synchronous flush.
-func (b *peerRegistryBatcher) requeue(peerID string, u *pendingPeerUpdate) {
+// pending map — the whole update after a failed RegisterPeer, just the
+// failed intents when individual follow-up RPCs error, or the untouched
+// update when the flush budget expired — so accumulated bytes, last-message
+// freshness, and storage intents are retried on the next flush instead of
+// being silently dropped. Returns false when nothing was kept (the peer is
+// tombstoned, or the pending map is full and the update was counted as
+// dropped). Called from flushOnce only; must not trigger a synchronous flush.
+func (b *peerRegistryBatcher) requeue(peerID string, u *pendingPeerUpdate) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.isRemovedLocked(peerID) {
-		return
+		return false
 	}
 	existing, ok := b.pending[peerID]
 	if !ok {
 		if len(b.pending) >= registryBatcherMaxPending {
 			b.dropped++
-			return
+			return false
 		}
 		existing = &pendingPeerUpdate{}
 		b.pending[peerID] = existing
 	}
-	// Merge the failed batch under the newer observations: existing wins on
-	// conflicts, which merge() achieves by folding existing into the old
-	// update last.
+	// Fold existing into the failed batch last, so its fields win where
+	// merge() takes the latest value. Heights are not one of them: merge()
+	// keeps the highest advertised tip from either side.
 	merged := &pendingPeerUpdate{}
 	merged.merge(u)
 	merged.merge(existing)
 	*existing = *merged
+	return true
 }
 
 // recordAssertStateLocked stores a peer's assert state, enforcing the count
