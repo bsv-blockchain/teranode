@@ -253,6 +253,33 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		})
 	}
 
+	// A conflicting create whose parent update fails as a whole fails, so the caller retries it.
+	t.Run("a conflicting create fails when its parent update fails as a whole", func(t *testing.T) {
+		*fx = *newTxFixtures(t)
+
+		_, err := store.Create(ctx, tests.ParentTx, 999)
+		require.NoError(t, err)
+
+		var writes int
+
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if _, read := records[0].(*aerospike.BatchRead); !read {
+				writes++
+				if writes == 1 {
+					return aerospike.ErrTimeout
+				}
+			}
+
+			return client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		_, err = store.Create(ctx, fx.tx, 1000, utxo.WithConflicting(true))
+		store.SetBatchOperateFn(nil)
+
+		require.ErrorContains(t, err, "failed to update parent conflicting children")
+	})
+
 	// A batch that fails as a whole, or a cancelled context, stops the call before the rest of the
 	// transactions: their parent updates would most likely fail the same way, one timeout each.
 	for _, stop := range []string{"a parent batch that fails as a whole", "a context cancelled during the parent updates"} {
