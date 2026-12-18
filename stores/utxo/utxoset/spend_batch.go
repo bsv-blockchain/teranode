@@ -872,8 +872,10 @@ SELECT t.k
 // at is at least half the retention below the incoming height (utxo.IsHistoricalSpend), the age rule
 // the Aerospike and Sql stores apply. A younger replay is an earlier attempt that spent and never
 // created, and the create goes ahead. The recorded height can be a carry height (copyForwardSQL),
-// which only reads younger; the pruner retires a spender only once every row naming it is
-// historical (retireBatch), so a replay after a retirement is refused.
+// which only reads younger. The pruner retires a spender only once every row naming it is a full
+// retention below the pruner's height (retireBatch), so a replay after a retirement whose height is
+// no more than half the retention below the pruner's is historical, and is refused while its undo
+// copy is kept. A replay from further below can read younger and go on to the create.
 //
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
 // Only an item with a historical replayed input is probed, so a first spend, which is the usual
