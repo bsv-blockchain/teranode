@@ -1414,11 +1414,11 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint64(2), late)
 
-			// At a lane depth of 50, block 62, 41 below the top, is not late either; block 52, 51 below,
-			// is, with no floor above it: a floor computed at that depth may have folded it.
+			// At a lane depth of 50, block 62, 41 below the top, is not late either; block 53, exactly 50
+			// below, is, with no floor above it: a floor computed at that depth may have folded it.
 			s.laneDepth = 50
 			require.NoError(t, s.InsertLaneMapRows(ctx, id(62), holedRows(t, 7, 500)))
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(52), holedRows(t, 7, 600)))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(53), holedRows(t, 7, 600)))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)

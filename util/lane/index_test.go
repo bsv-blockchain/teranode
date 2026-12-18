@@ -245,17 +245,23 @@ func TestIndexKeepsItsAnchorAtAnyFoldDepth(t *testing.T) {
 
 	c := newTestChain(t, depth)
 
+	// Block IDs differ from heights, so a keep or anchor check that used the ID would fail.
+	const off = 1_000_000
+
 	for h := uint32(1); h <= depth+50; h++ {
 		if h == 1 {
-			c.add(h, h-1, h, rowsOf(t, 3, 1))
+			c.add(off+h, 0, h, rowsOf(t, 3, 1))
 		} else {
-			c.add(h, h-1, h)
+			c.add(off+h, off+h-1, h)
 		}
 
-		c.tip(h)
+		c.tip(off + h)
 	}
 
 	require.Equal(t, uint32(50), c.idx.Snapshot().AnchorHeight())
+	height, ok := c.main().Height(off + 50)
+	require.True(t, ok)
+	require.Equal(t, uint32(50), height)
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, c.main().Lookup(Pack(3, 1)))
 }
 

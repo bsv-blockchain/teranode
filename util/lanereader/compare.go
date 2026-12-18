@@ -300,13 +300,14 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 
 		h, ok := v.Height(id)
 		if !ok {
-			// A loaded block missing from the view may still be an ancestor on a fork whose older
-			// ancestry the index no longer holds, or, on a chain given as a window of block IDs,
-			// when the block is folded and so may be older than the window. An unfolded block
-			// missing from the window is treated as off the chain. The window (the UTXO store
-			// retention times two, 576 blocks at the default) is deeper than the fold depth whenever
-			// the retention is at least half the coinbase maturity, so such a block is a fork; a node
-			// configured with a window shallower than the fold depth can count an older main-chain block this way, as different_block or lanes_only.
+			// A loaded block missing from the view may still be an ancestor on a fork whose older ancestry
+			// the index no longer holds, or, on a chain given as a window of block IDs, when the block is
+			// folded and so may be older than the window. An unfolded block missing from the window is
+			// treated as off the chain. The window (the UTXO store retention times two, 576 blocks at the
+			// default) is at least the fold depth whenever the retention is at least half the coinbase
+			// maturity, and an unfolded block is less than the fold depth deep, so such a block is a fork;
+			// a node configured with a window shallower than the fold depth can count an older main-chain
+			// block this way, as different_block or lanes_only.
 			if v.IDSet() && s.Folded(id) {
 				unknown, foldedOutside = true, true
 			}

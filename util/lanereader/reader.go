@@ -1364,7 +1364,8 @@ type sideIndex struct {
 }
 
 // dropOldSide drops the side index once the main tip is the fold depth past the tip it was built
-// at: a fork that old is past the deepest reorg the node accepts. The caller holds the load token.
+// at, to bound its memory; a later validation of that fork builds it again. The caller holds the
+// load token.
 func (r *Reader) dropOldSide() {
 	if r.side == nil {
 		return
