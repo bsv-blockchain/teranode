@@ -863,6 +863,17 @@ type Store interface {
 	// the inputs of the transaction.
 	DeleteComplete(ctx context.Context, hash *chainhash.Hash) error
 
+	// DeleteCompleteAndUnspend takes back what one submission of a transaction wrote. With created
+	// true it removes the record as DeleteComplete does, then reverses spends, the spends that
+	// submission made. With created false (the submission spent and created nothing) it removes
+	// nothing and reverses the spends only while the store holds no record of the transaction,
+	// because such a record belongs to another submission. A store that can delete and reverse in
+	// one database transaction does so, under the lock every create of the transaction takes, and
+	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
+	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
+	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
+
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
 	// marking it as rolling back, so no concurrent roll-forward can finalize it. attempt is the
 	// token of the attempt the caller created or read, and the claim touches only a record that
