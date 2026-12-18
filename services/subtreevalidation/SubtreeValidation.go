@@ -516,8 +516,12 @@ func (u *Server) stopsMinedWrites() bool {
 // lane position, and which (0 for a settled block below the lane floor, which names none). The judge
 // loads that chain once, as block validation's parent check does, and every transaction of the
 // validation is placed on that view. It reads the position into md when md lacks it. A position the lane index cannot judge is a
-// processing error, so the check is retried, never passed as not mined.
-func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta.Data, laneChain *lanereader.ParentJudge) (uint32, bool, error) {
+// processing error, so the check is retried, never passed as not mined. With refuseRowless, so is
+// "not mined" while a block of the chain holds no rows yet, which that block may hide: the
+// counter-conflict check asks it of records that existed before the block. The already-mined check
+// does not, since it also asks it of every record the block's validation has just created, which no
+// block holds, and refusing those would hold every block until its parent's rows land.
+func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta.Data, laneChain *lanereader.ParentJudge, refuseRowless bool) (uint32, bool, error) {
 	if laneChain == nil {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] no chain was given to judge the transaction's lane position on", hash.String())
 	}
@@ -527,9 +531,10 @@ func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta
 	}
 
 	p := laneChain.Place(md.LanePosition)
-	if p.Rowless {
+	if refuseRowless && p.Rowless {
 		p.Unjudged = lanereader.KindNoRows
 	}
+
 	if p.Unjudged != "" {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] the lane index cannot say whether the transaction is mined on the chain (%s)", hash.String(), p.Unjudged)
 	}
@@ -757,7 +762,7 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 	// was mined in since the switch: its own lane position on the chain of blockIds answers instead.
 	// It comes after the record's list, so a lane error never hides a block the record proves.
 	if u.stopsMinedWrites() && len(blockIds) > 0 {
-		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain)
+		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain, false)
 		if err != nil {
 			return nil, unlockFailed, err
 		}

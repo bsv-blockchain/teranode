@@ -3032,10 +3032,9 @@ func (v *Validator) stopsMinedWrites() bool {
 // a guess. That refusal tests the anchor height, while BIP68 depends on the candidate's height: a floor
 // answer needs a chain that holds the anchor, so the candidate is above it, and a candidate below
 // Genesis always has its anchor below Genesis. The test only refuses more than it must, when the anchor
-// is below Genesis and the candidate is not. Not mined keeps the record's height; with none, it is
-// the unconfirmed sentinel. Not mined while a block of the candidate's chain still holds no rows is an
-// error, as block validation's parent check (JudgeParent) refuses it: that block may hold the parent.
-// A position the index cannot judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
+// is below Genesis and the candidate is not. Not mined keeps the record's height; with none, a block still without rows included, it is
+// the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
+// judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
 // coinbase lane, created before lanes with its block in its record, keeps the record's answer.
 //
 // It is the one rule for both block paths: the validator's parent read (resolveParentOutputs) and
@@ -3061,8 +3060,6 @@ func LaneParentHeight(tSettings *settings.Settings, txID string, parent chainhas
 	switch {
 	case p.Unjudged != "":
 		return recorded, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined (%s)", txID, parent, p.Unjudged)
-	case !p.Mined && p.Rowless:
-		return recorded, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined: a block of the chain holds no lane rows yet", txID, parent)
 	case !p.Mined:
 		return recorded, nil
 	case !p.Settled:

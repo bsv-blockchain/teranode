@@ -1921,7 +1921,7 @@ func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
 		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, lanetest.ForkPos, &forkTip, errors.ErrTxInvalid, nil},
 		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, &mainTip, nil, nil},
 		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrProcessing, nil},
-		{"lanes, a rowless block may take it", settings.LaneMigrationLanes, lanetest.UnminedPos, &rowlessTip, errors.ErrProcessing, nil},
+		{"lanes, not mined while a block of the chain holds no rows", settings.LaneMigrationLanes, lanetest.UnminedPos, &rowlessTip, nil, nil},
 		{"lanes, the index cannot load the chain", settings.LaneMigrationLanes, lanetest.RowPos, &unloaded, errors.ErrProcessing, nil},
 		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrTxInvalid, []uint32{1}},
 		{"lanes, no chain given", settings.LaneMigrationLanes, lanetest.RowPos, nil, errors.ErrProcessing, nil},

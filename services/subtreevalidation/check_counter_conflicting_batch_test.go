@@ -853,7 +853,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_notFoundDropped(t *testing.
 // index cannot judge is that member's error, never "not mined".
 func Test_firstMinedOnChain_byLanes(t *testing.T) {
 	ctx := context.Background()
-	lanetest.Install(t, lanetest.Options{})
+	lanetest.Install(t, lanetest.Options{RowlessTip: true})
 
 	store := newSQLUtxoStore(t, ctx, test.CreateBaseTestSettings(t))
 
@@ -880,6 +880,7 @@ func Test_firstMinedOnChain_byLanes(t *testing.T) {
 
 	recorded := *recordedTx.TxIDChainHash()
 	mainTip, forkTip := lanetest.Hash(lanetest.Tip), lanetest.Hash(lanetest.ForkBlock)
+	rowlessTip := lanetest.Hash(lanetest.Tip + 1)
 
 	for _, tc := range []struct {
 		name      string
@@ -894,6 +895,7 @@ func Test_firstMinedOnChain_byLanes(t *testing.T) {
 		{"lanes, the floor took it", settings.LaneMigrationLanes, []chainhash.Hash{floor}, chainIDs, &mainTip, &floor, false},
 		{"lanes, not mined", settings.LaneMigrationLanes, []chainhash.Hash{unmined}, chainIDs, &mainTip, nil, false},
 		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{unloaded}, chainIDs, &mainTip, nil, true},
+		{"lanes, not mined while a block of the chain holds no rows is retried", settings.LaneMigrationLanes, []chainhash.Hash{unmined}, chainIDs, &rowlessTip, nil, true},
 		{"lanes, a mined member wins over an unjudged one", settings.LaneMigrationLanes, []chainhash.Hash{row, unloaded}, chainIDs, &mainTip, &row, true},
 		{"lanes, no candidate chain is not mined", settings.LaneMigrationLanes, []chainhash.Hash{row}, map[uint32]bool{}, nil, nil, false},
 		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{recorded}, chainIDs, &mainTip, &recorded, false},
