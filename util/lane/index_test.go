@@ -255,10 +255,15 @@ func TestIndexKeepsItsAnchorAtAnyFoldDepth(t *testing.T) {
 			c.add(off+h, off+h-1, h)
 		}
 
+		if h == 50 {
+			c.add(2*off+h, off+h-1, h) // a fork block beside block 50, forgotten once the anchor reaches it
+		}
+
 		c.tip(off + h)
 	}
 
 	require.Equal(t, uint32(50), c.idx.Snapshot().AnchorHeight())
+	require.True(t, c.idx.Snapshot().ForkAt(50), "a forgotten fork height at the anchor is kept past KeepFoldedBlocks")
 	height, ok := c.main().Height(off + 50)
 	require.True(t, ok)
 	require.Equal(t, uint32(50), height)

@@ -1454,6 +1454,8 @@ func floorTestChain(t *testing.T, s *SQL) ([]*model.Block, func(height int) uint
 
 	ctx := t.Context()
 	chain := mtpTestChain(t, ctx, s, 103)
+	// A side block at height 1, stored first, makes every main-chain block's ID differ from its height.
+	requireStored(t, ctx, s, makeMTPTestBlock(t, 1, chain[1].Header.HashPrevBlock, 1_500_000_001))
 	requireStored(t, ctx, s, chain[1:]...)
 
 	return chain, func(height int) uint32 {

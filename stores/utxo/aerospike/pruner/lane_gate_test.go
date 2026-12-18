@@ -116,7 +116,8 @@ func gateTestServiceAt(t *testing.T, step settings.LaneMigration) (*Service, *ga
 	svc.settings.UtxoStore.LaneMigration = step
 	svc.fieldConflicting = fields.Conflicting.String()
 	svc.laneDepth = 288
-	// Below the lane depth, so a push-back that moved by the retention would show.
+	// Below the lane depth. The recorder keeps which keys are written, not the delete height, so
+	// TestLaneGatePushBackRacesAnUnspend, on Aerospike, is the test of the push-back's height.
 	svc.blockHeightRetention = 8
 	svc.laneGate = gatesOnLaneRule(step)
 	svc.unminedSinceStale = stopsMinedWrite(step)

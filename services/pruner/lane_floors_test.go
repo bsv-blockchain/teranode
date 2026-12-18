@@ -406,6 +406,14 @@ func TestLaneFloorWriterWritesEveryBlock(t *testing.T) {
 	off := newFloorServer(client, settings.LaneMigrationOff)
 	off.writeLaneFloors(ctx, c.sig(440))
 	require.Equal(t, int32(5), client.runs.Load())
+
+	// At a lane depth of 150 the writer anchors 150 below the tip.
+	deeper := newFloorChain(t, 200)
+	ds := newFloorServer(&floorClient{ClientI: deeper.client}, settings.LaneMigrationShadow)
+	ds.settings = lanetest.DepthCase{Retention: 150}.Settings()
+	ds.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ds.writeLaneFloors(ctx, deeper.sig(200))
+	require.Equal(t, []uint32{50}, deeper.anchors(t))
 }
 
 func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
