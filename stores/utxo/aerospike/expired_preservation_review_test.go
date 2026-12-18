@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -68,35 +69,49 @@ func writtenExternalMaster(rec aerospike.BatchRecordIfc) {
 	}}
 }
 
-// A top-level BatchOperate error (one node timing out) leaves some records written, with
-// preserveUntil already cleared. Their child follow-ups must still run: nothing revisits them.
+// A failed record leaves the others written, with preserveUntil already cleared, so their child
+// follow-ups must still run. The failure is returned whether it came from BatchOperate or only on
+// the record (a key alone on its node); a record already gone is not a failure.
 func TestProcessBatchExpiredPreservations_PartialBatchErrorStillFollowsUp(t *testing.T) {
 	prev := childDAHRetryBackoff
 	childDAHRetryBackoff = time.Millisecond
 
 	t.Cleanup(func() { childDAHRetryBackoff = prev })
 
-	s := newTestStoreForGet(t)
-	batch, txIDs, preserved := expiredBatch(t, 2)
+	for _, tc := range []struct {
+		name      string
+		recordErr aerospike.Error
+		callErr   aerospike.Error
+		wantErr   bool
+	}{
+		{"a failed batch", aerospike.ErrNetwork, aerospike.ErrNetwork, true},
+		{"a record refused on its own", &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}, nil, true},
+		{"a record already gone", aerospike.ErrKeyNotFound, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStoreForGet(t)
+			batch, txIDs, preserved := expiredBatch(t, 2)
 
-	var sizes []int
+			var sizes []int
 
-	s.batchOperateFn = func(_ *aerospike.BatchPolicy, recs []aerospike.BatchRecordIfc) aerospike.Error {
-		sizes = append(sizes, len(recs))
+			s.batchOperateFn = func(_ *aerospike.BatchPolicy, recs []aerospike.BatchRecordIfc) aerospike.Error {
+				sizes = append(sizes, len(recs))
 
-		if len(sizes) == 1 {
-			writtenExternalMaster(recs[0])
-			recs[1].BatchRec().Err = aerospike.ErrNetwork
+				if len(sizes) == 1 {
+					writtenExternalMaster(recs[0])
+					recs[1].BatchRec().Err = tc.recordErr
 
-			return aerospike.ErrNetwork
-		}
+					return tc.callErr
+				}
 
-		return nil
+				return nil
+			}
+
+			err := s.processBatchExpiredPreservations(context.Background(), batch, txIDs, preserved)
+			require.Equal(t, tc.wantErr, err != nil, "error: %v", err)
+			require.Equal(t, []int{2, 2}, sizes, "the written record's 2 pagination records must be unset")
+		})
 	}
-
-	err := s.processBatchExpiredPreservations(context.Background(), batch, txIDs, preserved)
-	require.Error(t, err, "the top-level error must still be returned")
-	require.Equal(t, []int{2, 2}, sizes, "the written record's 2 pagination records must be unset")
 }
 
 func TestApplyChildDAHFollowUps_ErrorLineNamesFailedTxIDs(t *testing.T) {

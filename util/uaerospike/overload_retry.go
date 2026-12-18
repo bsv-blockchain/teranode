@@ -44,7 +44,9 @@ const (
 // breaker tripping as a consequence of those rejections. Both are safe to
 // re-issue: a DEVICE_OVERLOAD write was rejected before being applied and a
 // MAX_ERROR_RATE call was never sent. TIMEOUT is deliberately excluded —
-// timed-out writes may have been applied (in-doubt).
+// timed-out writes may have been applied (in-doubt). A write refused with one of
+// these codes is still held back when an earlier attempt may have reached the
+// server (see neverApplied).
 var overloadResultCodes = []types.ResultCode{types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE}
 
 // overloadRetryConfig holds the bounded-backoff parameters for overload
@@ -198,7 +200,9 @@ func (c *Client) retryOnOverload(write bool, do func() aerospike.Error) aerospik
 // Contract: only overload failures are converted into successes. Non-overload
 // per-record errors (KEY_NOT_FOUND_ERROR etc.) are never resubmitted and stay
 // on their records exactly as the underlying client set them; non-overload
-// top-level errors are returned unchanged.
+// top-level errors are returned unchanged. An overloaded write that may have been
+// applied is not resubmitted either; when it is unfinished it gets an in-doubt
+// NO_RESPONSE error (see overloadedRecords).
 func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do func([]aerospike.BatchRecordIfc) aerospike.Error) aerospike.Error {
 	err := do(records)
 	if !c.overloadRetry.enabled() {
