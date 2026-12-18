@@ -527,6 +527,9 @@ func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta
 	}
 
 	p := laneChain.Place(md.LanePosition)
+	if p.Rowless {
+		p.Unjudged = lanereader.KindNoRows
+	}
 	if p.Unjudged != "" {
 		return 0, false, errors.NewProcessingError("[subtreevalidation][%s] the lane index cannot say whether the transaction is mined on the chain (%s)", hash.String(), p.Unjudged)
 	}
