@@ -483,6 +483,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "unspendLaneSQL", sql: inline(unspendLaneSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
 		{name: "unspendSQL", sql: inline(unspendSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
 		{name: "unwindPresenceSQL", sql: inline(unwindPresenceSQL, lit{1, pinLeaf}, lit{5, pinFloor}), floor: true, leaf: true},
+		{name: "unwindHistoricalSQL", sql: inline(unwindHistoricalSQL, lit{4, pinFloor})},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, true))},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, false))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},

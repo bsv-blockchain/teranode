@@ -875,6 +875,8 @@ SELECT t.k
 // which only reads younger; the pruner retires a spender only once every row naming it is
 // historical (retireBatch), so a replay after a retirement is refused.
 //
+// A transaction with no inputs, a coinbase, replays nothing, so it is never refused here.
+//
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
 // Only an item with a historical replayed input is probed, so a first spend, which is the usual
 // case, costs nothing here. An item with another failed input is probed too: the refusal stops the

@@ -1250,6 +1250,51 @@ func TestLanesUnspendAfterARetirement(t *testing.T) {
 	require.NoError(t, spends[0].Err)
 }
 
+// A coinbase has no spends to replay, so at lanes a retired coinbase whose outputs are all spent is
+// created again; the PR states this as a limit. This pins that behaviour, so a change to it is a
+// deliberate one.
+func TestLanesRetiredFullySpentCoinbaseIsCreatedAgain(t *testing.T) {
+	s, ctx, _ := newLanesRetireStore(t)
+
+	cbPos := lane.Pack(250, 100)
+	cb := mkTx(t, 1, 7_000)
+	_, err := s.Create(ctx, cb, 1_000, utxo.WithSetCoinbase(true), utxo.WithLanePosition(cbPos))
+	require.NoError(t, err)
+
+	spendWith(t, s, ctx, cb, 0, 1_200, utxo.WithLanePosition(lane.Pack(7, 407)))
+	require.Zero(t, rowCount(t, s, ctx, "utxo", cb), "the coinbase's output is spent")
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", cb), "the coinbase is retired")
+
+	_, err = s.Create(ctx, cb, 1_728, utxo.WithSetCoinbase(true), utxo.WithLanePosition(cbPos))
+	require.NoError(t, err, "nothing refuses the re-offer")
+	require.Equal(t, 1, rowCount(t, s, ctx, "utxo", cb), "its spent output is back")
+}
+
+// At lanes a spend-only replay of a retired transaction passes, so the unwind after a shed finds nothing
+// of it held; the coins it spent belong to its settled copy, so the unwind must leave them spent.
+func TestLanesSpendOnlyUnwindOfARetiredTransactionKeepsItsInputsSpent(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction is retired")
+
+	spends, err := spendOnly(ctx, s, f.settled, 1_728)
+	require.NoError(t, err, "a spend-only replay passes")
+	require.NoError(t, spends[0].Err)
+
+	err = s.DeleteCompleteAndUnspend(ctx, f.settled.TxIDChainHash(), spends, false)
+	unwindErr, ok := utxo.AsUnwindError(err)
+	require.True(t, ok, "the unwind is refused, got %v", err)
+	require.Equal(t, utxo.UnwindUnownedRecord, unwindErr.Outcome)
+	require.Zero(t, rowCount(t, s, ctx, "utxo", f.parent), "the output the settled transaction spent stays spent")
+}
+
 // A retired transaction whose parent keeps live outputs, replayed once its undo copy is gone, finds its
 // input spent by an unknown spender, and a conflicting create-only call writes it again; the PR states
 // this as a limit. This pins that behaviour, so a change to it is a deliberate one.
