@@ -407,9 +407,9 @@ func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, chil
 }
 
 // startLaneReader gives the process the lane reader shadow needs: an index of a main chain of heights
-// 1 to 300 in which block 250 took every child's and grandchild's position, 50 blocks deep, so with
-// retention 10 each is settled by a row, the lookup the scale environment's pruner makes. At off it
-// leaves the process without a reader.
+// 1 to 300, built at the settings' lane depth (10 for this workload, as on scale), in which block 250
+// took every child's and grandchild's position, 50 blocks deep, so each is settled. At off it leaves
+// the process without a reader.
 func startLaneReader(t *testing.T, s *settings.Settings, shadow bool, children int) {
 	t.Helper()
 
@@ -430,7 +430,7 @@ func startLaneReader(t *testing.T, s *settings.Settings, shadow bool, children i
 		return h
 	}
 
-	idx := lane.NewIndex(100)
+	idx := lane.NewIndex(s.LaneDepth())
 
 	for h := uint32(1); h <= 300; h++ {
 		taken := roaring64.BitmapOf(uint64(h))
