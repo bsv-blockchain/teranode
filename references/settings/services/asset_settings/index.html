@@ -7522,7 +7522,7 @@
 <td>string</td>
 <td>""</td>
 <td>asset_trustedProxyCIDRs</td>
-<td>Pipe-separated CIDRs trusted for X-Forwarded-For and X-Forwarded-Proto extraction (fails Init if non-empty but unparseable)</td>
+<td><code>direct</code>, or pipe-separated CIDRs trusted for X-Forwarded-For and X-Forwarded-Proto extraction; overrides the global <code>http_trustedProxies</code> for Asset when set, empty follows it (fails Init on any other value)</td>
 </tr>
 <tr>
 <td>PeerAuthAllowlist</td>

@@ -5957,6 +5957,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#client-ip-behind-a-proxy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Client IP Behind a Proxy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#grpc-configuration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7362,6 +7373,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#client-ip-behind-a-proxy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Client IP Behind a Proxy
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#grpc-configuration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7824,6 +7846,13 @@
 <td>server_keyFile</td>
 <td><strong>Required for HTTPS</strong> - TLS private key file</td>
 </tr>
+<tr>
+<td>HTTPTrustedProxies</td>
+<td>string</td>
+<td>""</td>
+<td>http_trustedProxies</td>
+<td>Peers trusted to report the client IP in <code>X-Forwarded-For</code>: empty = private-network peers, <code>direct</code> = none, or pipe-separated CIDRs</td>
+</tr>
 </tbody>
 </table>
 <h3 id="grpc-global-settings">gRPC Global Settings<a class="headerlink" href="#grpc-global-settings" title="Permanent link">&para;</a></h3>
@@ -8142,6 +8171,41 @@ global fallback, so once a per-service pool exists its value (<code>false</code>
 </ul>
 </li>
 </ul>
+<h3 id="client-ip-behind-a-proxy">Client IP Behind a Proxy<a class="headerlink" href="#client-ip-behind-a-proxy" title="Permanent link">&para;</a></h3>
+<p><code>http_trustedProxies</code> decides which direct peers every HTTP server (Asset, Propagation, Validator, P2P, Blockchain, Probe) trusts to report the client IP in <code>X-Forwarded-For</code>, and the scheme in <code>X-Forwarded-Proto</code>. Ban lists, HTTP rate limits and access logs key on that IP, except where noted below for P2P.</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Client IP</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>empty (default)</td>
+<td>From <code>X-Forwarded-For</code> when the direct peer is loopback, link-local or a private network (<code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>, <code>fc00::/7</code>); otherwise the direct peer</td>
+</tr>
+<tr>
+<td><code>direct</code></td>
+<td>Always the direct peer; forwarding headers are ignored</td>
+</tr>
+<tr>
+<td>CIDR list, e.g. <code>203.0.113.0/24\|10.1.0.0/16</code></td>
+<td>From <code>X-Forwarded-For</code> when the direct peer is in a listed range or loopback; otherwise the direct peer</td>
+</tr>
+</tbody>
+</table>
+<p><code>X-Forwarded-For</code> is read right to left, skipping trusted hops; the first untrusted address is the client. A client that sends its own <code>X-Forwarded-For</code> straight to the node is not trusted, so it cannot choose its own ban or rate-limit key. <code>X-Real-IP</code> is not read: a proxy must set <code>X-Forwarded-For</code>. When the combined <code>X-Forwarded-For</code> value is over 512 bytes, only the whole entries in its rightmost 512 bytes are read: echo splits the whole value before checking trust, and trusted proxies append on the right.</p>
+<ul>
+<li><strong>No proxy:</strong> <code>direct</code> is the tightest choice, as long as no service forwards to another (see below). The default also works, but a peer on the node's private network could still set its own client IP.</li>
+<li><strong>Source address rewritten to a private one:</strong> some layer-4 paths rewrite internet clients to a private source address without adding <code>X-Forwarded-For</code>, such as a Kubernetes Service with <code>externalTrafficPolicy: Cluster</code>, a load balancer with IP targets and no client-IP preservation, or Docker Desktop / rootless Docker port publishing. Under the default every client then looks like a trusted proxy and can set its own IP. Preserve the source address (<code>externalTrafficPolicy: Local</code>, client-IP preservation), or use <code>direct</code> or a narrow CIDR list.</li>
+<li><strong>Load balancer or ingress on a private network:</strong> the default works.</li>
+<li><strong>Load balancer on a public address, or in <code>100.64.0.0/10</code>:</strong> list its ranges. Otherwise every client shares the balancer's IP and one rate-limit bucket, and banning one bans all. A CIDR list replaces the default, so list the Asset server's address too, unless it reaches Propagation over loopback (same process or network namespace; see service-to-service hops below).</li>
+<li>Any other value fails service startup.</li>
+<li><code>asset_trustedProxyCIDRs</code>, when set, overrides this for the Asset server only.</li>
+<li>The P2P HTTP rate limiter and WebSocket connection cap key on the direct peer regardless of this setting.</li>
+<li><strong>Service-to-service hops:</strong> the Asset server forwards <code>POST /tx</code> and <code>/txs</code> to Propagation (<code>asset_propagation_proxy_enabled</code>, on by default). It replaces <code>X-Forwarded-For</code> with the one client IP it resolved itself, under its own trust settings, so whatever sits in front of Asset does not need listing at Propagation. Propagation's direct peer is the Asset server, so Propagation must trust it: the default covers a private or same-host Asset server; a CIDR list must include it; with <code>direct</code>, every transaction submitted through Asset shares one ban and rate-limit key at Propagation.</li>
+</ul>
 <h3 id="grpc-configuration">gRPC Configuration<a class="headerlink" href="#grpc-configuration" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>GRPCMaxRetries</code> controls retry behavior for all gRPC clients</li>
@@ -8186,6 +8250,11 @@ global fallback, so once a per-service pool exists its value (<code>false</code>
 <td>ServerKeyFile</td>
 <td>Required when HTTPS enabled</td>
 <td>TLS configuration</td>
+</tr>
+<tr>
+<td>HTTPTrustedProxies</td>
+<td>Empty, <code>direct</code>, or pipe-separated valid CIDRs</td>
+<td>Service startup</td>
 </tr>
 <tr>
 <td>TracingCollectorURL</td>
