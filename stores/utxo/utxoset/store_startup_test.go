@@ -96,6 +96,7 @@ func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
 	require.Equal(t, WidthsFor(effective), s.widths, "the first start records the widths of its retention")
 	require.Equal(t, effective, s.journalRetention)
 	require.Equal(t, effective, s.bodyRetention)
+	require.Equal(t, effective, s.replayRetention(), "the replay refusal, the retirement wait and the lanes journal floor follow the adjusted retention")
 	require.Equal(t, effective, s.stampDepth)
 	require.NoError(t, s.Close(ctx))
 

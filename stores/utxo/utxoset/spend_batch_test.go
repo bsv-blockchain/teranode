@@ -108,7 +108,7 @@ func TestSpendGivesAConflictingAndALockedInputEachAnErrorOfItsOwn(t *testing.T) 
 
 // TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused: a spend replayed at least half the
 // retention later by a transaction the store holds nothing of is refused on every create route; a
-// younger one is an earlier attempt and is created, as on the Aerospike and Sql stores.
+// younger one is created, as on the Aerospike and Sql stores.
 func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 	parallelOnOwnDatabase(t)
 

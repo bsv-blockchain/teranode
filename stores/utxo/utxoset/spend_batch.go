@@ -862,18 +862,14 @@ SELECT t.k
                                    WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
                                    ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
-// refuseRecreatedReplays refuses the create of a transaction whose spends passed only as a replay
-// of its own earlier spends while the store holds nothing else of it. Such a transaction was
-// stored, its outputs were all spent, and the pruner has removed its record since; creating it
-// again would give back outputs that are already spent. Each replayed input of such an item gets
-// ErrUtxoSpendingTxPruned, so the caller rejects the item and keeps nothing of it.
-//
-// A replay is refused only when it is historical: the newest height the journal recorded the spend
-// at is at least half the retention below the incoming height (utxo.IsHistoricalSpend), the age rule
-// the Aerospike and Sql stores apply. A younger replay is an earlier attempt that spent and never
-// created, and the create goes ahead. The recorded height can be a carry height (copyForwardSQL),
-// which only reads younger; the pruner retires a spender only once every row naming it is
-// historical (retireBatch), so a replay after a retirement is refused.
+// refuseRecreatedReplays refuses the create of an item that replayed a historical spend of its own
+// while the store holds no identity row or output of it, and no containment row at or above the
+// claim floor (claimFloor). A replayed spend is historical when the newest height the journal
+// recorded it at is at least half the retention below the incoming height (utxo.IsHistoricalSpend),
+// the age rule the Aerospike and Sql stores apply; the recorded height can be a carry height
+// (copyForwardSQL), which reads younger. A refused item's historical replayed inputs get
+// ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing of it; its other inputs keep
+// their answers. An item whose replayed spends are all younger is not probed.
 //
 // A transaction with no inputs, a coinbase, replays nothing, so it is never refused here.
 //
@@ -998,9 +994,10 @@ func probeOrder(items []int, ids []*chainhash.Hash) {
 
 // replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
 // retires a spender, the depth a retired identity row's block must have (RetireJudge) and the
-// journal's floor at lanes (journalKeep) all read: the store's own, the UTXO store retention
-// (global_blockHeightRetention plus utxostore_blockHeightRetentionAdjustment, deriveHorizons), so
-// one value drives the horizons, the refusal, the wait, the depth and the floor. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
+// journal's floor at lanes (journalKeep) all read: the store's own, the UTXO store retention with
+// utxostore_blockHeightRetentionAdjustment applied (deriveHorizons), so one value drives the
+// horizons, the refusal, the wait, the depth and the floor. New refuses a retention below
+// MinRetentionBlocks, so on an opened store the rule is never off.
 func (s *Store) replayRetention() uint32 {
 	return s.bodyRetention
 }
