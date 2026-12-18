@@ -302,27 +302,37 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr 
 		parentHashes = append(parentHashes, parentTxHash)
 	}
 
+	// A parent that will refuse the append on every retry is reported and left without the edge,
+	// so it cannot block the mark. Every record's result is read for these, also when the batch
+	// failed as a whole, so none goes unreported behind another failure.
+	reportPermanent := func(i int, recErr error) bool {
+		if !isPermanentListRefusal(recErr) {
+			return false
+		}
+
+		prometheusTxMetaAerospikeConflictingChildrenRefused.Inc()
+		s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children; this refusal alone does not stop the mark: %v", parentHashes[i].String(), tx.TxIDChainHash().String(), recErr)
+
+		return true
+	}
+
 	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+		for i, record := range batchRecords {
+			if recErr := record.BatchRec().Err; recErr != nil {
+				reportPermanent(i, recErr)
+			}
+		}
+
 		return nil, errors.NewStorageError("could not update parent conflicting children", err)
 	}
 
 	// The client reports a record the server rejected on the record, not in the batch error.
-	// A parent that is gone (UPDATE_ONLY) has no list to update. A parent that will refuse the
-	// append on every retry is reported and left without the edge, so it cannot block the mark.
-	// Every result is read before returning, so a permanent refusal after another failure is
-	// still reported and counted.
+	// A parent that is gone (UPDATE_ONLY) has no list to update.
 	var refusalErr error
 
 	for i, record := range batchRecords {
 		recErr := record.BatchRec().Err
-		if recErr == nil || isKeyNotFound(recErr) {
-			continue
-		}
-
-		if isPermanentListRefusal(recErr) {
-			prometheusTxMetaAerospikeConflictingChildrenRefused.Inc()
-			s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children; this refusal alone does not stop the mark: %v", parentHashes[i].String(), tx.TxIDChainHash().String(), recErr)
-
+		if recErr == nil || isKeyNotFound(recErr) || reportPermanent(i, recErr) {
 			continue
 		}
 

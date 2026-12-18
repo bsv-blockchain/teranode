@@ -303,60 +303,92 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		require.True(t, meta.Conflicting)
 	})
 
-	// Every parent result is read, so a permanent refusal behind another parent's failure is still counted.
-	t.Run("a permanent parent refusal after another parent's failure is still counted", func(t *testing.T) {
-		*fx = *newTxFixtures(t)
+	// Every parent result is read, so a permanent refusal is counted behind another parent's
+	// failure, or when the parent batch fails as a whole.
+	for _, tc := range []struct {
+		name     string
+		batchErr aerospike.Error // returned with the stamped records; nil for per-record results only
+	}{
+		{name: "a permanent parent refusal after another parent's failure is still counted"},
+		{name: "a permanent parent refusal in a batch that failed as a whole is still counted", batchErr: aerospike.ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*fx = *newTxFixtures(t)
 
-		failing := uniqueTx(tests.ParentTx.Clone())
-		tooBig := uniqueTx(tests.ParentTx.Clone())
+			parentA := uniqueTx(tests.ParentTx.Clone())
+			parentB := uniqueTx(tests.ParentTx.Clone())
 
-		tx := fx.tx.Clone()
-		second := *tx.Inputs[0]
-		tx.Inputs = append(tx.Inputs, &second)
-		require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(failing.TxIDChainHash()))
-		require.NoError(t, tx.Inputs[1].PreviousTxIDAdd(tooBig.TxIDChainHash()))
+			tx := fx.tx.Clone()
+			second := *tx.Inputs[0]
+			tx.Inputs = append(tx.Inputs, &second)
+			require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(parentA.TxIDChainHash()))
+			require.NoError(t, tx.Inputs[1].PreviousTxIDAdd(parentB.TxIDChainHash()))
 
-		_, err := store.Create(ctx, tx, 1000)
-		require.NoError(t, err)
+			_, err := store.Create(ctx, tx, 1000)
+			require.NoError(t, err)
 
-		codes := map[string]types.ResultCode{}
-		for parent, code := range map[*bt.Tx]types.ResultCode{failing: types.UDF_BAD_RESPONSE, tooBig: types.RECORD_TOO_BIG} {
-			key, kerr := aerospike.NewKey(aerospikeNamespace, aerospikeSet, parent.TxIDChainHash().CloneBytes())
-			require.NoError(t, kerr)
+			parents := map[string]*bt.Tx{}
+			for _, parent := range []*bt.Tx{parentA, parentB} {
+				key, kerr := aerospike.NewKey(aerospikeNamespace, aerospikeSet, parent.TxIDChainHash().CloneBytes())
+				require.NoError(t, kerr)
 
-			codes[string(key.Digest())] = code
-		}
+				parents[string(key.Digest())] = parent
+			}
 
-		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-			var send []aerospike.BatchRecordIfc
+			// The parent batch's order is not fixed, so the first parent write in it fails and the
+			// next one is too big: the permanent refusal always comes after the other failure.
+			var failing *bt.Tx
 
-			for _, r := range records {
-				code, refused := codes[string(r.BatchRec().Key.Digest())]
-				if _, read := r.(*aerospike.BatchRead); read || !refused {
-					send = append(send, r)
-					continue
+			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				var send []aerospike.BatchRecordIfc
+
+				stamped := false
+
+				for _, r := range records {
+					parent, isParent := parents[string(r.BatchRec().Key.Digest())]
+					if _, read := r.(*aerospike.BatchRead); read || !isParent {
+						send = append(send, r)
+						continue
+					}
+
+					code := types.RECORD_TOO_BIG
+					if failing == nil {
+						failing, code = parent, types.UDF_BAD_RESPONSE
+					}
+
+					r.BatchRec().ResultCode = code
+					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: code}
+					stamped = true
 				}
 
-				r.BatchRec().ResultCode = code
-				r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: code}
-			}
+				if len(send) > 0 {
+					if err := client.BatchOperate(policy, send); err != nil {
+						return err
+					}
+				}
 
-			if len(send) == 0 {
+				if stamped {
+					return tc.batchErr
+				}
+
 				return nil
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			refusedBefore := teranode_aerospike.ConflictingChildrenRefusedForTest()
+
+			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+			store.SetBatchOperateFn(nil)
+
+			require.Error(t, err)
+
+			if tc.batchErr == nil {
+				require.ErrorContains(t, err, failing.TxIDChainHash().String(), "the failing parent is named")
 			}
 
-			return client.BatchOperate(policy, send)
+			require.InDelta(t, refusedBefore+1, teranode_aerospike.ConflictingChildrenRefusedForTest(), 0, "the too-big parent is counted")
 		})
-		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
-
-		refusedBefore := teranode_aerospike.ConflictingChildrenRefusedForTest()
-
-		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
-		store.SetBatchOperateFn(nil)
-
-		require.ErrorContains(t, err, failing.TxIDChainHash().String())
-		require.InDelta(t, refusedBefore+1, teranode_aerospike.ConflictingChildrenRefusedForTest(), 0, "the too-big parent is counted")
-	})
+	}
 
 	// A missing flag record is skipped, and PARAMETER_ERROR on a native write turns native ops off.
 	parentOf := func(grandparent, _ *bt.Tx) *chainhash.Hash { return grandparent.TxIDChainHash() }
