@@ -1212,7 +1212,7 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32, copyKept
 	if kept != nil {
 		require.EqualValues(t, 1_700, *kept, "never restamped past the height it was carried to")
 	}
-	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "51 blocks deep is shallow: at lanes the depth is the settle depth")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "150 blocks deep is shallow: at lanes the depth is the retention")
 
 	for _, h := range []uint32{retiredAt - (age - 1), retiredAt - 1, retiredAt} {
 		_, _, err = s.SpendAndCreate(ctx, f.settled, h, utxo.WithLanePosition(retireSettledPos))
@@ -1296,6 +1296,21 @@ func TestLanesSpendOnlyUnwindOfARetiredTransactionKeepsItsInputsSpent(t *testing
 	require.True(t, ok, "the unwind is refused, got %v", err)
 	require.Equal(t, utxo.UnwindUnownedRecord, unwindErr.Outcome)
 	require.Zero(t, rowCount(t, s, ctx, "utxo", f.parent), "the output the settled transaction spent stays spent")
+}
+
+// A transaction whose block is 101 to 287 blocks deep keeps its identity row, so a reorg that deep
+// replays it cleanly instead of refusing it with error 78 (ErrUtxoSpendingTxPruned) and the block.
+func TestLanesReorgPastTheSettleDepthReplaysAKeptTransaction(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "300 blocks deep, past the retention, is retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "150 blocks deep, past the settle depth but short of the retention, stays")
+
+	_, _, err = s.SpendAndCreate(ctx, f.shallow, 1_728, utxo.WithLanePosition(retireShallowPos))
+	require.ErrorIs(t, err, errors.ErrTxExists, "the replay after a 150-block reorg finds the transaction still there, not a pruned spend (78)")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
 }
 
 // A transaction created within the retention stays even when its block is settled, as on catch-up,
