@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2544,7 +2545,21 @@ func newSweepAerospikeStore(t *testing.T, configure ...func(*settings.Settings))
 	store.SetExternalStore(memory.New())
 	require.NoError(t, store.SetBlockHeight(1000))
 
+	// From shadow on every create takes a lane position.
+	if tSettings.UtxoStore.LaneMigration.Stamps() {
+		store.SetLanePositionSource(&sweepLanePositions{})
+	}
+
 	return store
+}
+
+// sweepLanePositions hands out the positions of one lane in order, without end.
+type sweepLanePositions struct {
+	next atomic.Uint64
+}
+
+func (p *sweepLanePositions) Next(context.Context) (uint64, error) {
+	return lane.Pack(7, p.next.Add(1)), nil
 }
 
 // leaveFinalizingRecord stores a parent with one output for each input, and the tentative record of
@@ -2918,62 +2933,77 @@ func chainSpending(t *testing.T, parent *bt.Tx) *bt.Tx {
 	return tx
 }
 
-// A netted list that stopped after its spends leaves a chain of four tentative records, each spending
-// the one before. The sweep heals the chain in one pass even when its page lists children first.
+// A netted list stopped after its spends leaves a chain of four tentative records, each spending the
+// one before. The sweep heals the chain in one pass even when its page lists children first; at lanes,
+// where no record of a netted list carries its block, it finds them through its window.
 func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
-	ctx := t.Context()
-	store := newSweepAerospikeStore(t, func(s *settings.Settings) { s.UtxoStore.NettedListWrite = true })
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			ctx := t.Context()
+			store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+				s.UtxoStore.NettedListWrite = true
+				s.UtxoStore.LaneMigration = step
+			})
 
-	grand := bt.NewTx()
-	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9101), 0, "51", 5_000_000))
-	require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
+			grand := bt.NewTx()
+			require.NoError(t, grand.From(fmt.Sprintf("%064x", 9101), 0, "51", 5_000_000))
+			require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
 
-	_, err := store.Create(ctx, grand, 100)
-	require.NoError(t, err)
+			_, err := store.Create(ctx, grand, 100)
+			require.NoError(t, err)
 
-	list := []*bt.Tx{chainSpending(t, grand)}
-	for len(list) < 5 {
-		list = append(list, chainSpending(t, list[len(list)-1]))
+			list := []*bt.Tx{chainSpending(t, grand)}
+			for len(list) < 5 {
+				list = append(list, chainSpending(t, list[len(list)-1]))
+			}
+
+			results, err := utxo.DefaultSpendAndCreateMulti(ctx, &finalizeFailingStore{Store: store}, utxo.UniformSpendAndCreateMultiWidths(8), list, 990)
+			require.NoError(t, err)
+			require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+
+			tentative := list[1:]
+			page := make([]chainhash.Hash, 0, len(tentative))
+
+			for i := len(tentative) - 1; i >= 0; i-- {
+				require.Equal(t, utxo.MultiTxFailed, results[i+1].Status, "a list never answers created for a record it left creating")
+
+				md, err := store.Get(ctx, tentative[i].TxIDChainHash(), fields.Creating, fields.BlockIDs, fields.LanePosition)
+				require.NoError(t, err)
+				require.True(t, md.Creating, "precondition: tx %d is tentative", i+1)
+				require.Empty(t, md.BlockIDs, "precondition: tx %d carries no block", i+1)
+				require.Equal(t, step.Stamps(), md.LanePosition != lane.None, "precondition: tx %d carries a lane position at lanes only", i+1)
+
+				page = append(page, *tentative[i].TxIDChainHash())
+			}
+
+			stale, err := store.QueryStaleCreatingTxs(ctx, 998, 0)
+			require.NoError(t, err)
+			require.ElementsMatch(t, page, stale, "precondition: the sweep's query selects the four records")
+
+			ba := blockassembly.NewMock()
+			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+			paged := &pagedStore{Store: store, page: page}
+			s := newSweepServer(t, paged)
+			s.settings.UtxoStore.LaneMigration = step
+			s.blockAssemblyClient = ba
+			s.sweepCreatingTxs(ctx, 1000)
+			require.Equal(t, step == settings.LaneMigrationLanes, s.creatingWin.started, "at lanes the pass read the window")
+
+			if step == settings.LaneMigrationOff {
+				// The page order is the test's only at off; at lanes the window reads the store.
+				require.Equal(t, 2*len(tentative)-1, paged.spends, "a record is retried only when the parent that refused it heals")
+			}
+
+			for i, tx := range tentative {
+				md := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
+				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
+			}
+
+			ba.AssertNumberOfCalls(t, "Store", len(tentative))
+		})
 	}
-
-	results, err := utxo.DefaultSpendAndCreateMulti(ctx, &finalizeFailingStore{Store: store}, utxo.UniformSpendAndCreateMultiWidths(8), list, 990)
-	require.NoError(t, err)
-	require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
-
-	tentative := list[1:]
-	page := make([]chainhash.Hash, 0, len(tentative))
-
-	for i := len(tentative) - 1; i >= 0; i-- {
-		require.Equal(t, utxo.MultiTxFailed, results[i+1].Status)
-
-		md := &meta.Data{}
-		require.NoError(t, store.GetMeta(ctx, tentative[i].TxIDChainHash(), md))
-		require.True(t, md.Creating, "precondition: tx %d is tentative", i+1)
-
-		page = append(page, *tentative[i].TxIDChainHash())
-	}
-
-	stale, err := store.QueryStaleCreatingTxs(ctx, 998, 0)
-	require.NoError(t, err)
-	require.ElementsMatch(t, page, stale, "precondition: the sweep's query selects the four records")
-
-	ba := blockassembly.NewMock()
-	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
-
-	paged := &pagedStore{Store: store, page: page}
-	s := newSweepServer(t, paged)
-	s.blockAssemblyClient = ba
-	s.sweepCreatingTxs(ctx, 1000)
-
-	require.Equal(t, 2*len(tentative)-1, paged.spends, "a record is retried only when the parent that refused it heals")
-
-	for i, tx := range tentative {
-		md := &meta.Data{}
-		require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
-		require.False(t, md.Creating, "tx %d is final after one pass", i+1)
-	}
-
-	ba.AssertNumberOfCalls(t, "Store", len(tentative))
 }
 
 // A netted list finalizes its records together, so a child can be final while its parent's finalize
@@ -3060,77 +3090,83 @@ func TestSweepCreatingTxsAgeRuleAndARecordAChildSpent(t *testing.T) {
 
 // A netted list whose chained transaction lost an input to a double spend leaves it and its child
 // tentative. The sweep rolls the transaction back, waits while its hold is live, since the child's
-// spend of it is refused as creating, and rolls the child back once the hold is gone.
+// spend of it is refused as creating, and rolls the child back once the hold is gone. At lanes too.
 func TestSweepCreatingTxsRollsBackAListThatLostAnInput(t *testing.T) {
-	ctx := t.Context()
-	store := newSweepAerospikeStore(t, func(s *settings.Settings) {
-		s.UtxoStore.NettedListWrite = true
-		s.UtxoStore.SpendRollbackTimeout = time.Second
-	})
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			ctx := t.Context()
+			store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+				s.UtxoStore.NettedListWrite = true
+				s.UtxoStore.SpendRollbackTimeout = time.Second
+				s.UtxoStore.LaneMigration = step
+			})
 
-	grand := bt.NewTx()
-	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9103), 0, "51", 5_000_000))
+			grand := bt.NewTx()
+			require.NoError(t, grand.From(fmt.Sprintf("%064x", 9103), 0, "51", 5_000_000))
 
-	for range 2 {
-		require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2_000_000))
+			for range 2 {
+				require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2_000_000))
+			}
+
+			_, err := store.Create(ctx, grand, 100)
+			require.NoError(t, err)
+
+			winner := bt.NewTx()
+			require.NoError(t, winner.From(grand.TxID(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
+			winner.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+			require.NoError(t, winner.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+			_, err = store.Spend(ctx, winner, 100)
+			require.NoError(t, err)
+
+			root := chainSpending(t, grand)
+			parent := chainSpending(t, root)
+			require.NoError(t, parent.From(grand.TxID(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
+			parent.Inputs[1].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+			child := chainSpending(t, parent)
+
+			results, err := utxo.DefaultSpendAndCreateMulti(ctx, store, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{root, parent, child}, 990)
+			require.NoError(t, err)
+			require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+			require.ErrorIs(t, results[1].Err, errors.ErrSpent)
+			require.Equal(t, utxo.MultiTxParentFailed, results[2].Status)
+
+			ba := blockassembly.NewMock()
+			s := newSweepServer(t, store)
+			s.settings.UtxoStore.LaneMigration = step
+			s.blockAssemblyClient = ba
+
+			s.sweepCreatingTxs(ctx, 1000)
+
+			md := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
+			require.True(t, md.Hold, "the transaction that lost an input is rolled back")
+			require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
+			require.True(t, md.Creating && !md.RollingBack, "the child waits while its parent's hold is live")
+
+			rootHash, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+			require.NoError(t, err)
+
+			rootSpend, err := store.GetSpend(ctx, &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: rootHash})
+			require.NoError(t, err)
+			require.Nil(t, rootSpend.SpendingData, "the rollback gave the root's output back")
+
+			require.Eventually(t, func() bool {
+				s.sweepCreatingTxs(ctx, 1001)
+
+				got := &meta.Data{}
+				if err := store.GetMeta(ctx, child.TxIDChainHash(), got); err != nil {
+					return errors.Is(err, errors.ErrTxNotFound)
+				}
+
+				return got.Hold || !got.Creating
+			}, 30*time.Second, 500*time.Millisecond, "the child is ended once its parent's hold is gone")
+
+			require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
+			require.True(t, md.Creating, "the child is rolled back, never finalized")
+			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
 	}
-
-	_, err := store.Create(ctx, grand, 100)
-	require.NoError(t, err)
-
-	winner := bt.NewTx()
-	require.NoError(t, winner.From(grand.TxID(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
-	winner.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
-	require.NoError(t, winner.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
-
-	_, err = store.Spend(ctx, winner, 100)
-	require.NoError(t, err)
-
-	root := chainSpending(t, grand)
-	parent := chainSpending(t, root)
-	require.NoError(t, parent.From(grand.TxID(), 1, grand.Outputs[1].LockingScript.String(), grand.Outputs[1].Satoshis))
-	parent.Inputs[1].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
-	child := chainSpending(t, parent)
-
-	results, err := utxo.DefaultSpendAndCreateMulti(ctx, store, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{root, parent, child}, 990)
-	require.NoError(t, err)
-	require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
-	require.ErrorIs(t, results[1].Err, errors.ErrSpent)
-	require.Equal(t, utxo.MultiTxParentFailed, results[2].Status)
-
-	ba := blockassembly.NewMock()
-	s := newSweepServer(t, store)
-	s.blockAssemblyClient = ba
-
-	s.sweepCreatingTxs(ctx, 1000)
-
-	md := &meta.Data{}
-	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), md))
-	require.True(t, md.Hold, "the transaction that lost an input is rolled back")
-	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
-	require.True(t, md.Creating && !md.RollingBack, "the child waits while its parent's hold is live")
-
-	rootHash, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
-	require.NoError(t, err)
-
-	rootSpend, err := store.GetSpend(ctx, &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: rootHash})
-	require.NoError(t, err)
-	require.Nil(t, rootSpend.SpendingData, "the rollback gave the root's output back")
-
-	require.Eventually(t, func() bool {
-		s.sweepCreatingTxs(ctx, 1001)
-
-		got := &meta.Data{}
-		if err := store.GetMeta(ctx, child.TxIDChainHash(), got); err != nil {
-			return errors.Is(err, errors.ErrTxNotFound)
-		}
-
-		return got.Hold || !got.Creating
-	}, 30*time.Second, 500*time.Millisecond, "the child is ended once its parent's hold is gone")
-
-	require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
-	require.True(t, md.Creating, "the child is rolled back, never finalized")
-	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
 // A record refused for a parent still creating is tried again in the same pass once the sweep has
