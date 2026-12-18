@@ -765,6 +765,11 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 	}
 	stp.droppedMu.Unlock()
 
+	// the pool's count leaves out what was taken out, which the dropped set now counts (heldBase)
+	if len(all) != 0 {
+		stp.setTxCountFromSubtrees()
+	}
+
 	prometheusRunningCapDropped.WithLabelValues(capDropDescendant).Add(float64(len(descendants)))
 
 	return len(descendants), true
@@ -1614,6 +1619,13 @@ func (stp *SubtreeProcessor) capReadmitOrderLocked(view *laneCapView, from map[c
 
 			d := stp.capDropped[child]
 
+			// a parent still in the pool but over the cap is dropped at a later block, with this child
+			if slices.ContainsFunc(d.inpoints.ParentTxHashes, func(p chainhash.Hash) bool {
+				return stp.currentTxMap.Exists(p) && view.over(stp.lanePositionIn(stp.currentTxMap, p))
+			}) {
+				continue
+			}
+
 			// every dropped parent must go first
 			if slices.ContainsFunc(d.inpoints.ParentTxHashes, func(p chainhash.Hash) bool {
 				_, dropped := stp.capDropped[p]
@@ -1639,16 +1651,17 @@ func (stp *SubtreeProcessor) capReadmitOrderLocked(view *laneCapView, from map[c
 var capReadmitReadKeys = 4096
 
 // capReadmittable reports, for each of order with its drop, whether it may rejoin the pool as far as
-// the store says: it is still unmined on the longest chain, not in a conflict, and validated under
+// the store says: it is still unmined on the longest chain and in no block set block assembly still
+// keeps (recentMined), not in a conflict, and validated under
 // the next block's rules (capValidatedHeight, as admitTxLocked judges an arrival), and each parent
 // outside order is in the pool, mined by a block the processor moved onto (from, or a block whose
 // transaction set is still kept, recentMined), or mined on the longest chain in the store. One the
 // store does not hold, or a parent it does not hold, may not. It reads the store in batches of at most
 // capReadmitReadKeys keys; tip is the block the pool sits on. waiting marks one that may not yet only
 // because the lane index cannot judge its own position or a parent's now (judge, judgeParent): it is
-// tried again at the next block. A record that alone cannot be read, or at lanes judged, keeps out the
-// one it decides and returns the first such error as retry; a failed batch read or block lookup
-// returns err and no answers.
+// tried again at the next block. A record that alone cannot be read keeps out the one it decides and
+// returns the first such error as retry; a failed batch read or block lookup returns err and no
+// answers.
 func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]uint32) (ok, waiting []bool, retry, err error) {
 	inOrder := make(map[chainhash.Hash]struct{}, len(order))
 	for _, hash := range order {
@@ -1756,6 +1769,11 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	}
 
 	for i, hash := range order {
+		// a block block assembly moved onto mined it, though the store may not say so yet
+		if inKeptSet(recent, hash) {
+			continue
+		}
+
 		own := stateOf(hash, false)
 		ok[i], waiting[i] = own == 1, own == 3
 
@@ -1915,8 +1933,8 @@ func (f *capForgotten) noteLocked(stp *SubtreeProcessor, hash chainhash.Hash, he
 
 // noteCapParentsInOwnSubtrees notes, as mined at the block's height, each pooled parent of a dropped hash
 // that one of the block's subtrees shared with the pool holds: the block's transaction set leaves those
-// subtrees out (processBlockSubtrees), so forgetMinedCapDrops cannot see them. Only a parent the cap has
-// not dropped yet is pooled, so the subtrees are read only between a hold and the next block's drop. It
+// subtrees out (processBlockSubtrees), so forgetMinedCapDrops cannot see them. The subtrees are read only
+// while a dropped transaction has a parent in the pool. It
 // returns forgotten with the notes added, for a move that fails afterwards to put back.
 func (stp *SubtreeProcessor) noteCapParentsInOwnSubtrees(forgotten *capForgotten, block *model.Block) *capForgotten {
 	if stp.capDroppedCount.Load() == 0 || len(block.Subtrees) == 0 {

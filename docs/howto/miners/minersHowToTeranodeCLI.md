@@ -499,10 +499,9 @@ still makes their normal startup writes (see `--help`). Stop every teranode proc
 from what it recorded when run again.
 
 It converts only an Aerospike or utxoset UTXO store, so only those reach strict lane input. Do not
-switch a converted node to the SQL or pebble UTXO store. Neither has the lock block assembly's running
-cap takes on transactions over the cap under strict lane input, so every such lock fails. From
-`utxostore_laneMigration=rows` on, neither can serve the lane-window read block assembly reloads from,
-so the reload fails.
+switch a converted node to the SQL or pebble UTXO store. Neither supports the lock block assembly's
+running cap takes on transactions over the cap under strict lane input, so every such lock fails.
+`utxostore_laneMigration=lanes` runs only on Aerospike and refuses any other store at startup.
 
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment

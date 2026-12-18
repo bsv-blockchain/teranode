@@ -723,6 +723,10 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 			require.Equal(t, int64(3), f.stp.capDroppedCount.Load())
 			require.InDelta(t, 3, promtestutil.ToFloat64(prometheusRunningCapDroppedSet), 0, "the gauge follows the set")
 			require.Equal(t, int64(f.stp.txCount.Load())+3, f.stp.heldBase(), "the in-memory limit counts the dropped set") //nolint:gosec
+
+			count := f.stp.txCount.Load()
+			f.stp.setTxCountFromSubtrees()
+			require.Equal(t, f.stp.txCount.Load(), count, "the pool's count already leaves the drops out")
 		})
 	}
 }
@@ -2394,6 +2398,52 @@ func TestRunningCapReadsThroughTheBlockchainClient(t *testing.T) {
 	view, err := stp.readLaneCap(t.Context(), &capReadRequest{height: capTestTip})
 	require.NoError(t, err)
 	require.True(t, view.over(lane.Pack(capTestLane, capTestFirst-1)))
+}
+
+// A dropped child walked to from a mined parent stays out while another parent over the cap is still
+// in the pool, or while a block set block assembly keeps already mines the child itself.
+func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		overParent   bool
+		keptAsMined  bool
+		wantReadmits bool
+	}{
+		{"neither", false, false, true},
+		{"a parent over the cap still pooled", true, false, false},
+		{"mined by a kept block set", false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixture(t, true)
+
+			mined := createCapRecord(t, f.store.Store, 0x91, capFreshPosition)
+			child := createCapRecord(t, f.store.Store, 0x92, capFreshPosition+1)
+			drop := capDropsAt(capFreshPosition+1, child)
+			drop[child].TxInpoints = capInpoints(mined)
+
+			if c.overParent {
+				over := capTxHash("over-parent")
+				f.pool(t, capTx{over, capTxHash("over-grandparent"), capOverPosition})
+
+				both := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{mined, over}, []uint32{1, 0, 1, 0})
+				drop[child].TxInpoints = &both
+			}
+
+			if c.keptAsMined {
+				set := NewSortedHashSet(1)
+				require.NoError(t, set.Put(child))
+				require.NoError(t, set.Freeze(1))
+				f.stp.keepMinedSet(f.block(t, capTestTip, 2), set)
+			}
+
+			f.stp.RecordReloadCap(f.stp.laneCap.Load().tip, f.testCap(), drop)
+			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{mined: capTestTip}
+
+			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
+			f.requireInPool(t, c.wantReadmits, child)
+			require.Equal(t, !c.wantReadmits, f.stp.capDropped[child].inpoints != nil)
+		})
+	}
 }
 
 // A failed re-admission unlock is retried at the next re-admission, unless the cap dropped the
