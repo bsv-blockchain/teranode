@@ -6721,6 +6721,10 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 		var args []interface{}
 
 		if onLongestChain {
+			// A record without unmined_since is on the longest chain already: setMined cleared it for its
+			// block, and the mark would only restamp its delete height. It is left alone; a reorg's
+			// winners are mostly such records. The shortfall check below tells them from missing ones.
+			//
 			// hashes start at $1
 			var retention uint32
 			if s.settings != nil {
@@ -6764,13 +6768,13 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 					            CASE WHEN delete_at_height IS NULL OR delete_at_height < %[1]s THEN %[1]s ELSE delete_at_height END
 					        ELSE NULL
 					    END
-					WHERE hash IN %[2]s
+					WHERE hash IN %[2]s AND unmined_since IS NOT NULL
 				`, newDAH, inClause, eligible, minedFloor)
 				args = append([]interface{}{int64(currentBlockHeight) + 1, int64(retention)}, inArgs...)
 			} else {
 				// hashes start at $1
 				inClause, inArgs := buildINClause(chunk, 1)
-				q = fmt.Sprintf(`UPDATE transactions SET unmined_since = NULL WHERE hash IN %s`, inClause)
+				q = fmt.Sprintf(`UPDATE transactions SET unmined_since = NULL WHERE hash IN %s AND unmined_since IS NOT NULL`, inClause)
 				args = inArgs
 			}
 		} else {

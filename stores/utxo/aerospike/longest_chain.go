@@ -24,7 +24,9 @@ import (
 // goroutine churn and allocation overhead of per-chunk goroutines.
 //
 // Behavior:
-//   - onLongestChain=true: Clears unmined_since (transaction is mined on main chain)
+//   - onLongestChain=true: Clears unmined_since (transaction is mined on main chain). A record
+//     without it is on the longest chain already and is left alone, read but not written: its
+//     delete height is the one setMined stamped from its block's height.
 //   - onLongestChain=false: Leaves an existing unmined_since untouched. Only when the bin is
 //     absent (the transaction was mined and a reorg/reset moved its block off the longest
 //     chain) is it stamped, with utxo.BackdatedUnminedSince: current height minus
@@ -158,6 +160,33 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	batchWritePolicy := aerospike.NewBatchWritePolicy()
 	batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 
+	// A record without unmined_since is on the longest chain already: setMined cleared it for its
+	// block, and the mark would only restamp its delete height. The filter lets the server skip it
+	// with a read, not a replicated write. A reorg's winners are mostly such records.
+	//
+	// The resend of records a node rejected sub-op 14 for is not filtered: a node may have applied
+	// the mark before failing to answer, and only the write's own reply carries the delete height
+	// its pages must follow.
+	resendWritePolicy := batchWritePolicy
+
+	var onChainFilter *aerospike.Expression
+	if onLongestChain {
+		onChainFilter = aerospike.ExpBinExists(fields.UnminedSince.String())
+
+		// While the running cap runs the mark also unlocks (unlockOp below), so a locked record is let
+		// through too: the settle can finalize a locked creating record and clear its unmined_since.
+		if s.settings.UtxoStore.LaneMigration.Stamps() {
+			onChainFilter = aerospike.ExpOr(onChainFilter, aerospike.ExpAnd(
+				aerospike.ExpBinExists(fields.Locked.String()),
+				aerospike.ExpEq(aerospike.ExpBoolBin(fields.Locked.String()), aerospike.ExpBoolVal(true)),
+			))
+		}
+
+		filtered := *batchWritePolicy
+		filtered.FilterExpression = onChainFilter
+		batchWritePolicy = &filtered
+	}
+
 	batchSize := s.settings.UtxoStore.MaxMinedBatchSize
 	numChunks := (len(txHashes) + batchSize - 1) / batchSize
 	numWorkers := min(s.settings.UtxoStore.MaxMinedRoutines, numChunks)
@@ -272,6 +301,14 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 		}
 	}
 
+	// The native path takes the same filter, on a copy: the store's policy is shared by the other ops.
+	nativeWritePolicy := s.nativeOpBatchWritePolicy
+	if native && onChainFilter != nil {
+		filtered := *s.nativeOpBatchWritePolicy
+		filtered.FilterExpression = onChainFilter
+		nativeWritePolicy = &filtered
+	}
+
 	// Divide work evenly across workers (fewer goroutines, sequential batches within each)
 	rangeSize := (len(txHashes) + numWorkers - 1) / numWorkers
 
@@ -288,10 +325,10 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			// A native worker makes its expression slots only if a node rejects sub-op 14.
 			slotCount := min(batchSize, len(workerHashes))
 
-			var nativeSlots, exprSlots *longestChainSlots
+			var nativeSlots, exprSlots, resendSlots *longestChainSlots
 
 			if native {
-				nativeSlots = newLongestChainSlots(slotCount, s.nativeOpBatchWritePolicy, nativeOps)
+				nativeSlots = newLongestChainSlots(slotCount, nativeWritePolicy, nativeOps)
 			} else {
 				exprSlots = newLongestChainSlots(slotCount, batchWritePolicy, exprOps)
 			}
@@ -311,7 +348,15 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			// queues each external master's page follow-up from the DAH it reads, changed or not.
 			markBatch := func(useNative bool, chunk []chainhash.Hash, rejected []chainhash.Hash, resend bool) []chainhash.Hash {
 				slots := nativeSlots
-				if !useNative {
+
+				switch {
+				case !useNative && resend:
+					if resendSlots == nil {
+						resendSlots = newLongestChainSlots(slotCount, resendWritePolicy, exprOps)
+					}
+
+					slots = resendSlots
+				case !useNative:
 					if exprSlots == nil {
 						exprSlots = newLongestChainSlots(slotCount, batchWritePolicy, exprOps)
 					}
@@ -392,6 +437,8 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 
 					if useNative {
 						switch outcome, recErr := s.nativeMarkResult(batchRecord.BatchRec(), &res); outcome {
+						case nativeMarkOnChainAlready:
+							// filtered out: nothing written, so no page follows
 						case nativeMarkOK:
 							if restampDAH {
 								collectNativeMarkFollowUp(&followUps, states, &batchHashes[j], &res)
@@ -440,6 +487,10 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 						}
 
 						continue
+					}
+
+					if isFilteredOut(recErr) {
+						continue // on the longest chain already: nothing written, so no page follows
 					}
 
 					if errors.Is(recErr, aerospike.ErrKeyNotFound) {
@@ -764,6 +815,8 @@ const (
 	nativeMarkMissing
 	nativeMarkUnsupported
 	nativeMarkFailed
+	// nativeMarkOnChainAlready: the record had no unmined_since, so the mark's filter skipped it.
+	nativeMarkOnChainAlready
 )
 
 // nativeMarkResult reads one sub-op 14 result into res. A missing record comes back as
@@ -773,6 +826,8 @@ const (
 func (s *Store) nativeMarkResult(br *aerospike.BatchRecord, res *LuaMapResponse) (nativeMarkOutcome, error) {
 	if br.Err != nil {
 		switch {
+		case isFilteredOut(br.Err):
+			return nativeMarkOnChainAlready, nil
 		case isKeyNotFound(br.Err):
 			return nativeMarkMissing, nil
 		case hasResultCode(br.Err, types.PARAMETER_ERROR):
