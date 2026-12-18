@@ -257,7 +257,8 @@ var (
 
 	// prometheusValidatorShedUnwindUnownedRecord counts shed unwinds aborted on the
 	// spend-only (SkipUtxoCreation) shape because a record this call did not create is
-	// present, so its inputs must not be freed. Kept apart from the reappearance
+	// present, or on utxoset a spend to restore is at least half the retention old (a
+	// settled transaction's, whose record the pruner retired), so its inputs must not be freed. Kept apart from the reappearance
 	// counter deliberately: that one means a record came back after this call deleted
 	// it, while this one means a record was there all along — a different operator
 	// problem, and folding them would destroy the reappearance counter as the signal
@@ -702,7 +703,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "validator",
 			Name:      "shed_unwind_unowned_record_total",
-			Help:      "Number of shed unwinds aborted on the spend-only (SkipUtxoCreation) shape because a record this call did not create is present, so its inputs must not be freed",
+			Help:      "Number of shed unwinds aborted on the spend-only (SkipUtxoCreation) shape because a record this call did not create is present, or on utxoset a spend to restore is at least half the retention old, so its inputs must not be freed",
 		},
 	)
 

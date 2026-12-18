@@ -33,7 +33,8 @@ const (
 	// were reversed. Nothing was reversed.
 	UnwindReappeared
 	// UnwindUnownedRecord: the submission created nothing and the store holds a record of the
-	// transaction, which belongs to another submission. Nothing was reversed.
+	// transaction, which belongs to another submission, or (utxoset) a spend to restore is at least
+	// half the retention old, a settled transaction's. Nothing was reversed.
 	UnwindUnownedRecord
 	// UnwindAbsenceUnverified: nothing could establish that the store holds no record of the
 	// transaction before the spends were reversed. Nothing was reversed, except after a failed
