@@ -1291,10 +1291,9 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 		"a child of a dropped tx another miner has since mined is admitted")
 }
 
-// A child held for its parent over the cap rejoins the pool when a block mines the parent before the cap
-// drops it: a peer's block, one made of the pool's own subtrees, or one moved onto before the hold
-// lands. A parent mined as the cap's lock lands stays in the pool, and its child stays held until block
-// assembly moves onto the block that mines it.
+// A held child rejoins when a block mines its parent before the cap drops it (a peer's block, one of the
+// pool's own subtrees, or one moved onto before the hold lands); a parent mined as the lock lands keeps
+// its child held until the move onto the block that mines it.
 func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.T) {
 	for _, c := range []struct {
 		step          string

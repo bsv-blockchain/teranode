@@ -1923,6 +1923,64 @@ func (stp *SubtreeProcessor) noteCapParentsInOwnSubtrees(forgotten *capForgotten
 		return forgotten
 	}
 
+	// the parents are gathered under the dropped set's lock, but the subtrees are read without it: an
+	// arriving hold waits on that lock, and the subtrees belong to the processor goroutine this runs on
+	pooled := stp.pooledCapParents()
+	if len(pooled) == 0 {
+		return forgotten
+	}
+
+	inBlock := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
+	for _, subtree := range block.Subtrees {
+		inBlock[*subtree] = struct{}{}
+	}
+
+	mined := make([]chainhash.Hash, 0, len(pooled))
+
+	for _, subtree := range stp.chainedSubtrees {
+		if len(mined) == len(pooled) {
+			break
+		}
+
+		if _, shared := inBlock[*subtree.RootHash()]; !shared {
+			continue
+		}
+
+		for _, node := range subtree.Nodes {
+			if _, ok := pooled[node.Hash]; ok {
+				mined = append(mined, node.Hash)
+
+				if len(mined) == len(pooled) {
+					break
+				}
+			}
+		}
+	}
+
+	if len(mined) == 0 {
+		return forgotten
+	}
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	if forgotten == nil {
+		forgotten = &capForgotten{}
+	}
+
+	if forgotten.notes == nil {
+		forgotten.notes = make(map[chainhash.Hash]capNotePrior)
+	}
+
+	for _, hash := range mined {
+		forgotten.noteLocked(stp, hash, block.Height)
+	}
+
+	return forgotten
+}
+
+// pooledCapParents returns each parent of a dropped hash that is in the pool and not dropped itself.
+func (stp *SubtreeProcessor) pooledCapParents() map[chainhash.Hash]struct{} {
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
@@ -1944,38 +2002,7 @@ func (stp *SubtreeProcessor) noteCapParentsInOwnSubtrees(forgotten *capForgotten
 		}
 	}
 
-	if len(pooled) == 0 {
-		return forgotten
-	}
-
-	inBlock := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
-	for _, subtree := range block.Subtrees {
-		inBlock[*subtree] = struct{}{}
-	}
-
-	for _, subtree := range stp.chainedSubtrees {
-		if _, shared := inBlock[*subtree.RootHash()]; !shared {
-			continue
-		}
-
-		for _, node := range subtree.Nodes {
-			if _, ok := pooled[node.Hash]; !ok {
-				continue
-			}
-
-			if forgotten == nil {
-				forgotten = &capForgotten{}
-			}
-
-			if forgotten.notes == nil {
-				forgotten.notes = make(map[chainhash.Hash]capNotePrior)
-			}
-
-			forgotten.noteLocked(stp, node.Hash, block.Height)
-		}
-	}
-
-	return forgotten
+	return pooled
 }
 
 // forgetMinedCapDrops forgets the dropped hashes a block mines and notes them, and every parent of a
