@@ -568,8 +568,7 @@ func unwindFixture(t *testing.T, s *Store, ctx context.Context) (p, c *bt.Tx) {
 // or a refusal never leaves the inputs free while the record survives, or the record gone while
 // the inputs stay taken. After an unwind the same transaction is accepted again.
 func TestDeleteCompleteAndUnspend(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
+	// Sequential: it swaps the package-level unwindCommit hook, which a parallel store would see.
 	s, ctx := newTestStore(t)
 
 	commit0 := unwindCommit

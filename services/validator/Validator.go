@@ -4967,7 +4967,8 @@ func (v *Validator) bip68Active(blockHeight uint32) bool {
 // dropped the spends. It is reached only while the validator can still read every spent parent
 // output, which on utxoset is from the journal or the parent's body, about 288 blocks. After that
 // the parent-output read refuses the resubmission first, as a missing output or a missing
-// parent, and this lookup never runs.
+// parent, and this lookup never runs. At the utxoset lanes stage the pruner also retires a mined
+// transaction's identity row once all its spends are a full retention old, and the lookup then misses.
 //
 // It answers the way the ErrTxExists path above does, because that is the answer the same
 // resubmission gets while the journal still has the spends (the store reads them as a replay

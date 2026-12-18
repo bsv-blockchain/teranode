@@ -283,8 +283,8 @@ SELECT k FROM claim`
 // containment row or output is refused before the claim, in the spend phase
 // (refuseRecreatedReplays); at the lanes stage blocks above the checkpoint write no containment
 // rows, so that refusal is what stops a re-offer there. It runs only where the spends come before the
-// create: a below-checkpoint list that creates a transaction before spending (writeCreateThenSpend)
-// is not refused.
+// create: a below-checkpoint list that creates a transaction before spending (netBelowChunk) is not
+// refused.
 const referenceClaimReach = 2_016
 
 // claimFloor is the lower bound, a height, of the create claims' containment probe: a scalar

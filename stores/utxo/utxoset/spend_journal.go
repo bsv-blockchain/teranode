@@ -57,9 +57,10 @@ var spendJournalHashWays = 1
 // gone (Validator.knownTxResubmission): an unmined transaction keeps its identity row while it
 // waits, and a mined one keeps its block on its unspent coins. That lookup is reached only while
 // the spent parent outputs can still be read, about 288 blocks on this store, so a resubmission
-// older than that is refused by the parent-output read either way. At mainnet heights near 876,000
-// a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and filled a
-// disk on 2026-09-27.
+// older than that is refused by the parent-output read either way. At the lanes stage the pruner can
+// also retire a mined transaction's identity row (retireBatch), and the lookup then misses it. At
+// mainnet heights near 876,000 a 288-block partition holds about 36 GB, so the 1440-block journal
+// was 214 GB and filled a disk on 2026-09-27.
 //
 // Steady-state leaf count is retention/SpendJournalPartitionBlocks + 1 = 2 tables.
 const DefaultSpendJournalRetentionBlocks = 288
