@@ -588,10 +588,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // (carryUnminedBodySQL). At lanes that read is laneIdentsSQL: it walks each leaf's primary key in
 // txid order, with the marker and the height as filters, takes each row's lane position, and the
 // lane index judges it (lanereader.PruneJudge.Retire). Take transaction T created at height
-// 1,000 at lane 7 position 500, with the pruner at 1,400 and the index tip at 1,420. If block 1,300
-// took position 500, it is 120 deep and at or below the pruner's height, so T's identity row is
-// deleted. Had block 1,350 taken it, T would be 70 deep and its row would stay, its body carried as
-// today. A row only a fork block took, no block took, the index cannot judge, or with no position
+// 1,000 at lane 7 position 500, with the pruner at 1,400, the index tip at 1,420 and the retention
+// 288. If block 1,100 took position 500, it is 320 deep and at or below the pruner's height, so T's
+// identity row is deleted. Had block 1,300 taken it, T would be 120 deep, short of the retention,
+// and its row would stay, its body carried as today. A row only a fork block took, no block took, the index cannot judge, or with no position
 // stays too.
 //
 // The rest follows without a rule of its own. The copy-forward carries the spends of every
@@ -920,30 +920,30 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 
 	j.Time(start)
 
-	if height >= wait {
-		held, err := s.youngSpenders(ctx, byLeaf[:], height-wait)
-		if err != nil {
-			s.logger.Warnf("[utxoset] lane rule: read the spends of the settled identity rows: %v; they stay and their bodies are carried", err)
-		}
+	// Below the wait no row is a candidate, since each was created at height 0 or later, so the young
+	// spend floor stops at 0 there.
+	held, probeErr := s.youngSpenders(ctx, byLeaf[:], height-min(height, wait))
+	if probeErr != nil {
+		s.logger.Warnf("[utxoset] lane rule: read the spends of the settled identity rows: %v; they stay and their bodies are carried", probeErr)
+	}
 
-		for leaf := range byLeaf {
-			k := &byLeaf[leaf]
-			n := 0
+	for leaf := range byLeaf {
+		k := &byLeaf[leaf]
+		n := 0
 
-			for x, txid := range k.txids {
-				if _, ok := held[string(txid)]; ok || err != nil {
-					keep[k.rows[x]] = true
-					young++
+		for x, txid := range k.txids {
+			if _, ok := held[string(txid)]; ok || probeErr != nil {
+				keep[k.rows[x]] = true
+				young++
 
-					continue
-				}
-
-				k.txids[n], k.pos[n], k.rows[n], k.inputs[n] = txid, k.pos[x], k.rows[x], k.inputs[x]
-				n++
+				continue
 			}
 
-			k.txids, k.pos, k.rows, k.inputs = k.txids[:n], k.pos[:n], k.rows[:n], k.inputs[:n]
+			k.txids[n], k.pos[n], k.rows[n], k.inputs[n] = txid, k.pos[x], k.rows[x], k.inputs[x]
+			n++
 		}
+
+		k.txids, k.pos, k.rows, k.inputs = k.txids[:n], k.pos[:n], k.rows[:n], k.inputs[:n]
 	}
 
 	for leaf := range byLeaf {
