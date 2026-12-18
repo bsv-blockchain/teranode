@@ -879,10 +879,10 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // replay finds too young to refuse. The refusal's age is half the retention, so while the undo copy is
 // kept, a replay up to that many blocks below height (a short fork, or a validator behind the pruner)
 // gets 78. A copy stamped late in its journal partition can drop in the retiring pass itself; a replay
-// then finds the spender's parent gone and gets TX_NOT_FOUND. Two routes create it again: a
-// below-checkpoint list that also holds its parent creates before any spend is read (netBelowChunk),
-// and a create-only conflicting write after ErrSpent, when its parent keeps live outputs. young counts
-// the settled rows kept so.
+// then gets TX_NOT_FOUND when the spender's parent is gone too, and ErrSpent when the parent keeps
+// live outputs. Two routes create it again: a below-checkpoint list that also holds its parent
+// creates before any spend is read (netBelowChunk), and a create-only conflicting write after
+// ErrSpent, when its parent keeps live outputs. young counts the settled rows kept so.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 

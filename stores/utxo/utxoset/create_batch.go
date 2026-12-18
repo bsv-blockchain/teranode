@@ -279,12 +279,12 @@ SELECT k FROM claim`
 // spent transaction re-offered as unmined passes its spend phase as a replay of its own spends
 // while the undo copies of the outputs it spent exist, up to 1,728 blocks after the spend, and
 // the spend is at or after the height it was mined at, so a reach of 2,016 covers every such
-// replay. The lookup floor of 576 would not. A replay by a transaction with no identity row,
-// containment row or output is refused before the claim, in the spend phase
-// (refuseRecreatedReplays); at the lanes stage blocks above the checkpoint write no containment
-// rows, so that refusal is what stops a re-offer there. It runs only where the spends come before the
-// create: a below-checkpoint list that creates a transaction before spending (netBelowChunk) is not
-// refused.
+// replay. The lookup floor of 576 would not. A historical replay (a spend at least half the
+// retention old) by a transaction with no identity row, containment row or output is refused before
+// the claim, in the spend phase (refuseRecreatedReplays), and a younger one goes on to the claim.
+// At the lanes stage blocks above the checkpoint write no containment rows, so that refusal is what
+// stops a historical re-offer there. It runs only where the spends come before the create: a
+// below-checkpoint list that creates a transaction before spending (netBelowChunk) is not refused.
 const referenceClaimReach = 2_016
 
 // claimFloor is the lower bound, a height, of the create claims' containment probe: a scalar
