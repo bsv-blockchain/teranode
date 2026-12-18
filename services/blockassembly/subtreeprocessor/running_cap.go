@@ -2091,8 +2091,12 @@ func (stp *SubtreeProcessor) pooledCapParents() (pooled, pooledDrops map[chainha
 // (capMoveMined). It returns what it changed, nil for nothing, for a move that fails afterwards to put
 // back (restoreForgottenCapDrops).
 func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet, height uint32, onto, parent *chainhash.Hash) *capForgotten {
-	forgotten := stp.forgetCapDropsMinedBy(mined, height)
+	return stp.recordCapMove(stp.forgetCapDropsMinedBy(mined, height), onto, parent)
+}
 
+// recordCapMove is forgetMinedCapDrops' record, at lanes, of the move onto onto from parent with the
+// lane positions of the drops forgotten holds. It returns forgotten, made when nil at lanes.
+func (stp *SubtreeProcessor) recordCapMove(forgotten *capForgotten, onto, parent *chainhash.Hash) *capForgotten {
 	if onto == nil || parent == nil || stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return forgotten
 	}

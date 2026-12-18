@@ -9100,9 +9100,11 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		}()
 	}
 
-	// so are the running cap's: a mined drop's children may join the pool
-	forgotten := stp.forgetMinedCapDrops(transactionMap, block.Height, block.Header.Hash(), block.Header.HashPrevBlock)
-	if forgotten = stp.noteCapParentsInOwnSubtrees(forgotten, block); forgotten != nil {
+	// so are the running cap's: a mined drop's children may join the pool. Those in the subtrees the
+	// block shares with the pool are forgotten before the move is recorded, so it holds their positions.
+	forgotten := stp.forgetCapDropsMinedBy(transactionMap, block.Height)
+	forgotten = stp.noteCapParentsInOwnSubtrees(forgotten, block)
+	if forgotten = stp.recordCapMove(forgotten, block.Header.Hash(), block.Header.HashPrevBlock); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)

@@ -1367,6 +1367,11 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 
 			hold()
 
+			if c.childPooled && c.step == "lanes" {
+				f.stp.lockPendingCapDrops(t.Context())
+				require.True(t, f.store.isLocked(child), "the hold's lock landed")
+			}
+
 			mines := []chainhash.Hash{parent}
 
 			switch {
@@ -1391,7 +1396,17 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 				f.requireInPool(t, false, parent, child)
 				require.NotContains(t, f.stp.capDropped, child)
 				require.Zero(t, f.stp.capDroppedCount.Load())
-				require.False(t, f.store.isLocked(child), "the lock the hold took goes with the move")
+				require.Zero(t, f.stp.capPendingLock, "a lock still pending is not left counted")
+
+				if c.step == "lanes" {
+					// no block writes the record at lanes: block assembly unlocks it, and the move it
+					// records holds its position for the lane judge
+					require.False(t, f.store.isLocked(child), "the lock the hold took goes with the move")
+
+					moves := f.stp.capMoveMined.Load()
+					require.NotNil(t, moves)
+					require.Contains(t, (*moves)[len(*moves)-1].positions, capFreshPosition)
+				}
 
 				return
 			}
