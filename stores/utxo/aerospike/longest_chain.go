@@ -25,8 +25,9 @@ import (
 //
 // Behavior:
 //   - onLongestChain=true: Clears unmined_since (transaction is mined on main chain). A record
-//     without it is on the longest chain already and is left alone, read but not written: its
-//     delete height is the one setMined stamped from its block's height.
+//     without it is on the longest chain already and is left alone, read but not written, delete
+//     height included: none while an output is unspent, otherwise the stamp setMined or a later
+//     spend gave it.
 //   - onLongestChain=false: Leaves an existing unmined_since untouched. Only when the bin is
 //     absent (the transaction was mined and a reorg/reset moved its block off the longest
 //     chain) is it stamped, with utxo.BackdatedUnminedSince: current height minus

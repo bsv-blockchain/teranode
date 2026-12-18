@@ -6722,7 +6722,8 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 
 		if onLongestChain {
 			// A record without unmined_since is on the longest chain already: setMined cleared it for its
-			// block, and the mark would only restamp its delete height. It is left alone; a reorg's
+			// block, and the mark would only restamp its delete height, if it has one (none while an output
+			// is unspent). It is left alone; a reorg's
 			// winners are mostly such records. The shortfall check below tells them from missing ones.
 			//
 			// hashes start at $1
