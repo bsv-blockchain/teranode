@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1603,4 +1604,19 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, retired+2, retiredTotal(t))
 	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
+}
+
+// warnRecorder keeps the warnings a store logs.
+type warnRecorder struct {
+	ulogger.TestLogger
+
+	mu    sync.Mutex
+	warns []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.warns = append(w.warns, fmt.Sprintf(format, args...))
 }

@@ -80,7 +80,7 @@ func (s *Store) journalKeep() uint32 {
 	}
 
 	s.journalRaised.Do(func() {
-		s.logger.Infof("[utxoset] at utxostore_laneMigration lanes the spend journal keeps %d blocks, global_blockHeightRetention, not the %d of utxostore_spendJournalRetentionBlocks: a settled transaction retires only once its undo copies are a retention old",
+		s.logger.Infof("[utxoset] at utxostore_laneMigration lanes the spend journal keeps %d blocks, the UTXO store retention, not the %d of utxostore_spendJournalRetentionBlocks: a settled transaction retires only once its undo copies are a retention old",
 			s.replayRetention(), s.journalRetention)
 	})
 

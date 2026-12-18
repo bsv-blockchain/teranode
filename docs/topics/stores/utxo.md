@@ -363,7 +363,7 @@ Aerospike:
 [SPEND][<spender>] refusing vout <vout> of <parent> as a replay of a pruned transaction: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record
 ```
 
-The utxoset store applies the same age rule with three differences. Its retention is `global_blockHeightRetention` alone: it does not apply `utxostore_blockHeightRetentionAdjustment`, and it refuses to start below a retention of 2, so the rule is never off. It measures from the newest height its spend journal recorded the spend at. It refuses only a call that creates the spender, and only when the store holds no identity row, no output and no containment row at or above its claim floor for the spender; a spend-only call that replays a spend passes. It logs one Warn line per refused input:
+The utxoset store applies the same age rule with three differences. Its retention is the UTXO store retention, `global_blockHeightRetention` plus `utxostore_blockHeightRetentionAdjustment`, and it refuses to start below a retention of 2, so the rule is never off. It measures from the newest height its spend journal recorded the spend at. It refuses only a call that creates the spender, and only when the store holds no identity row, no output and no containment row at or above its claim floor for the spender; a spend-only call that replays a spend passes. It logs one Warn line per refused input:
 
 ```text
 [utxoset][Spend] refusing <parent>:<vout> as a replay of pruned transaction <spender>: spend recorded at <recorded height>, incoming at <incoming height>, spender has no record

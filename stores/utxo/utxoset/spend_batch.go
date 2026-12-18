@@ -991,9 +991,10 @@ func probeOrder(items []int, ids []*chainhash.Hash) {
 }
 
 // replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
-// retires a spender and the journal's floor at lanes (journalKeep) all read: the store's own,
-// global_blockHeightRetention without the adjustment this store does not apply (deriveHorizons), so
-// one value drives the horizons, the refusal, the wait and the floor. New refuses a retention below MinRetentionBlocks, so on an opened store the rule is never off.
+// retires a spender and the journal's floor at lanes (journalKeep) all read: the store's own, the
+// UTXO store retention with utxostore_blockHeightRetentionAdjustment applied (deriveHorizons), so one
+// value drives the horizons, the refusal, the wait and the floor. New refuses a retention below
+// MinRetentionBlocks, so on an opened store the rule is never off.
 func (s *Store) replayRetention() uint32 {
 	return s.bodyRetention
 }

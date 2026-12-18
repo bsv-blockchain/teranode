@@ -734,7 +734,7 @@ type laneRetirement struct {
 //
 // The judge's depth is min(settle depth, journalKeep). The settle depth is the network's coinbase
 // maturity. At lanes journalKeep is at least the retention, so the depth is below the settle depth
-// only when global_blockHeightRetention is below it. Retiring a spender ends the carry of its undo
+// only when the UTXO store retention is below it. Retiring a spender ends the carry of its undo
 // copies, which live journalKeep, so the depth is never longer than that.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
