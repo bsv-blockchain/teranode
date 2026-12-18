@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -2249,4 +2250,30 @@ func TestNegotiateData1Stream_AReplyThatIsNotAStreamAckFails(t *testing.T) {
 
 	err := negotiateData1Stream(conn, []byte{0x01}, chaincfg.MainNetParams.Net, time.Second)
 	require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "want the wrong-reply error, got %v", err)
+}
+
+// TestNewServer_DataDirFromSettings pins that the legacy data directory comes from
+// Settings.Legacy.WorkingDir, not the raw config, so a Settings built in code or with
+// another context moves peers.json and legacy-peer-rates.json.
+func TestNewServer_DataDirFromSettings(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	dir := t.TempDir()
+	fromSettings := filepath.Join(dir, "from-settings")
+	fromRawConfig := filepath.Join(dir, "from-raw-config")
+	tSettings.Legacy.WorkingDir = fromSettings
+	rawConfig := &fakeSettingsConfig{values: map[string]string{"legacy_workingDir": fromRawConfig}}
+
+	// newServer sets the package-level cfg and network params; restore them so this
+	// test doesn't leak state into other tests in the package.
+	origCfg, origParams, origRegtest := cfg, activeNetParams, regressionNetParams
+	t.Cleanup(func() { cfg, activeNetParams, regressionNetParams = origCfg, origParams, origRegtest })
+
+	// The portless listen address stops newServer right after it creates the data
+	// directory, before it needs any client.
+	_, err := newServer(t.Context(), ulogger.TestLogger{}, tSettings, rawConfig,
+		nil, nil, nil, nil, nil, nil, nil, nil, []string{"no-port"}, "http://localhost:8090")
+	require.ErrorContains(t, err, "missing port")
+
+	require.DirExists(t, fromSettings)
+	require.NoDirExists(t, fromRawConfig)
 }

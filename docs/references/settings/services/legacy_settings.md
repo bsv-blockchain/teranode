@@ -25,7 +25,7 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 
 | Setting | Type | Loader fallback | settings.conf | Environment Variable | Usage |
 |---------|------|-----------------|---------------|---------------------|-------|
-| WorkingDir | string | "../../data" | `${DATADIR}/legacy` | legacy_workingDir | Directory for legacy peer data, resolved to an absolute path and created at startup. Holds the address book when SavePeers is true. Read from the config directly, not through the settings struct |
+| WorkingDir | string | "../../data" | `${DATADIR}/legacy` | legacy_workingDir | Directory for legacy peer data, resolved to an absolute path and created at startup. Holds the address book when SavePeers is true, and legacy-peer-rates.json |
 | ListenAddresses | []string | [] | not set | legacy_listen_addresses | Pipe-separated addresses to accept wire-protocol peers on. Empty falls back to the node's outbound interface IP and the network's default port |
 | ConnectPeers | []string | [] | not set | legacy_connect_peers | Pipe-separated peers to dial. A non-empty list puts the node in connect-only mode |
 | OrphanEvictionDuration | time.Duration | 10m | not set | legacy_orphanEvictionDuration | How long an orphan transaction is held. On eviction it gets one last validation attempt |
