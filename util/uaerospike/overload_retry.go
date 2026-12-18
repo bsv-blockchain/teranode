@@ -374,7 +374,13 @@ func neverApplied(err error) bool {
 		}
 
 		switch ae.ResultCode {
-		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE, types.MAX_RETRIES_EXCEEDED:
+		case types.DEVICE_OVERLOAD:
+			// A batch record's server answer is one link, flagged in doubt when an earlier attempt
+			// was sent; that attempt is not in the chain, so the link cannot vouch for it.
+			if ae.InDoubt && ae.Unwrap() == nil {
+				return false
+			}
+		case types.MAX_ERROR_RATE, types.MAX_RETRIES_EXCEEDED:
 		default:
 			return false
 		}
