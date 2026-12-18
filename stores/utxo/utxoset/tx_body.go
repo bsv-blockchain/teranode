@@ -19,7 +19,7 @@ import (
 const TxBodyPartitionBlocks = 48
 
 // DefaultTxBodyRetentionBlocks is how long the serialized bytes are kept at the reference retention.
-// The store keeps them for global_blockHeightRetention, whatever it is set to (see deriveHorizons).
+// The store keeps them for the UTXO store retention, whatever it is set to (see deriveHorizons).
 //
 // 288, which is global_blockHeightRetention, and it is not a number this store chose. It is
 // the horizon at which subtree files are deleted, past which the node physically cannot

@@ -19,7 +19,8 @@ import (
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
 // settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
-// below its lane's floor, which only holds positions at least 100 deep. Take parent P at lane 7
+// below its lane's floor, which only holds positions at least the fold depth deep (lane.FoldDepth,
+// never less than 100). Retire judges at the retention instead (RetireJudge). Take parent P at lane 7
 // position 500, spent by C at lane 9 position 40, with the tip at 1,300 and retention 288, so the
 // depth is 100. Block 1,150 took P and block 1,190 took C: both are more than 100 deep, so P may go.
 // Had block 1,250 taken C, C would be 50 deep: P stays, counted spender_shallow. Had only a fork block

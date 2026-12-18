@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -20,10 +21,11 @@ import (
 // being block assembly's current block. A record a row of that chain takes is mined and is not
 // loaded; one whose unmined_since is still set goes to the reload's repair, as a record whose block
 // IDs say mined does today. A record that reads unmined is loaded, and the running cap
-// (running_cap.go) then, where it acts, skips, locked, one below its lane's cap grant and one whose
-// carried parent position is such a record; at lanes it only counts them. A record written before
-// the cap is not read: where the cap acts it is below its lane's cap grant, and at lanes, where the
-// cap only counts, the reload leaves it out of the pool unlocked. A conflict loser and a coinbase no row takes are not loaded. The window
+// (running_cap.go), which acts at rows and lanes, then skips, locked, one below its lane's cap grant
+// and one whose carried parent position is such a record. At lanes a record a row takes that reads
+// locked is unlocked (minedLocked). A record outside the window (on Aerospike, last updated before
+// its start; on utxoset, created below the cap's scan height and not carried) is not read, so the
+// reload neither loads, locks nor unlocks it (bsv-blockchain/teranode#2593). A conflict loser and a coinbase no row takes are not loaded. The window
 // is read through the reload's existing seam, as an UnminedTxIterator, so the sort, the parent check,
 // the unlock and the conflict handling are today's.
 //
@@ -166,6 +168,14 @@ type laneWindowLoad struct {
 	repairsUnminedSince bool
 	// capActs is reloadCap.acts: the cap skips and locks what is over it, and does not only count it.
 	capActs bool
+	// rc is the reload's cap, given minedLocked once the read ends.
+	rc *reloadCap
+	// minedLocked holds, at lanes where the cap acts, the records the rows call mined that were read
+	// locked. No block unlocks a record at lanes, so the cap's lock of one mined since (a crash after
+	// block assembly's move onto that block, before its queued unlock) is undone here, for a record
+	// the window reads.
+	minedLocked []chainhash.Hash
+	handedOver  bool
 
 	batches chan []*utxo.UnminedTransaction
 	cancel  context.CancelFunc
@@ -212,6 +222,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		judge:               laneWindowJudge{view: view, caps: laneCapGrants(rc.laneCap)},
 		repairsUnminedSince: !b.settings.UtxoStore.LaneMigration.StopsMinedWrites(),
 		capActs:             rc.acts,
+		rc:                  rc,
 		batches:             make(chan []*utxo.UnminedTransaction, 4),
 		done:                make(chan struct{}),
 		counts:              map[string]uint64{},
@@ -291,6 +302,10 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				rec.Tx.Mined = true
 				out = append(out, rec.Tx)
 			}
+
+			if rec.Tx.Locked && l.capActs && !l.repairsUnminedSince {
+				l.minedLocked = append(l.minedLocked, rec.Hash)
+			}
 		case laneRecCapped:
 			if l.capActs {
 				// The cap skips and locks it without its parents, so a record whose parents could not
@@ -362,6 +377,11 @@ func (l *laneWindowLoad) Next(ctx context.Context) ([]*utxo.UnminedTransaction, 
 
 	if l.err != nil {
 		return nil, errors.NewProcessingError("[loadUnminedTransactions] reading the lane window from %s (height %d)", l.window.From.UTC().Format(time.RFC3339Nano), l.window.FromHeight, l.err)
+	}
+
+	if !l.handedOver {
+		l.handedOver = true
+		l.rc.minedLocked = append(l.rc.minedLocked, l.minedLocked...)
 	}
 
 	return nil, nil

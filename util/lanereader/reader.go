@@ -99,8 +99,8 @@ type Source interface {
 
 // Reader is one process's index of the lane map and the counts of its answers.
 type Reader struct {
-	logger      ulogger.Logger
-	source      Source
+	logger ulogger.Logger
+	source Source
 	// settleDepth is the coinbase maturity: the deepest PruneJudge's rule asks for, and how long a
 	// side index lives. foldDepth is how deep the index folds a block (lane.FoldDepth), never less.
 	settleDepth uint32

@@ -89,7 +89,7 @@ const responseIdempotentLanePos = "idempotentLanePos"
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v78" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v79" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 

@@ -87,7 +87,7 @@ func TestCheckLaneCap(t *testing.T) {
 
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
 // node mid-conversion keeps counting what is missing instead of refusing it. The running cap acts
-// under strict lane input except at lanes, where a block no longer clears the mark its lock reads.
+// under strict lane input, at lanes too, where it judges mined state from the lane index.
 func TestLaneStrict(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -101,8 +101,8 @@ func TestLaneStrict(t *testing.T) {
 		{"shadow", LaneMigrationShadow, false, false, false},
 		{"shadow with the conversion finished", LaneMigrationShadow, true, true, true},
 		{"rows", LaneMigrationRows, false, true, true},
-		{"lanes", LaneMigrationLanes, false, true, false},
-		{"lanes with the conversion finished", LaneMigrationLanes, true, true, false},
+		{"lanes", LaneMigrationLanes, false, true, true},
+		{"lanes with the conversion finished", LaneMigrationLanes, true, true, true},
 		{"unknown value", LaneMigration("on"), true, false, false},
 	}
 

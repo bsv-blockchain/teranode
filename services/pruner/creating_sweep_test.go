@@ -114,6 +114,13 @@ type fakeSweepStore struct {
 	spendReadErr error
 	// spendScript, when set, is popped once per SpendAndCreate call in place of spendErr and spendSpends.
 	spendScript []scriptedSpend
+	// parentReads and parentReadErrs answer BatchDecorate by hash, a hash in neither not found, and
+	// decorateErr fails the whole call. With all three unset BatchDecorate is the null store's.
+	parentReads    map[chainhash.Hash]*meta.Data
+	parentReadErrs map[chainhash.Hash]error
+	decorateErr    error
+	// largestDecorate is the most items one BatchDecorate call was given.
+	largestDecorate int
 }
 
 // scriptedSpend is one SpendAndCreate answer of fakeSweepStore.spendScript.
@@ -195,6 +202,33 @@ func (f *fakeSweepStore) SetLocked(_ context.Context, txHashes []chainhash.Hash,
 		}
 
 		f.unlocked = append(f.unlocked, txHashes...)
+	}
+
+	return nil
+}
+
+func (f *fakeSweepStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
+	if f.parentReads == nil && f.parentReadErrs == nil && f.decorateErr == nil {
+		return f.NullStore.BatchDecorate(ctx, items, requested...)
+	}
+
+	f.largestDecorate = max(f.largestDecorate, len(items))
+
+	if f.decorateErr != nil {
+		return f.decorateErr
+	}
+
+	for _, item := range items {
+		if err, ok := f.parentReadErrs[item.Hash]; ok {
+			item.Err = err
+		} else if md, ok := f.parentReads[item.Hash]; ok {
+			if md != nil {
+				snapshot := *md
+				item.Data = &snapshot
+			}
+		} else {
+			item.Err = errors.NewTxNotFoundError("not found")
+		}
 	}
 
 	return nil
@@ -2007,6 +2041,159 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	}
 }
 
+// Under strict lane input the sweep's announce tells block assembly, as the validator does, the lane
+// position of each parent still marked unmined, in parent order and zero for the others, so the
+// running cap can hold a child of a capped parent. A parent read that fails leaves the record owed.
+func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	p1, p2, p3, p4 := chainhash.Hash{0xa1}, chainhash.Hash{0xa2}, chainhash.Hash{0xa3}, chainhash.Hash{0xa4}
+	posA, posB, posC := lane.Pack(3, 11), lane.Pack(3, 12), lane.Pack(5, 13)
+
+	unmined := map[chainhash.Hash]*meta.Data{
+		p1: {UnminedSince: 90, LanePosition: posA},
+		p2: {LanePosition: posB}, // mined: no unmined mark
+		p3: {UnminedSince: 95, LanePosition: posC},
+		// p4 is gone, so mined
+	}
+
+	cases := map[string]struct {
+		migration   settings.LaneMigration
+		reads       map[chainhash.Hash]*meta.Data
+		readErrs    map[chainhash.Hash]error
+		decorateErr error
+		want        []uint64
+		announced   bool
+	}{
+		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
+		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
+		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
+		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
+		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
+		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeSweepStore{NullStore: ns, parentReads: tc.reads, parentReadErrs: tc.readErrs, decorateErr: tc.decorateErr}
+			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: 1}
+
+			s := newSweepServer(t, store)
+			s.settings.UtxoStore.LaneMigration = tc.migration
+			s.blockAssemblyClient = ba
+
+			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}}
+			done := s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second})
+
+			if !tc.announced {
+				require.False(t, done)
+				require.Zero(t, ba.calls, "a record whose parents cannot be read is not announced")
+				require.Equal(t, stageAnnounce, entry.stage, "and its announce is still owed")
+				require.Empty(t, store.unlocked, "and it stays locked")
+
+				return
+			}
+
+			require.True(t, done)
+			require.Len(t, ba.parents, 2, "the announce and its retry")
+
+			for _, got := range ba.parents {
+				require.Equal(t, tc.want, got)
+			}
+		})
+	}
+
+	t.Run("more parents than one batch read takes", func(t *testing.T) {
+		parents := make([]chainhash.Hash, 2*creatingListReadBatch+5)
+		for i := range parents {
+			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
+		}
+
+		first, last := parents[0], parents[len(parents)-1]
+		store := &fakeSweepStore{NullStore: ns, parentReads: map[chainhash.Hash]*meta.Data{
+			first: {UnminedSince: 90, LanePosition: posA},
+			last:  {UnminedSince: 90, LanePosition: posC},
+		}}
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+		s := newSweepServer(t, store)
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+
+		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}}
+		require.True(t, s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second}))
+
+		require.LessOrEqual(t, store.largestDecorate, creatingListReadBatch, "the parents are read in bounded batches")
+		require.LessOrEqual(t, creatingListReadBatch, 5000, "one batch stays within Aerospike's default 5,000 keys a server")
+
+		want := make([]uint64, len(parents))
+		want[0], want[len(want)-1] = posA, posC
+		require.Equal(t, [][]uint64{want}, ba.parents, "each parent keeps its place across the batches")
+
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := s.unminedParentLanePositions(cancelled, entry.inpoints)
+		require.ErrorIs(t, err, context.Canceled, "a cancelled sweep stops between batches")
+	})
+}
+
+// The parent read serves only the announce, so it comes after the roll-forward: a refused read still
+// lets an unwinnable record roll back, and a finalized record keeps its announce owed on the retry
+// list, as a failed announce does.
+func TestSweepCreatingTxsRefusedParentReadOnlyHoldsTheAnnounce(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	parent := chainhash.Hash{0xd1}
+
+	for name, unwinnable := range map[string]bool{"a winnable record": false, "an unwinnable record": true} {
+		t.Run(name, func(t *testing.T) {
+			txA := oneOutputTx(1)
+			hashA := *txA.TxIDChainHash()
+
+			store := &fakeSweepStore{
+				NullStore:   ns,
+				stale:       []chainhash.Hash{hashA},
+				getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}}},
+				parentReads: map[chainhash.Hash]*meta.Data{parent: {UnminedSince: 90}}, // unmined, no lane position
+			}
+			if unwinnable {
+				store.spendErr, store.spendSpends = errors.ErrSpent, []*utxo.Spend{{Vout: 8, Err: errors.ErrSpent}}
+			}
+
+			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+
+			s := newSweepServer(t, store)
+			s.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+			s.blockAssemblyClient = ba
+			s.sweepCreatingTxs(context.Background(), 500)
+
+			require.Zero(t, ba.calls, "the record is not announced")
+
+			if unwinnable {
+				require.Equal(t, []string{"begin", "unspend", "release", "end"}, store.events, "the refused read does not hold back the rollback, which runs to its end")
+				require.Equal(t, []chainhash.Hash{hashA}, store.ended)
+				require.Empty(t, store.finalized)
+
+				return
+			}
+
+			require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
+			require.Empty(t, store.unlocked, "it stays locked")
+
+			s.handOffMu.Lock()
+			defer s.handOffMu.Unlock()
+
+			require.Len(t, s.handOffs, 1, "its announce is owed on the retry list")
+			require.Equal(t, stageAnnounce, s.handOffs[0].stage)
+		})
+	}
+}
+
 // flakyBlockAssembly fails the first failures Store calls, or all of them when failures is negative,
 // and records each call with the validated height it named.
 type flakyBlockAssembly struct {
@@ -2016,13 +2203,15 @@ type flakyBlockAssembly struct {
 	calls    int
 	heights  []uint32
 	lanes    []uint64
+	parents  [][]uint64
 	onStore  func()
 }
 
-func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, _ []uint64) (bool, error) {
+func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
 	f.calls++
 	f.heights = append(f.heights, validatedHeight)
 	f.lanes = append(f.lanes, lanePosition)
+	f.parents = append(f.parents, unminedParents)
 
 	if f.onStore != nil {
 		f.onStore()

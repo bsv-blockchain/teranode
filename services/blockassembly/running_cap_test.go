@@ -64,6 +64,35 @@ type capPositionStore struct {
 	// more hashes than it, while set
 	lockHang     bool
 	lockHangOver int
+	// unlockMissing fails an unlock that names a record the store does not hold, as Aerospike does;
+	// pruneBeforeUnlock deletes its records at the first unlock, as the pruner may after a read
+	unlockMissing     bool
+	pruneBeforeUnlock []chainhash.Hash
+	// decorateDelay slows each BatchDecorate that succeeds and has it ignore its context, as Aerospike's does
+	decorateDelay time.Duration
+}
+
+// SetLocked fails an unlock naming a missing record, while unlockMissing is set, and unlocks nothing.
+func (s *capPositionStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, setValue bool) error {
+	if !setValue {
+		for _, hash := range s.pruneBeforeUnlock {
+			if err := s.Store.Delete(ctx, &hash); err != nil {
+				return err
+			}
+		}
+
+		s.pruneBeforeUnlock = nil
+	}
+
+	if s.unlockMissing && !setValue {
+		for _, hash := range hashes {
+			if _, err := s.Store.Get(ctx, &hash, fields.Locked); errors.Is(err, errors.ErrTxNotFound) {
+				return errors.NewTxNotFoundError("%s", hash)
+			}
+		}
+	}
+
+	return s.Store.SetLocked(ctx, hashes, setValue)
 }
 
 // LockUnmined locks through the SQL store's SetLocked, which has no conditional lock.
@@ -139,9 +168,16 @@ func (s *capPositionStore) BatchDecorate(ctx context.Context, unresolved []*utxo
 		return s.decorateFail
 	}
 
-	if err := s.Store.BatchDecorate(ctx, unresolved, fieldNames...); err != nil {
+	readCtx := ctx
+	if s.decorateDelay > 0 {
+		readCtx = context.WithoutCancel(ctx)
+	}
+
+	if err := s.Store.BatchDecorate(readCtx, unresolved, fieldNames...); err != nil {
 		return err
 	}
+
+	time.Sleep(s.decorateDelay)
 
 	// Aerospike returns only the bins asked for; the SQL store reads conflicting on every read
 	if !slices.Contains(fieldNames, fields.Conflicting) {
@@ -317,7 +353,8 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 // children as dropped, since the roots are locked before their descendants are judged; a failed lock
 // fails the load, which the retry locks.
 func TestRunningCapReloadLock(t *testing.T) {
-	// A record read locked may be mined before the lock too, so it goes through the lock as well.
+	// A record read locked may be mined before the lock too, so it goes through the lock as well. At
+	// lanes the reload reads the lane window, which judges by rows: lane_window_load_test.go.
 	for _, diskSort := range []bool{false, true} {
 		for _, readLocked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("a record the lock reports mined is left as it is and its child loads, disk sort %t, read locked %t", diskSort, readLocked), func(t *testing.T) {
@@ -326,6 +363,7 @@ func TestRunningCapReloadLock(t *testing.T) {
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)
 				child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), true)
 				other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
+
 				utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
 				locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
 
@@ -509,6 +547,46 @@ func newCapReloadTest(t *testing.T, strict, diskSort bool, client capReloadClien
 	ba.setBestBlockHeader(header, 100)
 
 	return ba, utxoStore
+}
+
+// A record the pruner deleted after the load read it locked fails the unlock batch; the records the
+// store still holds are unlocked anyway, so block assembly starts.
+func TestRunningCapReloadUnlockPassesOverADeletedRecord(t *testing.T) {
+	for _, diskSort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk sort %t", diskSort), func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, false, diskSort, capReloadClient{})
+
+			gone := createCapRecord(t, utxoStore, chainhash.HashH([]byte("gone-parent")), 1, lane.Pack(3, 5), true)
+			held := createCapRecord(t, utxoStore, chainhash.HashH([]byte("held-parent")), 2, lane.Pack(3, 6), true)
+			utxoStore.unlockMissing, utxoStore.pruneBeforeUnlock = true, []chainhash.Hash{gone}
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.False(t, capRecordLocked(t, utxoStore, held))
+		})
+	}
+
+	ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+
+	gone := createCapRecord(t, utxoStore, chainhash.HashH([]byte("gone-parent")), 1, lane.Pack(3, 5), true)
+	held := createCapRecord(t, utxoStore, chainhash.HashH([]byte("held-parent")), 2, lane.Pack(3, 6), true)
+	require.NoError(t, utxoStore.Delete(t.Context(), &gone))
+
+	utxoStore.unlockMissing = true
+
+	require.Error(t, utxoStore.SetLocked(t.Context(), []chainhash.Hash{gone, held}, false), "the batch fails whole")
+
+	utxoStore.decorateTarget, utxoStore.decorateFail = held, errors.NewStorageError("read failed")
+	require.Error(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}), "a failed read keeps the unlock's error")
+
+	// reads past the deadline stop between batches and keep the unlock's error
+	utxoStore.decorateFail = nil
+	keys, timeout := reloadHeldReadKeys, reloadCapLockTimeout
+	reloadHeldReadKeys, reloadCapLockTimeout, utxoStore.decorateDelay = 1, 50*time.Millisecond, 60*time.Millisecond
+
+	t.Cleanup(func() { reloadHeldReadKeys, reloadCapLockTimeout = keys, timeout })
+
+	require.Error(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}))
+	require.True(t, capRecordLocked(t, utxoStore, held), "nothing is unlocked")
 }
 
 // The drain's age rule: a record is dated by the highest block it is mined in, else unmined_since; it

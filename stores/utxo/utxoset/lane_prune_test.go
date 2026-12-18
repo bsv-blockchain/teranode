@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1734,4 +1735,32 @@ func TestUtxosetRunsAtLanes(t *testing.T) {
 
 	_, carried = journalLane(t, s, ctx, parent, 2)
 	require.True(t, carried, "a waiting spender's spend is carried")
+}
+
+// warnRecorder keeps the warnings a store logs.
+type warnRecorder struct {
+	ulogger.TestLogger
+
+	mu    sync.Mutex
+	warns []string
+}
+
+func (w *warnRecorder) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.warns = append(w.warns, fmt.Sprintf(format, args...))
+}
+
+func (w *warnRecorder) has(s string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for _, m := range w.warns {
+		if strings.Contains(m, s) {
+			return true
+		}
+	}
+
+	return false
 }

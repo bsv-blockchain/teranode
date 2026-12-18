@@ -304,8 +304,8 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 			// ancestry the index no longer holds, or, on a chain given as a window of block IDs,
 			// when the block is folded and so may be older than the window. An unfolded block
 			// missing from the window is treated as off the chain. At the defaults the window
-			// (blockchain retention times two, 576 blocks) is deeper than the settle depth (100),
-			// so such a block is a fork; a node configured with a window shallower than the settle
+			// (blockchain retention times two, 576 blocks) is deeper than the fold depth (288),
+			// so such a block is a fork; a node configured with a window shallower than the fold
 			// depth can count an older main-chain block this way, as different_block or lanes_only.
 			if v.IDSet() && s.Folded(id) {
 				unknown, foldedOutside = true, true
