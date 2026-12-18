@@ -460,7 +460,11 @@ func (s *Store) appendCreate(p *createPlan, item int, tx *bt.Tx, blockHeight uin
 	}
 	p.inpoints = append(p.inpoints, inpoints)
 	p.locktimes = append(p.locktimes, int32(tx.LockTime))
-	p.createdAt = append(p.createdAt, time.Now().UnixMilli())
+	// after the parents' latest createdAt, so a child sorts after its parents on the unmined reload
+	// whatever the clock that stamped them (utxo.WithCreatedAfter)
+	createdAt := utxo.CreatedAtAfter(time.Now().UnixMilli(), options.CreatedAfter)
+
+	p.createdAt = append(p.createdAt, createdAt)
 	p.txFlags = append(p.txFlags, flags)
 	// With no column there is nowhere to write it. The daemon only gives a store a source with the
 	// flag on, and the flag adds the column at open, so this is a caller naming a position on a

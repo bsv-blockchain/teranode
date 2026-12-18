@@ -106,6 +106,7 @@ func TestParentOutputsForValidationExternalParent(t *testing.T) {
 	require.Equal(t, utxo.ParentOutputNotMined, answers[0].Status)
 	require.Equal(t, parent.Outputs[last].Satoshis, answers[0].Satoshis)
 	require.Equal(t, []byte(*parent.Outputs[last].LockingScript), []byte(*answers[0].LockingScript))
+	require.Positive(t, answers[0].CreatedAt, "an external parent reports its createdAt too")
 
 	require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[1].Status)
 
