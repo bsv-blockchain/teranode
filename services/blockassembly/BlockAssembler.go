@@ -2268,7 +2268,9 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 // heartbeat tick. Start also asks for a first reconcile, which moves block assembly over the blocks it
 // missed, their coinbases included, when it succeeds; if it has not, the reset does. Until the reset's
 // reload succeeds the old pool is in no template, but new transactions are still taken in, as after a
-// failed reset reload.
+// failed reset reload. With blockassembly_maxTransactionsInMemory at 0 the failed-reload hold refuses
+// nothing and mining candidates are not held back, so until then a candidate can take a child of an
+// unloaded transaction without its parent (bsv-blockchain/teranode#2609).
 func (b *BlockAssembler) loadUnminedAtStart(ctx context.Context) error {
 	err := b.loadUnminedTransactions(ctx, false)
 
