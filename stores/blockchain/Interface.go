@@ -539,6 +539,11 @@ type Store interface {
 	// segment appends: its ID and first position are above every recorded segment's.
 	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error
 
+	// ReopenLaneConversion records an empty, unfinished segment directly above the newest recorded
+	// segment, under the segment lock, only if that segment is complete; otherwise it fails with a
+	// conflict.
+	ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error
+
 	// LaneConversionSegments returns every recorded conversion segment by ID.
 	LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error)
 

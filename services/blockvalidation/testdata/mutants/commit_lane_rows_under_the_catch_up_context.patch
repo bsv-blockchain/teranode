@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2495 at quick_lane_rows.go:commitMinedLaneRows: the lane rows
+write runs under the catch-up run's cancellable context instead of the detached step context.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: rows stored without mined_set
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/quick_lane_rows.go b/services/blockvalidation/quick_lane_rows.go
+index 8e8970ba45..a1a0d86d17 100644
+--- a/services/blockvalidation/quick_lane_rows.go
++++ b/services/blockvalidation/quick_lane_rows.go
+@@ -486,7 +486,7 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
+ 	defer cancel()
+
+ 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
+-	err := u.storeMinedLaneRows(stepCtx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil, false)
++	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil, false)
+ 	if err == nil {
+ 		err = u.blockchainClient.SetBlockMinedSet(stepCtx, block.Hash(), 0)
+ 	}

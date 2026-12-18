@@ -145,10 +145,17 @@ func TestSetMinedMultiTellsABlockAboutAnOlderBlockOfAHeldTransaction(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, []uint32{7, 9_999}, ids[*tx.TxIDChainHash()])
 
-	// A transaction the store has never held is still not found.
-	_, err = s.SetMinedMulti(ctx, hashes(mkTx(t, 1, 6_000)), utxo.MinedBlockInfo{BlockID: 9_999, BlockHeight: newHeight, OnLongestChain: true})
+	// A transaction the store has never held is still not found, and the only failure.
+	neverHeld := mkTx(t, 1, 6_000)
+	_, err = s.SetMinedMulti(ctx, hashes(neverHeld), utxo.MinedBlockInfo{BlockID: 9_999, BlockHeight: newHeight, OnLongestChain: true})
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "got %v", err)
+
+	// Beside it, an answer the store gave without writing it means not every other record was marked.
+	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash(), neverHeld.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 10_000, BlockHeight: newHeight, OnLongestChain: true})
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+	require.False(t, utxo.SetMinedOnlyMissing(err), "got %v", err)
 }
 
 // TestSetMinedMultiTellsABlockAboutAnOlderBlockOfASpentTransaction is the same long-ago answer

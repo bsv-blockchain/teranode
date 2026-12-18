@@ -2,14 +2,18 @@ package validator
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 // InputParent is what CheckStoredTxAtHeight needs to know of an input's parent.
@@ -67,9 +71,14 @@ func immatureCoinbase(parent InputParent, blockHeight uint32, tSettings *setting
 	return nil
 }
 
+// BlockHeightOf gives the height of the block with the given ID.
+type BlockHeightOf func(ctx context.Context, blockID uint32) (uint32, error)
+
 // InputParents reads, for each input of tx, whether its parent is a coinbase and the lowest height
-// it was mined at.
-func InputParents(ctx context.Context, utxoStore utxo.Store, tx *bt.Tx) ([]InputParent, error) {
+// it was mined at. coinbaseHeight, set at utxostore_laneMigration lanes, gives the height of a
+// coinbase whose record lists no block: one created since the mined write stopped, whose lane
+// position in the coinbase lane is its block's ID (lane.CoinbasePosition).
+func InputParents(ctx context.Context, utxoStore utxo.Store, tx *bt.Tx, coinbaseHeight BlockHeightOf) ([]InputParent, error) {
 	read := make(map[chainhash.Hash]InputParent, len(tx.Inputs))
 	parents := make([]InputParent, len(tx.Inputs))
 
@@ -79,7 +88,7 @@ func InputParents(ctx context.Context, utxoStore utxo.Store, tx *bt.Tx) ([]Input
 		parent, ok := read[hash]
 		if !ok {
 			var err error
-			if parent, err = readInputParent(ctx, utxoStore, &hash); err != nil {
+			if parent, err = readInputParent(ctx, utxoStore, &hash, coinbaseHeight); err != nil {
 				return nil, errors.NewProcessingError("[InputParents][%s] failed to read parent %s", tx.TxIDChainHash().String(), hash.String(), err)
 			}
 
@@ -92,23 +101,78 @@ func InputParents(ctx context.Context, utxoStore utxo.Store, tx *bt.Tx) ([]Input
 	return parents, nil
 }
 
-// readInputParent reads whether the tx hash is a coinbase and the lowest height it was mined at.
-func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.Hash) (InputParent, error) {
+// BlockByID is the blockchain call LaneCoinbaseHeights reads a block's height with.
+type BlockByID interface {
+	GetBlockByID(ctx context.Context, id uint64) (*model.Block, error)
+}
+
+// coinbaseHeightTimeout bounds LaneCoinbaseHeights' blockchain call: its callers can hold a
+// transaction's lock and a context without a deadline. A variable so a test can shorten it.
+var coinbaseHeightTimeout = 10 * time.Second
+
+// LaneCoinbaseHeights is the coinbase height source for InputParents at utxostore_laneMigration lanes,
+// nil at off and shadow: a block's height from the process's lane index when it holds the block, else
+// from chain.
+func LaneCoinbaseHeights(tSettings *settings.Settings, chain BlockByID) BlockHeightOf {
+	if tSettings == nil || !tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
+	return func(ctx context.Context, blockID uint32) (uint32, error) {
+		if s := lanereader.Current().Snapshot(); s != nil {
+			if state, height := s.Block(blockID); state != lane.BlockNotLoaded {
+				return height, nil
+			}
+		}
+
+		if chain == nil {
+			return 0, errors.NewServiceUnavailableError("no blockchain client to read block %d", blockID)
+		}
+
+		ctx, cancel := context.WithTimeout(ctx, coinbaseHeightTimeout)
+		defer cancel()
+
+		block, err := chain.GetBlockByID(ctx, uint64(blockID))
+		if err != nil {
+			return 0, err
+		}
+
+		return block.Height, nil
+	}
+}
+
+// readInputParent reads whether the tx hash is a coinbase and the lowest height it was mined at. A
+// coinbase whose record lists no block takes its height from coinbaseHeight by the block ID its lane
+// position holds; without coinbaseHeight, or with a position outside the coinbase lane, it is an error.
+func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.Hash, coinbaseHeight BlockHeightOf) (InputParent, error) {
 	var parent InputParent
 
-	data, err := utxoStore.Get(ctx, hash, fields.IsCoinbase, fields.BlockHeights)
+	read := []fields.FieldName{fields.IsCoinbase, fields.BlockHeights}
+	if coinbaseHeight != nil {
+		read = append(read, fields.LanePosition)
+	}
+
+	data, err := utxoStore.Get(ctx, hash, read...)
 	if err != nil {
 		return parent, err
 	}
 
 	parent.IsCoinbase = data.IsCoinbase
 
-	if len(data.BlockHeights) > 0 {
+	switch {
+	case len(data.BlockHeights) > 0:
 		parent.Height = data.BlockHeights[0]
 		for _, h := range data.BlockHeights[1:] {
 			parent.Height = min(parent.Height, h)
 		}
-	} else if parent.IsCoinbase {
+	case !parent.IsCoinbase:
+	case coinbaseHeight != nil && lane.InCoinbaseLane(data.LanePosition):
+		_, blockID := lane.Unpack(data.LanePosition)
+
+		if parent.Height, err = coinbaseHeight(ctx, uint32(blockID)); err != nil { //nolint:gosec // a coinbase-lane position is a 32-bit block ID
+			return parent, errors.NewProcessingError("coinbase %s: reading the height of its block %d", hash.String(), blockID, err)
+		}
+	default:
 		return parent, errors.NewProcessingError("coinbase %s has no block height", hash.String())
 	}
 

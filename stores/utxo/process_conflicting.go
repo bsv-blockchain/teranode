@@ -273,7 +273,7 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		if h.Equal(subtree.CoinbasePlaceholderHashValue) {
 			return nil, nil, errors.NewProcessingError("[ProcessConflicting][%s] tx is frozen", h.String())
 		}
-		m, e := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, e := s.Get(ctx, &h, options.currentChainGuard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if e != nil {
 			return nil, nil, errors.NewProcessingError("[ProcessConflicting][%s] error getting tx", h.String(), e)
 		}
@@ -1128,7 +1128,7 @@ func dropAppliedExtraWinners(ctx context.Context, s Store, blockHash chainhash.H
 			continue
 		}
 
-		m, err := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, err := s.Get(ctx, &h, guard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if err != nil {
 			return nil, errors.NewProcessingError("[ProcessConflicting][%s] error getting tx", h.String(), err)
 		}
@@ -1455,7 +1455,7 @@ func splitConfirmedConflictWinners(ctx context.Context, s Store, winners []chain
 	}
 
 	for _, h := range winners {
-		m, err := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, err := s.Get(ctx, &h, guard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if err != nil {
 			return false, nil, errors.NewProcessingError("[splitConfirmedConflictWinners][%s] error getting tx", h.String(), err)
 		}
@@ -1465,8 +1465,8 @@ func splitConfirmedConflictWinners(ctx context.Context, s Store, winners []chain
 		}
 
 		isConfirmed := false
-		if !m.Conflicting && len(m.BlockIDs) > 0 {
-			if isConfirmed, err = guard.check(ctx, m.BlockIDs); err != nil {
+		if !m.Conflicting {
+			if isConfirmed, err = guard.confirmed(ctx, m.BlockIDs, m.LanePosition); err != nil {
 				return false, nil, errors.NewProcessingError("[splitConfirmedConflictWinners][%s] current-chain lookup failed", h.String(), err)
 			}
 		}
@@ -1499,7 +1499,7 @@ func conflictWinnersSettled(ctx context.Context, s Store, winners []chainhash.Ha
 	settled := true
 
 	for _, h := range winners {
-		m, err := s.Get(ctx, &h, fields.Tx, fields.Conflicting, fields.BlockIDs)
+		m, err := s.Get(ctx, &h, guard.recordFields(fields.Tx, fields.Conflicting, fields.BlockIDs)...)
 		if err != nil {
 			return false, errors.NewProcessingError("[conflictWinnersSettled][%s] error getting tx", h.String(), err)
 		}
@@ -1532,10 +1532,10 @@ func conflictWinnersSettled(ctx context.Context, s Store, winners []chainhash.Ha
 func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *meta.Data, guard CurrentChainGuard) (bool, error) {
 	confirmed := false
 
-	if guard.check != nil && len(m.BlockIDs) > 0 {
+	if guard.check != nil {
 		var err error
 
-		confirmed, err = guard.check(ctx, m.BlockIDs)
+		confirmed, err = guard.confirmed(ctx, m.BlockIDs, m.LanePosition)
 		if err != nil {
 			return false, err
 		}
@@ -1547,6 +1547,11 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 	}
 
 	return winnerInputsOwned(ctx, s, h, m.Tx, absent)
+}
+
+// ConflictMarker is the store subset MarkConflictingRecursively needs.
+type ConflictMarker interface {
+	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 }
 
 // MarkConflictingRecursively marks the given transactions as conflicting, and iteratively marks all their spending
@@ -1568,7 +1573,7 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 //     Those stay conflicting in the store, so callers evict them from the txmeta
 //     cache on error too; a retry may never re-flip them.
 //   - An error if any issues occur during the process.
-func MarkConflictingRecursively(ctx context.Context, s Store, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
+func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "MarkConflictingRecursively")
 
 	defer deferFn()

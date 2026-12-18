@@ -66,6 +66,12 @@ type Result struct {
 	// that ends below our tip says nothing about whether the peer's chain diverges from ours.
 	StoppedOnCap bool
 
+	// EndsOnCheckpoint is true when the window was sized to end at the next hardcoded checkpoint,
+	// started at our locator's first entry and was filled, so its last header is at that
+	// checkpoint's height, whether the fetch stopped on the window or the peer's list ended there.
+	// That header was checked to be the checkpoint.
+	EndsOnCheckpoint bool
+
 	// Timing
 	StartTime time.Time // When catchup started
 	EndTime   time.Time // When catchup ended

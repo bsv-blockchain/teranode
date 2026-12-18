@@ -7,9 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -26,6 +29,41 @@ func TestRunRefusesLaneEnabledImportBeforeOpeningStores(t *testing.T) {
 		seedURL, "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
 	require.ErrorIs(t, err, errors.ErrConfiguration)
 	require.NoDirExists(t, seedPath)
+}
+
+// An import at off refuses a store whose lane conversion is complete: its records would carry no
+// lane position, and a later start at shadow would trust the completion over them.
+func TestRunRefusesAStoreWhoseLaneConversionIsComplete(t *testing.T) {
+	s := test.CreateBaseTestSettings(t)
+	dbs := t.TempDir()
+	s.UtxoStore.UtxoStore = &url.URL{Scheme: "sqlite", Path: filepath.Join(dbs, "utxo")}
+	s.BlockChain.StoreURL = &url.URL{Scheme: "sqlite", Path: filepath.Join(dbs, "blockchain")}
+
+	ctx := context.Background()
+
+	bc, err := blockchain.NewStore(ulogger.TestLogger{}, s.BlockChain.StoreURL, s)
+	require.NoError(t, err)
+
+	// The store's startup on_main_chain rebuild writes in the background; on a SQLite file it would
+	// hold the write lock against the inserts below.
+	require.NoError(t, bc.(interface{ WaitForMainChainRebuild(context.Context) error }).WaitForMainChainRebuild(ctx))
+	require.NoError(t, bc.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
+		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
+		SourceTipBlockID: 1, SourceTipHash: chainhash.Hash{1}, ManifestDigest: chainhash.Hash{1},
+	}))
+	require.NoError(t, bc.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{2}))
+	require.NoError(t, bc.Close(ctx))
+
+	seedURL := (&url.URL{Scheme: "file", Path: filepath.Join(t.TempDir(), "seed")}).String()
+	err = run(ctx, ulogger.TestLogger{}, s,
+		"0000000000000000000000000000000000000000000000000000000000000001",
+		seedURL, "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "convert-lane-history --reopen")
+
+	opened, err := filepath.Glob(filepath.Join(dbs, "utxo*"))
+	require.NoError(t, err)
+	require.Empty(t, opened, "the UTXO store is not opened")
 }
 
 // TestRunRejectsUnparseableSeedURLWithoutEchoingIt covers the credential half

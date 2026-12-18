@@ -178,19 +178,7 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 		d1[j] = nil // not held twice while the rest are copied
 	}
 
-	// each partition is walked by one goroutine, and partition p holds the hashes below
-	// those of p+1, so the per-partition lists join in order
-	d2 := make([][]chainhash.Hash, winners.Partitions())
-
-	winners.IterPositions(workers, func(part int, pos uint64, h *chainhash.Hash) {
-		if bitmap[pos/64].Load()&(1<<(pos%64)) == 0 && *h != subtreepkg.CoinbasePlaceholderHashValue {
-			d2[part] = append(d2[part], *h)
-		}
-	})
-
-	for _, p := range d2 {
-		delta.D2 = append(delta.D2, p...)
-	}
+	delta.D2 = unsetPositions(winners, bitmap, workers)
 
 	// the walk does not check ctx, and with no lost subtree no read did either
 	if err := ctx.Err(); err != nil {
@@ -198,4 +186,25 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 	}
 
 	return delta, nil
+}
+
+// unsetPositions is the hashes of the set whose bit in the bitmap over its positions is unset, each
+// once, ascending, without the coinbase placeholder.
+func unsetPositions(set *SortedHashSet, bitmap []atomic.Uint64, workers int) []chainhash.Hash {
+	// each partition is walked by one goroutine, and partition p holds the hashes below
+	// those of p+1, so the per-partition lists join in order
+	parts := make([][]chainhash.Hash, set.Partitions())
+
+	set.IterPositions(workers, func(part int, pos uint64, h *chainhash.Hash) {
+		if bitmap[pos/64].Load()&(1<<(pos%64)) == 0 && *h != subtreepkg.CoinbasePlaceholderHashValue {
+			parts[part] = append(parts[part], *h)
+		}
+	})
+
+	var out []chainhash.Hash
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+
+	return out
 }

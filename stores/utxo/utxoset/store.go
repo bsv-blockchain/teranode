@@ -78,12 +78,22 @@ type Store struct {
 	// touched when it changes.
 	journalLeaf atomic.Uint32
 
+	// aheadJournal, aheadBody and aheadMined are the ranges the pruner last created one range ahead
+	// (createPartitionsAhead), plus one, so each range is created once. They are
+	// separate from journalLeaf, bodyWindow and minedWindow so that creating ahead never moves the
+	// cache the write paths check.
+	aheadJournal, aheadBody, aheadMined atomic.Uint32
+
 	// journalDDL serialises spend-journal partition creation within this process.
 	// CREATE TABLE IF NOT EXISTS is not concurrency-safe in PostgreSQL.
 	journalDDL sync.Mutex
 
-	// journalRetention is how far back spends stay undoable, in blocks.
+	// journalRetention is how far back spends stay undoable, in blocks, as configured. Readers use
+	// journalKeep, which raises it at lanes.
 	journalRetention uint32
+
+	// journalRaised logs, once, that journalKeep raised the journal retention.
+	journalRaised sync.Once
 
 	// bodyWindow is the tx_body partition the last create landed in, so the catalog is only
 	// touched when it changes.
@@ -121,6 +131,10 @@ type Store struct {
 	// the partition lock the rebuild holds. See rebuildOneBloatedUTXOIndex and
 	// refreshStatistics.
 	indexMaintenance sync.Mutex
+
+	// statisticsPending is set when a due statistics refresh was skipped for an index rebuild or
+	// failed, so each later stamped partition tries it again until one succeeds. It is not kept across a restart.
+	statisticsPending atomic.Bool
 
 	// bodyRetention is how long the serialized transaction bytes are kept, in blocks.
 	bodyRetention uint32
@@ -170,8 +184,17 @@ type Store struct {
 
 	// stampDepth is how many blocks deep a tx_mined partition must be before the stamp writes
 	// its blocks onto UTXOs: twice the network's coinbase maturity, rounded up to a whole
-	// partition. See StampDepthFor.
+	// reference partition, scaled with the retention and rounded up to a whole partition of this
+	// database. See deriveHorizons.
 	stampDepth uint32
+
+	// widths are this database's partition widths, recorded when its schema was first created.
+	// See PartitionWidths.
+	widths PartitionWidths
+
+	// claimReach is how far below the store's height the create claims' containment probe reads,
+	// in blocks. See claimFloor.
+	claimReach uint32
 
 	// retainIndefinitely is the operator's explicit request to keep every tx_mined partition
 	// and undo partition. The stamp still runs; only the drops are skipped, and a gauge shows
@@ -191,6 +214,18 @@ type Store struct {
 	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
 	// Tests only.
 	stuckFlagReadHook func()
+
+	// minedReleaseHook, when set, runs in recordMined after its lock release, inside its
+	// transaction. Tests only.
+	minedReleaseHook func()
+
+	// markReleaseHook, when set, runs in mark-on after its lock release, inside its transaction.
+	// Tests only.
+	markReleaseHook func()
+
+	// lookupStepHook, when set, runs in lookupManyLane after step 1 (the identity and first
+	// containment reads) and after step 2 (the UTXO read), with the step's number. Tests only.
+	lookupStepHook func(step int)
 
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
@@ -267,23 +302,17 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		if err := settings.CheckLaneMigration(tSettings.UtxoStore.LaneMigration); err != nil {
 			return nil, err
 		}
+
+		// utxoset's tx_mined stamp, its lookups and its copy-forward still need the mined write,
+		// which lanes stops, so utxoset has no lanes stage yet.
+		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes is not supported on the utxoset store yet; run it at off or shadow")
+		}
 	}
 
-	dsn := *storeURL
-	if dsn.Scheme == utxo.NettingStoreScheme {
-		dsn.Scheme = "postgres"
-	}
-
-	// seeding is this store's own argument, not the driver's: left on the URL, the driver would
-	// send it to the server as a runtime parameter, which the server refuses.
-	q := dsn.Query()
-	seeding := q.Get("seeding") == "true"
-	q.Del("seeding")
-	dsn.RawQuery = q.Encode()
-
-	cfg, err := pgxpool.ParseConfig(dsn.String())
+	cfg, seeding, err := poolConfig(storeURL)
 	if err != nil {
-		return nil, errors.NewStorageError("[utxoset] parse dsn", err)
+		return nil, err
 	}
 
 	// Postgres must not JIT-compile this store's queries, and the reason is the row estimates
@@ -311,29 +340,49 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// USERSET setting, which is what makes that legal.
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
 
-	// Every statement is planned with its actual parameter values, every time. Never from a
-	// generic plan.
+	// Every statement is planned once per connection and the plan reused: planning every
+	// execution was 11% of the server's CPU on the mixed load. A reused (generic) plan cannot see
+	// the batch width or the table sizes of the moment, so the plan's shape is pinned here
+	// instead of left to estimates.
 	//
-	// pgx prepares each statement once per connection and PostgreSQL, after the fifth
-	// execution, switches a prepared statement to a generic plan if that plan's estimated cost
-	// is no worse than the custom plans were. For this store's statements the estimate is
-	// wrong in both places that matter. The batch arrives as arrays and is unpacked with
-	// unnest, so a generic plan has no idea whether it is joining one key or five hundred. And
-	// the eligibility tests on the UTXO row are bit masks on flags, which the planner cannot
-	// estimate at all and costs as if almost no row survives them. Put together, the generic
-	// plan can decide the UTXO table is a handful of rows worth rescanning per key.
+	// The estimates fail in two ways. unnest of an array parameter is always estimated at 10
+	// rows, so a join of the keys against a partition is costed as if the batch were tiny; and a
+	// plan made while a partition was empty, or analysed empty, stays cached as the partition
+	// grows, until an ANALYZE or DDL invalidates it. Measured with an analysed empty UTXO
+	// partition: the cached plan of a fenced 500-key read scanned the whole partition per key
+	// once 200,000 rows had been loaded, 3,689 ms against 0.65 ms; the spend hash-joined a
+	// sequential scan of all eight partitions. That is the 2026-10-23 mainnet shape, a hash join
+	// over a sequential scan of 4.56 billion UTXO rows.
 	//
-	// Measured on a 40,000-row UTXO table with the 500-key spend statement: executions one to
-	// five took 8 ms each and the sixth took 1,070 ms, as did every one after it. That is the
-	// generic plan taking over, and it turns a batch that should be linear in its width into
-	// one that is quadratic. The single-key statement never showed it because with one key a
-	// rescan is one scan.
+	// With sequential scans, hash joins and merge joins switched off, a keyed statement is left
+	// with nested loops and index reads. Three shapes keep those reads keyed when a partition was
+	// analysed empty and reading it whole looks free: a join on the leading index column is
+	// written as a range (u.ukey >= k.ukey AND u.ukey <= k.ukey), which is not mergeable and so
+	// gives a whole-index read no sort order worth having; a per-row read of another table goes in
+	// a LATERAL subquery or an EXISTS fenced with OFFSET 0, so it is planned per outer row; and a
+	// join between two sets the statement built itself goes through a hashed subquery
+	// (x IN (SELECT ...)) IS TRUE, which these switches do not touch, so it stays linear. A
+	// whole-table scan runs inside scanByDesign, which turns the switches back on for its own
+	// transaction. The small preserved_parent expiry sweep runs on the pool: it has no index
+	// on the expiry height, so a sequential scan is its only path even with the switch off.
+	// TestStorePinsEveryStatementPlan checks the inventoried keyed statements.
 	//
-	// The custom plan costs about 0.2 ms of planning per execution, which a batch of hundreds
-	// does not notice. This rides on the pool for the same reason jit does: the setting is
-	// USERSET, travels in the startup packet, and does not touch the blockchain store sharing
-	// the instance.
-	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
+	// A value that decides which partitions a statement touches -- a leaf, a height floor, the
+	// body flag -- is written into the text (inline), so the reused plan is pruned and locked at
+	// plan time as the custom plan was. These ride on the pool for the same reason jit does: the
+	// settings are USERSET, travel in the startup packet, and do not touch the blockchain store
+	// sharing the instance.
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
+	cfg.ConnConfig.RuntimeParams["enable_seqscan"] = "off"
+	cfg.ConnConfig.RuntimeParams["enable_hashjoin"] = "off"
+	cfg.ConnConfig.RuntimeParams["enable_mergejoin"] = "off"
+
+	// Each distinct statement text is prepared once per connection and kept with its plan, about
+	// 140 KB each on Postgres 16 and 19. The written-in leaf and body flag make up to 386 live
+	// texts, and each 288-block floor step brings up to 112 new ones, which take the place of the
+	// old floor's texts as those go unused: pgx evicts the least recently used. A larger cache
+	// would hold the dead floors' plans on every connection instead.
+	cfg.ConnConfig.StatementCacheCapacity = statementCacheCapacity
 
 	// A test seam: a benchmark counts the statements and commits a write issues. nil in production.
 	if poolTracer != nil {
@@ -351,8 +400,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	s := &Store{logger: logger, settings: tSettings, pool: pool,
-		journalRetention: DefaultSpendJournalRetentionBlocks,
-		bodyRetention:    DefaultTxBodyRetentionBlocks,
 		utxoIndexDecider: utxoIndexNeedsRebuild,
 		seeding:          seeding}
 
@@ -373,18 +420,14 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		logger.Infof("[utxoset] skipping the tx_body write for transactions mined below the highest hardcoded checkpoint, at height %d; block persister and the asset service need the subtree data files for those blocks, and no body is ever written retroactively", model.HighestCheckpointHeight(s.bodyCheckpoints))
 	}
 
-	// The stamp depth follows the network's coinbase maturity; 100 on every network today,
-	// which makes it 288.
+	// The stamp depth follows the network's coinbase maturity, 100 on every network today, and
+	// the UTXO store retention: 288 at the default retention.
 	maturity := uint32(100)
 
 	if tSettings.ChainCfgParams != nil {
 		s.checkpoints = tSettings.ChainCfgParams.Checkpoints
 		maturity = uint32(tSettings.ChainCfgParams.CoinbaseMaturity)
 	}
-
-	s.stampDepth = StampDepthFor(maturity)
-
-	s.journalRetention = spendJournalRetention(logger, tSettings.UtxoStore.SpendJournalRetentionBlocks)
 
 	if tSettings.UtxoStore.RetainWindowsIndefinitely {
 		s.retainIndefinitely = true
@@ -410,7 +453,14 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 			"[utxoset] pruner_skipDuringCatchup is true, and the utxoset store refuses to start with it: on this store the pruner also runs the stamp, so skipping it during catch-up switches off the stamp and every partition drop for the whole catch-up and fills the disk in silence. The stamp always runs and has no off switch. To keep partitions past their retention set utxostore_retainWindowsIndefinitely instead of skipping the pruner")
 	}
 
-	if err := CreateSchema(ctx, pool); err != nil {
+	// The partition widths are the database's, and the horizons follow the retention against them.
+	// Refused, like the catch-up skip above, before the store writes anything.
+	if err := s.openRetention(ctx, maturity); err != nil {
+		pool.Close()
+		return nil, err
+	}
+
+	if err := CreateSchema(ctx, pool, s.widths); err != nil {
 		pool.Close()
 		return nil, errors.NewStorageError("[utxoset] create schema", err)
 	}
@@ -562,32 +612,94 @@ func (s *Store) Close(_ context.Context) error {
 
 func (s *Store) Health(ctx context.Context, _ bool) (int, string, error) {
 	if err := s.pool.Ping(ctx); err != nil {
-		return 503, "utxoset: unreachable", err
+		return 503, "utxoset: unreachable", errors.NewStorageError("[utxoset][Health] ping", err)
 	}
 
 	return 200, "utxoset: ok", nil
 }
 
-// spendJournalRetention resolves utxostore_spendJournalRetentionBlocks: zero is the default,
-// anything above MaxSpendJournalRetentionBlocks is clamped to it, with a warning, because the
-// create claims' probe must reach past every undo copy, and anything below
-// MinSpendJournalRetentionBlocks is raised to it, with a warning, because a reorg the node
-// accepts must find every undo row it needs.
-func spendJournalRetention(logger ulogger.Logger, configured uint32) uint32 {
-	switch {
-	case configured == 0:
-		return DefaultSpendJournalRetentionBlocks
-	case configured < MinSpendJournalRetentionBlocks:
-		logger.Warnf("[utxoset] utxostore_spendJournalRetentionBlocks=%d is below the %d-block reorg depth the node accepts; using %d",
-			configured, MinSpendJournalRetentionBlocks, MinSpendJournalRetentionBlocks)
-
-		return MinSpendJournalRetentionBlocks
-	case configured > MaxSpendJournalRetentionBlocks:
-		logger.Warnf("[utxoset] utxostore_spendJournalRetentionBlocks=%d is above the %d the create probe can cover; using %d",
-			configured, MaxSpendJournalRetentionBlocks, MaxSpendJournalRetentionBlocks)
-
-		return MaxSpendJournalRetentionBlocks
-	default:
-		return configured
+// openRetention derives the store's horizons from the UTXO store retention (global_blockHeightRetention
+// plus utxostore_blockHeightRetentionAdjustment, the value block assembly's deep-reorg halt uses) against this
+// database's partition widths, refuses a value below its floor unless the override is on, and
+// records the widths on a database that has none. It reads before it writes, so a refusal leaves
+// nothing behind. An opener that loses the race to record writes nothing and re-derives on the
+// winner's widths, which cannot refuse a retention its own widths passed (TestRetentionDerivation).
+func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
+	cfg := retentionConfig{
+		retention:      s.settings.GetUtxoStoreBlockHeightRetention(),
+		global:         s.settings.GlobalBlockHeightRetention,
+		adjustment:     s.settings.UtxoStore.BlockHeightRetentionAdjustment,
+		journalSetting: s.settings.UtxoStore.SpendJournalRetentionBlocks,
+		maturity:       maturity,
+		allowLow:       s.settings.UtxoStore.AllowRetentionBelowReorgDepth,
 	}
+
+	implied := WidthsFor(cfg.retention)
+
+	widths, err := databaseWidths(ctx, s.pool, implied)
+	if err != nil {
+		return err
+	}
+
+	h, warnings, err := deriveHorizons(cfg, widths)
+	if err != nil {
+		return err
+	}
+
+	// Another service may have recorded first, with other widths.
+	recorded, err := recordWidths(ctx, s.pool, widths)
+	if err != nil {
+		return err
+	}
+
+	if recorded != widths {
+		if h, warnings, err = deriveHorizons(cfg, recorded); err != nil {
+			return err
+		}
+	}
+
+	for _, w := range warnings {
+		s.logger.Warnf("[utxoset] %s", w)
+	}
+
+	if recorded != implied {
+		s.logger.Infof("[utxoset] this database's partitions are %s blocks wide, fixed when it was created; %s implies %s, which a reset of the UTXO store adopts",
+			recorded, cfg.name(), implied)
+	}
+
+	s.widths = recorded
+	s.bodyRetention = h.bodyRetention
+	s.journalRetention = h.journalRetention
+	s.stampDepth = h.stampDepth
+	s.claimReach = h.claimReach
+
+	s.logger.Infof("[utxoset] retention %d: partitions %s blocks wide; tx_body retention %d, spend journal retention %d, stamp depth %d, create probe reach %d",
+		cfg.retention, recorded, h.bodyRetention, h.journalRetention, h.stampDepth, h.claimReach)
+
+	s.journalKeep() // logs a raise at lanes once, at open
+
+	return nil
+}
+
+// poolConfig is the driver configuration a store URL names, with the utxoset scheme read as
+// postgres. seeding is this store's own argument, not the driver's: left on the URL, the driver
+// would send it to the server as a runtime parameter, which the server refuses. So it is taken off
+// and returned.
+func poolConfig(storeURL *url.URL) (*pgxpool.Config, bool, error) {
+	dsn := *storeURL
+	if dsn.Scheme == utxo.NettingStoreScheme {
+		dsn.Scheme = "postgres"
+	}
+
+	q := dsn.Query()
+	seeding := q.Get("seeding") == "true"
+	q.Del("seeding")
+	dsn.RawQuery = q.Encode()
+
+	cfg, err := pgxpool.ParseConfig(dsn.String())
+	if err != nil {
+		return nil, false, errors.NewStorageError("[utxoset] parse dsn", err)
+	}
+
+	return cfg, seeding, nil
 }

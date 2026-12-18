@@ -90,6 +90,32 @@ type Server struct {
 	stampNotify chan pruneSignal
 	stampRetry  time.Duration
 
+	// The creating sweep's retry list: records it rolled forward whose hand-off to block
+	// assembly did not complete. handOffDelay and handOffLimit are zero in production, which
+	// means the defaults in creating_sweep.go.
+	handOffMu    sync.Mutex
+	handOffs     []handOff
+	handOffDelay time.Duration
+	handOffLimit int
+
+	// What the creating sweep has seen of the parents that block a record, for
+	// pruner_creatingTxSweepBlockedAgeBlocks: the height of the pass that first saw a parent locked,
+	// and of the last pass that saw it so. Read and written only by the sweep, which runs on the
+	// processing loop. It is lost on restart, which starts every parent again as not yet seen.
+	// blockedParentLimit is zero in production, which means the default in creating_sweep.go.
+	blockedParents         map[chainhash.Hash]blockedSince
+	blockedParentLimit     int
+	blockedParentsFullSeen uint32
+
+	// creatingWin is the creating sweep's window, list and band at utxostore_laneMigration=lanes
+	// (creating_window.go). Read and written only by the sweep.
+	creatingWin creatingWindow
+
+	// lowestNotified is the lowest block height the pruner was told of since the start, skipped or
+	// replaced or not, written as signals are queued; the creating sweep's first window reaches back
+	// from it.
+	lowestNotified atomic.Uint32
+
 	// The lane floor worker. laneFloorNotify holds one signal, the latest. laneFloorsAnchor is the
 	// anchor height it last wrote floors at, read and written only by the worker.
 	laneFloorNotify   chan pruneSignal
@@ -234,12 +260,7 @@ func (s *Server) Init(ctx context.Context) error {
 
 								s.logger.Infof("[pruner][%s:%d] notified from BlockPersisted notification", blockHash.String(), height)
 
-								// Drain old signal (if any) and replace with latest
-								select {
-								case <-s.pruneNotify:
-								default:
-								}
-								s.pruneNotify <- sig
+								s.replacePruneSignal(sig)
 							}
 						}
 					}
@@ -283,12 +304,7 @@ func (s *Server) Init(ctx context.Context) error {
 
 					s.logger.Infof("[pruner][%s:%d] notified from Block notification", blockHash.String(), height)
 
-					// Drain old signal (if any) and replace with latest
-					select {
-					case <-s.pruneNotify:
-					default:
-					}
-					s.pruneNotify <- sig
+					s.replacePruneSignal(sig)
 				}
 			}
 		}
@@ -440,12 +456,38 @@ func (s *Server) triggerInitialPruning(ctx context.Context) {
 	}
 
 	sig := pruneSignal{blockHeight: currentHeight, blockHash: blockHash}
+	s.noteNotified(currentHeight)
+
 	select {
 	case s.pruneNotify <- sig:
 		s.logger.Infof("[pruner][%s:%d] triggered initial pruning on startup (mode: %s)", blockHash.String(), currentHeight, blockTrigger)
 	case <-time.After(5 * time.Second):
 		s.logger.Warnf("[pruner] failed to queue initial pruning request (timeout)")
 	case <-ctx.Done():
+	}
+}
+
+// replacePruneSignal queues sig in place of any signal still waiting, so the processor takes the
+// latest height. It first notes the height, so a signal it replaces still counts for the creating
+// sweep's first window (creating_window.go).
+func (s *Server) replacePruneSignal(sig pruneSignal) {
+	s.noteNotified(sig.blockHeight)
+
+	select {
+	case <-s.pruneNotify:
+	default:
+	}
+	s.pruneNotify <- sig
+}
+
+// noteNotified keeps the lowest block height the pruner was told of since the start, whether or not
+// a pass ran for it.
+func (s *Server) noteNotified(height uint32) {
+	for {
+		low := s.lowestNotified.Load()
+		if (low != 0 && low <= height) || s.lowestNotified.CompareAndSwap(low, height) {
+			return
+		}
 	}
 }
 

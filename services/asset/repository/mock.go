@@ -22,6 +22,16 @@ type Mock struct {
 	mock.Mock
 }
 
+func (m *Mock) GetTxMetaPlaced(_ context.Context, hash *chainhash.Hash) (*meta.Data, bool, error) {
+	args := m.Called(hash)
+
+	if args.Error(2) != nil {
+		return nil, false, args.Error(2)
+	}
+
+	return args.Get(0).(*meta.Data), args.Bool(1), args.Error(2)
+}
+
 func (m *Mock) GetTxMeta(_ context.Context, hash *chainhash.Hash) (*meta.Data, error) {
 	args := m.Called(hash)
 

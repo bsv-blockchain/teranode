@@ -2173,6 +2173,8 @@ func TestHealth_IncludesCatchupStatus(t *testing.T) {
 
 // TestCatchup_SuccessRateCalculation tests the success rate calculation logic
 func TestCatchup_SuccessRateCalculation(t *testing.T) {
+	t.Parallel()
+
 	testCases := []struct {
 		name         string
 		attempts     int64
@@ -2350,8 +2352,9 @@ func TestStateMatrix(t *testing.T) {
 
 				_, err = fx.stack.InnerBlockchain.InvalidateBlock(fx.stack.Ctx, block.Hash())
 				require.NoError(t, err)
-				// Past the grace window, or the earlier verdict is replayed (GAP-BV-066).
-				time.Sleep(2 * validationResultGrace)
+				// Until the grace window drops the entry, the earlier verdict is replayed (GAP-BV-066).
+				require.Eventually(t, func() bool { return !fx.server.blockValidation.blocksCurrentlyValidating.Exists(*block.Hash()) },
+					5*time.Second, 5*time.Millisecond, "the finished validation was never dropped")
 
 				_, err = fx.server.RevalidateBlock(fx.stack.Ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: block.Hash()[:]})
 				require.NoError(t, err)
@@ -2477,6 +2480,8 @@ func (c deadBrokerConsumer) BrokersURL() []string { return []string{c.broker} }
 // BV-OBSERVABILITY-001/002: readiness reports each wired dependency, and fails when any one of
 // them fails. Liveness checks none of them. Each row breaks one dependency of a healthy server.
 func TestReadinessFailsWhenAnyWiredDependencyFails(t *testing.T) {
+	t.Parallel()
+
 	healthDown := errors.NewServiceError("health down")
 
 	rows := []struct {

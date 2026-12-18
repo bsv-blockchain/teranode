@@ -369,6 +369,11 @@ func TestRuleSetupErrorsPanic(t *testing.T) {
 	require.PanicsWithValue(t, "fault: Fail on utxo.Store.GetBlockHeight, which returns no error", func() {
 		plan.On("GetBlockHeight").Fail(errInjected)
 	})
+
+	// ReturnsError is how a test tells which logged calls a Fail rule can target.
+	require.False(t, fault.ReturnsError(fault.StoreUTXO, "GetBlockHeight"))
+	require.True(t, fault.ReturnsError(fault.StoreBlob, "Exists"))
+	require.False(t, fault.ReturnsError(fault.StoreBlob, "AddBlock"), "a method the interface does not have")
 }
 
 // chainStack is a sqlitememory blockchain store, decorated, under a LocalClient, decorated, both

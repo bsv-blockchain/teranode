@@ -1504,6 +1504,73 @@ func TestParallelBuildRemainderSubtrees_MultiChunk(t *testing.T) {
 	}
 }
 
+// A failed build retires every subtree it allocated and did not install, so their mmap files are
+// closed: the slow-reorg drain, the deferred drain and the fast path all reach this builder.
+func TestParallelBuildRemainderSubtrees_AFailedBuildRetiresWhatItAllocated(t *testing.T) {
+	const size = 64
+
+	tests := []struct {
+		name string
+		// setup returns the build's context
+		setup func(t *testing.T, stp *SubtreeProcessor) context.Context
+		// chained counts the subtrees the build chained before it failed, and retired the ones it
+		// allocated and left out
+		chained, retired int
+	}{
+		{
+			name: "cancelled before the build",
+			setup: func(*testing.T, *SubtreeProcessor) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				return ctx
+			},
+			retired: 4,
+		},
+		{
+			// the first send is taken and the second never is: the open subtree and the first new one are
+			// chained, the last one is installed as the open subtree, and the two between are left out
+			name: "cancelled while chaining",
+			setup: func(t *testing.T, stp *SubtreeProcessor) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				ch := make(chan NewSubtreeRequest)
+				stp.newSubtreeChan = ch
+
+				go func() {
+					req := <-ch
+					req.Done()
+					cancel()
+				}()
+
+				return ctx
+			},
+			chained: 2,
+			retired: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp, cleanup := newAddNodesBenchProcessor(t, size, WithMmapDir(t.TempDir()))
+			defer cleanup()
+
+			ctx := tt.setup(t, stp)
+			retiredBefore := len(stp.retiredSubtrees)
+
+			// the open subtree takes 63 nodes, then three full subtrees and one with a single node
+			require.Error(t, stp.parallelBuildRemainderSubtrees(ctx, batchTestNodes(0, 4*size), nil, true))
+
+			require.Len(t, stp.chainedSubtrees, tt.chained)
+			require.Len(t, stp.retiredSubtrees, retiredBefore+tt.retired, "every subtree it allocated and left out is retired, to be closed")
+
+			for _, st := range stp.retiredSubtrees[retiredBefore:] {
+				require.NotContains(t, stp.chainedSubtrees, st, "a chained subtree is not retired")
+				require.NotSame(t, stp.currentSubtree.Load(), st, "the open subtree is not retired")
+			}
+		})
+	}
+}
+
 func BenchmarkBlockAssembler_AddTx(b *testing.B) {
 	newSubtreeChan := make(chan NewSubtreeRequest)
 
@@ -3026,6 +3093,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustment(t *testing.T) {
 		// Create multiple blocks to establish a pattern of fast subtree creation
 		startTime := time.Now()
 
+		// A local header, so the shared blockHeader fixture stays as other tests expect it.
+		header := blockHeader
+
 		for i := 0; i < 3; i++ {
 			// Reset block intervals at start of each block
 			if i == 0 {
@@ -3061,9 +3131,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustment(t *testing.T) {
 			// Each block takes 2 seconds and has 5 subtrees = 2.5 subtrees/sec
 			newHeader := &model.BlockHeader{
 				Version:        1,
-				HashPrevBlock:  blockHeader.Hash(),
+				HashPrevBlock:  header.Hash(),
 				HashMerkleRoot: &chainhash.Hash{},
-				Timestamp:      blockHeader.Timestamp + uint32(i+1)*2, //nolint:gosec
+				Timestamp:      header.Timestamp + uint32(i+1)*2, //nolint:gosec
 				Bits:           model.NBit{},
 				Nonce:          1234,
 			}
@@ -3072,7 +3142,7 @@ func TestSubtreeProcessor_DynamicSizeAdjustment(t *testing.T) {
 			stp.InitCurrentBlockHeader(newHeader)
 			stp.adjustSubtreeSize()
 
-			blockHeader = newHeader
+			header = newHeader
 		}
 
 		// Since we're creating subtrees 2.5x faster than target (2.5/sec vs 1/sec),
@@ -3144,6 +3214,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 		// Create multiple blocks to establish a pattern of fast subtree creation
 		startTime := time.Now()
 
+		// A local header, so the shared blockHeader fixture stays as other tests expect it.
+		header := blockHeader
+
 		for i := 0; i < 3; i++ {
 			// Reset block intervals at start of each block
 			if i == 0 {
@@ -3172,9 +3245,9 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 			// Each block takes 2 seconds and has 5 subtrees = 2.5 subtrees/sec
 			newHeader := &model.BlockHeader{
 				Version:        1,
-				HashPrevBlock:  blockHeader.Hash(),
+				HashPrevBlock:  header.Hash(),
 				HashMerkleRoot: &chainhash.Hash{},
-				Timestamp:      blockHeader.Timestamp + uint32(i+1)*2, //nolint:gosec
+				Timestamp:      header.Timestamp + uint32(i+1)*2, //nolint:gosec
 				Bits:           model.NBit{},
 				Nonce:          1234,
 			}
@@ -3186,7 +3259,7 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 			stp.InitCurrentBlockHeader(newHeader)
 			stp.adjustSubtreeSize()
 
-			blockHeader = newHeader
+			header = newHeader
 		}
 
 		// Since we're creating subtrees 2.5x faster than target (2.5/sec vs 1/sec),
@@ -3200,6 +3273,8 @@ func TestSubtreeProcessor_DynamicSizeAdjustmentFast(t *testing.T) {
 }
 
 func TestRemoveTxsFromSubtreesBasic(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	t.Run("should not error with empty hash list", func(t *testing.T) {
@@ -3368,6 +3443,8 @@ func requireCoinbasePlaceholderIntact(t *testing.T, stp *SubtreeProcessor) {
 // spends where children[0] sits in the current subtree and children[1..] span a
 // chained subtree.
 func TestRemoveTxsFromSubtreesOrdering(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	t.Run("removes all hashes when a current-subtree hash precedes a chained-subtree hash", func(t *testing.T) {
@@ -3815,6 +3892,8 @@ func TestRemoveTxsFromSubtreesIntegration(t *testing.T) {
 // properly removes child transactions from subtrees using GetAndLockChildren
 // and removeTxsFromSubtrees.
 func TestRemoveCoinbaseUtxosChildrenRemoval(t *testing.T) {
+	t.Parallel()
+
 	t.Run("removeCoinbaseUtxos_with_child_transactions", func(t *testing.T) {
 		ctx := context.Background()
 		utxoStoreURL, err := url.Parse("sqlitememory:///test")
@@ -5368,6 +5447,8 @@ func addPaths() []addPath {
 // next subtree, the full one is chained once, nothing is lost, and the caller's skipNotification
 // goes out with the rotated subtree.
 func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
+	t.Parallel()
+
 	for _, path := range addPaths() {
 		for _, skip := range path.skips {
 			t.Run(fmt.Sprintf("%s/skipNotification=%v", path.name, skip), func(t *testing.T) {
@@ -5472,6 +5553,8 @@ func TestFullOpenSubtree_EveryAddPathSurfacesAFailedRotation(t *testing.T) {
 // its capacity, it is not rotated while it has room, every subtree chained from it holds exactly
 // its leaf count, and later adds chain.
 func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
+	t.Parallel()
+
 	for _, path := range addPaths() {
 		for _, filled := range []int{1, 2, 3} {
 			t.Run(fmt.Sprintf("%s/filled=%d", path.name, filled), func(t *testing.T) {
@@ -5539,6 +5622,8 @@ func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
 // placeNodeAt leaves one the map already held (parents nil); addNodePreValidated is only called
 // for a tx its caller inserted, so it always removes it.
 func TestPlaceNodeAt_FailedRotation(t *testing.T) {
+	t.Parallel()
+
 	rows := []struct {
 		name     string
 		inserted bool // the tx is in the map before the call

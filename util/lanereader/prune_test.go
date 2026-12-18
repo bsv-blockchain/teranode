@@ -39,8 +39,8 @@ func laneRows(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 	return rows
 }
 
-// pruneIndex builds a main chain of heights 1 to tip, block ID = height, where took[h] are the rows
-// of block h beside its filler row, and forks are extra blocks off the main chain.
+// pruneIndex builds a main chain of heights 1 to tip, block ID = height + idBase, where took[h]
+// are the rows of block h beside its filler row, and forks are extra blocks off the main chain.
 type pruneIndex struct {
 	t      *testing.T
 	idx    *lane.Index
@@ -53,6 +53,8 @@ type pruneIndex struct {
 	coinbaseOnlyAt uint32
 	// over, when set, is the index's budget and the reads of its spilled rows.
 	over *lane.Overflow
+	// idBase is added to each main-chain block's height to give its ID, so the two can differ.
+	idBase uint32
 }
 
 type forkBlock struct {
@@ -96,7 +98,7 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 			}
 		}
 
-		b := lane.IndexBlock{ID: h, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)}
+		b := lane.IndexBlock{ID: h + p.idBase, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)}
 		if h == p.coinbaseOnlyAt {
 			b.TxCount = 1
 		}
@@ -378,6 +380,32 @@ func TestPruneJudgeEachReason(t *testing.T) {
 	}
 }
 
+// What a store at rows or lanes does with each verdict on a record today deletes: a conflict loser
+// goes whatever the lane rule says, a keep or a fault is pushed back, a passing reason retries.
+func TestPruneVerdictFate(t *testing.T) {
+	cases := []struct {
+		v           PruneVerdict
+		conflicting bool
+		want        PruneFate
+	}{
+		{v: PruneVerdict{PruneDelete, ReasonSettled}, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonConflicting}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonSpenderUnmined}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonSpenderShallow}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNoPosition}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonCoinbase}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotReady}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNoRows}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonSpenderUnread}, want: FateRetry},
+	}
+
+	for _, tc := range cases {
+		require.Equal(t, tc.want, tc.v.Fate(tc.conflicting), "%s %s conflicting=%v", tc.v.Lanes, tc.v.Reason, tc.conflicting)
+	}
+}
+
 // TestPruneJudgeBelowTheFloor: a parent and spender whose blocks folded answer from the floor, one
 // comparison, and are settled.
 func TestPruneJudgeBelowTheFloor(t *testing.T) {
@@ -607,4 +635,152 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 	parent := &PruneCandidate{Parent: chainhash.Hash{0x42}, ParentPos: lane.Pack(9, 41)}
 	j.Judge(TodayDelete, parent)
 	require.Contains(t, log.last(), "decided by parent "+parent.Parent.String())
+}
+
+// TestPruneJudgeRetire walks each answer the identity rule gives transaction T at lane 7 position 500,
+// the index tip at 300 with folding at depth 150 so rows from 101 to 150 deep are settled rows, the
+// rule's depth 100, and the pruner at height 250 unless the case says otherwise.
+func TestPruneJudgeRetire(t *testing.T) {
+	own := lane.Pack(7, 500)
+
+	cases := []struct {
+		name     string
+		chain    func(p *pruneIndex) *pruneIndex
+		settle   uint32
+		pos      uint64
+		coinbase bool
+		height   uint32
+		want     PruneVerdict
+	}{
+		{
+			name:  "a settled row at the pruner's height",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(190, laneRows(t, 7, 500)) },
+			pos:   own, height: 190,
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name:  "a settled row one above the pruner's height",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(190, laneRows(t, 7, 500)) },
+			pos:   own, height: 189,
+			want: PruneVerdict{PruneKeep, ReasonUnarchived},
+		},
+		{
+			name:   "below the floor, the anchor at the pruner's height",
+			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			settle: 100, pos: own, height: 200,
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name:   "below the floor, the anchor above the pruner's height",
+			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			settle: 100, pos: own, height: 199,
+			want: PruneVerdict{PruneKeep, ReasonUnarchived},
+		},
+		{
+			name:  "a row 99 deep is shallow",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(201, laneRows(t, 7, 500)) },
+			pos:   own, height: 300,
+			want: PruneVerdict{PruneKeep, ReasonParentShallow},
+		},
+		{
+			name: "taken only by a fork block",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(160, laneRows(t, 7, 499)).fork(5000, 179, 180, laneRows(t, 7, 500))
+			},
+			pos: own, height: 250,
+			want: PruneVerdict{PruneKeep, ReasonParentOffChain},
+		},
+		{
+			name:  "taken by no block",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(160, laneRows(t, 7, 499)) },
+			pos:   own, height: 250,
+			want: PruneVerdict{PruneKeep, ReasonParentUnmined},
+		},
+		{
+			name:  "no position",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(160, laneRows(t, 7, 500)) },
+			pos:   lane.None, height: 250,
+			want: PruneVerdict{PruneCannotJudge, ReasonNoPosition},
+		},
+		{
+			name:  "a coinbase in the coinbase lane settled by its block's row",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, lane.CoinbaseLane, 150)) },
+			pos:   lane.CoinbasePosition(150), coinbase: true, height: 250,
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name:  "a coinbase outside the coinbase lane that no row takes",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(160, laneRows(t, 7, 499)) },
+			pos:   own, coinbase: true, height: 250,
+			want: PruneVerdict{PruneCannotJudge, ReasonCoinbase},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settle := tc.settle
+			if settle == 0 {
+				settle = 150
+			}
+
+			// Block IDs run 1,000 ahead of heights, so the archive bound must compare a height.
+			p := newPruneIndex(t, settle)
+			p.idBase = 1_000
+			r := tc.chain(p).build(300)
+			j := r.PruneJudge(PruneStoreUtxosetIdentity, 100)
+			require.Equal(t, tc.want, j.Retire(tc.pos, tc.coinbase, tc.height))
+		})
+	}
+}
+
+// TestPruneJudgeRetireKeepsAFloorWithNoAnchor: an index given a stored floor that has folded no block
+// has no anchor to bound the floor's blocks by, so a position below that floor is not retired.
+func TestPruneJudgeRetireKeepsAFloorWithNoAnchor(t *testing.T) {
+	idx := lane.NewIndex(100)
+	require.NoError(t, idx.StartFloor(lane.Floor{Lane: 7, Position: 1_000}))
+
+	for h := uint32(1); h <= 50; h++ {
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: pruneBlockHash(h), Parent: pruneBlockHash(h - 1)},
+			laneRows(t, fillerLane, uint64(h))))
+	}
+
+	require.NoError(t, idx.SetTip(pruneBlockHash(50)))
+
+	r := newReader(ulogger.TestLogger{}, nil, 100)
+	r.idx.Store(idx)
+
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(7, 500)).Via)
+	require.Zero(t, r.Snapshot().AnchorHeight())
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonUnarchived}, r.PruneJudge(PruneStoreUtxosetIdentity, 288).Retire(lane.Pack(7, 500), false, 50))
+}
+
+// TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs: a retirement is counted under its own store with
+// today=keep, and is not a disagreement, so it writes no warning; a nil or unready judge retires
+// nothing.
+func TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs(t *testing.T) {
+	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).build(300)
+	log := &warnLogger{}
+	r.logger = log
+
+	before := verdictCount(PruneStoreUtxosetIdentity, PruneKeep, PruneDelete, ReasonSettled)
+	unmined := verdictCount(PruneStoreUtxosetIdentity, PruneKeep, PruneKeep, ReasonParentUnmined)
+
+	j := r.PruneJudge(PruneStoreUtxosetIdentity, 288)
+
+	for range disagreementsLogged + 1 {
+		require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Retire(lane.Pack(7, 500), false, 250))
+	}
+
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonParentUnmined}, j.Retire(lane.Pack(7, 501), false, 250))
+	j.Done()
+
+	require.Equal(t, before+float64(disagreementsLogged+1), verdictCount(PruneStoreUtxosetIdentity, PruneKeep, PruneDelete, ReasonSettled))
+	require.Equal(t, unmined+1, verdictCount(PruneStoreUtxosetIdentity, PruneKeep, PruneKeep, ReasonParentUnmined))
+	require.Empty(t, log.last(), "a retirement is never logged as a disagreement")
+
+	require.Equal(t, PruneVerdict{}, (*PruneJudge)(nil).Retire(lane.Pack(7, 500), false, 250))
+
+	unready := newReader(ulogger.TestLogger{}, nil, 100)
+	unready.idx.Store(lane.NewIndex(100))
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, unready.PruneJudge(PruneStoreUtxosetIdentity, 288).Retire(lane.Pack(7, 500), false, 250))
 }

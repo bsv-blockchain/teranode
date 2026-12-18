@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"context"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -351,6 +352,24 @@ func TestIndexTakenBefore(t *testing.T) {
 	c.add(4, 3, 4, rowsOf(t, 4, 101, 102))
 	c.tip(4) // block 1 folded: 1 to 100 below the floor
 
+	// Judged before they are stored, block 5's rows count the same against its parent's chain.
+	parent, ok := c.idx.Snapshot().ViewFrom(blockHash(4))
+	require.True(t, ok)
+
+	byRow, byFloor, judged, err := parent.TakenByRows(rowsOf(t, 4, 50, 102, 103))
+	require.NoError(t, err)
+	require.True(t, judged)
+	require.Equal(t, uint64(1), byRow, "102, block 4's")
+	require.Equal(t, uint64(1), byFloor, "50, below the floor")
+
+	byRow, byFloor, judged, err = parent.TakenByRows(rowsOf(t, 4, 103, 104))
+	require.NoError(t, err)
+	require.True(t, judged)
+	require.Zero(t, byRow+byFloor, "positions no ancestor took")
+
+	_, _, _, err = parent.TakenByRows([]MapRow{{Lane: 4, First: 9, Last: 3}})
+	require.Error(t, err, "a row that is not a range")
+
 	// Block 5 takes 50 (below the floor), 102 (block 4's) and 103 (new).
 	c.add(5, 4, 5, rowsOf(t, 4, 50, 102, 103))
 	c.tip(5)
@@ -359,6 +378,10 @@ func TestIndexTakenBefore(t *testing.T) {
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byRow, "102, block 4's")
 	require.Equal(t, uint64(1), byFloor, "50, below the floor")
+
+	// The chain ending at block 4 does not hold block 5's rows.
+	byRow, byFloor, _, _ = parent.TakenByRows(rowsOf(t, 4, 103))
+	require.Zero(t, byRow+byFloor)
 
 	byRow, byFloor, hasRows, _ = c.main().TakenBefore(4)
 	require.True(t, hasRows)
@@ -447,6 +470,14 @@ func TestIndexViewOfIDs(t *testing.T) {
 	require.Equal(t, Answer{}, v.Lookup(Pack(4, 50)))
 
 	require.Equal(t, Answer{}, s.ViewOfIDs(map[uint32]bool{6: true}).Lookup(Pack(4, 200)), "the fork block is not in the set")
+	require.False(t, s.ViewOfIDs(map[uint32]bool{1: true, 106: true}).HasBlocksWithoutRows())
+	require.True(t, s.ViewOfIDs(map[uint32]bool{5: true, 106: true}).HasBlocksWithoutRows(), "block 5 was loaded with no rows")
+
+	// A block of the set whose rows have not come is one a position no row takes may be in.
+	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 207, Height: 7, Hash: blockHash(207), Parent: blockHash(106), TxCount: 1, RowsPending: true}, nil))
+	c.tip(6)
+	require.True(t, c.idx.Snapshot().ViewOfIDs(map[uint32]bool{106: true, 207: true}).HasBlocksWithoutRows())
+	require.False(t, c.idx.Snapshot().ViewOfIDs(map[uint32]bool{106: true, 207: false}).HasBlocksWithoutRows(), "a block the set leaves out")
 }
 
 // Genesis is block ID 0: an index whose tip is genesis still publishes the blocks added after it.
@@ -566,6 +597,34 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessBlock(t *testing.T) {
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, c.main().Lookup(Pack(3, 1)))
 	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 2)))
 	require.Equal(t, 0, c.idx.Snapshot().Stats().Rows, "the folded block's rows are not held")
+}
+
+func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) {
+	idx := NewIndex(2)
+	const tipHeight = KeepFoldedBlocks + 3
+	keepFrom := uint32(tipHeight - KeepFoldedBlocks)
+
+	pending := IndexBlock{ID: 1, Height: 1, Hash: blockHash(1), TxCount: 2, RowsPending: true}
+	anchor := IndexBlock{ID: 2, Height: keepFrom, Hash: blockHash(2), Parent: blockHash(99), TxCount: 1}
+	require.NoError(t, idx.FoldSettled([]IndexBlock{pending, anchor}, [][]MapRow{nil, nil}, keepFrom))
+	require.NoError(t, idx.AddBlock(IndexBlock{ID: 3, Height: tipHeight, Hash: blockHash(3), Parent: anchor.Hash, TxCount: 2}, rowsOf(t, 3, 3)))
+	idx.FromGenesis()
+	require.NoError(t, idx.SetTip(blockHash(3)))
+
+	state, _ := idx.Snapshot().Block(pending.ID)
+	require.Equal(t, BlockNoRows, state)
+	require.Equal(t, 1, idx.Snapshot().MainBlocksWithoutRows())
+	require.Equal(t, 1, idx.Snapshot().Main().BlocksWithoutRows())
+
+	got, err := idx.FillRows(pending.ID, rowsOf(t, 4, 1))
+	require.NoError(t, err)
+	require.True(t, got)
+	idx.Publish()
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, idx.Snapshot().Main().Lookup(Pack(4, 1)))
+
+	require.NoError(t, idx.SetTip(blockHash(3)))
+	state, _ = idx.Snapshot().Block(pending.ID)
+	require.Equal(t, BlockNotLoaded, state, "completed old blocks can leave the metadata window")
 }
 
 // A row whose hole data does not parse is refused.
@@ -936,6 +995,34 @@ func TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows(t *testing.T) {
 	require.True(t, s.BeforeStart(Pack(8, 50)), "a lane the index holds nothing of")
 
 	require.Equal(t, 1, s.MainBlocksWithoutRows())
+
+	// The same per chain: block 3 is on the main chain and under fork block 40.
+	fork, ok := s.ViewFrom(blockHash(40))
+	require.True(t, ok)
+	require.Equal(t, 1, s.Main().BlocksWithoutRows())
+	require.Equal(t, 1, fork.BlocksWithoutRows())
+	require.True(t, s.Main().HasBlocksWithoutRows())
+	require.True(t, fork.HasBlocksWithoutRows())
+
+	// A taker off a chain: main block 5 is off the fork, fork block 40 is off the main chain.
+	id, ok, judged := fork.OffChainTaker(Pack(7, 54))
+	require.True(t, judged)
+	require.True(t, ok)
+	require.Equal(t, uint32(5), id)
+
+	id, ok, _ = s.Main().OffChainTaker(Pack(7, 90))
+	require.True(t, ok)
+	require.Equal(t, uint32(40), id)
+
+	_, ok, judged = fork.OffChainTaker(Pack(7, 90))
+	require.True(t, judged)
+	require.False(t, ok, "the fork's own row is on its chain")
+
+	_, ok, _ = fork.OffChainTaker(Pack(7, 52))
+	require.False(t, ok, "block 2 is on both chains")
+
+	_, ok, _ = s.Main().OffChainTaker(Pack(7, 93))
+	require.False(t, ok, "no row takes it")
 }
 
 // TestIndexBeforeStartAfterAFold: once rows fold, the floor's first folded row bounds what the index
@@ -1293,4 +1380,86 @@ func TestIndexSpilledLookupsBesideWriters(t *testing.T) {
 
 	require.Equal(t, uint32(25), c.idx.Snapshot().AnchorHeight())
 	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 11)), "a hole of a folded spilled row")
+}
+
+// LookupWait answers a spilled row's position once the read it queued lands, where Lookup answers
+// ViaUnread at once; on a store that fails every read it gives up after its bounded waits.
+func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
+	c := newSpillChain(t, 100, 0)
+	c.add(1, 0, 1, holed(t, 3, 1, 100))
+	c.add(7, 1, 2, rowsOf(t, 3, 11))
+	c.tip(7)
+
+	main := c.idx.Snapshot().Main()
+
+	plain := newTestChain(t, 100)
+	plain.add(7, 1, 2, rowsOf(t, 3, 11))
+	plain.tip(7)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, plain.idx.Snapshot().Main().LookupWait(t.Context(), Pack(3, 11)), "an index with no overflow answers at once")
+
+	require.Equal(t, Answer{Via: ViaUnread}, main.Lookup(Pack(3, 16)), "a cold cache cannot answer at once")
+	require.Equal(t, Answer{}, main.LookupWait(t.Context(), Pack(3, 16)), "a hole of the spilled row, read back")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, main.LookupWait(t.Context(), Pack(3, 11)), "a held row answers without a read")
+
+	failing := newSpillChain(t, 100, 0)
+	failing.store.fail.Store(true)
+	failing.add(1, 0, 1, holed(t, 3, 1, 100))
+	failing.tip(1)
+
+	start := time.Now()
+	require.Equal(t, Answer{Via: ViaUnread}, failing.idx.Snapshot().Main().LookupWait(t.Context(), Pack(3, 21)))
+	require.Less(t, time.Since(start), 5*time.Second, "the waits are bounded")
+
+	slow := newSpillChain(t, 100, 0)
+	slow.store.delay.Store(int64(200 * time.Millisecond))
+	slow.add(1, 0, 1, holed(t, 3, 1, 100))
+	slow.tip(1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Equal(t, Answer{Via: ViaUnread}, slow.idx.Snapshot().Main().LookupWait(ctx, Pack(3, 16)), "an ended context stops the wait")
+	waitIdle(t, slow.over)
+
+	// Block 2's read holds the overflow's queue, so it never goes idle while the row is wanted.
+	was := lookupWaitBound
+	lookupWaitBound = 300 * time.Millisecond
+
+	t.Cleanup(func() { lookupWaitBound = was })
+
+	release, never := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(never) })
+
+	blocked := newSpillChain(t, 100, 0)
+	blocked.over = NewOverflow(0, func(ctx context.Context, id uint32) ([]MapRow, error) {
+		switch id {
+		case 2:
+			<-release
+		case 3:
+			<-never
+		}
+
+		return blocked.store.read(ctx, id)
+	}, time.Minute)
+	blocked.idx = NewIndexWithOverflow(100, blocked.over)
+	blocked.add(1, 0, 1, holed(t, 3, 1, 100))
+	blocked.add(2, 1, 2, holed(t, 4, 1, 100))
+	blocked.add(3, 2, 3, holed(t, 5, 1, 100))
+	blocked.tip(3)
+
+	busy := blocked.idx.Snapshot().Main()
+	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(4, 16)))
+
+	start = time.Now()
+	require.Equal(t, Answer{Via: ViaUnread}, busy.LookupWait(t.Context(), Pack(3, 16)), "a queue that never idles bounds the wait")
+	require.Less(t, time.Since(start), 2*time.Second)
+
+	// Block 3 queues behind block 1 and is never read, so the queue never empties: the wait answers
+	// once block 1, its own, is read.
+	lookupWaitBound = time.Minute
+	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(5, 16)))
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+
+	start = time.Now()
+	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "read back while the queue stays busy")
+	require.Less(t, time.Since(start), 10*time.Second)
 }

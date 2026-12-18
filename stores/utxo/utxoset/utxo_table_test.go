@@ -79,7 +79,8 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	                       DROP TABLE IF EXISTS conflict_intents CASCADE;
 	                       DROP TABLE IF EXISTS preserved_parent CASCADE;
 	                       DROP TABLE IF EXISTS tx_body_carry CASCADE;
-	                       DROP TABLE IF EXISTS tx_body_carry_floor CASCADE;`)
+	                       DROP TABLE IF EXISTS tx_body_carry_floor CASCADE;
+	                       DROP TABLE IF EXISTS utxoset_widths CASCADE;`)
 
 	// Sweep up detached partitions the parent drop cannot reach. DROP TABLE removes a
 	// partitioned parent and everything still ATTACHED to it; anything detached is an
@@ -89,7 +90,7 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	orphans, oerr := pool.Query(ctx, `
         SELECT c.relname FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = current_schema() AND c.relkind = 'r'
+         WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
            AND c.relname ~ '^(tx_body_w|tx_ident_l|utxo_p|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'`)
 	if oerr == nil {
 		var names []string
@@ -115,6 +116,10 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	tSettings := settings.NewSettings()
 	withCheckpoints(tSettings, chaincfg.MainNetParams.Checkpoints)
 	shortenBatcherWindows(tSettings)
+
+	// The widths and horizons follow the retention, so a test store pins the default rather than
+	// take whatever the ambient settings context gives.
+	tSettings.GlobalBlockHeightRetention = ReferenceRetentionBlocks
 
 	if tune != nil {
 		tune(tSettings)

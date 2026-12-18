@@ -56,13 +56,14 @@ SELECT k.txid, p.flags
 // not start at all once one such transaction was in the store, which is exactly the state an
 // ordinary sync produces.
 //
-// It writes ONE nullable integer on the identity row and nothing else. It used to move rows
-// between the identity table and the containment table in both directions and reset UTXOs on
-// the way back; none of that exists any more, because containment has one home and the
+// Below lanes it writes ONE nullable integer on the identity row. While lane positions are kept,
+// mark-on also releases the transactions' locks (markOnUnlockingOnce), including at lanes. It used
+// to move rows between the identity table and the containment table in both directions and reset
+// UTXOs on the way back; none of that exists any more, because containment has one home and the
 // identity row stays put through mining until the deep stamp of build step 5 deletes it.
 //
-// onLongestChain true clears the marker. False sets it to the CURRENT tip rather than to the
-// transaction's creation height, which is the same rule the un-mine path follows: a
+// Below lanes, onLongestChain true clears the marker. False sets it to the CURRENT tip rather
+// than to the transaction's creation height, which is the same rule the un-mine path follows: a
 // transaction created at height 100 and put back in the unmined set while the tip is 5,000
 // must wait from 5,000, or the preservation pass fires on it immediately. It is set
 // unconditionally rather than only when NULL: a stale marker from long ago would make a valid
@@ -77,21 +78,32 @@ SELECT k.txid, p.flags
 // means a reorg has touched something that should be beyond a reorg's reach.
 //
 // A hash with neither row is handled the way the sql and aerospike stores handle it since PR
-// 1934. Mark-on logs and skips it: the transaction is mined, so there is no marker to clear,
-// and its rows can be gone legitimately once the stamp and the partition drop have passed it,
+// 1934. Below lanes, mark-on logs and skips it: the transaction is mined, so there is no marker
+// to clear, and its rows can be gone legitimately once the stamp and partition drop have passed it,
 // which a reorg can reach on a chain at height 1,000 or less, where block assembly takes reorgs
 // deeper than coinbase maturity. Block assembly makes this call after its reorg is committed,
 // so an error there cancels nothing. Mark-off still reports it: block assembly would put that
 // transaction back into its templates with no record behind it.
+//
+// At utxostore_laneMigration lanes neither direction changes the marker: lane rows say which chain
+// mined a transaction. Mark-on still releases a running-cap lock retained from before the switch.
+// Mark-off returns before any read, so it does not report a hash with neither row at lanes, where
+// Aerospike's mark-off still does.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash,
 	onLongestChain bool) error {
-	if len(txHashes) == 0 {
+	if len(txHashes) == 0 || (s.stopsMinedWrites() && !onLongestChain) {
 		return nil
 	}
 
 	txids := make([][]byte, 0, len(txHashes))
 	for i := range txHashes {
 		txids = append(txids, txHashes[i][:])
+	}
+	if s.stopsMinedWrites() {
+		return withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
+			_, err := s.markOnUnlockingOnce(ctx, txids, false)
+			return err
+		})
 	}
 
 	var (
@@ -177,16 +189,25 @@ func (s *Store) logMissingOnLongestChain(txHashes []chainhash.Hash, seen map[cha
 // startup repair would report every such transaction as one the store does not hold. The probe
 // runs only when something was missed, so the ordinary path costs one statement per leaf group.
 func (s *Store) markOn(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
-	var reached []chainhash.Hash
+	var (
+		reached []chainhash.Hash
+		err     error
+	)
 
-	for _, g := range leafGroups(txids) {
-		// NULL, because the chain contains these transactions.
-		marked, err := queryTxids(ctx, s.pool, markOnLongestChainSQL, g.leaf, g.txids, nil)
-		if err != nil {
-			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
-		}
+	if s.unlocksOnMark() {
+		err = withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
+			var err error
 
-		reached = append(reached, marked...)
+			reached, err = s.markOnUnlockingOnce(ctx, txids, true)
+
+			return err
+		})
+	} else {
+		reached, err = s.markOnOnly(ctx, txids)
+	}
+
+	if err != nil {
+		return nil, err
 	}
 
 	if len(reached) == len(txids) {
@@ -207,6 +228,96 @@ func (s *Store) markOn(ctx context.Context, txids [][]byte) ([]chainhash.Hash, e
 	return reached, nil
 }
 
+// unlocksOnMark reports whether mark-on also releases locks: whenever the running cap runs, which
+// is whenever lane positions are kept. The cap locks a transaction only while its marker is set
+// (LockUnmined), and a fork block that mined it can then become best; this mark is the write that
+// takes it onto the longest chain, as the mine is for a block already on it.
+func (s *Store) unlocksOnMark() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// markOnOnly clears the markers, one statement per leaf group, and returns the rows it reached.
+func (s *Store) markOnOnly(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
+	var reached []chainhash.Hash
+
+	for _, g := range leafGroups(txids) {
+		// NULL, because the chain contains these transactions.
+		marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+		}
+
+		reached = append(reached, marked...)
+	}
+
+	return reached, nil
+}
+
+// markOnUnlockingOnce clears markers below lanes, then releases locks in one database transaction.
+// Below lanes, clearing a marker takes the identity row's lock, so LockUnmined either waits and
+// finds the marker clear, or locked first and is released here. At lanes it keeps the marker and
+// only releases locks left by the cap before the switch. The release is releaseLocksOnMine's and
+// releaseUTXOLocks', narrowed to the identity rows it unlocked.
+func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte, clearMarker bool) ([]chainhash.Hash, error) {
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] begin", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	var reached []chainhash.Hash
+
+	if clearMarker {
+		for _, g := range leafGroups(txids) {
+			marked, err := queryTxids(ctx, dbTx, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
+			if err != nil {
+				return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+			}
+
+			reached = append(reached, marked...)
+		}
+	}
+
+	// The cap's lock (LockUnmined) always sets the identity row's bit, so only a transaction whose
+	// identity row was locked has containment and UTXO rows to release; a mark with none locked,
+	// the usual case, pays one statement per leaf group.
+	var released [][]byte
+
+	for _, g := range leafGroups(txids) {
+		hs, err := queryTxids(ctx, dbTx, inline(releaseIdentLockSQL, lit{1, int64(g.leaf)}), g.txids, FlagLocked)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release identity lock", err)
+		}
+
+		for i := range hs {
+			released = append(released, hs[i][:])
+		}
+	}
+
+	if s.markReleaseHook != nil {
+		s.markReleaseHook()
+	}
+
+	if len(released) > 0 {
+		floor := s.lookupFloor()
+
+		if _, err := queryTxids(ctx, dbTx, inline(releaseMinedLockSQL, lit{3, int64(floor)}), released, FlagLocked); err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release containment lock", err)
+		}
+
+		if err := releaseUTXOLocks(ctx, dbTx, released, floor); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] commit", err)
+	}
+
+	return reached, nil
+}
+
 // markOff sets the unmined marker of every listed identity row to the current tip.
 //
 // A missed hash that has containment is NOT counted as reached, so the caller reports it, and
@@ -219,7 +330,7 @@ func (s *Store) markOff(ctx context.Context, txids [][]byte) ([]chainhash.Hash, 
 	var reached []chainhash.Hash
 
 	for _, g := range leafGroups(txids) {
-		marked, err := queryTxids(ctx, s.pool, markOnLongestChainSQL, g.leaf, g.txids, height)
+		marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, height)
 		if err != nil {
 			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
 		}

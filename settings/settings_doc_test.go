@@ -905,13 +905,13 @@ func TestSettingsTagMatchesRuntimeForAllKeys(t *testing.T) {
 // sizeInBytes, ...), not settings-package keys - there is no ExportMetadata()
 // entry to cross-check them against.
 var checkedRowsPerDoc = map[string]int{
-	"global_settings.md":            45,
+	"global_settings.md":            46,
 	"kafka_settings.md":             19,
 	"policy_settings.md":            26,
-	"alert_settings.md":             10,
+	"alert_settings.md":             12,
 	"asset_settings.md":             38,
 	"blockassembly_settings.md":     54,
-	"blockchain_settings.md":        10,
+	"blockchain_settings.md":        11,
 	"blockpersister_settings.md":    9,
 	"blockvalidation_settings.md":   73,
 	"coinbase_settings.md":          21,
@@ -920,14 +920,14 @@ var checkedRowsPerDoc = map[string]int{
 	"p2p_settings.md":               63,
 	"propagation_settings.md":       13,
 	"probe_settings.md":             13,
-	"pruner_settings.md":            25,
+	"pruner_settings.md":            31,
 	"rpc_settings.md":               11,
 	"subtreevalidation_settings.md": 27,
 	"utxopersister_settings.md":     3,
 	"validator_settings.md":         20,
 	"aerospike_settings.md":         13,
 	"blob_settings.md":              1,
-	"utxo_settings.md":              45,
+	"utxo_settings.md":              46,
 }
 
 // exampleKeyRe matches a `key = value` or `key=value` assignment inside the

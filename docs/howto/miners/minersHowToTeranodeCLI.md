@@ -23,6 +23,7 @@ Usage: teranode-cli <command> [options]
     checkblockassembly   Check block assembly state by validating unmined transaction inputs (read-only)
     checkblocktemplate   Check block template
     clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
+    convert-lane-history Record the historical lane conversion complete for a store synced at shadow, after a full audit (node must be stopped; see --help)
     diagnose             Diagnose node health and validate configuration
     export-blocks        Export blockchain to CSV
     filereader           File Reader
@@ -112,12 +113,23 @@ Usage: teranode-cli <command> [options]
 |                      |                                                | `--batch-size` - Updates per transaction (default: 1000)        |
 |                      |                                                | `--start-height` - Starting block height (default: 650286)      |
 |                      |                                                | `--end-height` - Ending block height (default: 0 for tip)       |
+| `audit-lane-coverage`| Count the UTXO store's lane positions and      | `--from-height` - Lowest height to walk and check (default: 0)  |
+|                      | check the main chain's lane map rows list      | `--tables` - utxoset: the tables to read (default: all five)    |
+|                      | them (writes no UTXO store record; node        | `--partitions` - Aerospike: partitions to scan (default: all)   |
+|                      | must be stopped; Aerospike or utxoset)         |                                                                 |
 | `audit-mined-set`    | List blocks stored with mined_set true whose   | `--start-height` - First height to audit (default: 0)           |
 |                      | sampled transactions lack the block ID or are  | `--end-height` - Last height to audit (required)                |
 |                      | still locked (read-only; remedy is a resync)   | `--max-blocks` - Refuse a wider range (default: 10000)          |
 | `clear-stuck-flags`  | Clear the locked and creating flags left on a  | `--tx` - Transaction id                                          |
 |                      | mined transaction's records (TX_LOCKED or      | `--block` - Block hash: every transaction of the block          |
 |                      | TX_CREATING refusals; see --help)              | `--check-only` - Report and clear nothing (default: false)      |
+| `convert-lane-history`| Record the historical lane conversion        | `--manifest` - Assignment manifest path (required unless       |
+|                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
+|                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
+|                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
+|                      |                                                | `--count-only` - Write the numbering's manifest, no segment      |
+|                      |                                                | `--work-dir` - Scratch directory (default: the manifest's)      |
+|                      |                                                | `--seen-cache-mib` - Placed-set block cache (default: 64)       |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
@@ -426,7 +438,8 @@ teranode-cli trim-external-txs [options]
 Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
 store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
 highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
-affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+affects new creates only, and not a create that runs create-first (`utxostore_useCreateFirstOrder`),
+which keeps `.tx`; this command is the backfill for both. A transaction with more than 1,024 inputs
 keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
 `--help` lists the records it skips.
 
@@ -440,6 +453,80 @@ Options:
 - `--dry-run`: Check every file and report what would be converted; it converts no file and changes no transaction record. Opening the blockchain and Aerospike stores still makes their normal startup writes (in Aerospike: the Lua module, any missing indexes, probe records and the layout marker)
 - `--workers`: Files converted at once (default: 8)
 - `--limit`: Stop after this many files (default: 0, all)
+
+### Audit Lane Coverage
+
+```bash
+teranode-cli audit-lane-coverage [options]
+```
+
+Aerospike or utxoset UTXO store. It counts how far the store's records carry lane positions, and
+checks that the lane map rows of the main chain list every position a record mined there holds. It
+writes none of the UTXO store's records. Counts marked FAULT mean a store or the rows are wrong, and the
+command exits 1 when it finds one. Counts marked INCOMPLETE are reads that failed, so what they cover
+was not checked; the command also exits 1 when any read failed.
+
+Stop teranode first: the command reads the best block before and after the scan and fails if it
+moved. The blockchain store opens with its normal startup, which on Postgres runs its
+create-if-missing schema steps.
+
+Options:
+
+- `--from-height`: Lowest main-chain height to walk and check (default: 0)
+- `--from-partition`, `--partitions`: Aerospike: the range of the 4,096 partitions to scan (default: all)
+- `--workers`: Aerospike: partitions scanned at once (default: 8, at most 64)
+- `--tables`: utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
+- `--samples`: Findings to list by block and position (default: 20)
+- `--parent-samples`: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
+
+A run limited with `--partitions` or `--tables` counts only what it read; the report prints its scope.
+
+### Convert Lane History
+
+```bash
+teranode-cli convert-lane-history --manifest <path> [options]
+```
+
+Records the historical lane conversion complete, which makes lane input strict at
+`utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
+store synced at shadow, where every record already holds its lane position: it runs the
+`audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
+block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
+record, or a parent copy entry whose parent has no record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
+`--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
+still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
+from what it recorded when run again.
+
+The same scan also numbers the store: each transaction without a lane position, other than a
+coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
+manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
+main-chain block's mined step is unfinished (`mined_set` false), since it would count that block's
+transactions in the suffix. It records no segment, fills nothing and writes no position, though opening the blockchain store can still make its normal startup writes
+(`--help` lists them). A run without it that finds transactions to number lists them as gaps and
+writes no manifest.
+
+A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
+and a run that numbers a manifest from that index also builds a set of placed transactions there.
+A dry run builds only the index. A run that stops before the scan, because the newest segment is
+already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
+every table), so point `--work-dir` at a volume with room for it.
+
+At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
+`-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
+they may start; shadow is then not strict until a run without `--reopen` completes a segment again.
+
+Options:
+
+- `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
+- `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
+- `--reopen`: Record an empty, unfinished segment above a complete one, with no audit; refuses `--count-only`
+- `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` to continue it
+- `--work-dir`: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
+- `--seen-cache-mib`: Block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
+- `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
+
+`teranode-cli convert-lane-history --help` has the full rules.
 
 ### Logs (Interactive Log Viewer)
 

@@ -45,6 +45,7 @@ import (
 	blockchain_sql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -799,6 +800,15 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 		return errors.NewConfigurationError("[Miner] No blockchain_httpListenAddress specified")
 	}
 
+	e := echo.New()
+	e.HideBanner = true
+	e.HidePort = true
+
+	// Before the listener, so a bad value leaves nothing bound.
+	if err := clientip.Configure(e, b.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Blockchain] invalid trusted proxy configuration", err)
+	}
+
 	// Get listener using util.GetListener
 	listener, address, _, err := util.GetListener(b.settings.Context, "blockchain", "http://", httpAddress)
 	if err != nil {
@@ -806,10 +816,6 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 	}
 
 	b.logger.Infof("[Blockchain] HTTP server listening on %s", address)
-
-	e := echo.New()
-	e.HideBanner = true
-	e.HidePort = true
 
 	e.Use(middleware.Recover())
 
@@ -1889,6 +1895,47 @@ func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (
 	}
 
 	return store.LaneConversionComplete(ctx, newest)
+}
+
+// OffAfterLaneConversionError is the refusal of a process at utxostore_laneMigration=off that would
+// create records on a store whose historical lane conversion is complete. who names the process.
+func OffAfterLaneConversionError(who string) error {
+	return errors.NewConfigurationError("[lane] %s at utxostore_laneMigration=off would create records without lane positions, and the historical lane conversion is complete, so a later start at shadow would trust it over them; stop every process and run teranode-cli convert-lane-history --reopen --manifest <path> first", who)
+}
+
+// LaneConversionUnsupportedError is LaneConversionFinished's error from a blockchain service too
+// old to have the call. Such a service predates the historical lane conversion.
+type LaneConversionUnsupportedError struct {
+	err error
+}
+
+func (e *LaneConversionUnsupportedError) Error() string {
+	const msg = "the blockchain service has no lane conversion call: it runs a build older than the historical lane conversion"
+	if e.err == nil {
+		return msg
+	}
+
+	return msg + ": " + e.err.Error()
+}
+
+func (e *LaneConversionUnsupportedError) Unwrap() error {
+	return e.err
+}
+
+// RefuseOffAfterLaneConversion reads the conversion record from the blockchain store itself, for a
+// tool that opens the store directly, and returns OffAfterLaneConversionError when the newest
+// segment is complete.
+func RefuseOffAfterLaneConversion(ctx context.Context, store blockchain_store.Store, who string) error {
+	finished, err := laneConversionFinished(ctx, store)
+	if err != nil {
+		return errors.NewStorageError("could not read whether the historical lane conversion has finished", err)
+	}
+
+	if finished {
+		return OffAfterLaneConversionError(who)
+	}
+
+	return nil
 }
 
 // leaseFromRequest checks the lease ID and lane a request names.

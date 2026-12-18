@@ -5,8 +5,9 @@ import (
 )
 
 // LaneMigration is the step of the lane migration a node is at (utxostore_laneMigration). Each step
-// adds to the one before: shadow stamps lane positions on new records, rows switches readers to the
-// lane rows, and lanes stops the old writes.
+// adds to the one before: shadow stamps lane positions on new records, and lanes stops the mined
+// write and answers block validation's parent and duplicate checks from the lane rows. There is no
+// rows stage: rows is refused at start.
 type LaneMigration string
 
 const (
@@ -15,11 +16,21 @@ const (
 	// LaneMigrationShadow stamps a lane position on every new record. Readers copy parent positions
 	// onto the child and into txmeta; nothing decides acceptance or pruning from one yet.
 	LaneMigrationShadow LaneMigration = "shadow"
-	// LaneMigrationRows switches readers to the lane rows. Not supported by this build.
+	// LaneMigrationRows was to switch readers to the lane rows before the old writes stop. There is
+	// no such stage: refused at start.
 	LaneMigrationRows LaneMigration = "rows"
-	// LaneMigrationLanes stops the old writes. Not supported by this build.
+	// LaneMigrationLanes stops the mined write: block validation's mined step writes the block's
+	// lane rows and proof file and sets mined_set, and its parent and duplicate checks answer from
+	// the rows. Supported on the Aerospike store only.
 	LaneMigrationLanes LaneMigration = "lanes"
 )
+
+// StopsMinedWrites reports whether this step stops the mined write, quick validation's stamp of
+// records that already exist, and the coinbase's mined-at-create: lanes only. Quick validation's
+// own creates below the checkpoint still carry the block. An unknown value keeps them.
+func (m LaneMigration) StopsMinedWrites() bool {
+	return m == LaneMigrationLanes
+}
 
 // Stamps reports whether new records carry lane positions at this step: shadow and every later one.
 func (m LaneMigration) Stamps() bool {
@@ -29,6 +40,11 @@ func (m LaneMigration) Stamps() bool {
 	default:
 		return false
 	}
+}
+
+// ReadsRows reports whether readers judge mined state by the lane rows at this step: rows and lanes.
+func (m LaneMigration) ReadsRows() bool {
+	return m == LaneMigrationRows || m == LaneMigrationLanes
 }
 
 // LaneStrict reports whether this process refuses lane input that lacks a required lane position:
@@ -56,6 +72,14 @@ func (u *UtxoStoreSettings) LaneStrict() bool {
 	}
 }
 
+// RunningCapActs reports whether block assembly's running cap locks and drops what is over it, rather
+// than only counting it: under strict lane input. At lanes, where a block no longer clears the unmined
+// mark or unlocks a record (StopsMinedWrites), the cap judges "mined" from the lane index and block
+// assembly unlocks what a block it moves onto mines (services/blockassembly/subtreeprocessor).
+func (u *UtxoStoreSettings) RunningCapActs() bool {
+	return u.LaneStrict()
+}
+
 // SetLaneConversionFinished records whether the newest historical lane conversion segment is
 // complete, for LaneStrict. The daemon sets it once at start, before any service runs.
 func (u *UtxoStoreSettings) SetLaneConversionFinished(finished bool) {
@@ -68,17 +92,35 @@ func (u *UtxoStoreSettings) SetLaneConversionFinished(finished bool) {
 // good. It is far above any real need: two minutes at a million positions a second is 1.2 x 10^8.
 const MaxLaneGrant uint64 = 1 << 40
 
-// CheckLaneMigration refuses a step this build does not implement, and any unknown value, so a node
-// configured for a later step fails at start instead of running a step it only half has.
+// CheckLaneMigration refuses rows, which is not a stage, and any unknown value, so a node configured
+// for a step that does not exist fails at start instead of running half of one.
 func CheckLaneMigration(m LaneMigration) error {
 	switch m {
-	case LaneMigrationOff, LaneMigrationShadow:
+	case LaneMigrationOff, LaneMigrationShadow, LaneMigrationLanes:
 		return nil
-	case LaneMigrationRows, LaneMigrationLanes:
-		return errors.NewConfigurationError("utxostore_laneMigration=%s is not supported by this build; use off or shadow", m)
+	case LaneMigrationRows:
+		return errors.NewConfigurationError("utxostore_laneMigration=rows is not a stage; use off, shadow or lanes")
 	default:
-		return errors.NewConfigurationError("utxostore_laneMigration=%q is not a known step; use off or shadow", m)
+		return errors.NewConfigurationError("utxostore_laneMigration=%q is not a known step; use off, shadow or lanes", m)
 	}
+}
+
+// CheckLaneCap refuses, at rows and lanes, a running cap (utxostore_unminedTxRetention) not below the
+// retention (global_blockHeightRetention), which the lane design requires. At off and shadow it
+// refuses nothing. It runs before the conversion record is read, so it does not cover shadow once the
+// historical conversion has finished, where the cap also acts.
+func (s *Settings) CheckLaneCap() error {
+	switch s.UtxoStore.LaneMigration {
+	case LaneMigrationRows, LaneMigrationLanes:
+	default:
+		return nil
+	}
+
+	if s.UtxoStore.UnminedTxRetention >= s.GlobalBlockHeightRetention {
+		return errors.NewConfigurationError("utxostore_unminedTxRetention (%d) must be below global_blockHeightRetention (%d) at utxostore_laneMigration=%s", s.UtxoStore.UnminedTxRetention, s.GlobalBlockHeightRetention, s.UtxoStore.LaneMigration)
+	}
+
+	return nil
 }
 
 // CheckLaneLease refuses lease timings that would let two processes hand out positions in one lane

@@ -184,7 +184,11 @@ install-tools:
 
 # -timeout is per package. stores/utxo/aerospike runs its testcontainer suite
 # under -race and coverage, which took 9m20s on main by itself in October 2026,
-# so 10m left no room for new container tests there.
+# so 10m left no room for new container tests there. In November 2026 it took
+# about 16m on main's PRs, and the create-first tests need more than 20m, so
+# test-pkgs, which CI uses for that package alone, allows 25m. That is below the 30
+# minutes of the CI job, so a test that hangs ends with the goroutine dump of go test
+# before GitHub cancels the job. `make test` keeps 20m.
 #
 # TEST_EXCLUDE drops packages (paths relative to the module, space-separated) from
 # `make test`; CI sets it to run the slowest packages in jobs of their own via
@@ -194,12 +198,13 @@ install-tools:
 # across two shards: one shard runs a pattern and another skips the same pattern.
 TEST_EXCLUDE ?=
 TEST_COVERPROFILE ?= coverage.out
+TEST_TIMEOUT ?= 20m
 TEST_RUN ?=
 TEST_SKIP ?=
 # TEST_BUILD_FLAGS are the flags that shape the test build, so the build cache
 # entries `test-build-pkgs` writes are the ones `make test` reads.
 TEST_BUILD_FLAGS = -race -tags "testtxmetacache" -coverpkg=./...
-TEST_FLAGS = $(TEST_BUILD_FLAGS) -count=1 -timeout=20m -coverprofile=$(TEST_COVERPROFILE) $(if $(TEST_RUN),-run '$(TEST_RUN)') $(if $(TEST_SKIP),-skip '$(TEST_SKIP)')
+TEST_FLAGS = $(TEST_BUILD_FLAGS) -count=1 -timeout=$(TEST_TIMEOUT) -coverprofile=$(TEST_COVERPROFILE) $(if $(TEST_RUN),-run '$(TEST_RUN)') $(if $(TEST_SKIP),-skip '$(TEST_SKIP)')
 UNIT_TEST_PKGS = $(filter-out $(addprefix github.com/bsv-blockchain/teranode/,$(TEST_EXCLUDE)),$(shell go list ./... | grep -v github.com/bsv-blockchain/teranode/test/ | sort))
 
 .PHONY: test
@@ -210,6 +215,7 @@ test:
 # run `make test` for only the packages in TEST_PKGS (paths relative to the module),
 # e.g. make test-pkgs TEST_PKGS=stores/utxo/aerospike TEST_COVERPROFILE=coverage-aerospike.out
 .PHONY: test-pkgs
+test-pkgs: TEST_TIMEOUT = 25m
 test-pkgs:
 	@test -n "$(TEST_PKGS)" || { echo "TEST_PKGS is empty"; exit 1; }
 	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum not found. Installing..."; $(MAKE) install-tools; }
@@ -227,12 +233,18 @@ test-build-pkgs:
 # The PR test job runs it after `make test`.
 .PHONY: test-heavy
 test-heavy:
-	SETTINGS_CONTEXT=test TERANODE_HEAVY_TESTS=1 go test -tags "testtxmetacache" -count=1 -timeout=10m -run '^(TestSortedHashSet_|Test_queueLarge$$|TestDiskTxMap_(ExistenceLayerThroughput|ThroughputTarget|MultiDiskThroughput)$$|TestSubtreeProcessorSizePerformance$$|TestDirectSubtreeCreationPerformance$$|TestOverheadBreakdownDetailed$$|TestSubtreeSizeTimingAnalysis$$|TestBlockSizeScaling$$|TestReorgDifferential_FastPath(MatchesSlowPath|KeepsLanePositions|MatchesSlowPathOnRandomForks|DeclinesWhatItCannotProve)$$)' ./services/blockassembly/subtreeprocessor ./services/subtreevalidation
+	SETTINGS_CONTEXT=test TERANODE_HEAVY_TESTS=1 go test -tags "testtxmetacache" -count=1 -timeout=10m -run '^(TestSortedHashSet_|Test_queueLarge$$|TestDiskTxMap_(ExistenceLayerThroughput|ThroughputTarget|MultiDiskThroughput)$$|TestSubtreeProcessorSizePerformance$$|TestDirectSubtreeCreationPerformance$$|TestOverheadBreakdownDetailed$$|TestSubtreeSizeTimingAnalysis$$|TestBlockSizeScaling$$|TestReorgDifferential_FastPath(MatchesSlowPath|KeepsLanePositions|MatchesSlowPathOnRandomForks|DeclinesWhatItCannotProve)$$|TestReorgScenario_ForkLostDeltaSavesTheReadOfTheLostBlock$$|TestStreamBuildSubtrees_MatchesBulkBuild$$)' ./services/blockassembly/subtreeprocessor ./services/subtreevalidation
 
 # kill every reorg mutant in services/blockassembly/subtreeprocessor/testdata/mutants (issue 2269)
 .PHONY: reorg-mutants
 reorg-mutants:
 	SETTINGS_CONTEXT=test ./scripts/reorg-mutants.sh
+
+# kill every regression-check mutant: each */testdata/mutants/*.patch with a Mutant-Package line
+# puts one fixed bug back, and the test it names must fail (scripts/regression-mutants.sh)
+.PHONY: regression-mutants
+regression-mutants:
+	SETTINGS_CONTEXT=test ./scripts/regression-mutants.sh
 
 # time a block-assembly fork reorg at large sizes on a big machine (issue 2269); settings are the
 # REORG_SCALE_* variables documented in services/blockassembly/subtreeprocessor/reorg_scale_test.go

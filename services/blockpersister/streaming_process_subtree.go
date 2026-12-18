@@ -270,6 +270,22 @@ func (u *Server) promoteLaneBitmaps(ctx context.Context, subtreeHash chainhash.H
 	return nil
 }
 
+// promoteLaneProofFile makes the block's proof file permanent, at utxostore_laneMigration shadow and
+// later, once every subtree file of the block is permanent, so it is kept as long as they are. A
+// block without the file, one whose mined step has not written it yet, is passed over: the mined
+// step then finds the subtree files permanent and makes the file permanent itself.
+func (u *Server) promoteLaneProofFile(ctx context.Context, blockHash *chainhash.Hash) error {
+	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	if err := u.subtreeStore.SetDAH(ctx, blockHash[:], fileformat.FileTypeLaneProof, 0); err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return errors.NewStorageError("[BlockPersister] error setting the proof file DAH for block %s", blockHash.String(), err)
+	}
+
+	return nil
+}
+
 // subtreeDataFetchConcurrency is how many batches CreateSubtreeDataFileStreaming fetches at
 // once. It is also the window of the SubtreeDataWriter it writes them through.
 func subtreeDataFetchConcurrency() int {

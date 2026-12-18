@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -359,6 +360,11 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 			v, _, childTx := newRetryHarness(t, store)
 			v.settings.UtxoStore.LaneMigration = tc.step
 			v.stuckFlagJudge = minedJudge(tc.mined)
+
+			// At lanes the parent's height comes from its lane position, which this index settles.
+			if tc.step == settings.LaneMigrationLanes {
+				lanetest.Install(t, lanetest.Options{})
+			}
 
 			if tc.noRetries {
 				v.settings.Validator.TxLockedMaxRetries = 0

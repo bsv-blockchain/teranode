@@ -65,7 +65,7 @@ configuration sets it. The
 | CatchupRetryBackoff | duration | 1s | blockvalidation_catchup_retry_backoff | Wait before the first catchup header-request retry; doubles per retry, up to 30s. 0 or less uses 1s; above 30s is capped at 30s |
 | CatchupIterationTimeout | int | 30 | blockvalidation_catchup_iteration_timeout | **CRITICAL** - Catchup iteration timeout |
 | CatchupOperationTimeout | int | 300 | blockvalidation_catchup_operation_timeout | **CRITICAL** - Catchup operation timeout |
-| CatchupMaxAccumulatedHeaders | int | 100000 | blockvalidation_max_accumulated_headers | **CRITICAL** - Memory protection during catchup. Not used on utxoset below the hardcoded checkpoint: each catch-up window there runs from where the node is to the next hardcoded checkpoint (at most one checkpoint gap plus any UTXO-store lag; testnet's largest gap, 100,010 blocks, is about 8 MB of headers). Block validation refuses to start there when `blockvalidation_catchup_checkpoint_hash` and `blockvalidation_catchup_checkpoint_height` are set |
+| CatchupMaxAccumulatedHeaders | int | 100000 | blockvalidation_max_accumulated_headers | **CRITICAL** - Memory protection during catchup. Below the hardcoded checkpoint, where catch-up quick validates (`blockvalidation_quick_validate_below_checkpoint` on, or utxoset), a catch-up window normally runs from where the node is to the next hardcoded checkpoint instead (one checkpoint gap plus any UTXO-store lag, with no cap; testnet's largest gap, 100,010 blocks, is about 8 MB of headers, and each block of lag adds one header), so that a window that reaches the checkpoint is quick validated throughout; a peer chain short of it, or a peer whose headers do not start at the first block of the node's locator, can leave a window with no verified checkpoint. It applies there with `blockvalidation_catchup_checkpoint_hash` and `blockvalidation_catchup_checkpoint_height` set; on utxoset block validation refuses to start with them. Except on utxoset, it is also the smallest window when the peer's headers do not start at the first block of the node's locator, as on a fork or when the peer starts below or above that block |
 | CircuitBreakerFailureThreshold | int | 5 | blockvalidation_circuit_breaker_failure_threshold | Circuit breaker failure detection |
 | CircuitBreakerSuccessThreshold | int | 2 | blockvalidation_circuit_breaker_success_threshold | Circuit breaker recovery |
 | CircuitBreakerTimeoutSeconds | int | 30 | blockvalidation_circuit_breaker_timeout_seconds | Circuit breaker timeout |
@@ -262,6 +262,8 @@ of those regimes is entered.
 blockvalidation_useCatchupWhenBehind=true
 blockvalidation_catchup_max_retries=5
 blockvalidation_catchup_iteration_timeout=60
+# Below the hardcoded checkpoint, where catch-up quick validates, a window normally ends at the
+# next checkpoint instead; the table above lists when this setting still applies there
 blockvalidation_max_accumulated_headers=50000
 ```
 

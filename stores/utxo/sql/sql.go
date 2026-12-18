@@ -441,13 +441,56 @@ func (s *Store) Close(ctx context.Context) error {
 // outpoint-only fast path (SkipExtendedInputs on Create, SkipUTXOHashCheck on Spend).
 func (s *Store) SupportsOutpointOnlySpend() bool { return true }
 
+// SupportsCreateFirst returns false: the SQL store ignores CreateOptions.Creating,
+// so SpendAndCreate keeps spend-first order.
+func (s *Store) SupportsCreateFirst() bool { return false }
+
+// FinalizeTransaction is a no-op: the SQL store has no tentative-create state.
+func (s *Store) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
+	return nil
+}
+
+// QueryStaleCreatingTxs returns nothing: the SQL store has no tentative-create state.
+func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
+
+// QueryCreatingTxsInRange returns nothing: the SQL store has no tentative-create state.
+func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return nil, nil
+}
+
+// wrapDriverFault makes an error that leaves an exported method a storage error when it carries no
+// teranode code, or only the generic one: a database/sql or driver fault (a closed pool, a dropped
+// connection, a failed commit) or the pool's open circuit breaker. Callers read a storage error as
+// a local fault to retry later. Bare, the legacy sync read a closed database as a verdict on the
+// block and dropped a good one. Context errors, transient codes and specific codes pass unchanged,
+// and so does ERR_UNKNOWN: the store sets it only on a recovered Spend panic, which a retry repeats.
+// It runs only at the exit, so the store's own classifiers (isLockError, classifyInsertError,
+// pgCreateMayHaveCommitted, usql's retry check) still see the driver's typed error.
+func wrapDriverFault(err *error) {
+	e := *err
+	if e == nil || errors.IsContextError(e) || errors.IsTransientLocalError(e) {
+		return
+	}
+
+	var coded *errors.Error
+	if errors.As(e, &coded) && coded.Code() != errors.ERR_ERROR {
+		return
+	}
+
+	*err = errors.NewStorageError("utxo store database fault", e)
+}
+
 // Health checks the database connection and returns status information.
-func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
+func (s *Store) Health(ctx context.Context, checkLiveness bool) (_ int, _ string, err error) {
+	defer wrapDriverFault(&err)
+
 	details := fmt.Sprintf("SQL Engine is %s", s.engine)
 
 	var num int
 
-	err := s.db.QueryRowContext(ctx, "SELECT 1").Scan(&num)
+	err = s.db.QueryRowContext(ctx, "SELECT 1").Scan(&num)
 	if err != nil {
 		return http.StatusServiceUnavailable, details, err
 	}
@@ -458,6 +501,8 @@ func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, er
 // Create stores a new transaction's outputs as UTXOs.
 // For coinbase transactions, it sets the maturity period to 100 blocks.
 func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (txMeta *meta.Data, err error) {
+	defer wrapDriverFault(&err)
+
 	options := &utxo.CreateOptions{}
 	for _, opt := range opts {
 		opt(options)
@@ -1757,7 +1802,9 @@ func (s *Store) updateParentConflictingChildren(ctx context.Context, transaction
 	return nil
 }
 
-func (s *Store) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+func (s *Store) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) (err error) {
+	defer wrapDriverFault(&err)
+
 	// GetMeta reads one transaction and is called infrequently, so it goes
 	// straight to the unbatched path rather than waiting out a batcher window.
 	// The two paths return the same shape for utxo.MetaFields: neither
@@ -1784,7 +1831,9 @@ func (s *Store) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Da
 //     index-aligned — entry i of each describes one placement. All three come from
 //     a single query, so requesting any one of them runs it and fills all three.
 //   - txInpoints: parent outpoints referenced by this transaction
-func (s *Store) Get(ctx context.Context, hash *chainhash.Hash, fields ...fields.FieldName) (*meta.Data, error) {
+func (s *Store) Get(ctx context.Context, hash *chainhash.Hash, fields ...fields.FieldName) (_ *meta.Data, err error) {
+	defer wrapDriverFault(&err)
+
 	bins := utxo.MetaFieldsWithTx
 	if len(fields) > 0 {
 		bins = fields
@@ -2081,6 +2130,10 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 			data.BlockHeights = append(data.BlockHeights, blockHeight)
 			data.SubtreeIdxs = append(data.SubtreeIdxs, subtreeIdx)
 		}
+
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	if contains(bins, fields.ConflictingChildren) {
@@ -2110,6 +2163,10 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 			}
 
 			data.ConflictingChildren = append(data.ConflictingChildren, chainhash.Hash(spendingDataBytes))
+		}
+
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2415,6 +2472,10 @@ func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignore
 	defer func() {
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
+
+	// Runs before the panic handler. A recovered panic stays an unknown error, not a store fault,
+	// here and in the wrapDriverFault of every caller such as SpendAndCreate.
+	defer wrapDriverFault(&err)
 
 	if blockHeight == 0 {
 		return nil, errors.NewProcessingError("blockHeight must be greater than zero")
@@ -3317,6 +3378,16 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		}
 		resultMap[r.batchIdx] = r
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		if isDeadlock(err) {
+			return true
+		}
+		for _, item := range batch {
+			item.errCh <- errors.NewStorageError("[Spend] failed: reading bulk SELECT results", err)
+		}
+		return false
+	}
 	if err := rows.Close(); err != nil {
 		if isDeadlock(err) {
 			return true
@@ -3684,6 +3755,14 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 
 			updatedSet[bIdx] = true
 		}
+		if err := uRows.Err(); err != nil {
+			uRows.Close()
+			if isDeadlock(err) {
+				return true
+			}
+			failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: reading bulk UPDATE results", err)
+			return false
+		}
 		if err := uRows.Close(); err != nil {
 			if isDeadlock(err) {
 				return true
@@ -3793,6 +3872,14 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				// else with our exact spending_data. Treat it as an idempotent
 				// match for DAH-healing purposes too.
 				lateMatch(bIdx, recorded, spenderExists, true)
+			}
+			if err := iRows.Err(); err != nil {
+				iRows.Close()
+				if isDeadlock(err) {
+					return true
+				}
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: reading concurrent-idempotent re-check", err)
+				return false
 			}
 			if err := iRows.Close(); err != nil {
 				if isDeadlock(err) {
@@ -4586,7 +4673,9 @@ func (s *Store) writeDAH(ctx context.Context, txn *sql.Tx, transactionID int, va
 // The parents' locked flag and deletion date are written once per parent in
 // ascending id order, the order the spend batches lock them in, and the whole
 // transaction retries a PostgreSQL deadlock with the spend batch's budget.
-func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
+func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) (err error) {
+	defer wrapDriverFault(&err)
+
 	const maxRetries = 3
 
 	for attempt := 0; ; attempt++ {
@@ -4746,7 +4835,9 @@ func (s *Store) unspendOnce(ctx context.Context, spends []*utxo.Spend, flagAsLoc
 
 // Delete removes a transaction and all its associated data.
 // This includes inputs, outputs, and block references.
-func (s *Store) Delete(ctx context.Context, hash *chainhash.Hash) error {
+func (s *Store) Delete(ctx context.Context, hash *chainhash.Hash) (err error) {
+	defer wrapDriverFault(&err)
+
 	// No single lock order suits every writer of a transaction's rows: the
 	// pruner locks the row and then cascades into outputs, while Spend and
 	// Unspend lock outputs and then the row. So Delete retries a deadlock, with
@@ -4834,12 +4925,54 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.Delete(ctx, hash)
 }
 
-func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+// DeleteCompleteAndUnspend runs the delete and the reversal as separate calls
+// (utxo.DeleteCompleteThenUnspend).
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
+// EndCreateFirstRollback is DeleteComplete here. The SQL store has no tentative state, so
+// BeginCreateFirstRollback never marks a record and nothing calls this for one.
+func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return s.DeleteComplete(ctx, hash)
+}
+
+// TakeRollbackHold reports false and writes nothing. The SQL store has no tentative state, so
+// no record is rolling back and no hold exists.
+func (s *Store) TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
+// ReleaseRollbackHold does nothing. The SQL store has no tentative state, so no hold is taken.
+func (s *Store) ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	return nil
+}
+
+// ClearCreateFirstHold reports false and writes nothing. The SQL store has no tentative state,
+// so it never leaves a hold.
+func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error) {
+	return false, nil
+}
+
+// BeginCreateFirstRollback reports false and writes nothing. The SQL store has no
+// tentative-create state (SupportsCreateFirst is false), so every record is final and there
+// is nothing to roll back.
+func (s *Store) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
+}
+
+func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (_ map[chainhash.Hash][]uint32, err error) {
+	defer wrapDriverFault(&err)
+
 	if len(hashes) == 0 {
 		return make(map[chainhash.Hash][]uint32), nil
 	}
 
 	resultMap := make(map[chainhash.Hash][]uint32)
+
+	// missingErr is the first chunk's report of hashes with no row. Those chunks marked the rest, so
+	// the later chunks still run, and the call returns it once every chunk is done.
+	var missingErr error
 
 	// Process hashes in chunks to stay within SQLite's parameter limit (999)
 	for i := 0; i < len(hashes); i += maxINClauseSize {
@@ -4865,7 +4998,13 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 			return err
 		})
 		if err != nil {
-			return nil, errors.NewStorageError("SQL error in SetMinedMulti (chunk %d-%d): %v", i, end-1, err)
+			if !utxo.SetMinedOnlyMissing(err) {
+				return nil, errors.NewStorageError("SQL error in SetMinedMulti (chunk %d-%d): %v", i, end-1, err)
+			}
+
+			if missingErr == nil {
+				missingErr = err
+			}
 		}
 
 		for hash, blockIDs := range chunkResult {
@@ -4873,7 +5012,7 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 		}
 	}
 
-	return resultMap, nil
+	return resultMap, missingErr
 }
 
 // setMinedMultiRetries bounds how many times one SetMinedMulti chunk is tried
@@ -4938,21 +5077,17 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 	// !UnsetMined every submitted hash MUST exist in the transactions table.
 	// A missing hash means the tx was never persisted (or was pruned) — mirrors
 	// the Aerospike KEY_NOT_FOUND handling so all backends fail closed identically.
-	// UnsetMined tolerates missing rows (the tx is already gone).
-	if !minedBlockInfo.UnsetMined && len(existingHashes) != len(hashes) {
-		for _, h := range hashes {
-			if !existingHashes[*h] {
-				return nil, errors.NewTxNotFoundError("transaction not found: %s", h.String())
-			}
-		}
-	}
+	// As there, the hashes that exist are still marked and committed, and the error
+	// is marked as reporting only missing records. UnsetMined tolerates missing rows
+	// (the tx is already gone).
+	missingErr := missingRecordsError(hashes, existingHashes, minedBlockInfo.UnsetMined)
 
 	if len(existingHashes) == 0 {
 		if err = txn.Commit(); err != nil {
 			return nil, errors.NewStorageError("SQL error committing empty transaction: %v", err)
 		}
 		committed = true
-		return make(map[chainhash.Hash][]uint32), nil
+		return make(map[chainhash.Hash][]uint32), missingErr
 	}
 
 	// Build IN clause for existing hashes only
@@ -5189,12 +5324,44 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 	if err = txn.Commit(); err != nil {
 		return nil, errors.NewStorageError("SQL error committing SetMinedMulti transaction: %v", err)
 	}
+
 	committed = true
 
-	return blockIDsMap, nil
+	return blockIDsMap, missingErr
 }
 
-func (s *Store) GetSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendResponse, error) {
+// missingRecordsError is the error of a SetMinedMulti chunk whose hashes include some with no row,
+// nil when every hash has one or unsetMined is set. The chunk marks and commits the rest, so the
+// error is marked as reporting only missing records (utxo.MarkSetMinedOnlyMissing).
+func missingRecordsError(hashes []*chainhash.Hash, existing map[chainhash.Hash]bool, unsetMined bool) error {
+	if unsetMined || len(existing) == len(hashes) {
+		return nil
+	}
+
+	var (
+		first   *chainhash.Hash
+		missing int
+	)
+
+	for _, h := range hashes {
+		if !existing[*h] {
+			if first == nil {
+				first = h
+			}
+
+			missing++
+		}
+	}
+
+	if missing == 0 {
+		return nil
+	}
+
+	return utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found: %s (%d of %d in the chunk have no record)", first.String(), missing, len(hashes)))
+}
+
+func (s *Store) GetSpend(ctx context.Context, spend *utxo.Spend) (_ *utxo.SpendResponse, err error) {
+	defer wrapDriverFault(&err)
 
 	q := `
 		SELECT
@@ -5221,7 +5388,7 @@ func (s *Store) GetSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendRes
 		locked                 bool
 	)
 
-	err := s.db.QueryRowContext(ctx, q, spend.TxID[:], spend.Vout).Scan(&utxoHash, &coinbaseSpendingHeight, &spendingDataBytes, &frozen, &spendableIn, &conflicting, &locked)
+	err = s.db.QueryRowContext(ctx, q, spend.TxID[:], spend.Vout).Scan(&utxoHash, &coinbaseSpendingHeight, &spendingDataBytes, &frozen, &spendableIn, &conflicting, &locked)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// Match aerospike behavior: return NOT_FOUND status instead of error
@@ -5283,7 +5450,9 @@ func (s *Store) GetSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendRes
 // bulk IN-clause queries instead of individual per-transaction queries.
 // For a batch of N transactions needing inputs and block_ids, this executes
 // ~3 queries per chunk (transactions + inputs + block_ids) instead of ~3*N.
-func (s *Store) BatchDecorate(ctx context.Context, unresolvedMetaDataSlice []*utxo.UnresolvedMetaData, requestedFields ...fields.FieldName) error {
+func (s *Store) BatchDecorate(ctx context.Context, unresolvedMetaDataSlice []*utxo.UnresolvedMetaData, requestedFields ...fields.FieldName) (err error) {
+	defer wrapDriverFault(&err)
+
 	bins := utxo.MetaFieldsWithTx
 	if len(requestedFields) > 0 {
 		bins = requestedFields
@@ -5409,6 +5578,12 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 		idToTx[row.id] = row
 		hashToTx[row.hash] = row
 	}
+
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+
 	rows.Close()
 
 	// Mark not-found transactions
@@ -5677,14 +5852,15 @@ func (s *Store) batchDecorateBlockIDs(ctx context.Context, ids []int, idToTx map
 		row.data.SubtreeIdxs = append(row.data.SubtreeIdxs, subtreeIdx)
 	}
 
-	return nil
+	return rows.Err()
 }
 
 // PreviousOutputsDecorate fetches output information for transaction inputs.
 // Uses bulk IN query instead of per-input sequential queries.
 // Uses 60s timeout instead of DBTimeout (5s) because during legacy sync the DB is
 // under heavy contention from concurrent creates/spends and queries can be slow.
-func (s *Store) PreviousOutputsDecorate(ctx context.Context, tx *bt.Tx) error {
+func (s *Store) PreviousOutputsDecorate(ctx context.Context, tx *bt.Tx) (err error) {
+	defer wrapDriverFault(&err)
 
 	// Collect inputs that need decoration, grouped by parent tx hash
 	type inputRef struct {
@@ -5837,7 +6013,9 @@ func (s *Store) PreviousOutputsDecorate(ctx context.Context, tx *bt.Tx) error {
 // multiple transactions in bulk. This is more efficient than calling PreviousOutputsDecorate
 // per-transaction because it uses a single IN-clause query per chunk instead of
 // individual lookups per input.
-func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) error {
+func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) (err error) {
+	defer wrapDriverFault(&err)
+
 	if len(txs) == 0 {
 		return nil
 	}
@@ -6042,7 +6220,9 @@ func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) 
 	return nil
 }
 
-func (s *Store) GetCounterConflicting(ctx context.Context, hash chainhash.Hash) ([]chainhash.Hash, error) {
+func (s *Store) GetCounterConflicting(ctx context.Context, hash chainhash.Hash) (_ []chainhash.Hash, err error) {
+	defer wrapDriverFault(&err)
+
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "GetCounterConflicting",
 		tracing.WithHistogram(prometheusSQLUtxoGetCounterConflicting),
 	)
@@ -6056,7 +6236,9 @@ func (s *Store) GetCounterConflicting(ctx context.Context, hash chainhash.Hash) 
 }
 
 // GetConflictingChildren returns a list of conflicting transactions for a given transaction hash.
-func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash) ([]chainhash.Hash, error) {
+func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash) (_ []chainhash.Hash, err error) {
+	defer wrapDriverFault(&err)
+
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "GetConflicting",
 		tracing.WithHistogram(prometheusSQLUtxoGetConflicting),
 	)
@@ -6068,7 +6250,9 @@ func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash)
 
 // SetConflicting marks a list of transactions as conflicting.
 // It returns a list of spends that are affected by the conflicting status.
-func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
+func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) (_ []*utxo.Spend, _ []chainhash.Hash, err error) {
+	defer wrapDriverFault(&err)
+
 	var deleteAtHeight sql.NullInt64
 
 	if s.settings.GetUtxoStoreSpentDeleteRetention() > 0 && setValue {
@@ -6255,7 +6439,14 @@ func (s *Store) setLockedPipelined(ctx context.Context, txHashes []chainhash.Has
 	})
 }
 
-func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {
+// LockUnmined is not supported and locks nothing.
+func (s *Store) LockUnmined(_ context.Context, _ []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return nil, nil, errors.NewProcessingError("[LockUnmined] the sql utxo store does not lock conditionally on the mined state")
+}
+
+func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) (err error) {
+	defer wrapDriverFault(&err)
+
 	// When locking (setValue=true), clear delete_at_height.
 	// Mirrors aerospike setLocked: locked tx should not be pruned.
 	// When unlocking (setValue=false), recalculate DAH based on current state.
@@ -6495,7 +6686,9 @@ func (s *Store) existingHashes(ctx context.Context, q string, args []interface{}
 	return found, rows.Err()
 }
 
-func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
+func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) (err error) {
+	defer wrapDriverFault(&err)
+
 	if len(txHashes) == 0 {
 		return nil
 	}
@@ -6888,7 +7081,9 @@ func addSqliteLaneColumns(ctx context.Context, db *usql.DB) error {
 // PrepareLaneSchema installs the store's lane columns. Every open already does; this is the
 // explicit form an operator runs at off before the historical conversion. Restart every process
 // of the node afterwards.
-func (s *Store) PrepareLaneSchema(ctx context.Context) error {
+func (s *Store) PrepareLaneSchema(ctx context.Context) (err error) {
+	defer wrapDriverFault(&err)
+
 	if s.engine != string(util.Postgres) {
 		return addSqliteLaneColumns(ctx, s.db)
 	}
@@ -7601,7 +7796,8 @@ func createSqliteSchema(db *usql.DB) error {
 
 // QueryOldUnminedTransactions returns transaction hashes for unmined transactions older than the cutoff height.
 // This method is used by the store-agnostic cleanup implementation.
-func (s *Store) QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error) {
+func (s *Store) QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) (_ []chainhash.Hash, err error) {
+	defer wrapDriverFault(&err)
 
 	// Query to find old unmined transactions (extracted from PreserveParentsOfOldUnminedTransactions)
 	q := `
@@ -7662,7 +7858,9 @@ func (s *Store) QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeig
 // - SQL UPDATE returns 0 rows affected (not an error) if records already deleted
 // - Multiple preservation attempts with same preserveUntil are idempotent
 // - Missing transactions are logged but don't cause failures
-func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash, preserveUntilHeight uint32) error {
+func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash, preserveUntilHeight uint32) (err error) {
+	defer wrapDriverFault(&err)
+
 	if len(txIDs) == 0 {
 		return nil
 	}
@@ -7738,7 +7936,9 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 // NULL; the store's normal DAH mechanism (setDAH on the next spend/mine) re-stamps it if and
 // when it actually becomes eligible. This runs once per pruner cycle over only the small set of
 // expiring preservations, so the correlated subqueries are off the hot delete path.
-func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
+func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) (err error) {
+	defer wrapDriverFault(&err)
+
 	// Retention 0 disables pruning: no DAH is ever stamped (mirrors setDAH's early return), so
 	// clearing preserve_until is all that remains to do here.
 	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
@@ -7972,7 +8172,9 @@ func (s *Store) sendUnlockBatch(batch []*batchUnlockItem) {
 // through the shared helper. That helper is the same loop this store's SetConflicting runs, and
 // the same one the conflict undo used to run inline, so the records are identical to what the
 // undo built for itself before it started asking the store.
-func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) (_ []*utxo.Spend, err error) {
+	defer wrapDriverFault(&err)
+
 	txMeta, err := s.Get(ctx, &txHash, fields.Tx)
 	if err != nil {
 		return nil, err
@@ -7983,4 +8185,19 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 	}
 
 	return utxo.SpendsForTx(txMeta.Tx)
+}
+
+// TakeSpendLease reports false and writes nothing. The SQL store has no tentative state, so no spend needs a lease.
+func (s *Store) TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+// ReleaseSpendLease does nothing. The SQL store has no tentative state, so no spend needs a lease.
+func (s *Store) ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error {
+	return nil
+}
+
+// SpendLeasesLive reports false. The SQL store has no tentative state, so no spend needs a lease.
+func (s *Store) SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	return false, nil
 }

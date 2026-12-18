@@ -97,9 +97,16 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
 		// the sets prepared for the winners are no use to the slow path, which allocates next: their
-		// builds are cancelled and ended first, as the take does, for a decline before the take too
+		// builds are cancelled first, and waited for at most retiredBuildWait as the take does, for a
+		// decline before the take too
 		stp.releaseForkPrepared()
-		_, _ = stp.retiredForkBytes(context.Background(), reorgGCCycles(), nil)
+
+		if reason != "retired_build_running" { // that wait has just timed out
+			if _, err := stp.retiredForkBytesWithin(reorgGCCycles(), nil); err != nil {
+				stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running after declining for %s: %v", reason, err)
+			}
+		}
+
 		stp.declineFastPath(reason)
 
 		return nil, nil
@@ -110,6 +117,14 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 
 func (stp *SubtreeProcessor) declineFastPath(reason string) {
 	prometheusSubtreeProcessorReorgFastPathDeclined.WithLabelValues(reason).Inc()
+	stp.reportFastPathOutcome(false, reason)
+}
+
+// reportFastPathOutcome tells the fastPathOutcome hook, when one is set, what the fast path did.
+func (stp *SubtreeProcessor) reportFastPathOutcome(applied bool, reason string) {
+	if fn := stp.fastPathOutcome.Load(); fn != nil {
+		(*fn)(applied, reason)
+	}
 }
 
 // installedSubtrees are the chained subtrees and the open one, in order.
@@ -186,7 +201,12 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// A set prepared while the winners were validated is not read again below. The gate charges it all
 	// the same: the live figure is the heap the last GC found, which need not include a set built since.
-	preparedWinners, preparedConflicting, usePrepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedForkSet(moveForwardBlocks)
+	prepared, cancelledSetBytes, retiredSnapshot, err := stp.takePreparedFork(moveForwardBlocks)
+	if err != nil {
+		stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running, declining: %v", err)
+
+		return nil, "retired_build_running"
+	}
 
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
@@ -196,6 +216,9 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	}
 	// A canceled prepare can remain allocated until GC, even after its builder has ended.
 	setBytes += cancelledSetBytes
+	// The prepared fork's probe result stays alive through the reorg, and one made since the last GC is
+	// not in the live figure. With one winner it is the delta the lost block's charge stands for.
+	setBytes += prepared.keptLostBytes()
 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
 	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
@@ -222,13 +245,10 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	plan := &fastReorgPlan{subtrees: subtrees}
 
-	var (
-		conflicting []chainhash.Hash
-		err         error
-	)
+	var conflicting []chainhash.Hash
 
-	if usePrepared {
-		plan.winners, conflicting = preparedWinners, preparedConflicting
+	if prepared != nil {
+		plan.winners, conflicting = prepared.txMap, prepared.conflicting
 	} else if plan.winners, conflicting, err = stp.buildUnionSet(ctx, moveForwardBlocks); err != nil {
 		stp.logger.Warnf("[reorgInPlace] cannot build the set of the winning blocks, declining: %v", err)
 
@@ -241,10 +261,13 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
 
-	if plan.delta, err = stp.computeReorgDelta(ctx, moveBackBlocks, plan.winners, workers); err != nil {
-		stp.logger.Warnf("[reorgInPlace] cannot read the lost block, declining: %v", err)
+	// the lost block was probed against the first winner's set while it was the tip, if it still is
+	if plan.delta = prepared.lostDelta(lost, plan.winners, workers); plan.delta == nil {
+		if plan.delta, err = stp.computeReorgDelta(ctx, moveBackBlocks, plan.winners, workers); err != nil {
+			stp.logger.Warnf("[reorgInPlace] cannot read the lost block, declining: %v", err)
 
-		return nil, "read_failed"
+			return nil, "read_failed"
+		}
 	}
 
 	rawD1 := make(map[chainhash.Hash]struct{}, len(plan.delta.D1))
@@ -634,6 +657,17 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		}()
 	}
 
+	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten. Their
+	// positions are recorded once under the tip, so a later reorg that moves back only the tip loses
+	// the earlier winners' as well, as keepMinedSet below does.
+	if forgotten := stp.forgetMinedCapDrops(plan.winners, moveForwardBlocks[len(moveForwardBlocks)-1].Header.Hash(), moveForwardBlocks[0].Header.HashPrevBlock); forgotten != nil {
+		defer func() {
+			if err != nil {
+				stp.restoreForgottenCapDrops(forgotten)
+			}
+		}()
+	}
+
 	stp.flushDiskTxMapWriters()
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_inplace_commit")
 
@@ -661,6 +695,7 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	stp.phases.count("hits", int(plan.delta.Hits))
 	stp.phases.count("remainder", plan.survivors)
 	prometheusSubtreeProcessorReorgFastPathApplied.Inc()
+	stp.reportFastPathOutcome(true, "")
 
 	// One drain against both blocks, after the reorg has answered (reorg_deferred_drain.go). The slow path
 	// drains after each step against that step's block.

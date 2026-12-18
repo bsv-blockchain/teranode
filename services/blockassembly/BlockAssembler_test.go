@@ -36,6 +36,7 @@ import (
 	utxostoresql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -852,6 +853,14 @@ func setupBlockAssemblyTest(t *testing.T, opts ...func(*settings.Settings)) *baT
 	items.blockAssembler = ba
 
 	return &items
+}
+
+// withLaneMigration sets utxostore_laneMigration for setupBlockAssemblyTest. It has to be applied
+// before the subtree processor starts: its goroutine reads the setting, and a later write races it.
+func withLaneMigration(step settings.LaneMigration) func(*settings.Settings) {
+	return func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = step
+	}
 }
 
 func TestBlockAssembly_ShouldNotAllowMoreThanOneCoinbaseTx(t *testing.T) {
@@ -2675,6 +2684,23 @@ func TestFixUnminedSinceInconsistencies(t *testing.T) {
 		require.Contains(t, err.Error(), "no utxostore")
 	})
 
+	// At utxostore_laneMigration lanes nothing clears unminedSince, so there is nothing to make
+	// consistent and the whole-store scan does not run.
+	t.Run("at lanes nothing is scanned", func(t *testing.T) {
+		mockStore := new(utxoStore.MockUtxostore)
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		ba := &BlockAssembler{
+			utxoStore: mockStore,
+			logger:    ulogger.TestLogger{},
+			settings:  tSettings,
+		}
+
+		require.NoError(t, ba.fixUnminedSinceInconsistencies(context.Background()))
+		mockStore.AssertNotCalled(t, "ScanInconsistentUnminedTxs")
+	})
+
 	t.Run("store returns nil iterator (SQL path) skips gracefully", func(t *testing.T) {
 		ctx := context.Background()
 		mockStore := new(utxoStore.MockUtxostore)
@@ -3935,4 +3961,112 @@ func TestLowerProcessedBlockBelow(t *testing.T) {
 	firstProcessed, _ := first.ProcessedBlock()
 	secondProcessed, _ := second.ProcessedBlock()
 	require.NotEqual(t, firstProcessed.Generation, secondProcessed.Generation, "two starts drew the same generation")
+}
+
+// At utxostore_laneMigration lanes a recheck record that cannot be written holds back only the
+// recorded tip: block assembly keeps moving onto new blocks, and records both once the write works.
+func TestSetState_AFailingRecheckRecordHoldsBackOnlyTheRecordedTip(t *testing.T) {
+	initPrometheusMetrics()
+
+	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes))
+	ba := items.blockAssembler
+	genesis := genesisHeader(t, items)
+
+	startReplayAt(t, items, genesis, 0)
+	moves := recordMoves(t, items)
+
+	counting := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
+	ba.blockchainClient = counting
+
+	// A stamped record with no lane position cannot be judged, so it stays owed throughout.
+	owed := chainhash.HashH([]byte("owed"))
+	ba.utxoStore = &failingMarkStore{Store: items.utxoStore, stamped: []chainhash.Hash{owed}}
+	ba.addSkippedForkRecheck([]chainhash.Hash{owed})
+
+	chain := buildChain(genesis, 3, 5000)
+
+	for i, header := range chain[:2] {
+		addChain(t, items, []*model.BlockHeader{header})
+		ba.processNewBlockAnnouncement(t.Context())
+
+		requireBlockAssemblyTip(t, items, chain[i])
+	}
+
+	require.Len(t, *moves, 2, "the subtree processor moved onto both blocks")
+	require.Contains(t, ba.skippedForkRecheck, owed)
+	require.Zero(t, counting.tipWrites, "no tip is recorded while the record cannot be written")
+
+	counting.failRecheck = false
+
+	addChain(t, items, chain[2:])
+	ba.processNewBlockAnnouncement(t.Context())
+
+	requireBlockAssemblyTip(t, items, chain[2])
+	require.Positive(t, counting.tipWrites)
+	require.Equal(t, []chainhash.Hash{owed}, recordedLaneRecheck(t, ba))
+}
+
+// A lookup that waits for a spilled row to be read back beats the heartbeat when the wait ends,
+// answered or not, as a reset holds block assembly through such waits; one answered from memory does not.
+func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
+	takes := map[uint32]map[uint8][]uint64{1002: {3: {18, 20, 22}}}
+	idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+		return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
+	}, time.Second)), 900, takes)
+
+	ids := map[uint32]bool{}
+	for _, id := range laneWindowIDs(900, 1005) {
+		ids[id] = true
+	}
+
+	view := idx.Snapshot().ViewOfIDs(ids)
+	b := &BlockAssembler{}
+	old := time.Now().Add(-time.Hour)
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via, "a hole of a spilled row, read back")
+	require.Less(t, b.heartbeat.Age(), time.Minute, "the wait beat")
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via)
+	require.Greater(t, b.heartbeat.Age(), time.Minute, "read from memory, no beat")
+
+	failing := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return nil, context.DeadlineExceeded
+	}, time.Second)), 900, takes)
+
+	b.heartbeat.SetLastBeatForTest(old)
+	require.Equal(t, lane.ViaUnread, b.laneLookupWait(t.Context(), failing.Snapshot().ViewOfIDs(ids), lane.Pack(3, 19)).Via)
+	require.Less(t, b.heartbeat.Age(), time.Minute, "a wait that ends unanswered beats too")
+
+	// Each caller that waits on a spilled row beats too. Position 20 sits past the row's first hole,
+	// so only the spilled row can say block 1002 takes it.
+	cold := func() *lane.Index {
+		return fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+			return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
+		}, time.Second)), 900, takes)
+	}
+
+	t.Run("the reload's parent check", func(t *testing.T) {
+		tx := &utxoStore.UnminedTransaction{Node: &subtreepkg.Node{Hash: chainhash.HashH([]byte("child"))}, ParentLanePositions: []uint64{lane.Pack(3, 20)}}
+
+		b.heartbeat.SetLastBeatForTest(old)
+		mined, err := b.parentMinedByRows(t.Context(), cold().Snapshot().ViewOfIDs(ids), tx, 0)
+		require.NoError(t, err)
+		require.True(t, mined)
+		require.Less(t, b.heartbeat.Age(), time.Minute, "the parent check's wait beat")
+	})
+
+	t.Run("the window judge", func(t *testing.T) {
+		ba, _ := setupLaneWindowReload(t, false, cold(), 1005, laneWindowIDs(900, 1005))
+
+		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false)
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = load.Close() })
+
+		ba.heartbeat.SetLastBeatForTest(old)
+		require.True(t, load.judge.lookup(lane.Pack(3, 20)).Mined)
+		require.Less(t, ba.heartbeat.Age(), time.Minute, "the judge's wait beat")
+	})
 }

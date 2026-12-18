@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,9 +39,12 @@ func TestRebuildUTXOIndexRunsConcurrentlyAndOnce(t *testing.T) {
 
 	s, ctx := newTestStore(t)
 
+	rebuildsBefore := testutil.ToFloat64(indexRebuilds)
+
 	n, err := s.rebuildOneBloatedUTXOIndex(ctx, func(bytes, rows int64) bool { return true })
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+	require.GreaterOrEqual(t, testutil.ToFloat64(indexRebuilds)-rebuildsBefore, float64(1), "other tests only raise the shared counter")
 }
 
 // TestStatisticsRefreshIsSkippedWhileARebuildRuns pins one half of the rule that keeps the
@@ -138,17 +142,21 @@ func TestInterruptedRebuildLeftoversAreDropped(t *testing.T) {
 	require.True(t, exists("utxo_p0_ukey"), "the live index is untouched")
 }
 
-// TestSpendJournalRetentionSetting pins how utxostore_spendJournalRetentionBlocks resolves:
-// zero is the 288-block default, a value in range is taken as given, anything above 1440 is
-// clamped, because the create claims' probe must reach past every undo copy, and anything below
-// 100 is raised, because a reorg the node accepts must find its undo rows.
+// TestSpendJournalRetentionSetting pins how utxostore_spendJournalRetentionBlocks resolves at the
+// default retention, exactly as before it followed the retention: zero is 288, anything above 1440
+// is clamped and anything below 100 is raised.
 func TestSpendJournalRetentionSetting(t *testing.T) {
-	log := ulogger.TestLogger{}
+	journal := func(setting uint32) uint32 {
+		h, _, err := deriveHorizons(retentionConfig{retention: 288, journalSetting: setting, maturity: 100}, ReferenceWidths)
+		require.NoError(t, err)
 
-	require.Equal(t, uint32(288), spendJournalRetention(log, 0))
-	require.Equal(t, uint32(100), spendJournalRetention(log, 1))
-	require.Equal(t, uint32(100), spendJournalRetention(log, 99))
-	require.Equal(t, uint32(100), spendJournalRetention(log, 100))
-	require.Equal(t, uint32(1440), spendJournalRetention(log, 1440))
-	require.Equal(t, uint32(1440), spendJournalRetention(log, 5000))
+		return h.journalRetention
+	}
+
+	require.Equal(t, uint32(288), journal(0))
+	require.Equal(t, uint32(100), journal(1))
+	require.Equal(t, uint32(100), journal(99))
+	require.Equal(t, uint32(100), journal(100))
+	require.Equal(t, uint32(1440), journal(1440))
+	require.Equal(t, uint32(1440), journal(5000))
 }

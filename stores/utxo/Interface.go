@@ -33,6 +33,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"sort"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -282,6 +283,9 @@ type IgnoreFlags struct {
 	// ONLY by DefaultSpendAndCreateMulti's second-wave spends for a WithBelowCheckpoint list,
 	// whose records the first wave created before any of those spends, so the record proves
 	// nothing. Its first-wave combined calls spend before they create and leave it unset.
+	// The fresh create-first spend sets it too: the record it would find is its own tentative
+	// one, so it proves nothing. A create-first roll-forward re-spend leaves it unset: that
+	// record exists by design, and a parent is pruned only once every output is spent.
 	RequireParentOutputs bool
 }
 
@@ -303,7 +307,7 @@ type BlockIDsRemoval struct {
 
 var (
 	// MetaFields defines the standard set of metadata fields that can be queried.
-	MetaFields = []fields.FieldName{fields.LockTime, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase, fields.Conflicting, fields.Locked, fields.Creating}
+	MetaFields = []fields.FieldName{fields.LockTime, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase, fields.Conflicting, fields.Locked, fields.Creating, fields.RollingBack, fields.Attempt}
 	// MetaFieldsWithTx defines the set of metadata fields including the transaction data.
 	MetaFieldsWithTx = append(MetaFields, fields.Tx)
 )
@@ -326,6 +330,13 @@ type UnresolvedMetaData struct {
 	Err error
 }
 
+// CreatingTx is a transaction QueryCreatingTxsInRange found still in the "creating" state, with the
+// unminedSince height its record carries.
+type CreatingTx struct {
+	Hash         chainhash.Hash
+	UnminedSince uint32
+}
+
 // CreateOption is a function type that modifies CreateOptions.
 // It follows the functional options pattern for configuring UTXO creation.
 type CreateOption func(*CreateOptions)
@@ -342,11 +353,16 @@ type CreateOptions struct {
 	Frozen             bool
 	Conflicting        bool
 	Locked             bool
+	Creating           bool
 	SkipExtendedInputs bool
 
 	// SpendAndCreate-specific options.
 	CreateOnly bool // skip the spend phase
 	SpendOnly  bool // skip the create phase
+	// CompleteCreating makes a spend-only call complete the tentative record of a create-first
+	// attempt when it finds one at the txid: its spend then runs as the roll-forward of that record.
+	// See withCompleteCreating.
+	CompleteCreating bool
 	// ProposedLanePosition marks LanePosition as a proposal the caller took, as a below-checkpoint
 	// list takes its positions in bulk: like a position the store takes itself, it gives way to
 	// the first input's slot position when another validator of the same transaction spent first
@@ -379,9 +395,17 @@ type CreateOptions struct {
 	// lane position other than the one the create carries, which the create records on the record
 	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
 	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
-	// A pointer, so this struct stays in its 144-byte size class (TestCreateOptionsSize). Only
+	// A pointer, so this struct stays in its size class (TestCreateOptionsSize). Only
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32
+
+	// CreatedAfter is the latest createdAt, in Unix milliseconds, of the record's parents, which the
+	// validator reads with them. Aerospike and utxoset stamp the record's createdAt after it, so a
+	// child sorts after its parents on the unmined reload even when the parent was stamped by a host
+	// whose clock is ahead of this one. SQL and pebble ignore it: one clock stamps every row. Only
+	// the validator's single-transaction creates set it; SpendAndCreateMulti (block-path) creates
+	// and reorg restores carry no floor. Zero sets no floor.
+	CreatedAfter int64
 }
 
 // WithMinedBlockInfo returns a CreateOption that sets the block IDs for a UTXO.
@@ -472,6 +496,15 @@ func withRequireParentOutputs() CreateOption {
 	}
 }
 
+// withCompleteCreating sets CompleteCreating, for the spend wave of a list written
+// create-then-spend, on a transaction whose create found a record at its txid. That record can be
+// the tentative one of a create-first attempt, which a spend alone does not finish.
+func withCompleteCreating() CreateOption {
+	return func(o *CreateOptions) {
+		o.CompleteCreating = true
+	}
+}
+
 // The boolean CreateOptions below return one of two package-level closures
 // rather than closing over their argument. A closure that captures anything is
 // heap-allocated the moment it escapes, and these escape on every call: they go
@@ -545,6 +578,24 @@ func WithParentLanePositions(positions []uint64) CreateOption {
 	}
 }
 
+// CreatedAtAfter is the createdAt a record is written with: now, or one millisecond after after,
+// the latest createdAt of its parents (CreateOptions.CreatedAfter), when now has not passed it.
+// Every store that honours the option stamps through it, so they cannot drift apart.
+func CreatedAtAfter(now, after int64) int64 {
+	if now <= after && after < math.MaxInt64 {
+		return after + 1
+	}
+
+	return now
+}
+
+// WithCreatedAfter names the latest createdAt of the record's parents; see CreateOptions.CreatedAfter.
+func WithCreatedAfter(ms int64) CreateOption {
+	return func(o *CreateOptions) {
+		o.CreatedAfter = ms
+	}
+}
+
 // WithSlotMovesOwed names the input indexes whose slot moves the create records as owed; see
 // CreateOptions.SlotMovesOwed.
 func WithSlotMovesOwed(inputs []uint32) CreateOption {
@@ -585,6 +636,17 @@ func WithLocked(b bool) CreateOption {
 	}
 
 	return optLockedFalse
+}
+
+// WithCreating creates the transaction in the tentative "creating" state: the
+// record exists (Get/GetMeta return it with meta.Data.Creating=true) but every
+// spend of its outputs is rejected with ErrTxCreating until FinalizeTransaction
+// clears the flag. Used by the create-first ordering inside SpendAndCreate
+// (create → spend inputs → finalize).
+func WithCreating(b bool) CreateOption {
+	return func(o *CreateOptions) {
+		o.Creating = b
+	}
 }
 
 // WithSkipExtendedInputs marks a create as minimal: compute meta with fee=0 (no GetFees) and
@@ -690,6 +752,13 @@ type ParentOutput struct {
 	// only. The stores that give positions fill it: utxoset and Aerospike with lane positions on,
 	// SQL always. It is false otherwise, so it must not decide anything such as coinbase maturity.
 	IsCoinbase bool
+	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
+	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
+	// on; it is false otherwise.
+	Unmined bool
+	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
+	// store did not read it.
+	CreatedAt int64
 	// Err is set when this outpoint could not be answered; Status is then Unknown.
 	Err error
 }
@@ -736,6 +805,50 @@ type Store interface {
 	// OutpointOnlySpendReady, which a store whose server must prove the skip refines.
 	SupportsOutpointOnlySpend() bool
 
+	// SupportsCreateFirst reports whether this store implements the tentative-create
+	// contract: SpendAndCreate's create phase honours CreateOptions.Creating (spends of
+	// the tx's outputs are rejected with ErrTxCreating while set), FinalizeTransaction
+	// clears the state, and QueryStaleCreatingTxs finds abandoned tentative records.
+	// SpendAndCreate only uses the create-first ordering when this returns true; stores
+	// that ignore CreateOptions.Creating MUST return false.
+	SupportsCreateFirst() bool
+
+	// FinalizeTransaction clears the tentative "creating" state set by the create-first
+	// phase of SpendAndCreate, making the transaction's outputs spendable. It takes the
+	// full tx so multi-record stores can derive the record count without a read.
+	// attempt is the token of the attempt the caller created or read: the clear touches only
+	// a record that carries that token, so a finalize left over from an earlier attempt of the
+	// same txid cannot clear a later attempt's state. A record that is absent, rolling back or
+	// owned by another attempt is refused with ErrTxNotFound. It returns nil only to the
+	// caller whose write cleared the state, and that caller owns the hand-off of the
+	// transaction and any unwind of it. lease says who the caller is: the spend lease it holds
+	// on the attempt, which is the attempt token for the call that created the record and the
+	// lease of TakeSpendLease for a roll-forward, or nil for a caller with none. The store
+	// records it with the write, so a call that finds the record final is told exactly whose
+	// write did it: nil when an earlier send of the same caller did, and an ErrTxExists for
+	// which IsAlreadyFinal is true when another actor did. A finalize can therefore be repeated
+	// after an error, and exactly one caller of an attempt gets nil. The write removes the
+	// lease of its caller and leaves the leases of other spenders. Stores without create-first
+	// support return nil.
+	FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error
+
+	// QueryStaleCreatingTxs returns the hashes of transactions still in the "creating"
+	// state whose unminedSince height is strictly below unminedSinceBefore. Used by the
+	// pruner sweeper to roll forward abandoned tentative creates. When limit > 0 the
+	// result holds at most that many hashes (the caller sweeps any remainder next pass)
+	// and the query stops once it has them; with fewer matches the store may still read
+	// every record in the range. limit <= 0 means unbounded. The context stops the scan
+	// at the next result it returns. Stores without create-first support return (nil, nil).
+	QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error)
+
+	// QueryCreatingTxsInRange returns the transactions still in the "creating" state whose
+	// unminedSince height is in [from, before), each with that height. It has no page limit: the
+	// pruner's creating sweep at utxostore_laneMigration=lanes reads each height range once, so a
+	// limit would lose what it cut. The store reads every record in the range to apply the filter. A
+	// from of 0 is read as 1, and an empty range returns nothing. The context stops the scan at the
+	// next result it returns. Stores without create-first support return (nil, nil).
+	QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]CreatingTx, error)
+
 	// Close drains any in-flight batched writes (Create, Spend, Get, Unlock,
 	// or any other batched operations the implementation owns) and releases
 	// backing resources (connection pools, file handles, batcher workers).
@@ -775,8 +888,105 @@ type Store interface {
 	// the ordering rationale and what that costs the descendant. It is idempotent:
 	// an absent record, absent children and absent blobs are all treated as success.
 	// On a backend whose Delete is already complete (e.g. SQL) this is equivalent to
-	// Delete.
+	// Delete. A store that grants spend leases refuses the delete, with an error and the
+	// record left in place, while a lease on the record is live: its holder may still spend
+	// the inputs of the transaction.
 	DeleteComplete(ctx context.Context, hash *chainhash.Hash) error
+
+	// DeleteCompleteAndUnspend takes back what one submission of a transaction wrote. With created
+	// true it removes the record as DeleteComplete does, then reverses spends, the spends that
+	// submission made. With created false (the submission spent and created nothing) it removes
+	// nothing and reverses the spends only while the store holds no record of the transaction,
+	// because such a record belongs to another submission. A store that can delete and reverse in
+	// one database transaction does so, under the lock every create of the transaction takes, and
+	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
+	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
+	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
+
+	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
+	// marking it as rolling back, so no concurrent roll-forward can finalize it. attempt is the
+	// token of the attempt the caller created or read, and the claim touches only a record that
+	// carries it. The claim is exclusive: it reports true only to the one caller whose write set
+	// the marker, and that caller alone reverses the spends and ends the rollback. The store
+	// refuses the claim while a spend lease of the attempt is live: it writes nothing and returns
+	// an error for which IsSpendLeaseLive is true (MarkSpendLeaseLive), and the caller tries again
+	// until the lease is released or stale. A store that can grant a lease must refuse the claim
+	// this way, because the caller reverses the spends as soon as the claim succeeds. It reports
+	// false, and writes nothing, when the record is absent, already finalized, owned by another
+	// attempt, or already rolling back under another caller. A store with no tentative state
+	// reports false. Used by the create-first rollback, which then reverses its spends and calls
+	// EndCreateFirstRollback. The pruner sweep resumes an abandoned rollback without this call,
+	// because the record already carries the marker.
+	BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
+
+	// EndCreateFirstRollback ends the create-first rollback of the attempt that carries the
+	// token: it removes the pagination children and the external blobs of the transaction, then
+	// turns the master record into a hold. The hold keeps the txid, the creating and rollingBack
+	// markers and the token, and refuses a new create of the txid until it expires, one
+	// utxostore_spendRollbackTimeout after it was written or last taken. The master stays in
+	// place throughout, so no attempt at the same txid can create records while the children and
+	// blobs are removed. A record that is absent, a hold already, or owned by another attempt is
+	// left alone and the call reports success. The call marks the record busy for its own
+	// cleanup, so it fails while a holder is reversing spends under TakeRollbackHold or another
+	// caller is ending the rollback. The hold expires on its own where the store can expire a
+	// record. A store with no tentative state treats it as DeleteComplete, because it is never
+	// called for a record that store marked.
+	EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
+
+	// TakeRollbackHold reserves the right to reverse the spends of the inputs of a transaction
+	// whose attempt, identified by the token, was marked as rolling back. A spend record is the
+	// txid and the input index, so a reversal cannot tell two attempts of one txid apart. This
+	// call is the proof that the attempt it names still owns the txid: it reports true only when
+	// the record is rolling back, carries the token and is not already held by another actor, and
+	// then marks the record busy. Two states can be taken: a rollback whose spends are not yet
+	// recorded as reversed, and the hold that EndCreateFirstRollback left, whose time to live the
+	// take renews. A record that is recorded as reversed and is not yet a hold is refused, because
+	// its cleanup is running. A caller that gets false, because the record is absent, belongs to
+	// another attempt, is busy or is in that state, must not reverse any spend. The
+	// caller reverses under a context bounded by utxostore_spendRollbackTimeout and then calls
+	// ReleaseRollbackHold. A store with no tentative state reports false.
+	TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
+
+	// ReleaseRollbackHold clears the busy marker that TakeRollbackHold set. It touches only a
+	// record that carries the token, and an absent record or one owned by another attempt is
+	// success.
+	ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
+
+	// TakeSpendLease registers the caller as a spender of the inputs of a creating record, before
+	// it spends them. attempt is the token of the attempt the caller read. The grant is one write
+	// that the store refuses once the record is rolling back, so a spend either starts before the
+	// rollback and is waited for, or never starts. It returns the lease and true, or false when the
+	// record is absent, final, rolling back or owned by another attempt. The attempt that creates a
+	// record holds a lease from its create on, under its own token. A lease names the time by
+	// which its spend must end, utxostore_spendRollbackTimeout after it was taken. A store with no
+	// tentative state reports false.
+	TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error)
+
+	// ReleaseSpendLease removes a lease once the spend it covers has returned with a known
+	// outcome and the caller will not finalize the record. A spender whose spend may still
+	// commit does not call it, and the lease then stays live until it is stale. A lease also
+	// stays on a record that another spender finalized, and it is released there as well. An
+	// absent record, or one that carries no such lease, is success.
+	ReleaseSpendLease(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) error
+
+	// SpendLeasesLive reports whether a spender of the attempt that carries the token may still be
+	// spending: a lease is live until the time it names has passed by a further
+	// utxostore_spendRollbackTimeout. BeginCreateFirstRollback is refused while it reports true.
+	// The pruner sweep reads it before it claims or resumes a rollback. A store with no tentative
+	// state reports false.
+	SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
+
+	// ClearCreateFirstHold removes the hold that EndCreateFirstRollback left for the txid, when
+	// it may go, and reports whether the txid is free of a hold afterwards: true when the record
+	// is absent or the hold was removed, false when a hold stands or the record is not a hold.
+	// With adopt false the hold goes only once it has expired: utxostore_spendRollbackTimeout
+	// after its last write while no holder is busy, or twice that while a holder is busy, which
+	// is a holder that crashed. With adopt true, used by a create in block context that must not
+	// wait out the hold, the hold goes at once unless a holder is busy. The delete is filtered on
+	// the hold, so it never removes a record of a later attempt. A store with no tentative state
+	// reports false.
+	ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error)
 
 	GetSpend(ctx context.Context, spend *Spend) (*SpendResponse, error) // Remove? Only used in tests
 	GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error
@@ -793,6 +1003,11 @@ type Store interface {
 	//     ErrTxExists, successful spends are rolled back before returning.
 	//   - ErrTxExists from the create phase is returned to the caller WITH the
 	//     spends left in place; the caller decides what to do with the existing tx.
+	//     The create-first path differs: when the existing record is still creating,
+	//     the call rolls it forward itself (re-spend, finalize) under the caller's
+	//     ignore flags and returns an error for which IsRolledForward is true, with the
+	//     spends. When it cannot complete the record it returns that failure instead,
+	//     and a rolling-back record is an error that is not ErrTxExists.
 	//   - WithCreateOnly(): skip the spend phase (coinbase, seeding, batch flows
 	//     whose inputs are spent elsewhere). Returned []*Spend is nil.
 	//   - WithSpendOnly(): skip the create phase (reorg/conflict helpers, batch
@@ -889,6 +1104,9 @@ type Store interface {
 	//   - Every hash in `hashes` MUST appear as a key in the returned map.
 	//   - Every returned slice MUST contain minedBlockInfo.BlockID.
 	// Implementations that cannot prove this MUST return a non-nil error.
+	//
+	// An implementation marks that error with MarkSetMinedOnlyMissing only when every hash it failed
+	// has no record, and it marked and unlocked every other hash in full.
 	//
 	// When minedBlockInfo.UnsetMined is true, missing or empty entries are tolerated:
 	// the call may no-op for transactions that no longer exist.
@@ -1030,6 +1248,15 @@ type Store interface {
 
 	// SetLocked marks transactions as locked for spending.
 	SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error
+
+	// LockUnmined locks the transactions that are not mined on the longest chain, deciding per
+	// transaction in the same write, so a mine that lands first leaves the transaction unlocked.
+	// It returns the hashes it locked; one mined on the longest chain or not stored is skipped, and on
+	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. A
+	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
+	// those of locked that a block off the longest chain contains: that block's mine released any
+	// lock the transaction had, so a child may have spent it before this call.
+	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) (locked, forkMined []chainhash.Hash, err error)
 
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /
 	// ReverseProcessConflicting — see #861)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -186,6 +187,28 @@ func TestParentOutputsCarryTheParentsLanePosition(t *testing.T) {
 	require.Equal(t, utxo.ParentOutputNotMined, answers[0].Status)
 	require.Equal(t, want, answers[0].LanePosition)
 	require.False(t, answers[0].IsCoinbase)
+	require.True(t, answers[0].Unmined)
+
+	// It also says whether the parent is unmined on the longest chain: a fork block's mine leaves it
+	// unmined, and the longest-chain mark ends that.
+	forked := mkTx(t, 2, 5_000)
+	_, err = s.Create(ctx, forked, 100, utxo.WithLanePosition(lane.Pack(3, 14)))
+	require.NoError(t, err)
+
+	forkedOp := []utxo.Outpoint{{TxID: *forked.TxIDChainHash(), Vout: 0}}
+
+	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{forked.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 101, OnLongestChain: false})
+	require.NoError(t, err)
+
+	answers, err = s.ParentOutputsForValidation(ctx, forkedOp)
+	require.NoError(t, err)
+	require.True(t, answers[0].Unmined, "mined only on a fork")
+
+	require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*forked.TxIDChainHash()}, true))
+
+	answers, err = s.ParentOutputsForValidation(ctx, forkedOp)
+	require.NoError(t, err)
+	require.False(t, answers[0].Unmined, "mined on the longest chain")
 
 	// The same read says whether the parent is a coinbase, for the lanes shadow.
 	coinbase := mkCoinbase(t, 5_000)
@@ -212,6 +235,7 @@ func TestParentOutputsCarryTheParentsLanePosition(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, utxo.ParentOutputNotMined, answers[0].Status)
 	require.Zero(t, answers[0].LanePosition, "lane positions off: the read does not ask")
+	require.False(t, answers[0].Unmined, "lane positions off: the unmined marker is not handed on")
 
 	answers, err = off.ParentOutputsForValidation(ctx, cbOp)
 	require.NoError(t, err)
@@ -746,11 +770,11 @@ func TestChildTakesItsParentsLanePositionsFromItsSpends(t *testing.T) {
 		require.NoError(t, err)
 
 		child := childOf(t, parent, 0)
-		_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly())
+		_, _, err = s.SpendAndCreate(ctx, child, 101)
 		require.NoError(t, err)
 
 		_, spends, err := s.SpendAndCreate(ctx, child, 101)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, errors.ErrTxExists, "the repeat finds the record its first offer created")
 
 		want := expectedParentLanes(t, s, ctx, child)
 		require.Equal(t, want, lane.AppendPositions(nil, utxo.SpendLanePositions(child, spends)), "the replay answers the parent's position")
@@ -825,6 +849,7 @@ func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
 
 		errs := make([]error, 2)
 		positions := []uint64{pod3, pod9}
+		children := []*bt.Tx{child.Clone(), child.Clone()}
 
 		var wg sync.WaitGroup
 
@@ -834,7 +859,7 @@ func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
 			go func() {
 				defer wg.Done()
 
-				_, _, errs[pod] = s.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(positions[pod]))
+				_, _, errs[pod] = s.SpendAndCreate(ctx, children[pod], 101, utxo.WithLanePosition(positions[pod]))
 			}()
 		}
 

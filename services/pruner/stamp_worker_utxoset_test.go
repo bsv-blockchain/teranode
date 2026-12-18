@@ -91,9 +91,11 @@ func drainTheRealUTXOSetStore(t *testing.T, wrap func(utxo.Store) utxo.Store) {
 	chain := newTestChain(t, 575)
 
 	// Regtest: no checkpoints, so a create at 99 takes the identity route and is the stamp's
-	// work; coinbase maturity 1, which still rounds up to a stamp depth of 288.
+	// work; coinbase maturity 1, which at the default retention still rounds up to a stamp depth of
+	// 288, the depth this test's heights are written for.
 	tSettings := test.CreateBaseTestSettings(t)
 	require.Empty(t, tSettings.ChainCfgParams.Checkpoints)
+	tSettings.GlobalBlockHeightRetention = utxoset.ReferenceRetentionBlocks
 
 	storeURL, err := url.Parse(dsn)
 	require.NoError(t, err)

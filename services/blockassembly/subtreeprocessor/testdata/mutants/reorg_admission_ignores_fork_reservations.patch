@@ -1,11 +1,7 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-index d54b19819..60d3f4027 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -193,13 +193,14 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks,
- 	// A canceled prepare can remain allocated until GC, even after its builder has ended.
- 	setBytes += cancelledSetBytes
- 
+@@ -203,7 +203,8 @@
  	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
  	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
  	// build past its gate is charged too, and this reorg's allocation is reserved against the next one.
@@ -15,6 +11,3 @@ index d54b19819..60d3f4027 100644
  		return nil, "memory"
  	}
  
- 	for _, block := range slices.Concat(moveBackBlocks, moveForwardBlocks) {
- 		saved, err := stp.readReorgDeletedTxs(ctx, block.Hash())
- 		if err != nil || len(saved) > 0 {

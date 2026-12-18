@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/stretchr/testify/require"
 )
@@ -79,7 +80,7 @@ func TestCloseDrainsAQueuedLockBeforeClosingThePool(t *testing.T) {
 // batcher: Create, Get, SetLocked and SpendAndCreate. Close closes each batcher's channel, and a
 // send on a closed channel panics, so a caller still running when the daemon stops the store
 // would take the process down part-way through Close. Each must instead take its direct path
-// and get the closed pool's error.
+// and get the closed pool's error as a storage error, as Health must.
 func TestACallAfterCloseIsRefusedNotPanicked(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -101,17 +102,22 @@ func TestACallAfterCloseIsRefusedNotPanicked(t *testing.T) {
 
 	require.NotPanics(t, func() {
 		_, err := s.Create(ctx, mkTx(t, 2, 6000), 100)
-		require.Error(t, err, "Create after Close")
+		require.True(t, errors.IsTransientLocalError(err), "Create after Close: %v", err)
 	})
 	require.NotPanics(t, func() {
 		_, err := s.Get(ctx, held.TxIDChainHash())
-		require.Error(t, err, "Get after Close")
+		require.True(t, errors.IsTransientLocalError(err), "Get after Close: %v", err)
 	})
 	require.NotPanics(t, func() {
-		require.Error(t, s.SetLocked(ctx, []chainhash.Hash{*held.TxIDChainHash()}, true), "SetLocked after Close")
+		err := s.SetLocked(ctx, []chainhash.Hash{*held.TxIDChainHash()}, true)
+		require.True(t, errors.IsTransientLocalError(err), "SetLocked after Close: %v", err)
 	})
 	require.NotPanics(t, func() {
 		_, _, err := s.SpendAndCreate(ctx, mkTx(t, 2, 7000), 100)
-		require.Error(t, err, "SpendAndCreate after Close")
+		require.True(t, errors.IsTransientLocalError(err), "SpendAndCreate after Close: %v", err)
 	})
+
+	status, _, err := s.Health(ctx, true)
+	require.Equal(t, 503, status)
+	require.True(t, errors.IsTransientLocalError(err), "Health after Close: %v", err)
 }

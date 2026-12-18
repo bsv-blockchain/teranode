@@ -30,13 +30,22 @@ func TestCheckLaneLeaseRefusesANonPositiveGrantDuration(t *testing.T) {
 	require.NoError(t, s.CheckLaneLease())
 }
 
-func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
+// There is no rows stage: a node goes from shadow straight to lanes, so rows is refused at start.
+func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 	require.NoError(t, CheckLaneMigration(LaneMigrationOff))
 	require.NoError(t, CheckLaneMigration(LaneMigrationShadow))
+	require.NoError(t, CheckLaneMigration(LaneMigrationLanes))
 
-	for _, m := range []LaneMigration{LaneMigrationRows, LaneMigrationLanes, "on", ""} {
+	for _, m := range []LaneMigration{LaneMigrationRows, "on", ""} {
 		require.Error(t, CheckLaneMigration(m), "%q", m)
 	}
+
+	// Only lanes stops the mined write; an unknown value keeps it.
+	for _, m := range []LaneMigration{LaneMigrationOff, LaneMigrationShadow, LaneMigrationRows, "on", ""} {
+		require.False(t, m.StopsMinedWrites(), "%q", m)
+	}
+
+	require.True(t, LaneMigrationLanes.StopsMinedWrites())
 
 	require.False(t, LaneMigrationOff.Stamps())
 	require.True(t, LaneMigrationShadow.Stamps())
@@ -49,22 +58,51 @@ func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
 	require.False(t, LaneMigration("").Stamps())
 }
 
+// The running cap must be below the retention at rows and lanes, where it acts; off and shadow refuse
+// nothing.
+func TestCheckLaneCap(t *testing.T) {
+	tests := []struct {
+		step      LaneMigration
+		cap, keep uint32
+		refused   bool
+	}{
+		{LaneMigrationRows, 144, 288, false},
+		{LaneMigrationLanes, 287, 288, false},
+		{LaneMigrationRows, 288, 288, true},
+		{LaneMigrationLanes, 300, 288, true},
+		{LaneMigrationShadow, 300, 288, false},
+		{LaneMigrationOff, 300, 288, false},
+	}
+
+	for _, tt := range tests {
+		s := NewSettings()
+		s.UtxoStore.LaneMigration = tt.step
+		s.UtxoStore.UnminedTxRetention = tt.cap
+		s.GlobalBlockHeightRetention = tt.keep
+
+		require.Equal(t, tt.refused, s.CheckLaneCap() != nil, "%s cap %d retention %d", tt.step, tt.cap, tt.keep)
+	}
+}
+
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
-// node mid-conversion keeps counting what is missing instead of refusing it.
+// node mid-conversion keeps counting what is missing instead of refusing it. The running cap acts
+// under strict lane input, at lanes too, where it judges mined state from the lane index.
 func TestLaneStrict(t *testing.T) {
 	tests := []struct {
 		name     string
 		step     LaneMigration
 		finished bool
 		want     bool
+		capActs  bool
 	}{
-		{"off", LaneMigrationOff, false, false},
-		{"off with the conversion finished", LaneMigrationOff, true, false},
-		{"shadow", LaneMigrationShadow, false, false},
-		{"shadow with the conversion finished", LaneMigrationShadow, true, true},
-		{"rows", LaneMigrationRows, false, true},
-		{"lanes", LaneMigrationLanes, false, true},
-		{"unknown value", LaneMigration("on"), true, false},
+		{"off", LaneMigrationOff, false, false, false},
+		{"off with the conversion finished", LaneMigrationOff, true, false, false},
+		{"shadow", LaneMigrationShadow, false, false, false},
+		{"shadow with the conversion finished", LaneMigrationShadow, true, true, true},
+		{"rows", LaneMigrationRows, false, true, true},
+		{"lanes", LaneMigrationLanes, false, true, true},
+		{"lanes with the conversion finished", LaneMigrationLanes, true, true, true},
+		{"unknown value", LaneMigration("on"), true, false, false},
 	}
 
 	for _, tt := range tests {
@@ -74,6 +112,7 @@ func TestLaneStrict(t *testing.T) {
 			s.UtxoStore.SetLaneConversionFinished(tt.finished)
 
 			require.Equal(t, tt.want, s.UtxoStore.LaneStrict())
+			require.Equal(t, tt.capActs, s.UtxoStore.RunningCapActs())
 		})
 	}
 }

@@ -1,10 +1,15 @@
 package utxoset
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 )
 
 // deleteTxSQL removes every trace of a transaction: its UTXOs, the undo records for those
@@ -91,17 +96,17 @@ WITH k AS (
 ),
 UTXOs AS (
     DELETE FROM utxo u
-     WHERE u.leaf = ANY ($1::smallint[])
+     WHERE u.leaf = $5::smallint
        AND u.ukey = ANY (ARRAY(
              SELECT c.ukey
                FROM k
               CROSS JOIN LATERAL (
                 SELECT x.ukey
                   FROM utxo x
-                 WHERE x.leaf = k.leaf AND x.ukey >= k.lo AND x.ukey <= k.hi AND x.txid = k.txid
+                 WHERE x.leaf = $5::smallint AND x.ukey >= k.lo AND x.ukey <= k.hi AND x.txid = k.txid
                 OFFSET 0
               ) AS c))
-       AND u.txid = ANY ($2::bytea[])
+       AND (u.txid IN (SELECT unnest($2::bytea[]))) IS TRUE
 ),
 undo AS (
     DELETE FROM spend_journal j
@@ -114,11 +119,11 @@ undo AS (
                  WHERE sj.ukey >= k.lo AND sj.ukey <= k.hi AND sj.txid = k.txid
                 OFFSET 0
               ) AS c))
-       AND j.txid = ANY ($2::bytea[])
+       AND (j.txid IN (SELECT unnest($2::bytea[]))) IS TRUE
 ),
 ident AS (
     DELETE FROM tx_ident i
-     WHERE i.leaf = ANY ($1::smallint[]) AND i.txid = ANY ($2::bytea[])
+     WHERE i.leaf = $5::smallint AND i.txid = ANY ($2::bytea[])
     RETURNING i.created_height, i.txid
 ),
 mined AS (
@@ -180,7 +185,7 @@ func (s *Store) Delete(ctx context.Context, hash *chainhash.Hash) error {
 const deleteLockSQL = `
 SELECT (SELECT count(*) FROM (
           SELECT 1 FROM tx_ident i
-           WHERE i.leaf = ANY ($1::smallint[]) AND i.txid = ANY ($2::bytea[])
+           WHERE i.leaf = $1::smallint AND i.txid = ANY ($2::bytea[])
              FOR UPDATE OF i) AS a),
        (SELECT count(*) FROM (
           SELECT 1 FROM tx_mined m
@@ -188,7 +193,9 @@ SELECT (SELECT count(*) FROM (
              FOR UPDATE OF m) AS b)`
 
 // deleteOnce is one attempt of Delete: the rows taken first, then the delete, in one database
-// transaction.
+// transaction. Each leaf's transactions go through the two statements together, leaves in
+// ascending order and transactions in key order. PostgreSQL chooses the row-lock order within
+// each statement.
 func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -197,22 +204,22 @@ func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
 
-	leaves := make([]int16, 0, len(hashes))
-	txids := make([][]byte, 0, len(hashes))
+	for _, group := range deleteLeafGroups(hashes) {
+		txids := make([][]byte, 0, len(group.hashes))
 
-	for i := range hashes {
-		leaves = append(leaves, LeafFor(hashes[i][:]))
-		txids = append(txids, hashes[i][:])
-	}
+		for i := range group.hashes {
+			txids = append(txids, group.hashes[i][:])
+		}
 
-	var idents, mined int64
+		var idents, mined int64
 
-	if err := dbTx.QueryRow(ctx, deleteLockSQL, leaves, txids).Scan(&idents, &mined); err != nil {
-		return errors.NewStorageError("[utxoset][Delete] lock", err)
-	}
+		if err := dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(group.leaf)}), txids).Scan(&idents, &mined); err != nil {
+			return errors.NewStorageError("[utxoset][Delete] lock", err)
+		}
 
-	if err := s.deleteIn(ctx, dbTx, hashes); err != nil {
-		return err
+		if err := s.deleteIn(ctx, dbTx, group.hashes); err != nil {
+			return err
+		}
 	}
 
 	if err := dbTx.Commit(ctx); err != nil {
@@ -232,10 +239,52 @@ func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 // It does not retry a deadlock itself. Inside a caller's transaction a deadlock has already
 // aborted that transaction, so only the caller can run it again from the start.
 func (s *Store) deleteIn(ctx context.Context, q querier, hashes []chainhash.Hash) error {
-	if len(hashes) == 0 {
-		return nil
+	for _, group := range deleteLeafGroups(hashes) {
+		if err := s.deleteLeaf(ctx, q, group); err != nil {
+			return err
+		}
 	}
 
+	return nil
+}
+
+// deleteLeafGroup is the transactions of one identity leaf, in key order and without repeats.
+type deleteLeafGroup struct {
+	leaf   int16
+	hashes []chainhash.Hash
+}
+
+// deleteLeafGroups splits a batch by leaf, leaves ascending. The two delete statements carry the
+// leaf in their text: given a list of leaves, the planner reads a small leaf whole through its
+// primary key on leaf alone and tests every row against the batch.
+func deleteLeafGroups(hashes []chainhash.Hash) []deleteLeafGroup {
+	sorted := slices.Clone(hashes)
+	slices.SortFunc(sorted, func(a, b chainhash.Hash) int {
+		if la, lb := LeafFor(a[:]), LeafFor(b[:]); la != lb {
+			return cmp.Compare(la, lb)
+		}
+
+		return bytes.Compare(a[:], b[:])
+	})
+	sorted = slices.Compact(sorted)
+
+	var groups []deleteLeafGroup
+
+	for _, h := range sorted {
+		leaf := LeafFor(h[:])
+		if len(groups) == 0 || groups[len(groups)-1].leaf != leaf {
+			groups = append(groups, deleteLeafGroup{leaf: leaf})
+		}
+
+		groups[len(groups)-1].hashes = append(groups[len(groups)-1].hashes, h)
+	}
+
+	return groups
+}
+
+// deleteLeaf runs deleteTxSQL for the transactions of one leaf.
+func (s *Store) deleteLeaf(ctx context.Context, q querier, group deleteLeafGroup) error {
+	hashes := group.hashes
 	leaves := make([]int16, 0, len(hashes))
 	txids := make([][]byte, 0, len(hashes))
 	los := make([][16]byte, 0, len(hashes))
@@ -256,7 +305,7 @@ func (s *Store) deleteIn(ctx context.Context, q querier, hashes []chainhash.Hash
 	// mined-only delete is not silently reported as zero.
 	var removed int64
 
-	if err := q.QueryRow(ctx, deleteTxSQL, leaves, txids, los, his).Scan(&removed); err != nil {
+	if err := q.QueryRow(ctx, inline(deleteTxSQL, lit{5, int64(group.leaf)}), leaves, txids, los, his).Scan(&removed); err != nil {
 		return errors.NewStorageError("[utxoset][Delete] remove", err)
 	}
 
@@ -273,4 +322,150 @@ func (s *Store) deleteIn(ctx context.Context, q querier, hashes []chainhash.Hash
 // which is the idempotence DeleteComplete requires.
 func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	return s.Delete(ctx, hash)
+}
+
+// unwindPresenceSQL counts what the store holds of one transaction for the spend-only shape of
+// DeleteCompleteAndUnspend: its identity row, its containment rows at or above the claim floor
+// ($5, inlined with the leaf, $1) and its outputs, each share-locked so none can go before the
+// restore commits.
+const unwindPresenceSQL = `
+SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
+                               WHERE i.leaf = $1::smallint AND i.txid = $2::bytea
+                                 FOR SHARE OF i) AS a)
+     + (SELECT count(*) FROM (SELECT 1 FROM tx_mined m
+                               WHERE m.txid = $2::bytea AND m.mined_height >= $5::int
+                                 FOR SHARE OF m) AS b)
+     + (SELECT count(*) FROM (SELECT 1 FROM utxo u
+                               WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
+                               ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
+
+// DeleteCompleteAndUnspend deletes the transaction's record, when created, and restores the coins
+// its spends took, in one database transaction, so a crash leaves both done or neither.
+//
+// It first takes the transaction's advisory lock (lockTxids), which every create of the
+// transaction takes before it writes, so no create of it can land between the delete and the
+// restore, and none can see the record gone while the coins are still taken. The record cannot
+// come back before the restore, so the read-backs the stepwise form needs (DeleteCompleteThenUnspend)
+// have nothing to find here. Then it takes the identity and containment rows, as Delete does, and
+// deletes; with created false it instead refuses while any identity row, containment row or output
+// of the transaction exists. The restore follows. A restore that cannot account for every spend
+// rolls the whole transaction back, leaving the record and the spends as they were.
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	failed := utxo.UnwindAbsenceUnverified
+	if created {
+		failed = utxo.UnwindDeleteFailed
+	}
+
+	if hash == nil {
+		return &utxo.UnwindError{Outcome: failed, Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] nil hash")}
+	}
+
+	req, err := newUnspendRequest(spends, false)
+	if err != nil {
+		return &utxo.UnwindError{Outcome: failed, Err: err}
+	}
+
+	var (
+		unowned, absent, commitFailed bool
+		res                           unspendResult
+	)
+
+	err = withDeadlockRetry(ctx, "delete and unspend", func() (err error) {
+		unowned, absent, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
+		return err
+	})
+
+	switch {
+	case err != nil && commitFailed:
+		return &utxo.UnwindError{Outcome: commitFailedOutcome(created), Err: err}
+	case err != nil && created:
+		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteFailed, DeleteErr: err, Err: err}
+	case err != nil && absent:
+		return &utxo.UnwindError{Outcome: utxo.UnwindUnspendFailed, Err: err}
+	case err != nil:
+		return &utxo.UnwindError{Outcome: utxo.UnwindAbsenceUnverified, Err: err}
+	case unowned:
+		return &utxo.UnwindError{Outcome: utxo.UnwindUnownedRecord,
+			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] record present on the spend-only shape", hash)}
+	}
+
+	if res.repaired > 0 {
+		unspendRepaired.Add(float64(res.repaired))
+	}
+
+	return nil
+}
+
+// commitFailedOutcome names a failed commit of the unwind: the delete, or the absence it rests on,
+// and the restore may or may not have committed.
+func commitFailedOutcome(created bool) utxo.UnwindOutcome {
+	if created {
+		return utxo.UnwindDeleteUnverified
+	}
+
+	return utxo.UnwindAbsenceUnverified
+}
+
+// unwindCommit commits the unwind's database transaction; a test swaps it to make the commit fail.
+var unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error { return dbTx.Commit(ctx) }
+
+// deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
+// refused because the store holds something of the transaction; nothing is written then. absent
+// reports a spend-only call that read the store holding nothing of the transaction, so a later
+// failure is the restore's. commitFailed reports a failed commit, whose outcome is unknown.
+func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, absent, commitFailed bool, res unspendResult, err error) {
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	if err = s.lockTxids(ctx, dbTx, [][]byte{hash[:]}); err != nil {
+		return false, false, false, res, err
+	}
+
+	leaf := LeafFor(hash[:])
+
+	if created {
+		var idents, mined int64
+
+		if err = dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), [][]byte{hash[:]}).Scan(&idents, &mined); err != nil {
+			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
+		}
+
+		if err = s.deleteIn(ctx, dbTx, []chainhash.Hash{hash}); err != nil {
+			return false, false, false, res, err
+		}
+	} else {
+		var held int64
+
+		if err = dbTx.QueryRow(ctx, inline(unwindPresenceSQL, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
+			hash[:], Pack(hash[:], 0), Pack(hash[:], ^uint32(0))).Scan(&held); err != nil {
+			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
+		}
+
+		if held > 0 {
+			return true, false, false, res, nil
+		}
+
+		absent = true
+	}
+
+	if len(req.ukeys) > 0 {
+		if res, err = s.restoreIn(ctx, dbTx, req); err != nil {
+			return false, absent, false, res, err
+		}
+
+		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
+			return false, absent, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
+				res.restored, res.alreadyLive, res.otherOwner, res.requested)
+		}
+	}
+
+	if err = unwindCommit(ctx, dbTx); err != nil {
+		return false, absent, true, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] commit", err)
+	}
+
+	return false, absent, false, res, nil
 }

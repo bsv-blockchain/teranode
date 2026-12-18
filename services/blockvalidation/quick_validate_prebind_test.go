@@ -1970,6 +1970,8 @@ func (h *preBindHarness) storeForgedStructure(claimedRoot *chainhash.Hash, nodes
 // Mutation target: making the whole-block pass use errgroup.WithContext (so the first
 // failing read cancels its siblings) must leave the second blob present.
 func TestQuickValidate_TwoForgedBlobs_BothQuarantined(t *testing.T) {
+	t.Parallel()
+
 	inner := blobmemory.New()
 
 	coinbase := preBindCoinbase(t, 0x0f)
@@ -2022,6 +2024,8 @@ func TestQuickValidate_TwoForgedBlobs_BothQuarantined(t *testing.T) {
 // and back into buildSubtreeAndQueueWrite / writeSubtreeFilesFromTxs must make this
 // test observe mutations in every variant.
 func TestQuickValidate_FullSubtreeBlobReplacedAfterPreBind_NoUTXOMutation(t *testing.T) {
+	t.Parallel()
+
 	for _, variant := range []struct {
 		name          string
 		prefetchDepth int
@@ -2541,6 +2545,8 @@ func (s *orderedMismatchStore) Get(ctx context.Context, key []byte, fileType fil
 // attempt must still ABORT, because the second hash's sibling was never audited and
 // normal validation's loader checks only the claimed root.
 func TestQuickValidate_OrdinaryMismatchThenUnauditableSibling_Aborts(t *testing.T) {
+	t.Parallel()
+
 	inner := blobmemory.New()
 
 	coinbase := preBindCoinbase(t, 0x16)
@@ -2809,6 +2815,8 @@ func (h *preBindHarness) runCatchupSweep(block *model.Block) (bool, error) {
 // Mutation target: deleting the removeCatchupSubtreeFiles call from that branch must
 // leave batch 0's FileTypeSubtree blobs on disk.
 func TestTryQuickValidation_UnquarantinedAbort_SweepsOwnSubtreeFiles(t *testing.T) {
+	t.Parallel()
+
 	// failBatch0Delete drives the sub-case for the log-don't-return discipline; the
 	// main case leaves it false.
 	run := func(t *testing.T, failBatch0Delete bool) {
@@ -3357,6 +3365,8 @@ func TestPrefetchSubtreeBatch_TwoForgedBodies_BothNamed(t *testing.T) {
 // here the collector mutation must be combined with removing the sweepSubtreeDataMismatches
 // call, which then leaves subtree 3's blob in place.
 func TestQuickValidate_TwoForgedBodiesInOneBatch_BothQuarantined(t *testing.T) {
+	t.Parallel()
+
 	for _, d := range quickValidateDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -3378,6 +3388,8 @@ func TestQuickValidate_TwoForgedBodiesInOneBatch_BothQuarantined(t *testing.T) {
 // Mutation target: removing the sweepSubtreeDataMismatches call must leave subtree 4's
 // blob in place.
 func TestQuickValidate_ForgedBodiesInTwoBatches_BothQuarantined(t *testing.T) {
+	t.Parallel()
+
 	for _, d := range quickValidateDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -3826,6 +3838,8 @@ func (s *inFlightGaugeStore) Get(ctx context.Context, key []byte, fileType filef
 //
 // Mutation target: `chunkWidth = numSubtrees` must record three or more reads in flight.
 func TestBindSubtreeBodyToHeader_ReadsAtMostOneChunkAtATime(t *testing.T) {
+	t.Parallel()
+
 	store := newInFlightGaugeStore(blobmemory.New())
 
 	h := newPreBindHarness(t, store)

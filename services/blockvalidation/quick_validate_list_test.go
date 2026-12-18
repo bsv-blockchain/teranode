@@ -427,6 +427,8 @@ func TestBatchList_BatchIsOneListInBlockOrder(t *testing.T) {
 // TestBatchList_ChainedAndIndependentMix: a three-deep chain beside transactions with no parent in
 // the block all end applied from the one list, every spend naming its child.
 func TestBatchList_ChainedAndIndependentMix(t *testing.T) {
+	t.Parallel()
+
 	listModes(t, "netted_mixed", func(t *testing.T, dbName string, outpointOnly bool) {
 		bv, recorder, cleanup := newListHarness(t, dbName, outpointOnly)
 		defer cleanup()
@@ -468,6 +470,8 @@ func TestBatchList_ChainedAndIndependentMix(t *testing.T) {
 // (the store contract test SpendAndCreateMultiBelowCheckpointTwoWaves pins the waves themselves).
 // Every link ends spent by its child.
 func TestBatchList_DeepChainIsBelowCheckpoint(t *testing.T) {
+	t.Parallel()
+
 	listModes(t, "netted_deep_chain", func(t *testing.T, dbName string, outpointOnly bool) {
 		bv, recorder, cleanup := newListHarness(t, dbName, outpointOnly)
 		defer cleanup()
@@ -798,7 +802,7 @@ func (s *callBoundStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, 
 
 func (s *callBoundStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32,
 	opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
-	return utxo.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, s, tx, blockHeight, opts...)
+	return utxo.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, s, tx, blockHeight, false, opts...)
 }
 
 // Spend and the pass-through half of Create reach the real store's own methods, which utxo.Store
@@ -828,6 +832,8 @@ func (s *callBoundStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint
 // Both shapes a held create can return are covered: the bare context error a batcher wait
 // returns, and teranode's ContextCanceledError around it.
 func TestBatchList_CallBoundExpiryIsARetryNotAVerdict(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		fail func(ctxErr error) error
@@ -914,7 +920,7 @@ func (s *flakyTxStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeigh
 		return nil, nil, errors.NewStorageError("forced transient fault on %s", tx.TxIDChainHash())
 	}
 
-	return utxo.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, s, tx, blockHeight, opts...)
+	return utxo.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, s, tx, blockHeight, false, opts...)
 }
 
 func (s *flakyTxStore) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32,

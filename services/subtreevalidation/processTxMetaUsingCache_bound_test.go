@@ -139,7 +139,7 @@ func TestValidateSubtreeInternal_FromBlockNotBlockedByPeerBurst(t *testing.T) {
 			FromBlock:   fromBlock,
 		}
 
-		_, err := server.ValidateSubtreeInternal(ctx, v, chaincfg.GenesisActivationHeight, nil)
+		_, err := server.ValidateSubtreeInternal(ctx, v, chaincfg.GenesisActivationHeight, nil, nil)
 
 		return err
 	}

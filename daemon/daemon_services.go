@@ -98,6 +98,16 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		return nil
 	}
 
+	// Check alert config before any starter can wait for blockchain: a separate blockchain
+	// process waits on alertHealthPath, which answers 200 only after this passes.
+	if startAlert {
+		if err := alert.CheckConfig(ctx, createLogger(serviceAlert), appSettings); err != nil {
+			return err
+		}
+
+		d.alertConfigChecked.Store(true)
+	}
+
 	// start the profiler if enabled
 	startProfilerAndMetrics(logger, appSettings)
 
@@ -121,7 +131,7 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 
 	// Create a slice of service starters
 	starters := []serviceStarter{
-		{startBlockchain, func() error { return d.startBlockchainService(ctx, appSettings, args, createLogger) }},
+		{startBlockchain, func() error { return d.startBlockchainService(ctx, appSettings, args, startAlert, createLogger) }},
 		{startP2P, func() error { return d.startP2PService(ctx, appSettings, createLogger) }},
 		{startAsset, func() error { return d.startAssetService(ctx, appSettings, createLogger) }},
 		{startRPC, func() error { return d.startRPCService(ctx, appSettings, createLogger) }},
@@ -288,8 +298,13 @@ func newProfilerMux(logger ulogger.Logger, appSettings *settings.Settings, prome
 }
 
 // startBlockchainService initializes and starts the Blockchain service.
+// alertInProcess reports whether this process also runs the alert service; without it the
+// blockchain service starts only once the alert system answers on alert_healthAddress.
 func (d *Daemon) startBlockchainService(ctx context.Context, appSettings *settings.Settings,
-	args []string, createLogger func(string) ulogger.Logger) error {
+	args []string, alertInProcess bool, createLogger func(string) ulogger.Logger) error {
+	if err := checkAlertSystem(ctx, createLogger(loggerBlockchain), appSettings, alertInProcess); err != nil {
+		return err
+	}
 
 	blockchainStore, err := d.daemonStores.GetBlockchainStore(ctx, createLogger(loggerBlockchainSQL), appSettings)
 	if err != nil {
@@ -783,6 +798,16 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		return err
 	}
 
+	// The peer registry gives the heights connected peers report, so block assembly stops
+	// announcing subtrees while it is far behind them.
+	peerRegistryClient, err := d.daemonStores.GetPeerRegistryClient(ctx, createLogger(loggerBlockchainClient), appSettings, serviceBlockAssembly)
+	if err != nil {
+		// Non-fatal: without the registry subtrees are announced however far behind the node is.
+		createLogger(serviceBlockAssembly).Warnf("[BlockAssembly] peer registry client unavailable, subtree announcements will not stop while the node lags its peers: %v", err)
+
+		peerRegistryClient = nil
+	}
+
 	// Add the BlockAssembly service to the ServiceManager
 	return d.ServiceManager.AddService(serviceBlockAssemblyFormal, blockassembly.New(
 		createLogger(serviceBlockAssembly),
@@ -792,6 +817,7 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		subtreeStore,
 		blockchainClient,
 		blockassembly.WithTxMetaProducer(txMetaProducer),
+		blockassembly.WithPeerRegistry(peerRegistryClient),
 	))
 }
 

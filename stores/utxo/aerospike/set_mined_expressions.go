@@ -573,7 +573,8 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //  2. If conflicting -> set DAH if there is none, otherwise no change
 //  3. If pagination record (totalExtraRecs not set) -> no change (Lua only signals here)
 //  4. If allSpent AND hasBlocks AND isOnLongestChain -> set DAH if none, raise it if lower;
-//     never lower an existing higher DAH
+//     never lower an existing higher DAH. With lanes (utxostore_laneMigration lanes, where the mined
+//     write is to stop) the test is allSpent alone, as Lua's lanesDAH makes it.
 //  5. Otherwise, clear an existing DAH
 //
 // The retention == 0 guard is the caller's: the ops are only added when retention > 0.
@@ -611,12 +612,12 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 // child keeps the old value until something else touches the master. The Lua path has the same
 // property. For setMined, the lock-clear write of a retry repairs a failed clear, or a failed raise of
 // a page that still has its lower DAH (see pageDAH).
-func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
-	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain)
+func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain, lanes bool) []*aerospike.Operation {
+	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain, lanes)
 }
 
-func (s *Store) buildDeleteAtHeightOpsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
-	setExp, clearExp := s.buildDeleteAtHeightExpressionsFor(newDAH, blockHeightRetention, onLongestChain)
+func (s *Store) buildDeleteAtHeightOpsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain, lanes bool) []*aerospike.Operation {
+	setExp, clearExp := s.buildDeleteAtHeightExpressionsFor(newDAH, blockHeightRetention, onLongestChain, lanes)
 	flags := aerospike.ExpWriteFlagAllowDelete | aerospike.ExpWriteFlagEvalNoFail
 
 	return []*aerospike.Operation{
@@ -646,7 +647,7 @@ func (s *Store) buildDAHVersionBumpExpression() *aerospike.Expression {
 // buildDeleteAtHeightExpressionsFor builds the set/raise expression and the clear expression from
 // the same branch conditions so the two can never disagree. The new DAH is given as an expression,
 // so it can be computed from the record.
-func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain bool) (*aerospike.Expression, *aerospike.Expression) {
+func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, blockHeightRetention uint32, onLongestChain, lanes bool) (*aerospike.Expression, *aerospike.Expression) {
 
 	// Helper expressions for readability
 	conflictingBin := aerospike.ExpBoolBin(fields.Conflicting.String())
@@ -723,6 +724,11 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 		isOnLongestChainExp,
 	)
 
+	// At lanes the mined state is not relied on; the pruner's lane rule keeps an unsettled record.
+	if lanes {
+		shouldSetDAHMaster = allSpent
+	}
+
 	// A lagging cached tip must not stamp a mined record below its retention window.
 	heightsBin := aerospike.ExpListBin(fields.BlockHeights.String())
 	hasHeights := aerospike.ExpCond(
@@ -776,6 +782,28 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 	return setExp, clearExp
 }
 
+// blockIDNotListed selects a master whose blockIDs list does not hold blockID. It is the filter of
+// the expression mined write, and the setMined pre-flight uses it to leave a master that this write
+// skips (rollForwardCreatingBeforeSetMined).
+func blockIDNotListed(blockID uint32) *aerospike.Expression {
+	return aerospike.ExpEq(
+		aerospike.ExpListGetByValue(
+			aerospike.ListReturnTypeCount,
+			aerospike.ExpIntVal(int64(blockID)),
+			aerospike.ExpListBin(fields.BlockIDs.String()),
+		),
+		aerospike.ExpIntVal(0),
+	)
+}
+
+// masterStillCreating reports whether the result of the expression mined write says that the master
+// still has the `creating` bin. The write reads the bin and does not change it.
+func masterStillCreating(bins aerospike.BinMap) bool {
+	creating, present := bins[fields.Creating.String()]
+
+	return present && creating != nil
+}
+
 // SetMinedMultiWithExpressions is the batch version of SetMinedWithExpressions.
 // It processes multiple transactions in a single batch operation to Aerospike.
 // This replaces the Lua UDF-based SetMinedMulti with expression-based operations.
@@ -786,19 +814,9 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 
 	thisBlockHeight := s.GetBlockHeight() + 1
 
-	// Build filter expression: only proceed if blockID doesn't exist in blockIDs list
-	blockIDNotExists := aerospike.ExpEq(
-		aerospike.ExpListGetByValue(
-			aerospike.ListReturnTypeCount,
-			aerospike.ExpIntVal(int64(minedBlockInfo.BlockID)),
-			aerospike.ExpListBin(fields.BlockIDs.String()),
-		),
-		aerospike.ExpIntVal(0),
-	)
-
-	// Create batch write policy with filter expression
+	// Create batch write policy with filter expression: only proceed if blockID doesn't exist in blockIDs list
 	batchWritePolicy := aerospike.NewBatchWritePolicy()
-	batchWritePolicy.FilterExpression = blockIDNotExists
+	batchWritePolicy.FilterExpression = blockIDNotListed(minedBlockInfo.BlockID)
 	batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	listPolicy := aerospike.DefaultListPolicy()
 
@@ -818,8 +836,11 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		aerospike.ListAppendWithPolicyOp(listPolicy, fields.SubtreeIdxs.String(), minedBlockInfo.SubtreeIdx),
 		// Clear locked flag
 		aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false)),
-		// Delete creating bin
-		aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)),
+		// create-first: do NOT clear the creating bin here (mirrors teranode.lua). setMined
+		// does not spend the tx's inputs, so clearing creating would make a still-creating
+		// record's outputs spendable with its parents' outputs unspent (#1214 shape). A
+		// finalized tx already has the bin absent; a still-creating one is rolled forward by
+		// the setMined pre-flight or left gated and recoverable.
 	)
 
 	// Clear unminedSince if on longest chain
@@ -838,13 +859,15 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 	// retention window elapsed.
 	blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if blockHeightRetention > 0 {
-		ops = append(ops, s.buildDeleteAtHeightOps(minedBlockInfo.BlockHeight, blockHeightRetention, minedBlockInfo.OnLongestChain)...)
+		ops = append(ops, s.buildDeleteAtHeightOps(minedBlockInfo.BlockHeight, blockHeightRetention, minedBlockInfo.OnLongestChain, false)...)
 	}
 
-	// Read final values after modifications (blockIDs and DAH)
+	// Read final values after modifications (blockIDs and DAH), and whether the master still has
+	// `creating` (see masterStillCreating).
 	ops = append(ops,
 		aerospike.GetBinOp(fields.BlockIDs.String()),
 		aerospike.GetBinOp(fields.DeleteAtHeight.String()), // Read new DAH value after modifications
+		aerospike.GetBinOp(fields.Creating.String()),
 	)
 
 	// At shadow, the record's own lane position for block validation's membership check.
@@ -887,7 +910,8 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 			err = clearErr
 		} else {
 			// The cleanup error goes first: Error() prints at most 20 links, and the
-			// mined batch's own errors are not capped.
+			// mined batch's own errors are not capped. On top, it also hides an only-missing
+			// mark on err: a record may still hold a locked extra record.
 			err = errors.Join(clearErr, err)
 		}
 	}
@@ -984,6 +1008,10 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	var errs error
 	okUpdates := 0
 	nrErrors := 0
+	// missing holds the transactions with no record. otherErrors counts every other failure; with
+	// none, the returned error is marked as reporting only missing records (utxo.MarkSetMinedOnlyMissing).
+	missing := make(map[chainhash.Hash]struct{})
+	otherErrors := 0
 
 	// Collect follow-up actions for external transactions (child record DAH updates)
 	// Child (pagination) record DAH follow-ups, last state per txid wins.
@@ -1014,6 +1042,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 				if aErr.ResultCode == types.KEY_NOT_FOUND_ERROR {
 					errs = joinRecordErr(errs, errors.NewTxNotFoundError("aerospike batch record not found", hash.String()))
 					nrErrors++
+					missing[*hash] = struct{}{}
 					continue
 				}
 
@@ -1040,6 +1069,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			}
 			errs = joinRecordErr(errs, errors.NewStorageError("aerospike batch record error", hash.String(), batchRec.Err))
 			nrErrors++
+			otherErrors++
 			continue
 		}
 
@@ -1052,6 +1082,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		if err != nil {
 			errs = joinRecordErr(errs, errors.NewProcessingError("aerospike parseSetMinedState error", hash.String(), err))
 			nrErrors++
+			otherErrors++
 			continue
 		}
 
@@ -1078,9 +1109,18 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		// flag) so it holds for any paginated tx. UnsetMined never uses this path
 		// (SetMinedMulti routes it to the UDF), so collecting here is always safe.
 		//
+		// The pre-flight clears `creating` on a master with no attempt token before this
+		// write, except on a master that lists the block: it leaves that one to the
+		// FILTERED_OUT branch above. An UnsetMined of the block that lands between the two
+		// takes the block ID away, so this write runs and the master still has the bin. The
+		// item then sets master, and the bin goes after the extra records, by the same rule
+		// and under the same filter as on the FILTERED_OUT branch.
+		//
 		// The same write repairs the extra records' DAH from the master's (see pageDAH).
-		if state.TotalExtraRecs != nil && *state.TotalExtraRecs > 0 {
-			work.items = append(work.items, expressionsLockClearItem(hash, state))
+		masterCreating := masterStillCreating(batchRec.Record.Bins)
+
+		if (state.TotalExtraRecs != nil && *state.TotalExtraRecs > 0) || masterCreating {
+			work.items = append(work.items, expressionsLockClearItem(hash, state, masterCreating))
 		}
 
 		okUpdates++
@@ -1094,10 +1134,16 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// enforcement in stores/utxo/sql/sql.go.
 	if !minedBlockInfo.UnsetMined {
 		for _, h := range hashes {
+			// A transaction with no record is already reported above.
+			if _, gone := missing[*h]; gone {
+				continue
+			}
+
 			bIDs, ok := blockIDs[*h]
 			if !ok {
 				errs = joinRecordErr(errs, errors.NewTxNotFoundError("setMinedMulti coverage gap: tx absent from store result", h.String()))
 				nrErrors++
+				otherErrors++
 
 				continue
 			}
@@ -1113,6 +1159,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			if !found {
 				errs = joinRecordErr(errs, errors.NewProcessingError("setMinedMulti coverage gap: tx present but missing current blockID", h.String()))
 				nrErrors++
+				otherErrors++
 			}
 		}
 	}
@@ -1140,7 +1187,15 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		}
 
 		prometheusTxMetaAerospikeMapSetMinedBatchErrN.Add(float64(nrErrors))
-		return blockIDs, work, errors.NewError("aerospike batch record errors", errs)
+
+		batchErr := errors.NewError("aerospike batch record errors", errs)
+		if otherErrors == 0 && postErr == nil {
+			// SetMinedMultiWithExpressions joins a failed lock clear or block-id read on top, which
+			// hides this mark.
+			return blockIDs, work, utxo.MarkSetMinedOnlyMissing(batchErr)
+		}
+
+		return blockIDs, work, batchErr
 	}
 
 	if postErr != nil {
@@ -1153,9 +1208,13 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 // expressionsLockClearItem builds the lock-clear item of a mined transaction from its expression
 // write, carrying the master's DAH for the repair when the version was read, which it is only with
 // retention on.
-func expressionsLockClearItem(hash *chainhash.Hash, state SetMinedState) lockClearItem {
-	item := lockClearItem{txID: hash, childCount: *state.TotalExtraRecs}
-	if state.DAHVersion.known {
+func expressionsLockClearItem(hash *chainhash.Hash, state SetMinedState, master bool) lockClearItem {
+	item := lockClearItem{txID: hash, master: master}
+	if state.TotalExtraRecs != nil {
+		item.childCount = max(*state.TotalExtraRecs, 0)
+	}
+
+	if item.childCount > 0 && state.DAHVersion.known {
 		item.dah = masterPageDAH(state.External, state.NewDeleteAtHeight, state.DAHVersion)
 	}
 

@@ -237,7 +237,7 @@ func servePeerSubtree(t *testing.T, subtreeStore blob.Store, txs ...*bt.Tx) chai
 func livePassFor(t *testing.T, server *Server, root chainhash.Hash) error {
 	t.Helper()
 
-	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 
 	return err
 }
@@ -254,7 +254,7 @@ func TestValidateSubtreeInternal_PeerSubtreeWithConflictingTxs(t *testing.T) {
 
 	v := ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}
 
-	subtree, err := server.ValidateSubtreeInternal(t.Context(), v, 101, map[uint32]bool{})
+	subtree, err := server.ValidateSubtreeInternal(t.Context(), v, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.Nil(t, subtree, "a subtree with kept-aside txs is not a validated subtree")
 
@@ -281,7 +281,7 @@ func TestValidateSubtreeInternal_PeerSubtreeWithConflictingTxs(t *testing.T) {
 	// a second announcement of the same subtree is not validated again
 	calls := f.recorder.total()
 
-	subtree, err = server.ValidateSubtreeInternal(t.Context(), v, 101, map[uint32]bool{})
+	subtree, err = server.ValidateSubtreeInternal(t.Context(), v, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.Nil(t, subtree)
 	require.Equal(t, calls, f.recorder.total())
@@ -297,7 +297,7 @@ func TestLoadSubtreeBatch_LoadsKeptAsideTxsInsteadOfSubtreeData(t *testing.T) {
 
 	root := servePeerSubtree(t, subtreeStore, f.loser, f.child, f.other)
 
-	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.NoError(t, subtreeStore.Del(t.Context(), root[:], fileformat.FileTypeSubtreeData))
 
@@ -360,7 +360,7 @@ func TestValidateSubtreeInternal_KnownConflictingTxsDoNotTriggerRetryWait(t *tes
 	t.Run("unexplained misses still wait", func(t *testing.T) {
 		retries := testutil.ToFloat64(prometheusSubtreeValidationValidateSubtreeRetry)
 
-		_, _ = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+		_, _ = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 		require.Greater(t, testutil.ToFloat64(prometheusSubtreeValidationValidateSubtreeRetry), retries)
 
 		// the kept-aside result of this run must not short-circuit the next one
@@ -373,7 +373,7 @@ func TestValidateSubtreeInternal_KnownConflictingTxsDoNotTriggerRetryWait(t *tes
 
 		retries := testutil.ToFloat64(prometheusSubtreeValidationValidateSubtreeRetry)
 
-		_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+		_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 		require.NoError(t, err)
 		require.Equal(t, retries, testutil.ToFloat64(prometheusSubtreeValidationValidateSubtreeRetry), "known conflicting txs must not cause a retry wait")
 	})
@@ -401,14 +401,14 @@ func TestValidateSubtreeInternal_BlockInsertsKeptAsideTxs(t *testing.T) {
 
 	root := servePeerSubtree(t, subtreeStore, f.loser, f.child, f.other)
 
-	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 
 	// the kept-aside txs must come from the file next to the subtree: no subtreeData, no
 	// policy-rejected cache entry, and no peer that serves transactions
 	require.NoError(t, subtreeStore.Del(t.Context(), root[:], fileformat.FileTypeSubtreeData))
 
-	subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, blockPathOptions()...)
+	subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, nil, blockPathOptions()...)
 	require.NoError(t, err)
 	require.NotNil(t, subtree)
 
@@ -436,7 +436,7 @@ func TestValidateSubtreeInternal_BlockInsertsKeptAsideTxs(t *testing.T) {
 	}
 
 	// a second validation of the block reads the conflicting txs back through the cache path
-	_, err = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true, TxHashes: []chainhash.Hash{*f.loser.TxIDChainHash(), *f.child.TxIDChainHash(), *f.other.TxIDChainHash()}}, 101, map[uint32]bool{}, blockPathOptions()...)
+	_, err = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true, TxHashes: []chainhash.Hash{*f.loser.TxIDChainHash(), *f.child.TxIDChainHash(), *f.other.TxIDChainHash()}}, 101, map[uint32]bool{}, nil, blockPathOptions()...)
 	require.NoError(t, err)
 
 	for _, tx := range []*bt.Tx{f.loser, f.child} {
@@ -465,7 +465,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: f.loser, idx: 0}, {tx: f.child, idx: 1}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.NoError(t, err, "a subtree whose only failures are conflicting txs must not fail")
 
 		require.True(t, txMetaSlice[0].keptAside)
@@ -488,7 +488,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: f.child, idx: 0}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.NoError(t, err)
 		require.True(t, txMetaSlice[0].keptAside)
 		f.requireNotStored(t, f.child)
@@ -504,7 +504,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: f.child, idx: 0}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err = f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err = f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.NoError(t, err)
 		require.True(t, txMetaSlice[0].keptAside)
 		f.requireNotStored(t, f.child)
@@ -527,7 +527,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: winnerChild, idx: 0}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.NoError(t, err)
 		require.False(t, txMetaSlice[0].keptAside, "a child whose parent is in the store is validated, whatever the cache says")
 		require.True(t, txMetaSlice[0].isSet)
@@ -551,7 +551,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 
 			txMetaSlice := make([]metaSliceItem, len(missing))
 
-			err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+			err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 			require.True(t, errors.Is(err, errors.ErrTxInvalid), "parentCached=%v: a malformed descendant fails the subtree as invalid: %v", parentCached, err)
 			require.False(t, txMetaSlice[len(missing)-1].keptAside)
 		}
@@ -575,7 +575,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: mixed, idx: 0}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.Error(t, err, "the missing parent is not known to conflict, so the subtree fails as before")
 		require.False(t, txMetaSlice[0].keptAside)
 	})
@@ -586,7 +586,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: f.child, idx: 0}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.Error(t, err, "a missing parent that is not known to conflict keeps failing the subtree")
 		require.False(t, txMetaSlice[0].keptAside)
 	})
@@ -597,7 +597,7 @@ func TestBlessMissingTransactions_KeepsConflictingAside(t *testing.T) {
 		missing := []missingTx{{tx: f.loser, idx: 0}, {tx: f.child, idx: 1}}
 		txMetaSlice := make([]metaSliceItem, len(missing))
 
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, false,
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, false,
 			validator.WithCreateConflicting(true))
 		require.NoError(t, err)
 
@@ -629,7 +629,7 @@ func TestReadConflictingTxs_TruncatedIsAnError(t *testing.T) {
 // without its subtree to check, and a block falls back to the peer on an unreadable sidecar.
 func TestValidateSubtreeInternal_KeptAsideEdgeCases(t *testing.T) {
 	livePass := func(t *testing.T, server *Server, root chainhash.Hash) error {
-		_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+		_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 		return err
 	}
 
@@ -743,7 +743,7 @@ func TestValidateSubtreeInternal_KeptAsideEdgeCases(t *testing.T) {
 		root := servePeerSubtree(t, subtreeStore, f.loser, f.child, f.other)
 
 		// a block-path caller that forgot WithCreateConflicting
-		_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, validator.WithSkipPolicyChecks(true))
+		_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, nil, validator.WithSkipPolicyChecks(true))
 		require.Error(t, err, "a block's conflicting tx fails the subtree instead of being kept aside")
 
 		exists, err := subtreeStore.Exists(t.Context(), root[:], fileformat.FileTypeSubtreeConflicting)
@@ -784,7 +784,7 @@ func TestValidateSubtreeInternal_KeptAsideEdgeCases(t *testing.T) {
 
 		httpmock.RegisterResponder("GET", `=~/subtree_data/[a-f0-9]{64}\z`, httpmock.NewStringResponder(404, "not found"))
 
-		subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, blockPathOptions()...)
+		subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, nil, blockPathOptions()...)
 		require.NoError(t, err)
 		require.NotNil(t, subtree)
 
@@ -815,7 +815,7 @@ func TestValidateSubtreeInternal_KeptAsideEdgeCases(t *testing.T) {
 		httpmock.RegisterResponder("GET", `=~/subtree_data/[a-f0-9]{64}\z`, httpmock.NewBytesResponder(subtreeDataStatus, data))
 		httpmock.RegisterResponder("POST", `=~/subtree/[a-f0-9]{64}/txs\z`, httpmock.NewBytesResponder(200, f.other.ExtendedBytes()))
 
-		subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, blockPathOptions()...)
+		subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, nil, blockPathOptions()...)
 		require.NoError(t, err)
 		require.NotNil(t, subtree)
 
@@ -846,7 +846,7 @@ func TestValidateSubtreeInternal_KeptAsideEdgeCases(t *testing.T) {
 		httpmock.RegisterResponder("POST", `=~/subtree/[a-f0-9]{64}/txs\z`,
 			httpmock.NewBytesResponder(200, append(f.loser.ExtendedBytes(), f.child.ExtendedBytes()...)))
 
-		subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, blockPathOptions()...)
+		subtree, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", FromBlock: true}, 101, map[uint32]bool{}, nil, blockPathOptions()...)
 		require.NoError(t, err)
 		require.NotNil(t, subtree)
 	})
@@ -906,7 +906,7 @@ func TestValidateSubtreeInternal_PublishesKeptAsideDescendants(t *testing.T) {
 
 	root := servePeerSubtree(t, subtreeStore, f.loser, f.child, f.other)
 
-	_, err = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
@@ -943,11 +943,11 @@ func TestValidateSubtreeInternal_GrandchildInLaterSubtreeIsKeptAside(t *testing.
 	)
 
 	first := servePeerSubtree(t, subtreeStore, f.loser, f.child)
-	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: first, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: first, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 
 	second := servePeerSubtree(t, subtreeStore, grandchild, f.other)
-	_, err = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: second, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err = server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: second, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err, "the grandchild's subtree must not fail")
 
 	b, err := subtreeStore.Get(t.Context(), second[:], fileformat.FileTypeSubtreeConflicting)
@@ -980,7 +980,7 @@ func TestValidateSubtreeInternal_DuplicateRejectedBeforeValidation(t *testing.T)
 			opts = blockPathOptions()
 		}
 
-		_, err := server.ValidateSubtreeInternal(t.Context(), v, 101, map[uint32]bool{}, opts...)
+		_, err := server.ValidateSubtreeInternal(t.Context(), v, 101, map[uint32]bool{}, nil, opts...)
 		require.True(t, errors.Is(err, errors.ErrBlockCorrupt), "fromBlock=%v: the duplicate decides, not the invalid tx: %v", fromBlock, err)
 		require.Zero(t, f.recorder.total(), "fromBlock=%v: nothing is validated before the duplicate is found", fromBlock)
 	}
@@ -1013,7 +1013,7 @@ func TestValidateSubtreeInternal_PeerPathChecksForKeptAsideTxsOnce(t *testing.T)
 
 	httpmock.RegisterResponder("GET", `=~/subtree_data/[a-f0-9]{64}\z`, httpmock.NewBytesResponder(200, f.other.ExtendedBytes()))
 
-	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{})
+	_, err := server.ValidateSubtreeInternal(t.Context(), ValidateSubtree{SubtreeHash: root, BaseURL: "http://peer.invalid", PeerID: "peer-1", AllowFailFast: true}, 101, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), counter.n.Load())
 }
@@ -1063,7 +1063,7 @@ func TestBlessMissing_RemoteValidatorConflictingCreateReadsMetaBack(t *testing.T
 
 	f.server.validatorClient = &failingValidator{Interface: f.recorder.Interface, err: errors.NewTxConflictingError("tx is conflicting")}
 
-	txMeta, err := f.server.blessMissingTransaction(t.Context(), chainhash.Hash{}, chainhash.Hash{}, f.loser, 101, map[uint32]bool{},
+	txMeta, err := f.server.blessMissingTransaction(t.Context(), chainhash.Hash{}, chainhash.Hash{}, f.loser, 101, map[uint32]bool{}, nil,
 		validator.ProcessOptions(validator.WithCreateConflicting(true)))
 	require.NoError(t, err)
 	require.NotNil(t, txMeta)
@@ -1217,7 +1217,7 @@ func TestBlessMissing_ReadBackOnlyOnTheValidatorsConflictingVerdict(t *testing.T
 	// this candidate's validator answer arrives after that
 	f.server.validatorClient = &failingValidator{Interface: realValidator, err: rejection}
 
-	txMeta, err := f.server.blessMissingTransaction(t.Context(), chainhash.Hash{}, chainhash.Hash{}, tx, 101, map[uint32]bool{},
+	txMeta, err := f.server.blessMissingTransaction(t.Context(), chainhash.Hash{}, chainhash.Hash{}, tx, 101, map[uint32]bool{}, nil,
 		validator.ProcessOptions(validator.WithCreateConflicting(true)))
 	require.Error(t, err, "the rejection stands")
 	require.True(t, errors.Is(err, errors.ErrTxInvalid), "an immature spend in a block is invalid, so the block is: %v", err)
@@ -1281,7 +1281,7 @@ func TestBlessMissingTransactions_ConflictingParentReadOncePerParent(t *testing.
 	f.server.utxoStore = counter
 
 	txMetaSlice := make([]metaSliceItem, 1)
-	_ = f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, []missingTx{{tx: tx, idx: 0}}, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+	_ = f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, []missingTx{{tx: tx, idx: 0}}, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 
 	require.Equal(t, int32(1), counter.n.Load())
 }
@@ -1419,7 +1419,7 @@ func TestBlessMissingTransactions_KeptAsideTxsAreKnownAtOnce(t *testing.T) {
 	missing := []missingTx{{tx: f.loser, idx: 0}, {tx: f.child, idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	require.NoError(t, f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, true))
+	require.NoError(t, f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, missing, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true))
 	require.True(t, txMetaSlice[1].keptAside)
 
 	for _, tx := range []*bt.Tx{f.loser, f.child} {
@@ -1549,7 +1549,7 @@ func TestKeptAsideStoreErrorsHalt(t *testing.T) {
 		f.server.utxoStore = &failingGetStore{Store: f.store, hash: *f.loser.TxIDChainHash(), err: storageErr}
 
 		txMetaSlice := make([]metaSliceItem, 1)
-		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, []missingTx{{tx: f.child, idx: 0}}, "", "", txMetaSlice, 101, map[uint32]bool{}, true)
+		err := f.server.blessMissingTransactions(t.Context(), chainhash.Hash{}, []missingTx{{tx: f.child, idx: 0}}, "", "", txMetaSlice, 101, map[uint32]bool{}, nil, true)
 		require.True(t, errors.Is(err, errors.ErrStorageError), "%v", err)
 		require.False(t, txMetaSlice[0].keptAside)
 	})

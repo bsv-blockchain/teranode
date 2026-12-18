@@ -76,7 +76,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -204,11 +203,17 @@ func safeBatcherPutBatchCtx[T any](b batcherIfc[T], ctx context.Context, items [
 // It is thread-safe for concurrent access.
 type Store struct {
 	utxo.LanePositions
+	creatingConflictEvictor func([]chainhash.Hash)
 
 	// laneSlotWrites is whether the server records a spend's lane position in the parent's slot,
 	// which the start-up probe checks with lane positions on. It only decides how spends are
 	// counted; a spend carries its position either way.
 	laneSlotWrites atomic.Bool
+
+	// lanesDAHProven is whether the server set a delete height on a fully spent unmined record when
+	// the spend carried lanesDAH, which the same start-up probe checks at
+	// utxostore_laneMigration lanes. It only decides what the probe logs.
+	lanesDAHProven atomic.Bool
 
 	// laneParentReplies is whether the server reports the spent record's own lane position in a
 	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
@@ -240,8 +245,9 @@ type Store struct {
 	incrementBatcher    batcherIfc[batchIncrement]
 	setDAHBatcher       batcherIfc[batchDAH]
 
-	lockedBatcher batcherIfc[batchLocked]
-	externalStore blob.Store
+	lockedBatcher   batcherIfc[batchLocked]
+	finalizeBatcher batcherIfc[batchFinalize]
+	externalStore   blob.Store
 	// trimOutputBoundForTest, when set, replaces the reader bound TrimExternalTx and the trim at
 	// create check kept output indexes against (trimOutputBound).
 	trimOutputBoundForTest uint64
@@ -367,6 +373,17 @@ type Store struct {
 	batcherWait time.Duration
 }
 
+// SetCreatingConflictEvictor registers publication of txmeta DELETEs for records
+// demoted by create-first recovery. Set this before the store serves requests.
+func (s *Store) SetCreatingConflictEvictor(evict func([]chainhash.Hash)) {
+	s.creatingConflictEvictor = evict
+}
+
+// CreatingConflictEvictor returns the callback installed by the store owner.
+func (s *Store) CreatingConflictEvictor() func([]chainhash.Hash) {
+	return s.creatingConflictEvictor
+}
+
 // batchOperate runs a batch through the underlying Aerospike client, honouring
 // the test-only batchOperateFn override when set. Centralising the call lets
 // unit tests drive the dispatch functions' panic/error/result paths without a
@@ -377,6 +394,24 @@ func (s *Store) batchOperate(policy *aerospike.BatchPolicy, records []aerospike.
 	}
 
 	return s.client.BatchOperate(policy, records)
+}
+
+// batchOperateWithin runs a batch write that must not start after the deadline of ctx. A ctx with
+// no deadline is the plain batchOperate. See uaerospike.Client.BatchOperateBefore.
+//
+// The first result reports whether the outcome is an answer of the backend. It is false when the
+// context of the caller had ended, or when its deadline left no time for the write or for the
+// repeat of an overloaded one. The error is then the refusal of this side.
+func (s *Store) batchOperateWithin(ctx context.Context, policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) (bool, error) {
+	if err := boundConflictBatchPolicy(ctx, policy); err != nil {
+		return false, err
+	}
+
+	if deadline, bounded := ctx.Deadline(); bounded && s.batchOperateFn == nil {
+		return s.client.BatchOperateBefore(deadline, policy, records)
+	}
+
+	return true, s.batchOperate(policy, records)
 }
 
 // resolveBatcherMaxConcurrent returns the effective per-batcher concurrency cap.
@@ -408,7 +443,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
-	namespace := aerospikeURL.Path[1:]
+	namespace, setName, err := namespaceAndSet(aerospikeURL)
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := util.GetAerospikeClient(logger, aerospikeURL, tSettings)
 	if err != nil {
@@ -423,20 +461,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		log.Fatal("Failed to init placeholder key")
 	}
 
-	setName := aerospikeURL.Query().Get("set")
-	if setName == "" {
-		setName = "txmeta"
-	}
-
-	externalStoreURL, err := parseExternalStoreURL(aerospikeURL.Query().Get("externalStore"))
-	if err != nil {
-		return nil, err
-	}
-
-	// Create external store with DAH explicitly disabled
-	// External file lifecycle is managed by the Aerospike pruner service, not by DAH files
-	externalStore, err := blob.NewStore(logger, externalStoreURL, options.WithDisableDAH(true),
-		options.WithHTTPAuthToken(tSettings.BlobHTTPAuthToken))
+	externalStore, err := openExternalStore(logger, aerospikeURL, tSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +681,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 	// With lane positions on, check that the server records a spender's lane position in the
 	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
-	// positions off it does not run.
+	// positions off it does not run. At lanes it also logs whether the server honours lanesDAH.
 	if s.laneShadow() {
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
 	}
@@ -714,6 +739,14 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 	s.lockedBatcher = lockedBatcherInst
 
+	// finalizeBatcher clears the create-first "creating" flag; it reuses the locked
+	// batcher's size/duration since both are small per-tx flag flips.
+	finalizeBatcherInst := batcher.NewWithPool(lockedBatcherSize, lockedBatchDuration, s.sendFinalizeBatch, batcherBackground, batcherOpts("aerospike_finalize")...)
+	if batcherMaxConcurrent > 0 {
+		finalizeBatcherInst.SetMaxConcurrent(batcherMaxConcurrent)
+	}
+	s.finalizeBatcher = finalizeBatcherInst
+
 	// Per-batcher drain mode: each batcher can be independently configured.
 	// Drain mode is beneficial for stages that receive bursts (Get, Create)
 	// but harmful for stages where items trickle in one-at-a-time (Spend,
@@ -739,6 +772,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 	if tSettings.UtxoStore.LockedBatcherDrainMode {
 		s.lockedBatcher.SetDrainMode(true)
+		s.finalizeBatcher.SetDrainMode(true)
 	}
 	if tSettings.UtxoStore.OutpointBatcherDrainMode {
 		s.outpointBatcher.SetDrainMode(true)
@@ -768,6 +802,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 	if ms := tSettings.UtxoStore.LockedBatcherTickerIntervalMillis; ms > 0 {
 		s.lockedBatcher.SetTickInterval(time.Duration(ms) * time.Millisecond)
+		s.finalizeBatcher.SetTickInterval(time.Duration(ms) * time.Millisecond)
 	}
 
 	logger.Infof("[Aerospike] map txmeta store initialised with namespace: %s, set: %s", namespace, setName)
@@ -1018,6 +1053,9 @@ func (s *Store) Close(ctx context.Context) error {
 		if s.lockedBatcher != nil {
 			s.lockedBatcher.Close()
 		}
+		if s.finalizeBatcher != nil {
+			s.finalizeBatcher.Close()
+		}
 
 		// The outpoint batcher has drained, so nothing reads this cache any more.
 		if s.externalOutputsCache != nil {
@@ -1071,6 +1109,11 @@ func (s *Store) SupportsOutpointOnlySpend() bool { return true }
 // spends go through the UDF unless the native dispatcher proved the skip too
 // (probeNativeOutpointOnly).
 func (s *Store) OutpointOnlySpendReady() bool { return s.outpointOnly.Load() }
+
+// SupportsCreateFirst reports create-first support: the creating bin gates both
+// spend paths (expression filter and Lua), FinalizeTransaction clears it (finalize.go),
+// and QueryStaleCreatingTxs finds abandoned tentative records (creating_query.go).
+func (s *Store) SupportsCreateFirst() bool { return true }
 
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	/* As written by one of the Aerospike developers, Go contexts are not supported:
@@ -1770,7 +1813,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.PreserveUntil.String(), nil)))
 
 		if blockHeightRetention > 0 {
-			ops = append(ops, s.buildDeleteAtHeightOps(currentHeight, blockHeightRetention, false)...)
+			ops = append(ops, s.buildDeleteAtHeightOps(currentHeight, blockHeightRetention, false, s.lanesDAH())...)
 			ops = append(ops, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		}
 

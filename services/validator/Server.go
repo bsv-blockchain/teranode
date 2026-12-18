@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -42,6 +43,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -748,6 +750,15 @@ func optionsFromValidateRequest(req *validator_api.ValidateTransactionRequest) (
 		opts.CandidateBaseSet = true
 	}
 
+	if req.CandidateParentHash != nil {
+		parent, err := chainhash.NewHash(req.CandidateParentHash)
+		if err != nil {
+			return nil, errors.NewInvalidArgumentError("candidate parent hash", err)
+		}
+
+		opts.CandidateParent = parent
+	}
+
 	return opts, nil
 }
 
@@ -1194,6 +1205,11 @@ func (v *Server) startHTTPServer(ctx context.Context, httpAddresses string) erro
 	v.httpServer = echo.New()
 	v.httpServer.Debug = false
 	v.httpServer.HideBanner = true
+
+	// The rate limiter keys on c.RealIP(), which this decides.
+	if err := clientip.Configure(v.httpServer, v.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Validator] invalid trusted proxy configuration", err)
+	}
 
 	// Configure middleware and timeouts
 	v.httpServer.Use(middleware.RateLimiter(middleware.NewRateLimiterMemoryStore(rate.Limit(v.settings.Validator.HTTPRateLimit))))
