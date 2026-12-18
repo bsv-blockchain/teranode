@@ -22,9 +22,10 @@ import (
 // pass, as it does the stamp worker, and goes on to the pruning phases without waiting.
 //
 // So a cycle's floors can land after its deletes, which is safe for a reader. A reader that starts
-// from these floors takes the newest one whose anchor is an ancestor of its tip and reads the lane
-// rows from its tip down to that anchor: about 100 blocks in normal running, more while a run is slow
-// or keeps failing, every row before the first run stores a floor. The pruning phases, the stamp
+// from these floors takes the newest one anchored at least the lane index's fold depth below its tip
+// whose anchor is an ancestor of its tip, and reads the lane rows from its tip down to that anchor:
+// at least the fold depth (288 blocks at the default retention) in normal running, more while a run
+// is slow or keeps failing, every row before the first run stores a floor. The pruning phases, the stamp
 // worker and the blob deletion worker delete UTXO records, utxoset partitions and blob files, never a
 // lane row, so a lagging floor makes that read longer, never wrong.
 //

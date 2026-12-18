@@ -48,8 +48,8 @@ import (
 
 const (
 	// startBlocks is how many main-chain blocks a build walks at least: two days, so the index
-	// knows as many folded blocks as a reader always has. The rows of those 100 or more deep fold
-	// straight into the floors.
+	// knows as many folded blocks as a reader always has. The rows of those at least the fold depth
+	// deep (lane.FoldDepth, 288 blocks at the default retention) fold straight into the floors.
 	startBlocks = 288
 
 	// buildBatch is how many headers one step of a build's walk reads, and buildChunk how many

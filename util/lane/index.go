@@ -21,8 +21,9 @@ import (
 // Take lane 7 at a tip of height 1,200. Block 1,150 took positions 1 to 1,000 with a hole at 977,
 // and block 1,160 took 977 and 1,001 to 1,400. Both rows are in lane 7's interval tree, keyed by
 // their ranges, so a lookup of 977 finds both rows and their bitmaps decide: block 1,150 says
-// hole, block 1,160 says taken. Once block 1,160 is 100 blocks deep (settled, the coinbase
-// maturity depth), its rows and every older block's are folded into lane 7's floor: the floor
+// hole, block 1,160 says taken. Once block 1,160 is the fold depth deep (FoldDepth: the larger of
+// the coinbase maturity depth and the UTXO store retention), its rows and every older block's are
+// folded into lane 7's floor: the floor
 // moves to 1,401 and every position below it that no folded row took stays listed. A lookup below
 // the floor that is not listed is answered with one comparison and one bitmap test: mined, in a
 // settled main-chain block, which block not said. The rows themselves leave memory.

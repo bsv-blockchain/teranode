@@ -4249,7 +4249,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
 	case utxo.UnwindUnownedRecord:
 		prometheusValidatorShedUnwindUnownedRecord.Inc()
-		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create, or on utxoset a spend to restore at least half the retention old; aborting before unspend, outpoints %s stay spent so the submission or settled transaction that owns them keeps its inputs: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindAbsenceUnverified:
 		prometheusValidatorShedUnwindUnverified.Inc()
 		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)

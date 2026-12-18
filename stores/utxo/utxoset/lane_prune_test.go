@@ -1723,8 +1723,8 @@ func TestUtxosetRunsAtLanes(t *testing.T) {
 
 	installRetireLaneIndex(t)
 
-	// Block 150 takes the parent's and the settled spender's positions, block 250 (50 deep) the
-	// waiting spender's, and no block the unmined one's.
+	// Block 150 takes the parent's and the settled spender's positions, block 300 (150 deep at tip
+	// 450) the waiting spender's, and no block the unmined one's.
 	parent := mkTx(t, 3, 5_000)
 	_, err = s.Create(ctx, parent, 1_000, utxo.WithLanePosition(retireParentPos))
 	require.NoError(t, err)
