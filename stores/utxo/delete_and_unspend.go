@@ -101,7 +101,8 @@ func DeleteCompleteThenUnspend(ctx context.Context, s Store, hash *chainhash.Has
 		deleteErr = s.DeleteComplete(ctx, hash)
 
 		// The read runs even after a failed delete: a cascade that failed after removing the master
-		// leaves only unreachable residue, so a read that finds no record lets the reversal go on.
+		// leaves only locked orphan pagination records and an external blob, so a read that finds no
+		// record lets the reversal go on.
 		// A record it finds stops the call, whether the delete touched nothing or a create brought
 		// the record back.
 		gone, verifyErr := recordGone(ctx, s, hash)
