@@ -6568,7 +6568,8 @@ func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValida
 	local, err := blockchain.NewLocalClient(ulogger.TestLogger{}, f.stack.Settings, f.stack.InnerBlockchainStore, nil, nil)
 	require.NoError(t, err)
 
-	chain := testhelpers.NotifyingClient{ClientI: fault.NewBlockchainClient(local, plan)}
+	subscribed := &subscribedClient{ClientI: fault.NewBlockchainClient(local, plan), subscribed: make(chan struct{})}
+	chain := testhelpers.NotifyingClient{ClientI: subscribed}
 
 	// The service fails its first call only; a retry reaches it.
 	subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
@@ -6590,10 +6591,35 @@ func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValida
 		return plan.Count("GetBlocksSubtreesNotSet") > 0 && plan.Count("GetBlocksMinedNotSet") > 0
 	}, 5*time.Second, time.Millisecond, "the startup sweeps did not run")
 
+	// The setMined worker learns of the block from a notification. One sent before the
+	// subscription registers is lost, and the dry run has no periodic sweep to recover it.
+	select {
+	case <-subscribed.subscribed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the setMined subscription did not register")
+	}
+
 	block, err := model.NewBlockFromBytes(mustBytes(f.blocks[0]))
 	require.NoError(t, err)
 
 	return &outageRun{fixture: f, inst: inst, strikes: strikes, block: block}
+}
+
+// subscribedClient closes subscribed once a Subscribe call has registered.
+type subscribedClient struct {
+	blockchain.ClientI
+
+	once       sync.Once
+	subscribed chan struct{}
+}
+
+func (c *subscribedClient) Subscribe(ctx context.Context, source string) (chan *blockchain_api.Notification, error) {
+	ch, err := c.ClientI.Subscribe(ctx, source)
+	if err == nil {
+		c.once.Do(func() { close(c.subscribed) })
+	}
+
+	return ch, err
 }
 
 func (r *outageRun) validate() error {

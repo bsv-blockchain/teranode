@@ -564,6 +564,12 @@ out:
 				}
 				cm.dialMu.Unlock()
 
+				// A removed request's final state is set before OnDisconnection starts, so the
+				// callback, and anyone it signals, sees ConnDisconnected and not ConnEstablished.
+				if !msg.retry {
+					connReq.updateState(ConnDisconnected)
+				}
+
 				// Closing a socket is a syscall and the callback is the
 				// server's, so both are deliberately kept outside dialMu, which
 				// guards bookkeeping only.
@@ -579,8 +585,6 @@ out:
 				// this connection is being removed, we will
 				// make no further attempts with this request.
 				if !msg.retry {
-					connReq.updateState(ConnDisconnected)
-
 					// Nothing here will ever dial again for this slot — this is
 					// the path taken by Remove, including the server's eviction
 					// of phantom connections. Without a wake the slot would sit
