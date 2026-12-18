@@ -182,8 +182,21 @@ func TestReorgBlocks_CatchUp_FailedDrainRequestsAReset(t *testing.T) {
 
 	reorgDrainHook = func(bool) { cancel() }
 
+	// a count the failed drain leaves stale: the catch-up must recount from the subtrees
+	f.stp.txCount.Store(999_999)
+
 	require.Error(t, f.stp.reorgBlocks(ctx, []*model.Block{}, []*model.Block{f.block1, f.block2}))
 	require.True(t, f.stp.TakeDrainResetRequested(), "a failed catch-up drain must request a reset")
+
+	var inSubtrees uint64
+
+	for _, st := range f.stp.chainedSubtrees {
+		inSubtrees += uint64(st.Length())
+	}
+
+	inSubtrees += uint64(f.stp.currentSubtree.Load().Length())
+
+	require.Equal(t, inSubtrees, f.stp.TxCount(), "a failed head drain must recount from the subtrees")
 	require.Equal(t, f.start.Hash(), f.stp.GetCurrentBlockHeader().Hash(), "the catch-up did not move")
 }
 
@@ -216,9 +229,11 @@ func TestReorgBlocks_CatchUp_FailedLastBlockDrainRequestsAReset(t *testing.T) {
 	require.Equal(t, f.start.Hash(), f.stp.GetCurrentBlockHeader().Hash(), "the catch-up rolled back")
 }
 
-// A catch-up whose block fails before its drain rolls back without a reset.
+// A catch-up whose block fails before its drain rolls back without a reset, even when an earlier
+// failed drain left the flag set.
 func TestReorgBlocks_CatchUp_FailedBlockRequestsNoReset(t *testing.T) {
 	f := newCatchUpQueueFixture(t, false) // block2's subtree is missing
+	f.stp.reorgDrainFailed = true         // left by an earlier catch-up whose drain failed
 
 	require.Error(t, f.stp.reorgBlocks(t.Context(), []*model.Block{}, []*model.Block{f.block1, f.block2}))
 	require.False(t, f.stp.TakeDrainResetRequested(), "only a failed drain needs a reset")

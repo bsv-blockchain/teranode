@@ -6289,8 +6289,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		if err = stp.dequeueDuringReorg(ctx, nil, nil, nil, true); err != nil {
 			// The parallel drain stops at a subtree it cannot complete, with what it took off the
 			// queue in no subtree, as the drain after a block does: a reset reloads the unmined
-			// transactions from the store.
-			stp.drainResetRequested.Store(true)
+			// transactions from the store. As on the last block, only a failed parallel drain does.
+			if stp.reorgDrainFailed {
+				stp.drainResetRequested.Store(true)
+			}
 
 			// the drain counts nothing on a failure; until the reset, count what the subtrees hold
 			stp.setTxCountFromSubtrees()
