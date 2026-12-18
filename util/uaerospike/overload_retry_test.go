@@ -741,7 +741,7 @@ func TestRetryOnOverload_AbortsOnClose(t *testing.T) {
 func TestRetryOnOverload_BreakerRefusalIsResent(t *testing.T) {
 	ctx := context.Background()
 
-	container, err := aerospike2.RunContainer(ctx)
+	container, err := aerospike2.RunContainer(ctx, aerospike2.WithImage(test.AerospikeImage))
 	test.SkipIfContainerUnavailable(t, err)
 	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
 
