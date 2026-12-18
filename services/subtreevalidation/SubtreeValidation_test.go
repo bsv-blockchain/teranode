@@ -1894,7 +1894,7 @@ func TestBlessMissing_AlreadyMinedNamesNoStoreID(t *testing.T) {
 // own lane position on the rows of the chain's block IDs answers, and a position the index cannot
 // judge is retried, never blessed as not mined.
 func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
-	lanetest.Install(t, lanetest.Options{})
+	lanetest.Install(t, lanetest.Options{RowlessTip: true})
 
 	// The list checks still read blockIds; at lanes the chain ending at the tip answers.
 	chainIDs := make(map[uint32]bool)
@@ -1903,6 +1903,7 @@ func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
 	}
 
 	mainTip, forkTip := lanetest.Hash(lanetest.Tip), lanetest.Hash(lanetest.ForkBlock)
+	rowlessTip := lanetest.Hash(lanetest.Tip + 1)
 	belowRow, unloaded := lanetest.Hash(lanetest.RowHeight-1), lanetest.Hash(9_999)
 
 	for _, tc := range []struct {
@@ -1920,6 +1921,7 @@ func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
 		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, lanetest.ForkPos, &forkTip, errors.ErrTxInvalid, nil},
 		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, &mainTip, nil, nil},
 		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrProcessing, nil},
+		{"lanes, not mined while a block of the chain holds no rows", settings.LaneMigrationLanes, lanetest.UnminedPos, &rowlessTip, nil, nil},
 		{"lanes, the index cannot load the chain", settings.LaneMigrationLanes, lanetest.RowPos, &unloaded, errors.ErrProcessing, nil},
 		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrTxInvalid, []uint32{1}},
 		{"lanes, no chain given", settings.LaneMigrationLanes, lanetest.RowPos, nil, errors.ErrProcessing, nil},
