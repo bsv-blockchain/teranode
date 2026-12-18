@@ -27,7 +27,7 @@ import (
 
 // floorChain is a blockchain store holding a mined chain whose block at height h takes lane 7
 // positions 10h to 10h+9, all but 10h+5 for every h divisible by 50, which stay listed with 1 to 9.
-// Block 10 also takes lane 9 positions 1 to 3. Its retention is 10, so it keeps 200 blocks of floors.
+// Block 10 also takes lane 9 positions 1 to 3. Its lane depth is 100, so it keeps 200 blocks of floors.
 type floorChain struct {
 	store  blockchainstore.Store
 	client blockchain.ClientI

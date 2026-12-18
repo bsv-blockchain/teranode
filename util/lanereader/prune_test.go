@@ -538,9 +538,10 @@ func TestPruneJudgeSkipsARepeatedSpender(t *testing.T) {
 func TestInstallIndexIsTheProcessReader(t *testing.T) {
 	t.Cleanup(func() { current.Store(nil) })
 
-	idx := lane.NewIndex(100)
+	idx := lane.NewIndex(7)
 	r := InstallIndex(ulogger.TestLogger{}, idx)
 	require.Same(t, r, Current())
+	require.Equal(t, uint32(7), r.FoldDepth(), "the reader judges at the index's fold depth")
 	require.Nil(t, r.Snapshot(), "no tip yet")
 }
 

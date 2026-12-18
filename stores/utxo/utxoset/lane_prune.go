@@ -583,10 +583,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // (carryUnminedBodySQL). At lanes that read is laneIdentsSQL: it walks each leaf's primary key in
 // txid order, with the marker and the height as filters, takes each row's lane position, and the
 // lane index judges it (lanereader.PruneJudge.Retire). Take transaction T created at height
-// 1,000 at lane 7 position 500, with the pruner at 1,400 and the index tip at 1,420. If block 1,300
-// took position 500, it is 120 deep and at or below the pruner's height, so T's identity row is
-// deleted. Had block 1,350 taken it, T would be 70 deep and its row would stay, its body carried as
-// today. A row only a fork block took, no block took, the index cannot judge, or with no position
+// 1,000 at lane 7 position 500, with the pruner at 1,600, the index tip at 1,620 and a lane depth of
+// 288. If block 1,300 took position 500, it is 320 deep and at or below the pruner's height, so T's
+// identity row is deleted. Had block 1,350 taken it, that block would be 270 deep and T's row would
+// stay, its body carried as today. A row only a fork block took, no block took, the index cannot judge, or with no position
 // stays too.
 //
 // The rest follows without a rule of its own. The copy-forward carries the spends of every
