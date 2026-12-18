@@ -2510,6 +2510,16 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 			f.stp.RecordReloadCap(f.stp.laneCap.Load().tip, f.testCap(), drop)
 			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{mined: capTestTip}
 
+			if c.keptAsMined {
+				// a drop whose lock has not landed yet, counted as pending
+				f.stp.droppedMu.Lock()
+				d := f.stp.capDropped[child]
+				d.locked = false
+				f.stp.capDropped[child] = d
+				f.stp.capPendingLock = 1
+				f.stp.droppedMu.Unlock()
+			}
+
 			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
 			f.requireInPool(t, c.want == "readmitted", child)
 			require.Equal(t, c.want == "dropped", f.stp.capDropped[child].inpoints != nil)
@@ -2517,6 +2527,7 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 			if c.want == "forgotten" {
 				require.Contains(t, f.stp.capReadmitFrom, child, "noted for its own dropped children")
 				require.Zero(t, f.stp.capDroppedCount.Load(), "the dropped count follows the set")
+				require.Zero(t, f.stp.capPendingLock, "nor is its lock still pending")
 				require.Equal(t, c.step == "lanes", slices.Contains(f.stp.capUnlockPending, child), "at lanes no mined write clears its lock")
 			}
 		})

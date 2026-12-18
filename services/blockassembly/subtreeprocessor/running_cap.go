@@ -1386,9 +1386,10 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 	prometheusRunningCapDroppedSet.Set(float64(len(stp.capDropped)))
 }
 
-// noteCapReadmitLocked notes a hash that left the dropped set because it is no longer unmined, so
-// readmitCapDrops looks for its dropped children; height is that of the block the processor moved
-// onto that mined it, or 0 to ask the store. The caller holds droppedMu.
+// noteCapReadmitLocked notes a hash whose dropped children readmitCapDrops should look at: a drop or a
+// parent of one that a block mined, or a drop that left the dropped set otherwise; height is that of
+// the block the processor moved onto that mined it, or 0 to ask the store or the lane index. The caller
+// holds droppedMu.
 func (stp *SubtreeProcessor) noteCapReadmitLocked(hash chainhash.Hash, height uint32) {
 	if stp.capReadmitFrom == nil {
 		stp.capReadmitFrom = make(map[chainhash.Hash]uint32)
@@ -1400,8 +1401,8 @@ func (stp *SubtreeProcessor) noteCapReadmitLocked(hash chainhash.Hash, height ui
 }
 
 // readmitCapDrops puts back in the pool, then unlocks, the dropped transactions whose own positions
-// are not over the cap and that descend, through dropped transactions only, from a hash that left the
-// dropped set as no longer unmined (noteCapReadmitLocked). Each goes once none of its parents is still
+// are not over the cap and that descend, through dropped transactions only, from a noted hash
+// (noteCapReadmitLocked). Each goes once none of its parents is still
 // dropped, parents first. Each must still be unmined on the longest chain, not in a conflict and
 // validated under the next block's rules, and each parent outside the dropped set must be in the pool,
 // mined by a block the processor moved onto, or mined on the longest chain in the store; one that is
@@ -1972,16 +1973,24 @@ func (stp *SubtreeProcessor) noteCapParentsInOwnSubtrees(forgotten *capForgotten
 		return forgotten
 	}
 
+	inBlock := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
+	for _, subtree := range block.Subtrees {
+		inBlock[*subtree] = struct{}{}
+	}
+
+	// a block that shares no subtree with the pool, a peer's, costs no pass over the dropped set
+	if !slices.ContainsFunc(stp.chainedSubtrees, func(subtree *subtreepkg.Subtree) bool {
+		_, shared := inBlock[*subtree.RootHash()]
+		return shared
+	}) {
+		return forgotten
+	}
+
 	// the parents are gathered under the dropped set's lock, but the subtrees are read without it: an
 	// arriving hold waits on that lock, and the subtrees belong to the processor goroutine this runs on
 	pooled, pooledDrops := stp.pooledCapParents()
 	if len(pooled) == 0 && len(pooledDrops) == 0 {
 		return forgotten
-	}
-
-	inBlock := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
-	for _, subtree := range block.Subtrees {
-		inBlock[*subtree] = struct{}{}
 	}
 
 	mined := make([]chainhash.Hash, 0, len(pooled)+len(pooledDrops))

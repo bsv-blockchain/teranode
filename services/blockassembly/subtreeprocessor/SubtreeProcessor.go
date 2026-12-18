@@ -263,9 +263,9 @@ type SubtreeProcessor struct {
 	capRootsReady   bool
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
-	// capReadmitFrom holds the hashes that left the dropped set as no longer unmined since
-	// readmitCapDrops last ran, with the height of the block that mined one, else 0. Guarded by
-	// droppedMu.
+	// capReadmitFrom holds the hashes whose dropped children readmitCapDrops should look at since it
+	// last ran (noteCapReadmitLocked), with the height of the block that mined one, else 0 to ask the
+	// store or the lane index. Guarded by droppedMu.
 	capReadmitFrom map[chainhash.Hash]uint32
 	// capUnlockPending holds transactions re-admission put back in the pool whose unlock failed, for
 	// the next block's re-admission to retry. Guarded by droppedMu.
