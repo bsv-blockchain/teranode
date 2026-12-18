@@ -161,6 +161,10 @@ type Server struct {
 	// UnimplementedBlockValidationAPIServer provides default implementations of gRPC methods
 	blockvalidation_api.UnimplementedBlockValidationAPIServer
 
+	// blockProcessing holds the goroutines startBlockProcessingSystem starts, which end with the
+	// context it was given (waitBlockProcessingSystem).
+	blockProcessing sync.WaitGroup
+
 	// logger provides structured logging with contextual information
 	logger ulogger.Logger
 
@@ -2455,7 +2459,7 @@ func (u *Server) startBlockProcessingSystem(ctx context.Context) {
 	for i := 0; i < numWorkers; i++ {
 		workerID := i
 		u.logger.Infof("[startBlockProcessingSystem] Starting worker %d", workerID)
-		go u.blockProcessingWorker(ctx, workerID)
+		u.blockProcessing.Go(func() { u.blockProcessingWorker(ctx, workerID) })
 	}
 
 	// Update worker count metric
@@ -2464,7 +2468,7 @@ func (u *Server) startBlockProcessingSystem(ctx context.Context) {
 	}
 
 	// Log queue statistics periodically
-	go func() {
+	u.blockProcessing.Go(func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 
@@ -2483,7 +2487,13 @@ func (u *Server) startBlockProcessingSystem(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	})
+}
+
+// waitBlockProcessingSystem waits for the goroutines startBlockProcessingSystem started. They end once
+// the context it was given is done.
+func (u *Server) waitBlockProcessingSystem() {
+	u.blockProcessing.Wait()
 }
 
 // blockProcessingWorker is a worker that processes blocks from the priority queue
