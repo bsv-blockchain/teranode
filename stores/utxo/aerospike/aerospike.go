@@ -1996,9 +1996,9 @@ func (s *Store) processBatchExpiredPreservations(ctx context.Context, batch []ae
 		restoreErr = errors.JoinCapped(10, restoreErr, s.restoreDAHBatch(ctx, items, prometheusTxMetaAerospikeExpiredPreservationRestoreFailed))
 	}
 
-	if followUpErr := errors.JoinCapped(10, append([]error{batchErr, applied.unsetErr, applied.setErr, restoreErr}, recordErrs...)...); followUpErr != nil {
-		s.logger.Warnf("[ProcessExpiredPreservations] child DAH follow-up failed: %v", followUpErr)
-		return followUpErr
+	if batchErrs := errors.JoinCapped(10, append([]error{batchErr, applied.unsetErr, applied.setErr, restoreErr}, recordErrs...)...); batchErrs != nil {
+		s.logger.Warnf("[ProcessExpiredPreservations] batch completed with errors: %v", batchErrs)
+		return batchErrs
 	}
 
 	return nil
