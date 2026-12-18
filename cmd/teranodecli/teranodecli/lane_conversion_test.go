@@ -560,6 +560,17 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	require.False(t, scanned)
 	require.Len(t, c.segments(), 1)
 
+	// Recorded at this best block, it is still refused by a store whose conversion writes no positions.
+	same := newLaneConversionHarness(t)
+	tip, tipMeta, err := same.chain.GetBestBlockHeader(same.ctx)
+	require.NoError(t, err)
+	require.NoError(t, same.chain.InsertLaneConversionSegment(same.ctx, lane.ConversionSegment{
+		ID: 1, First: 2, PrefixLast: 4, Last: 4, SourceTipBlockID: tipMeta.ID, SourceTipHash: *tip.Hash(),
+	}))
+
+	out, err = same.run(same.chain, same.scan(), "m", false)
+	require.ErrorContains(t, err, "this store's conversion writes no positions, so it cannot finish it", out)
+
 	// Once complete, the next segment starts above the positions it assigned.
 	require.NoError(t, c.chain.InsertLaneConversionBlocks(c.ctx, 1, []lane.ConversionBlock{{Seq: 0, BlockID: c.first, Height: 1, First: 2, Count: 3}}))
 	require.NoError(t, c.chain.CompleteLaneConversionSegment(c.ctx, 1, chainhash.Hash{1}))
@@ -1006,6 +1017,37 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, execute(nil), out.String())
 	require.Contains(t, out.String(), "dry run: would record conversion segment 2")
 	require.Len(t, c.segments(), 1)
+
+	// A utxoset store runs the conversion that writes: its dry run says what a run would write.
+	w := newLaneConversionHarness(t)
+	store := newFakeConversionStore(w)
+	store.add("a", w.first, false)
+
+	openLaneConversionChain = func(ulogger.Logger, *settings.Settings) (laneConversionChain, error) {
+		return noCloseChain{w.chain}, nil
+	}
+
+	restoreConversionScan := pickLaneConversionScan
+	t.Cleanup(func() { pickLaneConversionScan = restoreConversionScan })
+
+	pickLaneConversionScan = func(context.Context, ulogger.Logger, *settings.Settings, *laneConversionFlags, func(string)) (laneConversionScan, func(), error) {
+		return func(ctx context.Context, chain *audit.Chain, _ laneMapRowInserter, numbering *backfill.SourceIndex) (*audit.Tally, *aerospike.LaneFillReport, error) {
+			tally, err := store.scan()(ctx, chain, numbering)
+			return tally, nil, err
+		}, func() {}, nil
+	}
+
+	utxosetURL, err := url.Parse("utxoset://localhost/teranode")
+	require.NoError(t, err)
+
+	out.Reset()
+
+	execute = laneConversionExecute(ulogger.TestLogger{}, &settings.Settings{UtxoStore: settings.UtxoStoreSettings{UtxoStore: utxosetURL}}, f, &out)
+
+	require.NoError(t, fs.Parse([]string{"--reopen=false", "--dry-run", "--manifest", filepath.Join(w.dir, "m")}))
+	require.NoError(t, execute(nil), out.String())
+	require.Contains(t, out.String(), "dry run: a run would number 1 transactions")
+	require.Empty(t, w.segments())
 }
 
 // The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store

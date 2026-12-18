@@ -311,6 +311,73 @@ func TestCompareCountsAGenesisWithOnlyThePlaceholderRowAsWithoutRows(t *testing.
 	require.Equal(t, int64(1), tally.Counts[BlocksGapMined])
 }
 
+// On a store whose conversion writes rows, a block holding only lane 254 or 255 rows below the first
+// with lane 0 to 253 rows is from before shadow, so blocks without rows around it are too; on any
+// other store it starts the blocks with rows, and a block without rows above it is a gap.
+func TestCompareCountsBlocksHoldingOnlyConversionRowsAsBeforeShadow(t *testing.T) {
+	chain := NewChain([]Block{
+		{ID: 1, Height: 0}, {ID: 2, Height: 1, MinedSet: true}, {ID: 3, Height: 2, MinedSet: true},
+		{ID: 4, Height: 3, MinedSet: true}, {ID: 5, Height: 4, MinedSet: true}, {ID: 6, Height: 5, MinedSet: true},
+	}, 0)
+	rows := fakeRows{
+		2: mustRows(t, lane.BackfillLane, 2, 3),
+		4: mustRows(t, lane.CoinbaseLane, 4),
+		5: append(mustRows(t, lane.CoinbaseLane, 5), mustRows(t, 3, 1)...),
+	}
+
+	for _, tc := range []struct {
+		writes bool
+		want   map[Count]int64
+	}{
+		{true, map[Count]int64{BlocksBefore: 2, BlocksReservedOnly: 2, BlocksWithRows: 1, BlocksGapNothingQueued: 1}},
+		{false, map[Count]int64{BlocksBefore: 1, BlocksWithRows: 3, BlocksGap: 2, BlocksGapMined: 2}},
+	} {
+		tally := NewTally(chain)
+		tally.ConversionWrites = tc.writes
+
+		_, err := Compare(context.Background(), rows, tally, 10)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, tally.Counts, "conversion writes %v", tc.writes)
+	}
+}
+
+// On a store whose conversion writes positions, a mined block without rows above the first with rows
+// that nothing is queued against (mainnet's coinbase-only blocks from before lane 254) is numbered
+// like one below; a queued position or an unfinished mined step keeps it a gap, as on other stores.
+func TestCompareCountsAMinedBlockNothingIsQueuedAgainst(t *testing.T) {
+	chain := NewChain([]Block{{ID: 21, Height: 0}, {ID: 22, Height: 1, MinedSet: true}, {ID: 23, Height: 2, MinedSet: true}, {ID: 24, Height: 3}}, 0)
+
+	for _, tc := range []struct {
+		name   string
+		writes bool
+		queued bool
+		want   map[Count]int64
+		faults int64
+	}{
+		{"conversion writes", true, false, map[Count]int64{BlocksGapNothingQueued: 1, BlocksGap: 1}, 0},
+		{"conversion writes, a position queued", true, true, map[Count]int64{BlocksGap: 2, BlocksGapMined: 1, CoverNoRows: 1}, 1},
+		{"conversion writes nothing", false, false, map[Count]int64{BlocksGap: 2, BlocksGapMined: 1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tally := NewTally(chain)
+			tally.ConversionWrites = tc.writes
+
+			if tc.queued {
+				tally.Add(Record{Own: lane.Pack(5, 9), BlockIDs: []uint32{23}, Parents: ParentsPresent})
+			}
+
+			_, err := Compare(context.Background(), fakeRows{22: mustRows(t, 3, 1)}, tally, 10)
+			require.NoError(t, err)
+
+			for _, c := range []Count{BlocksGapNothingQueued, BlocksGap, BlocksGapMined, CoverNoRows} {
+				require.Equal(t, tc.want[c], tally.Counts[c], string(c))
+			}
+
+			require.Equal(t, tc.faults, tally.Faults())
+		})
+	}
+}
+
 // With --from-height set, a block below the walk may have rows, so blocks without rows before the
 // first walked block with rows are not called "before the first with rows".
 func TestCompareDoesNotJudgeBlocksBeforeRowsWhenTheWalkIsCut(t *testing.T) {

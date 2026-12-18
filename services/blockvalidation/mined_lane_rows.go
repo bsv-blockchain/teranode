@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -33,10 +34,27 @@ import (
 // commit); once the rows are in, the membership check compares the two (checkLaneMembership), and
 // at strict lane input it compares them before the insert and refuses a mismatch or a member whose
 // position a route could not say. refuseRepeats, set by the setMined worker at lanes, checks the
-// built rows against the block's chain before anything is stored (refuseRepeatedLaneRows).
+// built rows against the block's chain before anything is stored (refuseRepeatedLaneRows). At
+// strict lane input a run again on a block whose rows are stored is judged on those rows instead
+// (judgeStoredLaneRows).
 func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool,
 	files *minedLaneFiles, members *utxo.MinedLanePositions, refuseRepeats bool) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	// A run again at strict lane input keeps the stored rows it proves, and writes the proof file
+	// again from the lane bitmaps files, as a run that inserts rows does.
+	if kept, err := u.judgeStoredLaneRows(ctx, block, meta, members); err != nil {
+		return err
+	} else if kept && files != nil {
+		written, pErr := u.storeMinedProofFile(ctx, block, meta.ID, files)
+		if pErr != nil || !written {
+			return pErr
+		}
+
+		return u.confirmMinedProofFile(ctx, block, meta.ID, files)
+	} else if kept {
 		return nil
 	}
 
@@ -92,16 +110,17 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 
 	if len(rows.Rows) > 0 {
 		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows.Rows); err != nil {
-			if !u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows) {
+			switch {
+			case u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows):
+				// The block keeps its rows stored before coinbases took the coinbase lane, which are the
+				// built rows less the coinbase's, so the check compares those.
+				taken = maps.Clone(rows.Taken)
+				delete(taken, lane.CoinbaseLane)
+			default:
 				lane.CountRowInsertFailure(lane.BlockPeer)
 
 				return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
 			}
-
-			// The block keeps its rows stored before coinbases took the coinbase lane, which are the
-			// built rows less the coinbase's, so the check compares those.
-			taken = maps.Clone(rows.Taken)
-			delete(taken, lane.CoinbaseLane)
 		}
 	}
 
@@ -277,6 +296,58 @@ func (u *BlockValidation) rowsStoredBeforeCoinbaseLane(ctx context.Context, bloc
 	u.logger.Warnf("[setTxMined][%s] block %d keeps the lane map rows stored before coinbases took the coinbase lane, which do not list its coinbase", block.Hash().String(), blockID)
 
 	return true
+}
+
+// judgeStoredLaneRows is the mined step run again at strict lane input on block, whose mined_set
+// something cleared (its generation is above 0) and whose rows are stored. The block keeps those
+// rows, and its mined write's answers must match them exactly, as they must match built rows on a
+// first run. A completed historical conversion adds positions to stored rows (lane 255 numbering,
+// lane 254 coinbases, positions a block's records held that its rows missed) and leaves the lane
+// bitmaps files as they were, so rows built again would hold fewer. It reports false, reading
+// nothing, for any other run, and for a block with no stored rows.
+func (u *BlockValidation) judgeStoredLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, members *utxo.MinedLanePositions) (bool, error) {
+	if members == nil || meta.MinedSetGeneration == 0 || !u.settings.UtxoStore.LaneStrict() {
+		return false, nil
+	}
+
+	stored, err := u.blockchainClient.LaneMapRows(ctx, meta.ID)
+	if err != nil {
+		return false, errors.NewServiceError("[setTxMined][%s] reading the block's stored lane map rows", block.Hash().String(), err)
+	}
+
+	if len(stored) == 0 {
+		return false, nil
+	}
+
+	taken := map[uint8]*roaring64.Bitmap{}
+
+	for _, r := range stored {
+		positions, pErr := r.Positions()
+		if pErr != nil {
+			return false, errors.NewProcessingError("[setTxMined][%s] reading the block's stored lane map rows", block.Hash().String(), pErr)
+		}
+
+		if taken[r.Lane] == nil {
+			taken[r.Lane] = roaring64.New()
+		}
+
+		taken[r.Lane].Or(positions)
+	}
+
+	res := u.checkLaneMembership(block, meta.ID, taken, members)
+
+	switch {
+	case res.outcome() == lane.MembershipMismatch:
+		return false, refuseMinedStep(block, lane.StrictReasonMembershipMismatch, 1,
+			errors.NewProcessingError("the block's stored lane rows and its mined write disagree on %d lane positions", res.mismatchedPositions()))
+	case res.unread > 0:
+		return false, refuseMinedStep(block, lane.StrictReasonMembershipUnread, 1,
+			errors.NewProcessingError("the block's mined write could not say the lane position of %d members", res.unread))
+	}
+
+	u.logger.Infof("[setTxMined][%s] block %d keeps its stored lane map rows, which its mined write matches, on a mined step run again", block.Hash().String(), meta.ID)
+
+	return true, nil
 }
 
 // rewriteSubtreeLaneBitmaps writes the lane bitmaps file of the subtree at index i of block, whose

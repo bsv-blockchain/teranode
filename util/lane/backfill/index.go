@@ -46,7 +46,7 @@ type Copy struct {
 // Outcome is what numbering does with a transaction, judged from all its copies.
 type Outcome uint8
 
-// The outcomes. The last four are faults: the conversion refuses a store holding one.
+// The outcomes. The last five are faults: the conversion refuses a store holding one.
 const (
 	// Positioned: a copy holds a valid position, which the transaction keeps.
 	Positioned Outcome = iota
@@ -76,6 +76,10 @@ const (
 
 	// SeededPastTip: a seeded copy names a height the main chain has no block at.
 	SeededPastTip
+
+	// CoinbaseOffMain: a coinbase with no position that no copy places in a main-chain block, so it
+	// has no block whose coinbase lane position it could take.
+	CoinbaseOffMain
 )
 
 // Fault reports whether the outcome means the store is wrong and the conversion must stop.
@@ -143,6 +147,8 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 		return SeededPastTip, nil
 	case own != lane.None:
 		return Positioned, nil
+	case coinbase && len(placed)+len(seeded) == 0:
+		return CoinbaseOffMain, nil
 	case coinbase:
 		return CoinbaseUnpositioned, nil
 	}
@@ -175,9 +181,11 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 // block ID. A suffix key is the prefix and the txid. A copy key is the prefix and the txid, and
 // its value the copies a merge gathered.
 const (
-	blockKeyPrefix  byte = 'b'
-	copyKeyPrefix   byte = 'm'
-	suffixKeyPrefix byte = 's'
+	blockKeyPrefix    byte = 'b'
+	coinbaseKeyPrefix byte = 'c'
+	fillKeyPrefix     byte = 'f'
+	copyKeyPrefix     byte = 'm'
+	suffixKeyPrefix   byte = 's'
 )
 
 const (
@@ -365,6 +373,10 @@ func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(O
 			return err
 		}
 
+		if err = w.noteWrites(txid, copies, outcome, chain); err != nil {
+			return err
+		}
+
 		count(outcome)
 	}
 
@@ -373,6 +385,132 @@ func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(O
 	}
 
 	return w.Close()
+}
+
+// noteWrites records what a conversion that writes positions writes for a transaction besides its
+// numbering, from the copies Resolve gathered: a coinbase without a position takes the coinbase lane
+// position of its lowest main-chain block (Coinbases), and a transaction that holds a position on
+// one copy and none on another has it copied to the others (CopyFills).
+func (w *IndexWriter) noteWrites(txid chainhash.Hash, copies []Copy, outcome Outcome, chain MainChain) error {
+	var err error
+
+	switch outcome {
+	case CoinbaseUnpositioned:
+		blockID, ok := coinbaseBlock(copies, chain)
+		if !ok {
+			return nil
+		}
+
+		var id [4]byte
+
+		binary.BigEndian.PutUint32(id[:], blockID)
+		err = w.batch.Set(append([]byte{coinbaseKeyPrefix}, txid[:]...), id[:], nil)
+	case Positioned:
+		own, missing := lane.None, false
+
+		for _, c := range copies {
+			if lane.Valid(c.Own) {
+				own = c.Own
+			} else {
+				missing = true
+			}
+		}
+
+		if !missing {
+			return nil
+		}
+
+		var p [8]byte
+
+		binary.BigEndian.PutUint64(p[:], own)
+		err = w.batch.Set(append([]byte{fillKeyPrefix}, txid[:]...), p[:], nil)
+	default:
+		return nil
+	}
+
+	if err != nil {
+		return errors.NewStorageError("could not write %s to the numbering index", txid.String(), err)
+	}
+
+	return w.count()
+}
+
+// coinbaseBlock is the lowest main-chain block a coinbase's copies name, and false when none names
+// a main-chain block. A duplicate coinbase (BIP30) sits in two blocks; the lower one holds its
+// position, as lane 254's audit expects.
+func coinbaseBlock(copies []Copy, chain MainChain) (uint32, bool) {
+	var (
+		best   uint32
+		height uint32
+		found  bool
+	)
+
+	for _, c := range copies {
+		if !c.Mined {
+			continue
+		}
+
+		id, h, ok := c.BlockID, uint32(0), false
+
+		if id == 0 {
+			id, _, ok = chain.MainBlock(c.Height)
+			h = c.Height
+		} else {
+			h, ok = chain.MainHeight(id)
+		}
+
+		if ok && (!found || h < height) {
+			best, height, found = id, h, true
+		}
+	}
+
+	return best, found
+}
+
+// Coinbases calls fn with each coinbase Resolve found without a position and the block whose
+// coinbase lane position it takes, in txid order.
+func (x *SourceIndex) Coinbases(ctx context.Context, fn func(txid chainhash.Hash, blockID uint32) error) error {
+	return x.each(ctx, coinbaseKeyPrefix, func(txid chainhash.Hash, v []byte) error {
+		return fn(txid, binary.BigEndian.Uint32(v))
+	})
+}
+
+// CopyFills calls fn with each transaction Resolve found holding a position on one copy and none on
+// another, and that position, in txid order.
+func (x *SourceIndex) CopyFills(ctx context.Context, fn func(txid chainhash.Hash, position uint64) error) error {
+	return x.each(ctx, fillKeyPrefix, func(txid chainhash.Hash, v []byte) error {
+		return fn(txid, binary.BigEndian.Uint64(v))
+	})
+}
+
+// each calls fn with every txid key under prefix and its value.
+func (x *SourceIndex) each(ctx context.Context, prefix byte, fn func(chainhash.Hash, []byte) error) error {
+	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix}, UpperBound: []byte{prefix + 1}})
+	if err != nil {
+		return errors.NewStorageError("could not read the numbering index", err)
+	}
+
+	defer func() { _ = it.Close() }()
+
+	for it.First(); it.Valid(); it.Next() {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		var txid chainhash.Hash
+
+		copy(txid[:], it.Key()[1:])
+
+		if err = fn(txid, it.Value()); err != nil {
+			return err
+		}
+	}
+
+	if err = it.Error(); err != nil {
+		return errors.NewStorageError("could not read the numbering index", err)
+	}
+
+	return nil
 }
 
 // Source returns the index as the source of a numbering at the given tip. It reads the suffix
