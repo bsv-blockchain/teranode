@@ -4783,6 +4783,35 @@ func TestEnsureMTPLoaded_ComputesMediansFromTheWalkedChain(t *testing.T) {
 	}
 }
 
+// Before the lane follower publishes its first snapshot, as on every restart, a validation against a
+// candidate block at lanes answers not ready, never panics on the judge cache it has not made yet.
+func TestLaneJudgeBeforeTheFirstSnapshot(t *testing.T) {
+	r := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+	require.Nil(t, r.Snapshot(), "an index with no tip has no snapshot")
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	v := &Validator{settings: tSettings, logger: ulogger.TestLogger{}}
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	child := txs[1]
+	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
+	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
+		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
+			Status: utxostore.ParentOutputNotMined, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+		},
+	}
+
+	candidate := lanetest.Hash(lanetest.Tip)
+
+	for range 2 {
+		_, _, err := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, &candidate)
+		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.ErrorContains(t, err, lanereader.KindNotReady)
+	}
+}
+
 // At utxostore_laneMigration lanes a parent's height and a locked record's mined state come from its
 // own lane position on the main chain's rows. A floor answer stands in the anchor height only past
 // Genesis, and a position the index cannot judge is never read as unconfirmed.

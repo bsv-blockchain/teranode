@@ -3018,7 +3018,7 @@ func (v *Validator) stopsMinedWrites() bool {
 	return v.settings != nil && v.settings.UtxoStore.LaneMigration.StopsMinedWrites()
 }
 
-// laneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
+// LaneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
 // (judge, of its parent's chain) or, with none, as for a mempool transaction, of the main chain, by
 // the parent's own lane position. It is the lowest of the record's height and the chain's answer, as
 // the record's chain-blind lowest height is at off. A row gives its block's height. A floor answer,
@@ -3026,11 +3026,18 @@ func (v *Validator) stopsMinedWrites() bool {
 // switch), else the index's anchor height: past the last era start (Chronicle) every height from the
 // switch to the anchor selects the same script-era flags, so the stand-in is exact for them, and
 // BIP68 runs only below Genesis, where a floor answer with no recorded height is an error rather than
-// a guess. Not mined keeps the record's height; with none, a block still without rows included, it is
+// a guess. That refusal tests the anchor height, while BIP68 depends on the candidate's height: a floor
+// answer needs a chain that holds the anchor, so the candidate is above it, and a candidate below
+// Genesis always has its anchor below Genesis. The test only refuses more than it must, when the anchor
+// is below Genesis and the candidate is not. Not mined keeps the record's height; with none, a block still without rows included, it is
 // the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
 // judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
 // coinbase lane, created before lanes with its block in its record, keeps the record's answer.
-func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
+//
+// It is the one rule for both block paths: the validator's parent read (resolveParentOutputs) and
+// subtree validation's batch path, which reads the same answers itself and checks with
+// CheckExtendedTransaction.
+func LaneParentHeight(tSettings *settings.Settings, txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
 	recorded := unconfirmedParentHeight
 	if answer.Status == utxo.ParentOutputMined {
 		recorded = answer.Height
@@ -3056,11 +3063,16 @@ func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer 
 		return min(p.Height, recorded), nil
 	case recorded != unconfirmedParentHeight:
 		return recorded, nil
-	case p.AnchorHeight < v.settings.ChainCfgParams.GenesisActivationHeight:
+	case p.AnchorHeight < tSettings.ChainCfgParams.GenesisActivationHeight:
 		return recorded, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, before Genesis, where its exact height is needed and no record holds it", txID, parent, p.AnchorHeight)
 	}
 
 	return p.AnchorHeight, nil
+}
+
+// laneParentHeight is LaneParentHeight with this validator's settings.
+func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
+	return LaneParentHeight(v.settings, txID, parent, answer, judge)
 }
 
 // dropLaneJudge forgets judge, whose load failed, so the next validation against candidate builds a
@@ -3088,7 +3100,9 @@ func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *la
 	v.laneJudgesMu.Lock()
 	defer v.laneJudgesMu.Unlock()
 
-	if v.laneJudgesSnap != snap || len(v.laneJudges) >= maxLaneJudges {
+	// The map is made here, not at construction, so before the first snapshot (nil, as the zero
+	// laneJudgesSnap is) it must be made too.
+	if v.laneJudgesSnap != snap || v.laneJudges == nil || len(v.laneJudges) >= maxLaneJudges {
 		v.laneJudgesSnap, v.laneJudges = snap, make(map[chainhash.Hash]*lanereader.ParentJudge)
 	}
 

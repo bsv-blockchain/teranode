@@ -535,7 +535,7 @@ func (u *Server) firstMinedOnChain(ctx context.Context, members map[chainhash.Ha
 				// At lanes the member's own lane position on the chain of blockIds answers what the
 				// record's list does not, so a lane error never hides a block the record proves.
 				var err error
-				if _, minedOnChain, err = u.laneMinedIn(ctx, &member, memberMeta, laneChain); err != nil {
+				if _, minedOnChain, err = u.laneMinedIn(ctx, &member, memberMeta, laneChain, true); err != nil {
 					mu.Lock()
 					if failed == nil || member.String() < failed.String() {
 						failed, failedErr = &member, err
