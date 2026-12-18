@@ -158,6 +158,19 @@ func (w *UTXOStore) DeleteComplete(p0 context.Context, p1 *chainhash.Hash) (r0 e
 	return r0
 }
 
+func (w *UTXOStore) DeleteCompleteAndUnspend(p0 context.Context, p1 *chainhash.Hash, p2 []*utxo.Spend, p3 bool) (r0 error) {
+	c := w.plan.enter(p0, StoreUTXO, "DeleteCompleteAndUnspend", true, p1, p2, p3)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.DeleteCompleteAndUnspend(p0, p1, p2, p3)
+	r0 = c.after(r0)
+
+	return r0
+}
+
 func (w *UTXOStore) EndCreateFirstRollback(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 error) {
 	c := w.plan.enter(p0, StoreUTXO, "EndCreateFirstRollback", true, p1, p2)
 	if err := c.before(); err != nil {
