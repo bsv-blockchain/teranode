@@ -865,13 +865,15 @@ SELECT t.k
 // refuseRecreatedReplays refuses the create of a transaction whose spends passed only as a replay
 // of its own earlier spends while the store holds nothing else of it. Such a transaction was
 // stored, its outputs were all spent, and the pruner has removed its record since; creating it
-// again would give back outputs that are already spent. Each replayed input of such an item gets
-// ErrUtxoSpendingTxPruned, so the caller rejects the item and keeps nothing of it.
+// again would give back outputs that are already spent. Each historical replayed input of such an
+// item gets ErrUtxoSpendingTxPruned, so the caller rejects the item and keeps nothing of it; a younger
+// replayed input beside it keeps its answer.
 //
 // A replay is refused only when it is historical: the newest height the journal recorded the spend
 // at is at least half the retention below the incoming height (utxo.IsHistoricalSpend), the age rule
-// the Aerospike and Sql stores apply. A younger replay is an earlier attempt that spent and never
-// created, and the create goes ahead. The recorded height can be a carry height (copyForwardSQL),
+// the Aerospike and Sql stores apply. A younger replay is taken as an earlier attempt that spent and
+// never created, and the create goes ahead; it can also be a retired transaction offered from far
+// below the pruner's height, as below. The recorded height can be a carry height (copyForwardSQL),
 // which only reads younger. The pruner retires a spender only once every row naming it is a full
 // retention below the pruner's height (retireBatch), so a replay after a retirement whose height is
 // no more than half the retention below the pruner's is historical, and is refused while its undo
