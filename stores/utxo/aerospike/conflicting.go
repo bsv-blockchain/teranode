@@ -308,6 +308,10 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr 
 	// The client reports a record the server rejected on the record, not in the batch error.
 	// A parent that is gone (UPDATE_ONLY) has no list to update. A parent that will refuse the
 	// append on every retry is reported and left without the edge, so it cannot block the mark.
+	// Every result is read before returning, so a permanent refusal after another failure is
+	// still reported and counted.
+	var refusalErr error
+
 	for i, record := range batchRecords {
 		recErr := record.BatchRec().Err
 		if recErr == nil || isKeyNotFound(recErr) {
@@ -321,10 +325,12 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr 
 			continue
 		}
 
-		return errors.NewStorageError("could not update the conflicting children of parent %s", parentHashes[i].String(), recErr), nil
+		if refusalErr == nil {
+			refusalErr = errors.NewStorageError("could not update the conflicting children of parent %s", parentHashes[i].String(), recErr)
+		}
 	}
 
-	return nil, nil
+	return refusalErr, nil
 }
 
 // isPermanentListRefusal reports a refusal of the conflictingChildren append that a retry gets

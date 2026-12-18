@@ -303,6 +303,61 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		require.True(t, meta.Conflicting)
 	})
 
+	// Every parent result is read, so a permanent refusal behind another parent's failure is still counted.
+	t.Run("a permanent parent refusal after another parent's failure is still counted", func(t *testing.T) {
+		*fx = *newTxFixtures(t)
+
+		failing := uniqueTx(tests.ParentTx.Clone())
+		tooBig := uniqueTx(tests.ParentTx.Clone())
+
+		tx := fx.tx.Clone()
+		second := *tx.Inputs[0]
+		tx.Inputs = append(tx.Inputs, &second)
+		require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(failing.TxIDChainHash()))
+		require.NoError(t, tx.Inputs[1].PreviousTxIDAdd(tooBig.TxIDChainHash()))
+
+		_, err := store.Create(ctx, tx, 1000)
+		require.NoError(t, err)
+
+		codes := map[string]types.ResultCode{}
+		for parent, code := range map[*bt.Tx]types.ResultCode{failing: types.UDF_BAD_RESPONSE, tooBig: types.RECORD_TOO_BIG} {
+			key, kerr := aerospike.NewKey(aerospikeNamespace, aerospikeSet, parent.TxIDChainHash().CloneBytes())
+			require.NoError(t, kerr)
+
+			codes[string(key.Digest())] = code
+		}
+
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			var send []aerospike.BatchRecordIfc
+
+			for _, r := range records {
+				code, refused := codes[string(r.BatchRec().Key.Digest())]
+				if _, read := r.(*aerospike.BatchRead); read || !refused {
+					send = append(send, r)
+					continue
+				}
+
+				r.BatchRec().ResultCode = code
+				r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: code}
+			}
+
+			if len(send) == 0 {
+				return nil
+			}
+
+			return client.BatchOperate(policy, send)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		refusedBefore := teranode_aerospike.ConflictingChildrenRefusedForTest()
+
+		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+		store.SetBatchOperateFn(nil)
+
+		require.ErrorContains(t, err, failing.TxIDChainHash().String())
+		require.InDelta(t, refusedBefore+1, teranode_aerospike.ConflictingChildrenRefusedForTest(), 0, "the too-big parent is counted")
+	})
+
 	// A missing flag record is skipped, and PARAMETER_ERROR on a native write turns native ops off.
 	parentOf := func(grandparent, _ *bt.Tx) *chainhash.Hash { return grandparent.TxIDChainHash() }
 	txOf := func(_, tx *bt.Tx) *chainhash.Hash { return tx.TxIDChainHash() }
