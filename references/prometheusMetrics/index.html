@@ -9110,7 +9110,7 @@
 <tr>
 <td><code>teranode_validator_shed_unwind_total</code></td>
 <td>Counter</td>
-<td>Number of times a queue-full shed's store work was unwound (record deleted, then inputs unspent)</td>
+<td>Number of times a queue-full shed's store work was unwound (record deleted and inputs unspent)</td>
 </tr>
 <tr>
 <td><code>teranode_validator_shed_rolled_forward_kept_total</code></td>
@@ -9130,12 +9130,12 @@
 <tr>
 <td><code>teranode_validator_shed_unwind_unverified_total</code></td>
 <td>Counter</td>
-<td>Number of shed unwinds abandoned because the record's deletion could not be confirmed after the bounded retry, leaving its inputs spent (reconcile the logged outpoints)</td>
+<td>Number of shed unwinds whose outcome could not be confirmed (reconcile the logged outpoints). On the stepwise unwind, the record's deletion, or its absence for a spend-only shed, could not be confirmed after the bounded retry, and the inputs stay spent. On utxoset, which unwinds in one database transaction, a failed commit leaves the unspend uncertain, and a failure before the commit rolls back and leaves the inputs spent</td>
 </tr>
 <tr>
 <td><code>teranode_validator_shed_unwind_residue_total</code></td>
 <td>Counter</td>
-<td>Number of shed unwinds where the master record was deleted but the rest of the cascade failed. Nothing mineable survives and the inputs are then unspent unless the unspend itself fails, in which case the outpoints are logged for recovery (<code>shed_unwind_failures_total</code> counts the unwind once, whether one operation in it failed or both). What can remain is orphan pagination children — locked, unspendable, and cleared only when a create of the same transaction adopts them — and/or an external blob, which carries no UTXO semantics and is kept as-is by a later create</td>
+<td>Number of shed unwinds where the master record was deleted but the rest of the cascade failed. The deleted record cannot be mined unless another submission creates the transaction again, and the inputs are then unspent unless the read just before the unspend finds a record again or cannot confirm its absence, or the unspend itself fails; in each case the outpoints are logged for recovery (<code>shed_unwind_failures_total</code> counts the unwind once, whether one operation in it failed or both). What can remain is orphan pagination children — locked, unspendable, and cleared only when a create of the same transaction adopts them — and/or an external blob, which carries no UTXO semantics and is kept as-is by a later create</td>
 </tr>
 <tr>
 <td><code>teranode_validator_shed_unwind_reappeared_total</code></td>
