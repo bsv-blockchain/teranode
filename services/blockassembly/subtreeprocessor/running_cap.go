@@ -1614,7 +1614,8 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	blockHeights := make(map[uint32]uint32)
 
 	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 3 for
-	// a parent the lane index cannot judge until it holds more rows, 0 else
+	// a parent the lane index cannot judge until it holds more rows or a record of the batch it cannot
+	// judge at all, 0 else
 	state := func(hash chainhash.Hash, parent bool) (int, error) {
 		r := reads[at[hash]]
 		if r.Err != nil {
@@ -1639,6 +1640,10 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 			case capLaneMined:
 				return 2, nil
 			case capLaneUnjudged:
+				if !parent {
+					return 3, nil
+				}
+
 				return 0, errors.NewProcessingError("the lane index cannot judge whether %s is mined on block assembly's chain", hash)
 			default:
 				return 1, nil
@@ -1658,7 +1663,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 			return nil, nil, err
 		}
 
-		ok[i] = own == 1
+		ok[i], waiting[i] = own == 1, own == 3
 
 		if ok[i] && era != nil {
 			validated, err := stp.capValidatedHeight(ctx, reads[at[hash]].Data, tip, blockHeights)

@@ -1484,6 +1484,16 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 
 	f.moveForward(t, f.block(t, capTestTip+3, 3, capTxHash("next")))
 	f.requireInPool(t, true, child)
+
+	// a drop whose own position the index cannot judge waits too, and the rest of its batch goes on
+	blind := createCapRecord(t, f.store.Store, 0x75, 0)
+	fresh := createCapRecord(t, f.store.Store, 0x76, capFreshPosition+3)
+	none := &subtreepkg.TxInpoints{}
+
+	ok, waiting, err := f.stp.capReadmittable(t.Context(), capTestTip+3, []chainhash.Hash{blind, fresh}, []capDrop{{inpoints: none}, {inpoints: none}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []bool{false, true}, ok)
+	require.Equal(t, []bool{true, false}, waiting)
 }
 
 // The judge does not read the move records while a replacement of them is under way, so it never

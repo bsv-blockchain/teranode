@@ -64,6 +64,21 @@ type capPositionStore struct {
 	// more hashes than it, while set
 	lockHang     bool
 	lockHangOver int
+	// unlockMissing fails an unlock that names a record the store does not hold, as Aerospike does
+	unlockMissing bool
+}
+
+// SetLocked fails an unlock naming a missing record, while unlockMissing is set, and unlocks nothing.
+func (s *capPositionStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, setValue bool) error {
+	if s.unlockMissing && !setValue {
+		for _, hash := range hashes {
+			if _, err := s.Store.Get(ctx, &hash, fields.Locked); errors.Is(err, errors.ErrTxNotFound) {
+				return errors.NewTxNotFoundError("%s", hash)
+			}
+		}
+	}
+
+	return s.Store.SetLocked(ctx, hashes, setValue)
 }
 
 // LockUnmined locks through the SQL store's SetLocked, which has no conditional lock.
@@ -319,30 +334,28 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 func TestRunningCapReloadLock(t *testing.T) {
 	// A record read locked may be mined before the lock too, so it goes through the lock as well. At
 	// lanes the reload reads the lane window, which judges by rows: lane_window_load_test.go.
-	for _, atLanes := range []bool{false} {
-		for _, diskSort := range []bool{false, true} {
-			for _, readLocked := range []bool{false, true} {
-				t.Run(fmt.Sprintf("a record the lock reports mined is left as it is and its child loads, at lanes %t, disk sort %t, read locked %t", atLanes, diskSort, readLocked), func(t *testing.T) {
-					ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
+	for _, diskSort := range []bool{false, true} {
+		for _, readLocked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("a record the lock reports mined is left as it is and its child loads, disk sort %t, read locked %t", diskSort, readLocked), func(t *testing.T) {
+				ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
 
-					stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)
-					child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), true)
-					other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
+				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)
+				child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), true)
+				other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
 
-					utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
-					locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
+				utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
+				locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
 
-					require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
-					require.False(t, capRecordLocked(t, utxoStore, stuck), "the block's mine unlocked it, and the lock left it so")
-					require.True(t, capRecordLocked(t, utxoStore, other))
-					require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
-					require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of the mined record loads")
-					require.False(t, capRecordLocked(t, utxoStore, child), "and is unlocked as any record is")
-					require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
-					require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
-				})
-			}
+				require.False(t, capRecordLocked(t, utxoStore, stuck), "the block's mine unlocked it, and the lock left it so")
+				require.True(t, capRecordLocked(t, utxoStore, other))
+				require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+				require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child), "a child of the mined record loads")
+				require.False(t, capRecordLocked(t, utxoStore, child), "and is unlocked as any record is")
+				require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
+				require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
+			})
 		}
 	}
 
@@ -513,6 +526,25 @@ func newCapReloadTest(t *testing.T, strict, diskSort bool, client capReloadClien
 	ba.setBestBlockHeader(header, 100)
 
 	return ba, utxoStore
+}
+
+// A record the pruner deleted after the load read it locked fails the unlock batch; the records the
+// store still holds are unlocked anyway, so block assembly starts.
+func TestRunningCapReloadUnlockPassesOverADeletedRecord(t *testing.T) {
+	ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+
+	gone := createCapRecord(t, utxoStore, chainhash.HashH([]byte("gone-parent")), 1, lane.Pack(3, 5), true)
+	held := createCapRecord(t, utxoStore, chainhash.HashH([]byte("held-parent")), 2, lane.Pack(3, 6), true)
+	require.NoError(t, utxoStore.Delete(t.Context(), &gone))
+
+	utxoStore.unlockMissing = true
+
+	require.Error(t, utxoStore.SetLocked(t.Context(), []chainhash.Hash{gone, held}, false), "the batch fails whole")
+	require.NoError(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}))
+	require.False(t, capRecordLocked(t, utxoStore, held))
+
+	utxoStore.decorateTarget, utxoStore.decorateFail = held, errors.NewStorageError("read failed")
+	require.Error(t, ba.unlockLoaded(t.Context(), []chainhash.Hash{gone, held}), "a failed read keeps the unlock's error")
 }
 
 // The drain's age rule: a record is dated by the highest block it is mined in, else unmined_since; it
