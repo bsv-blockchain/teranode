@@ -31,15 +31,15 @@ import (
 // that passed it would never fold. Such a block fails the call, and no floor is made at the anchor.
 // A later floor reads again only the rows ending above the floor before it, so rows added to a
 // block at or below a stored floor's anchor, ending at or below that floor, would never be folded.
-// The store prevents it: a row insert for a block at least the lane depth deep, or under a stored
-// floor's anchor on its chain, deletes its lanes' floors anchored at or above the block and bumps
-// the late-rows count, which refuses floors computed before it (stores/blockchain/sql
-// markLateRows), whichever writer inserts the rows. A lane the delete left with no floor is
-// computed from position 1 when the caller asks about lanes with no floor (askUnfloored), as the
-// pruner does after the count moves. The seeder writes rows for blocks already marked mined, so it
-// relies on its documented procedure of running with the node's services stopped; beside a live
-// pruner, a row it inserts one block short of the lane depth can commit after a floor at that block
-// was stored.
+// The store prevents it: a row insert for a block at least the late-row depth deep
+// (settings.LaneLateRowDepth, which no floor's anchor is shallower than) deletes its lanes' floors
+// anchored at or above the block and bumps the late-rows count, which refuses floors computed
+// before it (stores/blockchain/sql markLateRows), whichever writer inserts the rows. A lane the
+// delete left with no floor is computed from position 1 when the caller asks about lanes with no
+// floor (askUnfloored), as the pruner does after the count moves. The seeder writes rows for blocks
+// already marked mined, so it relies on its documented procedure of running with the node's
+// services stopped; beside a live pruner, a row it inserts one block short of the late-row depth
+// can commit after a floor at that block was stored.
 //
 // The loader reads no lease, hand-out or close data, and no restore gap: FloorSource has none.
 

@@ -1314,7 +1314,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			ctx := t.Context()
 
 			_, id := floorTestChain(t, s)
-			s.laneDepth, s.laneFloorKeep = 100, 200
+			s.lateRowDepth, s.laneFloorKeep = 100, 200
 
 			// Lane 7 has floors at heights 2, 3 and 50, lane 9 one at 50.
 			for _, h := range []int{2, 3, 50} {
@@ -1397,42 +1397,25 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1`, int64(id(60))))
 			require.NoError(t, s.InsertLaneFloors(ctx, id(60), 1, []lane.Floor{{Lane: 7, Position: 200}}))
 
-			// Block 4 is 99 below the top, but the floor at 60 is anchored above it, as a floor stored
-			// at a smaller lane depth is, so its rows are late too: that floor goes and the count moves.
+			// Block 4 is 99 below the top, one short of the late-row depth: not late, though the floor at
+			// 60 is anchored above it, since no floor writer anchors shallower than that depth.
 			require.NoError(t, s.InsertLaneMapRows(ctx, id(4), holedRows(t, 7, 300)))
-			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
-
-			late, err = s.LaneLateRows(ctx)
-			require.NoError(t, err)
-			require.Equal(t, uint64(2), late)
-
-			// Block 61 is 42 below the top with no floor at or above it: not late, nothing counts.
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(61), holedRows(t, 7, 400)))
-			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
-
-			late, err = s.LaneLateRows(ctx)
-			require.NoError(t, err)
-			require.Equal(t, uint64(2), late)
-
-			// Block 70 is 33 below the top, but a floor is anchored on block 70 itself: its rows are late.
-			require.NoError(t, s.InsertLaneFloors(ctx, id(70), 2, []lane.Floor{{Lane: 7, Position: 700}}))
 			require.Equal(t, 2, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(70), holedRows(t, 7, 800)))
-			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
-			require.Equal(t, uint64(3), late)
+			require.Equal(t, uint64(1), late)
 
-			// At a lane depth of 50, block 62, 41 below the top, is not late either; block 53, exactly 50
-			// below, is, with no floor above it: a floor computed at that depth may have folded it.
-			s.laneDepth = 50
+			// At a late-row depth of 50, block 62, 41 below the top, is not late either; block 53, exactly
+			// 50 below, is, and the floor at 60 above it goes.
+			s.lateRowDepth = 50
 			require.NoError(t, s.InsertLaneMapRows(ctx, id(62), holedRows(t, 7, 500)))
 			require.NoError(t, s.InsertLaneMapRows(ctx, id(53), holedRows(t, 7, 600)))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
-			require.Equal(t, uint64(4), late)
+			require.Equal(t, uint64(2), late)
 		})
 	}
 }
@@ -1494,7 +1477,7 @@ func holdFloorLock(t *testing.T, s *SQL) func() {
 
 // A floor insert deletes its lanes' floors more than laneFloorKeep blocks below it and leaves other
 // lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is twice the lane
-// depth, and the store's late-row depth is the lane depth itself.
+// depth, and the store's late-row depth is settings.LaneLateRowDepth.
 func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
@@ -1506,7 +1489,7 @@ func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 
 		s, err := New(ulogger.TestLogger{}, storeURL, c.Apply(test.CreateBaseTestSettings(t)))
 		require.NoError(t, err, c.Name)
-		require.Equal(t, [2]uint32{c.Want, 2 * c.Want}, [2]uint32{s.laneDepth, s.laneFloorKeep}, c.Name)
+		require.Equal(t, [2]uint32{c.Late, 2 * c.Want}, [2]uint32{s.lateRowDepth, s.laneFloorKeep}, c.Name)
 		require.NoError(t, s.Close(t.Context()))
 	}
 

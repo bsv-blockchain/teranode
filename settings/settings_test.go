@@ -288,6 +288,8 @@ func TestCreatingTxSweepBlockedAgeBlocksIsRead(t *testing.T) {
 // alone with utxostore_allowRetentionBelowReorgDepth, and LaneDepthLowered names the lowering.
 func TestLaneDepth(t *testing.T) {
 	mainnet := chaincfg.MainNetParams
+	regtestMaturity1 := chaincfg.RegressionNetParams
+	regtestMaturity1.CoinbaseMaturity = 1
 
 	for _, tc := range []struct {
 		name       string
@@ -296,15 +298,18 @@ func TestLaneDepth(t *testing.T) {
 		adjustment int32
 		lowered    bool
 		want       uint32
+		wantLate   uint32 // LaneLateRowDepth
 		warning    string
 	}{
-		{name: "retention below maturity", params: &mainnet, retention: 8, want: 100},
-		{name: "retention above maturity", params: &mainnet, retention: 288, want: 288},
-		{name: "the adjustment counts", params: &mainnet, retention: 288, adjustment: -200, want: 100},
-		{name: "lowered", params: &mainnet, retention: 8, lowered: true, want: 8,
+		{name: "retention below maturity", params: &mainnet, retention: 8, want: 100, wantLate: 8},
+		{name: "retention above maturity", params: &mainnet, retention: 288, want: 288, wantLate: 100},
+		{name: "the adjustment counts", params: &mainnet, retention: 288, adjustment: -200, want: 100, wantLate: 88},
+		{name: "lowered", params: &mainnet, retention: 8, lowered: true, want: 8, wantLate: 8,
 			warning: "utxostore_allowRetentionBelowReorgDepth lowers the lane index depth to the UTXO store retention 8, below the coinbase maturity 100: the index folds, the floors anchor and the pruner's lane rule settles at 8 blocks, so a reorg deeper than 8 blocks fails"},
-		{name: "retention 0 is never lowered to", params: &mainnet, lowered: true, want: 100},
-		{name: "no chain parameters and no retention", want: 1},
+		{name: "retention 0 is never lowered to", params: &mainnet, lowered: true, want: 100, wantLate: 100},
+		{name: "no chain parameters and no retention", want: 1, wantLate: 1},
+		{name: "no chain parameters", retention: 288, want: 288, wantLate: 100},
+		{name: "a test chain's maturity of 1", params: &regtestMaturity1, retention: 10, want: 10, wantLate: 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Settings{ChainCfgParams: tc.params, GlobalBlockHeightRetention: tc.retention}
@@ -312,6 +317,8 @@ func TestLaneDepth(t *testing.T) {
 			s.UtxoStore.AllowRetentionBelowReorgDepth = tc.lowered
 
 			require.Equal(t, tc.want, s.LaneDepth())
+			require.Equal(t, tc.wantLate, s.LaneLateRowDepth())
+			require.LessOrEqual(t, s.LaneLateRowDepth(), s.LaneDepth(), "every floor writer anchors at least the late-row depth deep")
 			require.Equal(t, tc.warning, s.LaneDepthLowered())
 		})
 	}

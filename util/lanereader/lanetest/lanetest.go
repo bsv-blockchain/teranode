@@ -126,21 +126,22 @@ type DepthCase struct {
 	Retention  uint32 // global_blockHeightRetention
 	Adjustment int32  // utxostore_blockHeightRetentionAdjustment
 	Lowered    bool   // utxostore_allowRetentionBelowReorgDepth
-	// Want is the lane depth, and Warns whether a process starting a lane reader logs that the
-	// override lowered it.
+	// Want is the lane depth, Late the late-row depth (settings.LaneLateRowDepth), and Warns whether
+	// a process starting a lane reader logs that the override lowered the lane depth.
 	Want  uint32
+	Late  uint32
 	Warns bool
 }
 
 // DepthCases are the rows, all at a coinbase maturity of 100.
 var DepthCases = []DepthCase{
-	{Name: "retention 8 waits for the coinbase maturity", Retention: 8, Want: 100},
-	{Name: "retention 100", Retention: 100, Want: 100},
-	{Name: "retention 288", Retention: 288, Want: 288},
-	{Name: "the store's adjustment counts", Retention: 200, Adjustment: 88, Want: 288},
-	{Name: "retention 8 with the override", Retention: 8, Lowered: true, Want: 8, Warns: true},
-	{Name: "the override never raises the depth", Retention: 288, Lowered: true, Want: 288},
-	{Name: "retention 0 keeps everything, override or not", Lowered: true, Want: 100},
+	{Name: "retention 8 waits for the coinbase maturity", Retention: 8, Want: 100, Late: 8},
+	{Name: "retention 100", Retention: 100, Want: 100, Late: 100},
+	{Name: "retention 288", Retention: 288, Want: 288, Late: 100},
+	{Name: "the store's adjustment counts", Retention: 200, Adjustment: 88, Want: 288, Late: 100},
+	{Name: "retention 8 with the override", Retention: 8, Lowered: true, Want: 8, Late: 8, Warns: true},
+	{Name: "the override never raises the depth", Retention: 288, Lowered: true, Want: 288, Late: 100},
+	{Name: "retention 0 keeps everything, override or not", Lowered: true, Want: 100, Late: 100},
 }
 
 // Settings returns settings holding only the row's values, at a coinbase maturity of 100.
