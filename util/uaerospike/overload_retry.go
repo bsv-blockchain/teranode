@@ -358,6 +358,8 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 // from the first, because a failed batch keeps only the last error of all but one node, and an
 // attempt missing from the chain may have timed out after sending. Anything else, including a
 // timeout, a network error or an error that is not the client's, counts as may have applied.
+// One gap remains: when the client splits a batch retry onto a replica, it keeps only the top link
+// of the replica's error, so a MAX_RETRIES_EXCEEDED there can hide a timeout on the replica.
 func neverApplied(err error) bool {
 	if err == nil {
 		return false
