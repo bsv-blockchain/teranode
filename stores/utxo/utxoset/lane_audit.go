@@ -144,8 +144,7 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 		case "tx_ident":
 			// An identity row stays after its transaction is mined, and names no block itself:
 			// its blocks are those of its tx_mined rows.
-			rows, err = auditRecordTable(ctx, pool, tally, samples, number, table,
-				"(SELECT array_agg(m.block_id) FROM tx_mined m WHERE m.txid = r.txid)", progress)
+			rows, err = auditRecordTable(ctx, pool, tally, samples, number, table, "b.ids", progress)
 		case "utxo":
 			rows, err = auditCoinTable(ctx, pool, tally, number, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, progress)
 		default: // spend_journal
@@ -181,12 +180,16 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 	// its height, which places a seed's row at block ID 0.
 	identity := table == "tx_ident"
 
-	height := "r.mined_height"
+	height, from := "r.mined_height", table+" r"
 	if identity {
-		height = "0"
+		// Its blocks are its tx_mined rows', and a seeded one's height (block ID 0) is its row's,
+		// read in one probe of tx_mined per identity row.
+		height = "COALESCE(b.seeded, 0)"
+		from += ` LEFT JOIN LATERAL (SELECT array_agg(m.block_id) AS ids, max(m.mined_height) FILTER (WHERE m.block_id = 0) AS seeded
+    FROM tx_mined m WHERE m.txid = r.txid) b ON true`
 	}
 
-	rows, err := pool.Query(ctx, `SELECT `+blocks+`, `+height+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints FROM `+table+` r`)
+	rows, err := pool.Query(ctx, `SELECT `+blocks+`, `+height+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints FROM `+from)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
@@ -236,6 +239,7 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		}
 
 		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: copyCount}
+		record.Height = uint32(mined) //nolint:gosec // stored from uint32
 
 		if own != nil {
 			record.Own = lane.FromSigned(*own)
@@ -495,7 +499,7 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
 			}
 
-			tally.AddCoin(uint32(blockID), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+			tally.AddCoin(uint32(blockID), uint32(minedHeight), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs and heights are stored from uint32
 		}
 
 		n++

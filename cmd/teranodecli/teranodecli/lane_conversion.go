@@ -78,9 +78,10 @@ with the same --manifest:
      page. Before each partition it prints the free disk (the least across the data directory,
      pg_wal and the tablespaces, read on this host, so run it on the database's host) and stops if
      that is below 20 GiB. It lowers max_wal_size to 4GB for this step only, recording the server's
-     value first and putting it back when the step ends, or on the next run after a kill; that
-     needs a superuser, or a user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER
-     max_wal_size and EXECUTE ON FUNCTION pg_reload_conf(). Without them it stops first.
+     value first and putting it back when the step ends; after a kill, the next writing run puts it
+     back before any check that can stop it (a dry run leaves it). That needs a superuser, or a
+     user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON
+     FUNCTION pg_reload_conf(). Without them it stops first.
   7. Parent copies, from a record's inputs when each parent's rows hold one position, with lane
      255 position 1 for a parent with no rows, after writing the genesis row that lists it. A
      record written below the checkpoint stores no inputs and gets none.
@@ -859,6 +860,14 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 	tipID := chain.Blocks[len(chain.Blocks)-1].ID
 
+	// A coin step killed before its end leaves max_wal_size lowered server-wide. A writing run puts
+	// it back before anything that may stop it, as a moved best block does in planSegment.
+	if opts.writer != nil && !opts.dryRun && !opts.countOnly {
+		if err = opts.writer.RecoverCoinStep(ctx, out); err != nil {
+			return err
+		}
+	}
+
 	plan, err := planSegment(ctx, src, tipID, tip.Hash, opts.writes)
 	if err != nil {
 		return err
@@ -1037,8 +1046,9 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		}
 	}
 
-	if opts.dryRun && opts.writes && incomplete == 0 {
+	if opts.dryRun && opts.writes && !opts.countOnly && incomplete == 0 {
 		// The writing run's checks, with or without gaps, so a dry run never promises what it refuses.
+		// A count-only dry run checks what --count-only does, which writes no position.
 		if err = refuseUnwritable(ctx, src, chain, tally, out, left); err != nil {
 			return err
 		}

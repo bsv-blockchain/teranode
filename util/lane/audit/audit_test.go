@@ -44,6 +44,11 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"coinbase lane on a non-coinbase", Record{Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLaneNotCB, CoverNoOwn},
 		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
 		{"coinbase in another lane, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverQueued},
+		// A seeded row names block ID 0 and its height; the conversion numbers it in that height's block.
+		{"seeded coinbase in lane 254 at its height's block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 at its height's block, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLane, CoverQueued},
+		{"seeded in lane 255, checked where the conversion repairs rows", Record{Own: lane.Pack(lane.BackfillLane, 2), BlockIDs: []uint32{0}, Height: 101}, OwnConversionLane, CoverQueued},
+		{"seeded in lane 3, where the conversion repairs rows", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{0}, Height: 101}, OwnLane, CoverBlockZero},
 	}
 
 	for _, tc := range cases {
@@ -58,6 +63,10 @@ func TestTallyClassifiesARecord(t *testing.T) {
 			require.Equal(t, map[Count]int64{tc.own: 1, tc.cover: 1, ParentsPresent: 1}, tally.Counts)
 			require.Equal(t, map[string]int64{"test": 1}, tally.Kinds)
 			require.Equal(t, tc.cover == CoverQueued, len(tally.want) == 1)
+
+			if tc.cover == CoverQueued && tc.record.Height > 0 {
+				require.Contains(t, tally.want, uint32(11), "a seeded row is checked against its height's block")
+			}
 		})
 	}
 }
@@ -85,7 +94,7 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 			tally.Add(Record{Kind: "test", Own: inSegment, BlockIDs: []uint32{11}, Parents: ParentsPresent})
 			tally.Add(Record{Kind: "test", Own: outside, BlockIDs: []uint32{11}, Parents: ParentsPresent})
 			tally.Add(Record{Kind: "test", Coinbase: true, Own: lane.CoinbasePosition(10), BlockIDs: []uint32{10, 11}, Parents: ParentsNotApplicable})
-			tally.AddCoin(11, true, false, outside)
+			tally.AddCoin(11, 101, true, false, outside)
 
 			require.Equal(t, int64(1)+map[bool]int64{true: 0, false: 1}[on], tally.Counts[OwnConversionLane])
 			require.Equal(t, map[bool]int64{true: 1, false: 0}[on], tally.Counts[OwnConversionUnknown])
@@ -171,6 +180,11 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong, 0},
 		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB, 0},
 		{"coinbase naming a block below a cut walk", 12, true, true, lane.CoinbasePosition(5), 0, "", 101},
+		// A seeded coin names block ID 0 and height 101, block 11's.
+		{"seeded coinbase naming its height's block", 0, true, true, lane.CoinbasePosition(11), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded coinbase naming its height's block, where the conversion writes", 0, true, true, lane.CoinbasePosition(11), 11, "", 0},
+		{"seeded coinbase naming a later block, where the conversion writes", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded in lane 255, where the conversion writes", 0, true, false, lane.Pack(lane.BackfillLane, 2), 11, "", 0},
 	}
 
 	for _, tc := range cases {
@@ -182,7 +196,14 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			}
 
 			tally := NewTally(chain)
-			tally.AddCoin(tc.blockID, tc.mined, tc.coinbase, tc.own)
+			tally.ConversionWrites = strings.Contains(tc.name, "where the conversion writes")
+
+			height := uint32(0)
+			if tc.mined {
+				height = 101
+			}
+
+			tally.AddCoin(tc.blockID, height, tc.mined, tc.coinbase, tc.own)
 
 			if tc.skipped == "none" {
 				require.Empty(t, tally.Counts)
@@ -254,7 +275,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	tally.Scope = []string{"aerospike partitions 0-4095"}
 	tally.Add(Record{Kind: "master", Own: lane.Pack(3, 0), Parents: ParentsMalformed})
 	tally.Inc(SlotCheckpoint, 4)
-	tally.AddCoin(11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
+	tally.AddCoin(11, 101, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
 
 	// Two failed reads: the report counts both and names one, which a merge keeps.
 	failed := NewTally(testChain(0))

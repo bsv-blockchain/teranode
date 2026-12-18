@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -92,16 +93,20 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 
 	if len(rows.Rows) > 0 {
 		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows.Rows); err != nil {
-			if !u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows) {
+			switch {
+			case u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows):
+				// The block keeps its rows stored before coinbases took the coinbase lane, which are the
+				// built rows less the coinbase's, so the check compares those.
+				taken = maps.Clone(rows.Taken)
+				delete(taken, lane.CoinbaseLane)
+			case u.rowsExtendedByConversion(ctx, block, meta.ID, rows.Rows):
+				// The block keeps the stored rows, which list every built position, and the check
+				// compares the built ones.
+			default:
 				lane.CountRowInsertFailure(lane.BlockPeer)
 
 				return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
 			}
-
-			// The block keeps its rows stored before coinbases took the coinbase lane, which are the
-			// built rows less the coinbase's, so the check compares those.
-			taken = maps.Clone(rows.Taken)
-			delete(taken, lane.CoinbaseLane)
 		}
 	}
 
@@ -275,6 +280,50 @@ func (u *BlockValidation) rowsStoredBeforeCoinbaseLane(ctx context.Context, bloc
 	}
 
 	u.logger.Warnf("[setTxMined][%s] block %d keeps the lane map rows stored before coinbases took the coinbase lane, which do not list its coinbase", block.Hash().String(), blockID)
+
+	return true
+}
+
+// rowsExtendedByConversion reports whether block's stored rows list every position its built rows
+// list, lane by lane, on a store whose historical lane conversion is recorded complete. The
+// conversion adds positions to stored blocks' rows (lane 255 numbering, lane 254 coinbases, and
+// positions a block's records held that its rows missed) and leaves the lane bitmaps files as they
+// were, so a mined step run again on such a block builds fewer. Rows are insert-only, so the block
+// keeps the stored ones.
+func (u *BlockValidation) rowsExtendedByConversion(ctx context.Context, block *model.Block, blockID uint32, rows []lane.MapRow) bool {
+	finished, err := u.blockchainClient.LaneConversionFinished(ctx)
+	if err != nil || !finished {
+		return false
+	}
+
+	stored, err := u.blockchainClient.LaneMapRows(ctx, blockID)
+	if err != nil || len(stored) == 0 {
+		return false
+	}
+
+	held := map[uint8]*roaring64.Bitmap{}
+
+	for _, r := range stored {
+		taken, pErr := r.Positions()
+		if pErr != nil {
+			return false
+		}
+
+		if held[r.Lane] == nil {
+			held[r.Lane] = roaring64.New()
+		}
+
+		held[r.Lane].Or(taken)
+	}
+
+	for _, r := range rows {
+		taken, pErr := r.Positions()
+		if pErr != nil || held[r.Lane] == nil || held[r.Lane].AndCardinality(taken) != taken.GetCardinality() {
+			return false
+		}
+	}
+
+	u.logger.Warnf("[setTxMined][%s] block %d keeps the lane map rows the lane conversion added positions to, which list every position its mined step built", block.Hash().String(), blockID)
 
 	return true
 }

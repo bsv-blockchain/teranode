@@ -220,8 +220,8 @@ type ParentCopyFill struct {
 	Written          int64 // rows whose copy was written
 	Marked           int64 // transactions whose copy was written with lane 255 position 1 for a parent with no rows
 	ParentNoPosition int64 // a parent has rows but none holds a position, so no copy
-	ParentsDiffer    int64 // a parent's rows hold different positions, so no copy (the audit counts that as a fault)
-	InpointsFaulty   int64 // the inpoints do not decode, so no copy (the audit counts that as a fault)
+	ParentsDiffer    int64 // a parent's rows hold different positions, so no copy; the next audit counts the record as missing one
+	InpointsFaulty   int64 // the inpoints do not decode, so no copy; the next audit counts the record as missing one
 }
 
 // laneParentCopyRowsSQL reads, in txid order after $1 (NULL for the start), up to $2 distinct record
@@ -1034,7 +1034,11 @@ func RecoverLaneCoinStep(ctx context.Context, pool *pgxpool.Pool, out io.Writer)
 		return errors.NewStorageError("[utxoset] read the recorded max_wal_size", err)
 	}
 
-	return putBackWalSize(ctx, conn, setting, fromAlter, out)
+	if err = putBackWalSize(ctx, conn, setting, fromAlter, out); err != nil {
+		return errors.NewStorageError("[utxoset] an earlier coin step lowered max_wal_size and was stopped; the server's value before it was %s", setting, err)
+	}
+
+	return nil
 }
 
 // DatabaseFreeDisk returns the least free disk, and where, across the database's data directory, its

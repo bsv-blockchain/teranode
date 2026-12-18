@@ -866,6 +866,38 @@ func storeWithRows(t *testing.T, f quickLaneCommitFixture) {
 	require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), storeWithBitmaps(t, f)))
 }
 
+// addConversionPositions adds what a historical conversion adds to f's stored block, a lane 255
+// position and one more in a lane its rows hold, and clears the block's mined_set.
+func addConversionPositions(t *testing.T, f quickLaneCommitFixture) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	stored, err := f.client.LaneMapRows(ctx, meta.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, stored)
+
+	_, _, err = f.blockChainStore.AddLaneMapPositions(ctx, meta.ID, lane.BackfillLane, roaring64.BitmapOf(2))
+	require.NoError(t, err)
+	_, _, err = f.blockChainStore.AddLaneMapPositions(ctx, meta.ID, stored[0].Lane, roaring64.BitmapOf(stored[0].Last+1))
+	require.NoError(t, err)
+
+	require.NoError(t, f.client.ClearBlockMinedSet(ctx, f.block.Hash()))
+}
+
+// conversionFinishedChain answers whether a historical lane conversion is recorded complete.
+type conversionFinishedChain struct {
+	blockchain.ClientI
+	finished bool
+}
+
+func (c conversionFinishedChain) LaneConversionFinished(context.Context) (bool, error) {
+	return c.finished, nil
+}
+
 // storeWithBitmaps writes f's block's lane bitmaps files, unlocks its records, stores the block under
 // its reserved id and returns the rows its mined step would store.
 func storeWithBitmaps(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
@@ -1485,6 +1517,47 @@ func TestMinedStepRowsRule(t *testing.T) {
 			},
 			rows:     true,
 			failures: 1,
+		},
+		{
+			// The historical conversion added positions to the stored rows and not to the lane
+			// bitmaps files, so the run again builds fewer; the block keeps the stored rows.
+			name: "a block whose stored rows a completed conversion added to, its mined_set cleared once, keeps them",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				addConversionPositions(t, f)
+				f.bv.blockchainClient = conversionFinishedChain{ClientI: f.bv.blockchainClient, finished: true}
+			},
+			mined:   true,
+			rows:    true,
+			checked: true,
+			outcome: lane.MembershipMatch,
+		},
+		{
+			name: "a block stored with other rows than its lane bitmaps files hold, after a completed conversion, its mined_set cleared once",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				f.dropReservation(t)
+
+				full := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
+				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true)))
+				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), full.Hash(), rowsOf(t, []uint64{lane.Pack(9, 1)})))
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), full.Hash()))
+				f.bv.blockchainClient = conversionFinishedChain{ClientI: f.bv.blockchainClient, finished: true}
+			},
+			rows:     true,
+			failures: 1,
+		},
+		{
+			name: "a block whose stored rows were added to with no conversion recorded complete, its mined_set cleared once",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				addConversionPositions(t, f)
+				f.bv.blockchainClient = conversionFinishedChain{ClientI: f.bv.blockchainClient}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failures:       1,
 		},
 		{
 			// Quick validation's commit stored the rows and was cut before mined_set. Every mined

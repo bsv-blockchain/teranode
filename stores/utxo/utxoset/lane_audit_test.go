@@ -402,7 +402,7 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 	inBlock12 := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
 
 	first, second, unmined, pruned, seeded, forked := mkTx(t, 1, 5_000), mkTx(t, 3, 5_100), mkTx(t, 1, 5_200), mkTx(t, 2, 5_300), mkTx(t, 1, 5_400), mkTx(t, 1, 5_500)
-	positioned, unplaced, coinbase := mkTx(t, 1, 5_600), mkTx(t, 1, 5_700), mkCoinbase(t, 12_000)
+	positioned, unplaced, coinbase, seededCoinbase := mkTx(t, 1, 5_600), mkTx(t, 1, 5_700), mkCoinbase(t, 12_000), mkCoinbase(t, 12_100)
 
 	for _, c := range []struct {
 		tx   *bt.Tx
@@ -417,14 +417,20 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		{positioned, []utxo.CreateOption{inBlock11, utxo.WithLanePosition(lane.Pack(3, 5))}},
 		{unplaced, nil},
 		{coinbase, nil},
+		{seededCoinbase, nil},
 	} {
 		_, err := s.Create(ctx, c.tx, 100, c.opts...)
 		require.NoError(t, err)
 	}
 
 	// Seeded is mined after its identity row was written, so it keeps that row.
-	_, err := s.SetMinedMulti(ctx, hashes(seeded), utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
+	_, err := s.SetMinedMulti(ctx, append(hashes(seeded), hashes(seededCoinbase)...), utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
 	require.NoError(t, err)
+
+	for _, table := range []string{"tx_ident", "tx_mined", "utxo"} {
+		_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET flags = flags | $1 WHERE txid = $2`, FlagCoinbase, seededCoinbase.TxIDChainHash()[:])
+		require.NoError(t, err)
+	}
 
 	// The 2010 duplicate: one coinbase in blocks 11 and 12, which takes no backfill position.
 	_, err = s.SetMinedMulti(ctx, hashes(coinbase), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
@@ -444,7 +450,7 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		tx            *bt.Tx
 		blockID, high int
 		tables        []string
-	}{{pruned, 12, 101, []string{"tx_ident", "tx_mined"}}, {seeded, 0, 101, nil}, {unplaced, 0, 0, []string{"tx_ident", "tx_mined"}}} {
+	}{{pruned, 12, 101, []string{"tx_ident", "tx_mined"}}, {seeded, 0, 101, nil}, {seededCoinbase, 0, 101, nil}, {unplaced, 0, 0, []string{"tx_ident", "tx_mined"}}} {
 		for _, table := range gone.tables {
 			_, err = s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, gone.tx.TxIDChainHash()[:])
 			require.NoError(t, err)
@@ -479,7 +485,7 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 	for count, want := range map[audit.Count]int64{
 		audit.NumberInBlock:  4, // first, second, pruned and seeded
 		audit.NumberInSuffix: 2, // unmined, and forked, mined only off the main chain
-		audit.NumberCoinbase: 1,
+		audit.NumberCoinbase: 2, // the duplicate, and the seeded one
 		audit.NumberUnplaced: 1,
 	} {
 		require.Equal(t, want, tally.Counts[count], "%s; counts %v", count, tally.Counts)
@@ -513,6 +519,32 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 	suffix, _, err := m.SuffixTxIDs()
 	require.NoError(t, err)
 	require.Equal(t, byTxID(unmined, forked), suffix)
+
+	// As the writes leave them: seeded holds a lane 255 position of block 12, the block at its
+	// height, and the seeded coinbase that block's lane 254 position, on rows still naming block ID 0.
+	for tx, position := range map[*bt.Tx]uint64{seeded: lane.Pack(lane.BackfillLane, 9), seededCoinbase: lane.CoinbasePosition(12)} {
+		for _, table := range []string{"tx_ident", "tx_mined", "utxo"} {
+			_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(position), tx.TxIDChainHash()[:])
+			require.NoError(t, err)
+		}
+	}
+
+	again, err := backfill.OpenSourceIndex(filepath.Join(dir, "again"))
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, again.Close()) }()
+
+	written, err := AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, again, nil)
+	require.NoError(t, err)
+
+	_, err = audit.Compare(ctx, laneAuditRowStore(t, map[uint32]map[uint8][]uint64{11: {3: {5}}, 12: {lane.BackfillLane: {9}, lane.CoinbaseLane: {12}}}), written, 0)
+	require.NoError(t, err)
+
+	for _, count := range []audit.Count{audit.CoverBlockZero, audit.OwnCoinbaseLaneWrong, audit.CoverCoinCoinbaseWrong, audit.CoverMissed} {
+		require.Zero(t, written.Counts[count], "%s; counts %v", count, written.Counts)
+	}
+
+	require.Equal(t, int64(2), written.Counts[audit.OwnConversionLane], "seeded's identity and containment rows")
 }
 
 // laneAuditRowStore is a sqlitememory blockchain store whose map rows list, per block ID, the

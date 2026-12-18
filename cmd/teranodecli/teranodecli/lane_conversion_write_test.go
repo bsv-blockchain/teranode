@@ -329,6 +329,13 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 
 				store.failWrite, store.failFill, store.failCoins, store.failAfterCoins, store.writeCalls = 0, false, false, false, 0
 
+				// A writing run that stops early, here on a fault, still puts max_wal_size back first.
+				store.counts = map[audit.Count]int64{audit.CoverMissed: 1}
+				out, err = c.runWriting(c.chain, store, "m")
+				require.ErrorContains(t, err, "faults", out)
+				require.False(t, store.walLowered, "max_wal_size is put back before a run stops")
+				store.counts = nil
+
 				// A dry run names the recorded segment the next run finishes, never a fresh numbering.
 				out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
 				require.NoError(t, err, out)
@@ -443,6 +450,17 @@ func TestRunLaneConversionRefusesAGapNoWriteCloses(t *testing.T) {
 		require.Zero(t, store.writeCalls, "dry run %v", dryRun)
 		require.False(t, lane.Valid(store.txs[txid].pos))
 	}
+
+	// --count-only writes no position, so a count-only dry run checks what --count-only does.
+	c := newLaneConversionHarness(t)
+	store := newFakeConversionStore(c)
+	store.add("a", c.first, false)
+	store.counts = map[audit.Count]int64{audit.CoverNoRows: 1}
+
+	out, err := c.runWith(c.chain, store.scan(), laneConversionOptions{manifest: c.dir + "/m", writes: true, dryRun: true, countOnly: true})
+	require.NoError(t, err, out)
+	require.Contains(t, out, "no manifest written, no segment recorded")
+	require.NotContains(t, out, "gap no write closes")
 }
 
 // A genesis block holding rows other than the lane 255 position 1 row is refused before anything is

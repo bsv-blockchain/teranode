@@ -328,6 +328,7 @@ type Record struct {
 	Own      uint64   // lane.None when the record holds no own position
 	BlockIDs []uint32 // the blocks it is mined in; none for an unmined record
 	Parents  Count    // one of the parent copy counts
+	Height   uint32   // the height a seeded row (block ID 0) is mined at; 0 when unknown
 }
 
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
@@ -395,7 +396,7 @@ func (t *Tally) own(r Record) Count {
 		return OwnCoinbaseLaneNotCB
 	case l == lane.CoinbaseLane:
 		for _, id := range r.BlockIDs {
-			if lane.CoinbasePosition(id) == r.Own {
+			if lane.CoinbasePosition(t.seededBlock(id, r.Height, r.Own)) == r.Own {
 				return OwnCoinbaseLane
 			}
 		}
@@ -421,6 +422,8 @@ func (t *Tally) queue(r Record, own Count) {
 	seenZero, seenBelow := false, false
 
 	for _, id := range r.BlockIDs {
+		id = t.seededBlock(id, r.Height, r.Own)
+
 		switch {
 		case id == 0:
 			// Seeded. Genesis also has ID 0, and its coinbase cannot be spent, so 0 is never checked.
@@ -469,10 +472,15 @@ func (t *Tally) queue(r Record, own Count) {
 // two blocks, so a named block below the coin's own is not a fault. AddCoin has no txid, so this
 // holds for every coinbase coin, not only mainnet's two duplicates (heights 91,842 and 91,880): a
 // wrong position that names an earlier main-chain block is not caught. A value that is not a valid position is neither counted nor queued: the caller counts the
-// value itself. mined is false for a coin that names no block yet.
-func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
+// value itself. mined is false for a coin that names no block yet; height is the height it names,
+// which judges a seeded coin (seededBlock).
+func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
 		return
+	}
+
+	if mined {
+		blockID = t.seededBlock(blockID, height, own)
 	}
 
 	if ns := t.namespace(); ns != nil && lane.Lane(own) == lane.BackfillLane && !ns.holds(own) {
@@ -532,6 +540,27 @@ func (t *Tally) coinbaseBlock(blockID uint32, mined bool, position uint64) (uint
 	default:
 		return named, t.chain.FromHeight > 0
 	}
+}
+
+// seededBlock is the block a seeded row (block ID 0, which genesis has too) is judged against on a
+// store whose conversion writes positions: the walked main-chain block at the row's height. The
+// conversion numbers such a row in that block and adds the position to its rows. Only lane 254 and
+// 255 positions, the lanes the conversion writes, are judged this way; any other id or position,
+// or a height the walk does not hold, returns id as it is.
+func (t *Tally) seededBlock(id, height uint32, own uint64) uint32 {
+	if id != 0 || height == 0 || !t.ConversionWrites || !lane.Valid(own) {
+		return id
+	}
+
+	if l := lane.Lane(own); l != lane.BackfillLane && l != lane.CoinbaseLane {
+		return id
+	}
+
+	if main, _, ok := t.chain.MainBlock(height); ok {
+		return main
+	}
+
+	return id
 }
 
 // wantPosition adds a position to those the rows of block id must list.
