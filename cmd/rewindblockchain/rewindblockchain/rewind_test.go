@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	gosubtree "github.com/bsv-blockchain/go-subtree"
@@ -33,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -2194,4 +2196,162 @@ func TestDeleteTxWithParents_RefusesATransactionWithoutRecordedInputs(t *testing
 
 	_, err = utxoStore.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err, "the record must not be deleted")
+}
+
+// Deleting a transaction must free every parent output it spent, even when one parent is already gone,
+// and must clear its parents' conflicting-children entries before the record goes, so a stop between
+// the two leaves no parent naming a deleted child.
+func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		conflicting   bool
+		parentTwoGone bool
+		removeFails   bool
+		hashMismatch  bool
+	}{
+		{name: "one parent already gone", parentTwoGone: true},
+		{name: "conflicting, collector never flushed", conflicting: true},
+		{name: "conflicting, the removal fails", conflicting: true, removeFails: true},
+		{name: "a parent's UTXO hash does not match", hashMismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, utxoStore, _, tSettings := newTestStores(t, ctx)
+
+			parents := []*bt.Tx{makeRegularTx(t, 0x41), makeRegularTx(t, 0x42)}
+			for _, p := range parents {
+				_, _, err := utxoStore.SpendAndCreate(ctx, p, 1, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 1}))
+				require.NoError(t, err)
+			}
+
+			child := bt.NewTx()
+			for _, p := range parents {
+				require.NoError(t, child.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
+			}
+
+			for _, in := range child.Inputs {
+				in.UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+			}
+
+			child.AddOutput(&bt.Output{Satoshis: 1000, LockingScript: parents[0].Outputs[0].LockingScript})
+
+			_, _, err := utxoStore.SpendAndCreate(ctx, child, 2, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}), utxo.WithConflicting(tc.conflicting))
+			require.NoError(t, err)
+
+			if tc.parentTwoGone {
+				require.NoError(t, utxoStore.Delete(ctx, parents[1].TxIDChainHash()))
+			}
+
+			if tc.conflicting {
+				data, getErr := utxoStore.Get(ctx, parents[0].TxIDChainHash(), utxofields.ConflictingChildren)
+				require.NoError(t, getErr)
+				require.Contains(t, data.ConflictingChildren, *child.TxIDChainHash(), "setup: the parent names the conflicting child")
+			}
+
+			recorder := &callOrder{Store: utxoStore}
+			if tc.removeFails {
+				recorder.removeErr = errors.NewStorageError("removal refused")
+			}
+
+			if tc.hashMismatch {
+				recorder.unspendErr = errors.NewUtxoHashMismatchError("parent record damaged")
+			}
+
+			if tc.conflicting {
+				// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
+				recorder.beforeDelete = func() {
+					for _, p := range parents {
+						data, getErr := utxoStore.Get(ctx, p.TxIDChainHash(), utxofields.ConflictingChildren)
+						require.NoError(t, getErr)
+						require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash(), "a parent still names the child when it is deleted")
+					}
+				}
+			}
+			e := &env{logger: logger(), settings: tSettings, utxoStore: recorder, stats: &Stats{}}
+			pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
+
+			acted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector())
+
+			if tc.hashMismatch {
+				require.ErrorIs(t, err, errors.ErrUtxoHashMismatch)
+				require.Empty(t, recorder.calls, "a hash mismatch must stop the delete")
+
+				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+				require.NoError(t, err, "the child stays for an operator to look at")
+
+				return
+			}
+
+			if tc.removeFails {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.Equal(t, []string{"RemoveFromConflictingChildren"}, recorder.calls, "a failed removal must stop the delete")
+
+				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+				require.NoError(t, err, "the child stays for a re-run")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, acted)
+
+			_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must be deleted")
+
+			if tc.parentTwoGone {
+				utxoHash, hashErr := util.UTXOHashFromInput(child.Inputs[0])
+				require.NoError(t, hashErr)
+
+				res, spendErr := utxoStore.GetSpend(ctx, &utxo.Spend{TxID: parents[0].TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+				require.NoError(t, spendErr)
+				require.Equal(t, int(utxo.Status_OK), res.Status, "the surviving parent's output must be free")
+			}
+
+			if tc.conflicting {
+				require.Equal(t, []string{"RemoveFromConflictingChildren", "Delete"}, recorder.calls, "the parents' entries must go before the record, with no flush")
+				require.Equal(t, 2, e.stats.ParentConflictsCleaned)
+			} else {
+				require.Equal(t, []string{"Delete"}, recorder.calls)
+			}
+		})
+	}
+}
+
+// callOrder records the order of the deleting calls made through it, runs beforeDelete, when set,
+// just before a delete, and fails each removal with removeErr and each unspend with unspendErr
+// when they are set.
+type callOrder struct {
+	utxo.Store
+	calls        []string
+	beforeDelete func()
+	removeErr    error
+	unspendErr   error
+}
+
+func (c *callOrder) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
+	if c.unspendErr != nil {
+		return c.unspendErr
+	}
+
+	return c.Store.Unspend(ctx, spends, flagAsLocked...)
+}
+
+func (c *callOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
+	c.calls = append(c.calls, "Delete")
+
+	if c.beforeDelete != nil {
+		c.beforeDelete()
+	}
+
+	return c.Store.Delete(ctx, hash)
+}
+
+func (c *callOrder) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
+	c.calls = append(c.calls, "RemoveFromConflictingChildren")
+
+	if c.removeErr != nil {
+		return c.removeErr
+	}
+
+	return c.Store.RemoveFromConflictingChildren(ctx, removals)
 }
