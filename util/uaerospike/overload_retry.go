@@ -339,7 +339,10 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 				br.Err = &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE, InDoubt: true}
 			}
 		default:
-			if br.Err != nil && isOverloadError(br.Err) && !mayHaveApplied(br, callErr) {
+			// Only a client code (negative, such as MAX_RETRIES_EXCEEDED) can wrap an overload. A
+			// server code (FILTERED_OUT, KEY_NOT_FOUND_ERROR) is common on the hot paths and is
+			// skipped before Matches, which allocates when the code is not in its list.
+			if br.ResultCode < 0 && br.Err != nil && isOverloadError(br.Err) && !mayHaveApplied(br, callErr) {
 				failed = append(failed, rec)
 			}
 		}

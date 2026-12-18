@@ -482,10 +482,13 @@ func TestRetryBatchOnOverload(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		callErr   aerospike.Error
+		recordErr aerospike.Error // the unfinished record's own error, which decides over the call's
 		wantSizes []int
+		wantCode  types.ResultCode
 	}{
-		{"an unfinished in-doubt record is not resubmitted and keeps an error", timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_ERROR_RATE)}}, []int{3, 1}},
-		{"an unfinished record of a breaker-refused call is resubmitted", &aerospike.AerospikeError{ResultCode: types.MAX_ERROR_RATE, InDoubt: true}, []int{3, 2}},
+		{"an unfinished in-doubt record is not resubmitted and keeps an error", timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_ERROR_RATE)}}, nil, []int{3, 1}, types.NO_RESPONSE},
+		{"an unfinished record of a breaker-refused call is resubmitted", &aerospike.AerospikeError{ResultCode: types.MAX_ERROR_RATE, InDoubt: true}, nil, []int{3, 2}, types.NO_RESPONSE},
+		{"an unfinished record that timed out is held back with its own error", &aerospike.AerospikeError{ResultCode: types.MAX_ERROR_RATE, InDoubt: true}, &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}, []int{3, 1}, types.TIMEOUT},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
@@ -505,6 +508,7 @@ func TestRetryBatchOnOverload(t *testing.T) {
 
 				records[0].BatchRec().ResultCode = types.NO_RESPONSE
 				records[0].BatchRec().InDoubt = true
+				records[0].BatchRec().Err = tc.recordErr
 				setResult(records[1], types.MAX_ERROR_RATE)
 				setResult(records[2], types.OK)
 
@@ -521,8 +525,8 @@ func TestRetryBatchOnOverload(t *testing.T) {
 			}
 
 			require.NotNil(t, undecided.Err, "the in-doubt record must not read as written")
-			require.True(t, undecided.Err.Matches(types.NO_RESPONSE))
-			require.True(t, undecided.Err.IsInDoubt(), "the stamped error says the write may have been applied")
+			require.True(t, undecided.Err.Matches(tc.wantCode))
+			require.True(t, undecided.Err.IsInDoubt(), "the error says the write may have been applied")
 			require.True(t, undecided.InDoubt)
 		})
 	}
