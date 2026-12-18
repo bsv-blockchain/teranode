@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -753,9 +755,9 @@ func TestJournalDropReadsNothingBeforeTheIndexIsReady(t *testing.T) {
 }
 
 // retirePositions are the own positions of the identity-retirement tests, in lane 7: block 150 takes
-// the parent's and the settled child's, below the floor of an index whose tip is 300; block 250, 50
-// deep, takes the shallow child's; only fork block 5000 takes the fork child's; no block takes the
-// unmined child's.
+// the parent's and the settled child's, below the floor of an index whose tip is 450; block 300, 150
+// deep (past the coinbase maturity, short of the 288 retention), takes the shallow child's; only fork
+// block 5000 takes the fork child's; no block takes the unmined child's.
 var (
 	retireParentPos  = lane.Pack(7, 400)
 	retireSettledPos = lane.Pack(7, 401)
@@ -764,10 +766,14 @@ var (
 	retireUnminedPos = lane.Pack(7, 404)
 	// retireCoinbasePos is a coinbase's position outside the coinbase lane that no block takes.
 	retireCoinbasePos = lane.Pack(7, 405)
+	// retireLatePos and retireEdgePos are block 150's positions for transactions the store creates
+	// inside the retention and exactly one retention below the pruner's height.
+	retireLatePos = lane.Pack(7, 407)
+	retireEdgePos = lane.Pack(7, 408)
 )
 
-// installRetireLaneIndex installs a lane index of a main chain of heights 1 to 300, block ID = height,
-// settle depth 100, holding retirePositions, with fork block 5000 at height 260 off block 259.
+// installRetireLaneIndex installs a lane index of a main chain of heights 1 to 450, block ID = height,
+// folding at the 288 retention, holding retirePositions, with fork block 5000 at height 410 off 409.
 func installRetireLaneIndex(t *testing.T) {
 	t.Helper()
 
@@ -803,18 +809,18 @@ func installRetireLaneIndex(t *testing.T) {
 		return rows
 	}
 
-	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos}, 250: {retireShallowPos}}
+	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos, retireLatePos, retireEdgePos}, 300: {retireShallowPos}}
 
-	idx := lane.NewIndex(100)
+	idx := lane.NewIndex(288)
 
-	for h := uint32(1); h <= 300; h++ {
+	for h := uint32(1); h <= 450; h++ {
 		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: hash(h), Parent: hash(h - 1)},
 			rowsOf(append([]uint64{lane.Pack(250, uint64(h))}, took[h]...)...)))
 	}
 
-	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 5_000, Height: 260, Hash: hash(5_000), Parent: hash(259)},
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 5_000, Height: 410, Hash: hash(5_000), Parent: hash(409)},
 		rowsOf(lane.Pack(250, 5_000), retireForkPos)))
-	require.NoError(t, idx.SetTip(hash(300)))
+	require.NoError(t, idx.SetTip(hash(450)))
 
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
@@ -870,7 +876,7 @@ func newLanesRetireStore(t *testing.T) (*Store, context.Context, retireFixture) 
 	return s, ctx, f
 }
 
-// moveToLanes moves an open store to utxostore_laneMigration lanes, which New still refuses.
+// moveToLanes moves an open store to utxostore_laneMigration lanes without opening it again.
 func moveToLanes(s *Store) {
 	ts := *s.settings
 	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
@@ -1208,7 +1214,7 @@ func retirementWaitsForCarriedSpendsToAge(t *testing.T, journal uint32, copyKept
 	if kept != nil {
 		require.EqualValues(t, 1_700, *kept, "never restamped past the height it was carried to")
 	}
-	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "51 blocks deep is shallow: at lanes the depth is the settle depth")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "150 blocks deep is shallow: at lanes the depth is the retention")
 
 	for _, h := range []uint32{retiredAt - (age - 1), retiredAt - 1, retiredAt} {
 		_, _, err = s.SpendAndCreate(ctx, f.settled, h, utxo.WithLanePosition(retireSettledPos))
@@ -1247,6 +1253,94 @@ func TestLanesUnspendAfterARetirement(t *testing.T) {
 	spends, err = spendOnly(ctx, s, other, 1_729)
 	require.NoError(t, err, "the restored output is spendable")
 	require.NoError(t, spends[0].Err)
+}
+
+// A coinbase has no spends to replay, so at lanes a retired coinbase whose outputs are all spent is
+// created again; the PR states this as a limit. This pins that behaviour, so a change to it is a
+// deliberate one.
+func TestLanesRetiredFullySpentCoinbaseIsCreatedAgain(t *testing.T) {
+	s, ctx, _ := newLanesRetireStore(t)
+
+	cbPos := lane.Pack(250, 100)
+	cb := mkTx(t, 1, 7_000)
+	_, err := s.Create(ctx, cb, 1_000, utxo.WithSetCoinbase(true), utxo.WithLanePosition(cbPos))
+	require.NoError(t, err)
+
+	spendWith(t, s, ctx, cb, 0, 1_200, utxo.WithLanePosition(lane.Pack(7, 407)))
+	require.Zero(t, rowCount(t, s, ctx, "utxo", cb), "the coinbase's output is spent")
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", cb), "the coinbase is retired")
+
+	_, err = s.Create(ctx, cb, 1_728, utxo.WithSetCoinbase(true), utxo.WithLanePosition(cbPos))
+	require.NoError(t, err, "nothing refuses the re-offer")
+	require.Equal(t, 1, rowCount(t, s, ctx, "utxo", cb), "its spent output is back")
+
+	other := childOf(t, cb, 0)
+	other.Outputs[0].Satoshis-- // not the retired spender: a transaction the store never saw
+	_, _, err = s.SpendAndCreate(ctx, other, 1_827, utxo.WithLanePosition(lane.Pack(7, 409)))
+	require.ErrorIs(t, err, errors.ErrTxCoinbaseImmature, "the re-created output matures 100 blocks after the re-create")
+	_, _, err = s.SpendAndCreate(ctx, other, 1_828, utxo.WithLanePosition(lane.Pack(7, 409)))
+	require.NoError(t, err, "then a new transaction spends it")
+	require.Zero(t, rowCount(t, s, ctx, "utxo", cb))
+}
+
+// At lanes a spend-only replay of a retired transaction passes, so the unwind after a shed finds nothing
+// of it held; the coins it spent belong to its settled copy, so the unwind must leave them spent.
+func TestLanesSpendOnlyUnwindOfARetiredTransactionKeepsItsInputsSpent(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	spendWith(t, s, ctx, f.settled, 0, 1_010, utxo.WithLanePosition(lane.Pack(7, 406)))
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction is retired")
+
+	spends, err := spendOnly(ctx, s, f.settled, 1_728)
+	require.NoError(t, err, "a spend-only replay passes")
+	require.NoError(t, spends[0].Err)
+
+	err = s.DeleteCompleteAndUnspend(ctx, f.settled.TxIDChainHash(), spends, false)
+	unwindErr, ok := utxo.AsUnwindError(err)
+	require.True(t, ok, "the unwind is refused, got %v", err)
+	require.Equal(t, utxo.UnwindUnownedRecord, unwindErr.Outcome)
+	require.Zero(t, rowCount(t, s, ctx, "utxo", f.parent), "the output the settled transaction spent stays spent")
+}
+
+// A transaction whose block is 101 to 287 blocks deep keeps its identity row, so a reorg that deep
+// replays it cleanly instead of refusing it with error 78 (ErrUtxoSpendingTxPruned) and the block.
+func TestLanesReorgPastTheSettleDepthReplaysAKeptTransaction(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "300 blocks deep, past the retention, is retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "150 blocks deep, past the settle depth but short of the retention, stays")
+
+	_, _, err = s.SpendAndCreate(ctx, f.shallow, 1_728, utxo.WithLanePosition(retireShallowPos))
+	require.ErrorIs(t, err, errors.ErrTxExists, "the replay after a 150-block reorg finds the transaction still there, not a pruned spend (78)")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
+}
+
+// A settled transaction created fewer than the retention blocks below the pruner's height stays; one
+// created exactly the retention below it is retired.
+func TestLanesRetirementKeepsARecentlyCreatedSettledTransaction(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	late := mkTx(t, 1, 7_500)
+	_, err := s.Create(ctx, late, 1_460, utxo.WithLanePosition(retireLatePos))
+	require.NoError(t, err)
+
+	edge := mkTx(t, 1, 7_600)
+	_, err = s.Create(ctx, edge, 1_440, utxo.WithLanePosition(retireEdgePos))
+	require.NoError(t, err)
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled transaction created at 1,000 is retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", late), "created 268 blocks below 1,728, inside the 288 retention, it stays")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", edge), "created exactly 288 blocks below 1,728, it is retired")
 }
 
 // A retired transaction whose parent keeps live outputs, replayed once its undo copy is gone, finds its
@@ -1606,6 +1700,90 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled))
 }
 
+// TestUtxosetRunsAtLanes: New opens the store at lanes, and a settled parent and spender, mined only
+// by the lane rows, retire in the body carry, still answer with no block, restore a coin at (0,0)
+// on unspend, and leave the journal carrying only the surviving spender's spend.
+func TestUtxosetRunsAtLanes(t *testing.T) {
+	shadow, ctx := newUncheckpointedLaneStore(t)
+	require.NoError(t, shadow.PrepareLaneSchema(ctx))
+
+	ts := *shadow.settings
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	dsn := storeDSN(t, shadow)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	s, err := New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.NoError(t, err, "New opens utxoset at lanes")
+	closeOnCleanup(t, s)
+	rememberDSN(t, s, dsn)
+	require.True(t, s.stopsMinedWrites())
+	require.True(t, s.laneCoinColumn)
+
+	installRetireLaneIndex(t)
+
+	// Block 150 takes the parent's and the settled spender's positions, block 300 (150 deep at tip
+	// 450) the waiting spender's, and no block the unmined one's.
+	parent := mkTx(t, 3, 5_000)
+	_, err = s.Create(ctx, parent, 1_000, utxo.WithLanePosition(retireParentPos))
+	require.NoError(t, err)
+
+	settled := spendWith(t, s, ctx, parent, 0, 1_010, utxo.WithLanePosition(retireSettledPos))
+	unmined := spendWith(t, s, ctx, parent, 1, 1_010, utxo.WithLanePosition(retireUnminedPos))
+	shallow := spendWith(t, s, ctx, parent, 2, 1_010, utxo.WithLanePosition(retireShallowPos))
+
+	_, err = s.SetMinedMulti(ctx, hashes(settled), utxo.MinedBlockInfo{BlockID: 150, BlockHeight: 150, OnLongestChain: true})
+	require.Error(t, err, "lanes stops the mined write")
+	require.Zero(t, rowCount(t, s, ctx, "tx_mined", settled))
+
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	dropped, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Positive(t, dropped)
+
+	for _, tx := range []*bt.Tx{parent, settled} {
+		require.Zero(t, rowCount(t, s, ctx, "tx_ident", tx), "settled: retired")
+	}
+
+	for _, tx := range []*bt.Tx{unmined, shallow} {
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", tx), "not settled: kept")
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx), "not settled: body carried")
+	}
+
+	for _, tx := range []*bt.Tx{parent, settled} {
+		got, err := s.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.LanePosition)
+		require.NoError(t, err, "a retired transaction answers")
+		require.Empty(t, got.BlockIDs)
+	}
+
+	// Unspending the unmined spender restores the retired parent's coin at (0,0).
+	spends, err := utxo.GetSpends(unmined)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, spends))
+
+	require.Equal(t, 1, utxoCount(t, s, ctx, parent))
+	height, block := utxoFacts(t, s, ctx, parent)
+	require.Zero(t, height)
+	require.Zero(t, block)
+
+	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.BlockIDs, fields.LanePosition)
+	require.NoError(t, err)
+	require.Empty(t, got.BlockIDs)
+	require.Equal(t, retireParentPos, got.LanePosition)
+
+	// The journal drop carries the waiting spender's spend and drops the retired one's.
+	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+	require.NoError(t, err)
+
+	_, carried := journalLane(t, s, ctx, parent, 0)
+	require.False(t, carried, "a retired spender's spend drops with its partition")
+
+	_, carried = journalLane(t, s, ctx, parent, 2)
+	require.True(t, carried, "a waiting spender's spend is carried")
+}
+
 // warnRecorder keeps the warnings a store logs.
 type warnRecorder struct {
 	ulogger.TestLogger
@@ -1619,4 +1797,17 @@ func (w *warnRecorder) Warnf(format string, args ...interface{}) {
 	defer w.mu.Unlock()
 
 	w.warns = append(w.warns, fmt.Sprintf(format, args...))
+}
+
+func (w *warnRecorder) has(s string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for _, m := range w.warns {
+		if strings.Contains(m, s) {
+			return true
+		}
+	}
+
+	return false
 }

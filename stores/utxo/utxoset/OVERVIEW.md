@@ -250,6 +250,14 @@ The store refuses to start with `pruner_skipDuringCatchup=true`. On this store t
 
 The store needs a **new database**. A schema check at startup refuses a database from an earlier layout, and there is no migration. Every connection uses `plan_cache_mode = force_custom_plan`, so PostgreSQL plans each statement with its real parameters; several statements depend on that to skip partitions.
 
+**At `utxostore_laneMigration=lanes`.** Each new transaction carries a lane position, the 8-byte place it took in one of the node's lanes, and at `lanes` block validation records a block's transactions as lane rows in the blockchain store instead of writing the block onto each record. utxoset runs there, with three changes:
+
+- **No new containment above the checkpoint.** `SetMinedMulti` refuses, so mining at `lanes` writes no `tx_mined` row. `MarkTransactionsOnLongestChain` leaves the unmined marker as it is.
+- **Identity rows leave through the pruner.** Before a `tx_body` partition drops, the carry's read judges each waiting identity row created below the drop bound by its own lane position. It deletes the row when the lane index judges that position settled at the pruner height, for example when a main-chain block at or below the pruner height took it at least the UTXO store retention (288 blocks by default) below the index's tip. The lane index folds a block's rows into its floors at that depth (`lane.FoldDepth`), so a floor answer proves it too. A locked row stays. Every other row stays and its body is carried, and the journal's copy-forward carries the spends of the rows that stay. With no ready lane index the pruner keeps every row and logs a warning.
+- **A retired transaction answers with no block while a UTXO or an undo copy of it remains.** `Get` answers it from those, and `Unspend` restores its coin at "no block yet". Once its last UTXO is spent and the undo copies of those spends have dropped, the store no longer holds it.
+
+Only the Aerospike and utxoset stores run at `lanes`, and neither runs it with `utxostore_useCreateFirstOrder` on.
+
 ## 14. Known limits
 
 - **An old transaction with unspent outputs has no body here.** The aerospike and sql stores keep a transaction's body while any of its outputs is unspent. utxoset drops it 288 blocks after the pruner height, whatever the state of the outputs. For such a transaction, `GET /tx/:hash` must find it in the transaction blob store, or it gives an error. For a fully spent old transaction the three stores are the same: each deletes it after the retention.
@@ -275,6 +283,7 @@ The store needs a **new database**. A schema check at startup refuses a database
 | Containment, mark on longest chain | `set_mined.go`, `tx_mined.go`, `mark_on_longest_chain.go` |
 | The stamp and its fence | `stamp.go`, `fence.go`, `services/pruner/stamp_worker.go` |
 | The pruner, the copy-forward, the carry | `pruner.go`, `spend_journal.go`, `tx_body.go` |
+| The lane rule: identity rows retired at `lanes`, the journal judged at `shadow` | `lane_prune.go` |
 | Unspend | `unspend.go` |
 | Conflicts | `conflicting.go`, `conflicting_reads.go`, `conflict_wal.go`, `spends_made_by.go` |
 | Freeze and reassign | `freeze.go`, `reassign.go` |

@@ -1514,16 +1514,19 @@ func holdFloorLock(t *testing.T, s *SQL) func() {
 }
 
 // A floor insert deletes its lanes' floors more than laneFloorKeep blocks below it and leaves other
-// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is twice the settle
-// depth (200), or the retention height where that is longer.
+// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is the fold depth,
+// the UTXO store retention or the settle depth where that is longer, plus the settle depth.
 func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
 	retention := test.CreateBaseTestSettings(t)
+	retention.UtxoStore.BlockHeightRetentionAdjustment = 0
 	retention.GlobalBlockHeightRetention = 10
 	require.Equal(t, uint32(200), laneFloorKeepBlocks(retention), "a short retention still keeps 200 blocks")
 	retention.GlobalBlockHeightRetention = 288
-	require.Equal(t, uint32(288), laneFloorKeepBlocks(retention))
+	require.Equal(t, uint32(388), laneFloorKeepBlocks(retention))
+	retention.GlobalBlockHeightRetention, retention.UtxoStore.BlockHeightRetentionAdjustment = 200, 88
+	require.Equal(t, uint32(388), laneFloorKeepBlocks(retention), "the retention includes utxostore_blockHeightRetentionAdjustment")
 
 	runLaneHandoutTests(t, "old floors", func(t *testing.T, s *SQL) {
 		ctx := t.Context()

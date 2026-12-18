@@ -588,10 +588,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // (carryUnminedBodySQL). At lanes that read is laneIdentsSQL: it walks each leaf's primary key in
 // txid order, with the marker and the height as filters, takes each row's lane position, and the
 // lane index judges it (lanereader.PruneJudge.Retire). Take transaction T created at height
-// 1,000 at lane 7 position 500, with the pruner at 1,400 and the index tip at 1,420. If block 1,300
-// took position 500, it is 120 deep and at or below the pruner's height, so T's identity row is
-// deleted. Had block 1,350 taken it, T would be 70 deep and its row would stay, its body carried as
-// today. A row only a fork block took, no block took, the index cannot judge, or with no position
+// 1,000 at lane 7 position 500, with the pruner at 1,400, the index tip at 1,420 and the retention
+// 288. If block 1,100 took position 500, it is 320 deep and at or below the pruner's height, so T's
+// identity row is deleted. Had block 1,300 taken it, T would be 120 deep, short of the retention,
+// and its row would stay, its body carried as today. A row only a fork block took, no block took, the index cannot judge, or with no position
 // stays too.
 //
 // The rest follows without a rule of its own. The copy-forward carries the spends of every
@@ -640,11 +640,11 @@ func laneIdentsCall(leaf int16, after []byte, bound uint32) (string, []any) {
 
 // laneRetireSQL deletes the identity rows of leaf $1 that the lane rule retired, each restated as it
 // was judged: the txid ($2) at the position ($3), still waiting, and not locked ($4 is FlagLocked).
-// A row that changed since the read is not deleted and is carried as a survivor. A locked row stays
-// because only its identity row lets the later release find and unlock its outputs; the outer
-// conditions are the ones PostgreSQL checks again on a row whose lock the delete waited for. Each
-// key is a fenced probe of the identity primary key, the shape every by-txid read here has, and the
-// delete names the rows found by key.
+// A row whose position, waiting marker or lock no longer matches is not deleted and is carried as a
+// survivor. A locked row stays because only its identity row lets the later release find and unlock
+// its outputs; the outer conditions are the ones PostgreSQL checks again on a row whose lock the
+// delete waited for. Each key is a fenced probe of the identity primary key, the shape every by-txid
+// read here has, and the delete names the rows found by key.
 const laneRetireSQL = `
 DELETE FROM tx_ident i
  WHERE i.leaf = $1::smallint
@@ -732,10 +732,10 @@ type laneRetirement struct {
 // the rest. ok is false when the lane rule cannot run here (no lane_position on tx_ident, no
 // Reader, or an index not ready), and then it has read nothing and the caller carries as today.
 //
-// The judge's depth is min(settle depth, journalKeep). The settle depth is the network's coinbase
-// maturity. At lanes journalKeep is at least the retention, so the depth is below the settle depth
-// only when the UTXO store retention is below it. Retiring a spender ends the carry of its undo
-// copies, which live journalKeep, so the depth is never longer than that.
+// The judge's depth is the retention (RetireJudge), as the stamp at off waits about a retention
+// before it deletes an identity row: a row is retired only once its block is that deep, so a reorg or
+// an operator's invalidateblock the store undoes still finds it. The lane index folds at least that
+// deep (lane.FoldDepth), so a floor answer proves the depth too.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
 		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
@@ -743,7 +743,7 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 		return 0, false, nil
 	}
 
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity, s.journalKeep())
+	j := lanereader.Current().RetireJudge(s.replayRetention())
 	if j == nil {
 		s.logger.Warnf("[utxoset] lane rule: no lane reader runs in this process, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
 
@@ -866,9 +866,9 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 }
 
 // retireBatch judges one batch of identity rows, deletes the retired ones leaf by leaf, each leaf's
-// delete its own commit, and carries the bodies of the rest. A delete that fails is logged and its
-// rows are carried as survivors, so the next pass judges them again; only a failed carry fails the
-// batch, as a failed carry fails the pass today.
+// delete its own commit, and carries the bodies of the rest. A delete that reports an error is logged
+// and its rows are carried as survivors; only a failed carry fails the batch, as a failed carry fails
+// the pass today.
 //
 // A settled row is retired only once every spend of it is a full retention below height
 // (youngSpenders), the journal's recorded height being the clock. Aerospike and Sql count from the
@@ -882,7 +882,9 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // then gets TX_NOT_FOUND when the spender's parent is gone too, and ErrSpent when the parent keeps
 // live outputs. Two routes create it again: a below-checkpoint list that also holds its parent
 // creates before any spend is read (netBelowChunk), and a create-only conflicting write after
-// ErrSpent, when its parent keeps live outputs. young counts the settled rows kept so.
+// ErrSpent, when its parent keeps live outputs. A coinbase has no spends to replay, so any create
+// writes a retired coinbase again once its outputs are all spent, its outputs unspent. young counts
+// the settled rows kept so.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 
@@ -918,30 +920,30 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 
 	j.Time(start)
 
-	if height >= wait {
-		held, err := s.youngSpenders(ctx, byLeaf[:], height-wait)
-		if err != nil {
-			s.logger.Warnf("[utxoset] lane rule: read the spends of the settled identity rows: %v; they stay and their bodies are carried", err)
-		}
+	// Below the wait no row is a candidate, since each was created at height 0 or later, so the young
+	// spend floor stops at 0 there.
+	held, probeErr := s.youngSpenders(ctx, byLeaf[:], height-min(height, wait))
+	if probeErr != nil {
+		s.logger.Warnf("[utxoset] lane rule: read the spends of the settled identity rows: %v; they stay and their bodies are carried", probeErr)
+	}
 
-		for leaf := range byLeaf {
-			k := &byLeaf[leaf]
-			n := 0
+	for leaf := range byLeaf {
+		k := &byLeaf[leaf]
+		n := 0
 
-			for x, txid := range k.txids {
-				if _, ok := held[string(txid)]; ok || err != nil {
-					keep[k.rows[x]] = true
-					young++
+		for x, txid := range k.txids {
+			if _, ok := held[string(txid)]; ok || probeErr != nil {
+				keep[k.rows[x]] = true
+				young++
 
-					continue
-				}
-
-				k.txids[n], k.pos[n], k.rows[n], k.inputs[n] = txid, k.pos[x], k.rows[x], k.inputs[x]
-				n++
+				continue
 			}
 
-			k.txids, k.pos, k.rows, k.inputs = k.txids[:n], k.pos[:n], k.rows[:n], k.inputs[:n]
+			k.txids[n], k.pos[n], k.rows[n], k.inputs[n] = txid, k.pos[x], k.rows[x], k.inputs[x]
+			n++
 		}
+
+		k.txids, k.pos, k.rows, k.inputs = k.txids[:n], k.pos[:n], k.rows[:n], k.inputs[:n]
 	}
 
 	for leaf := range byLeaf {
@@ -952,7 +954,7 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 
 		gone, err := s.retireLeaf(ctx, int16(leaf), k.txids, k.pos) //nolint:gosec // leaf is 0 to 7
 		if err != nil {
-			s.logger.Warnf("[utxoset] lane rule: retire %d identity rows of leaf %d: %v; they stay and their bodies are carried", len(k.txids), leaf, err)
+			s.logger.Warnf("[utxoset] lane rule: retire %d identity rows of leaf %d: %v; carrying them as survivors", len(k.txids), leaf, err)
 		}
 
 		for _, i := range k.rows {

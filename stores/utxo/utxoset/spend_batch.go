@@ -871,6 +871,8 @@ SELECT t.k
 // ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing of it; its other inputs keep
 // their answers. An item whose replayed spends are all younger is not probed.
 //
+// A transaction with no inputs, a coinbase, replays nothing, so it is never refused here.
+//
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
 // Only an item with a historical replayed input is probed, so a first spend, which is the usual
 // case, costs nothing here. An item with another failed input is probed too: the refusal stops the
@@ -991,9 +993,10 @@ func probeOrder(items []int, ids []*chainhash.Hash) {
 }
 
 // replayRetention is the retention the replay refusal's age rule, the pruner's wait before it
-// retires a spender and the journal's floor at lanes (journalKeep) all read: the store's own, the
-// UTXO store retention with utxostore_blockHeightRetentionAdjustment applied (deriveHorizons), so one
-// value drives the horizons, the refusal, the wait and the floor. New refuses a retention below
+// retires a spender, the depth a retired identity row's block must have (RetireJudge) and the
+// journal's floor at lanes (journalKeep) all read: the store's own, the UTXO store retention with
+// utxostore_blockHeightRetentionAdjustment applied (deriveHorizons), so one value drives the
+// horizons, the refusal, the wait, the depth and the floor. New refuses a retention below
 // MinRetentionBlocks, so on an opened store the rule is never off.
 func (s *Store) replayRetention() uint32 {
 	return s.bodyRetention

@@ -83,7 +83,7 @@ const (
 	// KindSeeded: a row the seeder wrote says mined, and today's mined block list names only block
 	// ID 0. The seeder records every imported transaction as mined in block ID 0, a stand-in for
 	// its real block below the snapshot's tip, so today names no block the row could be matched
-	// with. Not a disagreement. Only a row answer is seeded: once the row's block is settle depth
+	// with. Not a disagreement. Only a row answer is seeded: once the row's block is the fold depth
 	// deep it folds into the floor, and the same parent counts not_loaded while the index does not
 	// hold block 0.
 	KindSeeded = "seeded"
@@ -304,8 +304,8 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 			// ancestry the index no longer holds, or, on a chain given as a window of block IDs,
 			// when the block is folded and so may be older than the window. An unfolded block
 			// missing from the window is treated as off the chain. At the defaults the window
-			// (blockchain retention times two, 576 blocks) is deeper than the settle depth (100),
-			// so such a block is a fork; a node configured with a window shallower than the settle
+			// (blockchain retention times two, 576 blocks) is deeper than the fold depth (288),
+			// so such a block is a fork; a node configured with a window shallower than the fold
 			// depth can count an older main-chain block this way, as different_block or lanes_only.
 			if v.IDSet() && s.Folded(id) {
 				unknown, foldedOutside = true, true

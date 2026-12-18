@@ -647,6 +647,7 @@ func TestPruneJudgeRetire(t *testing.T) {
 		name     string
 		chain    func(p *pruneIndex) *pruneIndex
 		settle   uint32
+		depth    uint32
 		pos      uint64
 		coinbase bool
 		height   uint32
@@ -675,6 +676,18 @@ func TestPruneJudgeRetire(t *testing.T) {
 			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
 			settle: 100, pos: own, height: 199,
 			want: PruneVerdict{PruneKeep, ReasonUnarchived},
+		},
+		{
+			name:   "below the floor of an index folding shallower than the rule's depth",
+			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			settle: 100, depth: 150, pos: own, height: 250,
+			want: PruneVerdict{PruneKeep, ReasonParentShallow},
+		},
+		{
+			name:  "a row 120 deep is shallow at the rule's depth 150",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(180, laneRows(t, 7, 500)) },
+			depth: 150, pos: own, height: 250,
+			want: PruneVerdict{PruneKeep, ReasonParentShallow},
 		},
 		{
 			name:  "a row 99 deep is shallow",
@@ -726,8 +739,13 @@ func TestPruneJudgeRetire(t *testing.T) {
 			// Block IDs run 1,000 ahead of heights, so the archive bound must compare a height.
 			p := newPruneIndex(t, settle)
 			p.idBase = 1_000
+			depth := tc.depth
+			if depth == 0 {
+				depth = 100
+			}
+
 			r := tc.chain(p).build(300)
-			j := r.PruneJudge(PruneStoreUtxosetIdentity, 100)
+			j := r.RetireJudge(depth)
 			require.Equal(t, tc.want, j.Retire(tc.pos, tc.coinbase, tc.height))
 		})
 	}
@@ -751,21 +769,21 @@ func TestPruneJudgeRetireKeepsAFloorWithNoAnchor(t *testing.T) {
 
 	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(7, 500)).Via)
 	require.Zero(t, r.Snapshot().AnchorHeight())
-	require.Equal(t, PruneVerdict{PruneKeep, ReasonUnarchived}, r.PruneJudge(PruneStoreUtxosetIdentity, 288).Retire(lane.Pack(7, 500), false, 50))
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonUnarchived}, r.RetireJudge(288).Retire(lane.Pack(7, 500), false, 50))
 }
 
 // TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs: a retirement is counted under its own store with
 // today=keep, and is not a disagreement, so it writes no warning; a nil or unready judge retires
 // nothing.
 func TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs(t *testing.T) {
-	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).build(300)
+	r := newPruneIndex(t, 288).at(150, laneRows(t, 7, 500)).build(450)
 	log := &warnLogger{}
 	r.logger = log
 
 	before := verdictCount(PruneStoreUtxosetIdentity, PruneKeep, PruneDelete, ReasonSettled)
 	unmined := verdictCount(PruneStoreUtxosetIdentity, PruneKeep, PruneKeep, ReasonParentUnmined)
 
-	j := r.PruneJudge(PruneStoreUtxosetIdentity, 288)
+	j := r.RetireJudge(288)
 
 	for range disagreementsLogged + 1 {
 		require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Retire(lane.Pack(7, 500), false, 250))
@@ -782,5 +800,5 @@ func TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs(t *testing.T) {
 
 	unready := newReader(ulogger.TestLogger{}, nil, 100)
 	unready.idx.Store(lane.NewIndex(100))
-	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, unready.PruneJudge(PruneStoreUtxosetIdentity, 288).Retire(lane.Pack(7, 500), false, 250))
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, unready.RetireJudge(288).Retire(lane.Pack(7, 500), false, 250))
 }
