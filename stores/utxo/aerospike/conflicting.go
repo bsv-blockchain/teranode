@@ -99,9 +99,10 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	// The spends and spending children of each transaction are kept apart, so a transaction whose
 	// parent update failed, or whose flag write the server refused, can be left out of what is returned.
 	var (
-		txSpends   [][]*utxo.Spend
-		txChildren [][]chainhash.Hash
-		recordErrs []error
+		txSpends         [][]*utxo.Spend
+		txChildren       [][]chainhash.Hash
+		unmarkedChildren []chainhash.Hash
+		recordErrs       []error
 	)
 
 	for _, tx := range txs {
@@ -126,6 +127,16 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 		if recordErr != nil {
 			recordErrs = append(recordErrs, recordErr)
+
+			// The transaction stays unmarked, but its children are returned, so a cascade still
+			// marks its descendants.
+			children, childErr := s.spendingChildren(ctx, tx)
+			if childErr != nil {
+				return nil, nil, childErr
+			}
+
+			unmarkedChildren = append(unmarkedChildren, children...)
+
 			continue
 		}
 
@@ -162,34 +173,9 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			})
 		}
 
-		var children []chainhash.Hash
-
-		for vOut, output := range tx.Outputs {
-			vOutUint32, err := safeconversion.IntToUint32(vOut)
-			if err != nil {
-				return nil, nil, err
-			}
-
-			utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), output, vOutUint32)
-			if err != nil {
-				return nil, nil, err
-			}
-
-			spend := &utxo.Spend{
-				TxID:     tx.TxIDChainHash(),
-				Vout:     vOutUint32,
-				UTXOHash: utxoHash,
-			}
-
-			// optimize to get all in 1 query
-			spendResponse, err := s.GetSpend(ctx, spend)
-			if err != nil {
-				return nil, nil, err
-			}
-
-			if spendResponse.SpendingData != nil && spendResponse.SpendingData.TxID != nil {
-				children = append(children, *spendResponse.SpendingData.TxID)
-			}
+		children, childErr := s.spendingChildren(ctx, tx)
+		if childErr != nil {
+			return nil, nil, childErr
 		}
 
 		txSpends = append(txSpends, spends)
@@ -203,7 +189,7 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	}
 
 	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
-	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
+	spendingTxHashes := append(make([]chainhash.Hash, 0, len(txHashes)), unmarkedChildren...)
 
 	// The client reports a record the server rejected on the record, not in the batch error.
 	// A missing record is not a refusal: its spends and children, read before the write, are kept,
@@ -229,8 +215,8 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		recordErrs = append(recordErrs, err)
 	}
 
-	// With the error, every transaction whose parents were updated still returns its children, and
-	// its spends too unless its flag write was refused, so a cascade can go on past a refused record
+	// With the error, every transaction still returns its children, and its spends too when its
+	// parents were updated and its flag write was not refused, so a cascade can go on past a refused record
 	// (utxo.MarkConflictingRecursively). errors.Join
 	// keeps the first error's code only when that error is not nil, so the errors are joined once,
 	// and capped, since a wide level can refuse many records.
@@ -239,6 +225,41 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	}
 
 	return affectedParentSpends, spendingTxHashes, nil
+}
+
+// spendingChildren returns the transactions that spend an output of tx.
+func (s *Store) spendingChildren(ctx context.Context, tx *bt.Tx) ([]chainhash.Hash, error) {
+	var children []chainhash.Hash
+
+	for vOut, output := range tx.Outputs {
+		vOutUint32, err := safeconversion.IntToUint32(vOut)
+		if err != nil {
+			return nil, err
+		}
+
+		utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), output, vOutUint32)
+		if err != nil {
+			return nil, err
+		}
+
+		spend := &utxo.Spend{
+			TxID:     tx.TxIDChainHash(),
+			Vout:     vOutUint32,
+			UTXOHash: utxoHash,
+		}
+
+		// optimize to get all in 1 query
+		spendResponse, err := s.GetSpend(ctx, spend)
+		if err != nil {
+			return nil, err
+		}
+
+		if spendResponse.SpendingData != nil && spendResponse.SpendingData.TxID != nil {
+			children = append(children, *spendResponse.SpendingData.TxID)
+		}
+	}
+
+	return children, nil
 }
 
 // propagateConflictingDAHSignals brings the child pages of each record in line with the master's

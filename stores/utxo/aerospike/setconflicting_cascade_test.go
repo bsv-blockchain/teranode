@@ -177,7 +177,8 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		}
 	})
 
-	// A parent refused for one transaction leaves only that one unmarked: the rest of the batch is marked.
+	// A parent refused for one transaction leaves only that one unmarked: the rest of the batch is
+	// marked, and the unmarked one's children are still returned.
 	t.Run("a refused parent leaves the other transactions in the batch marked", func(t *testing.T) {
 		*fx = *newTxFixtures(t)
 
@@ -203,15 +204,23 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			require.NoError(t, err)
 		}
 
+		// tx1 stays unmarked, but its child is returned so a cascade still marks it.
+		tx1Child := buildChildTx(t, tx1, 0)
+		_, err = store.Create(ctx, tx1Child, 1003)
+		require.NoError(t, err)
+		_, err = store.Spend(ctx, tx1Child, store.GetBlockHeight()+1)
+		require.NoError(t, err)
+
 		parentKey, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, fx.tx.TxIDChainHash().CloneBytes())
 		require.NoError(t, err)
 
 		refuseFirstWriteTo(t, store, client, parentKey, types.UDF_BAD_RESPONSE)
 
-		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*tx1.TxIDChainHash(), *tx2.TxIDChainHash()}, true)
+		_, children, err := store.SetConflicting(ctx, []chainhash.Hash{*tx1.TxIDChainHash(), *tx2.TxIDChainHash()}, true)
 		store.SetBatchOperateFn(nil)
 
 		require.ErrorContains(t, err, "could not update the conflicting children of parent "+fx.tx.TxIDChainHash().String())
+		require.Contains(t, children, *tx1Child.TxIDChainHash(), "the unmarked transaction's child is returned")
 
 		for _, want := range []struct {
 			tx          *bt.Tx
