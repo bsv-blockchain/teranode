@@ -1397,8 +1397,8 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1`, int64(id(60))))
 			require.NoError(t, s.InsertLaneFloors(ctx, id(60), 1, []lane.Floor{{Lane: 7, Position: 200}}))
 
-			// A fork block at height 70 is not under the floor anchored on main block 70: it is not late.
-			fork := makeMTPTestBlock(t, 70, chain[69].Hash(), 1_700_000_070)
+			// A fork block at height 69 is not under the floor anchored on main block 70: it is not late.
+			fork := makeMTPTestBlock(t, 69, chain[68].Hash(), 1_700_000_069)
 			forkID, _, err := s.StoreBlock(ctx, fork, "")
 			require.NoError(t, err)
 			require.NoError(t, s.InsertLaneFloors(ctx, id(70), 1, []lane.Floor{{Lane: 7, Position: 210}}))

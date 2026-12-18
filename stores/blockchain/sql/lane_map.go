@@ -417,24 +417,27 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 	return s.markLateRows(ctx, tx, blockID, rows)
 }
 
-// markLateRows handles a row insert for a block at least the late-row depth (lateRowDepth,
-// settings.LaneLateRowDepth) below the highest stored block, in the insert's transaction. Take a
-// floor anchored at block 1,000 that lists block 900's coinbase position, and a mined step run again
-// on block 900 that inserts its row now. A later floor reads only rows ending above the floor before
-// it, so the position would stay listed for good. So the insert deletes every floor of its rows'
-// lanes anchored at or above the block's height, and the next calculation starts from an older
-// floor, or from position 1, and folds the row. It also adds one to the late-rows count, so a floor
-// computed before it, which may have read the deleted floor or folded the block with no rows, is
-// refused (InsertLaneFloors).
+// markLateRows handles a late row insert, in the insert's transaction: one for a block at least the
+// late-row depth (lateRowDepth, settings.LaneLateRowDepth) below the highest stored block, or under
+// a stored floor's anchor on its chain. Take a floor anchored at block 1,000 that lists block 900's
+// coinbase position, and a mined step run again on block 900 that inserts its row now. A later
+// floor reads only rows ending above the floor before it, so the position would stay listed for
+// good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
+// height, and the next calculation starts from an older floor, or from position 1, and folds the
+// row. It also adds one to the late-rows count, so a floor computed before it, which may have read
+// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors).
 //
-// A row insert is late in two cases. Every live floor writer anchors at least the late-row depth
-// below the tip it read, whatever its lane depth, so a row inserted after a floor was computed, for
-// a block at or below its anchor, is at least that deep, whether that floor is stored, uncommitted
-// or still being computed. And a floor stored earlier can sit shallower: one anchored at a lower
-// retention with utxostore_allowRetentionBelowReorgDepth on before the retention was raised, or one
-// left after cmd/rewindblockchain deleted the blocks above it. So a shallower insert is late too when
-// a stored floor is anchored on the block or a descendant of it. A deep row with no floor above it
-// only makes a pending calculation start again. An insert found shallow that turns deep before it
+// A row insert is late in two cases. A live floor writer with this process's retention settings
+// anchors at least the late-row depth below the tip it read, at any lane depth, and so did the
+// release before, at 100, so a row inserted after such a floor was computed, for a block at or
+// below its anchor, is at least that deep, whether that floor is stored, uncommitted or still being
+// computed. A writer at a shallower lane depth is not covered while it runs: restarts that change
+// the lane depth below 100 go in the order utxostore_allowRetentionBelowReorgDepth gives. And a
+// floor stored earlier can sit shallower: one anchored at a lower retention with
+// utxostore_allowRetentionBelowReorgDepth on before the retention was raised, or one left after
+// cmd/rewindblockchain deleted the blocks above it. So a shallower insert is late too when a stored
+// floor is anchored on the block or a descendant of it. A deep row with no floor above it only
+// makes a pending calculation start again. An insert found shallow that turns deep before it
 // commits is safe: the mined step sets the block's mined_set only after its rows commit, and the
 // calculator refuses a block without it. In normal running a block's rows go in near the tip, and
 // this is two queries: one finds the block shallow, the other no floor anchored at or above it.

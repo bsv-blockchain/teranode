@@ -144,9 +144,9 @@ const laneDepthBeforeRetention = 100
 // LaneLateRowDepth is how far below the highest stored block a block must be for a lane map row
 // inserted for it to be late (stores/blockchain/sql markLateRows): the UTXO store retention, or the
 // lane depth when the retention is 0, and at most 100, the fixed depth floor writers used before the
-// lane depth followed the retention. Every live floor writer anchors at least this far below its
-// tip, at any lane depth, with or without utxostore_allowRetentionBelowReorgDepth, during a rolling
-// upgrade too; a floor stored earlier at a shallower anchor is caught by markLateRows' own check.
+// lane depth followed the retention. A live floor writer with the same retention settings anchors
+// at least this far below its tip, at any lane depth, and so did those writers; a floor stored
+// earlier at a shallower anchor is caught by markLateRows' own check.
 func (s *Settings) LaneLateRowDepth() uint32 {
 	depth := s.GetUtxoStoreBlockHeightRetention()
 	if depth == 0 {
