@@ -862,22 +862,14 @@ SELECT t.k
                                    WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
                                    ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
-// refuseRecreatedReplays refuses the create of a transaction whose spends passed only as a replay
-// of its own earlier spends while the store holds nothing else of it. Such a transaction was
-// stored, its outputs were all spent, and the pruner has removed its record since; creating it
-// again would give back outputs that are already spent. Each historical replayed input of such an
-// item gets ErrUtxoSpendingTxPruned, so the caller rejects the item and keeps nothing of it; a younger
-// replayed input beside it keeps its answer.
-//
-// A replay is refused only when it is historical: the newest height the journal recorded the spend
-// at is at least half the retention below the incoming height (utxo.IsHistoricalSpend), the age rule
-// the Aerospike and Sql stores apply. A younger replay is taken as an earlier attempt that spent and
-// never created, and the create goes ahead; it can also be a retired transaction offered from far
-// below the pruner's height, as below. The recorded height can be a carry height (copyForwardSQL),
-// which only reads younger. The pruner retires a spender only once every row naming it is a full
-// retention below the pruner's height (retireBatch), so a replay after a retirement whose height is
-// no more than half the retention below the pruner's is historical, and is refused while its undo
-// copy is kept. A replay from further below can read younger and go on to the create.
+// refuseRecreatedReplays refuses the create of an item that replayed a historical spend of its own
+// while the store holds no identity row, containment row or output of it. A replayed spend is
+// historical when the newest height the journal recorded it at is at least half the retention below
+// the incoming height (utxo.IsHistoricalSpend), the age rule the Aerospike and Sql stores apply; the
+// recorded height can be a carry height (copyForwardSQL), which reads younger. A refused item's
+// historical replayed inputs get ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing
+// of it; its other inputs keep their answers. An item whose replayed spends are all younger is not
+// probed.
 //
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
 // Only an item with a historical replayed input is probed, so a first spend, which is the usual
