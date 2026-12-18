@@ -1946,8 +1946,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					// master was already gone leaves nothing to reload — the inputs are
 					// then unspent, unless the read before the unspend finds a record again or
 					// cannot confirm its absence, or the unspend itself fails, and only what the
-					// cascade did not reach can survive (orphan pagination children until a create
-					// of the same transaction adopts them, an external blob), counted by
+					// cascade did not reach can survive (orphan pagination children, locked until a
+					// create of the same transaction adopts them, and an external blob), counted by
 					// shed_unwind_residue_total.
 					//
 					// A record this attempt only rolled forward (the store found it creating
@@ -4167,7 +4167,7 @@ func (v *Validator) handoffFloor() time.Duration {
 // record is readable the unwind reverses nothing, but once the master is gone there is nothing left to leave Locked — the inputs are
 // then unspent, unless the read before the unspend finds a record again or cannot confirm its
 // absence, or the unspend itself fails, and only what the cascade did not reach can
-// survive (orphan pagination children, unreachable until a create of the same
+// survive (orphan pagination children, locked until a create of the same
 // transaction adopts them, and an external blob), counted by shed_unwind_residue_total. The error returned to the validation caller stays the
 // shed in every case, so the 503 mapping is unchanged. The returned error is for
 // callers that want to observe the unwind outcome; the shed path deliberately
@@ -4212,11 +4212,12 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 	}
 
 	// A delete that failed after a read showed the master record gone leaves only what its cascade did
-	// not reach: orphan pagination children, unreachable until a create of the same transaction adopts
-	// them, and an external blob. The arm below says what the unwind did next.
+	// not reach: orphan pagination children, which answer a spend of their outputs TX_LOCKED until a
+	// create of the same transaction adopts them, and an external blob. The arm below says what the
+	// unwind did next.
 	if masterGoneAfterFailedDelete(unwindErr) {
 		prometheusValidatorShedUnwindResidue.Inc()
-		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only what the cascade did not reach can remain: orphan pagination children, unreachable until a create of the same transaction adopts them, and an external blob that such a create keeps, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
+		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only what the cascade did not reach can remain: orphan pagination children, locked until a create of the same transaction adopts them, and an external blob that such a create keeps, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
 	}
 
 	switch unwindErr.Outcome {

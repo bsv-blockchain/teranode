@@ -15,7 +15,7 @@ type UnwindOutcome int
 
 const (
 	// UnwindResidue: the delete failed after the master record was gone, and the spends were then
-	// reversed. Only what the cascade did not reach can remain: orphan pagination records, unreachable
+	// reversed. Only what the cascade did not reach can remain: orphan pagination records, locked
 	// until a create of the same transaction adopts them, and an external blob.
 	UnwindResidue UnwindOutcome = iota + 1
 	// UnwindDeleteFailed: nothing was reversed. In the stepwise form the delete reported an error and
