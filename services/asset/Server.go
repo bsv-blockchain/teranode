@@ -11,6 +11,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/internal/banlist"
+	"github.com/bsv-blockchain/teranode/services/alert"
 	"github.com/bsv-blockchain/teranode/services/asset/centrifuge_impl"
 	"github.com/bsv-blockchain/teranode/services/asset/httpimpl"
 	"github.com/bsv-blockchain/teranode/services/asset/repository"
@@ -55,6 +56,7 @@ type Server struct {
 	blockPersisterStore   blob.Store
 	httpAddr              string
 	httpServer            *httpimpl.HTTP
+	alertClient           alert.ClientI // in-process alert client; nil reads alerts over alert_grpcAddress
 	centrifugeAddr        string
 	centrifugeServer      *centrifuge_impl.Centrifuge
 	blockchainClient      blockchain.ClientI
@@ -108,6 +110,12 @@ func NewServer(logger ulogger.Logger, tSettings *settings.Settings, utxoStore ut
 	}
 
 	return s
+}
+
+// SetAlertClient makes the /alerts endpoint read from client, for an alert
+// service in the same process. Call it before Init.
+func (v *Server) SetAlertClient(client alert.ClientI) {
+	v.alertClient = client
 }
 
 // Health performs health checks on the server and its dependencies.
@@ -216,6 +224,10 @@ func (v *Server) Init(ctx context.Context) (err error) {
 	v.httpServer, err = httpimpl.New(v.logger, v.settings, repo, v.banList, v.blockAssemblyClient)
 	if err != nil {
 		return errors.NewServiceError("error creating http server", err)
+	}
+
+	if v.alertClient != nil {
+		v.httpServer.SetAlertClient(v.alertClient)
 	}
 
 	err = v.httpServer.Init(ctx)

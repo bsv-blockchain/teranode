@@ -908,7 +908,7 @@ var checkedRowsPerDoc = map[string]int{
 	"global_settings.md":            45,
 	"kafka_settings.md":             19,
 	"policy_settings.md":            26,
-	"alert_settings.md":             12,
+	"alert_settings.md":             14,
 	"asset_settings.md":             38,
 	"blockassembly_settings.md":     54,
 	"blockchain_settings.md":        11,

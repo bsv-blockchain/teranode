@@ -181,6 +181,13 @@ type swaggerPeersResponse struct {
 	Body PeersResponse
 }
 
+// Stored alerts page
+// swagger:response alertsResponse
+type swaggerAlertsResponse struct {
+	// in: body
+	Body AlertsResponse
+}
+
 // Reputation reset result
 // swagger:response resetReputationResponse
 type swaggerResetReputationResponse struct {

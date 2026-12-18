@@ -102,6 +102,12 @@
         path: '/network',
         label: $i18n.t('page.network.menu-label'),
       },
+      {
+        icon: 'icon-bell-line',
+        iconSelected: 'icon-bell-solid',
+        path: '/alerts',
+        label: $i18n.t('page.alerts.menu-label'),
+      },
       // {
       //   icon: 'icon-arrow-transfer-line',
       //   iconSelected: 'icon-arrow-transfer-line',

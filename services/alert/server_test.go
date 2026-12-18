@@ -339,32 +339,9 @@ func TestServer_syncGenesisKeys(t *testing.T) {
 	mainnet := upstreamNetwork(t, "mainnet")
 	testnet := upstreamNetwork(t, "testnet")
 
-	// loadServer loads the config for chainParams against the sqlite store in dataFolder
-	loadServer := func(t *testing.T, dataFolder string, chainParams *chaincfg.Params) *Server {
-		tSettings := test.CreateBaseTestSettings(t)
-		tSettings.ChainCfgParams = chainParams
-		tSettings.DataFolder = dataFolder
-		tSettings.Alert.GenesisKeys = nil
-		tSettings.Alert.ProtocolID = ""
-		tSettings.Alert.TopicName = ""
-		tSettings.Alert.P2PPort = 8080
-		tSettings.Alert.P2PPrivateKey = "test_private_key"
-
-		storeURL, err := url.Parse("sqlite:///alert")
-		require.NoError(t, err)
-
-		tSettings.Alert.StoreURL = storeURL
-
-		server := New(ulogger.TestLogger{}, tSettings, nil, nil, nil, nil, nil)
-		require.NoError(t, server.loadConfig(context.Background(), models.BaseModels, true))
-		t.Cleanup(func() { server.appConfig.CloseAll(context.Background()) })
-
-		return server
-	}
-
 	// startServer loads the server and ensures the genesis alert exists, without syncing its keys
 	startServer := func(t *testing.T, dataFolder string, chainParams *chaincfg.Params) *Server {
-		server := loadServer(t, dataFolder, chainParams)
+		server := loadTestServer(t, dataFolder, chainParams)
 		require.NoError(t, models.CreateGenesisAlert(context.Background(), model.WithAllDependencies(server.appConfig)))
 
 		return server
@@ -477,17 +454,17 @@ func TestServer_syncGenesisKeys(t *testing.T) {
 	})
 
 	t.Run("initGenesisKeys creates the genesis alert and resets the keys", func(t *testing.T) {
-		fresh := loadServer(t, t.TempDir(), &chaincfg.TestNetParams)
+		fresh := loadTestServer(t, t.TempDir(), &chaincfg.TestNetParams)
 		require.NoError(t, fresh.initGenesisKeys(context.Background()))
 		require.ElementsMatch(t, testnet.GenesisKeys, activeKeys(t, fresh))
 
-		server := loadServer(t, mainnetStore(t), &chaincfg.TestNetParams)
+		server := loadTestServer(t, mainnetStore(t), &chaincfg.TestNetParams)
 		require.NoError(t, server.initGenesisKeys(context.Background()))
 		require.ElementsMatch(t, testnet.GenesisKeys, activeKeys(t, server))
 	})
 
 	t.Run("initGenesisKeys fails when the genesis alert cannot be created", func(t *testing.T) {
-		server := loadServer(t, t.TempDir(), &chaincfg.TestNetParams)
+		server := loadTestServer(t, t.TempDir(), &chaincfg.TestNetParams)
 		execSQL(t, server, "DROP TABLE alert_alert_messages")
 
 		require.ErrorContains(t, server.initGenesisKeys(context.Background()), "error creating genesis alert")
@@ -501,7 +478,7 @@ func TestServer_syncGenesisKeys(t *testing.T) {
 	})
 
 	t.Run("store without a genesis alert fails", func(t *testing.T) {
-		server := loadServer(t, t.TempDir(), &chaincfg.TestNetParams)
+		server := loadTestServer(t, t.TempDir(), &chaincfg.TestNetParams)
 
 		_, err := server.syncGenesisKeys(context.Background())
 		require.ErrorContains(t, err, "error getting the latest alert")

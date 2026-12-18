@@ -301,6 +301,7 @@ func runSplitAlertStartup(t *testing.T, args string, canRetry bool) bool {
 		"p2p_grpcListenAddress=127.0.0.1:0",
 		"p2p_httpListenAddress=127.0.0.1:0",
 		"p2p_bootstrap_peers=",
+		"alert_grpcListenAddress=127.0.0.1:0",
 		"alert_p2p_private_key="+hex.EncodeToString(keyBytes),
 		"ALERT_P2P_PORT="+p2pPort,
 		"alert_p2p_allow_private_ips=true",

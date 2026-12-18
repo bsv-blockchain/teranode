@@ -108,6 +108,13 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		d.alertConfigChecked.Store(true)
 	}
 
+	// Services in this process read alerts directly rather than through
+	// alert_grpcListenAddress, which another node on the same host may hold.
+	d.alertLocalClient = nil
+	if startAlert {
+		d.alertLocalClient = alert.NewLocalClient()
+	}
+
 	// start the profiler if enabled
 	startProfilerAndMetrics(logger, appSettings)
 
@@ -528,7 +535,7 @@ func (d *Daemon) startAssetService(ctx context.Context, appSettings *settings.Se
 	}
 
 	// Initialize the Asset service with the necessary parts
-	return d.ServiceManager.AddService(serviceAssetFormal, asset.NewServer(
+	assetServer := asset.NewServer(
 		createLogger(serviceAsset),
 		appSettings,
 		utxoStore,
@@ -541,7 +548,13 @@ func (d *Daemon) startAssetService(ctx context.Context, appSettings *settings.Se
 		banList,
 		assetPeerRegistryClient,
 		blockAssemblyClient,
-	))
+	)
+
+	if d.alertLocalClient != nil {
+		assetServer.SetAlertClient(d.alertLocalClient)
+	}
+
+	return d.ServiceManager.AddService(serviceAssetFormal, assetServer)
 }
 
 // startRPCService initializes and adds the RPC service to the ServiceManager.
@@ -666,7 +679,7 @@ func (d *Daemon) startAlertService(ctx context.Context, appSettings *settings.Se
 	}
 
 	// Create the Alert service with the necessary parts
-	return d.ServiceManager.AddService(serviceAlertFormal, alert.New(
+	alertServer := alert.New(
 		createLogger(serviceAlert),
 		appSettings,
 		blockchainClient,
@@ -674,7 +687,13 @@ func (d *Daemon) startAlertService(ctx context.Context, appSettings *settings.Se
 		blockAssemblyClient,
 		peerClient,
 		p2pClient,
-	))
+	)
+
+	if d.alertLocalClient != nil {
+		alertServer.SetLocalClient(d.alertLocalClient)
+	}
+
+	return d.ServiceManager.AddService(serviceAlertFormal, alertServer)
 }
 
 // startBlockPersisterService initializes and adds the BlockPersister service to the ServiceManager.

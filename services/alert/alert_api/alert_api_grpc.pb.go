@@ -27,6 +27,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	AlertAPI_HealthGRPC_FullMethodName = "/alert_api.AlertAPI/HealthGRPC"
+	AlertAPI_ListAlerts_FullMethodName = "/alert_api.AlertAPI/ListAlerts"
 )
 
 // AlertAPIClient is the client API for AlertAPI service.
@@ -39,6 +40,8 @@ type AlertAPIClient interface {
 	// It accepts an empty request and returns a HealthResponse containing
 	// the current health status of the service.
 	HealthGRPC(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*HealthResponse, error)
+	// ListAlerts returns the alerts this node has stored, newest first, decoded for display.
+	ListAlerts(ctx context.Context, in *ListAlertsRequest, opts ...grpc.CallOption) (*ListAlertsResponse, error)
 }
 
 type alertAPIClient struct {
@@ -59,6 +62,16 @@ func (c *alertAPIClient) HealthGRPC(ctx context.Context, in *emptypb.Empty, opts
 	return out, nil
 }
 
+func (c *alertAPIClient) ListAlerts(ctx context.Context, in *ListAlertsRequest, opts ...grpc.CallOption) (*ListAlertsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListAlertsResponse)
+	err := c.cc.Invoke(ctx, AlertAPI_ListAlerts_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AlertAPIServer is the server API for AlertAPI service.
 // All implementations must embed UnimplementedAlertAPIServer
 // for forward compatibility.
@@ -69,6 +82,8 @@ type AlertAPIServer interface {
 	// It accepts an empty request and returns a HealthResponse containing
 	// the current health status of the service.
 	HealthGRPC(context.Context, *emptypb.Empty) (*HealthResponse, error)
+	// ListAlerts returns the alerts this node has stored, newest first, decoded for display.
+	ListAlerts(context.Context, *ListAlertsRequest) (*ListAlertsResponse, error)
 	mustEmbedUnimplementedAlertAPIServer()
 }
 
@@ -81,6 +96,9 @@ type UnimplementedAlertAPIServer struct{}
 
 func (UnimplementedAlertAPIServer) HealthGRPC(context.Context, *emptypb.Empty) (*HealthResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method HealthGRPC not implemented")
+}
+func (UnimplementedAlertAPIServer) ListAlerts(context.Context, *ListAlertsRequest) (*ListAlertsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListAlerts not implemented")
 }
 func (UnimplementedAlertAPIServer) mustEmbedUnimplementedAlertAPIServer() {}
 func (UnimplementedAlertAPIServer) testEmbeddedByValue()                  {}
@@ -121,6 +139,24 @@ func _AlertAPI_HealthGRPC_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AlertAPI_ListAlerts_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListAlertsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AlertAPIServer).ListAlerts(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AlertAPI_ListAlerts_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AlertAPIServer).ListAlerts(ctx, req.(*ListAlertsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AlertAPI_ServiceDesc is the grpc.ServiceDesc for AlertAPI service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -131,6 +167,10 @@ var AlertAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "HealthGRPC",
 			Handler:    _AlertAPI_HealthGRPC_Handler,
+		},
+		{
+			MethodName: "ListAlerts",
+			Handler:    _AlertAPI_ListAlerts_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
