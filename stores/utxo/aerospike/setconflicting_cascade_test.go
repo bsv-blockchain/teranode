@@ -178,13 +178,16 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 	})
 
 	// A refusal for one transaction leaves only that one unmarked: the rest of the batch is marked,
-	// and the unmarked one's children are still returned, but not its spends.
+	// and the unmarked one's children are still returned, but not its spends. A flag record already
+	// gone is not a refusal: its spends are returned too.
 	for _, tc := range []struct {
 		name       string
 		refuseFlag bool // refuse tx1's own flag write rather than its parent's update
+		code       types.ResultCode
 	}{
-		{"a refused parent leaves the other transactions in the batch marked", false},
-		{"a refused flag write leaves the other transactions in the batch marked", true},
+		{"a refused parent leaves the other transactions in the batch marked", false, types.UDF_BAD_RESPONSE},
+		{"a refused flag write leaves the other transactions in the batch marked", true, types.UDF_BAD_RESPONSE},
+		{"a flag record gone before its write keeps its spends and children", true, types.KEY_NOT_FOUND_ERROR},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*fx = *newTxFixtures(t)
@@ -226,12 +229,18 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			refusedKey, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, refusedTx.TxIDChainHash().CloneBytes())
 			require.NoError(t, err)
 
-			refuseFirstWriteTo(t, store, client, refusedKey, types.UDF_BAD_RESPONSE)
+			refuseFirstWriteTo(t, store, client, refusedKey, tc.code)
 
 			spends, children, err := store.SetConflicting(ctx, []chainhash.Hash{*tx1.TxIDChainHash(), *tx2.TxIDChainHash()}, true)
 			store.SetBatchOperateFn(nil)
 
-			require.ErrorContains(t, err, wantErr)
+			gone := tc.code == types.KEY_NOT_FOUND_ERROR
+			if gone {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, wantErr)
+			}
+
 			require.Contains(t, children, *tx1Child.TxIDChainHash(), "the unmarked transaction's child is returned")
 
 			spenders := make([]chainhash.Hash, 0, len(spends))
@@ -240,7 +249,11 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			}
 
 			require.Contains(t, spenders, *tx2.TxIDChainHash(), "the marked transaction's spends are returned")
-			require.NotContains(t, spenders, *tx1.TxIDChainHash(), "the unmarked transaction's spends are left out")
+			if gone {
+				require.Contains(t, spenders, *tx1.TxIDChainHash(), "a record gone before its write keeps its spends")
+			} else {
+				require.NotContains(t, spenders, *tx1.TxIDChainHash(), "the unmarked transaction's spends are left out")
+			}
 
 			for _, want := range []struct {
 				tx          *bt.Tx

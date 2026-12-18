@@ -318,16 +318,9 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 	for _, rec := range records {
 		br := rec.BatchRec()
 
-		chain := br.Err
-		if chain == nil {
-			chain = callErr
-		}
-
-		mayHaveApplied := (br.InDoubt || (br.Err != nil && br.Err.Matches(types.TIMEOUT))) && !neverApplied(chain)
-
 		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
-			if !mayHaveApplied {
+			if !mayHaveApplied(br, callErr) {
 				failed = append(failed, rec)
 			}
 		case types.NO_RESPONSE:
@@ -335,7 +328,7 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 				continue
 			}
 
-			if !mayHaveApplied {
+			if !mayHaveApplied(br, callErr) {
 				failed = append(failed, rec)
 				continue
 			}
@@ -346,13 +339,33 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 				br.Err = &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE, InDoubt: true}
 			}
 		default:
-			if br.Err != nil && !mayHaveApplied && isOverloadError(br.Err) {
+			if br.Err != nil && isOverloadError(br.Err) && !mayHaveApplied(br, callErr) {
 				failed = append(failed, rec)
 			}
 		}
 	}
 
 	return failed
+}
+
+// timeoutResultCodes is passed to Matches as a slice, so the call allocates nothing.
+var timeoutResultCodes = []types.ResultCode{types.TIMEOUT}
+
+// mayHaveApplied reports whether an earlier attempt of the record's write may have reached the
+// server: the client flagged it in doubt or it timed out, and its error chain (the call's, when the
+// record has none) does not show every attempt refused. It is only asked of overloaded records, so
+// the many records that fail for other reasons pay nothing for it.
+func mayHaveApplied(br *aerospike.BatchRecord, callErr aerospike.Error) bool {
+	if !br.InDoubt && (br.Err == nil || !br.Err.Matches(timeoutResultCodes...)) {
+		return false
+	}
+
+	chain := br.Err
+	if chain == nil {
+		chain = callErr
+	}
+
+	return !neverApplied(chain)
 }
 
 // neverApplied reports whether err's chain shows that no attempt can have applied the write.
