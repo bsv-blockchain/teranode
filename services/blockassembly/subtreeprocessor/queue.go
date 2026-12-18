@@ -157,7 +157,8 @@ func (q *LockFreeQueue) heldTotal(queued int64) int64 {
 	return q.heldBase() + held
 }
 
-// placedTotal returns the transactions placed in subtrees plus extra, leaving out the queued
+// placedTotal returns heldBase plus extra: the transactions placed in subtrees and those the
+// running cap keeps dropped (at least the limit while an unmined load runs), leaving out the queued
 // and unsettled items that a drain pass is about to place or drop.
 func (q *LockFreeQueue) placedTotal(extra int64) int64 {
 	if q.heldBase == nil {
@@ -474,9 +475,9 @@ func (q *LockFreeQueue) enqueueCheckedBatchBounded(nodes []subtree.Node, txInpoi
 	// other producers are about to roll back, and every dequeued item a drain pass has not yet
 	// settled, so it can overstate what the node holds. The held bound is claimed only when this
 	// batch breaks it on top of what is already placed in subtrees or kept dropped by the running
-	// cap, which is the one cause that outlasts the queue: only a connecting block, or a drop's
-	// expiry, shrinks it. A refusal whose excess comes from
-	// queued or unsettled items is the queue's and is classified again on a later attempt, when
+	// cap, which the queue draining does not shrink: a connecting block, a reset or reload, a drop's
+	// expiry, or a held arrival the store already reports mined does. A refusal whose excess comes
+	// from queued or unsettled items is the queue's and is classified again on a later attempt, when
 	// the dispatcher has placed the real ones or the drain pass has settled.
 	switch {
 	case heldAtLimit, !heldRoom && !heldOversize && q.placedTotal(n) > q.maxHeld:
