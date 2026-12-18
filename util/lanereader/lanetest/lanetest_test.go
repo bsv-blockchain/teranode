@@ -3,6 +3,7 @@ package lanetest_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -94,7 +95,7 @@ func TestPlacementRowlessAndNotReady(t *testing.T) {
 	require.Equal(t, lanereader.KindNotReady, unjudged)
 }
 
-// warnLogger keeps the warnings a lane reader logs.
+// warnLogger keeps the lane depth warnings a lane reader logs.
 type warnLogger struct {
 	ulogger.TestLogger
 	mu    sync.Mutex
@@ -105,7 +106,10 @@ func (l *warnLogger) Warnf(format string, args ...interface{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.warns = append(l.warns, fmt.Sprintf(format, args...))
+	// The connect retry also warns, from its own goroutine, whenever it runs first.
+	if msg := fmt.Sprintf(format, args...); strings.Contains(msg, "utxostore_allowRetentionBelowReorgDepth") {
+		l.warns = append(l.warns, msg)
+	}
 }
 
 // A started lane reader folds its index and judges the pruner's lane rule at settings.LaneDepth, the
