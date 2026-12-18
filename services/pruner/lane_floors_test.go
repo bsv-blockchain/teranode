@@ -353,9 +353,10 @@ func takesLane(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 	return rows
 }
 
-// A floor is computed on every block, 100 below the tip, for every lane, moved or not; a cycle
-// whose anchor is not above the last stored one computes nothing, a restart computes its block
-// again and stores nothing new, and at off nothing is computed. Floors 200 below a lane's newest go.
+// A floor is computed on every block, the lane depth below the tip, for every lane, moved or not; a
+// cycle whose anchor is not above the last stored one computes nothing, a restart computes its
+// block again and stores nothing new, and at off nothing is computed. Floors twice the lane depth
+// below a lane's newest go.
 func TestLaneFloorWriterWritesEveryBlock(t *testing.T) {
 	c := newFloorChain(t, 440)
 	client := &floorClient{ClientI: c.client}

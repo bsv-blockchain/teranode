@@ -78,7 +78,7 @@ func (p *pruneIndex) fork(id, parent, height uint32, rows ...[]lane.MapRow) *pru
 	return p
 }
 
-// build loads the chain up to tip and returns a judge for retention against it.
+// build loads the chain up to tip and returns a reader folding at p.settle.
 func (p *pruneIndex) build(tip uint32) *Reader {
 	p.t.Helper()
 
