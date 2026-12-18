@@ -863,13 +863,13 @@ SELECT t.k
                                    ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
 // refuseRecreatedReplays refuses the create of an item that replayed a historical spend of its own
-// while the store holds no identity row, containment row or output of it. A replayed spend is
-// historical when the newest height the journal recorded it at is at least half the retention below
-// the incoming height (utxo.IsHistoricalSpend), the age rule the Aerospike and Sql stores apply; the
-// recorded height can be a carry height (copyForwardSQL), which reads younger. A refused item's
-// historical replayed inputs get ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing
-// of it; its other inputs keep their answers. An item whose replayed spends are all younger is not
-// probed.
+// while the store holds no identity row or output of it, and no containment row at or above the
+// claim floor (claimFloor). A replayed spend is historical when the newest height the journal
+// recorded it at is at least half the retention below the incoming height (utxo.IsHistoricalSpend),
+// the age rule the Aerospike and Sql stores apply; the recorded height can be a carry height
+// (copyForwardSQL), which reads younger. A refused item's historical replayed inputs get
+// ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing of it; its other inputs keep
+// their answers. An item whose replayed spends are all younger is not probed.
 //
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
 // Only an item with a historical replayed input is probed, so a first spend, which is the usual
