@@ -413,8 +413,10 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 // spend-only call passes a replay of them, and at utxostore_laneMigration lanes the pruner retires a
 // settled spender with nothing else of it left, so such a spend is usually a settled transaction's and
 // the unwind leaves it spent. A spend this call wrote at an explicit block height that far behind is
-// left spent too, since the journal does not say which call wrote it. Each Aerospike and Sql spend refuses such a replay
-// (error 78), so no unwind there is handed one.
+// left spent too, since the journal does not say which call wrote it. Aerospike and Sql refuse a
+// replay at the spend (error 78) when the recorded spend is at least half the retention below the
+// incoming call's height, so a replay at a current height never reaches their unwind; one passed
+// an old explicit height can.
 func (s *Store) unwindHistoricalSpends(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, req unspendRequest) (int64, error) {
 	age := utxo.HistoricalSpendAge(s.replayRetention())
 

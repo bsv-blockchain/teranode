@@ -261,8 +261,8 @@ var (
 	// retention below the store's height (usually a retired transaction's spend), so its
 	// inputs are left spent. Kept apart from the reappearance
 	// counter deliberately: that one means a record came back after this call deleted
-	// it, while this one means a record was there all along — a different operator
-	// problem, and folding them would destroy the reappearance counter as the signal
+	// it, while this one means a record, or on utxoset such an old spend, was there when
+	// the unwind read — a different operator problem, and folding them would destroy the reappearance counter as the signal
 	// that per-txid serialisation is needed.
 	prometheusValidatorShedUnwindUnownedRecord prometheus.Counter
 
