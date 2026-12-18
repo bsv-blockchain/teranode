@@ -4038,4 +4038,35 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	b.heartbeat.SetLastBeatForTest(old)
 	require.Equal(t, lane.ViaUnread, b.laneLookupWait(t.Context(), failing.Snapshot().ViewOfIDs(ids), lane.Pack(3, 19)).Via)
 	require.Less(t, b.heartbeat.Age(), time.Minute, "a wait that ends unanswered beats too")
+
+	// Each caller that waits on a spilled row beats too. Position 20 sits past the row's first hole,
+	// so only the spilled row can say block 1002 takes it.
+	cold := func() *lane.Index {
+		return fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+			return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
+		}, time.Second)), 900, takes)
+	}
+
+	t.Run("the reload's parent check", func(t *testing.T) {
+		tx := &utxoStore.UnminedTransaction{Node: &subtreepkg.Node{Hash: chainhash.HashH([]byte("child"))}, ParentLanePositions: []uint64{lane.Pack(3, 20)}}
+
+		b.heartbeat.SetLastBeatForTest(old)
+		mined, err := b.parentMinedByRows(t.Context(), cold().Snapshot().ViewOfIDs(ids), tx, 0)
+		require.NoError(t, err)
+		require.True(t, mined)
+		require.Less(t, b.heartbeat.Age(), time.Minute, "the parent check's wait beat")
+	})
+
+	t.Run("the window judge", func(t *testing.T) {
+		ba, _ := setupLaneWindowReload(t, false, cold(), 1005, laneWindowIDs(900, 1005))
+
+		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false)
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = load.Close() })
+
+		ba.heartbeat.SetLastBeatForTest(old)
+		require.True(t, load.judge.lookup(lane.Pack(3, 20)).Mined)
+		require.Less(t, ba.heartbeat.Age(), time.Minute, "the judge's wait beat")
+	})
 }
