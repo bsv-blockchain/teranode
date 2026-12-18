@@ -128,20 +128,25 @@ type BlockAssembler struct {
 	// processor (subtreeprocessor.TxEraVerdicts), which the dequeue reads.
 	txRechecker TxRechecker
 
-	// txEraRecheckPending is set when the dequeue asked for a recheck (pollTxEraRecheck) and no
-	// reset has completed since. lastResetDone is when the last reset ended, or a recheck reset
-	// was queued; txEraRecheckMinInterval (zero means defaultTxEraRecheckMinInterval) is the
-	// least time from it to a recheck reset. Touched only by the main loop goroutine.
+	// txEraRecheckPending is set when the dequeue, or a probe, asked for a recheck reset
+	// (pollTxEraRecheck) and no reset has completed since. lastResetDone is when the last reset
+	// ended, or a recheck reset was queued; txEraRecheckMinInterval (zero means
+	// defaultTxEraRecheckMinInterval) is the least time from it to a recheck reset. Touched only by
+	// the main loop goroutine.
 	txEraRecheckPending     bool
 	lastResetDone           time.Time
 	txEraRecheckMinInterval time.Duration
-	// txEraRecheckBackoff is the wait before a recheck reset while reloads keep faulting, 0 when
-	// the last one did not; main loop only. txEraLastFaulted is how many transactions the last
-	// reload kept out for a fault (finishTxEraReload). txEraReload is the recheck record of the
-	// reload in progress (loadUnminedTransactions).
-	txEraRecheckBackoff time.Duration
-	txEraLastFaulted    atomic.Int64
-	txEraReload         *txEraReload
+	// txEraReload is the recheck record of the reload in progress (loadUnminedTransactions).
+	txEraReload *txEraReload
+	// txEraRetry is what the last completed reload kept out for a fault or until later, which
+	// probeTxEraRetries checks again; txEraProbing is set while a probe runs, txEraProbeBackoff is
+	// the wait before the next while probes keep faulting, and txEraProbeFound is set when a probe
+	// recorded a verdict, for pollTxEraRecheck to reset on. Atomics: a reload finishes on the
+	// subtree processor's goroutine, and a probe runs on its own.
+	txEraRetry        atomic.Pointer[txEraRetrySet]
+	txEraProbing      atomic.Bool
+	txEraProbeBackoff atomic.Int64
+	txEraProbeFound   atomic.Bool
 
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than
@@ -838,7 +843,7 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 
 				b.requeueRefusedReset()
 
-				b.pollTxEraRecheck()
+				b.pollTxEraRecheck(ctx)
 
 				requested := b.subtreeProcessor.TakeResetRequested()
 				if b.diskTxMapResetPending {

@@ -882,14 +882,14 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 			)
 
 			if tt.wired {
-				opts = append(opts, WithTxRechecker(func(_ context.Context, hashes []chainhash.Hash, at TxRecheckAt) ([]error, error) {
+				opts = append(opts, WithTxRechecker(func(_ context.Context, txs []TxToRecheck, at TxRecheckAt, _ func()) ([]error, error) {
 					recheckedMu.Lock()
 					defer recheckedMu.Unlock()
 
-					verdicts := make([]error, len(hashes))
-					for i, hash := range hashes {
-						rechecked[hash] = at.Height
-						recheckCalls[hash]++
+					verdicts := make([]error, len(txs))
+					for i, tx := range txs {
+						rechecked[tx.Hash] = at.Height
+						recheckCalls[tx.Hash]++
 						verdicts[i] = tt.recheck
 					}
 

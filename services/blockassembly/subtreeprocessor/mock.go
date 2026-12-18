@@ -287,9 +287,16 @@ func (m *MockSubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
 // NothingToReload implements Interface.NothingToReload: never, so a rules change reloads.
 func (m *MockSubtreeProcessor) NothingToReload() bool { return false }
 
-// RestartDroppedTxs implements Interface.RestartDroppedTxs. A no-op.
+// RestartDroppedTxs implements Interface.RestartDroppedTxs: it takes TxEraRecheckRequested, and
+// puts it back when the reload fails.
 func (m *MockSubtreeProcessor) RestartDroppedTxs() func(bool) {
-	return func(bool) {}
+	requested := m.TxEraRecheckRequested.Swap(false)
+
+	return func(reloaded bool) {
+		if !reloaded && requested {
+			m.TxEraRecheckRequested.Store(true)
+		}
+	}
 }
 
 // RecordReloadCap implements Interface.RecordReloadCap. A no-op.

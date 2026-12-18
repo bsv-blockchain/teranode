@@ -109,8 +109,9 @@ type Interface interface {
 	// and none is recorded as kept out, so a reload would change nothing.
 	NothingToReload() bool
 
-	// RestartDroppedTxs starts a reload's own record of the transactions kept out; finish
-	// keeps it when the reload succeeded and restores the previous one when it did not.
+	// RestartDroppedTxs starts a reload's own record of the transactions kept out, and takes the
+	// dequeue's recheck request, which the reload meets; finish keeps the record when the reload
+	// succeeded and restores the previous one, and the request, when it did not.
 	RestartDroppedTxs() (finish func(reloaded bool))
 
 	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
@@ -288,8 +289,8 @@ type Interface interface {
 	TakeDrainResetRequested() bool
 
 	// TakeTxEraRecheckRequested reports, and clears, whether the dequeue kept a transaction out
-	// for being validated under an earlier era's rules since the last call. BlockAssembler polls
-	// it once per heartbeat tick and answers with a reload, which rechecks the transaction.
+	// for being validated under an earlier era's rules since the last call or reload. BlockAssembler
+	// polls it once per heartbeat tick and answers with a reload, which rechecks the transaction.
 	TakeTxEraRecheckRequested() bool
 
 	// TxEraVerdicts returns block assembly's recheck verdicts for the current era, which the

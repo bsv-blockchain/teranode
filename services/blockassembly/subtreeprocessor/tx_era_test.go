@@ -142,7 +142,7 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 			f := newTxEraFixture()
 
 			if tt.passed || tt.failed {
-				stp.TxEraVerdicts().With(100, func(passed map[chainhash.Hash]bool) { passed[f.parent] = tt.passed })
+				stp.TxEraVerdicts().Record(100, 0, f.parent, tt.passed)
 			}
 
 			if tt.inMap {
@@ -167,11 +167,14 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 		})
 	}
 
-	t.Run("verdicts are per era and pruned to the transactions kept", func(t *testing.T) {
+	t.Run("verdicts are per era and pruned to the transactions the last reload met", func(t *testing.T) {
 		var v TxEraVerdicts
 
-		a, b := chainhash.Hash{1}, chainhash.Hash{2}
-		v.With(100, func(passed map[chainhash.Hash]bool) { passed[a], passed[b] = true, false })
+		a, b, c := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}
+		gen := v.NextGen(100)
+		v.Record(100, gen, a, true)
+		v.Record(100, gen, b, false)
+		v.Record(100, gen, c, true)
 
 		ok, seen := v.Lookup(100, a)
 		require.True(t, ok && seen)
@@ -179,11 +182,44 @@ func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
 		_, seen = v.Lookup(200, a)
 		require.False(t, seen, "another era has no verdicts")
 
-		v.Retain(100, map[chainhash.Hash]struct{}{b: {}})
-		require.Equal(t, 1, v.Len())
+		// the next reload meets b, and records c again
+		next := v.NextGen(100)
+		require.Equal(t, next, v.Gen(100))
 
-		v.Retain(200, nil)
+		ok, seen = v.Mark(100, next, b)
+		require.True(t, seen)
+		require.False(t, ok)
+
+		_, seen = v.Mark(100, next, chainhash.Hash{4})
+		require.False(t, seen, "no verdict to mark")
+
+		v.Record(100, next, c, true)
+		v.Prune(100, next)
+		require.Equal(t, 2, v.Len(), "a, not met, is forgotten")
+
+		_, seen = v.Lookup(100, a)
+		require.False(t, seen)
+
+		v.Prune(200, v.NextGen(200))
 		require.Zero(t, v.Len(), "a new era starts empty")
+	})
+
+	t.Run("a reload takes the recheck request before its scan, and a failed one puts it back", func(t *testing.T) {
+		stp := newTestSubtreeProcessorForDequeueStaleness(t, t.Context())
+
+		stp.txEraRecheckRequested.Store(true)
+		finish := stp.RestartDroppedTxs()
+		require.False(t, stp.TakeTxEraRecheckRequested(), "taken by the reload, which meets it")
+
+		// a dequeue after the reload's scan asks again: it stays for block assembly
+		stp.txEraRecheckRequested.Store(true)
+		finish(true)
+		require.True(t, stp.TakeTxEraRecheckRequested())
+
+		stp.txEraRecheckRequested.Store(true)
+		finish = stp.RestartDroppedTxs()
+		finish(false)
+		require.True(t, stp.TakeTxEraRecheckRequested(), "a failed reload met nothing")
 	})
 }
 
@@ -331,11 +367,9 @@ func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 			stp.InitCurrentBlockHeader(blockHeader)
 
 			if tt.verdict != nil {
-				stp.TxEraVerdicts().With(100, func(passed map[chainhash.Hash]bool) {
-					for _, node := range st.Nodes[1:] {
-						passed[node.Hash] = *tt.verdict
-					}
-				})
+				for _, node := range st.Nodes[1:] {
+					stp.TxEraVerdicts().Record(100, 0, node.Hash, *tt.verdict)
+				}
 			}
 
 			// A child of one of the block's transactions, already in the template: if its
