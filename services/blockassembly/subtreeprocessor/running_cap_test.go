@@ -1334,6 +1334,7 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 		ownBlock      bool
 		heldAfterMove bool
 		childPooled   bool
+		droppedChild  bool
 	}{
 		{step: "strict"},
 		{step: "lanes"},
@@ -1344,8 +1345,9 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 		{step: "strict", heldAfterMove: true},
 		{step: "strict", ownBlock: true, childPooled: true},
 		{step: "lanes", ownBlock: true, childPooled: true},
+		{step: "lanes", ownBlock: true, childPooled: true, droppedChild: true},
 	} {
-		t.Run(fmt.Sprintf("%s, mined as the lock lands %v, own block %v, held after the move %v, child pooled %v", c.step, c.minedAtLock, c.ownBlock, c.heldAfterMove, c.childPooled), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s, mined as the lock lands %v, own block %v, held after the move %v, child pooled %v, dropped child %v", c.step, c.minedAtLock, c.ownBlock, c.heldAfterMove, c.childPooled, c.droppedChild), func(t *testing.T) {
 			f := newCapFixtureAt(t, c.step)
 
 			parent := capTxHash("capped-parent")
@@ -1390,6 +1392,12 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 			}
 
 			hold()
+			var droppedChild chainhash.Hash
+			if c.droppedChild {
+				droppedChild = createCapRecord(t, f.store.Store, 0x52, capFreshPosition+1)
+				require.Empty(t, f.filter(capTx{droppedChild, child, capFreshPosition + 1}))
+				require.Contains(t, f.stp.capDropped, droppedChild, "the pooled-and-dropped parent holds its child")
+			}
 
 			if c.childPooled && c.step == "lanes" {
 				f.stp.lockPendingCapDrops(t.Context())
@@ -1418,6 +1426,11 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 			if c.childPooled {
 				// the block mined the child: it is not dropped, and not put back in the pool
 				f.requireInPool(t, false, parent, child)
+				if c.droppedChild {
+					f.requireInPool(t, true, droppedChild)
+					require.NotContains(t, f.stp.capDropped, droppedChild, "the mined pooled-and-dropped parent's note releases its child")
+					require.False(t, f.store.isLocked(droppedChild))
+				}
 				require.NotContains(t, f.stp.capDropped, child)
 				require.Zero(t, f.stp.capDroppedCount.Load())
 				require.Zero(t, f.stp.capPendingLock, "a lock still pending is not left counted")
