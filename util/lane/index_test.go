@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"context"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -1421,4 +1422,86 @@ func TestIndexSpilledLookupsBesideWriters(t *testing.T) {
 
 	require.Equal(t, uint32(25), c.idx.Snapshot().AnchorHeight())
 	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 11)), "a hole of a folded spilled row")
+}
+
+// LookupWait answers a spilled row's position once the read it queued lands, where Lookup answers
+// ViaUnread at once; on a store that fails every read it gives up after its bounded waits.
+func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
+	c := newSpillChain(t, 100, 0)
+	c.add(1, 0, 1, holed(t, 3, 1, 100))
+	c.add(7, 1, 2, rowsOf(t, 3, 11))
+	c.tip(7)
+
+	main := c.idx.Snapshot().Main()
+
+	plain := newTestChain(t, 100)
+	plain.add(7, 1, 2, rowsOf(t, 3, 11))
+	plain.tip(7)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, plain.idx.Snapshot().Main().LookupWait(t.Context(), Pack(3, 11)), "an index with no overflow answers at once")
+
+	require.Equal(t, Answer{Via: ViaUnread}, main.Lookup(Pack(3, 16)), "a cold cache cannot answer at once")
+	require.Equal(t, Answer{}, main.LookupWait(t.Context(), Pack(3, 16)), "a hole of the spilled row, read back")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 7, Height: 2}, main.LookupWait(t.Context(), Pack(3, 11)), "a held row answers without a read")
+
+	failing := newSpillChain(t, 100, 0)
+	failing.store.fail.Store(true)
+	failing.add(1, 0, 1, holed(t, 3, 1, 100))
+	failing.tip(1)
+
+	start := time.Now()
+	require.Equal(t, Answer{Via: ViaUnread}, failing.idx.Snapshot().Main().LookupWait(t.Context(), Pack(3, 21)))
+	require.Less(t, time.Since(start), 5*time.Second, "the waits are bounded")
+
+	slow := newSpillChain(t, 100, 0)
+	slow.store.delay.Store(int64(200 * time.Millisecond))
+	slow.add(1, 0, 1, holed(t, 3, 1, 100))
+	slow.tip(1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Equal(t, Answer{Via: ViaUnread}, slow.idx.Snapshot().Main().LookupWait(ctx, Pack(3, 16)), "an ended context stops the wait")
+	waitIdle(t, slow.over)
+
+	// Block 2's read holds the overflow's queue, so it never goes idle while the row is wanted.
+	was := lookupWaitBound
+	lookupWaitBound = 300 * time.Millisecond
+
+	t.Cleanup(func() { lookupWaitBound = was })
+
+	release, never := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(never) })
+
+	blocked := newSpillChain(t, 100, 0)
+	blocked.over = NewOverflow(0, func(ctx context.Context, id uint32) ([]MapRow, error) {
+		switch id {
+		case 2:
+			<-release
+		case 3:
+			<-never
+		}
+
+		return blocked.store.read(ctx, id)
+	}, time.Minute)
+	blocked.idx = NewIndexWithOverflow(100, blocked.over)
+	blocked.add(1, 0, 1, holed(t, 3, 1, 100))
+	blocked.add(2, 1, 2, holed(t, 4, 1, 100))
+	blocked.add(3, 2, 3, holed(t, 5, 1, 100))
+	blocked.tip(3)
+
+	busy := blocked.idx.Snapshot().Main()
+	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(4, 16)))
+
+	start = time.Now()
+	require.Equal(t, Answer{Via: ViaUnread}, busy.LookupWait(t.Context(), Pack(3, 16)), "a queue that never idles bounds the wait")
+	require.Less(t, time.Since(start), 2*time.Second)
+
+	// Block 3 queues behind block 1 and is never read, so the queue never empties: the wait answers
+	// once block 1, its own, is read.
+	lookupWaitBound = time.Minute
+	require.Equal(t, Answer{Via: ViaUnread}, busy.Lookup(Pack(5, 16)))
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+
+	start = time.Now()
+	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "read back while the queue stays busy")
+	require.Less(t, time.Since(start), 10*time.Second)
 }

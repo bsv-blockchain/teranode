@@ -3,10 +3,12 @@ package lane
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -675,6 +677,55 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 	}
 
 	return v.lookupSpilled(ls, p)
+}
+
+// lookupWaitTries bounds LookupWait: how many times the overflow's reader may go idle with the row
+// still unread, as when its read fails, before it answers ViaUnread, as lanereader.JudgeTakenWait
+// does.
+const lookupWaitTries = 3
+
+// lookupWaitBound bounds all of one LookupWait's waits.
+var lookupWaitBound = 30 * time.Second
+
+// LookupWait is Lookup for a caller that may wait, such as block assembly's reload: while the answer
+// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's reader to settle a
+// block and asks again, until the row answers, the reader has gone idle lookupWaitTries times without
+// it, lookupWaitBound has passed or ctx ends. It asks after each block rather than waiting for the
+// whole queue, which other lookups can keep busy. A row that cannot be read back still answers
+// ViaUnread.
+func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
+	over := v.snap.over
+	if over == nil {
+		return v.Lookup(pos)
+	}
+
+	// Settled is taken before each look, so a read that lands between the look and the wait wakes it.
+	seen := over.Settled()
+
+	a := v.Lookup(pos)
+	if a.Via != ViaUnread {
+		return a
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, lookupWaitBound)
+	defer cancel()
+
+	for idles := 0; a.Via == ViaUnread && idles < lookupWaitTries; {
+		idle, err := over.WaitRead(waitCtx, seen)
+		if err != nil {
+			// The row may have been read as the wait ended.
+			return v.Lookup(pos)
+		}
+
+		if idle {
+			idles++
+		}
+
+		seen = over.Settled()
+		a = v.Lookup(pos)
+	}
+
+	return a
 }
 
 // lookupSpilled answers p from the spilled rows of the chain that cover it, once no held row took p.

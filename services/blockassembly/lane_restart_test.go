@@ -723,9 +723,15 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			}
 
 			if tc.name == "a child of a capped parent" {
-				require.True(t, tc.window.window.Wants(lane.Pack(1, 30)))
-				require.True(t, tc.window.window.Wants(lane.Pack(1, 12)), "capped, but read as the reload reads it")
-				require.False(t, tc.window.window.Wants(lane.Pack(1, 20)), "mined by block 1003's row")
+				wants := func(pos uint64) bool {
+					want, _ := tc.window.window.Wants(pos)
+
+					return want
+				}
+
+				require.True(t, wants(lane.Pack(1, 30)))
+				require.True(t, wants(lane.Pack(1, 12)), "capped, but read as the reload reads it")
+				require.False(t, wants(lane.Pack(1, 20)), "mined by block 1003's row")
 			}
 
 			// Only a run that ends done or no_qualifying_grant sets the last-run gauges and adds to the
@@ -1393,18 +1399,20 @@ func TestLaneCapCoverage(t *testing.T) {
 
 	// Blocks 900 to 905 are folded at tip 1010; 905 took positions. On the main chain the floor
 	// holds, so 905 is covered.
-	blocks, without := laneCapCoverage(s.ViewOfIDs(laneTestIDs(900, 1010)), laneTestIDs(900, 1010), 900, 905)
+	blocks, without, folded := laneCapCoverage(s.ViewOfIDs(laneTestIDs(900, 1010)), laneTestIDs(900, 1010), 900, 905)
 	require.Equal(t, uint64(6), blocks)
 	require.Equal(t, uint64(5), without)
+	require.Zero(t, folded)
 
 	// On a chain that ends below the floor's anchor the floor does not hold, so its folded rows
-	// cover nothing.
-	blocks, without = laneCapCoverage(s.ViewOfIDs(laneTestIDs(900, 905)), laneTestIDs(900, 905), 900, 905)
+	// cover nothing, and no wait brings them back.
+	blocks, without, folded = laneCapCoverage(s.ViewOfIDs(laneTestIDs(900, 905)), laneTestIDs(900, 905), 900, 905)
 	require.Equal(t, uint64(6), blocks)
 	require.Equal(t, uint64(6), without)
+	require.Equal(t, uint64(6), folded)
 
 	// Unfolded blocks with rows are covered either way.
-	_, without = laneCapCoverage(s.ViewOfIDs(laneTestIDs(900, 1005)), laneTestIDs(900, 1005), 1003, 1004)
+	_, without, _ = laneCapCoverage(s.ViewOfIDs(laneTestIDs(900, 1005)), laneTestIDs(900, 1005), 1003, 1004)
 	require.Zero(t, without)
 }
 
