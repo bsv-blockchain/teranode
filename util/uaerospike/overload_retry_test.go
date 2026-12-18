@@ -522,6 +522,7 @@ func TestRetryBatchOnOverload(t *testing.T) {
 
 			require.NotNil(t, undecided.Err, "the in-doubt record must not read as written")
 			require.True(t, undecided.Err.Matches(types.NO_RESPONSE))
+			require.True(t, undecided.Err.IsInDoubt(), "the stamped error says the write may have been applied")
 			require.True(t, undecided.InDoubt)
 		})
 	}

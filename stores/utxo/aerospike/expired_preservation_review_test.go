@@ -85,6 +85,7 @@ func TestProcessBatchExpiredPreservations_PartialBatchErrorStillFollowsUp(t *tes
 		wantErr   bool
 	}{
 		{"a failed batch", aerospike.ErrNetwork, aerospike.ErrNetwork, true},
+		{"a failed batch that left the record unfinished", nil, aerospike.ErrNetwork, true},
 		{"a record refused on its own", &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}, nil, true},
 		{"a record already gone", aerospike.ErrKeyNotFound, nil, false},
 	} {

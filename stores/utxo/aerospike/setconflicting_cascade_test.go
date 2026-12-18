@@ -257,7 +257,10 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 	t.Run("a conflicting create fails when its parent update fails as a whole", func(t *testing.T) {
 		*fx = *newTxFixtures(t)
 
-		_, err := store.Create(ctx, tests.ParentTx, 999)
+		grandparent := uniqueTx(tests.ParentTx.Clone())
+		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+
+		_, err := store.Create(ctx, grandparent, 999)
 		require.NoError(t, err)
 
 		var writes int
