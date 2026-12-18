@@ -2404,17 +2404,22 @@ func TestRunningCapReadsThroughTheBlockchainClient(t *testing.T) {
 // in the pool, or while a block set block assembly keeps already mines the child itself.
 func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 	for _, c := range []struct {
-		name         string
-		overParent   bool
-		keptAsMined  bool
-		wantReadmits bool
+		name        string
+		step        string
+		overParent  bool
+		keptAsMined bool
+		want        string
 	}{
-		{"neither", false, false, true},
-		{"a parent over the cap still pooled", true, false, false},
-		{"mined by a kept block set", false, true, false},
+		{"neither", "", false, false, "readmitted"},
+		{"a parent over the cap still pooled", "", true, false, "dropped"},
+		{"mined by a kept block set", "", false, true, "forgotten"},
+		{"mined by a kept block set, at lanes", "lanes", false, true, "forgotten"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
+			if c.step != "" {
+				f = newCapFixtureAt(t, c.step)
+			}
 
 			mined := createCapRecord(t, f.store.Store, 0x91, capFreshPosition)
 			child := createCapRecord(t, f.store.Store, 0x92, capFreshPosition+1)
@@ -2440,8 +2445,13 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{mined: capTestTip}
 
 			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
-			f.requireInPool(t, c.wantReadmits, child)
-			require.Equal(t, !c.wantReadmits, f.stp.capDropped[child].inpoints != nil)
+			f.requireInPool(t, c.want == "readmitted", child)
+			require.Equal(t, c.want == "dropped", f.stp.capDropped[child].inpoints != nil)
+
+			if c.want == "forgotten" {
+				require.Contains(t, f.stp.capReadmitFrom, child, "noted for its own dropped children")
+				require.Equal(t, c.step == "lanes", slices.Contains(f.stp.capUnlockPending, child), "at lanes no mined write clears its lock")
+			}
 		})
 	}
 }

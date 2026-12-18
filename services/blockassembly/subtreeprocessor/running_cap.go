@@ -696,6 +696,10 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 	}
 	stp.droppedMu.Unlock()
 
+	// the pool's count leaves them out only once the dropped set counts them (heldBase), so a reader of
+	// the held count never sees them in neither
+	stp.setTxCountFromSubtrees()
+
 	prometheusRunningCapDropped.WithLabelValues(capDropOverCap).Add(float64(len(roots)))
 
 	stp.logger.Infof("[runningCap] locked and dropped %d transactions over the cap at height %d and %d pooled descendants, the first %s", len(roots), height, descendants, roots[0])
@@ -764,11 +768,6 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 		stp.recordCapDropLocked(hash, drops[i])
 	}
 	stp.droppedMu.Unlock()
-
-	// the pool's count leaves out what was taken out, which the dropped set now counts (heldBase)
-	if len(all) != 0 {
-		stp.setTxCountFromSubtrees()
-	}
 
 	prometheusRunningCapDropped.WithLabelValues(capDropDescendant).Add(float64(len(descendants)))
 
@@ -1241,6 +1240,8 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 				walkAgain[hash] = struct{}{}
 			}
 		} else if descendants != 0 {
+			// recorded as dropped inside the call, so the pool's count can leave them out now
+			stp.setTxCountFromSubtrees()
 			stp.logger.Infof("[runningCap] %d transactions kept out on arrival were mined in a fork block; locked and dropped %d pooled descendants, the first parent %s", len(forkMined), descendants, forkMined[0])
 		}
 	}
@@ -1490,6 +1491,35 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 
 	refused := make(map[chainhash.Hash]struct{})
 	readmitted := make([]chainhash.Hash, 0, len(order))
+
+	// One a block block assembly moved onto already mined (a block set it keeps, recentMined) leaves
+	// the dropped set as a mined drop does at the move (forgetCapDropsMinedBy): noted for its children,
+	// which the kept set judges mined, and unlocked, as at lanes no mined write clears its lock.
+	recent := stp.recentMined.load()
+
+	stp.droppedMu.Lock()
+	for _, hash := range order {
+		if !inKeptSet(recent, hash) {
+			continue
+		}
+
+		refused[hash] = struct{}{}
+
+		d, kept := stp.capDropped[hash]
+		if !kept {
+			continue
+		}
+
+		delete(stp.capDropped, hash)
+		stp.addCapDroppedLocked(-1)
+		stp.noteCapReadmitLocked(hash, 0)
+		stp.queueCapUnlockLocked(hash)
+
+		if !d.locked {
+			stp.capPendingLock--
+		}
+	}
+	stp.droppedMu.Unlock()
 
 	for i, hash := range order {
 		if !ok[i] || slices.ContainsFunc(drops[i].inpoints.ParentTxHashes, func(parent chainhash.Hash) bool { _, no := refused[parent]; return no }) {
