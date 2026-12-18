@@ -456,6 +456,13 @@ type SubtreeProcessor struct {
 
 	// txCount tracks the total number of transactions processed
 	txCount atomic.Uint64
+	// heldTransferMu keeps heldBase from reading while a transaction moves between
+	// the pool and the running cap's dropped set.
+	heldTransferMu sync.RWMutex
+	// heldTransferHook runs at a transfer's overlapping count in tests only.
+	heldTransferHook func()
+	// heldReadHook runs while heldBase holds the transfer lock in tests only.
+	heldReadHook func()
 
 	// unminedLoading counts the loads and reloads of the unmined transactions in progress. While it
 	// is positive the held count reads at least the in-memory limit; see SetUnminedLoading.
@@ -4098,7 +4105,12 @@ func (stp *SubtreeProcessor) AddPositionedBatchBounded(nodes []subtreepkg.Node, 
 // load completes and makes Kafka backpressure pause rather than drop. Block transactions stay
 // exempt from the limit.
 func (stp *SubtreeProcessor) heldBase() int64 {
+	stp.heldTransferMu.RLock()
 	count := int64(stp.txCount.Load()) + stp.capDroppedCount.Load() // nolint:gosec
+	if stp.heldReadHook != nil {
+		stp.heldReadHook()
+	}
+	stp.heldTransferMu.RUnlock()
 
 	if stp.unminedLoading.Load() > 0 {
 		return max(count, stp.queue.maxHeld)

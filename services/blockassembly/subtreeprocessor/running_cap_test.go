@@ -696,6 +696,14 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 
 			overBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropOverCap))
 			descBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))
+			transfers := 0
+			f.stp.heldTransferHook = func() {
+				transfers++
+				if f.stp.heldTransferMu.TryRLock() {
+					f.stp.heldTransferMu.RUnlock()
+					t.Error("queue admission could read the overlapping pool-to-drop count")
+				}
+			}
 
 			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
 
@@ -710,6 +718,7 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 
 				return
 			}
+			require.Positive(t, transfers)
 
 			f.requireInPool(t, false, stuck, child, grandchild)
 
@@ -722,6 +731,12 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 			require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-descBefore, 0)
 			require.Equal(t, int64(3), f.stp.capDroppedCount.Load())
 			require.InDelta(t, 3, promtestutil.ToFloat64(prometheusRunningCapDroppedSet), 0, "the gauge follows the set")
+			f.stp.heldReadHook = func() {
+				if f.stp.heldTransferMu.TryLock() {
+					f.stp.heldTransferMu.Unlock()
+					t.Error("queue admission read the held count without the transfer lock")
+				}
+			}
 			require.Equal(t, int64(f.stp.txCount.Load())+3, f.stp.heldBase(), "the in-memory limit counts the dropped set") //nolint:gosec
 
 			count := f.stp.txCount.Load()
@@ -995,7 +1010,16 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 		f.store.failWith(nil)
 		snapshot := f.stp.GetPrecomputedMiningData()
+		forkTransfers := 0
+		f.stp.heldTransferHook = func() {
+			forkTransfers++
+			if f.stp.heldTransferMu.TryRLock() {
+				f.stp.heldTransferMu.RUnlock()
+				t.Error("queue admission could read the overlapping fork-drop count")
+			}
+		}
 		f.stp.lockPendingCapDrops(t.Context())
+		require.Positive(t, forkTransfers)
 		require.Zero(t, f.stp.capPendingLock)
 		f.requireInPool(t, false, child, grandchild)
 		require.NotSame(t, snapshot, f.stp.GetPrecomputedMiningData(), "the mining snapshot is replaced after the removal")
@@ -1956,8 +1980,18 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	f.store.mu.Lock()
 	f.store.reads = 0
 	f.store.mu.Unlock()
+	readmitTransfers := 0
+	f.stp.heldTransferHook = func() {
+		readmitTransfers++
+		if f.stp.heldTransferMu.TryRLock() {
+			f.stp.heldTransferMu.RUnlock()
+			t.Error("queue admission could read the overlapping drop-to-pool count")
+		}
+	}
 
 	f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
+	require.Positive(t, readmitTransfers)
+	f.stp.heldTransferHook = nil
 
 	f.store.mu.Lock()
 	require.GreaterOrEqual(t, f.store.reads, 4, "read in batches of capReadmitReadKeys")
