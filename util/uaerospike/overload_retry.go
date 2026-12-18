@@ -117,7 +117,8 @@ func isOverloadError(err aerospike.Error) bool {
 // retryOnOverload runs do, retrying with capped exponential backoff while it
 // keeps failing with an overload result code, until the configured maxElapsed
 // budget is spent. Any other outcome — success or a non-overload error — is
-// returned immediately. The connection-semaphore permit is released during
+// returned immediately, and so is a write whose error chain does not show that
+// it was never applied (see neverApplied), since resending it could apply it twice. The connection-semaphore permit is released during
 // each backoff sleep and re-acquired before the retry: the server isn't
 // seeing the op while we sleep, so holding the slot would only starve other
 // callers (see the loop body and reacquirePermit).
@@ -134,9 +135,9 @@ func (c *Client) sleepOrAbort(d time.Duration) bool {
 	}
 }
 
-func (c *Client) retryOnOverload(do func() aerospike.Error) aerospike.Error {
+func (c *Client) retryOnOverload(write bool, do func() aerospike.Error) aerospike.Error {
 	err := do()
-	if err == nil || !isOverloadError(err) || !c.overloadRetry.enabled() {
+	if err == nil || !isOverloadError(err) || !c.overloadRetry.enabled() || (write && !neverApplied(err)) {
 		return err
 	}
 
@@ -183,7 +184,7 @@ func (c *Client) retryOnOverload(do func() aerospike.Error) aerospike.Error {
 
 		c.stats.overloadRetryStat.AddTime(start)
 
-		if err == nil || !isOverloadError(err) {
+		if err == nil || !isOverloadError(err) || (write && !neverApplied(err)) {
 			return err
 		}
 	}
@@ -216,7 +217,7 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 	// non-overload failure outlives the retries (see the success exit below).
 	firstErr := err
 
-	failed := overloadedRecords(records, isOverloadError(err))
+	failed := overloadedRecords(records, err)
 	if len(failed) == 0 {
 		return err
 	}
@@ -272,7 +273,7 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 			return err
 		}
 
-		failed = overloadedRecords(failed, isOverloadError(err))
+		failed = overloadedRecords(failed, err)
 		if len(failed) == 0 {
 			// No overloaded records remain. A residual BATCH_FAILED from the
 			// last attempt means a non-overload record failure surfaced
@@ -296,21 +297,29 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 }
 
 // overloadedRecords returns the subset of records that must be resubmitted.
-// includeUnfinished covers client-side rejections (e.g. the MAX_ERROR_RATE
-// breaker) where the call failed as a whole and unprocessed records still
-// carry their initial NO_RESPONSE result code. A record sent on its own to its
-// node carries the error of a single command, where the overload code can sit
-// under MAX_RETRIES_EXCEEDED, so its error chain is checked too. No record is
-// resent when its write may have been applied by an earlier attempt (in doubt,
-// or a timeout in the chain): resending a write that is not idempotent could
-// apply it twice.
-func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished bool) []aerospike.BatchRecordIfc {
+// When the call failed as a whole with an overload code (for example the MAX_ERROR_RATE
+// breaker), unprocessed records still carry their initial NO_RESPONSE result code and are
+// included. A record sent on its own to its node carries the error of a single command, where
+// the overload code can sit under MAX_RETRIES_EXCEEDED, so its error chain is checked too. No
+// record is resent when its write may have been applied by an earlier attempt: resending a write
+// that is not idempotent could apply it twice. The client's InDoubt flag alone cannot decide this,
+// because it also marks writes the breaker refused before sending, so a write flagged in doubt is
+// still resent when its error chain shows that no attempt reached the server (see neverApplied).
+// An unfinished record has no error of its own; the call's error stands for it.
+func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Error) []aerospike.BatchRecordIfc {
+	includeUnfinished := isOverloadError(callErr)
+
 	var failed []aerospike.BatchRecordIfc
 
 	for _, rec := range records {
 		br := rec.BatchRec()
 
-		mayHaveApplied := br.InDoubt || (br.Err != nil && br.Err.Matches(types.TIMEOUT))
+		chain := br.Err
+		if chain == nil {
+			chain = callErr
+		}
+
+		mayHaveApplied := (br.InDoubt || (br.Err != nil && br.Err.Matches(types.TIMEOUT))) && !neverApplied(chain)
 
 		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
@@ -340,6 +349,52 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished boo
 	}
 
 	return failed
+}
+
+// neverApplied reports whether err's chain shows that no attempt can have applied the write.
+// Every link must be a refusal that leaves the write unapplied: DEVICE_OVERLOAD (the server
+// refused it), MAX_ERROR_RATE (the breaker refused it before sending) or MAX_RETRIES_EXCEEDED
+// (the client stopped after such refusals). The links of each node must also cover every attempt
+// from the first, because a failed batch keeps only the last error of all but one node, and an
+// attempt missing from the chain may have timed out after sending. Anything else, including a
+// timeout, a network error or an error that is not the client's, counts as may have applied.
+func neverApplied(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	attempts := map[*aerospike.Node]map[int]bool{}
+
+	for link := err; link != nil; {
+		ae, ok := link.(*aerospike.AerospikeError)
+		if !ok {
+			return false
+		}
+
+		switch ae.ResultCode {
+		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE, types.MAX_RETRIES_EXCEEDED:
+		default:
+			return false
+		}
+
+		if attempts[ae.Node] == nil {
+			attempts[ae.Node] = map[int]bool{}
+		}
+
+		attempts[ae.Node][ae.Iteration] = true
+
+		link = ae.Unwrap()
+	}
+
+	for _, seen := range attempts {
+		for i := 0; i < len(seen); i++ {
+			if !seen[i] {
+				return false
+			}
+		}
+	}
+
+	return true
 }
 
 // hasResidualNonOverloadFailure reports whether any record still carries a
