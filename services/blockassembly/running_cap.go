@@ -359,6 +359,9 @@ func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) erro
 var (
 	reloadCapLockTimeout = 10 * time.Second
 	reloadCapLockChunk   = 4096
+	// reloadHeldReadKeys is the keys a read of which locked records still exist asks for at once,
+	// below Aerospike's 5,000-key batch limit
+	reloadHeldReadKeys = 1000
 )
 
 // lockReloadSkipped locks r.toLock (LockUnmined) and forgets those mined on the longest chain since
@@ -518,3 +521,48 @@ const (
 	reloadCapCounted    = "counted"
 	reloadCapSkipped    = "skipped"
 )
+
+// unlockLoaded unlocks the records a load read locked. At lanes the cap's lock keeps a record's delete
+// height, so the pruner can delete a mined record the load read locked before the unlock reaches it,
+// and an unlock batch holding one fails whole: then the records the store still holds are unlocked
+// again. The read of them runs within one reloadCapLockTimeout and stops between batches once that
+// passes or ctx ends; a read that fails or stops returns the unlock's error, and a record whose own
+// read fails is unlocked again with those held.
+func (b *BlockAssembler) unlockLoaded(ctx context.Context, hashes []chainhash.Hash) error {
+	err := b.utxoStore.SetLocked(ctx, hashes, false)
+	if err == nil || !errors.Is(err, errors.ErrTxNotFound) {
+		return err
+	}
+
+	reads := make([]*utxo.UnresolvedMetaData, len(hashes))
+	for i, hash := range hashes {
+		reads[i] = &utxo.UnresolvedMetaData{Hash: hash, Idx: i, Fields: []fields.FieldName{fields.UnminedSince}}
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, reloadCapLockTimeout)
+	defer cancel()
+
+	for start := 0; start < len(reads); start += reloadHeldReadKeys {
+		if readCtx.Err() != nil {
+			return err
+		}
+
+		if readErr := b.utxoStore.BatchDecorate(readCtx, reads[start:min(start+reloadHeldReadKeys, len(reads))], fields.UnminedSince); readErr != nil {
+			return err
+		}
+	}
+
+	held := make([]chainhash.Hash, 0, len(hashes))
+
+	for i, r := range reads {
+		if r.Err == nil || !errors.Is(r.Err, errors.ErrTxNotFound) {
+			held = append(held, hashes[i])
+		}
+	}
+
+	if len(held) == 0 {
+		return nil
+	}
+
+	return b.utxoStore.SetLocked(ctx, held, false)
+}

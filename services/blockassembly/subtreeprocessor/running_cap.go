@@ -330,24 +330,33 @@ func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.H
 }
 
 // capHeld is hashes less those whose records the store no longer holds, read capReadmitReadKeys at a
-// time: at lanes the pruner can delete a locked record once its delete height passes, and an unlock
-// batch holding one fails whole. A read that fails keeps every hash.
+// time within one capStoreTimeout: at lanes the pruner can delete a locked record once its delete
+// height passes, and an unlock batch holding one fails whole. A read that fails keeps every hash, and
+// one cut off by the deadline or a cancel keeps those not read.
 func (stp *SubtreeProcessor) capHeld(ctx context.Context, hashes []chainhash.Hash) []chainhash.Hash {
+	ctx, cancel := context.WithTimeout(ctx, capStoreTimeout)
+	defer cancel()
+
 	reads := make([]*utxostore.UnresolvedMetaData, len(hashes))
 	for i, hash := range hashes {
 		reads[i] = &utxostore.UnresolvedMetaData{Hash: hash, Idx: i, Fields: []fields.FieldName{fields.UnminedSince}}
 	}
 
-	for start := 0; start < len(reads); start += capReadmitReadKeys {
-		if err := stp.utxoStore.BatchDecorate(ctx, reads[start:min(start+capReadmitReadKeys, len(reads))], fields.UnminedSince); err != nil {
+	read := 0
+
+	for read < len(reads) && ctx.Err() == nil {
+		end := min(read+capReadmitReadKeys, len(reads))
+		if err := stp.utxoStore.BatchDecorate(ctx, reads[read:end], fields.UnminedSince); err != nil {
 			return hashes
 		}
+
+		read = end
 	}
 
 	held := make([]chainhash.Hash, 0, len(hashes))
 
 	for i, r := range reads {
-		if r.Err == nil || !errors.Is(r.Err, errors.ErrTxNotFound) {
+		if i >= read || r.Err == nil || !errors.Is(r.Err, errors.ErrTxNotFound) {
 			held = append(held, hashes[i])
 		}
 	}
@@ -1636,10 +1645,10 @@ var capReadmitReadKeys = 4096
 // transaction set is still kept, recentMined), or mined on the longest chain in the store. One the
 // store does not hold, or a parent it does not hold, may not. It reads the store in batches of at most
 // capReadmitReadKeys keys; tip is the block the pool sits on. waiting marks one that may not yet only
-// because the lane index cannot judge a parent until it holds more rows (judgeParent): it is tried
-// again at the next block. A record that alone cannot be read, or at lanes judged, keeps out the one
-// it decides and returns the first such error as retry; a failed batch read or block lookup returns
-// err and no answers.
+// because the lane index cannot judge its own position or a parent's now (judge, judgeParent): it is
+// tried again at the next block. A record that alone cannot be read, or at lanes judged, keeps out the
+// one it decides and returns the first such error as retry; a failed batch read or block lookup
+// returns err and no answers.
 func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]uint32) (ok, waiting []bool, retry, err error) {
 	inOrder := make(map[chainhash.Hash]struct{}, len(order))
 	for _, hash := range order {
@@ -1694,7 +1703,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	blockHeights := make(map[uint32]uint32)
 
 	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 3 for
-	// a parent the lane index cannot judge until it holds more rows, 0 else
+	// one the lane index cannot judge, or a parent it cannot judge until it holds more rows, 0 else
 	state := func(hash chainhash.Hash, parent bool) (int, error) {
 		r := reads[at[hash]]
 		if r.Err != nil {
@@ -1719,7 +1728,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 			case capLaneMined:
 				return 2, nil
 			case capLaneUnjudged:
-				return 0, errors.NewProcessingError("the lane index cannot judge whether %s is mined on block assembly's chain", hash)
+				return 3, nil
 			default:
 				return 1, nil
 			}
@@ -1747,7 +1756,8 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	}
 
 	for i, hash := range order {
-		ok[i] = stateOf(hash, false) == 1
+		own := stateOf(hash, false)
+		ok[i], waiting[i] = own == 1, own == 3
 
 		if ok[i] && era != nil {
 			validated, err := stp.capValidatedHeight(ctx, reads[at[hash]].Data, tip, blockHeights)
@@ -2169,7 +2179,9 @@ func (stp *SubtreeProcessor) restoreCatchUpCapDrops() (finish func()) {
 	stp.capCatchUpForgotten = nil
 
 	if !moved {
-		return func() {}
+		return func() {
+			// no block in the rolled-back catch-up recorded a move, so there are no move records to put back
+		}
 	}
 
 	both := capMovesOf(before, current)

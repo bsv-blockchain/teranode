@@ -5454,7 +5454,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// unlock any locked transactions
 	if len(lockedTransactions) > 0 {
-		if err = b.utxoStore.SetLocked(ctx, lockedTransactions, false); err != nil {
+		if err = b.unlockLoaded(ctx, lockedTransactions); err != nil {
 			return errors.NewProcessingError("[BlockAssembler] failed to unlock %d unmined transactions so block assembly cannot start on this attempt; the store error below names the transaction and the record that rejected the unlock: %v", len(lockedTransactions), err)
 		} else {
 			b.logger.Infof("[BlockAssembler] unlocked %d previously locked unmined transactions", len(lockedTransactions))
@@ -6450,7 +6450,7 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 
 	// Unlock any locked transactions
 	if len(lockedTransactions) > 0 {
-		if err = b.utxoStore.SetLocked(ctx, lockedTransactions, false); err != nil {
+		if err = b.unlockLoaded(ctx, lockedTransactions); err != nil {
 			return errors.NewProcessingError("[BlockAssembler] failed to unlock %d unmined transactions so block assembly cannot start on this attempt; the store error below names the transaction and the record that rejected the unlock: %v", len(lockedTransactions), err)
 		}
 		b.logger.Infof("[BlockAssembler] unlocked %d previously locked unmined transactions", len(lockedTransactions))
