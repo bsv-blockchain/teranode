@@ -2386,6 +2386,24 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	}
 }
 
+// A reset that moves back the block a re-admission note trusts stops trusting it, as a reorg does,
+// so a reset that fails before its reload clears the notes leaves none trusted.
+func TestRunningCapResetDistrustsTheNotesOfTheBlocksItMovesBack(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	movedBack, stays := capTxHash("parent-mined-by-a-moved-back-block"), capTxHash("parent-mined-below")
+	f.stp.capReadmitFrom = map[chainhash.Hash]uint32{movedBack: capTestTip - 1, stays: capTestTip - 2}
+
+	missing := capTxHash("missing-reset-subtree")
+	back := []*model.Block{{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9003), Subtrees: []*chainhash.Hash{&missing}}}
+
+	_ = f.stp.reset(prevBlockHeader, back, nil, false, nil)
+
+	f.stp.droppedMu.Lock()
+	defer f.stp.droppedMu.Unlock()
+	require.Equal(t, map[chainhash.Hash]uint32{movedBack: 0, stays: capTestTip - 2}, f.stp.capReadmitFrom)
+}
+
 // Without a reader option the processor reads the cap through its blockchain client.
 func TestRunningCapReadsThroughTheBlockchainClient(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
