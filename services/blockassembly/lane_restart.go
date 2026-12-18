@@ -505,7 +505,7 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 		return res
 	}
 
-	res.capBlocks, res.capBlocksWithoutRows = laneCapCoverage(j.view, t.ids, min(capHeight, c.ScanHeight), t.targetHeight)
+	res.capBlocks, res.capBlocksWithoutRows, _ = laneCapCoverage(j.view, t.ids, min(capHeight, c.ScanHeight), t.targetHeight)
 
 	// The read is the reload's at rows: a record that would be loaded comes with its parents, an
 	// external one's from its file, so the run costs what that reload would.
@@ -574,8 +574,8 @@ func laneWindowStart(c *lane.Cap) time.Time {
 
 // laneCapCoverage counts the target chain's blocks from fromHeight, the scan height, to
 // targetHeight, and those the view has no usable rows for: not loaded, without rows, or folded on a
-// chain the floors do not hold.
-func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetHeight uint32) (blocks, withoutRows uint64) {
+// chain the floors do not hold. folded counts the last, which no wait brings back.
+func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetHeight uint32) (blocks, withoutRows, folded uint64) {
 	blocks = uint64(targetHeight-fromHeight) + 1
 	covered := uint64(0)
 	s := v.Snapshot()
@@ -587,12 +587,16 @@ func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetH
 		}
 
 		state, _ := s.Block(id)
-		if state == lane.BlockHasRows && (!s.Folded(id) || v.FloorValid()) {
+
+		switch {
+		case s.Folded(id) && !v.FloorValid():
+			folded++
+		case state == lane.BlockHasRows:
 			covered++
 		}
 	}
 
-	return blocks, blocks - min(blocks, covered)
+	return blocks, blocks - min(blocks, covered), folded
 }
 
 // laneJudge judges the window's records, as the reload at rows does, and holds the sample.

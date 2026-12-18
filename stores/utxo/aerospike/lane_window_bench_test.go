@@ -178,10 +178,10 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 	st, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 
-	walk, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Wants: func(pos uint64) bool {
+	walk, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Wants: func(pos uint64) (bool, lane.Answer) {
 		_, p := lane.Unpack(pos)
 
-		return p > minedTo
+		return p > minedTo, lane.Answer{}
 	}}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 

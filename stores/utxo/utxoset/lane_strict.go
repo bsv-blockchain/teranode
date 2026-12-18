@@ -42,10 +42,20 @@ func (s *Store) LaneStrict() bool {
 
 // spendsFailed is the error of a transaction whose spends had failures, failures of n with first
 // the first: the strict lane refusal when one input has it, since that is a fault of this node's
-// data and not of the transaction, otherwise the UtxoError aggregate callers match on.
+// data and not of the transaction, otherwise the UtxoError aggregate callers match on. It wraps a
+// pruned-replay refusal (utxo.IsReplayAnswer) in place of first when an input has one, as the
+// Aerospike store orders it first (utxo.ReplayRejectionsFirst), so a block path sees the replay.
 func spendsFailed(spends []*utxo.Spend, failures, n int, first error) error {
 	if laneErr := utxo.FirstLaneParentMissing(spends); laneErr != nil {
 		return laneErr
+	}
+
+	for _, sp := range spends {
+		if sp != nil && utxo.IsReplayAnswer(sp.Err) {
+			first = sp.Err
+
+			break
+		}
 	}
 
 	return errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", failures, n, first)

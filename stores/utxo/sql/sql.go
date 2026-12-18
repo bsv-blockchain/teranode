@@ -4925,6 +4925,12 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.Delete(ctx, hash)
 }
 
+// DeleteCompleteAndUnspend runs the delete and the reversal as separate calls
+// (utxo.DeleteCompleteThenUnspend).
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 // EndCreateFirstRollback is DeleteComplete here. The SQL store has no tentative state, so
 // BeginCreateFirstRollback never marks a record and nothing calls this for one.
 func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
