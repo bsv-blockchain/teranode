@@ -566,15 +566,21 @@ func TestRunningCapReloadClosesSkippedOverTheSort(t *testing.T) {
 		}
 	})
 
-	t.Run("the cap only counts", func(t *testing.T) {
-		s, _ := sorted(t)
-		r := &reloadCap{skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+	// where the cap only counts, or acts and skipped nothing, nothing is read
+	for name, r := range map[string]*reloadCap{
+		"the cap only counts":           {skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}},
+		"the cap acts and skipped none": {acts: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := sorted(t)
+			skipped := len(r.skipped)
 
-		reads, err := r.closeSkippedOver(t.Context(), s, func() { require.Fail(t, "nothing is read") })
-		require.NoError(t, err)
-		require.Zero(t, reads)
-		require.Len(t, r.skipped, 1)
-	})
+			reads, err := r.closeSkippedOver(t.Context(), s, func() { require.Fail(t, "nothing is read") })
+			require.NoError(t, err)
+			require.Zero(t, reads)
+			require.Len(t, r.skipped, skipped)
+		})
+	}
 
 	t.Run("a failed read fails the reload", func(t *testing.T) {
 		s, _ := sorted(t)

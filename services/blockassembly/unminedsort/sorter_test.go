@@ -343,6 +343,15 @@ func TestSorter_CallbackErrorAborts(t *testing.T) {
 	boom := errors.NewProcessingError("boom")
 	calls := 0
 
+	err = s.Scan(context.Background(), func(*utxo.UnminedTransaction) error {
+		calls++
+		return boom
+	})
+	require.ErrorIs(t, err, boom, "a scan stops at its callback's error")
+	require.Equal(t, 1, calls)
+
+	calls = 0
+
 	err = s.Drain(context.Background(), 100, func([]*utxo.UnminedTransaction, []uint32) error {
 		calls++
 		return boom
@@ -806,6 +815,7 @@ func TestSorter_SpillErrorIsSticky(t *testing.T) {
 	}
 
 	require.Error(t, s.Add(in[next].createdAt, in[next].node, nil, 0), "an Add after a failed spill fails too")
+	require.ErrorContains(t, s.Scan(context.Background(), func(*utxo.UnminedTransaction) error { return nil }), "creating run", "a scan returns the failed spill's error")
 	require.Error(t, s.Drain(context.Background(), 100, func([]*utxo.UnminedTransaction, []uint32) error { return nil }))
 }
 
