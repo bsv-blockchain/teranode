@@ -188,7 +188,8 @@ type Chain struct {
 	FromHeight uint32
 
 	// Namespace, when set, has the audit check what the reserved lanes hold against the recorded
-	// conversion segments. The conversion sets it; a plain audit leaves it nil.
+	// conversion segments. The conversion sets it, and so does an audit of a store with recorded
+	// segments; an audit of a store with none leaves it nil.
 	Namespace *Namespace
 
 	main     *roaring.Bitmap

@@ -1549,6 +1549,24 @@ func TestMinedStepRowsRule(t *testing.T) {
 			proof:   true,
 		},
 		{
+			// A mined write that cannot say a member's position proves nothing about the stored rows.
+			name: "a converted block whose mined write cannot say a member's position, its mined_set cleared once, at strict lane input",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRowsThenFiles(t, f, dropOnePosition)
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+
+				gate := &strictGateStores{}
+				gate.unread.Store(true)
+				f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: gate}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			checked:        true,
+			outcome:        lane.MembershipPartial,
+			errNot:         "disagree",
+		},
+		{
 			// Stored rows listing a position no member holds are refused, as built rows would be.
 			name: "a block whose stored rows list a position no member holds, its mined_set cleared once, at strict lane input",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {

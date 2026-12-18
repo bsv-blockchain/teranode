@@ -245,11 +245,17 @@ type killChain struct {
 	waitAdd    int // the addition that waits, as on a lock another session holds, until its deadline
 
 	badRows uint32 // a block whose rows fail their check
+	// undecodable is a block whose rows are read but do not decode.
+	undecodable uint32
 }
 
 func (k *killChain) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
 	if k.badRows != 0 && blockID == k.badRows {
 		return nil, errors.NewProcessingError("block %d's rows fail their check", blockID)
+	}
+
+	if k.undecodable != 0 && blockID == k.undecodable {
+		return []lane.MapRow{{Lane: 3, First: 1, Last: 9, FirstHole: 2, Tag: lane.RowTagRoaring64, HoleData: []byte{1, 2, 3}}}, nil
 	}
 
 	return k.SQL.LaneMapRows(ctx, blockID)
@@ -737,17 +743,25 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 		require.Equal(t, holedOrWhole(t, 3, 5), rows, "nothing repaired")
 	})
 
-	t.Run("a block whose rows fail their check", func(t *testing.T) {
-		c, store := setup(t)
+	for _, bad := range []struct {
+		name  string
+		chain func(c *laneConversionHarness) *killChain
+	}{
+		{name: "a block whose rows fail their check", chain: func(c *laneConversionHarness) *killChain { return &killChain{SQL: c.chain, badRows: c.second} }},
+		{name: "a block whose rows do not decode", chain: func(c *laneConversionHarness) *killChain { return &killChain{SQL: c.chain, undecodable: c.second} }},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			c, store := setup(t)
 
-		out, err := c.runWriting(&killChain{SQL: c.chain, badRows: c.second}, store, "m")
-		require.Error(t, err, out)
-		require.Contains(t, out, repairLine, "the repair is listed")
+			out, err := c.runWriting(bad.chain(c), store, "m")
+			require.Error(t, err, out)
+			require.Contains(t, out, repairLine, "the repair is listed")
 
-		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
-		require.NoError(t, err)
-		require.Equal(t, holedOrWhole(t, 3, 5), rows, "and not written")
-	})
+			rows, err := c.chain.LaneMapRows(c.ctx, c.first)
+			require.NoError(t, err)
+			require.Equal(t, holedOrWhole(t, 3, 5), rows, "and not written")
+		})
+	}
 
 	t.Run("a scan with a fault", func(t *testing.T) {
 		c, store := setup(t)

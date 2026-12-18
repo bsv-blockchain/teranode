@@ -124,6 +124,7 @@ func repairRows(ctx context.Context, src laneConversionChain, view *dryRunRows, 
 
 		byLane, err := rowPositions(rows)
 		if err != nil {
+			unchecked++
 			continue
 		}
 

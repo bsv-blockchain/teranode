@@ -1011,7 +1011,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 			return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was numbered, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, left)
 		}
 
-		if err = refuseUnwritable(ctx, src, chain, tally, out, left); err != nil {
+		if err = refuseUnwritable(ctx, src, chain, tally, out, recorded, left); err != nil {
 			return err
 		}
 
@@ -1068,7 +1068,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	if opts.dryRun && opts.writes && !opts.countOnly && incomplete == 0 {
 		// The writing run's checks, with or without gaps, so a dry run never promises what it refuses.
 		// A count-only dry run checks what --count-only does, which writes no position.
-		if err = refuseUnwritable(ctx, src, chain, tally, out, left); err != nil {
+		if err = refuseUnwritable(ctx, src, chain, tally, out, recorded, left); err != nil {
 			return err
 		}
 
@@ -1172,7 +1172,7 @@ var conversionWritesClose = map[audit.Count]bool{
 // or a genesis block whose rows the lane 255 position 1 row for a parent with no rows could not be
 // added to. Repairs (repairRows) run before it and may already be written. A dry run refuses the
 // same, so it never promises writes the writing run would not make.
-func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Chain, tally *audit.Tally, out io.Writer, left string) error {
+func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Chain, tally *audit.Tally, out io.Writer, recorded, left string) error {
 	if n := unfinishedBlocks(chain); n > 0 {
 		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be numbered in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was numbered", n)
 	}
@@ -1190,7 +1190,7 @@ func refuseUnwritable(ctx context.Context, src audit.RowSource, chain *audit.Cha
 		}
 
 		if !held {
-			return errors.NewProcessingError("%d spent slots and parent copies hold lane %d position %d, and the genesis block has no row for it, which happens when the blockchain database is restored apart from the UTXO store; restore both from the same point; no segment was recorded and nothing numbered, and %s", n, lane.BackfillLane, lane.BackfillSlotSentinel, left)
+			return errors.NewProcessingError("%d spent slots and parent copies hold lane %d position %d, and the genesis block has no row for it, which happens when the blockchain database is restored apart from the UTXO store; restore both from the same point; %s, nothing was numbered, and %s", n, lane.BackfillLane, lane.BackfillSlotSentinel, recorded, left)
 		}
 	}
 
