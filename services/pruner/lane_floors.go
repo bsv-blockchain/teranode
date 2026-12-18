@@ -16,8 +16,8 @@ import (
 // computes each lane's floor from the lane map alone (lanereader.ComputeFloors) at the anchor 100
 // blocks (the settle depth) below the tip, and stores every lane's floor there, moved or not. A
 // floor at the newest anchor for every lane keeps each run's walk to the blocks since the last run,
-// one block in normal running. The store deletes a lane's floors more than 200 blocks, or the
-// retention height, below its newest one. It runs on its own goroutine, the lane floor worker, for
+// one block in normal running. The store deletes a lane's floors more than the lane index's fold
+// depth plus 100 blocks below its newest one, 388 at the default retention of 288. It runs on its own goroutine, the lane floor worker, for
 // every UTXO store: the processor hands it each cycle's signal once the cycle's start conditions
 // pass, as it does the stamp worker, and goes on to the pruning phases without waiting.
 //

@@ -286,7 +286,7 @@ SELECT k FROM claim`
 // stops a historical re-offer there. It runs only where the spends come before the create: a
 // below-checkpoint list that creates a transaction before spending (netBelowChunk) is not refused.
 // A coinbase has no spends to replay, so nothing stops a re-offer of a retired coinbase whose
-// outputs are all spent.
+// outputs are all spent, and the re-offer writes those outputs again unspent, maturing from its height.
 const referenceClaimReach = 2_016
 
 // claimFloor is the lower bound, a height, of the create claims' containment probe: a scalar

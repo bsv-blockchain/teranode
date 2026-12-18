@@ -1276,6 +1276,14 @@ func TestLanesRetiredFullySpentCoinbaseIsCreatedAgain(t *testing.T) {
 	_, err = s.Create(ctx, cb, 1_728, utxo.WithSetCoinbase(true), utxo.WithLanePosition(cbPos))
 	require.NoError(t, err, "nothing refuses the re-offer")
 	require.Equal(t, 1, rowCount(t, s, ctx, "utxo", cb), "its spent output is back")
+
+	other := childOf(t, cb, 0)
+	other.Outputs[0].Satoshis-- // not the retired spender: a transaction the store never saw
+	_, _, err = s.SpendAndCreate(ctx, other, 1_827, utxo.WithLanePosition(lane.Pack(7, 409)))
+	require.ErrorIs(t, err, errors.ErrTxCoinbaseImmature, "the re-created output matures 100 blocks after the re-create")
+	_, _, err = s.SpendAndCreate(ctx, other, 1_828, utxo.WithLanePosition(lane.Pack(7, 409)))
+	require.NoError(t, err, "then a new transaction spends it")
+	require.Zero(t, rowCount(t, s, ctx, "utxo", cb))
 }
 
 // At lanes a spend-only replay of a retired transaction passes, so the unwind after a shed finds nothing

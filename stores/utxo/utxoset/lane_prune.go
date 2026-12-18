@@ -883,8 +883,8 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // live outputs. Two routes create it again: a below-checkpoint list that also holds its parent
 // creates before any spend is read (netBelowChunk), and a create-only conflicting write after
 // ErrSpent, when its parent keeps live outputs. A coinbase has no spends to replay, so any create
-// writes a retired coinbase again once its outputs are all spent. young counts the settled rows kept
-// so.
+// writes a retired coinbase again once its outputs are all spent, its outputs unspent. young counts
+// the settled rows kept so.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 
