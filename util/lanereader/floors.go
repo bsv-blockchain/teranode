@@ -29,16 +29,17 @@ import (
 // Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
 // a block's rows before it sets the flag, so an unfinished block may still get rows, which a floor
 // that passed it would never fold. Such a block fails the call, and no floor is made at the anchor.
-// A later floor reads again only the rows ending above the floor before it, so rows added to a block
-// at or below a stored floor's anchor, ending at or below that floor, would never be folded. The
-// store prevents it: a row insert for a block at least the lane depth deep deletes its lanes' floors anchored at
-// or above the block and bumps the late-rows count, which refuses floors computed before it
-// (stores/blockchain/sql markLateRows), whichever writer inserts the rows. A lane the delete left
-// with no floor is computed from position 1 when the caller asks about lanes with no floor
-// (askUnfloored), as the pruner does after the count moves. The seeder writes rows for
-// blocks already marked mined, so it relies on its documented procedure of running with the node's
-// services stopped; beside a live pruner, a row it inserts at 99 deep can commit after a floor at
-// that block was stored.
+// A later floor reads again only the rows ending above the floor before it, so rows added to a
+// block at or below a stored floor's anchor, ending at or below that floor, would never be folded.
+// The store prevents it: a row insert for a block at least the lane depth deep, or under a stored
+// floor's anchor on its chain, deletes its lanes' floors anchored at or above the block and bumps
+// the late-rows count, which refuses floors computed before it (stores/blockchain/sql
+// markLateRows), whichever writer inserts the rows. A lane the delete left with no floor is
+// computed from position 1 when the caller asks about lanes with no floor (askUnfloored), as the
+// pruner does after the count moves. The seeder writes rows for blocks already marked mined, so it
+// relies on its documented procedure of running with the node's services stopped; beside a live
+// pruner, a row it inserts one block short of the lane depth can commit after a floor at that block
+// was stored.
 //
 // The loader reads no lease, hand-out or close data, and no restore gap: FloorSource has none.
 

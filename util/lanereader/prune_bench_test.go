@@ -21,11 +21,12 @@ const pruneBenchLanes = 17
 // pruneBenchCandidates is how many parents a benchmark cycles through.
 var pruneBenchCandidates = 100_000
 
-// buildPruneBenchReader loads blocks 1 to blocks, each taking takes(lane, block) in every lane.
-func buildPruneBenchReader(b *testing.B, blocks uint32, takes func(laneNum uint8, block uint32) *roaring64.Bitmap) *Reader {
+// buildPruneBenchReader loads blocks 1 to blocks, each taking takes(lane, block) in every lane, into
+// an index folding at depth.
+func buildPruneBenchReader(b *testing.B, blocks, depth uint32, takes func(laneNum uint8, block uint32) *roaring64.Bitmap) *Reader {
 	b.Helper()
 
-	idx := lane.NewIndex(testFoldDepth)
+	idx := lane.NewIndex(depth)
 
 	for blk := uint32(1); blk <= blocks; blk++ {
 		var rows []lane.MapRow
@@ -46,7 +47,7 @@ func buildPruneBenchReader(b *testing.B, blocks uint32, takes func(laneNum uint8
 		require.NoError(b, idx.SetTip(pruneBlockHash(blk)))
 	}
 
-	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
+	r := newReader(ulogger.TestLogger{}, nil, depth)
 	r.idx.Store(idx)
 
 	return r
@@ -54,7 +55,7 @@ func buildPruneBenchReader(b *testing.B, blocks uint32, takes func(laneNum uint8
 
 // runPruneBench times Judge over candidates in turn and reports the share of each answer and the
 // lookups per parent.
-func runPruneBench(b *testing.B, r *Reader, retention uint32, candidates []*PruneCandidate) {
+func runPruneBench(b *testing.B, r *Reader, candidates []*PruneCandidate) {
 	b.Helper()
 
 	j := r.PruneJudge(PruneStoreAerospike)
@@ -130,7 +131,7 @@ func BenchmarkPruneJudgeMainnet(b *testing.B) {
 		}
 	}
 
-	r := buildPruneBenchReader(b, blocks, func(l uint8, blk uint32) *roaring64.Bitmap { return taken[l][blk] })
+	r := buildPruneBenchReader(b, blocks, testFoldDepth, func(l uint8, blk uint32) *roaring64.Bitmap { return taken[l][blk] })
 
 	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a benchmark's data
 	at := func(fromBlock, toBlock int) uint64 {
@@ -142,17 +143,17 @@ func BenchmarkPruneJudgeMainnet(b *testing.B) {
 		candidates[i] = &PruneCandidate{ParentPos: at(1, 100), Spenders: []PruneSpender{{Pos: at(101, 170)}}}
 	}
 
-	runPruneBench(b, r, 288, candidates)
+	runPruneBench(b, r, candidates)
 }
 
 // BenchmarkPruneJudgeDesignRate is the scale environment at the design rate, P3's design benchmark's
 // shape: each block takes 53 million positions of each of 17 lanes as one run, except the last
 // second's 88,000, every other one of which the next block takes. The candidate is Aerospike's, one
-// transaction: the parent and two spenders. At retention 10, scale's, a parent reaches its
-// delete-at height 10 blocks after its last spend, so its spenders' blocks are about 10 deep and the
-// floor, which settles at 100, answers almost nothing: every lookup goes to the rows. At retention 288
-// the spenders are more than 100 deep, below the floor. 150 blocks are built, enough for floors and
-// 50 blocks of rows.
+// transaction: the parent and two spenders. At retention 10, scale's, with
+// utxostore_allowRetentionBelowReorgDepth on, a parent reaches its delete-at height 10 blocks after
+// its last spend and the lane depth is 10, so its spenders' blocks are about 10 deep, at the floor.
+// At a lane depth of 100 the spenders are about 120 deep, below the floor. 150 blocks are built,
+// enough for floors and 50 blocks of rows.
 func BenchmarkPruneJudgeDesignRate(b *testing.B) {
 	const (
 		perBlock   = 53_000_000
@@ -160,30 +161,33 @@ func BenchmarkPruneJudgeDesignRate(b *testing.B) {
 		blocks     = 150
 	)
 
-	r := buildPruneBenchReader(b, blocks, func(_ uint8, blk uint32) *roaring64.Bitmap {
-		start := uint64(blk-1)*perBlock + 1
-		end := start + perBlock
+	build := func(depth uint32) *Reader {
+		return buildPruneBenchReader(b, blocks, depth, func(_ uint8, blk uint32) *roaring64.Bitmap {
+			start := uint64(blk-1)*perBlock + 1
+			end := start + perBlock
 
-		bm := roaring64.New()
+			bm := roaring64.New()
 
-		if blk > 1 {
-			for p := start - holesAtTop + 1; p < start; p += 2 {
+			if blk > 1 {
+				for p := start - holesAtTop + 1; p < start; p += 2 {
+					bm.Add(p)
+				}
+			}
+
+			bm.AddRange(start, end-holesAtTop)
+
+			for p := end - holesAtTop; p < end; p += 2 {
 				bm.Add(p)
 			}
-		}
 
-		bm.AddRange(start, end-holesAtTop)
-
-		for p := end - holesAtTop; p < end; p += 2 {
-			bm.Add(p)
-		}
-
-		return bm
-	})
+			return bm
+		})
+	}
 
 	for _, tc := range []struct {
-		name      string
-		retention uint32
+		name string
+		// laneDepth is the reader's fold depth and so the lane rule's.
+		laneDepth uint32
 		// spenders' blocks are this many deep, or up to two more; the parent's up to 20 more again.
 		depth int
 		// tail is the share of positions drawn from a block's holed last second. Real traffic puts
@@ -191,11 +195,12 @@ func BenchmarkPruneJudgeDesignRate(b *testing.B) {
 		// where every such lookup reads the hole data of two overlapping rows.
 		tail float64
 	}{
-		{"retention=10/uniform", 10, 10, 88_000.0 / 53_000_000},
-		{"retention=10/half_in_holed_tail", 10, 10, 0.5},
-		{"retention=288/uniform", 288, 120, 88_000.0 / 53_000_000},
+		{"depth=10/uniform", 10, 10, 88_000.0 / 53_000_000},
+		{"depth=10/half_in_holed_tail", 10, 10, 0.5},
+		{"depth=100/uniform", 100, 120, 88_000.0 / 53_000_000},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
+			r := build(tc.laneDepth)
 			rng := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // a benchmark's data
 			inBlock := func(deep int) uint64 {
 				blk := blocks - deep
@@ -219,7 +224,7 @@ func BenchmarkPruneJudgeDesignRate(b *testing.B) {
 				}
 			}
 
-			runPruneBench(b, r, tc.retention, candidates)
+			runPruneBench(b, r, candidates)
 		})
 	}
 }

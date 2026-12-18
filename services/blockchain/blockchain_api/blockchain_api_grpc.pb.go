@@ -215,7 +215,7 @@ type BlockchainAPIClient interface {
 	GetLaneHasRowsAtOrBelow(ctx context.Context, in *GetLaneHasRowsAtOrBelowRequest, opts ...grpc.CallOption) (*GetLaneHasRowsAtOrBelowResponse, error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+	// GetLaneLateRows returns how many lane map row inserts so far were late: for a block at least the lane depth below the highest stored block, or under a stored floor's anchor on its chain. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
 	GetLaneLateRows(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneLateRowsResponse, error)
 	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
 	GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error)
@@ -1346,7 +1346,7 @@ type BlockchainAPIServer interface {
 	GetLaneHasRowsAtOrBelow(context.Context, *GetLaneHasRowsAtOrBelowRequest) (*GetLaneHasRowsAtOrBelowResponse, error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)
-	// GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+	// GetLaneLateRows returns how many lane map row inserts so far were late: for a block at least the lane depth below the highest stored block, or under a stored floor's anchor on its chain. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
 	GetLaneLateRows(context.Context, *emptypb.Empty) (*GetLaneLateRowsResponse, error)
 	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
 	GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error

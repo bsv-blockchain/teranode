@@ -167,7 +167,7 @@ const (
 	FateRetry
 	// FatePushBack: the lane rule keeps the parent, or cannot judge it for a reason that does not pass
 	// (no_position, coinbase, both faults once every record carries a position). The store keeps it
-	// and moves its delete height back by retention.
+	// and moves its delete height back by the lane depth.
 	FatePushBack
 )
 

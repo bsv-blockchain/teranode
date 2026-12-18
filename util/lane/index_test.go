@@ -236,6 +236,29 @@ func TestIndexTakesA101BlockReorgAtTheLaneDepth(t *testing.T) {
 	}
 }
 
+// An index keeps its anchor block whatever its fold depth, past KeepFoldedBlocks too, so growing
+// past the fold depth never reads as a deep reorg; a fold depth of 0 folds as 1.
+func TestIndexKeepsItsAnchorAtAnyFoldDepth(t *testing.T) {
+	require.Equal(t, uint32(1), NewIndex(0).FoldDepth())
+
+	const depth = KeepFoldedBlocks + 100
+
+	c := newTestChain(t, depth)
+
+	for h := uint32(1); h <= depth+50; h++ {
+		if h == 1 {
+			c.add(h, h-1, h, rowsOf(t, 3, 1))
+		} else {
+			c.add(h, h-1, h)
+		}
+
+		c.tip(h)
+	}
+
+	require.Equal(t, uint32(50), c.idx.Snapshot().AnchorHeight())
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, c.main().Lookup(Pack(3, 1)))
+}
+
 func TestIndexViewFromAForkBlock(t *testing.T) {
 	c := newTestChain(t, 100)
 

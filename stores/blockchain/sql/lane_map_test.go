@@ -1397,13 +1397,32 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1`, int64(id(60))))
 			require.NoError(t, s.InsertLaneFloors(ctx, id(60), 1, []lane.Floor{{Lane: 7, Position: 200}}))
 
-			// Block 4 is 99 below the top, so its rows are not late: no floor goes, nothing counts.
+			// Block 4 is 99 below the top, but the floor at 60 is anchored above it, as a floor stored
+			// at a smaller lane depth is, so its rows are late too: that floor goes and the count moves.
 			require.NoError(t, s.InsertLaneMapRows(ctx, id(4), holedRows(t, 7, 300)))
-			require.Equal(t, 2, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
-			require.Equal(t, uint64(1), late)
+			require.Equal(t, uint64(2), late)
+
+			// Block 61 is 42 below the top with no floor at or above it: not late, nothing counts.
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(61), holedRows(t, 7, 400)))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), late)
+
+			// At a lane depth of 50, block 62, 41 below the top, is not late either; block 52, 51 below,
+			// is, with no floor above it: a floor computed at that depth may have folded it.
+			s.laneDepth = 50
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(62), holedRows(t, 7, 500)))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(52), holedRows(t, 7, 600)))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), late)
 		})
 	}
 }
@@ -1478,6 +1497,7 @@ func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 		s, err := New(ulogger.TestLogger{}, storeURL, c.Apply(test.CreateBaseTestSettings(t)))
 		require.NoError(t, err, c.Name)
 		require.Equal(t, [2]uint32{c.Want, 2 * c.Want}, [2]uint32{s.laneDepth, s.laneFloorKeep}, c.Name)
+		require.NoError(t, s.Close(t.Context()))
 	}
 
 	runLaneHandoutTests(t, "old floors", func(t *testing.T, s *SQL) {

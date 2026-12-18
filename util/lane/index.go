@@ -1872,9 +1872,15 @@ func (x *Index) commitFold(due []*indexBlockState, folds map[uint8]*laneFold) {
 	}
 }
 
+// keepFolded is how far below the tip the index keeps folded blocks' metadata: KeepFoldedBlocks,
+// or the fold depth where that is deeper, so the anchor block is always kept.
+func (x *Index) keepFolded() uint32 { return max(KeepFoldedBlocks, x.foldDepth) }
+
 // forget drops the rows of fork blocks at or below the anchor, which no chain holding the anchor
 // reaches, and the metadata of blocks far below the tip.
 func (x *Index) forget() {
+	keep := x.keepFolded()
+
 	drops := map[uint8]map[*indexRow]bool{}
 
 	for id, b := range x.blocks {
@@ -1898,7 +1904,7 @@ func (x *Index) forget() {
 			continue
 		}
 
-		if b.folded && (b.hasRows || !b.RowsPending) && x.tipHeight > KeepFoldedBlocks && b.Height < x.tipHeight-KeepFoldedBlocks {
+		if b.folded && (b.hasRows || !b.RowsPending) && x.tipHeight > keep && b.Height < x.tipHeight-keep {
 			delete(x.blocks, id)
 			delete(x.byHash, b.Hash)
 			delete(x.main, id)
@@ -1910,7 +1916,7 @@ func (x *Index) forget() {
 	}
 
 	for h := range x.forkHeights {
-		if x.tipHeight > KeepFoldedBlocks && h < x.tipHeight-KeepFoldedBlocks {
+		if x.tipHeight > keep && h < x.tipHeight-keep {
 			delete(x.forkHeights, h)
 		}
 	}

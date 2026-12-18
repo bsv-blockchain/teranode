@@ -802,9 +802,10 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 		stop, st.from = -1, "genesis"
 	}
 
+	// The anchor is the fold depth below the tip, so a fold depth past KeepFoldedBlocks keeps more.
 	var keepFrom uint32
-	if tipHeight > lane.KeepFoldedBlocks {
-		keepFrom = tipHeight - lane.KeepFoldedBlocks
+	if keep := max(uint32(lane.KeepFoldedBlocks), r.foldDepth); tipHeight > keep {
+		keepFrom = tipHeight - keep
 	}
 
 	due := map[uint32]chainhash.Hash{}

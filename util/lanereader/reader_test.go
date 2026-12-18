@@ -1331,7 +1331,7 @@ func TestReaderJudgesAForkBelowTheAnchorOnASideIndex(t *testing.T) {
 		c := newChain(t, store)
 
 		b1 := c.add(nil, takes(t, 2, 50))
-		c.line(b1, 4)
+		tip := c.line(b1, 4)
 
 		r := newReader(ulogger.TestLogger{}, store, 2)
 		follow(t, r)
@@ -1354,6 +1354,15 @@ func TestReaderJudgesAForkBelowTheAnchorOnASideIndex(t *testing.T) {
 		_, ok = prepareView(r, context.Background(), fork.hash)
 		require.True(t, ok)
 		require.InDelta(t, fallbacks+1, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("fork_fallback")), 0)
+
+		// The side index goes once the main tip is the fold depth past the tip it was built at.
+		next := c.add(tip)
+		follow(t, r)
+		require.NotNil(t, r.side, "one block past, the side index stays")
+
+		c.add(next)
+		follow(t, r)
+		require.Nil(t, r.side, "the fold depth past, it goes")
 	})
 }
 
