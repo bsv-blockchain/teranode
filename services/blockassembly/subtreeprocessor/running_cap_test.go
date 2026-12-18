@@ -1008,6 +1008,10 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		}
 
 		require.False(t, f.store.isLocked(plainChild), "a not-mined arrival's pool is not walked")
+
+		count := f.stp.txCount.Load()
+		f.stp.setTxCountFromSubtrees()
+		require.Equal(t, f.stp.txCount.Load(), count, "the pool's count already leaves the dropped descendants out")
 	})
 
 	// At lanes every parent comes in unmined, as nothing clears the mark; one the lane index finds mined
@@ -2450,6 +2454,7 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 
 			if c.want == "forgotten" {
 				require.Contains(t, f.stp.capReadmitFrom, child, "noted for its own dropped children")
+				require.Zero(t, f.stp.capDroppedCount.Load(), "the dropped count follows the set")
 				require.Equal(t, c.step == "lanes", slices.Contains(f.stp.capUnlockPending, child), "at lanes no mined write clears its lock")
 			}
 		})
