@@ -48,8 +48,9 @@ import (
 
 const (
 	// startBlocks is how many main-chain blocks a build walks at least: two days, so the index
-	// knows as many folded blocks as a reader always has. The rows of those at least the fold depth
-	// deep (lane.FoldDepth, 288 blocks at the default retention) fold straight into the floors.
+	// knows as many blocks as a reader always has. The walk holds a block's rows while it is less
+	// than the fold depth deep (lane.FoldDepth, 288 blocks at the default retention), so at that
+	// default every walked block is held, and only a retention below 288 folds some of them.
 	startBlocks = 288
 
 	// buildBatch is how many headers one step of a build's walk reads, and buildChunk how many
@@ -682,8 +683,8 @@ var errAnchorOffChain = errors.NewProcessingError("a lane floor's anchor is not 
 
 // build makes an index of the chain ending at tip, which must be stored, with the blocks whose
 // mined step may still insert rows. Each lane starts from a floor: base's, when base is given and its
-// anchor is on tip's chain at or below tip's settled height, else the lane's newest stored floor
-// whose anchor is an ancestor of tip and settled (newestFloors). The walk goes down from tip to the
+// anchor is on tip's chain at least the fold depth below tip, else the lane's newest stored floor
+// whose anchor is an ancestor of tip at least the fold depth below it (newestFloors). The walk goes down from tip to the
 // lowest of those anchors, past each to prove it is on the chain, at least startBlocks blocks, and
 // down to the block of any older row of the chain that ends above a stored floor. The blocks above
 // the fold depth are held; every deeper block's rows fold straight into the floors, which take a
