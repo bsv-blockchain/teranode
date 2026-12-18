@@ -203,13 +203,26 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 
 	// A deadlock rolls the whole transaction back, so running it again from the start is safe; the
 	// lane position came in through opts, taken before this call, so a rerun carries the same one.
+	// An attempt's spends overwrite the inputs' claims with the store's answer, so each rerun puts
+	// back the claims the caller brought, as the batched path does (restoreClaims).
 	var (
 		data   *meta.Data
 		spends []*utxo.Spend
 	)
 
+	retry := &spendAndCreateItem{tx: tx}
+	if !options.CreateOnly {
+		retry.claims = captureClaims(tx)
+	}
+
+	attempt := 0
+
 	err := withDeadlockRetry(ctx, "spend_and_create", func() error {
 		var err error
+
+		if attempt++; attempt > 1 {
+			retry.restoreClaims()
+		}
 
 		data, spends, err = s.spendAndCreateTx(ctx, tx, blockHeight, notedHeight, options, opts...)
 

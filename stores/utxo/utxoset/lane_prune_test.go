@@ -1082,11 +1082,33 @@ func TestLanesRetirementWaitsForCarriedSpendsToAge(t *testing.T) {
 	}
 }
 
+// A read of input lists takes the transactions whose lists before them come to less than the budget,
+// and always one, so a list larger than the budget is read alone.
+func TestInputsPage(t *testing.T) {
+	prev := laneInputsBudget
+	t.Cleanup(func() { laneInputsBudget = prev })
+
+	for _, tc := range []struct {
+		sizes  []int64
+		budget int64
+		want   int
+	}{
+		{[]int64{5, 5, 5}, 1, 1},
+		{[]int64{5, 5, 5}, 10, 2},
+		{[]int64{5, 5, 5}, 11, 3},
+		{[]int64{20, 1}, 10, 1},
+		{[]int64{0, 0, 0}, 1, 3},
+	} {
+		laneInputsBudget = tc.budget
+		require.Equal(t, tc.want, inputsPage(tc.sizes), "sizes %v, budget %d", tc.sizes, tc.budget)
+	}
+}
+
 // The young-spend probe runs on a one-connection pool with a chunk of one input, reading the inputs
 // whole and one transaction per read: each read must release the connection before its probes, or the
 // pruner pass waits on itself.
 func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
-	for _, budget := range []int{laneInputsBudget, 1} {
+	for _, budget := range []int64{laneInputsBudget, 1} {
 		t.Run(fmt.Sprintf("input budget %d", budget), func(t *testing.T) {
 			s, ctx, f := newLanesRetireStore(t)
 
@@ -1116,26 +1138,11 @@ func TestLanesYoungSpendProbeOnOneConnection(t *testing.T) {
 				id := hashBytes(tx)
 				k := &byLeaf[LeafFor(id)&7]
 				k.txids = append(k.txids, id)
+				k.inputs = append(k.inputs, 1) // each list's size, as the page read gives it
 				shared = shared || len(k.txids) > 1
 			}
 
 			require.True(t, shared, "two of the spenders share a leaf")
-
-			// The database stops a read at the budget: one transaction per read at a budget of one byte.
-			for leaf := range byLeaf {
-				if pending := byLeaf[leaf].txids; len(pending) > 1 {
-					ids, _, rest, err := s.readSettledInputs(ctx, int16(leaf), pending) //nolint:gosec // leaf < 8
-					require.NoError(t, err)
-
-					want := len(pending)
-					if budget == 1 {
-						want = 1
-					}
-
-					require.Len(t, ids, want, "rows a read returns")
-					require.Equal(t, pending[want:], rest, "the rest is what the read did not reach")
-				}
-			}
 
 			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -1404,6 +1411,27 @@ func TestLanesRetirementReadsEveryLeafInPages(t *testing.T) {
 	for txid, n := range want {
 		require.Equal(t, 1, n, "txid %x", txid)
 	}
+}
+
+// A young-spend probe that fails keeps every settled row of the batch rather than retiring them
+// unchecked: a spend the probe could not read may be young enough for a replay to need the row.
+func TestLanesRetirementKeepsTheRowsWhenTheSpendProbeFails(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	young := youngSpendQuery
+	t.Cleanup(func() { youngSpendQuery = young })
+
+	youngSpendQuery = "SELECT x FROM no_such_table WHERE $1::bytea[] IS NULL AND $2::bytea[] IS NULL AND $3::bytea[] IS NULL AND $4::int IS NULL"
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled row stays")
+
+	youngSpendQuery = young
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_776)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "a probe that reads retires it")
 }
 
 // TestLanesRetirementDeleteFailureCarriesTheRows: a retirement delete that fails keeps its rows and

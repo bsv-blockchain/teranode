@@ -95,4 +95,18 @@ func TestSpendAndCreateRetriesADeadlock(t *testing.T) {
 	require.Equal(t, before+1, testutil.ToFloat64(deadlockRetried.WithLabelValues("spend_and_create")))
 	require.Positive(t, utxoCount(t, s, ctx, c), "created on the second attempt")
 	require.Zero(t, utxoCount(t, s, ctx, p), "the parent's output is spent once")
+
+	// A false claim about the parent's output: the first attempt answers it with the store's value,
+	// so the rerun must put the caller's claim back and be refused again.
+	q := parents(t, s, ctx, 1, 100)[0]
+	forged := spendOutput(t, q, 0, 2)
+	forged.Inputs[0].PreviousTxSatoshis++
+
+	deadlocked = false
+
+	_, _, err = s.spendAndCreateOne(ctx, forged, 101, &utxo.CreateOptions{})
+	require.True(t, deadlocked)
+	require.ErrorIs(t, err, errors.ErrUtxoHashMismatch, "the rerun meets the caller's claim, not the store's")
+	require.Zero(t, utxoCount(t, s, ctx, forged), "not created")
+	require.Equal(t, 1, utxoCount(t, s, ctx, q), "the parent's output stays unspent")
 }

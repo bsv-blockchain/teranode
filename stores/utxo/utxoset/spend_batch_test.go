@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -163,30 +164,34 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 			require.Zero(t, utxoCount(t, s, ctx, p), "the parent's output stays spent")
 		})
 
-		t.Run(rt.name+" with another input spent elsewhere", func(t *testing.T) {
-			ps := parents(t, s, ctx, 2, 100)
-			c := spendOutput(t, ps[0], 0, 2)
-			require.NoError(t, c.FromUTXOs(&bt.UTXO{TxIDHash: ps[1].TxIDChainHash(), Vout: 0,
-				LockingScript: ps[1].Outputs[0].LockingScript, Satoshis: ps[1].Outputs[0].Satoshis}))
+		// The conflict sits before the historical spend in one row and after it in the other, so the
+		// refusal must reach the call's error whichever input failed first.
+		for _, conflict := range []int{1, 0} {
+			t.Run(fmt.Sprintf("%s with input %d spent elsewhere", rt.name, conflict), func(t *testing.T) {
+				ps := parents(t, s, ctx, 2, 100)
+				c := spendOutput(t, ps[0], 0, 2)
+				require.NoError(t, c.FromUTXOs(&bt.UTXO{TxIDHash: ps[1].TxIDChainHash(), Vout: 0,
+					LockingScript: ps[1].Outputs[0].LockingScript, Satoshis: ps[1].Outputs[0].Satoshis}))
 
-			_, err := spendOnly(ctx, s, c, 101)
-			require.NoError(t, err)
+				_, err := spendOnly(ctx, s, c, 101)
+				require.NoError(t, err)
 
-			// Free the second input and let another transaction spend it, so the replay of c meets a
-			// conflict there beside its historical spend of the first.
-			spends, err := utxo.GetSpends(c)
-			require.NoError(t, err)
-			require.NoError(t, s.Unspend(ctx, spends[1:]))
+				// Free one input and let another transaction spend it, so the replay of c meets a
+				// conflict there beside its historical spend of the other.
+				spends, err := utxo.GetSpends(c)
+				require.NoError(t, err)
+				require.NoError(t, s.Unspend(ctx, spends[conflict:conflict+1]))
 
-			_, err = spendOnly(ctx, s, spendOutput(t, ps[1], 0, 1), 102)
-			require.NoError(t, err)
+				_, err = spendOnly(ctx, s, spendOutput(t, ps[conflict], 0, 1), 102)
+				require.NoError(t, err)
 
-			err = rt.offer(t, c, old)
-			require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "refused as a pruned replay, so the caller cannot save it as conflicting")
+				err = rt.offer(t, c, old)
+				require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "refused as a pruned replay, so the caller cannot save it as conflicting")
 
-			require.Zero(t, identityCount(t, s, ctx, c), "no identity row")
-			require.Zero(t, utxoCount(t, s, ctx, c), "no outputs")
-		})
+				require.Zero(t, identityCount(t, s, ctx, c), "no identity row")
+				require.Zero(t, utxoCount(t, s, ctx, c), "no outputs")
+			})
+		}
 
 		t.Run(rt.name+" younger", func(t *testing.T) {
 			p := parents(t, s, ctx, 1, 100)[0]
@@ -200,6 +205,34 @@ func TestARecreateOfATransactionTheStoreNoLongerHoldsIsRefused(t *testing.T) {
 			require.Zero(t, utxoCount(t, s, ctx, p), "the parent's output stays spent")
 		})
 	}
+
+	// Per input, only the historical replay is refused; the route does not matter here.
+	t.Run("a young replay beside the historical one", func(t *testing.T) {
+		ps := parents(t, s, ctx, 2, 100)
+		c := spendOutput(t, ps[0], 0, 2)
+		require.NoError(t, c.FromUTXOs(&bt.UTXO{TxIDHash: ps[1].TxIDChainHash(), Vout: 0,
+			LockingScript: ps[1].Outputs[0].LockingScript, Satoshis: ps[1].Outputs[0].Satoshis}))
+
+		_, err := spendOnly(ctx, s, c, 101)
+		require.NoError(t, err)
+
+		// The second input is freed and spent again by c just below the offer, so only the first
+		// spend is historical.
+		spends, err := utxo.GetSpends(c)
+		require.NoError(t, err)
+		require.NoError(t, s.Unspend(ctx, spends[1:]))
+
+		_, err = spendOnly(ctx, s, c, old-1)
+		require.NoError(t, err)
+
+		_, replays, err := s.SpendAndCreate(ctx, c, old)
+		require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
+		require.Len(t, replays, 2)
+		require.ErrorIs(t, replays[0].Err, errors.ErrUtxoSpendingTxPruned, "the historical replay is refused")
+		require.NoError(t, replays[1].Err, "the young replay is not")
+
+		require.Zero(t, identityCount(t, s, ctx, c), "no identity row")
+	})
 }
 
 // The replay probe locks in leaf order, then txid, as the identity-row writers do, so the two cannot

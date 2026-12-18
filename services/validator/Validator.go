@@ -1944,7 +1944,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					// master-first cascade gives two shapes: an unwind that stops while a
 					// record is readable reverses nothing, while a delete that failed after the
 					// master was already gone leaves nothing to reload — the inputs are
-					// then unspent unless that unspend itself fails, and only unreachable
+					// then unspent, unless the read before the unspend finds a record again or
+					// cannot confirm its absence, or the unspend itself fails, and only unreachable
 					// residue can survive, counted by shed_unwind_residue_total.
 					//
 					// A record this attempt only rolled forward (the store found it creating
@@ -4162,8 +4163,8 @@ func (v *Validator) handoffFloor() time.Duration {
 // Failure is best-effort and never fatal: every arm logs the txid AND the outpoints
 // and meters. What it falls back to depends on where the delete failed: while a
 // record is readable the unwind reverses nothing, but once the master is gone there is nothing left to leave Locked — the inputs are
-// then unspent, unless a record is readable again by the read before the unspend or the unspend
-// itself fails, and only unreachable residue (orphan
+// then unspent, unless the read before the unspend finds a record again or cannot confirm its
+// absence, or the unspend itself fails, and only unreachable residue (orphan
 // pagination children, an external blob) can survive, counted by
 // shed_unwind_residue_total. The error returned to the validation caller stays the
 // shed in every case, so the 503 mapping is unchanged. The returned error is for

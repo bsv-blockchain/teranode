@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-batcher/v2"
@@ -436,10 +437,15 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 	deferred := make([]bool, len(batch))
 
 	siblings := make(map[chainhash.Hash]struct{}, len(batch))
+	// copies counts the items creating each transaction. A copy's spends write journal rows that
+	// name the transaction, so another copy's spend of the same input reads as a replay of it.
+	copies := make(map[chainhash.Hash]int, len(batch))
 
 	for _, item := range batch {
 		if item.tx != nil {
-			siblings[createTxID(item.tx, item.options)] = struct{}{}
+			id := createTxID(item.tx, item.options)
+			siblings[id] = struct{}{}
+			copies[id]++
 		}
 	}
 
@@ -538,6 +544,14 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 			}
 
 			if lostToASibling(batch[i].tx, spends, siblings) {
+				deferred[i] = true
+				continue
+			}
+
+			// A replay refusal while another copy of the transaction is in the batch may be a replay
+			// of that copy's spend in this statement, which a failed copy rolls back: it is decided
+			// again against the committed state (spendAndCreateOne), as a spend lost to a sibling is.
+			if copies[createTxID(batch[i].tx, batch[i].options)] > 1 && slices.ContainsFunc(spends, refusedAsReplay) {
 				deferred[i] = true
 				continue
 			}
@@ -643,6 +657,11 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 	}
 
 	return results, final, false, nil
+}
+
+// refusedAsReplay reports whether a spend was refused as a replay of a pruned transaction.
+func refusedAsReplay(sp *utxo.Spend) bool {
+	return sp != nil && utxo.IsReplayAnswer(sp.Err)
 }
 
 // lostToASibling reports whether any failure on an item is a UTXO taken by another item of the
