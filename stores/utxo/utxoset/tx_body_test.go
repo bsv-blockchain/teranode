@@ -459,13 +459,13 @@ func benchCarry(b *testing.B, retention uint32, waiting, agedPct int) {
 	b.ResetTimer()
 
 	start := time.Now()
-	copied, err := s.carryUnminedBodies(ctx, bound)
+	copied, err := s.carryUnminedBodies(ctx, bound, carryBenchTip)
 	require.NoError(b, err)
 	first := time.Since(start)
 	require.Equal(b, int64(aged), copied)
 
 	scan := carryBenchMedian(b, 5, func() {
-		n, err := s.carryUnminedBodies(ctx, bound)
+		n, err := s.carryUnminedBodies(ctx, bound, carryBenchTip)
 		require.NoError(b, err)
 		require.Zero(b, n)
 	})

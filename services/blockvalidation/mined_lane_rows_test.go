@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"reflect"
 	"slices"
@@ -866,6 +867,49 @@ func storeWithRows(t *testing.T, f quickLaneCommitFixture) {
 	require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), storeWithBitmaps(t, f)))
 }
 
+// storeWithRowsThenFiles stores f's block with all its rows, then writes its lane bitmaps files
+// again as alter leaves them.
+func storeWithRowsThenFiles(t *testing.T, f quickLaneCommitFixture, alter func(t *testing.T, files []lane.LaneBitmaps)) {
+	t.Helper()
+
+	ctx := context.Background()
+	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+	files := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
+	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, files))
+
+	hashes := make([]chainhash.Hash, 0, len(f.txs))
+	for _, tx := range f.txs {
+		hashes = append(hashes, *tx.TxIDChainHash())
+	}
+
+	require.NoError(t, f.bv.utxoStore.SetLocked(ctx, hashes, false))
+	storeUnderReservedID(t, f)
+
+	rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, nil)
+	require.NoError(t, err)
+	require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rows.Rows))
+
+	alter(t, files)
+	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, files))
+}
+
+// dropOnePosition removes the lowest position of the first subtree's lowest lane.
+func dropOnePosition(t *testing.T, files []lane.LaneBitmaps) {
+	t.Helper()
+
+	require.NotEmpty(t, files)
+
+	lanes := slices.Sorted(maps.Keys(files[0]))
+	for _, l := range lanes {
+		if bm := files[0][l]; bm != nil && !bm.IsEmpty() {
+			bm.Remove(bm.Minimum())
+			return
+		}
+	}
+
+	require.Fail(t, "the first subtree's lane bitmaps file holds no position")
+}
+
 // storeWithBitmaps writes f's block's lane bitmaps files, unlocks its records, stores the block under
 // its reserved id and returns the rows its mined step would store.
 func storeWithBitmaps(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
@@ -1457,6 +1501,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 		blockGone bool
 		// errNot is text a failing run's error must not hold.
 		errNot string
+		// proof is whether the block's proof file is there after the run.
+		proof bool
 	}{
 		{
 			name:     "a block whose lane bitmaps files hold no position",
@@ -1472,7 +1518,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 		},
 		{
 			// A cleared mined_set moves the generation, so the stored rows no longer stand for the run.
-			name: "a block stored with other rows than its lane bitmaps files hold, its mined_set cleared once",
+			name: "a block stored with other rows than its lane bitmaps files hold, its mined_set cleared once, before strict lane input",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
@@ -1485,6 +1531,68 @@ func TestMinedStepRowsRule(t *testing.T) {
 			},
 			rows:     true,
 			failures: 1,
+		},
+		{
+			// A converted block at strict lane input: its lane bitmaps files hold one position fewer
+			// than its stored rows and its records, as files written before the conversion numbered or
+			// repaired that member leave them. Its stored rows match the mined write, so it keeps them.
+			name: "a converted block, its mined_set cleared once, at strict lane input, keeps its stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRowsThenFiles(t, f, dropOnePosition)
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+			},
+			mined:   true,
+			rows:    true,
+			checked: true,
+			outcome: lane.MembershipMatch,
+			proof:   true,
+		},
+		{
+			// A mined write that cannot say a member's position proves nothing about the stored rows.
+			name: "a converted block whose mined write cannot say a member's position, its mined_set cleared once, at strict lane input",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRowsThenFiles(t, f, dropOnePosition)
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+
+				gate := &strictGateStores{}
+				gate.unread.Store(true)
+				f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: gate}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			checked:        true,
+			outcome:        lane.MembershipPartial,
+			errNot:         "disagree",
+		},
+		{
+			// Stored rows listing a position no member holds are refused, as built rows would be.
+			name: "a block whose stored rows list a position no member holds, its mined_set cleared once, at strict lane input",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+				require.NoError(t, err)
+				_, _, err = f.blockChainStore.AddLaneMapPositions(context.Background(), meta.ID, lane.BackfillLane, roaring64.BitmapOf(2))
+				require.NoError(t, err)
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+			},
+			rows:           true,
+			coinbaseStored: true,
+			checked:        true,
+			outcome:        lane.MembershipMismatch,
+		},
+		{
+			// A first run at strict lane input builds its rows, so files holding fewer positions than
+			// the records are refused, stored rows or not.
+			name: "a block whose lane bitmaps files hold fewer positions than its stored rows, on its first run, at strict lane input",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRowsThenFiles(t, f, dropOnePosition)
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+			},
+			rows:           true,
+			coinbaseStored: true,
 		},
 		{
 			// Quick validation's commit stored the rows and was cut before mined_set. Every mined
@@ -1835,6 +1943,12 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 			if c.allUnder {
 				require.Equal(t, f.block.TransactionCount-1, under, "every member is an under-claim")
+			}
+
+			if c.proof {
+				exists, err := f.bv.subtreeStore.Exists(context.Background(), f.block.Hash()[:], fileformat.FileTypeLaneProof)
+				require.NoError(t, err)
+				require.True(t, exists, "the block's proof file is written")
 			}
 		})
 	}

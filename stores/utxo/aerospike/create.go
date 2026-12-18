@@ -158,6 +158,10 @@ type BatchStoreItem struct {
 	// TestBatchStoreItemSize holds it.
 	lanes *batchStoreLanes
 
+	// createdAfter is utxo.WithCreatedAfter: the parents' latest createdAt, which the record's
+	// createdAt is stamped after. Zero sets no floor.
+	createdAfter int64
+
 	// attempt is the token of this create-first attempt. It is written next to the creating bin
 	// on every record the attempt creates, and every write that ends the attempt is filtered on
 	// it. Nil unless creating.
@@ -321,6 +325,7 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 		skipExtended: createOptions.SkipExtendedInputs,
 		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions, createOptions.SlotMovesOwed),
 		creating:     createOptions.Creating,
+		createdAfter: createOptions.CreatedAfter,
 		attempt:      attempt,
 		group:        group,
 	}
@@ -617,7 +622,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
-		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
+		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), bItem.createdAfter, arena) // false is to say this is a normal record, not external.
 		if err == nil {
 			binsToStore, err = withParentLanes(binsToStore, bItem)
 		}
@@ -638,7 +643,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			// that outlives sendStoreBatch (and the per-batch arena). Rebuild its
 			// bins with heap-owned backing (nil arena) so the deferred arena reset
 			// cannot corrupt the bytes the goroutine still references.
-			binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), nil)
+			binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), bItem.createdAfter, nil)
 			if err == nil {
 				binsToStore, err = withParentLanes(binsToStore, bItem)
 			}
@@ -834,7 +839,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				}
 
 				if aErr.ResultCode == types.RECORD_TOO_BIG {
-					binsToStore, err = s.getBinsToStore(batch[idx].tx, batch[idx].blockHeight, batch[idx].blockIDs, batch[idx].blockHeights, batch[idx].subtreeIdxs, true, batch[idx].txHash, batch[idx].isCoinbase, batch[idx].conflicting, batch[idx].locked, batch[idx].creating, batch[idx].proven, batch[idx].skipExtended, batch[idx].lanePosition(), nil) // true is to say this is a big record
+					binsToStore, err = s.getBinsToStore(batch[idx].tx, batch[idx].blockHeight, batch[idx].blockIDs, batch[idx].blockHeights, batch[idx].subtreeIdxs, true, batch[idx].txHash, batch[idx].isCoinbase, batch[idx].conflicting, batch[idx].locked, batch[idx].creating, batch[idx].proven, batch[idx].skipExtended, batch[idx].lanePosition(), batch[idx].createdAfter, nil) // true is to say this is a big record
 					if err == nil {
 						binsToStore, err = withParentLanes(binsToStore, batch[idx])
 					}
@@ -1053,15 +1058,16 @@ func extendedTxSize(tx *bt.Tx) int {
 //   - Any error that occurred
 func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, subtreeIdxs []int, external bool,
 	txHash *chainhash.Hash, isCoinbase bool, isConflicting bool, isLocked bool, isCreating bool, lanePosition uint64, arena *bt.Arena) ([][]*aerospike.Bin, error) {
-	return s.getBinsToStore(tx, blockHeight, blockIDs, blockHeights, subtreeIdxs, external, txHash, isCoinbase, isConflicting, isLocked, isCreating, false, false, lanePosition, arena)
+	return s.getBinsToStore(tx, blockHeight, blockIDs, blockHeights, subtreeIdxs, external, txHash, isCoinbase, isConflicting, isLocked, isCreating, false, false, lanePosition, 0, arena)
 }
 
 // getBinsToStore is GetBinsToStore for a create, with checkpointProven (utxo.WithCheckpointProven)
 // and skipExtended (utxo.WithSkipExtendedInputs) from its options. With skipExtended the inputs
-// carry no parent output: the fee is 0 and only the outputs are hashed.
+// carry no parent output: the fee is 0 and only the outputs are hashed. createdAt is stamped after
+// createdAfter (utxo.WithCreatedAfter).
 func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, subtreeIdxs []int, external bool,
 	txHash *chainhash.Hash, isCoinbase bool, isConflicting bool, isLocked bool, isCreating bool, checkpointProven bool, skipExtended bool, lanePosition uint64,
-	arena *bt.Arena) ([][]*aerospike.Bin, error) {
+	createdAfter int64, arena *bt.Arena) ([][]*aerospike.Bin, error) {
 	var (
 		fee          uint64
 		utxoHashes   []*chainhash.Hash
@@ -1211,8 +1217,11 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 		}
 	}
 
-	// add the created at bin in milliseconds to the first record
-	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(time.Now().UnixMilli()))))
+	// add the created at bin in milliseconds to the first record, after the parents' latest one so a
+	// child sorts after its parents on the unmined reload whatever the clock that stamped them
+	createdAt := utxo.CreatedAtAfter(time.Now().UnixMilli(), createdAfter)
+
+	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 
 	// The lane position goes on the master record here. A page record gets it later, in the write
 	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the

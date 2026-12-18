@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ui/dashboard"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/servicemanager"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -130,62 +130,18 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 	e.HideBanner = true
 	e.HidePort = true
 
-	// Configure real IP and scheme extraction for reverse proxy deployments. When
-	// asset_trustedProxyCIDRs is non-empty but no valid CIDRs are parsed,
-	// fail loudly rather than silently falling back to "trust all private
-	// ranges" — operator typos must not weaken the trust boundary.
-	if tSettings.Asset.TrustedProxyCIDRs != "" {
-		// echo.TrustIPRange is additive: link-local and private networks stay
-		// trusted unless explicitly disabled, which would leave an explicit
-		// allowlist trusting every RFC1918 source. Loopback stays trusted: a
-		// loopback peer is same-host by definition and cannot be a remote
-		// attacker forging X-Forwarded-For, and dropping it would collapse
-		// RealIP to 127.0.0.1 for every request in a sidecar deployment.
-		trustOpts := []echo.TrustOption{
-			echo.TrustLinkLocal(false),
-			echo.TrustPrivateNet(false),
-		}
+	// Configure real IP and scheme extraction for reverse proxy deployments.
+	// asset_trustedProxyCIDRs, when set, overrides the global http_trustedProxies
+	// for this server. An unparseable value fails New() rather than silently
+	// falling back to "trust all private ranges": operator typos must not weaken
+	// the trust boundary.
+	trustedProxies, trustedProxiesKey := tSettings.HTTPTrustedProxies, "http_trustedProxies"
+	if strings.TrimSpace(tSettings.Asset.TrustedProxyCIDRs) != "" {
+		trustedProxies, trustedProxiesKey = tSettings.Asset.TrustedProxyCIDRs, "asset_trustedProxyCIDRs"
+	}
 
-		var (
-			parseErrors []string
-			validCIDRs  int
-		)
-		for _, cidrStr := range strings.Split(tSettings.Asset.TrustedProxyCIDRs, "|") {
-			cidrStr = strings.TrimSpace(cidrStr)
-			if cidrStr == "" {
-				continue
-			}
-			_, ipNet, err := net.ParseCIDR(cidrStr)
-			if err != nil {
-				parseErrors = append(parseErrors, fmt.Sprintf("%q (%v)", cidrStr, err))
-				continue
-			}
-			trustOpts = append(trustOpts, echo.TrustIPRange(ipNet))
-			validCIDRs++
-		}
-		if validCIDRs == 0 {
-			return nil, errors.NewConfigurationError(
-				"[Asset] asset_trustedProxyCIDRs is set but no valid CIDRs were parsed: %s",
-				strings.Join(parseErrors, ", "),
-			)
-		}
-		if len(parseErrors) > 0 {
-			// Some valid, some invalid: still fail. Mixed input is almost
-			// always a typo and silently using only the valid subset masks it.
-			return nil, errors.NewConfigurationError(
-				"[Asset] asset_trustedProxyCIDRs contains invalid entries: %s",
-				strings.Join(parseErrors, ", "),
-			)
-		}
-		e.IPExtractor = echo.ExtractIPFromXFFHeader(trustOpts...)
-		// Since echo v4.16.0, Context.Scheme trusts X-Forwarded-Proto only from
-		// peers its SchemeExtractor trusts, separately from IPExtractor. Give it
-		// the same trust list, so a TLS-terminating proxy listed here still gets
-		// wss:// from the dashboard's WebSocket config.
-		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(trustOpts...)
-	} else {
-		e.IPExtractor = echo.ExtractIPFromXFFHeader()
-		e.SchemeExtractor = echo.ExtractSchemeFromHeaders()
+	if err := clientip.Configure(e, trustedProxies, trustedProxiesKey); err != nil {
+		return nil, errors.NewConfigurationError("[Asset] invalid trusted proxy configuration", err)
 	}
 
 	e.HTTPErrorHandler = customHTTPErrorHandler(logger, tSettings)
@@ -793,8 +749,8 @@ func (h *HTTP) AddHTTPHandler(pattern string, handler http.Handler) error {
 }
 
 // ClientIP returns r's client IP using the same extraction echo.Context.RealIP uses:
-// h.e.IPExtractor when set (honouring asset_trustedProxyCIDRs), falling back to
-// X-Forwarded-For, then X-Real-IP, then RemoteAddr. Handlers mounted via
+// h.e.IPExtractor when set (honouring http_trustedProxies and asset_trustedProxyCIDRs),
+// otherwise the connection peer, never a forwarding header. Handlers mounted via
 // AddHTTPHandler receive a raw http.Handler with no echo.Context, so they call this
 // instead of c.RealIP() to derive the same client IP.
 func (h *HTTP) ClientIP(r *http.Request) string {
@@ -802,21 +758,7 @@ func (h *HTTP) ClientIP(r *http.Request) string {
 		return h.e.IPExtractor(r)
 	}
 
-	if ip := r.Header.Get(echo.HeaderXForwardedFor); ip != "" {
-		if i := strings.IndexAny(ip, ","); i > 0 {
-			return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(ip[:i]), "["), "]")
-		}
-
-		return ip
-	}
-
-	if ip := r.Header.Get(echo.HeaderXRealIP); ip != "" {
-		return strings.TrimSuffix(strings.TrimPrefix(ip, "["), "]")
-	}
-
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-
-	return host
+	return echo.ExtractIPDirect()(r)
 }
 
 // signatureScopeResourceIdentifier is the value of the X-Signature-Scope

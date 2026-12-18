@@ -220,8 +220,10 @@ var (
 	prometheusValidatorShedUnwindUnverified prometheus.Counter
 
 	// prometheusValidatorShedUnwindResidue counts unwinds whose complete delete
-	// failed AFTER the master record had already gone: nothing mineable survives
-	// and the inputs are safely unspent, but orphan pagination children and/or an
+	// failed AFTER the master record had already gone: the record cannot be mined
+	// unless another submission creates the transaction again, the inputs are
+	// unspent unless the read before the unspend stops it or the unspend fails, and orphan
+	// pagination children and/or an
 	// external blob may remain. Counted in addition to shed_unwind_failures_total,
 	// which is the "the delete failed at all" signal.
 	prometheusValidatorShedUnwindResidue prometheus.Counter

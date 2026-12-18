@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -183,6 +184,14 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	_, err = store.Create(ctx, creating, 101, utxo.WithLanePosition(lane.Pack(3, 4)), utxo.WithCreating(true))
 	require.NoError(t, err)
 
+	// Two distinct parents, over a lowered bound on the positions a create carries: the record
+	// is stored without its parent positions. The read judges by the same bound.
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(1))
+	wide := laneChild(t, parent, 1)
+	require.NoError(t, wide.FromUTXOs(&bt.UTXO{TxIDHash: child.TxIDChainHash(), Vout: 0, LockingScript: child.Outputs[0].LockingScript, Satoshis: child.Outputs[0].Satoshis}))
+	_, err = store.Create(ctx, wide, 101, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 1), lane.Pack(3, 2)}))
+	require.NoError(t, err)
+
 	read := func(w utxo.LaneWindow) (map[chainhash.Hash]utxo.LaneWindowRecord, utxo.LaneWindowStats, error) {
 		got := map[chainhash.Hash]utxo.LaneWindowRecord{}
 
@@ -213,6 +222,12 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	c := got[*child.TxIDChainHash()]
 	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, c.Tx.TxInpoints.ParentTxHashes)
 	require.Equal(t, []uint64{lane.Pack(3, 1)}, c.ParentLanePositions)
+	require.False(t, c.ParentsNotCarried)
+
+	wr := got[*wide.TxIDChainHash()]
+	require.Len(t, wr.Tx.TxInpoints.ParentTxHashes, 2)
+	require.Nil(t, wr.ParentLanePositions)
+	require.True(t, wr.ParentsNotCarried, "parents over the bound are not carried, not lost")
 
 	b := got[*broken.TxIDChainHash()].Tx
 	require.True(t, b.Skip)
@@ -225,13 +240,21 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.Nil(t, cr.Tx.TxInpoints, "and its parents are not read")
 	require.False(t, got[*parent.TxIDChainHash()].Creating)
 
-	require.Equal(t, uint64(4), st.External)
-	require.Equal(t, uint64(2), st.ExternalRead, "the skipped and creating records' parents are not read")
+	require.Equal(t, uint64(5), st.External)
+	require.Equal(t, uint64(3), st.ExternalRead, "the skipped and creating records' parents are not read")
 
-	// Only the parent is wanted: neither other file is fetched, so the missing one fails nothing.
-	got, st, err = read(utxo.LaneWindow{From: from, Wants: func(pos uint64) bool { return pos == lane.Pack(3, 1) }})
+	// Only the parent is wanted: no other file is fetched, so the missing one fails nothing. Each
+	// record asked carries the answer its parents were read or left by.
+	got, st, err = read(utxo.LaneWindow{From: from, Wants: func(pos uint64) (bool, lane.Answer) {
+		return pos == lane.Pack(3, 1), lane.Answer{Mined: pos != lane.Pack(3, 1), Via: lane.ViaRow}
+	}})
 	require.NoError(t, err)
 	require.Nil(t, got[*child.TxIDChainHash()].Tx.TxInpoints)
+	require.True(t, got[*child.TxIDChainHash()].Asked)
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow}, got[*child.TxIDChainHash()].Answer)
+	require.Equal(t, lane.Answer{Via: lane.ViaRow}, got[*parent.TxIDChainHash()].Answer)
+	require.False(t, got[*creating.TxIDChainHash()].Asked, "a record mid create-first is not asked")
+	require.False(t, got[*wide.TxIDChainHash()].ParentsNotCarried, "nor flagged when its parents were not read")
 	require.Equal(t, []uint64{lane.Pack(3, 1)}, got[*child.TxIDChainHash()].ParentLanePositions)
 	require.False(t, got[*broken.TxIDChainHash()].Tx.Skip)
 	require.Equal(t, uint64(1), st.ExternalRead)

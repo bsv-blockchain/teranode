@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 )
@@ -131,6 +132,7 @@ func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
 type laneAuditChain interface {
 	audit.HeaderSource
 	audit.RowSource
+	LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error)
 	Close(ctx context.Context) error
 }
 
@@ -385,6 +387,18 @@ func runLaneAudit(ctx context.Context, chainSrc laneAuditChain, scan laneAuditSc
 	}
 
 	_, _ = fmt.Fprintf(out, "best block %s at height %d; %d main-chain blocks from height %d\n", tip.Hash, tip.Height, len(chain.Blocks), fromHeight)
+
+	// A store with a recorded conversion segment is judged as the conversion judges it: lane 255
+	// positions against the segments, and what the conversion writes as written.
+	segments, err := chainSrc.LaneConversionSegments(ctx)
+	if err != nil {
+		return errors.NewStorageError("could not read the recorded lane conversion segments", err)
+	}
+
+	if len(segments) > 0 {
+		chain.Namespace = &audit.Namespace{Segments: segments}
+		_, _ = fmt.Fprintf(out, "%d lane conversion segments recorded, so the store is judged as converted\n", len(segments))
+	}
 
 	tally, err := scan(ctx, chain, nil)
 	if err != nil {

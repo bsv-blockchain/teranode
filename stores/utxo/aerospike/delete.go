@@ -63,6 +63,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -205,6 +206,12 @@ const (
 // child. Unreachable residue is preferred over wrongly reachable residue.
 func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	return s.deleteComplete(ctx, hash)
+}
+
+// DeleteCompleteAndUnspend runs the delete and the reversal as separate writes
+// (utxo.DeleteCompleteThenUnspend): no single Aerospike write covers the record and its parents.
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
 }
 
 func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error {

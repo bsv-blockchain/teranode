@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -710,6 +711,10 @@ func (m *MockStore) CloseStaleLaneLeases(ctx context.Context, closeAfter time.Du
 }
 
 func (m *MockStore) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (uint64, uint64, error) {
 	panic(implementMe)
 }
 

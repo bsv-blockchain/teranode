@@ -33,6 +33,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
 	"sort"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -394,9 +395,17 @@ type CreateOptions struct {
 	// lane position other than the one the create carries, which the create records on the record
 	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
 	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
-	// A pointer, so this struct stays in its 144-byte size class (TestCreateOptionsSize). Only
+	// A pointer, so this struct stays in its size class (TestCreateOptionsSize). Only
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32
+
+	// CreatedAfter is the latest createdAt, in Unix milliseconds, of the record's parents, which the
+	// validator reads with them. Aerospike and utxoset stamp the record's createdAt after it, so a
+	// child sorts after its parents on the unmined reload even when the parent was stamped by a host
+	// whose clock is ahead of this one. SQL and pebble ignore it: one clock stamps every row. Only
+	// the validator's single-transaction creates set it; SpendAndCreateMulti (block-path) creates
+	// and reorg restores carry no floor. Zero sets no floor.
+	CreatedAfter int64
 }
 
 // WithMinedBlockInfo returns a CreateOption that sets the block IDs for a UTXO.
@@ -569,6 +578,24 @@ func WithParentLanePositions(positions []uint64) CreateOption {
 	}
 }
 
+// CreatedAtAfter is the createdAt a record is written with: now, or one millisecond after after,
+// the latest createdAt of its parents (CreateOptions.CreatedAfter), when now has not passed it.
+// Every store that honours the option stamps through it, so they cannot drift apart.
+func CreatedAtAfter(now, after int64) int64 {
+	if now <= after && after < math.MaxInt64 {
+		return after + 1
+	}
+
+	return now
+}
+
+// WithCreatedAfter names the latest createdAt of the record's parents; see CreateOptions.CreatedAfter.
+func WithCreatedAfter(ms int64) CreateOption {
+	return func(o *CreateOptions) {
+		o.CreatedAfter = ms
+	}
+}
+
 // WithSlotMovesOwed names the input indexes whose slot moves the create records as owed; see
 // CreateOptions.SlotMovesOwed.
 func WithSlotMovesOwed(inputs []uint32) CreateOption {
@@ -729,6 +756,9 @@ type ParentOutput struct {
 	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
 	// on; it is false otherwise.
 	Unmined bool
+	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
+	// store did not read it.
+	CreatedAt int64
 	// Err is set when this outpoint could not be answered; Status is then Unknown.
 	Err error
 }
@@ -862,6 +892,17 @@ type Store interface {
 	// record left in place, while a lease on the record is live: its holder may still spend
 	// the inputs of the transaction.
 	DeleteComplete(ctx context.Context, hash *chainhash.Hash) error
+
+	// DeleteCompleteAndUnspend takes back what one submission of a transaction wrote. With created
+	// true it removes the record as DeleteComplete does, then reverses spends, the spends that
+	// submission made. With created false (the submission spent and created nothing) it removes
+	// nothing and reverses the spends only while the store holds no record of the transaction,
+	// because such a record belongs to another submission. A store that can delete and reverse in
+	// one database transaction does so, under the lock every create of the transaction takes, and
+	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
+	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
+	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
 	// marking it as rolling back, so no concurrent roll-forward can finalize it. attempt is the

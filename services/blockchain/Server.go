@@ -45,6 +45,7 @@ import (
 	blockchain_sql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -799,6 +800,15 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 		return errors.NewConfigurationError("[Miner] No blockchain_httpListenAddress specified")
 	}
 
+	e := echo.New()
+	e.HideBanner = true
+	e.HidePort = true
+
+	// Before the listener, so a bad value leaves nothing bound.
+	if err := clientip.Configure(e, b.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Blockchain] invalid trusted proxy configuration", err)
+	}
+
 	// Get listener using util.GetListener
 	listener, address, _, err := util.GetListener(b.settings.Context, "blockchain", "http://", httpAddress)
 	if err != nil {
@@ -806,10 +816,6 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 	}
 
 	b.logger.Infof("[Blockchain] HTTP server listening on %s", address)
-
-	e := echo.New()
-	e.HideBanner = true
-	e.HidePort = true
 
 	e.Use(middleware.Recover())
 

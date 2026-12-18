@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -168,6 +169,10 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		fallback: make([]bool, len(allTransactions)),
 	}
 
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		b.laneHeights, b.laneChain, b.settings = true, laneChain, u.settings
+	}
+
 	if u.laneShadow() {
 		b.storeLanes = make([][]uint64, len(allTransactions))
 		b.own = make([]uint64, len(allTransactions))
@@ -190,7 +195,9 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		}
 	}
 
-	validatorOptions := validator.ProcessOptions(append([]validator.Option{
+	// No candidate parent: CheckExtendedTransaction reads no parent, so the lane rows' heights come
+	// from applyParentOutput (laneHeights), and the per-transaction path below sets its own options.
+	validatorOptions := validator.ProcessOptions(
 		validator.WithSkipPolicyChecks(true),
 		validator.WithInBlock(true),
 		validator.WithCreateConflicting(true),
@@ -199,7 +206,7 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
 		validator.WithUnconfirmedParentsAtCandidateHeight(true),
 		validator.WithAddTXToBlockAssembly(false),
-	}, laneChainOptions(laneChain)...)...)
+	)
 
 	for _, opt := range candidateFork.options() {
 		opt(validatorOptions)
@@ -266,6 +273,13 @@ type batchState struct {
 	// created, and zero for any other.
 	storeLanes [][]uint64
 	own        []uint64
+
+	// At utxostore_laneMigration lanes, where the mined write has stopped, laneHeights is set and
+	// each parent's height is the lane rows' answer on laneChain, the candidate's parent's chain
+	// (validator.LaneParentHeight), the rule the per-transaction path's parent read uses.
+	laneHeights bool
+	laneChain   *lanereader.ParentJudge
+	settings    *settings.Settings
 }
 
 // parentLanes is the lane position of each distinct parent of created transaction i, in
@@ -628,6 +642,27 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	if strict && !lane.Valid(answer.LanePosition) {
 		sentBack[ref.tx].Store(true)
 		return nil
+	}
+
+	// At lanes a record mined since the switch lists no block, so the height comes from the lane rows,
+	// by the per-transaction path's own rule. A position the index cannot judge goes to that path, which
+	// reads the parent again and refuses it before any spend if it still cannot judge it. This error is
+	// dropped, so it names no transaction, and no txid is formatted per input. A candidate chain whose
+	// load failed fails the batch instead: the block's already-mined checks judge on that same chain, so
+	// the per-transaction path would fail the block after spending.
+	if b.laneHeights {
+		height, err := validator.LaneParentHeight(b.settings, "", op.TxID, answer, b.laneChain)
+		if err != nil {
+			if b.laneChain != nil && b.laneChain.LoadFailed() {
+				return err
+			}
+
+			sentBack[ref.tx].Store(true)
+
+			return nil
+		}
+
+		b.heights[ref.tx][ref.input] = height
 	}
 
 	// Kept for the child's txmeta entry, for when its spend answers no position (parentLanes).

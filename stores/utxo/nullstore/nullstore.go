@@ -315,6 +315,11 @@ func (m *NullStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) er
 	return nil
 }
 
+// DeleteCompleteAndUnspend does nothing: the null store holds no records.
+func (m *NullStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return nil
+}
+
 // EndCreateFirstRollback does nothing: the null store holds no records.
 func (m *NullStore) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
 	return nil

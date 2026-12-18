@@ -88,8 +88,12 @@ type Store struct {
 	// CREATE TABLE IF NOT EXISTS is not concurrency-safe in PostgreSQL.
 	journalDDL sync.Mutex
 
-	// journalRetention is how far back spends stay undoable, in blocks.
+	// journalRetention is how far back spends stay undoable, in blocks, as configured. Readers use
+	// journalKeep, which raises it at lanes.
 	journalRetention uint32
+
+	// journalRaised logs, once, that journalKeep raised the journal retention.
+	journalRaised sync.Once
 
 	// bodyWindow is the tx_body partition the last create landed in, so the catalog is only
 	// touched when it changes.
@@ -417,7 +421,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	// The stamp depth follows the network's coinbase maturity, 100 on every network today, and
-	// global_blockHeightRetention: 288 at the default retention.
+	// the UTXO store retention: 288 at the default retention.
 	maturity := uint32(100)
 
 	if tSettings.ChainCfgParams != nil {
@@ -614,18 +618,20 @@ func (s *Store) Health(ctx context.Context, _ bool) (int, string, error) {
 	return 200, "utxoset: ok", nil
 }
 
-// openRetention derives the store's horizons from global_blockHeightRetention against this
+// openRetention derives the store's horizons from the UTXO store retention (global_blockHeightRetention
+// plus utxostore_blockHeightRetentionAdjustment, the value block assembly's deep-reorg halt uses) against this
 // database's partition widths, refuses a value below its floor unless the override is on, and
 // records the widths on a database that has none. It reads before it writes, so a refusal leaves
 // nothing behind. An opener that loses the race to record writes nothing and re-derives on the
 // winner's widths, which cannot refuse a retention its own widths passed (TestRetentionDerivation).
 func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
 	cfg := retentionConfig{
-		retention:      s.settings.GlobalBlockHeightRetention,
+		retention:      s.settings.GetUtxoStoreBlockHeightRetention(),
+		global:         s.settings.GlobalBlockHeightRetention,
+		adjustment:     s.settings.UtxoStore.BlockHeightRetentionAdjustment,
 		journalSetting: s.settings.UtxoStore.SpendJournalRetentionBlocks,
 		maturity:       maturity,
 		allowLow:       s.settings.UtxoStore.AllowRetentionBelowReorgDepth,
-		adjustment:     s.settings.UtxoStore.BlockHeightRetentionAdjustment,
 	}
 
 	implied := WidthsFor(cfg.retention)
@@ -657,8 +663,8 @@ func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
 	}
 
 	if recorded != implied {
-		s.logger.Infof("[utxoset] this database's partitions are %s blocks wide, fixed when it was created; global_blockHeightRetention=%d implies %s, which a reset of the UTXO store adopts",
-			recorded, cfg.retention, implied)
+		s.logger.Infof("[utxoset] this database's partitions are %s blocks wide, fixed when it was created; %s implies %s, which a reset of the UTXO store adopts",
+			recorded, cfg.name(), implied)
 	}
 
 	s.widths = recorded
@@ -669,6 +675,8 @@ func (s *Store) openRetention(ctx context.Context, maturity uint32) error {
 
 	s.logger.Infof("[utxoset] retention %d: partitions %s blocks wide; tx_body retention %d, spend journal retention %d, stamp depth %d, create probe reach %d",
 		cfg.retention, recorded, h.bodyRetention, h.journalRetention, h.stampDepth, h.claimReach)
+
+	s.journalKeep() // logs a raise at lanes once, at open
 
 	return nil
 }

@@ -76,9 +76,13 @@ type Data struct {
 	// When 0, it indicates the transaction has been mined on the longest chain.
 	UnminedSince uint32 `json:"unminedSince"`
 
-	// CreatedAt is the wall-clock time (Unix milliseconds) when the tx record was
-	// first inserted into the UTXO store. Set once at Create and never updated.
-	// Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
+	// CreatedAt is when the tx record was first inserted into the UTXO store, in Unix
+	// milliseconds on the clock of the pod that wrote it. Set once at Create and never
+	// updated. A record the validator created singly on a store that honours
+	// utxo.WithCreatedAfter (Aerospike, utxoset) is stamped after every parent the validator
+	// read, so it can run ahead of the wall clock by that parent's lead. Other writers
+	// (SpendAndCreateMulti on the block path, quick validate, reorg restores) stamp with the
+	// local clock only, so readers must not assume a child is later than its parents. Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
 	// — the lowest-CreatedAt entry in parent.ConflictingChildren is the original
 	// canonical spender that an earlier ProcessConflicting demoted.
 	CreatedAt int64 `json:"createdAt,omitempty"`

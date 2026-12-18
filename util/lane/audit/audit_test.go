@@ -3,6 +3,11 @@ package audit
 import (
 	"bytes"
 	"cmp"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,12 +43,19 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"coinbase naming another block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{12}}, OwnCoinbaseLaneWrong, CoverNoOwn},
 		{"coinbase lane on a non-coinbase", Record{Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLaneNotCB, CoverNoOwn},
 		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
+		{"coinbase in another lane, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverQueued},
+		// A seeded row names block ID 0 and its height; the conversion numbers it in that height's block.
+		{"seeded coinbase in lane 254 at its height's block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 at its height's block, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLane, CoverQueued},
+		{"seeded in lane 255, checked where the conversion repairs rows", Record{Own: lane.Pack(lane.BackfillLane, 2), BlockIDs: []uint32{0}, Height: 101}, OwnConversionLane, CoverQueued},
+		{"seeded in lane 3, where the conversion repairs rows", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{0}, Height: 101}, OwnLane, CoverBlockZero},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A walk from height 0 holds genesis, whose block ID is 0 too.
 			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
+			tally.ConversionWrites = strings.Contains(tc.name, "where the conversion repairs rows")
 			tc.record.Kind = "test"
 			tc.record.Parents = ParentsPresent
 			tally.Add(tc.record)
@@ -51,6 +63,10 @@ func TestTallyClassifiesARecord(t *testing.T) {
 			require.Equal(t, map[Count]int64{tc.own: 1, tc.cover: 1, ParentsPresent: 1}, tally.Counts)
 			require.Equal(t, map[string]int64{"test": 1}, tally.Kinds)
 			require.Equal(t, tc.cover == CoverQueued, len(tally.want) == 1)
+
+			if tc.cover == CoverQueued && tc.record.Height > 0 {
+				require.Contains(t, tally.want, uint32(11), "a seeded row is checked against its height's block")
+			}
 		})
 	}
 }
@@ -78,7 +94,7 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 			tally.Add(Record{Kind: "test", Own: inSegment, BlockIDs: []uint32{11}, Parents: ParentsPresent})
 			tally.Add(Record{Kind: "test", Own: outside, BlockIDs: []uint32{11}, Parents: ParentsPresent})
 			tally.Add(Record{Kind: "test", Coinbase: true, Own: lane.CoinbasePosition(10), BlockIDs: []uint32{10, 11}, Parents: ParentsNotApplicable})
-			tally.AddCoin(11, true, false, outside)
+			tally.AddCoin(11, 101, true, false, outside)
 
 			require.Equal(t, int64(1)+map[bool]int64{true: 0, false: 1}[on], tally.Counts[OwnConversionLane])
 			require.Equal(t, map[bool]int64{true: 1, false: 0}[on], tally.Counts[OwnConversionUnknown])
@@ -113,12 +129,13 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 // Every numbering outcome but a kept position has a count, and only the store faults are faults.
 func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	tally := NewTally(testChain(0))
+	tally.ConversionWrites = true
 
-	for o := backfill.Positioned; o <= backfill.SeededPastTip; o++ {
+	for o := backfill.Positioned; o <= backfill.CoinbaseOffMain; o++ {
 		tally.CountNumbering(o)
 	}
 
-	require.Len(t, tally.Counts, 7, "every outcome but Positioned")
+	require.Len(t, tally.Counts, 8, "every outcome but Positioned")
 
 	for o, c := range numberingCounts {
 		require.Equal(t, int64(1), tally.Counts[c])
@@ -126,6 +143,12 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	}
 
 	require.True(t, IsFault(NumberBinsUnreadable))
+
+	// A store whose conversion writes no coinbase position (Aerospike) counts an unplaced coinbase as
+	// it always did.
+	readOnly := NewTally(testChain(0))
+	readOnly.CountNumbering(backfill.CoinbaseOffMain)
+	require.Equal(t, map[Count]int64{NumberCoinbase: 1}, readOnly.Counts)
 }
 
 // A coin is queued against the block it names, or for a coinbase in lane 254 the block its position
@@ -157,6 +180,11 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong, 0},
 		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB, 0},
 		{"coinbase naming a block below a cut walk", 12, true, true, lane.CoinbasePosition(5), 0, "", 101},
+		// A seeded coin names block ID 0 and height 101, block 11's.
+		{"seeded coinbase naming its height's block", 0, true, true, lane.CoinbasePosition(11), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded coinbase naming its height's block, where the conversion writes", 0, true, true, lane.CoinbasePosition(11), 11, "", 0},
+		{"seeded coinbase naming a later block, where the conversion writes", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded in lane 255, where the conversion writes", 0, true, false, lane.Pack(lane.BackfillLane, 2), 11, "", 0},
 	}
 
 	for _, tc := range cases {
@@ -168,7 +196,14 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			}
 
 			tally := NewTally(chain)
-			tally.AddCoin(tc.blockID, tc.mined, tc.coinbase, tc.own)
+			tally.ConversionWrites = strings.Contains(tc.name, "where the conversion writes")
+
+			height := uint32(0)
+			if tc.mined {
+				height = 101
+			}
+
+			tally.AddCoin(tc.blockID, height, tc.mined, tc.coinbase, tc.own)
 
 			if tc.skipped == "none" {
 				require.Empty(t, tally.Counts)
@@ -240,7 +275,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	tally.Scope = []string{"aerospike partitions 0-4095"}
 	tally.Add(Record{Kind: "master", Own: lane.Pack(3, 0), Parents: ParentsMalformed})
 	tally.Inc(SlotCheckpoint, 4)
-	tally.AddCoin(11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
+	tally.AddCoin(11, 101, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
 
 	// Two failed reads: the report counts both and names one, which a merge keeps.
 	failed := NewTally(testChain(0))
@@ -271,6 +306,63 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.True(t, IsReadFailure(PageMasterUnread))
 	require.True(t, IsReadFailure(ParentsSampleUnread))
 	require.False(t, IsReadFailure(OwnNone))
+
+	// The report prints only the counts reportOrder lists, so it lists every Count this package declares.
+	listed := map[Count]bool{}
+	for _, c := range reportOrder {
+		listed[c] = true
+	}
+
+	for _, c := range declaredCounts(t) {
+		require.True(t, listed[c], "reportOrder misses %q", c)
+	}
+}
+
+// declaredCounts reads every constant of type Count from this package's source.
+func declaredCounts(t *testing.T) []Count {
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+
+	var counts []Count
+
+	fset := token.NewFileSet()
+
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		require.NoError(t, err)
+
+		for _, decl := range f.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+
+			for _, spec := range gen.Specs {
+				vs := spec.(*ast.ValueSpec)
+				if typ, ok := vs.Type.(*ast.Ident); !ok || typ.Name != "Count" {
+					continue
+				}
+
+				for _, v := range vs.Values {
+					lit, ok := v.(*ast.BasicLit)
+					require.True(t, ok, "a Count constant is a string literal")
+
+					s, err := strconv.Unquote(lit.Value)
+					require.NoError(t, err)
+
+					counts = append(counts, Count(s))
+				}
+			}
+		}
+	}
+
+	require.NotEmpty(t, counts)
+
+	return counts
 }
 
 // A chain's blocks are in rising height whatever order they are given in.

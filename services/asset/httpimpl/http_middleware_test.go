@@ -318,44 +318,49 @@ func TestNew_HeavyRateLimiterUsesDistinctMetricLabelForCatchupRoutes(t *testing.
 		"the non-catchup heavy-route rejection must be counted under heavy")
 }
 
-// TestNew_TrustedProxyCIDRsReplaceEchoDefaults — echo.TrustIPRange is additive:
-// link-local and private networks stay trusted unless explicitly disabled. An
-// operator who configures an allowlist means that list plus loopback and
-// nothing else, otherwise any RFC1918 client can forge X-Forwarded-For.
+// TestNew_TrustedProxyCIDRsReplaceEchoDefaults — an allowlist is that list plus
+// loopback, not echo's private-network defaults (any RFC1918 client could forge
+// X-Forwarded-For); asset_trustedProxyCIDRs overrides http_trustedProxies.
 func TestNew_TrustedProxyCIDRsReplaceEchoDefaults(t *testing.T) {
-	tSettings := baseTestSettings()
-	tSettings.Asset.TrustedProxyCIDRs = "203.0.113.0/24"
+	tests := []struct {
+		name           string
+		global         string
+		asset          string
+		remoteAddr     string
+		wantClientAddr string
+	}{
+		{name: "asset CIDRs: untrusted private client cannot forge XFF", asset: "203.0.113.0/24", remoteAddr: "10.1.2.3:4444", wantClientAddr: "10.1.2.3"},
+		{name: "asset CIDRs: listed proxy is trusted", asset: "203.0.113.0/24", remoteAddr: "203.0.113.7:4444", wantClientAddr: "8.8.8.8"},
+		{name: "both empty: private proxy is trusted", remoteAddr: "10.1.2.3:4444", wantClientAddr: "8.8.8.8"},
+		{name: "global direct ignores a private proxy", global: "direct", remoteAddr: "10.1.2.3:4444", wantClientAddr: "10.1.2.3"},
+		{name: "global CIDRs trust a listed public proxy", global: "203.0.113.0/24", remoteAddr: "203.0.113.7:4444", wantClientAddr: "8.8.8.8"},
+		{name: "asset CIDRs override global direct", global: "direct", asset: "203.0.113.0/24", remoteAddr: "203.0.113.7:4444", wantClientAddr: "8.8.8.8"},
+		{name: "asset direct overrides the global default", asset: "direct", remoteAddr: "10.1.2.3:4444", wantClientAddr: "10.1.2.3"},
+	}
 
-	srv := newTestServer(t, tSettings)
-	require.NotNil(t, srv.e.IPExtractor)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tSettings := baseTestSettings()
+			tSettings.HTTPTrustedProxies = tt.global
+			tSettings.Asset.TrustedProxyCIDRs = tt.asset
 
-	t.Run("untrusted private client cannot forge XFF", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/alive", nil)
-		req.RemoteAddr = "10.1.2.3:4444"
-		req.Header.Set(echo.HeaderXForwardedFor, "8.8.8.8")
+			srv := newTestServer(t, tSettings)
 
-		require.Equal(t, "10.1.2.3", srv.e.IPExtractor(req),
-			"an RFC1918 peer outside the configured allowlist must not be trusted as a proxy")
-	})
+			req := httptest.NewRequest(http.MethodGet, "/alive", nil)
+			req.RemoteAddr = tt.remoteAddr
+			req.Header.Set(echo.HeaderXForwardedFor, "8.8.8.8")
 
-	t.Run("configured proxy is still trusted", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/alive", nil)
-		req.RemoteAddr = "203.0.113.7:4444"
-		req.Header.Set(echo.HeaderXForwardedFor, "8.8.8.8")
+			require.Equal(t, tt.wantClientAddr, srv.ClientIP(req))
+		})
+	}
 
-		require.Equal(t, "8.8.8.8", srv.e.IPExtractor(req),
-			"a peer inside the configured allowlist must still be trusted")
-	})
+	t.Run("invalid global value fails New and names the setting", func(t *testing.T) {
+		tSettings := baseTestSettings()
+		tSettings.HTTPTrustedProxies = "not-a-cidr"
 
-	t.Run("empty setting keeps the documented Echo defaults", func(t *testing.T) {
-		defaults := newTestServer(t, baseTestSettings())
-
-		req := httptest.NewRequest(http.MethodGet, "/alive", nil)
-		req.RemoteAddr = "10.1.2.3:4444"
-		req.Header.Set(echo.HeaderXForwardedFor, "8.8.8.8")
-
-		require.Equal(t, "8.8.8.8", defaults.e.IPExtractor(req),
-			"with no allowlist the documented default (trust loopback and private networks) is unchanged")
+		_, err := New(ulogger.TestLogger{}, tSettings, &repository.Repository{}, nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "http_trustedProxies")
 	})
 }
 

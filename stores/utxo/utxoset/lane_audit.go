@@ -108,6 +108,10 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 // subtree for numbering, in txid order.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
+	// The conversion's scan builds a numbering index, and an audit of a store with a recorded
+	// conversion segment checks the segments (chain.Namespace): both judge the store as one whose
+	// conversion writes positions. An audit of a store never converted keeps its verdict as it stands.
+	tally.ConversionWrites = numbering != nil || chain.Namespace != nil
 
 	if err := CheckLaneAuditTables(tables); err != nil {
 		return tally, err
@@ -141,8 +145,7 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 		case "tx_ident":
 			// An identity row stays after its transaction is mined, and names no block itself:
 			// its blocks are those of its tx_mined rows.
-			rows, err = auditRecordTable(ctx, pool, tally, samples, number, table,
-				"(SELECT array_agg(m.block_id) FROM tx_mined m WHERE m.txid = r.txid)", progress)
+			rows, err = auditRecordTable(ctx, pool, tally, samples, number, table, "b.ids", progress)
 		case "utxo":
 			rows, err = auditCoinTable(ctx, pool, tally, number, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, progress)
 		default: // spend_journal
@@ -178,12 +181,16 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 	// its height, which places a seed's row at block ID 0.
 	identity := table == "tx_ident"
 
-	height := "r.mined_height"
+	height, from := "r.mined_height", table+" r"
 	if identity {
-		height = "0"
+		// Its blocks are its tx_mined rows', and a seeded one's height (block ID 0) is its row's,
+		// read in one probe of tx_mined per identity row.
+		height = "COALESCE(b.seeded, 0)"
+		from += ` LEFT JOIN LATERAL (SELECT array_agg(m.block_id) AS ids, max(m.mined_height) FILTER (WHERE m.block_id = 0) AS seeded
+    FROM tx_mined m WHERE m.txid = r.txid) b ON true`
 	}
 
-	rows, err := pool.Query(ctx, `SELECT `+blocks+`, `+height+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints FROM `+table+` r`)
+	rows, err := pool.Query(ctx, `SELECT `+blocks+`, `+height+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints FROM `+from)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
@@ -218,6 +225,10 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		coinbase := flags&FlagCoinbase != 0
 
 		copyCount, entries := parentCopy(coinbase, parents)
+		if copyCount == audit.ParentsMissing && inpoints == nil {
+			// Written below the checkpoint: no inpoints, so no copy can be built from them.
+			copyCount = audit.ParentsNoInputs
+		}
 		if copyCount == audit.ParentsPresent {
 			copyCount = tally.ParentCopyCount(entries)
 		}
@@ -229,12 +240,22 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		}
 
 		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: copyCount}
+		record.Height = uint32(mined) //nolint:gosec // stored from uint32
 
 		if own != nil {
 			record.Own = lane.FromSigned(*own)
 		}
 
 		record.BlockIDs = blockIDList(blockIDs)
+
+		// Only the conversion repairs rows, so only its scan, which numbers, notes what to repair.
+		switch {
+		case number == nil, len(record.BlockIDs) != 1:
+		case table == "tx_mined":
+			tally.RepairFromRecord(record.BlockIDs[0], record.Own)
+		case table == "preserved_parent":
+			tally.RepairFromPreserved(record.BlockIDs[0], record.Own)
+		}
 
 		if number != nil {
 			c := backfill.Copy{Identity: identity, Coinbase: coinbase, Own: record.Own}
@@ -473,7 +494,14 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 			bad++
 		default:
 			present++
-			tally.AddCoin(uint32(blockID), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+
+			// The rows check below queues journal rows as well as unspent outputs, so the repair reads
+			// both: a creator whose outputs are all spent keeps its position on its journal rows only.
+			if minedHeight > 0 && number != nil {
+				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+			}
+
+			tally.AddCoin(uint32(blockID), uint32(minedHeight), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs and heights are stored from uint32
 		}
 
 		n++

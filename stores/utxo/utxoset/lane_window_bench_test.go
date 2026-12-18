@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,7 +133,7 @@ SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, $2, 0, 0, 0, i
 	// but the unmined ones mined, so only those records are read whole.
 	unminedFrom := uint64(tip-uint32(shape.unminedBlocks)+1) << 20
 
-	reload, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from, Wants: func(pos uint64) bool { return pos >= unminedFrom }},
+	reload, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from, Wants: func(pos uint64) (bool, lane.Answer) { return pos >= unminedFrom, lane.Answer{} }},
 		func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 

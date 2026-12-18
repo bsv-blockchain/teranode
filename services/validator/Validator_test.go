@@ -2951,7 +2951,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 	tx := parentOutputsChild(t, []chainhash.Hash{*second.TxIDChainHash(), *first.TxIDChainHash(), *first.TxIDChainHash()}, []uint32{0, 0, 1})
 
-	_, parentLanes, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
+	_, parentLanes, _, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{lane.Pack(8, 200), lane.Pack(7, 100)}, parentLanes)
 	require.Equal(t, 1, store.calls, "no read is added for the positions")
@@ -2963,7 +2963,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 		calls := store.calls
 
-		_, parentLanes, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(),
+		_, parentLanes, _, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(),
 			&Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)})
 		require.NoError(t, err)
 		require.Equal(t, []uint64{lane.Pack(8, 200), lane.Pack(9, 1)}, parentLanes)
@@ -2971,7 +2971,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 	})
 
 	t.Run("off", func(t *testing.T) {
-		_, parentLanes, _, _, err := parentOutputsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
+		_, parentLanes, _, _, _, err := parentOutputsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
 		require.NoError(t, err)
 		require.Nil(t, parentLanes)
 	})
@@ -3018,7 +3018,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 				})
 			}
 
-			_, parentLanes, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			_, parentLanes, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			if c.wantErr {
 				require.Error(t, err)
 				require.ErrorIs(t, err, errors.ErrProcessing)
@@ -3159,7 +3159,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
-			_, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			_, _, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			require.ErrorIs(t, err, c.want)
 			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0, "a refusal the verdict outranks is not counted")
 
@@ -3192,7 +3192,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, c.prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
-			_, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			_, _, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			require.ErrorIs(t, err, errors.ErrProcessing)
 			require.False(t, errors.Is(err, errors.ErrTxInvalid))
 			require.ErrorContains(t, err, "no valid lane position")
@@ -3723,11 +3723,11 @@ func TestLanePositionsFlowThroughAUtxosetStore(t *testing.T) {
 
 	v := laneShadowValidator(t, store)
 
-	_, parentLanes, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, child, child.TxID(), &Options{})
+	_, parentLanes, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, child, child.TxID(), &Options{})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{parentPosition}, parentLanes, "the parent read gives the parent's position")
 
-	md, _, err := v.spendAndCreateInUtxoStore(ctx, child, 201, false, &Options{}, parentLanes)
+	md, _, err := v.spendAndCreateInUtxoStore(ctx, child, 201, false, &Options{}, parentLanes, 0)
 	require.NoError(t, err)
 	require.Equal(t, childPosition, md.LanePosition, "the create returns the position it wrote")
 
@@ -3807,7 +3807,7 @@ func TestSpendAndCreateInUtxoStoreNamesItsCaller(t *testing.T) {
 
 			before := tests.ReadLaneBurns(t, "sql")
 
-			_, _, err := v.spendAndCreateInUtxoStore(ctx, tx, 940, false, &Options{InBlock: c.inBlock, Caller: c.named}, nil)
+			_, _, err := v.spendAndCreateInUtxoStore(ctx, tx, 940, false, &Options{InBlock: c.inBlock, Caller: c.named}, nil, 0)
 			require.Error(t, err)
 
 			burns := tests.ReadLaneBurns(t, "sql").Since(before)
@@ -3970,11 +3970,14 @@ func TestTxMetaPayloadCountsWhatItSends(t *testing.T) {
 
 // laneCaptureStore gives each parent read a lane position per parent, keeps the options of the
 // create, and gives the created record its own position, so a test can follow the positions through
-// Validate without a lane position source.
+// Validate without a lane position source. It also overrides each parent's CreatedAt from
+// parentCreatedAt (0 when the map has no entry), so a test must not rely on the base store's
+// real createdAt through it.
 type laneCaptureStore struct {
 	utxostore.Store
 
 	parentPositions map[chainhash.Hash]uint64
+	parentCreatedAt map[chainhash.Hash]int64
 	parentsUnmined  bool
 	own             uint64
 	created         *utxostore.CreateOptions
@@ -3989,6 +3992,7 @@ func (s *laneCaptureStore) ParentOutputsForValidation(ctx context.Context, outpo
 	for i := range answers {
 		answers[i].LanePosition = s.parentPositions[outpoints[i].TxID]
 		answers[i].Unmined = s.parentsUnmined
+		answers[i].CreatedAt = s.parentCreatedAt[outpoints[i].TxID]
 	}
 
 	return answers, nil
@@ -4008,6 +4012,46 @@ func (s *laneCaptureStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockH
 	}
 
 	return md, spends, err
+}
+
+// The create is told the latest createdAt among the parents the validator read, so the store can
+// stamp the child after every parent whatever the clock of the pod that stamped the parent.
+func TestValidateCreatesTheChildAfterItsParents(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	base := parentOutputsStore(t)
+	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
+	first := storedParent(t, base, 0x81, 150, s0)
+	second := storedParent(t, base, 0x82, 150, s0)
+
+	store := &laneCaptureStore{Store: base, parentCreatedAt: map[chainhash.Hash]int64{
+		*first.TxIDChainHash():  1_797_423_572_100,
+		*second.TxIDChainHash(): 1_797_423_572_366,
+	}}
+
+	v := parentOutputsValidator(t, store)
+	v.logger = ulogger.TestLogger{}
+	v.txValidator = NewTxValidator(ulogger.TestLogger{}, v.settings)
+	v.stats = gocore.NewStat("validator")
+
+	child := parentOutputsChild(t, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, []uint32{0, 0})
+	_, err := v.Validate(context.Background(), child, 201, WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithAddTXToBlockAssembly(false))
+	require.NoError(t, err)
+
+	require.NotNil(t, store.created)
+	require.Equal(t, int64(1_797_423_572_366), store.created.CreatedAfter)
+
+	// a double spend of the same outputs is saved through the conflicting fallback create, stamped
+	// after the parents too
+	store.created = nil
+	double := parentOutputsChild(t, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, []uint32{0, 0})
+	require.NoError(t, double.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2))
+	_, err = v.Validate(context.Background(), double, 201, WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithAddTXToBlockAssembly(false), WithCreateConflicting(true))
+	require.ErrorIs(t, err, errors.ErrTxConflicting)
+	require.NotNil(t, store.created)
+	require.True(t, store.created.Conflicting, "the last create is the conflicting fallback")
+	require.Equal(t, int64(1_797_423_572_366), store.created.CreatedAfter)
 }
 
 // TestValidateHandsTheLanePositionToBlockAssembly: at shadow the validator hands block assembly
@@ -4783,6 +4827,35 @@ func TestEnsureMTPLoaded_ComputesMediansFromTheWalkedChain(t *testing.T) {
 	}
 }
 
+// Before the lane follower publishes its first snapshot, as on every restart, a validation against a
+// candidate block at lanes answers not ready, never panics on the judge cache it has not made yet.
+func TestLaneJudgeBeforeTheFirstSnapshot(t *testing.T) {
+	r := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+	require.Nil(t, r.Snapshot(), "an index with no tip has no snapshot")
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	v := &Validator{settings: tSettings, logger: ulogger.TestLogger{}}
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	child := txs[1]
+	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
+	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
+		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
+			Status: utxostore.ParentOutputNotMined, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+		},
+	}
+
+	candidate := lanetest.Hash(lanetest.Tip)
+
+	for range 2 {
+		_, _, err := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, &candidate, nil)
+		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.ErrorContains(t, err, lanereader.KindNotReady)
+	}
+}
+
 // At utxostore_laneMigration lanes a parent's height and a locked record's mined state come from its
 // own lane position on the main chain's rows. A floor answer stands in the anchor height only past
 // Genesis, and a position the index cannot judge is never read as unconfirmed.
@@ -4877,14 +4950,14 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		v    *Validator
 		want uint32
 	}{{v, lanetest.RowHeight}, {off, lanetest.Tip}} {
-		heights, _, err := tc.v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, nil)
+		heights, _, err := tc.v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, []uint32{tc.want}, heights)
 	}
 
 	// A candidate chain the index cannot load fails the resolution, and its judge, shared by every
 	// input of it, is then dropped so the next validation tries the load again.
-	_, _, resolveErr := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, &neverLoaded)
+	_, _, resolveErr := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil, &neverLoaded, nil)
 	require.ErrorIs(t, resolveErr, errors.ErrProcessing)
 	require.True(t, failed.LoadFailed())
 	require.NotSame(t, failed, v.laneJudge(context.Background(), neverLoaded))
