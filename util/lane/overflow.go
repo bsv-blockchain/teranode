@@ -25,8 +25,9 @@ import (
 // answers from memory. A small cache keeps fewer of the others.
 // Rows are insert-only, so a cached bitmap never goes stale.
 //
-// No lookup waits for a read. "Cannot judge" is never settled and never taken: every caller keeps
-// what it would keep for a position the index has not loaded. A row whose read failed (a refusal, no
+// Lookup never waits for a read. ChainView.LookupWait is for a caller that may wait: it waits, bounded,
+// for the read its lookup queued (WaitRead). "Cannot judge" is never settled and never taken: every
+// caller keeps what it would keep for a position the index has not loaded. A row whose read failed (a refusal, no
 // answer within the overflow's timeout, or rows that do not match the entry) is not asked for again
 // for up to overflowRetryAfter while the bounded table of failures holds it.
 
