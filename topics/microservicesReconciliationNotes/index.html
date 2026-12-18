@@ -8281,7 +8281,7 @@ transaction, the evidence is a warning line per loss.</p>
 — how big a transaction this lane can carry — is exactly what someone would look up in a hurry.</p>
 <h2 id="16-an-unauthenticated-door-used-to-be-able-to-buy-a-consensus-shortcut">16. An unauthenticated door used to be able to buy a consensus shortcut<a class="headerlink" href="#16-an-unauthenticated-door-used-to-be-able-to-buy-a-consensus-shortcut" title="Permanent link">&para;</a></h2>
 <p><strong>Security finding, fixed in layers, with the residual written down by the fix itself.</strong></p>
-<p>Issue 4840, finding B-022. The validator's HTTP <code>/tx</code> endpoint installs no authentication
+<p>The validator's HTTP <code>/tx</code> endpoint installs no authentication
 middleware (<code>services/validator/http_options_guard.go:5-7</code>), and until recently a caller
 posting there could set the same options an internal service can: skip script validation, skip
 policy checks, spend by outpoint without a hash check, suppress metadata publication, claim
@@ -8313,7 +8313,7 @@ behaviour-changing field with a 400 that names it.</p>
 <li><strong>The fix has a maintenance contract, and it is the fragile part.</strong> Every
     behaviour-changing field of the request must be listed in <code>nonDefaultValidationOptions</code>;
     a new proto field that skips the listing "becomes a silent hole in this guard — the same
-    hole issue 4840 (finding B-022) exists to close". Nothing in the build enforces that
+    hole this guard exists to close". Nothing in the build enforces that
     listing.</li>
 </ul>
 <p>Also recorded because it is the kind of detail that surprises integrators: the legacy
