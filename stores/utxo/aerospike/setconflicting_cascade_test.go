@@ -334,6 +334,10 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, 1, writes, "nothing is written after the first parent batch")
 
+			if stop == "a parent batch that fails as a whole" {
+				require.True(t, errors.IsTransientLocalError(err), "a failed parent batch is a store fault: %v", err)
+			}
+
 			for _, tx := range []*bt.Tx{tx1, tx2} {
 				meta, err := store.Get(ctx, tx.TxIDChainHash(), fields.Conflicting)
 				require.NoError(t, err)
