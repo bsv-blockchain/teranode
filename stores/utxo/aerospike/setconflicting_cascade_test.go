@@ -177,60 +177,81 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 		}
 	})
 
-	// A parent refused for one transaction leaves only that one unmarked: the rest of the batch is
-	// marked, and the unmarked one's children are still returned.
-	t.Run("a refused parent leaves the other transactions in the batch marked", func(t *testing.T) {
-		*fx = *newTxFixtures(t)
+	// A refusal for one transaction leaves only that one unmarked: the rest of the batch is marked,
+	// and the unmarked one's children are still returned, but not its spends.
+	for _, tc := range []struct {
+		name       string
+		refuseFlag bool // refuse tx1's own flag write rather than its parent's update
+	}{
+		{"a refused parent leaves the other transactions in the batch marked", false},
+		{"a refused flag write leaves the other transactions in the batch marked", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*fx = *newTxFixtures(t)
 
-		grandparent := uniqueTx(tests.ParentTx.Clone())
-		fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
+			grandparent := uniqueTx(tests.ParentTx.Clone())
+			fx.tx = repointInputs(t, fx.tx, tests.ParentTx, grandparent)
 
-		_, err := store.Create(ctx, grandparent, 999)
-		require.NoError(t, err)
-
-		_, err = store.Create(ctx, fx.tx, 1000)
-		require.NoError(t, err)
-
-		childA := buildChildTx(t, fx.tx, 0)
-		_, err = store.Create(ctx, childA, 1001)
-		require.NoError(t, err)
-
-		// tx1's parent is fx.tx, tx2's parent is childA.
-		tx1 := buildChildTx(t, fx.tx, 1)
-		tx2 := buildChildTx(t, childA, 0)
-
-		for _, tx := range []*bt.Tx{tx1, tx2} {
-			_, err = store.Create(ctx, tx, 1002)
+			_, err := store.Create(ctx, grandparent, 999)
 			require.NoError(t, err)
-		}
 
-		// tx1 stays unmarked, but its child is returned so a cascade still marks it.
-		tx1Child := buildChildTx(t, tx1, 0)
-		_, err = store.Create(ctx, tx1Child, 1003)
-		require.NoError(t, err)
-		_, err = store.Spend(ctx, tx1Child, store.GetBlockHeight()+1)
-		require.NoError(t, err)
-
-		parentKey, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, fx.tx.TxIDChainHash().CloneBytes())
-		require.NoError(t, err)
-
-		refuseFirstWriteTo(t, store, client, parentKey, types.UDF_BAD_RESPONSE)
-
-		_, children, err := store.SetConflicting(ctx, []chainhash.Hash{*tx1.TxIDChainHash(), *tx2.TxIDChainHash()}, true)
-		store.SetBatchOperateFn(nil)
-
-		require.ErrorContains(t, err, "could not update the conflicting children of parent "+fx.tx.TxIDChainHash().String())
-		require.Contains(t, children, *tx1Child.TxIDChainHash(), "the unmarked transaction's child is returned")
-
-		for _, want := range []struct {
-			tx          *bt.Tx
-			conflicting bool
-		}{{tx1, false}, {tx2, true}} {
-			meta, err := store.Get(ctx, want.tx.TxIDChainHash(), fields.Conflicting)
+			_, err = store.Create(ctx, fx.tx, 1000)
 			require.NoError(t, err)
-			require.Equal(t, want.conflicting, meta.Conflicting, want.tx.TxIDChainHash().String())
-		}
-	})
+
+			childA := buildChildTx(t, fx.tx, 0)
+			_, err = store.Create(ctx, childA, 1001)
+			require.NoError(t, err)
+
+			// tx1's parent is fx.tx, tx2's parent is childA.
+			tx1 := buildChildTx(t, fx.tx, 1)
+			tx2 := buildChildTx(t, childA, 0)
+
+			for _, tx := range []*bt.Tx{tx1, tx2} {
+				_, err = store.Create(ctx, tx, 1002)
+				require.NoError(t, err)
+			}
+
+			// tx1 stays unmarked, but its child is returned so a cascade still marks it.
+			tx1Child := buildChildTx(t, tx1, 0)
+			_, err = store.Create(ctx, tx1Child, 1003)
+			require.NoError(t, err)
+			_, err = store.Spend(ctx, tx1Child, store.GetBlockHeight()+1)
+			require.NoError(t, err)
+
+			refusedTx, wantErr := fx.tx, "could not update the conflicting children of parent "+fx.tx.TxIDChainHash().String()
+			if tc.refuseFlag {
+				refusedTx, wantErr = tx1, "could not write the conflicting flag of "+tx1.TxIDChainHash().String()
+			}
+
+			refusedKey, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, refusedTx.TxIDChainHash().CloneBytes())
+			require.NoError(t, err)
+
+			refuseFirstWriteTo(t, store, client, refusedKey, types.UDF_BAD_RESPONSE)
+
+			spends, children, err := store.SetConflicting(ctx, []chainhash.Hash{*tx1.TxIDChainHash(), *tx2.TxIDChainHash()}, true)
+			store.SetBatchOperateFn(nil)
+
+			require.ErrorContains(t, err, wantErr)
+			require.Contains(t, children, *tx1Child.TxIDChainHash(), "the unmarked transaction's child is returned")
+
+			spenders := make([]chainhash.Hash, 0, len(spends))
+			for _, spend := range spends {
+				spenders = append(spenders, *spend.SpendingData.TxID)
+			}
+
+			require.Contains(t, spenders, *tx2.TxIDChainHash(), "the marked transaction's spends are returned")
+			require.NotContains(t, spenders, *tx1.TxIDChainHash(), "the unmarked transaction's spends are left out")
+
+			for _, want := range []struct {
+				tx          *bt.Tx
+				conflicting bool
+			}{{tx1, false}, {tx2, true}} {
+				meta, err := store.Get(ctx, want.tx.TxIDChainHash(), fields.Conflicting)
+				require.NoError(t, err)
+				require.Equal(t, want.conflicting, meta.Conflicting, want.tx.TxIDChainHash().String())
+			}
+		})
+	}
 
 	// A batch that fails as a whole, or a cancelled context, stops the call before the rest of the
 	// transactions: their parent updates would most likely fail the same way, one timeout each.

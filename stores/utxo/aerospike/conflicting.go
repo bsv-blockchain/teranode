@@ -96,8 +96,9 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		}
 	}
 
-	// The spends and spending children of each transaction are kept apart, so a transaction whose
-	// parent update failed, or whose flag write the server refused, can be left out of what is returned.
+	// The spends and spending children of each transaction are kept apart, so the spends of a
+	// transaction whose parent update failed, or whose flag write the server refused, can be left out
+	// while its children are still returned.
 	var (
 		txSpends         [][]*utxo.Spend
 		txChildren       [][]chainhash.Hash

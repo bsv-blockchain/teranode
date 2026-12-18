@@ -183,6 +183,26 @@ func TestRetryOnOverload(t *testing.T) {
 		})
 	}
 
+	t.Run("a write that may have been applied on a retry is not resent again", func(t *testing.T) {
+		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
+
+		calls := 0
+		err := c.retryOnOverload(true, func() aerospike.Error {
+			calls++
+			switch calls {
+			case 1:
+				return overloadErr(types.DEVICE_OVERLOAD)
+			case 2:
+				return timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}
+			default:
+				return nil
+			}
+		})
+
+		require.NotNil(t, err)
+		require.Equal(t, 2, calls)
+	})
+
 	t.Run("non-overload error returned immediately", func(t *testing.T) {
 		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
 
