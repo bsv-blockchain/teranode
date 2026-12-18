@@ -643,7 +643,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
 	// The chain the already-mined checks judge lane positions on, at lanes: the candidate's parent's,
-	// loaded on first use and reused for every transaction of the block.
+	// loaded on first use and reused for every transaction of the block. A failed load is not tried
+	// again within this call: every later Place answers unjudged, which fails the check as a
+	// processing error, and the block's next check makes a new judge.
 	laneChain := lanereader.Current().ParentJudge(ctx, *block.Header.HashPrevBlock)
 
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
