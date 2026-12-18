@@ -1945,8 +1945,9 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					// record is readable reverses nothing, while a delete that failed after the
 					// master was already gone leaves nothing to reload — the inputs are
 					// then unspent, unless the read before the unspend finds a record again or
-					// cannot confirm its absence, or the unspend itself fails, and only unreachable
-					// residue can survive, counted by shed_unwind_residue_total.
+					// cannot confirm its absence, or the unspend itself fails, and of the deleted
+					// record only unreachable residue can survive, counted by
+					// shed_unwind_residue_total; another submission may still create it again.
 					//
 					// A record this attempt only rolled forward (the store found it creating
 					// and completed it) is not this call's work: another attempt created it
@@ -4164,9 +4165,9 @@ func (v *Validator) handoffFloor() time.Duration {
 // and meters. What it falls back to depends on where the delete failed: while a
 // record is readable the unwind reverses nothing, but once the master is gone there is nothing left to leave Locked — the inputs are
 // then unspent, unless the read before the unspend finds a record again or cannot confirm its
-// absence, or the unspend itself fails, and only unreachable residue (orphan
-// pagination children, an external blob) can survive, counted by
-// shed_unwind_residue_total. The error returned to the validation caller stays the
+// absence, or the unspend itself fails, and of the deleted record only unreachable
+// residue (orphan pagination children, an external blob) can survive, counted by
+// shed_unwind_residue_total; another submission may still create the transaction again. The error returned to the validation caller stays the
 // shed in every case, so the 503 mapping is unchanged. The returned error is for
 // callers that want to observe the unwind outcome; the shed path deliberately
 // ignores it.
@@ -4209,11 +4210,12 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		prometheusValidatorShedUnwindFailures.Inc()
 	}
 
-	// A delete that failed after a read showed the master record gone leaves only unreachable residue,
-	// whatever the unwind did next; the arm below says what that was.
+	// A delete that failed after a read showed the master record gone leaves only unreachable residue
+	// of the deleted record, whatever the unwind did next, though another submission may have created
+	// the transaction again since; the arm below says what the unwind did.
 	if masterGoneAfterFailedDelete(unwindErr) {
 		prometheusValidatorShedUnwindResidue.Inc()
-		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only unreachable residue can remain: orphan pagination children until a create of the same transaction adopts them, and an external blob that such a create keeps, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
+		v.logger.Errorf("[unwindShed][%s] complete delete failed after the master record was already gone, so only unreachable residue of the deleted record can remain (orphan pagination children until a create of the same transaction adopts them, and an external blob that such a create keeps), though another submission may have created the transaction again, outpoints %s: %v", txID, unwindOutpoints(spentUtxos), unwindErr.DeleteErr)
 	}
 
 	switch unwindErr.Outcome {
