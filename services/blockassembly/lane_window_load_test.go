@@ -556,12 +556,13 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 		child := store.add(t, parent, 4, lane.Pack(1, 43), false, func(r *utxo.LaneWindowRecord) {
 			r.ParentLanePositions = []uint64{lane.Pack(1, 41)}
 		})
-		// Its parent is below lane 2's cap grant, taken by block 1001, whose row spilled.
-		cappedParent := store.add(t, chainhash.HashH([]byte("capped-parent")), 5, lane.Pack(2, 300), false, nil)
+		// Its parent is below lane 2's cap grant, taken by block 1001 past its row's first hole, so only
+		// the spilled row can say so.
+		cappedParent := store.add(t, chainhash.HashH([]byte("capped-parent")), 5, lane.Pack(2, 302), false, nil)
 		store.records = store.records[:len(store.records)-1]
 
 		cappedParentChild := store.add(t, cappedParent, 6, lane.Pack(1, 46), false, func(r *utxo.LaneWindowRecord) {
-			r.ParentLanePositions = []uint64{lane.Pack(2, 300)}
+			r.ParentLanePositions = []uint64{lane.Pack(2, 302)}
 		})
 
 		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
