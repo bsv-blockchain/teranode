@@ -2052,10 +2052,6 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	stp.SetUnminedLoading(true)
 	defer stp.SetUnminedLoading(false)
 
-	// the cap read for the old tip; the reload publishes the new one
-	stp.clearLaneCap(0)
-	stp.distrustMinedCapNotes(moveBackBlocks)
-
 	// reset has no rollback: it commits to a new state (clearing currentTxMap
 	// below, then reloading) unconditionally, unlike moveForwardBlock/
 	// reorgBlocks which can still swap back before their own commit point. A
@@ -2257,6 +2253,12 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	// A successful rotation commits the reset. It may move back any block and reload from the
 	// UTXO store, so no kept block set is known to still hold mined transactions only.
 	stp.clearMinedSets()
+
+	// The cap read for the old tip goes, and the reload publishes the new one; a re-admission note
+	// for a block moved back is no longer trusted. Only here, once the reset is committed: one that
+	// fails before the rotation keeps its old tip and pool, for which both still hold.
+	stp.clearLaneCap(0)
+	stp.distrustMinedCapNotes(moveBackBlocks)
 
 	// The rotation above is itself the cure for any disk tx map error already
 	// pending, or already requesting a reset, before this point (a stale error

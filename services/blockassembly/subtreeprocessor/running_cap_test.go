@@ -2386,22 +2386,48 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	}
 }
 
-// A reset that moves back the block a re-admission note trusts stops trusting it, as a reorg does,
-// so a reset that fails before its reload clears the notes leaves none trusted.
+// A reset that commits stops trusting a re-admission note for a block it moves back and drops the
+// cap; one that fails before its rotation keeps its old tip and pool, so it changes neither.
 func TestRunningCapResetDistrustsTheNotesOfTheBlocksItMovesBack(t *testing.T) {
-	f := newCapFixture(t, true)
+	for _, c := range []struct {
+		name      string
+		commits   bool
+		subtreeOK bool
+	}{
+		{"a reset that fails on a missing subtree", false, false},
+		{"a reset that commits", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixture(t, true)
 
-	movedBack, stays := capTxHash("parent-mined-by-a-moved-back-block"), capTxHash("parent-mined-below")
-	f.stp.capReadmitFrom = map[chainhash.Hash]uint32{movedBack: capTestTip - 1, stays: capTestTip - 2}
+			movedBack, stays := capTxHash("parent-mined-by-a-moved-back-block"), capTxHash("parent-mined-below")
+			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{movedBack: capTestTip - 1, stays: capTestTip - 2}
 
-	missing := capTxHash("missing-reset-subtree")
-	back := []*model.Block{{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9003), Subtrees: []*chainhash.Hash{&missing}}}
+			back := f.block(t, capTestTip-1, 2, capTxHash("moved-back-tx"))
+			if !c.subtreeOK {
+				missing := capTxHash("missing-reset-subtree")
+				back = &model.Block{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9003), Subtrees: []*chainhash.Hash{&missing}}
+			}
 
-	_ = f.stp.reset(prevBlockHeader, back, nil, false, nil)
+			// past the rotation the reset reads the parent block, which this one fails: it commits all the same
+			if c.commits {
+				f.stp.blockchainClient.(*blockchain.Mock).On("GetBlock", mock.Anything, mock.Anything).Return(nil, errors.NewProcessingError("no parent block")).Once()
+			}
 
-	f.stp.droppedMu.Lock()
-	defer f.stp.droppedMu.Unlock()
-	require.Equal(t, map[chainhash.Hash]uint32{movedBack: 0, stays: capTestTip - 2}, f.stp.capReadmitFrom)
+			err := f.stp.reset(prevBlockHeader, []*model.Block{back}, nil, false, nil)
+			require.Equal(t, c.commits, f.stp.lastResetRotated.Load(), "%v", err)
+
+			want := map[chainhash.Hash]uint32{movedBack: capTestTip - 1, stays: capTestTip - 2}
+			if c.commits {
+				want[movedBack] = 0
+			}
+
+			f.stp.droppedMu.Lock()
+			require.Equal(t, want, f.stp.capReadmitFrom)
+			f.stp.droppedMu.Unlock()
+			require.Equal(t, c.commits, f.stp.laneCap.Load() == nil, "the cap goes only with a committed reset")
+		})
+	}
 }
 
 // Without a reader option the processor reads the cap through its blockchain client.
