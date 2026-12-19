@@ -141,34 +141,46 @@ func LaneCoinbaseHeights(tSettings *settings.Settings, chain BlockByID) BlockHei
 	}
 }
 
-// readInputParent reads whether the tx hash is a coinbase and the lowest height it was mined at. A
-// coinbase whose record lists no block takes its height from coinbaseHeight by the block ID its lane
-// position holds; without coinbaseHeight, or with a position outside the coinbase lane, it is an error.
-func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.Hash, coinbaseHeight BlockHeightOf) (InputParent, error) {
-	var parent InputParent
-
+// parentFields is what readInputParent and BatchInputParents read of a parent: its lane position
+// too when coinbaseHeight is set.
+func parentFields(coinbaseHeight BlockHeightOf) []fields.FieldName {
 	read := []fields.FieldName{fields.IsCoinbase, fields.BlockHeights}
 	if coinbaseHeight != nil {
 		read = append(read, fields.LanePosition)
 	}
 
-	data, err := utxoStore.Get(ctx, hash, read...)
+	return read
+}
+
+// readInputParent reads whether the tx hash is a coinbase and the lowest height it was mined at.
+func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.Hash, coinbaseHeight BlockHeightOf) (InputParent, error) {
+	data, err := utxoStore.Get(ctx, hash, parentFields(coinbaseHeight)...)
 	if err != nil {
-		return parent, err
+		return InputParent{}, err
 	}
 
-	parent.IsCoinbase = data.IsCoinbase
+	return inputParentFromMeta(ctx, hash, data.IsCoinbase, data.BlockHeights, data.LanePosition, coinbaseHeight)
+}
+
+// inputParentFromMeta is the InputParent of the tx hash, from its stored coinbase flag, the heights
+// of the blocks holding it and its lane position. A coinbase whose record lists no block takes its
+// height from coinbaseHeight by the block ID its lane position holds; without coinbaseHeight, or
+// with a position outside the coinbase lane, it is an error.
+func inputParentFromMeta(ctx context.Context, hash *chainhash.Hash, isCoinbase bool, blockHeights []uint32, lanePosition uint64,
+	coinbaseHeight BlockHeightOf) (InputParent, error) {
+	parent := InputParent{IsCoinbase: isCoinbase}
 
 	switch {
-	case len(data.BlockHeights) > 0:
-		parent.Height = data.BlockHeights[0]
-		for _, h := range data.BlockHeights[1:] {
+	case len(blockHeights) > 0:
+		parent.Height = blockHeights[0]
+		for _, h := range blockHeights[1:] {
 			parent.Height = min(parent.Height, h)
 		}
 	case !parent.IsCoinbase:
-	case coinbaseHeight != nil && lane.InCoinbaseLane(data.LanePosition):
-		_, blockID := lane.Unpack(data.LanePosition)
+	case coinbaseHeight != nil && lane.InCoinbaseLane(lanePosition):
+		_, blockID := lane.Unpack(lanePosition)
 
+		var err error
 		if parent.Height, err = coinbaseHeight(ctx, uint32(blockID)); err != nil { //nolint:gosec // a coinbase-lane position is a 32-bit block ID
 			return parent, errors.NewProcessingError("coinbase %s: reading the height of its block %d", hash.String(), blockID, err)
 		}
@@ -177,4 +189,173 @@ func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.
 	}
 
 	return parent, nil
+}
+
+// parentOutputHeight is the height the validator reads for a parent output the store found: the
+// height it was created at once mined, or the unconfirmedParentHeight sentinel while no block on
+// the chain holds it.
+func parentOutputHeight(answer utxo.ParentOutput) uint32 {
+	if answer.Status == utxo.ParentOutputMined {
+		return answer.Height
+	}
+
+	return unconfirmedParentHeight
+}
+
+// UnconfirmedParentsAtHeight returns utxoHeights with each unconfirmed-parent sentinel replaced by
+// blockHeight, as the validator reads a parent not yet mined when it checks a block at blockHeight:
+// in the same block. BIP68 needs it, since the sentinel would make every relative lock unmet.
+func UnconfirmedParentsAtHeight(utxoHeights []uint32, blockHeight uint32) []uint32 {
+	return resolveUnconfirmedParentsAtCandidateHeight(utxoHeights, blockHeight)
+}
+
+// ApplyParentOutputs extends every input of tx from answers, the store's
+// ParentOutputsForValidation answers for its inputs in input order, and returns each input's
+// parent height, as the validator reads them when it accepts tx (resolveParentOutputs). Every
+// input is overwritten, whatever it carried. A missing parent is TX_MISSING_PARENT and a missing
+// output TX_INVALID; an answer the store could not give is a processing error.
+func ApplyParentOutputs(tx *bt.Tx, answers []utxo.ParentOutput) ([]uint32, error) {
+	txID := tx.TxIDChainHash().String()
+
+	if len(answers) != len(tx.Inputs) {
+		return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] %d parent outputs for %d inputs", txID, len(answers), len(tx.Inputs))
+	}
+
+	// Every read fault first, as the validator does: a fault on one input must not be reported as
+	// a missing parent on another, which is a verdict.
+	for i, answer := range answers {
+		if answer.Err != nil {
+			return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] error getting parent transaction %s", txID, tx.Inputs[i].PreviousTxIDChainHash(), answer.Err)
+		}
+	}
+
+	utxoHeights := make([]uint32, len(tx.Inputs))
+
+	for i, answer := range answers {
+		input := tx.Inputs[i]
+		parent := input.PreviousTxIDChainHash()
+
+		switch answer.Status {
+		case utxo.ParentOutputTxNotFound:
+			return nil, errors.NewTxMissingParentError("[ApplyParentOutputs][%s] "+missingParentMarker+"%s", txID, parent)
+		case utxo.ParentOutputNoSuchIndex:
+			return nil, errors.NewTxInvalidError("[ApplyParentOutputs][%s] parent transaction %s has no output %d", txID, parent, input.PreviousTxOutIndex)
+		case utxo.ParentOutputMined, utxo.ParentOutputNotMined:
+			utxoHeights[i] = parentOutputHeight(answer)
+		default:
+			return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] store gave no answer for parent transaction %s", txID, parent)
+		}
+
+		input.PreviousTxSatoshis = answer.Satoshis
+		input.PreviousTxScript = answer.LockingScript
+	}
+
+	return utxoHeights, nil
+}
+
+// BatchInputParents is InputParents for many transactions: it reads each distinct parent once,
+// with BatchDecorateInChunks, and resolves it once. errs has, per transaction, a processing error when
+// a read of one of its parents failed, or else TX_MISSING_PARENT when the store does not hold one;
+// a fault on one input wins over a missing parent on another, as in the validator. err is set only
+// when the store call itself failed. coinbaseHeight is as for InputParents.
+func BatchInputParents(ctx context.Context, utxoStore utxo.Store, txs []*bt.Tx, coinbaseHeight BlockHeightOf) (parents [][]InputParent, errs []error, err error) {
+	read := parentFields(coinbaseHeight)
+	index := make(map[chainhash.Hash]int)
+	unresolved := make([]*utxo.UnresolvedMetaData, 0, len(txs))
+
+	for _, tx := range txs {
+		for _, input := range tx.Inputs {
+			hash := *input.PreviousTxIDChainHash()
+			if _, ok := index[hash]; ok {
+				continue
+			}
+
+			index[hash] = len(unresolved)
+			unresolved = append(unresolved, &utxo.UnresolvedMetaData{Hash: hash, Idx: len(unresolved), Fields: read})
+		}
+	}
+
+	if err = BatchDecorateInChunks(ctx, utxoStore, unresolved, read...); err != nil {
+		return nil, nil, errors.NewProcessingError("[BatchInputParents] failed to read %d parents", len(unresolved), err)
+	}
+
+	resolved := make([]batchParent, len(unresolved))
+	for i, item := range unresolved {
+		resolved[i] = resolveBatchParent(ctx, item, coinbaseHeight)
+	}
+
+	parents = make([][]InputParent, len(txs))
+	errs = make([]error, len(txs))
+
+	for t, tx := range txs {
+		parents[t], errs[t] = txInputParents(tx, resolved, index)
+	}
+
+	return parents, errs, nil
+}
+
+// MaxBatchReadKeys is the most keys BatchDecorateInChunks asks the store for in one call, below
+// Aerospike's default batch-max-requests of 5,000, which refuses a larger batch whole.
+const MaxBatchReadKeys = 4096
+
+// BatchDecorateInChunks is utxoStore.BatchDecorate of items, in calls of at most MaxBatchReadKeys.
+func BatchDecorateInChunks(ctx context.Context, utxoStore utxo.Store, items []*utxo.UnresolvedMetaData, read ...fields.FieldName) error {
+	for start := 0; start < len(items); start += MaxBatchReadKeys {
+		if err := utxoStore.BatchDecorate(ctx, items[start:min(start+MaxBatchReadKeys, len(items))], read...); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// batchParent is one distinct parent BatchInputParents read: missing when the store does not hold
+// it, else its InputParent or the fault that kept it from being read.
+type batchParent struct {
+	parent  InputParent
+	missing bool
+	err     error
+}
+
+// resolveBatchParent is the batchParent of one BatchDecorate answer.
+func resolveBatchParent(ctx context.Context, item *utxo.UnresolvedMetaData, coinbaseHeight BlockHeightOf) batchParent {
+	switch {
+	case item.Err == nil && item.Data == nil, errors.Is(item.Err, errors.ErrTxNotFound):
+		return batchParent{missing: true}
+	case item.Err != nil:
+		return batchParent{err: item.Err}
+	}
+
+	parent, err := inputParentFromMeta(ctx, &item.Hash, item.Data.IsCoinbase, item.Data.BlockHeights, item.Data.LanePosition, coinbaseHeight)
+
+	return batchParent{parent: parent, err: err}
+}
+
+// txInputParents is the InputParents of tx from BatchInputParents' resolved parents.
+func txInputParents(tx *bt.Tx, resolved []batchParent, index map[chainhash.Hash]int) ([]InputParent, error) {
+	parents := make([]InputParent, len(tx.Inputs))
+
+	var missing error
+
+	for i, input := range tx.Inputs {
+		hash := *input.PreviousTxIDChainHash()
+		bp := resolved[index[hash]]
+
+		switch {
+		case bp.err != nil:
+			return nil, errors.NewProcessingError("[BatchInputParents][%s] failed to read parent %s", tx.TxIDChainHash().String(), hash.String(), bp.err)
+		case bp.missing:
+			if missing == nil {
+				missing = errors.NewTxMissingParentError("[BatchInputParents][%s] "+missingParentMarker+"%s", tx.TxIDChainHash().String(), hash.String())
+			}
+		default:
+			parents[i] = bp.parent
+		}
+	}
+
+	if missing != nil {
+		return nil, missing
+	}
+
+	return parents, nil
 }

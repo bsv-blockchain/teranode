@@ -123,6 +123,28 @@ type BlockAssembler struct {
 	// settleRetryScheduled is set while a retry of a failed settleTemplate is scheduled.
 	settleRetryScheduled atomic.Bool
 
+	// txRechecker rechecks a transaction kept out for being validated under an earlier era's
+	// rules; nil leaves it out (tx_era_recheck.go). Its verdicts are kept in the subtree
+	// processor (subtreeprocessor.TxEraVerdicts), which the dequeue reads.
+	txRechecker TxRechecker
+
+	// txEraRecheckPending is set when the dequeue, or a probe, asked for a recheck reset
+	// (pollTxEraRecheck) and no reset has completed since. lastResetDone is when the last reset
+	// ended, or a recheck reset was queued; txEraRecheckMinInterval (zero means
+	// defaultTxEraRecheckMinInterval) is the least time from it to a recheck reset. Touched only by
+	// the main loop goroutine.
+	txEraRecheckPending     bool
+	lastResetDone           time.Time
+	txEraRecheckMinInterval time.Duration
+	// txEraReload is the recheck record of the reload in progress (loadUnminedTransactions).
+	txEraReload *txEraReload
+	// txEraRetry is what the last completed reload kept out for a fault or until later, which
+	// probeTxEraRetries checks again; txEraProbing is set while a probe runs, and txEraProbeFound
+	// when a probe found a transaction that passed, which a reset then admits.
+	txEraRetry      atomic.Pointer[txEraRetrySet]
+	txEraProbing    atomic.Bool
+	txEraProbeFound atomic.Bool
+
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than
 	// undecidedExcludeAfter is left out of a load instead of failing it (see undecidedLoad).
@@ -424,6 +446,7 @@ type blockAssemblerOptions struct {
 	storedSet        *subtreeprocessor.StoredSet
 	storeQueue       *subtreeprocessor.StoreQueue
 	retainedSubtrees func() []*subtree.Subtree
+	txRechecker      TxRechecker
 }
 
 // WithStoreQueue gives the assembler's subtree processor the queue that takes its store requests
@@ -542,6 +565,7 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 		blockchainClient:    blockchainClient,
 		subtreeProcessor:    subtreeProcessor,
 		txMetaEvictor:       options.txMetaEvictor,
+		txRechecker:         options.txRechecker,
 		defaultMiningNBits:  defaultMiningBits,
 		resetCh:             make(chan resetRequest, 2),
 		reconcileCh:         make(chan struct{}, 1),
@@ -815,6 +839,8 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 				}
 
 				b.requeueRefusedReset()
+
+				b.pollTxEraRecheck(ctx)
 
 				requested := b.subtreeProcessor.TakeResetRequested()
 				if b.diskTxMapResetPending {
@@ -1953,8 +1979,8 @@ func (b *BlockAssembler) currentTxEra() txEraRange {
 }
 
 // filterReloadByTxEra keeps out of a reload the transactions validated under other rules
-// than the next block's, and their descendants (subtreeprocessor.FilterUnminedTxEra).
-// blockHeights caches block id to height across the calls of one reload.
+// than the next block's, once those under an earlier era's are rechecked, and their descendants
+// (filterReloadTxEra). blockHeights caches block id to height across the calls of one reload.
 func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]*utxo.UnminedTransaction, error) {
 	// Without an era the heights are not needed, but the recorded drops still apply.
 	if _, _, ok := b.subtreeProcessor.TxEra(); !ok {
@@ -1966,7 +1992,7 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 		return nil, err
 	}
 
-	return b.subtreeProcessor.FilterUnminedTxEra(txs, heights), nil
+	return b.filterReloadTxEra(ctx, b.reloadTxEraRecord(), txs, heights)
 }
 
 // reloadValidatedHeights returns the height each reloaded transaction was validated at, 0
@@ -2084,7 +2110,10 @@ func (b *BlockAssembler) settleTemplate(ctx context.Context, header *model.Block
 
 	ctxLogger.Warnf("[BlockAssembler][%s] the next block falls under other transaction rules; rebuilding the template", header.Hash())
 
-	if err := b.reset(ctx); err != nil {
+	err := b.reset(ctx)
+	b.noteResetForTxEraRecheck(err)
+
+	if err != nil {
 		ctxLogger.Errorf("[BlockAssembler][%s] error rebuilding the template for new transaction rules: %v", header.Hash(), err)
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("tx_rules_reset").Inc()
 
@@ -3256,6 +3285,8 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 	if storageTriggered {
 		b.lastStorageResetDone = time.Now()
 	}
+
+	b.noteResetForTxEraRecheck(resetErr)
 
 	// Any rotation discards the phantom a pending reset was for.
 	if resp.Rotated {
@@ -5009,11 +5040,15 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// The reload filters under these rules; record them once it has succeeded.
 	loadTxEra := b.currentTxEra()
+	b.txEraReload = newTxEraReload()
 
 	defer func() {
 		if err == nil {
 			b.templateTxEra.Store(&loadTxEra)
+			b.finishTxEraReload(b.txEraReload)
 		}
+
+		b.txEraReload = nil
 	}()
 
 	// Set flag to indicate unmined transactions are being loaded
@@ -6443,6 +6478,7 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	}
 
 	addStart := time.Now()
+	eraReload := b.reloadTxEraRecord()
 
 	err = sorter.Drain(ctx, batchSize, func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error {
 		// One beat per drained batch (issue 1447): a 10M batch adds in about a
@@ -6457,7 +6493,11 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 		// path, so one the era filter would also keep out is still locked
 		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
-		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+		// The recheck beats once per chunk of the transactions it checks.
+		batch, filterErr := b.filterReloadTxEra(ctx, eraReload, batch, validatedHeights)
+		if filterErr != nil {
+			return filterErr
+		}
 
 		// Checked after the era filter, as the in-memory path is, so a record the template keeps
 		// out cannot fail the reload. A failed reload is retried from an empty pool.

@@ -244,6 +244,14 @@ type SubtreeProcessor struct {
 	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
 	strandedHeld []chainhash.Hash
 
+	// txEraRecheckRequested is set when the dequeue keeps a transaction out for being validated
+	// under an earlier era's rules. See TakeTxEraRecheckRequested.
+	txEraRecheckRequested atomic.Bool
+
+	// txEraVerdicts is block assembly's recheck verdicts for the current era, which the dequeue
+	// reads so a transaction already rechecked is not dropped again. See TxEraVerdicts.
+	txEraVerdicts TxEraVerdicts
+
 	// The running cap (running_cap.go). laneCap is the newest cap read for a block the pool has sat
 	// on, nil at off and before the first read; laneCapRead reads it from the blockchain service, in
 	// the background (capReading, capReadWG), for capNextRead, and capGen discards a read that a
@@ -7582,6 +7590,8 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 
 	pos := -1
 
+	era := stp.txEra.Load()
+
 	stp.droppedMu.Lock()
 	for idx, subtreeNodes := range subtreesNodes {
 		startIdx := 0
@@ -7591,7 +7601,15 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 		for i := startIdx; i < len(subtreeNodes); i++ {
 			pos++
 
-			if !stp.admitTxLocked(subtreeNodes[i].Hash, &subtreeMetaTxInpoints[idx][i], block.Height) {
+			// as the dequeue does: a rechecked tx takes its verdict, and an unrechecked one below
+			// the era asks block assembly for the reload that rechecks it
+			height, recheck := stp.rechecked(era, subtreeNodes[i].Hash, block.Height)
+
+			if !stp.admitTxLocked(era, subtreeNodes[i].Hash, &subtreeMetaTxInpoints[idx][i], height) {
+				if recheck {
+					stp.txEraRecheckRequested.Store(true)
+				}
+
 				droppedFromBlock = true
 
 				if droppedAt == nil {
