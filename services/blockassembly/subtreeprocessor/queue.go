@@ -101,7 +101,7 @@ type LockFreeQueue struct {
 	oldestPendingMillis atomic.Int64            // Timestamp of the oldest pending batch; 0 when the queue is empty
 	clock               clock                   // Source of batch timestamps; replaced in tests
 	maxItems            int64                   // Hard ceiling on published-or-reserved items; <= 0 disables the bound
-	maxHeld             int64                   // Ceiling on transactions held in memory, queued plus already in subtrees; <= 0 disables the bound
+	maxHeld             int64                   // Ceiling on transactions held in memory, queued, in subtrees or dropped by the running cap; <= 0 disables the bound
 	heldBase            func() int64            // Transactions held outside the queue, counted against maxHeld
 	unsettled           atomic.Int64            // Transactions dequeued but not yet counted by heldBase; see settle
 }

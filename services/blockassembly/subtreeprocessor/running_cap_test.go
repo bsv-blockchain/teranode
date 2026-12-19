@@ -749,13 +749,17 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 			require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-descBefore, 0)
 			require.Equal(t, int64(3), f.stp.capDroppedCount.Load())
 			require.InDelta(t, 3, promtestutil.ToFloat64(prometheusRunningCapDroppedSet), 0, "the gauge follows the set")
+			heldReads := 0
 			f.stp.heldReadHook = func() {
+				heldReads++
 				if f.stp.heldTransferMu.TryLock() {
 					f.stp.heldTransferMu.Unlock()
 					t.Error("queue admission read the held count without the transfer lock")
 				}
 			}
 			require.Equal(t, int64(f.stp.txCount.Load())+3, f.stp.heldBase(), "the in-memory limit counts the dropped set") //nolint:gosec
+			require.Equal(t, 1, heldReads, "the held count is read under the transfer lock")
+			f.stp.heldReadHook = nil
 
 			count := f.stp.txCount.Load()
 			f.stp.setTxCountFromSubtrees()

@@ -1073,7 +1073,8 @@ func NewSubtreeProcessor(_ context.Context, logger ulogger.Logger, tSettings *se
 		stp.currentTxMapShadow = NewSplitTxInpointsMap(splitBuckets)
 	}
 
-	// The in-memory limit counts what the queue holds plus what has reached a subtree.
+	// The in-memory limit counts what the queue holds, what has reached a subtree, and what the running
+	// cap keeps dropped (heldBase).
 	queue.setHeldLimit(maxTransactionsInMemory, stp.heldBase)
 
 	// Goroutine does not start automatically - Start(ctx) must be called explicitly
