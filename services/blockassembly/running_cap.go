@@ -6,6 +6,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -53,18 +54,17 @@ type reloadCap struct {
 	descendants int
 }
 
-// newReloadCap reads the cap for the reload target, block assembly's current block. It returns nil
-// at off and with no target. A target within the cap returns a cap that caps nothing. Where the cap
-// acts (settings.UtxoStoreSettings.RunningCapActs) a failed read is returned; elsewhere the reload
-// counts nothing.
-func (b *BlockAssembler) newReloadCap(ctx context.Context) (*reloadCap, error) {
+// newReloadCap reads the cap for the reload target, block assembly's current block at header and
+// height, as the reload read it once for its whole run. It returns nil at off and with no target. A
+// target within the cap returns a cap that caps nothing. Where the cap acts
+// (settings.UtxoStoreSettings.RunningCapActs) a failed read is returned; elsewhere the reload counts
+// nothing.
+func (b *BlockAssembler) newReloadCap(ctx context.Context, header *model.BlockHeader, height uint32) (*reloadCap, error) {
 	if b.settings == nil || !b.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil, nil
 	}
 
 	acts := b.settings.UtxoStore.RunningCapActs()
-
-	header, height := b.CurrentBlock()
 	retention := b.settings.UtxoStore.UnminedTxRetention
 
 	if header == nil {

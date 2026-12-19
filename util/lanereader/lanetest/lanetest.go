@@ -9,6 +9,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -16,13 +17,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The index Install builds: a main chain of heights 1 to Tip, block ID = height + Options.IDBase, settle depth 100,
+// The index Install builds: a main chain of heights 1 to Tip, block ID = height + Options.IDBase, fold depth Depth,
 // so blocks up to Anchor have folded into the floors. Main block h takes position h of Lane and its
 // coinbase position. ForkBlock, off the main chain at ForkHeight, takes ForkPos.
 const (
 	Lane        uint8  = 9
 	Tip         uint32 = 300
-	Anchor      uint32 = Tip - 100
+	Depth       uint32 = 100
+	Anchor      uint32 = Tip - Depth
 	ForkBlock   uint32 = 1001
 	ForkHeight  uint32 = 260
 	RowHeight   uint32 = 250
@@ -69,7 +71,7 @@ func (o Options) ID(h uint32) uint32 { return h + o.IDBase }
 func Install(t testing.TB, opts Options) *lanereader.Reader {
 	t.Helper()
 
-	idx := lane.NewIndex(100)
+	idx := lane.NewIndex(Depth)
 
 	tip := opts.ID(Tip)
 	if opts.RowlessTip {
@@ -109,9 +111,55 @@ func Install(t testing.TB, opts Options) *lanereader.Reader {
 
 	require.NoError(t, idx.SetTip(hashOf(tip)))
 
-	r := lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
+	r := lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
 
 	return r
+}
+
+// DepthCase is one row of the lane depth table. The index's fold, the floor anchor, the floor keep,
+// the pruner's lane rule and Aerospike's push-back are tested against the same rows, so none of them
+// can drift from the others.
+type DepthCase struct {
+	Name       string
+	Retention  uint32 // global_blockHeightRetention
+	Adjustment int32  // utxostore_blockHeightRetentionAdjustment
+	Lowered    bool   // utxostore_allowRetentionBelowReorgDepth
+	// Want is the lane depth, Late the late-row depth (settings.LaneLateRowDepth), and Warns whether
+	// a process starting a lane reader logs that the override lowered the lane depth.
+	Want  uint32
+	Late  uint32
+	Warns bool
+}
+
+// DepthCases are the rows, all at a coinbase maturity of 100.
+var DepthCases = []DepthCase{
+	{Name: "retention 8 waits for the coinbase maturity", Retention: 8, Want: 100, Late: 8},
+	{Name: "retention 100", Retention: 100, Want: 100, Late: 100},
+	{Name: "retention 288", Retention: 288, Want: 288, Late: 100},
+	{Name: "the store's adjustment counts", Retention: 200, Adjustment: 88, Want: 288, Late: 100},
+	{Name: "retention 8 with the override", Retention: 8, Lowered: true, Want: 8, Late: 8, Warns: true},
+	{Name: "the override never raises the depth", Retention: 288, Lowered: true, Want: 288, Late: 100},
+	{Name: "retention 0 keeps everything, override or not", Lowered: true, Want: 100, Late: 100},
+}
+
+// Settings returns settings holding only the row's values, at a coinbase maturity of 100.
+func (c DepthCase) Settings() *settings.Settings { return c.Apply(&settings.Settings{}) }
+
+// Apply sets the row's values on s, a copy of its chain parameters at a coinbase maturity of 100
+// among them, and returns s.
+func (c DepthCase) Apply(s *settings.Settings) *settings.Settings {
+	params := chaincfg.RegressionNetParams
+	if s.ChainCfgParams != nil {
+		params = *s.ChainCfgParams
+	}
+
+	params.CoinbaseMaturity = 100
+	s.ChainCfgParams = &params
+	s.GlobalBlockHeightRetention = c.Retention
+	s.UtxoStore.BlockHeightRetentionAdjustment = c.Adjustment
+	s.UtxoStore.AllowRetentionBelowReorgDepth = c.Lowered
+
+	return s
 }

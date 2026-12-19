@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/stretchr/testify/require"
@@ -1291,9 +1292,8 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 	return listed
 }
 
-// A row insert at least 100 below the highest block deletes its lanes' floors at or above the block
-// and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
-// insert and delete) or an unreadable count leaves neither the rows, the delete nor the count.
+// A late row insert deletes its lanes' floors at or above the block and bumps the count, so floors
+// computed before it are refused; a failed delete or an unreadable count leaves no rows, delete or count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	// Not parallel: a case holds laneWriteMu, which every SQLite store in the package shares, for 500 ms.
 
@@ -1312,7 +1312,8 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
 			ctx := t.Context()
 
-			_, id := floorTestChain(t, s)
+			chain, id := floorTestChain(t, s)
+			s.lateRowDepth, s.laneFloorKeep = 100, 200
 
 			// Lane 7 has floors at heights 2, 3 and 50, lane 9 one at 50.
 			for _, h := range []int{2, 3, 50} {
@@ -1325,7 +1326,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 				refuseLaneFloorDeletes(t, s)
 			}
 
-			// Block 3 is 100 below block 103, so its lane 7 rows are late.
+			// Block 3 is 100 below block 103, the late-row depth, so its lane 7 rows are late.
 			rows := holedRows(t, 7, 5, 9)
 
 			if tc.corruptCount {
@@ -1395,13 +1396,53 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1`, int64(id(60))))
 			require.NoError(t, s.InsertLaneFloors(ctx, id(60), 1, []lane.Floor{{Lane: 7, Position: 200}}))
 
-			// Block 4 is 99 below the top, so its rows are not late: no floor goes, nothing counts.
-			require.NoError(t, s.InsertLaneMapRows(ctx, id(4), holedRows(t, 7, 300)))
-			require.Equal(t, 2, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+			// A fork block at height 69 is not under the floor anchored on main block 70: it is not late.
+			fork := makeMTPTestBlock(t, 69, chain[68].Hash(), 1_700_000_069)
+			forkID, _, err := s.StoreBlock(ctx, fork, "")
+			require.NoError(t, err)
+			require.NoError(t, s.InsertLaneFloors(ctx, id(70), 1, []lane.Floor{{Lane: 7, Position: 210}}))
+			require.NoError(t, s.InsertLaneMapRows(ctx, uint32(forkID), holedRows(t, 7, 900))) //nolint:gosec // a test block ID
+			require.Equal(t, 3, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
 
 			late, err = s.LaneLateRows(ctx)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), late)
+
+			// Block 4 is 99 below the top, one short of the late-row depth, but the floors at 60 and 70
+			// are anchored above it on its chain, as a floor stored at a lower retention or before a
+			// rewind is: its rows are late, those floors go and the count moves.
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(4), holedRows(t, 7, 300)))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), late)
+
+			// Block 61 is 42 below the top with no floor at or above it: not late, nothing counts.
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(61), holedRows(t, 7, 400)))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), late)
+
+			// A floor anchored on block 72 itself makes block 72's rows late.
+			require.NoError(t, s.InsertLaneFloors(ctx, id(72), 2, []lane.Floor{{Lane: 7, Position: 700}}))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(72), holedRows(t, 7, 800)))
+			require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), late)
+
+			// At a late-row depth of 50, block 62, 41 below the top, is not late; block 53, exactly 50
+			// below, is, with no floor above it.
+			s.lateRowDepth = 50
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(62), holedRows(t, 7, 500)))
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(53), holedRows(t, 7, 600)))
+
+			late, err = s.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(4), late)
 		})
 	}
 }
@@ -1412,6 +1453,8 @@ func floorTestChain(t *testing.T, s *SQL) ([]*model.Block, func(height int) uint
 
 	ctx := t.Context()
 	chain := mtpTestChain(t, ctx, s, 103)
+	// A side block at height 1, stored first, makes every main-chain block's ID differ from its height.
+	requireStored(t, ctx, s, makeMTPTestBlock(t, 1, chain[1].Header.HashPrevBlock, 1_500_000_001))
 	requireStored(t, ctx, s, chain[1:]...)
 
 	return chain, func(height int) uint32 {
@@ -1462,19 +1505,22 @@ func holdFloorLock(t *testing.T, s *SQL) func() {
 }
 
 // A floor insert deletes its lanes' floors more than laneFloorKeep blocks below it and leaves other
-// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is the fold depth,
-// the UTXO store retention or the settle depth where that is longer, plus the settle depth.
+// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is twice the lane
+// depth, and the store's late-row depth is settings.LaneLateRowDepth.
 func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
-	retention := test.CreateBaseTestSettings(t)
-	retention.UtxoStore.BlockHeightRetentionAdjustment = 0
-	retention.GlobalBlockHeightRetention = 10
-	require.Equal(t, uint32(200), laneFloorKeepBlocks(retention), "a short retention still keeps 200 blocks")
-	retention.GlobalBlockHeightRetention = 288
-	require.Equal(t, uint32(388), laneFloorKeepBlocks(retention))
-	retention.GlobalBlockHeightRetention, retention.UtxoStore.BlockHeightRetentionAdjustment = 200, 88
-	require.Equal(t, uint32(388), laneFloorKeepBlocks(retention), "the retention includes utxostore_blockHeightRetentionAdjustment")
+	storeURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
+
+	for _, c := range lanetest.DepthCases {
+		require.Equal(t, 2*c.Want, laneFloorKeepBlocks(c.Settings()), c.Name)
+
+		s, err := New(ulogger.TestLogger{}, storeURL, c.Apply(test.CreateBaseTestSettings(t)))
+		require.NoError(t, err, c.Name)
+		require.Equal(t, [2]uint32{c.Late, 2 * c.Want}, [2]uint32{s.lateRowDepth, s.laneFloorKeep}, c.Name)
+		require.NoError(t, s.Close(t.Context()))
+	}
 
 	runLaneHandoutTests(t, "old floors", func(t *testing.T, s *SQL) {
 		ctx := t.Context()

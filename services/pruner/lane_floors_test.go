@@ -20,13 +20,14 @@ import (
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
 // floorChain is a blockchain store holding a mined chain whose block at height h takes lane 7
 // positions 10h to 10h+9, all but 10h+5 for every h divisible by 50, which stay listed with 1 to 9.
-// Block 10 also takes lane 9 positions 1 to 3. Its retention is 10, so it keeps 200 blocks of floors.
+// Block 10 also takes lane 9 positions 1 to 3. Its lane depth is 100, so it keeps 200 blocks of floors.
 type floorChain struct {
 	store  blockchainstore.Store
 	client blockchain.ClientI
@@ -49,8 +50,7 @@ func newFloorChainOn(t testing.TB, storeURL string, height uint32, extraLanes ui
 	u, err := url.Parse(storeURL)
 	require.NoError(t, err)
 
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.GlobalBlockHeightRetention = 10
+	tSettings := lanetest.DepthCase{Retention: lanetest.Depth}.Apply(test.CreateBaseTestSettings(t))
 
 	store, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
 	require.NoError(t, err)
@@ -198,7 +198,31 @@ func newFloorServer(client blockchain.ClientI, migration settings.LaneMigration)
 		pruneNotify:      make(chan pruneSignal, 1),
 		blobNotify:       make(chan pruneSignal, 1),
 		laneFloorNotify:  make(chan pruneSignal, 1),
-		settings:         &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: migration}},
+		settings:         floorSettings(migration),
+	}
+}
+
+// floorSettings are a floor writer's settings at migration, at the lane depth lanetest.Depth.
+func floorSettings(migration settings.LaneMigration) *settings.Settings {
+	s := lanetest.DepthCase{Retention: lanetest.Depth}.Settings()
+	s.UtxoStore.LaneMigration = migration
+
+	return s
+}
+
+// The floor writer anchors its floors the lane depth below the tip, the depth the index folds at.
+func TestLaneFloorAnchorIsTheLaneDepthBelowTheTip(t *testing.T) {
+	for _, c := range lanetest.DepthCases {
+		t.Run(c.Name, func(t *testing.T) {
+			s := &Server{settings: c.Settings()}
+
+			anchor, ok := s.laneFloorAnchorHeight(1_000)
+			require.True(t, ok)
+			require.Equal(t, 1_000-c.Want, anchor)
+
+			_, ok = s.laneFloorAnchorHeight(c.Want)
+			require.False(t, ok, "no anchor until the tip is above the lane depth")
+		})
 	}
 }
 
@@ -234,7 +258,7 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 	run := func(height uint32) int32 {
 		client.probes.Store(0)
 		s.writeLaneFloors(ctx, c.sig(height))
-		require.True(t, c.laneFloorAt(t, 9, height-lane.DefaultSettleDepth), "lane 9 stored at height %d", height)
+		require.True(t, c.laneFloorAt(t, 9, height-lanetest.Depth), "lane 9 stored at height %d", height)
 
 		return client.probes.Load()
 	}
@@ -329,9 +353,10 @@ func takesLane(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 	return rows
 }
 
-// A floor is computed on every block, 100 below the tip, for every lane, moved or not; a cycle
-// whose anchor is not above the last stored one computes nothing, a restart computes its block
-// again and stores nothing new, and at off nothing is computed. Floors 200 below a lane's newest go.
+// A floor is computed on every block, the lane depth below the tip, for every lane, moved or not; a
+// cycle whose anchor is not above the last stored one computes nothing, a restart computes its
+// block again and stores nothing new, and at off nothing is computed. Floors twice the lane depth
+// below a lane's newest go.
 func TestLaneFloorWriterWritesEveryBlock(t *testing.T) {
 	c := newFloorChain(t, 440)
 	client := &floorClient{ClientI: c.client}
@@ -382,6 +407,14 @@ func TestLaneFloorWriterWritesEveryBlock(t *testing.T) {
 	off := newFloorServer(client, settings.LaneMigrationOff)
 	off.writeLaneFloors(ctx, c.sig(440))
 	require.Equal(t, int32(5), client.runs.Load())
+
+	// At a lane depth of 150 the writer anchors 150 below the tip.
+	deeper := newFloorChain(t, 200)
+	ds := newFloorServer(&floorClient{ClientI: deeper.client}, settings.LaneMigrationShadow)
+	ds.settings = lanetest.DepthCase{Retention: 150}.Settings()
+	ds.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ds.writeLaneFloors(ctx, deeper.sig(200))
+	require.Equal(t, []uint32{50}, deeper.anchors(t))
 }
 
 func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
@@ -605,7 +638,7 @@ func BenchmarkLaneFloorWriter(b *testing.B) {
 			for i := range b.N {
 				s.writeLaneFloors(b.Context(), c.sig(from+1+uint32(i))) //nolint:gosec // b.N is small
 
-				if !s.laneFloorsWritten || s.laneFloorsAnchor != from+1+uint32(i)-lane.DefaultSettleDepth { //nolint:gosec // b.N is small
+				if !s.laneFloorsWritten || s.laneFloorsAnchor != from+1+uint32(i)-lanetest.Depth { //nolint:gosec // b.N is small
 					b.Fatal("no floors written")
 				}
 			}

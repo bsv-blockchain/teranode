@@ -10,8 +10,7 @@
 // The Reader builds its index at start from the floors the blockchain database holds (build): per
 // lane the newest stored floor whose anchor is an ancestor of the tip, then it walks the chain down
 // from the tip to the lowest of those anchors, at least two days, holding the rows of the blocks
-// above the fold depth (lane.FoldDepth: the coinbase maturity or the UTXO store retention, whichever
-// is deeper) and folding every deeper block's rows straight into the floors, so the
+// above the fold depth (settings.LaneDepth) and folding every deeper block's rows straight into the floors, so the
 // floors it holds rest on stored floors and rows alone. A lane with no valid floor, or a start with
 // no stored floor at all, sends the walk to genesis, folding every row of the chain. The older rows
 // of the chain ending above a stored floor send the walk down to their blocks. Then it follows the
@@ -48,9 +47,8 @@ import (
 
 const (
 	// startBlocks is how many main-chain blocks a build walks at least: two days, so the index
-	// knows as many blocks as a reader always has. The walk holds a block's rows while it is less
-	// than the fold depth deep (lane.FoldDepth, 288 blocks at the default retention), so at that
-	// default every walked block is held, and only a retention below 288 folds some of them.
+	// knows as many folded blocks as a reader always has. The rows of those at least the fold depth
+	// deep fold straight into the floors.
 	startBlocks = 288
 
 	// buildBatch is how many headers one step of a build's walk reads, and buildChunk how many
@@ -102,10 +100,9 @@ type Source interface {
 type Reader struct {
 	logger ulogger.Logger
 	source Source
-	// settleDepth is the coinbase maturity: the deepest PruneJudge's rule asks for, and how long a
-	// side index lives. foldDepth is how deep the index folds a block (lane.FoldDepth), never less.
-	settleDepth uint32
-	foldDepth   uint32
+	// foldDepth is the lane depth (settings.LaneDepth): how deep the index folds a block, how long a
+	// side index lives, and the depth at which PruneJudge calls a row's block settled.
+	foldDepth uint32
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
 	// looks for a held block, and buildBatch and buildChunk a build's header batch and row chunk;
 	// the constants outside tests.
@@ -122,7 +119,7 @@ type Reader struct {
 
 	// side is the index of a chain the main index's floors do not hold, a fork that joins the main
 	// chain below its anchor, built for block validation from the stored floors valid on that chain
-	// (fallbackView). One is kept, under the load token, until the main tip is the settle depth past
+	// (fallbackView). One is kept, under the load token, until the main tip is the fold depth past
 	// the tip it was built at.
 	side *sideIndex
 	// loading holds one token while a load runs, so the follower and block validation do not
@@ -189,14 +186,11 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 		return nil
 	}
 
-	settleDepth := uint32(lane.DefaultSettleDepth)
-	if tSettings.ChainCfgParams != nil && tSettings.ChainCfgParams.CoinbaseMaturity > 0 {
-		settleDepth = uint32(tSettings.ChainCfgParams.CoinbaseMaturity)
+	r := newReader(logger, nil, tSettings.LaneDepth())
+	if warning := tSettings.LaneDepthLowered(); warning != "" && logger != nil {
+		logger.Warnf("[lanereader] %s", warning)
 	}
 
-	r := newReader(logger, nil, settleDepth)
-	r.foldDepth = lane.FoldDepth(settleDepth, tSettings.GetUtxoStoreBlockHeightRetention())
-	r.idx.Store(lane.NewIndex(r.foldDepth))
 	r.over = r.newOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, readTimeout)
 	context.AfterFunc(ctx, r.over.Close)
 	current.Store(r)
@@ -226,24 +220,33 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 }
 
 // InstallIndex makes a Reader over idx, which the caller keeps current, the process's Reader, and
-// returns it. It follows no chain. Tests of the readers in other packages use it to judge against an
-// index they built; Start at off removes it.
-func InstallIndex(logger ulogger.Logger, idx *lane.Index, settleDepth uint32) *Reader {
-	r := newReader(logger, nil, settleDepth)
-	r.foldDepth = max(settleDepth, idx.FoldDepth())
+// returns it, at idx's fold depth. It follows no chain. Tests of the readers in other packages use it
+// to judge against an index they built; Start at off removes it.
+func InstallIndex(logger ulogger.Logger, idx *lane.Index) *Reader {
+	r := newReader(logger, nil, idx.FoldDepth())
 	r.idx.Store(idx)
 	current.Store(r)
 
 	return r
 }
 
-func newReader(logger ulogger.Logger, source Source, settleDepth uint32) *Reader {
+func newReader(logger ulogger.Logger, source Source, foldDepth uint32) *Reader {
 	initMetrics()
 
-	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, foldDepth: settleDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
-	r.idx.Store(lane.NewIndex(settleDepth))
+	r := &Reader{logger: logger, source: source, foldDepth: foldDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
+	r.idx.Store(lane.NewIndex(foldDepth))
 
 	return r
+}
+
+// FoldDepth is the lane depth the Reader runs at (settings.LaneDepth): the depth its index folds
+// at and PruneJudge's depth. 0 on a nil Reader.
+func (r *Reader) FoldDepth() uint32 {
+	if r == nil {
+		return 0
+	}
+
+	return r.foldDepth
 }
 
 // Snapshot is the index's newest snapshot, nil until it has loaded its first tip.
@@ -799,9 +802,10 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 		stop, st.from = -1, "genesis"
 	}
 
+	// The anchor is the fold depth below the tip, so a fold depth past KeepFoldedBlocks keeps more.
 	var keepFrom uint32
-	if tipHeight > lane.KeepFoldedBlocks {
-		keepFrom = tipHeight - lane.KeepFoldedBlocks
+	if keep := max(uint32(lane.KeepFoldedBlocks), r.foldDepth); tipHeight > keep {
+		keepFrom = tipHeight - keep
 	}
 
 	due := map[uint32]chainhash.Hash{}
@@ -1359,14 +1363,15 @@ type sideIndex struct {
 	due     map[uint32]chainhash.Hash
 }
 
-// dropOldSide drops the side index once the main tip is the settle depth past the tip it was built
-// at: a fork that old is past the fork-depth check. The caller holds the load token.
+// dropOldSide drops the side index once the main tip is the fold depth past the tip it was built
+// at, to bound its memory; a later validation of that fork builds it again. The caller holds the
+// load token.
 func (r *Reader) dropOldSide() {
 	if r.side == nil {
 		return
 	}
 
-	if s := r.Snapshot(); s != nil && s.TipHeight() >= r.side.builtAt+r.settleDepth {
+	if s := r.Snapshot(); s != nil && s.TipHeight() >= r.side.builtAt+r.foldDepth {
 		r.side = nil
 	}
 }

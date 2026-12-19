@@ -332,8 +332,19 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 		tx.Node.SizeInBytes, _ = toUint64(v)
 	}
 
-	if rec.Conflicting || rec.Creating || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
+	if rec.Conflicting || rec.Creating || rec.Coinbase {
 		return tx, nil
+	}
+
+	if w.Wants != nil {
+		var want bool
+
+		want, rec.Answer = w.Wants(rec.LanePosition)
+		rec.Asked = true
+
+		if !want {
+			return tx, nil
+		}
 	}
 
 	// What the reload loads needs its fee and size, as the scan does.
@@ -380,6 +391,7 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 	}
 
 	tx.TxInpoints = &inpoints
+	rec.ParentsNotCarried = rec.ParentLanePositions == nil && len(inpoints.ParentTxHashes) > maxParentLanePositions
 
 	return tx, nil
 }

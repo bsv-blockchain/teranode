@@ -4840,7 +4840,7 @@ func TestEnsureMTPLoaded_ComputesMediansFromTheWalkedChain(t *testing.T) {
 // Before the lane follower publishes its first snapshot, as on every restart, a validation against a
 // candidate block at lanes answers not ready, never panics on the judge cache it has not made yet.
 func TestLaneJudgeBeforeTheFirstSnapshot(t *testing.T) {
-	r := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	r := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100))
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
 	require.Nil(t, r.Snapshot(), "an index with no tip has no snapshot")
 

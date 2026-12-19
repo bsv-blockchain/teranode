@@ -18,12 +18,12 @@ import (
 // position (Retire).
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
-// settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
-// below its lane's floor, which only holds positions at least the fold depth deep (lane.FoldDepth,
-// never less than 100). Retire judges at the retention instead (RetireJudge). Take parent P at lane 7
-// position 500, spent by C at lane 9 position 40, with the tip at 1,300 and retention 288, so the
-// depth is 100. Block 1,150 took P and block 1,190 took C: both are more than 100 deep, so P may go.
-// Had block 1,250 taken C, C would be 50 deep: P stays, counted spender_shallow. Had only a fork block
+// settled, meaning a row of a main-chain block at least the lane depth deep takes it, or it is below
+// its lane's floor, which only holds positions that deep. The lane depth (settings.LaneDepth) is the
+// one the index folds at: the larger of the UTXO store retention and the coinbase maturity, 288 at
+// the default retention. Take parent P at lane 7 position 500, spent by C at lane 9 position 40, with
+// the tip at 1,500. Block 1,150 took P and block 1,190 took C: both are more than 288 deep, so P may
+// go. Had block 1,250 taken C, C would be 250 deep: P stays, counted spender_shallow. Had only a fork block
 // taken C, P stays, counted spender_off_chain.
 //
 // The rule fails safe: a position missing from the parent or a slot, an index not loaded yet, a
@@ -167,7 +167,7 @@ const (
 	FateRetry
 	// FatePushBack: the lane rule keeps the parent, or cannot judge it for a reason that does not pass
 	// (no_position, coinbase, both faults once every record carries a position). The store keeps it
-	// and moves its delete height back by retention.
+	// and moves its delete height back by the lane depth.
 	FatePushBack
 )
 
@@ -292,8 +292,7 @@ type PruneJudge struct {
 	r     *Reader
 	store string
 	snap  *lane.IndexSnapshot
-	// depth is min(settle depth, retention), or the retention for RetireJudge; a row's block this deep
-	// or deeper is settled.
+	// depth is the lane depth the index folds at; a row's block this deep or deeper is settled.
 	depth uint32
 	// noRows is whether the main chain holds a loaded block with no rows.
 	noRows bool
@@ -314,10 +313,10 @@ type PruneJudge struct {
 	gateKeys [2]string
 }
 
-// PruneJudge returns a judge for one batch of store's pruning decisions, with the depth
-// min(settle depth, retention), against the index's newest snapshot. It returns nil on a nil Reader,
-// so at off a store that asks gets nil and does nothing more.
-func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
+// PruneJudge returns a judge for one batch of store's pruning decisions, at the Reader's lane depth
+// (FoldDepth), against the index's newest snapshot. It returns nil on a nil Reader, so at off a store
+// that asks gets nil and does nothing more.
+func (r *Reader) PruneJudge(store string) *PruneJudge {
 	if r == nil {
 		return nil
 	}
@@ -326,7 +325,7 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 
 	start := time.Now()
 
-	j := &PruneJudge{r: r, store: store, snap: r.Snapshot(), depth: min(r.settleDepth, retention),
+	j := &PruneJudge{r: r, store: store, snap: r.Snapshot(), depth: r.foldDepth,
 		gateKeys: [2]string{"pruner/" + store + "/" + directionTodayOnly, "pruner/" + store + "/" + directionLanesOnly}}
 
 	if j.snap != nil {
@@ -338,16 +337,13 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 	return j
 }
 
-// RetireJudge returns the judge of utxoset's identity rule (Retire), whose depth is retention itself
-// rather than PruneJudge's min(settle depth, retention): a row's block must be that deep, and a floor
-// answer counts only while the index's anchor is that deep. It returns nil on a nil Reader.
-func (r *Reader) RetireJudge(retention uint32) *PruneJudge {
-	j := r.PruneJudge(PruneStoreUtxosetIdentity, retention)
-	if j != nil {
-		j.depth = retention
+// Depth is the depth at which the judge calls a row's block settled, 0 on a nil judge.
+func (j *PruneJudge) Depth() uint32 {
+	if j == nil {
+		return 0
 	}
 
-	return j
+	return j.depth
 }
 
 // Refresh judges against the index's newest snapshot from here on. A store calls it before its
@@ -524,15 +520,8 @@ func (j *PruneJudge) retire(pos uint64, coinbase bool, height uint32) (int, prun
 		}
 	case lane.ViaFloor:
 		// An index that has folded nothing has no anchor to bound its floors by.
-		anchor := j.snap.AnchorHeight()
-		if anchor == 0 || anchor > height {
+		if anchor := j.snap.AnchorHeight(); anchor == 0 || anchor > height {
 			return lanesKeep, reasonUnarchived
-		}
-
-		// A floor holds blocks at or below the anchor, so it proves only the anchor's depth. An index
-		// folding shallower than the retention cannot say the block is the retention deep.
-		if tip := j.snap.TipHeight(); tip < anchor || tip-anchor < j.depth {
-			return lanesKeep, unsettledBase(false) + kindShallow
 		}
 	}
 
@@ -570,8 +559,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		// A row spilled past the index's budget was not in memory (its read queued or failed).
 		return reasonNotLoaded, a
 	case lane.ViaFloor:
-		// The floor holds only positions of blocks at least the fold depth deep, which is at least
-		// PruneJudge's depth; retire checks RetireJudge's against the anchor.
+		// The floor holds only positions of blocks at least the fold depth deep, the rule's depth.
 		return reasonNone, a
 	case lane.ViaRow:
 		if tip := j.snap.TipHeight(); a.Height <= tip && tip-a.Height >= j.depth {

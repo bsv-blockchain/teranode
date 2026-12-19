@@ -3,10 +3,12 @@ package lane
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -20,13 +22,12 @@ import (
 //
 // Take lane 7 at a tip of height 1,200. Block 1,150 took positions 1 to 1,000 with a hole at 977,
 // and block 1,160 took 977 and 1,001 to 1,400. Both rows are in lane 7's interval tree, keyed by
-// their ranges, so a lookup of 977 finds both rows and their bitmaps decide: block 1,150 says
-// hole, block 1,160 says taken. Once block 1,160 is the fold depth deep (FoldDepth: the larger of
-// the coinbase maturity depth and the UTXO store retention), its rows and every older block's are
-// folded into lane 7's floor: the floor
-// moves to 1,401 and every position below it that no folded row took stays listed. A lookup below
-// the floor that is not listed is answered with one comparison and one bitmap test: mined, in a
-// settled main-chain block, which block not said. The rows themselves leave memory.
+// their ranges, so a lookup of 977 finds both rows and their bitmaps decide: block 1,150 says hole,
+// block 1,160 says taken. Once block 1,160 is the fold depth deep (settled; 288 blocks at the
+// default retention, settings.LaneDepth), its rows and every older block's are folded into lane 7's
+// floor: the floor moves to 1,401 and every position below it that no folded row took stays listed.
+// A lookup below the floor that is not listed is answered with one comparison and one bitmap test:
+// mined, in a settled main-chain block, which block not said. The rows themselves leave memory.
 //
 // Rows are folded by block, never by position. A transaction mined a day late, at position 600
 // below the floor, keeps its row in the tree until its own block settles; only then does 600 leave
@@ -50,17 +51,6 @@ import (
 // validation loading a block's own ancestry. They take turns, one load at a time, and every change
 // is made under the Index's mutex and published as an immutable IndexSnapshot, so a lookup takes
 // no lock.
-
-// DefaultSettleDepth is the coinbase maturity, the depth the fork-depth check accepts. A main-chain
-// block's rows fold into the floor at FoldDepth, never shallower than this.
-const DefaultSettleDepth = 100
-
-// FoldDepth is how deep a main-chain block must be before its rows fold into the floor: the deeper
-// of the settle depth and the UTXO store retention, so a row answer gives the height of every block
-// a reorg the stores undo can reach, and a floor answer means at least the retention deep.
-func FoldDepth(settleDepth, retention uint32) uint32 {
-	return max(settleDepth, retention)
-}
 
 // KeepFoldedBlocks is how many folded blocks below the tip an index keeps the metadata of, so a
 // reader can still say a block an old mined list names was loaded and folded. An unfinished block
@@ -689,6 +679,55 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 	return v.lookupSpilled(ls, p)
 }
 
+// lookupWaitTries bounds LookupWait: how many times the overflow's reader may go idle with the row
+// still unread, as when its read fails, before it answers ViaUnread, as lanereader.JudgeTakenWait
+// does.
+const lookupWaitTries = 3
+
+// lookupWaitBound bounds all of one LookupWait's waits.
+var lookupWaitBound = 30 * time.Second
+
+// LookupWait is Lookup for a caller that may wait, such as block assembly's reload: while the answer
+// needs a spilled row the lookup queued (ViaUnread), it waits for the overflow's reader to settle a
+// block and asks again, until the row answers, the reader has gone idle lookupWaitTries times without
+// it, lookupWaitBound has passed or ctx ends. It asks after each block rather than waiting for the
+// whole queue, which other lookups can keep busy. A row that cannot be read back still answers
+// ViaUnread.
+func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
+	over := v.snap.over
+	if over == nil {
+		return v.Lookup(pos)
+	}
+
+	// Settled is taken before each look, so a read that lands between the look and the wait wakes it.
+	seen := over.Settled()
+
+	a := v.Lookup(pos)
+	if a.Via != ViaUnread {
+		return a
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, lookupWaitBound)
+	defer cancel()
+
+	for idles := 0; a.Via == ViaUnread && idles < lookupWaitTries; {
+		idle, err := over.WaitRead(waitCtx, seen)
+		if err != nil {
+			// The row may have been read as the wait ended.
+			return v.Lookup(pos)
+		}
+
+		if idle {
+			idles++
+		}
+
+		seen = over.Settled()
+		a = v.Lookup(pos)
+	}
+
+	return a
+}
+
 // lookupSpilled answers p from the spilled rows of the chain that cover it, once no held row took p.
 // It answers ViaUnread when a row was not in the overflow's cache and no other row took p.
 func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
@@ -1129,10 +1168,11 @@ func NewIndexWithOverflow(foldDepth uint32, over *Overflow) *Index {
 	return x
 }
 
-// NewIndex returns an empty index whose blocks fold foldDepth blocks below the tip.
+// NewIndex returns an empty index whose blocks fold foldDepth blocks below the tip: the lane depth,
+// settings.LaneDepth, outside tests. A depth of 0 folds as 1, so the tip's own rows are always held.
 func NewIndex(foldDepth uint32) *Index {
 	if foldDepth == 0 {
-		foldDepth = DefaultSettleDepth
+		foldDepth = 1
 	}
 
 	return &Index{
@@ -1144,7 +1184,7 @@ func NewIndex(foldDepth uint32) *Index {
 	}
 }
 
-// FoldDepth is how deep a main-chain block is when its rows fold into the floor.
+// FoldDepth is how deep a main-chain block is when the index folds its rows into the floors.
 func (x *Index) FoldDepth() uint32 { return x.foldDepth }
 
 // Snapshot is the newest published snapshot, nil before the first SetTip.
@@ -1832,9 +1872,15 @@ func (x *Index) commitFold(due []*indexBlockState, folds map[uint8]*laneFold) {
 	}
 }
 
+// keepFolded is how far below the tip the index keeps folded blocks' metadata: KeepFoldedBlocks,
+// or the fold depth where that is deeper, so the anchor block is always kept.
+func (x *Index) keepFolded() uint32 { return max(KeepFoldedBlocks, x.foldDepth) }
+
 // forget drops the rows of fork blocks at or below the anchor, which no chain holding the anchor
 // reaches, and the metadata of blocks far below the tip.
 func (x *Index) forget() {
+	keep := x.keepFolded()
+
 	drops := map[uint8]map[*indexRow]bool{}
 
 	for id, b := range x.blocks {
@@ -1858,7 +1904,7 @@ func (x *Index) forget() {
 			continue
 		}
 
-		if b.folded && (b.hasRows || !b.RowsPending) && x.tipHeight > KeepFoldedBlocks && b.Height < x.tipHeight-KeepFoldedBlocks {
+		if b.folded && (b.hasRows || !b.RowsPending) && x.tipHeight > keep && b.Height < x.tipHeight-keep {
 			delete(x.blocks, id)
 			delete(x.byHash, b.Hash)
 			delete(x.main, id)
@@ -1870,7 +1916,7 @@ func (x *Index) forget() {
 	}
 
 	for h := range x.forkHeights {
-		if x.tipHeight > KeepFoldedBlocks && h < x.tipHeight-KeepFoldedBlocks {
+		if x.tipHeight > keep && h < x.tipHeight-keep {
 			delete(x.forkHeights, h)
 		}
 	}

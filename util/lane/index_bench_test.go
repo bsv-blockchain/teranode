@@ -13,9 +13,9 @@ import (
 
 // The reader index's two pass marks, Phase 1: a parent lookup under 1 microsecond, and two days of
 // rows under 1 GB per reader. Each benchmark builds an index of 288 blocks (two days) at 17 lanes,
-// folds every block 100 deep into the floors as a reader does, reports the Go heap the index holds
-// and what IndexStats estimates, then times lookups in random order across lanes: taken positions
-// in rows and below the floors, and untaken ones.
+// folds every block testFoldDepth (100) deep into the floors, as a reader does at a lane depth of
+// 100, reports the Go heap the index holds and what IndexStats estimates, then times lookups in
+// random order across lanes: taken positions in rows and below the floors, and untaken ones.
 
 const (
 	benchLanes  = 17
@@ -57,7 +57,7 @@ func buildBenchIndexUnder(b *testing.B, budget uint64, takes func(laneNum uint8,
 
 	store := benchRows{}
 	over := NewOverflow(budget, store.read, time.Minute)
-	idx := NewIndexWithOverflow(DefaultSettleDepth, over)
+	idx := NewIndexWithOverflow(testFoldDepth, over)
 
 	for blk := uint32(1); blk <= benchBlocks; blk++ {
 		var rows []MapRow
@@ -300,7 +300,7 @@ func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 
 	store := benchRows{}
 	over := NewOverflow(benchBudget, store.read, time.Minute)
-	idx := NewIndexWithOverflow(DefaultSettleDepth, over)
+	idx := NewIndexWithOverflow(testFoldDepth, over)
 	rng := rand.New(rand.NewPCG(3, 4))
 
 	var lookups []uint64

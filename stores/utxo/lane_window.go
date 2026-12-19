@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // LaneWindow is the stretch of records block assembly's restart reads: every record written since
@@ -28,8 +29,11 @@ type LaneWindow struct {
 	// decodes and returns its parents, reads an external transaction's file and, on utxoset, reads
 	// the blocks it is mined in, only for such a record. The parents stored inline with a record are
 	// fetched for every record. nil wants every record. It is not asked of a pagination record, a utxoset row with no
-	// identity row, a conflict loser or a coinbase, which no reload loads.
-	Wants func(position uint64) bool
+	// identity row, a conflict loser, a record mid create-first or a coinbase, which no reload loads.
+	// It also returns the lane index's answer it decided by, which the store returns on the record
+	// (LaneWindowRecord.Answer), so the reload judges the record by the one answer its parents were
+	// read or left by.
+	Wants func(position uint64) (want bool, answer lane.Answer)
 
 	// SkipMissingExternal returns an external record whose file the external store does not have as
 	// a Skip record carrying its hash, as utxo.MissingExternalSkipper's scan does, instead of failing
@@ -73,6 +77,16 @@ type LaneWindowRecord struct {
 	// ParentLanePositions is the record's copy of its parents' lane positions, one per distinct parent
 	// in Tx.TxInpoints parent order, nil when the record has none.
 	ParentLanePositions []uint64
+
+	// ParentsNotCarried is set for a record whose parents were read and are more than the store
+	// carries positions for (Aerospike's create leaves the parent position bin off above about
+	// 116,500 distinct parents), so ParentLanePositions is nil by design rather than lost.
+	ParentsNotCarried bool
+
+	// Asked is set when the store asked LaneWindow.Wants about the record, and Answer is the lane
+	// index's answer Wants gave.
+	Asked  bool
+	Answer lane.Answer
 }
 
 // LaneWindowStats is what a window read cost.

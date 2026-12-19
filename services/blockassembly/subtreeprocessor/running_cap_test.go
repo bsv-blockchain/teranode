@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -346,9 +347,9 @@ func (f *capFixture) installLaneIndex(t testing.TB, mined ...uint64) {
 func (f *capFixture) installLaneIndexWith(t testing.TB, positions ...uint64) {
 	t.Helper()
 
-	f.laneIdx, f.laneIDs = lane.NewIndex(lane.DefaultSettleDepth), 0
+	f.laneIdx, f.laneIDs = lane.NewIndex(lanetest.Depth), 0
 	f.indexBlock(t, f.tip, positions...)
-	lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx)
 
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 }

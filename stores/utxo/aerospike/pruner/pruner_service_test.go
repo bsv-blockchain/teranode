@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
@@ -149,6 +150,17 @@ func TestNewServiceValidation(t *testing.T) {
 		Namespace: "test",
 		Set:       "test",
 	}
+
+	// The lane rule's push-back moves a delete height by the lane depth, the depth its judge settles at.
+	t.Run("Lane depth", func(t *testing.T) {
+		opts := Options{Logger: logger, Client: client, ExternalStore: memory.New(), Namespace: "test", Set: "test", IndexWaiter: mockIndexWaiter}
+
+		for _, c := range lanetest.DepthCases {
+			service, err := NewService(c.Apply(createTestSettings()), opts)
+			require.NoError(t, err)
+			require.Equal(t, c.Want, service.laneDepth, c.Name)
+		}
+	})
 
 	t.Run("Missing logger", func(t *testing.T) {
 		opts := Options{
