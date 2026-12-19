@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -30,6 +31,22 @@ func TestPrepareLaneSchemaOnASQLStore(t *testing.T) {
 	require.NoError(t, prepareLaneSchema(context.Background(), store, &out))
 	require.Contains(t, out.String(), "Lane schema installed")
 	require.Equal(t, 1, outputsColumnCount(t, store, "spending_lane_position"))
+}
+
+// The command opens the store at off whatever the node's step, so it runs on a node set to lanes: a
+// SQL store, which the factory refuses to open at lanes, is opened and prepared.
+func TestPrepareLaneSchemaOpensTheStoreAtOff(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	u, err := url.Parse("sqlitememory:///lane_schema_cli_at_lanes")
+	require.NoError(t, err)
+
+	tSettings.UtxoStore.UtxoStore = u
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	var out bytes.Buffer
+	require.NoError(t, laneSchemaExecute(ulogger.TestLogger{}, tSettings, &out)(nil))
+	require.Contains(t, out.String(), "Lane schema installed")
+	require.Equal(t, settings.LaneMigrationLanes, tSettings.UtxoStore.LaneMigration, "the node's settings are left as they were")
 }
 
 func outputsColumnCount(t *testing.T, store *utxosql.Store, column string) int {

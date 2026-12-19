@@ -142,6 +142,16 @@ func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 
 	require.NoError(t, s.PrepareLaneSchema(ctx))
 
+	// One copy column missing is refused too.
+	_, err = s.pool.Exec(ctx, "ALTER TABLE spend_journal DROP COLUMN lane_position")
+	require.NoError(t, err)
+
+	refused, err = New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.ErrorIs(t, err, errors.ErrConfiguration, "parent_lane_positions alone is not enough")
+	require.Nil(t, refused)
+
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+
 	opened, err := New(ctx, ulogger.TestLogger{}, &ts, u)
 	require.NoError(t, err)
 	closeOnCleanup(t, opened)

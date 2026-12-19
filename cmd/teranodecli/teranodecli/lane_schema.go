@@ -15,7 +15,8 @@ import (
 const laneSchemaLongHelp = `Installs the lane columns of the configured UTXO store: nullable, empty columns for the
 lane positions that the lane migration later fills. Run it at utxostore_laneMigration=off, before
 the historical conversion, with every teranode process of the node stopped, as a database role that
-owns the tables. It takes no arguments and is safe to run again. The lane columns it adds are empty:
+owns the tables. It opens the store at off whatever utxostore_laneMigration says, so it also installs
+the columns a utxoset store at lanes refuses to open without. It takes no arguments and is safe to run again. The lane columns it adds are empty:
 it fills no existing row. It opens the store as the node does first, and that startup can create the
 store's base schema and its metadata rows on a new database. Start the node's processes afterwards so
 each sees the same schema. The blockchain store's lane tables are not this command's: every start of
@@ -38,7 +39,12 @@ func laneSchemaExecute(logger ulogger.Logger, tSettings *settings.Settings, out 
 
 		ctx := context.Background()
 
-		store, err := utxofactory.NewStore(ctx, logger, tSettings, "prepare-lane-schema", false)
+		// Open at off whatever the node's step: a utxoset store refuses to open at lanes until these
+		// columns exist, and this command is how they get there.
+		atOff := *tSettings
+		atOff.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+		store, err := utxofactory.NewStore(ctx, logger, &atOff, "prepare-lane-schema", false)
 		if err != nil {
 			return errors.NewStorageError("failed to open the UTXO store", err)
 		}
