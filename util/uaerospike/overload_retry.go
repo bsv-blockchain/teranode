@@ -139,7 +139,7 @@ func (c *Client) sleepOrAbort(d time.Duration) bool {
 
 func (c *Client) retryOnOverload(write bool, do func() aerospike.Error) aerospike.Error {
 	err := do()
-	if err == nil || !isOverloadError(err) || !c.overloadRetry.enabled() || (write && !neverApplied(err)) {
+	if err == nil || !isOverloadError(err) || !c.overloadRetry.enabled() || (write && writeMayHaveApplied(err)) {
 		return err
 	}
 
@@ -186,7 +186,7 @@ func (c *Client) retryOnOverload(write bool, do func() aerospike.Error) aerospik
 
 		c.stats.overloadRetryStat.AddTime(start)
 
-		if err == nil || !isOverloadError(err) || (write && !neverApplied(err)) {
+		if err == nil || !isOverloadError(err) || (write && writeMayHaveApplied(err)) {
 			return err
 		}
 	}
@@ -355,6 +355,18 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 
 // timeoutResultCodes is passed to Matches as a slice, so the call allocates nothing.
 var timeoutResultCodes = []types.ResultCode{types.TIMEOUT}
+
+// writeMayHaveApplied reports whether a single command's write may have reached the server in an
+// earlier attempt: the client flagged it in doubt or it timed out, and its error chain does not show
+// every attempt refused. It asks the same as mayHaveApplied does of a batch record, so an attempt
+// the client never sent (an empty connection pool) does not hold back a write the server refused.
+func writeMayHaveApplied(err aerospike.Error) bool {
+	if !err.IsInDoubt() && !err.Matches(timeoutResultCodes...) {
+		return false
+	}
+
+	return !neverApplied(err)
+}
 
 // mayHaveApplied reports whether an earlier attempt of the record's write may have reached the
 // server: the client flagged it in doubt or it timed out, and its error chain (the call's, when the

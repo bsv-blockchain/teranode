@@ -51,6 +51,13 @@ func (e timeoutRefusalErr) Matches(rcs ...types.ResultCode) bool {
 	return e.breakerRefusalErr.Matches(rcs...) || slices.Contains(rcs, types.TIMEOUT)
 }
 
+// poolEmptyRefusalErr stands in for the chain of a write whose first attempt found the connection
+// pool empty, so was never sent, and whose next attempt the server refused: not in doubt, no timeout,
+// but with a link that is not a refusal.
+type poolEmptyRefusalErr struct {
+	outerErr
+}
+
 func newTestBatchRecords(t *testing.T, n int) []aerospike.BatchRecordIfc {
 	t.Helper()
 
@@ -157,14 +164,17 @@ func TestRetryOnOverload(t *testing.T) {
 		require.Equal(t, 3, calls)
 	})
 
-	// A write is not resent when an attempt may have reached the server; a read always may be.
+	// A write is not resent when an attempt may have reached the server; a read always may be. An
+	// attempt the client never sent (an empty connection pool) does not count.
 	for _, tc := range []struct {
 		name      string
 		write     bool
+		refused   aerospike.Error
 		wantCalls int
 	}{
-		{"a write refused after a timeout is not retried", true, 1},
-		{"a read refused after a timeout is retried", false, 2},
+		{"a write refused after a timeout is not retried", true, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, 1},
+		{"a read refused after a timeout is retried", false, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, 2},
+		{"a write refused after an attempt that found the pool empty is retried", true, poolEmptyRefusalErr{overloadErr(types.DEVICE_OVERLOAD)}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
@@ -173,13 +183,13 @@ func TestRetryOnOverload(t *testing.T) {
 			err := c.retryOnOverload(tc.write, func() aerospike.Error {
 				calls++
 				if calls == 1 {
-					return timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}
+					return tc.refused
 				}
 				return nil
 			})
 
 			require.Equal(t, tc.wantCalls, calls)
-			require.Equal(t, tc.write, err != nil, "a write that was not retried keeps its error")
+			require.Equal(t, tc.wantCalls == 1, err != nil, "a write that was not retried keeps its error")
 		})
 	}
 
