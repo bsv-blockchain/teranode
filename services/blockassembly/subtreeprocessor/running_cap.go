@@ -959,7 +959,8 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 	// before the check, which then refuses the round's children of the held one, or after the
 	// round's transactions are in subtrees, which the next round's walk searches. A round can wait
 	// on a full subtree channel, so a hold that finds the lock taken waits at most wait, and less if
-	// ctx ends first. admit never waits, so the lock is held only for the one attempt.
+	// ctx ends first. admit waits on no round or store call (only on the held count's short transfer
+	// step, heldBase), so the lock is held only for the one attempt.
 	if round := stp.capRound(); !round.TryAcquire(1) {
 		waitCtx, cancel := context.WithTimeout(ctx, wait)
 		err := round.Acquire(waitCtx, 1)

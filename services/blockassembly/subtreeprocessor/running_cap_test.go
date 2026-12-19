@@ -1363,6 +1363,7 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 		{step: "strict", heldAfterMove: true},
 		{step: "strict", ownBlock: true, childPooled: true},
 		{step: "lanes", ownBlock: true, childPooled: true},
+		{step: "strict", ownBlock: true, childPooled: true, droppedChild: true},
 		{step: "lanes", ownBlock: true, childPooled: true, droppedChild: true},
 	} {
 		t.Run(fmt.Sprintf("%s, mined as the lock lands %v, own block %v, held after the move %v, child pooled %v, dropped child %v", c.step, c.minedAtLock, c.ownBlock, c.heldAfterMove, c.childPooled, c.droppedChild), func(t *testing.T) {

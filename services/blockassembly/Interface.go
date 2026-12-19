@@ -212,10 +212,10 @@ type ClientI interface {
 	//   - error: Any error encountered during retrieval
 	GetBlockAssemblyState(ctx context.Context) (*blockassembly_api.StateMessage, error)
 
-	// GetBlockAssemblyQueueStats retrieves a slim, atomic-only view of the ingest
-	// queue (depth, head-batch age, and the drain floor the age is measured
-	// against) for high-frequency control reads. It never blocks on the
-	// subtree-processor main loop. Native Go return types keep the protobuf
+	// GetBlockAssemblyQueueStats retrieves a slim view of the ingest queue
+	// (depth, head-batch age, and the drain floor the age is measured against)
+	// for high-frequency control reads. It never blocks on the subtree-processor
+	// main loop. Native Go return types keep the protobuf
 	// inside the client.
 	//
 	// Parameters:

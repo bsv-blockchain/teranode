@@ -4152,7 +4152,9 @@ func (stp *SubtreeProcessor) UnminedLoading() bool {
 }
 
 // HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
-// in subtrees, and kept dropped by the running cap. It reads atomics only, so a monitoring goroutine can call it.
+// in subtrees, and kept dropped by the running cap. It reads atomics, and waits only while the running
+// cap records a move between the pool and its dropped set (heldBase), never on the main loop or a
+// store call, so a monitoring goroutine can call it.
 //
 // Returns:
 //   - int64: Transactions held in memory
