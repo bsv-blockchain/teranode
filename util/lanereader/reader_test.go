@@ -2323,7 +2323,10 @@ type longFloorSource struct {
 	metas   []*model.BlockHeaderMeta
 	byHash  map[chainhash.Hash]uint32
 	rows    map[uint32][]lane.MapRow
+	anchor  uint32 // the stored floors' anchor height; 0 means 1
 }
+
+func (s *longFloorSource) anchorHeight() uint32 { return max(s.anchor, 1) }
 
 func (s *longFloorSource) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
 	h := s.byHash[*hash]
@@ -2349,11 +2352,13 @@ func (s *longFloorSource) LaneMapRows(_ context.Context, id uint32) ([]lane.MapR
 }
 
 func (s *longFloorSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
-	return []lane.FloorAnchor{{Lane: 0, AnchorBlockID: 1, AnchorHeight: 1, AnchorHash: *s.headers[1].Hash()}}, nil
+	a := s.anchorHeight()
+	return []lane.FloorAnchor{{Lane: 0, AnchorBlockID: a, AnchorHeight: a, AnchorHash: *s.headers[a].Hash()}}, nil
 }
 
 func (s *longFloorSource) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
-	return &lane.StoredFloor{Floor: lane.Floor{Lane: 0, Position: 1}, AnchorBlockID: 1, AnchorHeight: 1, AnchorHash: *s.headers[1].Hash()}, nil
+	a := s.anchorHeight()
+	return &lane.StoredFloor{Floor: lane.Floor{Lane: 0, Position: 1}, AnchorBlockID: a, AnchorHeight: a, AnchorHash: *s.headers[a].Hash()}, nil
 }
 
 func (s *longFloorSource) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
@@ -2368,8 +2373,7 @@ func (s *longFloorSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (
 	return false, nil
 }
 
-func TestReaderFloorsStartRereadsUnfinishedBlockPastMetadataWindow(t *testing.T) {
-	const tipHeight = lane.KeepFoldedBlocks + 4
+func newLongFloorSource(tipHeight uint32) *longFloorSource {
 	source := &longFloorSource{
 		headers: make([]*model.BlockHeader, tipHeight+1),
 		metas:   make([]*model.BlockHeaderMeta, tipHeight+1),
@@ -2385,6 +2389,31 @@ func TestReaderFloorsStartRereadsUnfinishedBlockPastMetadataWindow(t *testing.T)
 		source.metas[h] = &model.BlockHeaderMeta{ID: h, Height: h, TxCount: 1, MinedSet: true}
 		source.byHash[*header.Hash()] = h
 	}
+
+	return source
+}
+
+// A reader whose fold depth is past KeepFoldedBlocks keeps the anchor block it starts from.
+func TestReaderStartKeepsItsAnchorPastKeepFoldedBlocks(t *testing.T) {
+	const foldDepth = lane.KeepFoldedBlocks + 100
+	const tipHeight = foldDepth + 4
+
+	source := newLongFloorSource(tipHeight)
+	source.anchor = tipHeight - foldDepth
+
+	r := newReader(ulogger.TestLogger{}, source, foldDepth)
+	r.startBlocks = 0
+	idx, _, _, err := r.build(t.Context(), *source.headers[tipHeight].Hash(), nil)
+	require.NoError(t, err)
+
+	height, ok := idx.Snapshot().Main().Height(source.anchor)
+	require.True(t, ok, "the anchor block at height 4 is kept")
+	require.Equal(t, uint32(4), height)
+}
+
+func TestReaderFloorsStartRereadsUnfinishedBlockPastMetadataWindow(t *testing.T) {
+	const tipHeight = lane.KeepFoldedBlocks + 4
+	source := newLongFloorSource(tipHeight)
 	source.metas[2].TxCount, source.metas[2].MinedSet = 2, false
 
 	r := newReader(ulogger.TestLogger{}, source, 2)
