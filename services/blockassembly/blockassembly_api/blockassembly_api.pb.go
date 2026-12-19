@@ -940,10 +940,11 @@ func (x *StateMessage) GetReportsProcessedBlock() bool {
 	return false
 }
 
-// Slim, atomic-only view of the block-assembly ingest queue, intended for
-// high-frequency control reads. Unlike StateMessage this carries no
-// subtree-hash list, so the handler never touches the subtree-processor main
-// loop and always returns immediately.
+// Slim view of the block-assembly ingest queue, intended for high-frequency
+// control reads. Unlike StateMessage this carries no subtree-hash list, so the
+// handler never touches the subtree-processor main loop; its held count waits
+// only while the running cap records a move between the pool and its dropped
+// set, so it returns promptly.
 type QueueStatsMessage struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	QueueCount         int64                  `protobuf:"varint,1,opt,name=queueCount,proto3" json:"queueCount,omitempty"`                 // the current depth of the ingest queue
@@ -960,8 +961,8 @@ type QueueStatsMessage struct {
 	// settings for the same reason as doubleSpendWindowMillis: the two settings
 	// contexts are independent processes.
 	QueueMaxItems int64 `protobuf:"varint,4,opt,name=queueMaxItems,proto3" json:"queueMaxItems,omitempty"`
-	// The transactions this producer holds in memory, queued plus already in
-	// subtrees. Reported next to the ingest queue depth because the queue alone
+	// The transactions this producer holds in memory: queued, already in
+	// subtrees, and kept dropped by the running cap. Reported next to the ingest queue depth because the queue alone
 	// reads near empty while the in-memory limit is the bound that is full.
 	HeldCount int64 `protobuf:"varint,5,opt,name=heldCount,proto3" json:"heldCount,omitempty"`
 	// The enforced (normalized) in-memory transaction limit, or <= 0 when there is
