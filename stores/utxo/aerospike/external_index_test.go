@@ -841,6 +841,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 			require.Equal(t, parent.Outputs[vout].Satoshis, answers[i].Satoshis, "output %d", vout)
 			require.Equal(t, []byte(*parent.Outputs[vout].LockingScript), []byte(*answers[i].LockingScript), "output %d", vout)
+			require.Positive(t, answers[i].CreatedAt, "output %d carries the parent's createdAt", vout)
 		}
 	}
 

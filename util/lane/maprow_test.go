@@ -41,6 +41,10 @@ func TestBuildMapRowsRange(t *testing.T) {
 	require.Nil(t, hole)
 	requireTaken(t, rows[0], 41_000, nil, true)
 	requireTaken(t, rows[0], 90_001, nil, false)
+
+	positions, err := rows[0].Positions()
+	require.NoError(t, err)
+	require.True(t, positions.Equals(bm), "a range row's positions run from First to Last, both included")
 }
 
 // The design's lane 11 example: block 1,000 takes 5,000 to 7,000 with holes from 5,004.

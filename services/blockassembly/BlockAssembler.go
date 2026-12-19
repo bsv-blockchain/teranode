@@ -827,14 +827,14 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 				// rotation left its phantom in place and is retried here too.
 				// Storage-triggered resets are paced by
 				// storageResetMinInterval; a request arriving sooner waits.
-				// A failed queue drain after a block left the txs it had
-				// dequeued in no subtree. Not a storage fault, so it resets
+				// A failed queue drain after a block, or in a catch-up, left
+				// the txs it had dequeued in no subtree. Not a storage fault, so it resets
 				// even while degraded, as a plain (not storage-triggered)
 				// reset.
 				b.retryFailedUnminedReload()
 
 				if b.subtreeProcessor.TakeDrainResetRequested() {
-					b.logger.Warnf("[BlockAssembler] the queue drain after a block failed; resetting block assembly")
+					b.logger.Warnf("[BlockAssembler] a queue drain after a block or in a catch-up failed; resetting block assembly")
 					b.resetAfterDrainFailure()
 				}
 
@@ -3198,7 +3198,7 @@ func (b *BlockAssembler) resetStorageTriggered() {
 }
 
 // resetAfterDrainFailure queues a reset that is not storage-triggered, for a
-// failed queue drain after a block (see Interface.TakeDrainResetRequested).
+// failed queue drain after a block or in a catch-up (see Interface.TakeDrainResetRequested).
 func (b *BlockAssembler) resetAfterDrainFailure() {
 	go func() {
 		errCh := make(chan error, 1)

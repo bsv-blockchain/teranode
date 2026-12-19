@@ -163,15 +163,33 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 			hasRows = !only
 		}
 
+		want := t.want[b.ID]
+		delete(t.want, b.ID)
+
+		queued := false
+		for _, bm := range want {
+			queued = queued || !bm.IsEmpty()
+		}
+
+		// The rows the conversion writes, in the coinbase lane 254 and the conversion lane 255, can sit
+		// on blocks from before shadow; only a row in lanes 0 to 253, which a mined step writes, marks
+		// where shadow's blocks start. Below that, a block without rows is from before shadow.
 		switch {
-		case hasRows:
+		case hasRows && (seenRows || !t.ConversionWrites || holdsSharedLane(rows)):
 			seenRows = true
 			t.Counts[BlocksWithRows]++
+		case hasRows:
+			t.Counts[BlocksReservedOnly]++
 		case !seenRows && t.chain.FromHeight > 0:
 			// A block below the walk may have rows, so these may be gaps; the report says so.
 			t.Counts[BlocksBeforeWalk]++
 		case !seenRows:
 			t.Counts[BlocksBefore]++
+		case t.ConversionWrites && b.MinedSet && !queued:
+			// Its mined step ran and wrote no row, since none of its transactions held a lane 0 to 253
+			// position (a block of only a coinbase, before coinbases took lane 254). The store holds no
+			// position in it, so, as below the first with rows, the conversion numbers what it holds.
+			t.Counts[BlocksGapNothingQueued]++
 		default:
 			t.Counts[BlocksGap]++
 
@@ -180,9 +198,6 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 				sample(Sample{Height: b.Height, BlockID: b.ID, What: BlocksGapMined})
 			}
 		}
-
-		want := t.want[b.ID]
-		delete(t.want, b.ID)
 
 		for l, bm := range want {
 			taken, err := takenBy(rows, l)
@@ -212,6 +227,17 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 	}
 
 	return samples, nil
+}
+
+// holdsSharedLane reports whether rows hold a row in lanes 0 to 253, the lanes leases grant.
+func holdsSharedLane(rows []lane.MapRow) bool {
+	for _, r := range rows {
+		if r.Lane < lane.CoinbaseLane {
+			return true
+		}
+	}
+
+	return false
 }
 
 // takenBy returns whether the rows of lane l list a position.
