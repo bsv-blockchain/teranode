@@ -13,6 +13,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/unminedsort"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -41,6 +42,17 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 	}
 
 	return &lane.Cap{Height: height, Grants: []lane.CapGrant{{Lane: 3, First: 100}, {Lane: 4, First: lane.FirstPosition}}, Unknown: c.unknown}, nil
+}
+
+// capReloadRecorder records the hashes a reload hands RecordReloadCap as mined.
+type capReloadRecorder struct {
+	subtreeprocessor.Interface
+	mined []chainhash.Hash
+}
+
+func (r *capReloadRecorder) RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxo.UnminedTransaction, mined ...chainhash.Hash) {
+	r.mined = append(r.mined, mined...)
+	r.Interface.RecordReloadCap(tip, c, dropped, mined...)
 }
 
 // capPositionStore hands the reload each record's lane position, which the SQL store's unmined
@@ -438,6 +450,27 @@ func TestRunningCapReloadLock(t *testing.T) {
 
 			require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
 			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(child))
+		})
+	}
+
+	// A skipped descendant the lock reports mined is not kept; it goes to the subtree processor as mined,
+	// so its own skipped child is judged at the next block rather than left until expiry.
+	for _, diskSort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a skipped descendant the lock reports mined is handed on, disk sort %t", diskSort), func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
+			recorder := &capReloadRecorder{Interface: ba.subtreeProcessor}
+			ba.subtreeProcessor = recorder
+
+			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+			child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
+			grandchild := createCapRecord(t, utxoStore, child, 4, lane.Pack(3, 151), false)
+			utxoStore.mined = map[chainhash.Hash]bool{child: true}
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+			require.Equal(t, []chainhash.Hash{child}, recorder.mined)
+			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(grandchild))
+			require.True(t, capRecordLocked(t, utxoStore, grandchild), "kept as dropped until the next block judges it")
 		})
 	}
 

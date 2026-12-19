@@ -45,8 +45,8 @@ type QueueStats struct {
 	// capacity.
 	MaxItems int64
 
-	// HeldCount is the transactions the reporting process holds in memory, queued plus already
-	// in subtrees. The ingest queue alone reads near empty while the in-memory limit is the
+	// HeldCount is the transactions the reporting process holds in memory: queued, already in
+	// subtrees, and kept dropped by the running cap. The ingest queue alone reads near empty while the in-memory limit is the
 	// bound that is full, so the fill predicate reads this next to Count.
 	HeldCount int64
 
@@ -212,10 +212,10 @@ type ClientI interface {
 	//   - error: Any error encountered during retrieval
 	GetBlockAssemblyState(ctx context.Context) (*blockassembly_api.StateMessage, error)
 
-	// GetBlockAssemblyQueueStats retrieves a slim, atomic-only view of the ingest
-	// queue (depth, head-batch age, and the drain floor the age is measured
-	// against) for high-frequency control reads. It never blocks on the
-	// subtree-processor main loop. Native Go return types keep the protobuf
+	// GetBlockAssemblyQueueStats retrieves a slim view of the ingest queue
+	// (depth, head-batch age, and the drain floor the age is measured against)
+	// for high-frequency control reads. It never blocks on the subtree-processor
+	// main loop. Native Go return types keep the protobuf
 	// inside the client.
 	//
 	// Parameters:

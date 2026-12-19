@@ -307,10 +307,11 @@ message StateMessage {
   bool reportsProcessedBlock = 13;
 }
 
-// Slim, atomic-only view of the block-assembly ingest queue, intended for
-// high-frequency control reads. Unlike StateMessage this carries no
-// subtree-hash list, so the handler never touches the subtree-processor main
-// loop and always returns immediately.
+// Slim view of the block-assembly ingest queue, intended for high-frequency
+// control reads. Unlike StateMessage this carries no subtree-hash list, so the
+// handler never touches the subtree-processor main loop; its held count waits
+// only while the running cap records a move between the pool and its dropped
+// set, so it returns promptly.
 message QueueStatsMessage {
   int64 queueCount = 1; // the current depth of the ingest queue
   int64 queueHeadAgeMillis = 2; // how long the oldest queued batch has been waiting, in milliseconds (0 when empty)
@@ -326,8 +327,8 @@ message QueueStatsMessage {
   // settings for the same reason as doubleSpendWindowMillis: the two settings
   // contexts are independent processes.
   int64 queueMaxItems = 4;
-  // The transactions this producer holds in memory, queued plus already in
-  // subtrees. Reported next to the ingest queue depth because the queue alone
+  // The transactions this producer holds in memory: queued, already in
+  // subtrees, and kept dropped by the running cap. Reported next to the ingest queue depth because the queue alone
   // reads near empty while the in-memory limit is the bound that is full.
   int64 heldCount = 5;
   // The enforced (normalized) in-memory transaction limit, or <= 0 when there is

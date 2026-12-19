@@ -3995,11 +3995,12 @@ func (ba *BlockAssembly) GetBlockAssemblyState(ctx context.Context, _ *blockasse
 	return state, nil
 }
 
-// GetBlockAssemblyQueueStats returns a slim, atomic-only view of the ingest
-// queue (depth + head-batch age) for high-frequency control reads such as the
-// validator's Kafka backpressure controller. Like GetBlockAssemblyState it reads
-// only atomic values, so it never blocks on the subtree-processor main loop and
-// always returns immediately even while that loop is stalled.
+// GetBlockAssemblyQueueStats returns a slim view of the ingest queue (depth +
+// head-batch age) for high-frequency control reads such as the validator's Kafka
+// backpressure controller. It reads atomic values, and the held count waits only
+// while the running cap records a move between the pool and its dropped set, so
+// it never blocks on the subtree-processor main loop and returns promptly even
+// while that loop is stalled.
 //
 // The reported double-spend window makes the signal self-describing: the head
 // age structurally includes this process's drain floor, and the reader that

@@ -268,7 +268,7 @@ func (m *MockSubtreeProcessor) RestartDroppedTxs() func(bool) {
 }
 
 // RecordReloadCap implements Interface.RecordReloadCap. A no-op.
-func (m *MockSubtreeProcessor) RecordReloadCap(uint32, *lane.Cap, map[chainhash.Hash]*utxostore.UnminedTransaction) {
+func (m *MockSubtreeProcessor) RecordReloadCap(uint32, *lane.Cap, map[chainhash.Hash]*utxostore.UnminedTransaction, ...chainhash.Hash) {
 }
 
 // HoldChildrenOfCappedParents implements Interface.HoldChildrenOfCappedParents: holds nothing.

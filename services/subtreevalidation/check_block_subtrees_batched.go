@@ -276,7 +276,9 @@ type batchState struct {
 
 	// At utxostore_laneMigration lanes, where the mined write has stopped, laneHeights is set and
 	// each parent's height is the lane rows' answer on laneChain, the candidate's parent's chain
-	// (validator.LaneParentHeight), the rule the per-transaction path's parent read uses.
+	// (validator.LaneParentHeight), the rule the per-transaction path's parent read uses. Each input
+	// read from the store then costs one lookup in laneChain's loaded view, in memory, with no store
+	// read or write.
 	laneHeights bool
 	laneChain   *lanereader.ParentJudge
 	settings    *settings.Settings
