@@ -1,9 +1,12 @@
 package aerospike_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -31,6 +34,36 @@ func TestGetOutputsProjection_StorageFaults(t *testing.T) {
 	hash := fx.tx.TxIDChainHash()
 	key, aErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
 	require.Nil(t, aErr)
+
+	// A record the server rejects is a storage fault on the batch read paths too, as when the whole
+	// batch fails: a key sent alone to its node reports the rejection on the record.
+	t.Run("server_rejection", func(t *testing.T) {
+		healthyHash := healthy.TxIDChainHash()
+		healthyKey, aErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), healthyHash[:])
+		require.Nil(t, aErr)
+
+		restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			for _, r := range records {
+				if bytes.Equal(r.BatchRec().Key.Digest(), healthyKey.Digest()) {
+					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.PARTITION_UNAVAILABLE}
+				}
+			}
+		})
+		defer restore()
+
+		items := []*utxo.UnresolvedMetaData{{Hash: *healthyHash}}
+		require.NoError(t, store.BatchDecorate(ctx, items, fields.Fee))
+		require.True(t, errors.Is(items[0].Err, errors.ErrStorageError), "got %v", items[0].Err)
+
+		child := bt.NewTx()
+		require.NoError(t, child.From(healthyHash.String(), 0, healthy.Outputs[0].LockingScript.String(), healthy.Outputs[0].Satoshis))
+		child.Inputs[0].PreviousTxScript = nil
+		child.Inputs[0].PreviousTxSatoshis = 0
+
+		err := store.PreviousOutputsDecorate(ctx, child)
+		require.True(t, errors.Is(err, errors.ErrStorageError), "got %v", err)
+	})
+
 	for _, tc := range []struct {
 		name  string
 		value interface{}

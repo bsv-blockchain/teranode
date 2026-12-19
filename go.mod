@@ -390,7 +390,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.103.3
 	github.com/aws/smithy-go v1.27.2
 	github.com/bitcoin-sv/bdk/module/gobdk v1.4.0
-	github.com/bsv-blockchain/aerospike-client-go/v8 v8.7.1-bsv6
+	github.com/bsv-blockchain/aerospike-client-go/v8 v8.10.0-bsv1
 	github.com/bsv-blockchain/go-alert-system v0.3.3
 	github.com/bsv-blockchain/go-batcher/v2 v2.0.6
 	github.com/bsv-blockchain/go-bc v1.2.0

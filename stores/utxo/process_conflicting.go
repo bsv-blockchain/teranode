@@ -1549,7 +1549,10 @@ func appliedWinnerOwnsInputs(ctx context.Context, s Store, h chainhash.Hash, m *
 	return winnerInputsOwned(ctx, s, h, m.Tx, absent)
 }
 
-// ConflictMarker is the store subset MarkConflictingRecursively needs.
+// ConflictMarker is the store subset MarkConflictingRecursively needs. Its SetConflicting may return,
+// together with an error, the spending children of every transaction, and the spends of those whose
+// writes were not refused (a record gone before its write included); the walk goes on through those
+// children.
 type ConflictMarker interface {
 	SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*Spend, []chainhash.Hash, error)
 }
@@ -1568,10 +1571,10 @@ type ConflictMarker interface {
 //     including the input hashes and every descendant reached via BFS. Insertion
 //     order is BFS order (input level first, then each descendant level) — callers
 //     can rely on this for deterministic logs, traces, and eviction ordering.
-//     On error it is still returned and lists every hash the call may have
-//     flipped: the levels already written plus the level whose write failed.
-//     Those stay conflicting in the store, so callers evict them from the txmeta
-//     cache on error too; a retry may never re-flip them.
+//     On error it is still returned and lists every hash the walk reached,
+//     including records whose flag this call never wrote: a refused record keeps
+//     whatever flag it had before. Any of them may be conflicting, so callers evict
+//     the whole slice from the txmeta cache on error too.
 //   - An error if any issues occur during the process.
 func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []chainhash.Hash) ([]*Spend, []chainhash.Hash, error) {
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "MarkConflictingRecursively")
@@ -1590,10 +1593,15 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 		}
 	}
 
+	// A level with a refused record still returns the children it read, including those of a
+	// transaction whose parent update or flag write was refused, so the walk goes on through them and reports the refusals once it ends. A level that returns no
+	// children (a failed read, a cancelled context) ends the walk.
+	var levelErrs []error
+
 	for len(toProcess) > 0 {
 		affectedParentSpends, spendingChildTxs, err := s.SetConflicting(ctx, toProcess, true)
 		if err != nil {
-			return nil, markedOrder, err
+			levelErrs = append(levelErrs, err)
 		}
 
 		allAffectedSpends = append(allAffectedSpends, affectedParentSpends...)
@@ -1608,6 +1616,10 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 			}
 		}
 		toProcess = nextBatch
+	}
+
+	if len(levelErrs) > 0 {
+		return nil, markedOrder, errors.JoinCapped(10, levelErrs...)
 	}
 
 	return allAffectedSpends, markedOrder, nil

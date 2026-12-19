@@ -1522,7 +1522,8 @@ func (t *luaPreserveTally) log(logger ulogger.Logger, total int) {
 	logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions (%d skipped: not prune-eligible)", t.preserved, total, t.skipped)
 }
 
-// preserveChunkLua preserves one chunk on the Lua path. err is the chunk's BatchOperate failure;
+// preserveChunkLua preserves one chunk on the Lua path. err is the chunk's BatchOperate failure, or
+// the records the server refused;
 // pagesErr is a failed page follow-up for masters the chunk did preserve.
 func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, preserveUntilHeight uint32,
 	batchPolicy *aerospike.BatchPolicy, batchUDFPolicy *aerospike.BatchUDFPolicy, tally *luaPreserveTally) (pagesErr, err error) {
@@ -1556,7 +1557,10 @@ func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, pr
 	}
 
 	// external masters that were preserved: their pagination records need their DAH cleared too
-	var preservedExternal []preservedMaster
+	var (
+		preservedExternal []preservedMaster
+		refusedErrs       []error
+	)
 
 	for i, record := range batchRecords {
 		if record == nil {
@@ -1592,7 +1596,12 @@ func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, pr
 				continue
 			}
 
+			// A refused record is a failed preserve, as a failed batch is: the pruner skips its
+			// deletion phase in every cycle whose preserve fails, so a refusal that keeps coming
+			// back holds deletion back until it stops.
 			s.logger.Warnf("[PreserveTransactions][%s] failed to preserve tx; %s: %v", recordTxIDs[i].String(), describeAerospikeBatchRecord(record), batchRecord.Err)
+			refusedErrs = append(refusedErrs, errors.NewStorageError("[PreserveTransactions][%s] the server refused the preserve", recordTxIDs[i].String(), batchRecord.Err))
+
 			continue
 		}
 
@@ -1625,7 +1634,7 @@ func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, pr
 		}
 	}
 
-	return s.clearPreservedPagesDAH(ctx, preservedExternal), nil
+	return s.clearPreservedPagesDAH(ctx, preservedExternal), errors.JoinCapped(10, refusedErrs...)
 }
 
 // preservedMaster is a master PreserveTransactions preserved on the Lua path, with the dahVer its
@@ -1894,11 +1903,20 @@ func (s *Store) processBatchExpiredPreservations(ctx context.Context, batch []ae
 	newDAH := make(map[chainhash.Hash]*uint32)
 	preserved := make(map[chainhash.Hash]int)
 
+	// A refused record keeps its preserveUntil, so the next run's query finds it again. It is still
+	// reported, as a failed batch is: since the client bump a key alone on its node gets its refusal
+	// here, not from BatchOperate. A record already gone is not a failure.
+	var recordErrs []error
+
 	for i, record := range batch {
 		br := record.BatchRec()
 		if br.Err != nil {
 			s.logger.Warnf("[ProcessExpiredPreservations] Failed to update tx %s: %v",
 				txIDs[i].String(), br.Err)
+
+			if !isKeyNotFound(br.Err) {
+				recordErrs = append(recordErrs, errors.NewStorageError("could not expire the preservation of %s", txIDs[i].String(), br.Err))
+			}
 
 			continue
 		}
@@ -1978,9 +1996,9 @@ func (s *Store) processBatchExpiredPreservations(ctx context.Context, batch []ae
 		restoreErr = errors.JoinCapped(10, restoreErr, s.restoreDAHBatch(ctx, items, prometheusTxMetaAerospikeExpiredPreservationRestoreFailed))
 	}
 
-	if followUpErr := errors.JoinCapped(10, batchErr, applied.unsetErr, applied.setErr, restoreErr); followUpErr != nil {
-		s.logger.Warnf("[ProcessExpiredPreservations] child DAH follow-up failed: %v", followUpErr)
-		return followUpErr
+	if batchErrs := errors.JoinCapped(10, append([]error{batchErr, applied.unsetErr, applied.setErr, restoreErr}, recordErrs...)...); batchErrs != nil {
+		s.logger.Warnf("[ProcessExpiredPreservations] batch completed with errors: %v", batchErrs)
+		return batchErrs
 	}
 
 	return nil

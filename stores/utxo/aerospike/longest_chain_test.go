@@ -960,6 +960,10 @@ func TestMarkTransactionsOnLongestChain_NativeResultsAndFallback(t *testing.T) {
 	t.Cleanup(deferFn)
 	t.Cleanup(func() { store.SetBatchOperateFn(nil) })
 
+	// The background self-test sends a native op to this stock server, and its PARAMETER_ERROR
+	// would turn off the native ops this test forces on.
+	store.StopConflictingIndexSelfTest()
+
 	const height = 1000
 
 	require.NoError(t, store.SetBlockHeight(height))
