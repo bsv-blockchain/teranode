@@ -1313,12 +1313,16 @@ func TestLanesSpendOnlyUnwindOfARetiredTransactionKeepsItsInputsSpent(t *testing
 // The retirement reads the store's retention, global_blockHeightRetention plus the adjustment: at
 // 200 plus 88 a transaction whose block is 250 deep, or one created 268 blocks back, stays.
 func TestLanesRetirementUsesTheAdjustedRetention(t *testing.T) {
-	s, ctx, f := newLanesRetireStore(t)
+	opened, ctx, f := newLanesRetireStore(t)
 
-	ts := *s.settings
+	ts := *opened.settings
 	ts.GlobalBlockHeightRetention, ts.UtxoStore.BlockHeightRetentionAdjustment = 200, 88
-	s.settings = &ts
-	require.EqualValues(t, 288, s.replayRetention(), "the retention New resolved, the adjustment included")
+	opened.settings = &ts
+
+	s := reopenWithFlag(t, opened, true) // New resolves the retention from these settings
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_728))
+	require.EqualValues(t, 288, s.replayRetention(), "New applied the adjustment")
 
 	mid := mkTx(t, 1, 7_700)
 	_, err := s.Create(ctx, mid, 1_000, utxo.WithLanePosition(retireMidPos))
