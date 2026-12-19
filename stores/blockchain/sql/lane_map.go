@@ -1516,15 +1516,11 @@ func (s *SQL) RecordFreshLaneConversion(ctx context.Context, seg lane.Conversion
 			return errors.NewProcessingError("%d conversion segments are recorded, and not only the fresh start's, so the node is not starting from nothing", len(segments))
 		}
 
-		if err = freshStartChain(ctx, tx, seg); err != nil {
-			return err
-		}
-
-		if !recorded {
-			if err = s.appendSegment(ctx, tx, seg, segments); err != nil {
+		if complete {
+			if err = freshStartChain(ctx, tx, seg); err != nil {
 				return err
 			}
-		} else if complete {
+
 			var digest []byte
 			if err = tx.QueryRowContext(ctx, `SELECT audit_digest FROM lane_conversion_complete WHERE segment = $1`, int64(seg.ID)).Scan(&digest); err != nil {
 				return errors.NewStorageError("read completion of segment %d", seg.ID, err)
@@ -1537,6 +1533,14 @@ func (s *SQL) RecordFreshLaneConversion(ctx context.Context, seg lane.Conversion
 			return nil
 		}
 
+		// The writes come before the read of the blocks, which a refusal rolls back: SQLite's shared
+		// cache allows one writer, so a background writer waiting on this read lock deadlocked them.
+		if !recorded {
+			if err = s.appendSegment(ctx, tx, seg, segments); err != nil {
+				return err
+			}
+		}
+
 		if s.engine == util.Postgres {
 			_, err = tx.ExecContext(ctx, insertConversionCompletePostgres, int64(seg.ID), auditDigest[:])
 		} else {
@@ -1547,7 +1551,7 @@ func (s *SQL) RecordFreshLaneConversion(ctx context.Context, seg lane.Conversion
 			return errors.NewStorageError("insert completion of segment %d", seg.ID, err)
 		}
 
-		return nil
+		return freshStartChain(ctx, tx, seg)
 	})
 }
 

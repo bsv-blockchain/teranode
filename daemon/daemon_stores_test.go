@@ -33,6 +33,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -1312,6 +1313,7 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 			complete, completeErr := chain.LaneConversionComplete(ctx, segments[0].ID)
 			require.NoError(t, completeErr)
 			require.True(t, complete)
+			require.NoError(t, chain.RecordFreshLaneConversion(ctx, segments[0], audit.FreshStartDigest(segments[0])), "recorded with the fresh-start audit digest")
 
 			// The next start reads the record, even once the node holds records.
 			if !tt.utxoRecord {

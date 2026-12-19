@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"net/url"
@@ -833,7 +834,10 @@ func (s *Store) setObjectsPastHealth(ctx context.Context) (objects, allowed, cop
 
 	setCommand := "sets/" + s.namespace + "/" + s.setName
 	nsCommand := "namespace/" + s.namespace
-	copies = 0
+	// Only a settled cluster keeps every record, the health record included, at the namespace's
+	// effective replication factor: no migration running, and no node the client cannot see.
+	stableCommand := fmt.Sprintf("cluster-stable:size=%d;ignore-migrations=false;namespace=%s", len(nodes), s.namespace)
+	answers := make([]map[string]string, 0, len(nodes))
 
 	holdsNoRecordsStep("counting")
 
@@ -849,24 +853,18 @@ func (s *Store) setObjectsPastHealth(ctx context.Context) (objects, allowed, cop
 			policy.Timeout = max(time.Until(deadline), time.Millisecond)
 		}
 
-		info, infoErr := node.RequestInfo(policy, setCommand, nsCommand)
+		info, infoErr := node.RequestInfo(policy, stableCommand, setCommand, nsCommand)
 		if infoErr != nil {
 			return 0, 0, 0, errors.NewStorageError("could not read %s from node %s", setCommand, node.GetName(), infoErr)
 		}
 
-		n, rf, countErr := setCount(info, setCommand, nsCommand)
-		if countErr != nil {
-			return 0, 0, 0, errors.NewStorageError("node %s", node.GetName(), countErr)
-		}
-
-		objects += n
-
-		if rf > 0 && (copies == 0 || rf < copies) {
-			copies = rf
-		}
+		answers = append(answers, info)
 	}
 
-	copies = max(copies, 1)
+	objects, copies, err = countSet(answers, stableCommand, setCommand, nsCommand)
+	if err != nil {
+		return 0, 0, 0, errors.NewStorageError("could not count the UTXO set", err)
+	}
 
 	holdsNoRecordsStep("counted")
 
@@ -904,6 +902,32 @@ func (s *Store) healthRecordExists(ctx context.Context) (bool, error) {
 	}
 
 	return exists, nil
+}
+
+// countSet sums every node's answer (setCount) into the set's objects, and takes the smallest
+// effective replication factor any node reports as the copies of each record, one when none does.
+// Every node must say the cluster is settled (stableCommand): otherwise a record can have fewer or
+// more copies than that, or sit on a node the client cannot see, so the count proves nothing.
+func countSet(answers []map[string]string, stableCommand, setCommand, nsCommand string) (objects, copies int, err error) {
+	for _, info := range answers {
+		stable, ok := info[stableCommand]
+		if !ok || strings.TrimSpace(stable) == "" || strings.HasPrefix(stable, "ERROR") {
+			return 0, 0, errors.NewProcessingError("the cluster is not settled (%s answered %q): a migration is running or the client does not see every node", stableCommand, stable)
+		}
+
+		n, rf, countErr := setCount(info, setCommand, nsCommand)
+		if countErr != nil {
+			return 0, 0, countErr
+		}
+
+		objects += n
+
+		if rf > 0 && (copies == 0 || rf < copies) {
+			copies = rf
+		}
+	}
+
+	return objects, max(copies, 1), nil
 }
 
 // setCount reads one node's answer to the sets and namespace info commands: the set's objects and

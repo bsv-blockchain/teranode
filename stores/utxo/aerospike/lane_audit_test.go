@@ -765,31 +765,41 @@ func TestLaneAuditWorkerCount(t *testing.T) {
 
 // A node's answer counts only when it says how many objects the set holds: a missing or error answer,
 // or a set answer without a valid count, is an error rather than an empty set.
-func TestSetCountReadsOneNodesAnswer(t *testing.T) {
-	const setCommand, nsCommand = "sets/test/utxos", "namespace/test"
+func TestCountSetReadsEachNodesAnswer(t *testing.T) {
+	const stableCommand, setCommand, nsCommand = "cluster-stable:size=2;ignore-migrations=false;namespace=test", "sets/test/utxos", "namespace/test"
+
+	node := func(set, ns string) map[string]string {
+		return map[string]string{stableCommand: "C4B26F9C1E8A", setCommand: set, nsCommand: ns}
+	}
+	one := func(info map[string]string) []map[string]string { return []map[string]string{info} }
 
 	for _, tc := range []struct {
 		name       string
-		info       map[string]string
+		answers    []map[string]string
 		wantErr    bool
 		wantCount  int
 		wantCopies int
 	}{
-		{name: "objects and copies", info: map[string]string{setCommand: "objects=3:tombstones=0;", nsCommand: "effective_replication_factor=2;x=1"}, wantCount: 3, wantCopies: 2},
-		{name: "a set never written", info: map[string]string{setCommand: "", nsCommand: "effective_replication_factor=1"}, wantCopies: 1},
-		{name: "a set never written, answered with a semicolon", info: map[string]string{setCommand: ";", nsCommand: "effective_replication_factor=1"}, wantCopies: 1},
-		{name: "pairs split by semicolons", info: map[string]string{setCommand: "tombstones=0;objects=4", nsCommand: "effective_replication_factor=1"}, wantCount: 4, wantCopies: 1},
-		{name: "no replication factor", info: map[string]string{setCommand: "objects=1", nsCommand: "x=1"}, wantCount: 1},
-		{name: "no set answer", info: map[string]string{nsCommand: "effective_replication_factor=1"}, wantErr: true},
-		{name: "an error set answer", info: map[string]string{setCommand: "ERROR:80:not authenticated", nsCommand: "effective_replication_factor=1"}, wantErr: true},
-		{name: "no namespace answer", info: map[string]string{setCommand: "objects=1"}, wantErr: true},
-		{name: "an error namespace answer", info: map[string]string{setCommand: "objects=1", nsCommand: "ERROR:81:role violation"}, wantErr: true},
-		{name: "a set answer without a count", info: map[string]string{setCommand: "tombstones=0", nsCommand: "effective_replication_factor=1"}, wantErr: true},
-		{name: "a negative count", info: map[string]string{setCommand: "objects=-1", nsCommand: "effective_replication_factor=1"}, wantErr: true},
-		{name: "a count that is not a number", info: map[string]string{setCommand: "objects=many", nsCommand: "effective_replication_factor=1"}, wantErr: true},
+		{name: "objects and copies", answers: one(node("objects=3:tombstones=0;", "effective_replication_factor=2;x=1")), wantCount: 3, wantCopies: 2},
+		{name: "a set never written", answers: one(node("", "effective_replication_factor=1")), wantCopies: 1},
+		{name: "a set never written, answered with a semicolon", answers: one(node(";", "effective_replication_factor=1")), wantCopies: 1},
+		{name: "pairs split by semicolons", answers: one(node("tombstones=0;objects=4", "effective_replication_factor=1")), wantCount: 4, wantCopies: 1},
+		{name: "no replication factor", answers: one(node("objects=1", "x=1")), wantCount: 1, wantCopies: 1},
+		{name: "nodes summed, the smallest replication factor kept", answers: []map[string]string{node("objects=2", "effective_replication_factor=2"), node("objects=1", "effective_replication_factor=1")}, wantCount: 3, wantCopies: 1},
+		{name: "the smallest replication factor kept whichever node answers first", answers: []map[string]string{node("objects=1", "effective_replication_factor=1"), node("objects=2", "effective_replication_factor=2")}, wantCount: 3, wantCopies: 1},
+		{name: "a node migrating", answers: []map[string]string{node("objects=2", "effective_replication_factor=2"), {stableCommand: "ERROR::unstable-cluster", setCommand: "objects=0", nsCommand: "effective_replication_factor=2"}}, wantErr: true},
+		{name: "a node with no settled answer", answers: one(map[string]string{setCommand: "objects=0", nsCommand: "effective_replication_factor=1"}), wantErr: true},
+		{name: "a node with an empty settled answer", answers: one(map[string]string{stableCommand: " ", setCommand: "objects=0", nsCommand: "effective_replication_factor=1"}), wantErr: true},
+		{name: "no set answer", answers: one(map[string]string{stableCommand: "C4", nsCommand: "effective_replication_factor=1"}), wantErr: true},
+		{name: "an error set answer", answers: one(node("ERROR:80:not authenticated", "effective_replication_factor=1")), wantErr: true},
+		{name: "no namespace answer", answers: one(map[string]string{stableCommand: "C4", setCommand: "objects=1"}), wantErr: true},
+		{name: "an error namespace answer", answers: one(node("objects=1", "ERROR:81:role violation")), wantErr: true},
+		{name: "a set answer without a count", answers: one(node("tombstones=0", "effective_replication_factor=1")), wantErr: true},
+		{name: "a negative count", answers: one(node("objects=-1", "effective_replication_factor=1")), wantErr: true},
+		{name: "a count that is not a number", answers: one(node("objects=many", "effective_replication_factor=1")), wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			count, copies, err := teranode_aerospike.SetCount(tc.info, setCommand, nsCommand)
+			count, copies, err := teranode_aerospike.CountSet(tc.answers, stableCommand, setCommand, nsCommand)
 			if tc.wantErr {
 				require.Error(t, err)
 				return

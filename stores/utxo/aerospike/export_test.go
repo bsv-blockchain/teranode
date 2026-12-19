@@ -347,8 +347,8 @@ func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Re
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
 
-// SetCount is setCount, which reads one node's answer to the sets and namespace info commands.
-var SetCount = setCount
+// CountSet is countSet, which reads every node's answer to the settled, sets and namespace info commands.
+var CountSet = countSet
 
 // NamespaceAndSet returns where the store keeps its records.
 func (s *Store) NamespaceAndSet() (string, string) {

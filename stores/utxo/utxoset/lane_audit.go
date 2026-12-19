@@ -21,8 +21,8 @@ import (
 var LaneAuditTables = []string{"tx_mined", "tx_ident", "preserved_parent", "utxo", "spend_journal"}
 
 // HoldsNoRecords implements utxo.RecordlessProber: none of LaneAuditTables, which hold every
-// transaction record and coin, has a row. Each EXISTS stops at the first row it finds, so a store
-// that holds records answers from the first table it reads, tx_ident.
+// transaction record and coin, has a row. Each EXISTS stops at the first row it finds, and the check
+// stops at the first table that has one.
 func (s *Store) HoldsNoRecords(ctx context.Context) (bool, error) {
 	for _, table := range []string{"tx_ident", "utxo", "tx_mined", "preserved_parent", "spend_journal"} {
 		var exists bool

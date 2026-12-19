@@ -485,6 +485,20 @@ func TestRecordFreshLaneConversion(t *testing.T) {
 		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}), "not starting from nothing")
 	})
 
+	runLaneHandoutTests(t, "a segment above the fresh start", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+		seg := freshSegment(t, s)
+
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, seg))
+
+		above := seg
+		above.ID = 2
+		above.ManifestDigest[0]++
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, above))
+
+		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}), "not starting from nothing")
+	})
+
 	runLaneHandoutTests(t, "a block above genesis", func(t *testing.T, s *SQL) {
 		ctx := t.Context()
 		seg := freshSegment(t, s)
