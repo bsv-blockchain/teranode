@@ -1592,9 +1592,13 @@ func TestLanesRetirementKeepsTheRowsWhenTheSpendProbeFails(t *testing.T) {
 
 	youngSpendQuery = "SELECT x FROM no_such_table WHERE $1::bytea[] IS NULL AND $2::bytea[] IS NULL AND $3::bytea[] IS NULL AND $4::int IS NULL"
 
+	warns := &warnRecorder{}
+	s.logger = warns
+
 	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
 	require.NoError(t, err)
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), "the settled row stays")
+	require.True(t, warns.has("read the spends of the settled identity rows"), "and the pass says why")
 
 	youngSpendQuery = young
 
