@@ -4074,26 +4074,50 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	}
 }
 
+// A spend-only validation is refused before it spends when its handoff would meet strict lane input;
+// with block assembly off, or at shadow before the conversion finishes, it spends as before.
 func TestValidateRejectsSpendOnlyBlockAssemblyAtStrictLanes(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
 
-	for _, migration := range []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
-		t.Run(string(migration), func(t *testing.T) {
+	cases := []struct {
+		name       string
+		migration  settings.LaneMigration
+		converted  bool
+		baDisabled bool
+		refused    bool
+	}{
+		{name: "shadow, converted", migration: settings.LaneMigrationShadow, converted: true, refused: true},
+		{name: "lanes", migration: settings.LaneMigrationLanes, converted: true, refused: true},
+		{name: "shadow, converted, block assembly off", migration: settings.LaneMigrationShadow, converted: true, baDisabled: true},
+		{name: "shadow, not yet converted", migration: settings.LaneMigrationShadow},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			base := parentOutputsStore(t)
 			parent := storedParent(t, base, 0x73, 150, bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00}))
 			store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
 			v := parentOutputsValidator(t, store)
-			v.settings.UtxoStore.LaneMigration = migration
-			v.settings.UtxoStore.SetLaneConversionFinished(true)
+			v.settings.UtxoStore.LaneMigration = tc.migration
+			v.settings.UtxoStore.SetLaneConversionFinished(tc.converted)
+			v.settings.BlockAssembly.Disabled = tc.baDisabled
 			v.logger = ulogger.TestLogger{}
 			v.txValidator = NewTxValidator(v.logger, v.settings)
 			v.stats = gocore.NewStat("validator")
-			v.blockAssembler = &MockBlockAssemblyStore{returnError: errors.NewProcessingError("strict lane input refused a missing position")}
+			v.blockAssembler = &MockBlockAssemblyStore{}
 
 			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
 			_, err := v.Validate(ctx, child, 201, WithSkipUtxoCreation(true), WithSkipPolicyChecks(true), WithSkipScriptValidation(true))
+
+			if !tc.refused {
+				require.NoError(t, err)
+				require.True(t, parentOutpointSpent(t, base, parent), "the spend-only call spends the parent's output")
+
+				return
+			}
+
 			require.ErrorIs(t, err, errors.ErrProcessing)
 			require.ErrorContains(t, err, "SkipUtxoCreation cannot be combined with block assembly under strict lane input")
 			require.Nil(t, store.created, "the spend-only write must not run")
