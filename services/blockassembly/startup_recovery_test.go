@@ -300,6 +300,75 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("lanes: depth 1000 keeps the floor anchor in the counter-conflict check", func(t *testing.T) {
+		lanereader.Start(t.Context(), nil, test.CreateBaseTestSettings(t), nil)
+		t.Cleanup(func() { lanereader.Start(t.Context(), nil, test.CreateBaseTestSettings(t), nil) })
+
+		const depth = uint32(1000)
+		idx := lane.NewIndex(depth)
+		for h := uint32(1); h <= depth+1; h++ {
+			var rows []lane.MapRow
+			hash := laneTestHash(h)
+			if h == depth+1 {
+				hash = *model.GenesisBlockHeader.Hash()
+			}
+			if h == 1 {
+				var err error
+				rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+				require.NoError(t, err)
+			}
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{
+				ID: counterBlockID(h), Height: h, Hash: hash, Parent: laneTestHash(h - 1), TxCount: 1,
+			}, rows))
+		}
+		require.NoError(t, idx.SetTip(*model.GenesisBlockHeader.Hash()))
+		require.Equal(t, uint32(1), idx.Snapshot().AnchorHeight())
+		lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+		// The first 1000 IDs stop at height 2, one short of the folded anchor.
+		ids := make([]uint32, 0, depth+1)
+		for h := depth + 1; h > 0; h-- {
+			ids = append(ids, counterBlockID(h))
+		}
+
+		txHash := chainhash.HashH([]byte("depth-1000-valid-tx"))
+		parentHash := chainhash.HashH([]byte("depth-1000-parent"))
+		counterHash := chainhash.HashH([]byte("depth-1000-unmined-rival"))
+		mockStore := new(utxostore.MockUtxostore)
+		mockBC := &blockchain.Mock{}
+		call := mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32(nil), nil).Once()
+		call.Run(func(args mock.Arguments) {
+			call.ReturnArguments[0] = ids[:args.Get(2).(uint64)]
+		})
+		iter := new(utxostore.MockUnminedTxIterator)
+		iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{
+			Node: &subtreepkg.Node{Hash: txHash}, LanePosition: lane.Pack(1, 70),
+		}}, nil).Once()
+		iter.On("Next", mock.Anything).Return(nil, nil).Once()
+		iter.On("Close").Return(nil).Once()
+		mockStore.On("GetUnminedTxIterator").Return(iter, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(txHash), mock.Anything).
+			Return(&meta.Data{TxInpoints: validationTestInpoints(t, parentHash)}, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.Utxos)).
+			Return(&meta.Data{SpendingDatas: []*spend.SpendingData{spend.NewSpendingData(&txHash, 0)}}, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
+			Return(&meta.Data{ConflictingChildren: []chainhash.Hash{counterHash}}, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), fieldsContain(fields.LanePosition)).
+			Return(&meta.Data{LanePosition: lane.Pack(1, 61)}, nil).Once()
+		t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t); iter.AssertExpectations(t) })
+
+		cfg := createTestSettings(t)
+		cfg.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		cfg.GlobalBlockHeightRetention = depth
+		require.Equal(t, depth, cfg.LaneDepth())
+		ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: mockStore, blockchainClient: mockBC}
+		ba.setBestBlockHeader(model.GenesisBlockHeader, depth+1)
+
+		count, err := ba.CheckInputValidation(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, count, "an unmined rival must not make a valid transaction appear invalid")
+		mockBC.AssertCalled(t, "GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(depth+1))
+	})
 }
 
 // CheckBlockAssemblyValidateInputs surfaces the invalid count as a gRPC error

@@ -6093,7 +6093,12 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
-	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), 1000)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	headerCount := uint64(1000)
+	if atLanes {
+		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+	}
+	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
 		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
 	}
@@ -6110,7 +6115,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	var laneSnap *lane.IndexSnapshot
 	var laneView *lane.ChainView
 	laneReader := lanereader.Current()
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
 		laneSnap = laneReader.Snapshot()
 		if laneSnap != nil {
