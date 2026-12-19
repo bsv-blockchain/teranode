@@ -1186,6 +1186,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		return nil, err
 	}
 
+	// A spend-only transaction has no record and therefore no own lane position.
+	// Strict block assembly refuses that handoff, leaving its inputs spent with nothing to reload.
+	if validationOptions.SkipUtxoCreation && validationOptions.AddTXToBlockAssembly && !v.settings.BlockAssembly.Disabled && v.laneStrict() {
+		return nil, errors.NewProcessingError("[Validate][%s] SkipUtxoCreation cannot be combined with block assembly under strict lane input", txID)
+	}
+
 	var (
 		utxoHeights []uint32
 		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,

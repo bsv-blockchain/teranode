@@ -4074,6 +4074,36 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsSpendOnlyBlockAssemblyAtStrictLanes(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	for _, migration := range []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
+		t.Run(string(migration), func(t *testing.T) {
+			ctx := context.Background()
+			base := parentOutputsStore(t)
+			parent := storedParent(t, base, 0x73, 150, bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00}))
+			store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
+			v := parentOutputsValidator(t, store)
+			v.settings.UtxoStore.LaneMigration = migration
+			v.settings.UtxoStore.SetLaneConversionFinished(true)
+			v.logger = ulogger.TestLogger{}
+			v.txValidator = NewTxValidator(v.logger, v.settings)
+			v.stats = gocore.NewStat("validator")
+			v.blockAssembler = &MockBlockAssemblyStore{returnError: errors.NewProcessingError("strict lane input refused a missing position")}
+
+			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
+			_, err := v.Validate(ctx, child, 201, WithSkipUtxoCreation(true), WithSkipPolicyChecks(true), WithSkipScriptValidation(true))
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.ErrorContains(t, err, "SkipUtxoCreation cannot be combined with block assembly under strict lane input")
+			require.Nil(t, store.created, "the spend-only write must not run")
+			require.False(t, parentOutpointSpent(t, base, parent), "the parent's output must remain unspent")
+			_, err = base.Get(ctx, child.TxIDChainHash(), fields.Fee)
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must not be created")
+		})
+	}
+}
+
 // laneEntry reads the one entry of a v1 txmeta message: its action and its content.
 func laneEntry(t *testing.T, value []byte) (byte, []byte) {
 	t.Helper()
