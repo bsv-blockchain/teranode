@@ -474,11 +474,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	// Lane input is strict at lanes, so a store without the copy columns would refuse every spend of a
-	// parent it did not record itself: it refuses to open instead.
+	// parent it did not record itself: it refuses to open instead, after openLaneColumns has added the
+	// identity columns, as shadow would.
 	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && (!s.laneParentColumn || !s.laneCoinColumn) {
 		pool.Close()
 
-		return nil, errors.NewConfigurationError("[utxoset] utxostore_laneMigration=%s needs the lane schema (parent_lane_positions %t, utxo and spend_journal lane_position %t); run teranode-cli prepare-lane-schema with the node stopped",
+		return nil, errors.NewConfigurationError("[utxoset] utxostore_laneMigration=%s needs the lane schema (parent_lane_positions %t, utxo and spend_journal lane_position %t); run teranode-cli prepare-lane-schema at utxostore_laneMigration=off with the node stopped",
 			tSettings.UtxoStore.LaneMigration, s.laneParentColumn, s.laneCoinColumn)
 	}
 

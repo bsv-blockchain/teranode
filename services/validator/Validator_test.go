@@ -4014,7 +4014,7 @@ func (s *laneCaptureStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockH
 	return md, spends, err
 }
 
-// laneHandoffParent stores a parent with outputs spendable outputs at height 150, mined at lane 14
+// laneHandoffParent stores a parent with the given number of spendable outputs at height 150, mined at lane 14
 // position 1 as the store wrapping it reports.
 func laneHandoffParent(t *testing.T, marker byte, outputs int) (utxostore.Store, *bt.Tx, *laneCaptureStore) {
 	t.Helper()
