@@ -126,6 +126,9 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 
 		stp.declineFastPath(reason)
 
+		// the plan and the wait for a retired build are its own phase, not the slow path's wait
+		stp.phases.done("fast_declined")
+
 		return nil, nil
 	}
 

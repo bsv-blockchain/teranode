@@ -222,6 +222,20 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	require.Equal(t, 1, countOf(phases, "wait_pending_blocks"), "phases: %v", phases)
 	require.Less(t, slices.Index(phases, "fast_gates"), slices.Index(phases, "wait_pending_blocks"), "phases: %v", phases)
 	require.Less(t, slices.Index(phases, "wait_pending_blocks"), slices.Index(phases, "fast_remove_coinbase"), "phases: %v", phases)
+
+	// A declined fast path ends its own phase, so the slow path's wait counts only the time blocked on it.
+	declineCfg := cfg
+	declineCfg.coinbaseChildren = 3
+	declined := newReorgScenario(t, declineCfg)
+	declined.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
+	declinedLogger := &phaseLogger{}
+	declined.stp.logger = declinedLogger
+
+	require.NoError(t, fastReorgPath(t, declined))
+
+	phases = declinedLogger.phases("reorgBlocks")
+	require.Equal(t, 1, countOf(phases, "wait_pending_blocks"), "phases: %v", phases)
+	require.Equal(t, slices.Index(phases, "fast_declined")+1, slices.Index(phases, "wait_pending_blocks"), "phases: %v", phases)
 }
 
 // With a disk tx map the reorg releases the retired maps and their log directories before it
