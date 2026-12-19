@@ -680,29 +680,11 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 		return
 	}
 
-	var descendants int
-	var ok bool
-	func() {
-		stp.heldTransferMu.Lock()
-		defer stp.heldTransferMu.Unlock()
-
-		descendants, ok = stp.dropPooledDescendants(ctx, roots, roots, height)
-		if !ok {
-			return
-		}
-
-		stp.droppedMu.Lock()
+	descendants, ok := stp.dropPooledDescendants(ctx, roots, roots, height, func() {
 		for _, hash := range roots {
 			stp.recordCapDropLocked(hash, capDrop{height: height, locked: true, position: positions[hash]})
 		}
-		stp.droppedMu.Unlock()
-
-		// The pool's count leaves them out only once the dropped set counts them.
-		if stp.heldTransferHook != nil {
-			stp.heldTransferHook()
-		}
-		stp.setTxCountFromSubtrees()
-	}()
+	})
 	if !ok {
 		// the roots stay in the pool, so at lanes nothing else would unlock them
 		if stp.newCapLaneJudge() != nil {
@@ -721,7 +703,7 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 // the pool, and keeps the locked descendants as dropped at height. It returns how many descendants
 // it found, or false when their lock failed: then they all stay in the pool, and the caller retries.
 // It walks every pooled transaction (inAssemblyDescendantsOf), on the processor goroutine.
-func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, pooledRoots []chainhash.Hash, height uint32) (int, bool) {
+func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, pooledRoots []chainhash.Hash, height uint32, recordRoots func()) (int, bool) {
 	// A descendant the store skipped (or, at lanes, the lane index found mined) was mined on the
 	// longest chain, so its block also mined the root; that block's move takes both, so it leaves the
 	// pool here but is not kept as dropped. On Aerospike it may instead be conflicting, which leaves the
@@ -775,11 +757,25 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 		stp.updatePrecomputedMiningData()
 	}
 
+	// The dropped set counts them, and then the pool's count leaves them out, with the held count's
+	// readers waiting (heldBase): only these two steps, not the lock or the subtree rebuild above.
+	stp.heldTransferMu.Lock()
 	stp.droppedMu.Lock()
 	for i, hash := range lockedDescendants {
 		stp.recordCapDropLocked(hash, drops[i])
 	}
+
+	if recordRoots != nil {
+		recordRoots()
+	}
 	stp.droppedMu.Unlock()
+
+	if stp.heldTransferHook != nil {
+		stp.heldTransferHook()
+	}
+
+	stp.setTxCountFromSubtrees()
+	stp.heldTransferMu.Unlock()
 
 	prometheusRunningCapDropped.WithLabelValues(capDropDescendant).Add(float64(len(descendants)))
 
@@ -1242,23 +1238,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 			height = max(height, heights[hash])
 		}
 
-		var descendants int
-		var ok bool
-		func() {
-			stp.heldTransferMu.Lock()
-			defer stp.heldTransferMu.Unlock()
-
-			descendants, ok = stp.dropPooledDescendants(ctx, forkMined, nil, height)
-			if !ok || descendants == 0 {
-				return
-			}
-
-			// Recorded as dropped inside the call, so the pool's count can leave them out now.
-			if stp.heldTransferHook != nil {
-				stp.heldTransferHook()
-			}
-			stp.setTxCountFromSubtrees()
-		}()
+		descendants, ok := stp.dropPooledDescendants(ctx, forkMined, nil, height, nil)
 		if !ok {
 			stp.capLockFailedAt.Store(int64(time.Since(capLockClock)))
 			stp.capLockFailedSeq.Store(seq + 1)
