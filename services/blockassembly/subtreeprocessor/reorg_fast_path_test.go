@@ -536,6 +536,7 @@ type pendingSetMinedClient struct {
 	sc           *reorgScenario
 	deadline     time.Time
 	onRelease    func() // called on the poll that ends the wait after the plan, when set
+	failAfter    bool   // the poll after the plan panics, which fails the wait
 	planned      atomic.Bool
 	timedOut     atomic.Bool
 	appliedEarly atomic.Bool
@@ -556,6 +557,10 @@ func (c *pendingSetMinedClient) GetBlocksMinedNotSet(ctx context.Context) ([]*mo
 
 	switch {
 	case c.planned.Load():
+		if c.failAfter {
+			panic("the setMined poll failed")
+		}
+
 		if c.onRelease != nil {
 			c.onRelease()
 		}
@@ -587,6 +592,24 @@ func TestReorgDifferential_FastPathPlansWhileSetMinedIsPending(t *testing.T) {
 	require.True(t, client.planned.Load(), "the fast path read the lost block's header")
 	require.False(t, client.timedOut.Load(), "the plan ran only after the wait for setMined")
 	require.False(t, client.appliedEarly.Load(), "the lost block's coinbase was removed before setMined was done")
+}
+
+// A wait for setMined that fails ends the fast path before it changes anything: the reorg fails, and the
+// lost block's coinbase is still in the UTXO store for the reset that follows.
+func TestReorgScenario_FastPathAppliesNothingWhenTheWaitFails(t *testing.T) {
+	t.Parallel()
+
+	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.stp.blockchainClient = &pendingSetMinedClient{ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second), failAfter: true}
+
+	var rec fastPathRun
+
+	require.Error(t, recordingFastPath(&rec)(t, sc))
+	require.False(t, rec.applied)
+
+	meta, err := sc.utxo.Get(t.Context(), sc.lostCoinbase.TxIDChainHash())
+	require.NoError(t, err)
+	require.NotNil(t, meta, "the lost block's coinbase is still in the UTXO store")
 }
 
 // Both paths ask for the running cap of the new tip once the reorg is done, so the next block's walk
@@ -637,19 +660,55 @@ func TestReorgDifferential_FastPathDeclinesWhatItCannotProve(t *testing.T) {
 }
 
 // A reorg with an invalid lost block is followed by a reset in block assembly, so the fast path
-// leaves it to the slow path.
+// leaves it to the slow path, whichever of the lost blocks is invalid.
 func TestReorgScenario_FastPathDeclinesAnInvalidLostBlock(t *testing.T) {
 	t.Parallel()
 
-	sc := newReorgScenario(t, smallScenarioConfig())
+	for name, tc := range map[string]struct {
+		lostBlocks int
+		invalidate func(t *testing.T, sc *reorgScenario)
+	}{
+		"the tip of two lost blocks": {2, func(t *testing.T, sc *reorgScenario) {
+			_, err := sc.client.InvalidateBlock(t.Context(), sc.lost.Hash())
+			require.NoError(t, err)
+		}},
+		// invalidating a block invalidates its children too, so the older block alone is marked in its meta
+		"an older lost block": {2, func(t *testing.T, sc *reorgScenario) {
+			sc.stp.blockchainClient = &invalidHeaderClient{ClientI: sc.stp.blockchainClient, invalid: *sc.lostChain[0].Hash()}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err := sc.client.InvalidateBlock(t.Context(), sc.lost.Hash())
-	require.NoError(t, err)
+			cfg := smallScenarioConfig()
+			cfg.lostBlocks = tc.lostBlocks
+			sc := newReorgScenario(t, cfg)
+			tc.invalidate(t, sc)
 
-	var rec fastPathRun
+			var rec fastPathRun
 
-	require.NoError(t, recordingFastPath(&rec)(t, sc))
-	require.Equal(t, []string{"invalid_block"}, rec.reasons)
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, []string{"invalid_block"}, rec.reasons)
+		})
+	}
+}
+
+// invalidHeaderClient reports the header meta of one block as invalid.
+type invalidHeaderClient struct {
+	blockchain.ClientI
+
+	invalid chainhash.Hash
+}
+
+func (c *invalidHeaderClient) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	header, meta, err := c.ClientI.GetBlockHeader(ctx, hash)
+	if err == nil && meta != nil && *hash == c.invalid {
+		marked := *meta
+		marked.Invalid = true
+		meta = &marked
+	}
+
+	return header, meta, err
 }
 
 // A saved list of txs deleted with the lost block or a winning block is a sign of an interrupted
@@ -657,14 +716,21 @@ func TestReorgScenario_FastPathDeclinesAnInvalidLostBlock(t *testing.T) {
 func TestReorgScenario_FastPathDeclinesASavedReorgDeletedTxsFile(t *testing.T) {
 	t.Parallel()
 
-	for name, pick := range map[string]func(sc *reorgScenario) *model.Block{
-		"lost block":    func(sc *reorgScenario) *model.Block { return sc.lost },
-		"winning block": func(sc *reorgScenario) *model.Block { return sc.forward[1] },
+	for name, tc := range map[string]struct {
+		lostBlocks int
+		pick       func(sc *reorgScenario) *model.Block
+	}{
+		"lost block":       {1, func(sc *reorgScenario) *model.Block { return sc.lost }},
+		"older lost block": {2, func(sc *reorgScenario) *model.Block { return sc.lostChain[0] }},
+		"winning block":    {1, func(sc *reorgScenario) *model.Block { return sc.forward[1] }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
+			cfg := smallScenarioConfig()
+			cfg.lostBlocks = tc.lostBlocks
+
+			requireDeclinedLikeSlow(t, cfg, func(sc *reorgScenario) {
 				saved := encodeReorgDeletedTxs([]*reorgDeletedTx{{tx: sc.rawD1Tx(t, 0), unmined: true}})
-				require.NoError(t, sc.blobStore.Set(t.Context(), pick(sc).Hash()[:], fileformat.FileTypeReorgDeletedTxs, saved))
+				require.NoError(t, sc.blobStore.Set(t.Context(), tc.pick(sc).Hash()[:], fileformat.FileTypeReorgDeletedTxs, saved))
 			}, "journal")
 		})
 	}
@@ -798,12 +864,13 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 	})
 
 	t.Run("the heap grows while setMined is pending", func(t *testing.T) {
-		// the plan fits; by the end of the wait the intake has filled the heap, and the apply is refused
+		// the plan fits; by the end of the wait the intake has filled the heap to within 100 kB of three
+		// quarters of the limit, short of the apply's copy and subtrees (2 x 48 B per node, 144 kB here)
 		var grown atomic.Bool
 
 		reorgMemoryStats = func() (uint64, int64) {
 			if grown.Load() {
-				return 800 << 20, 1 << 30
+				return (1<<30)/4*3 - 100_000, 1 << 30
 			}
 
 			return 1 << 20, 1 << 30
@@ -831,7 +898,19 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 
 		requireFastPathDeclines(t, smallScenarioConfig(), "memory")
 	})
+
+	t.Run("the older lost block tips it over", func(t *testing.T) {
+		// as above with the lost transactions in two blocks: the tip's half alone would fit
+		cfg := smallScenarioConfig()
+		cfg.lostBlocks = 2
+		limit := int64(1 << 20)
+		reorgMemoryStats = func() (uint64, int64) { return uint64(limit*3/4) - olderLostHeadroom, limit }
+
+		requireFastPathDeclines(t, cfg, "memory")
+	})
 }
+
+const olderLostHeadroom = 260_000
 
 // A fast path declines a reorg with no lost block, a catch-up. It leaves everything as it found it.
 // Serial: it reads the package-level decline counter, and pins that the counter and the

@@ -470,6 +470,10 @@ func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *test
 				require.NoError(t, f.ba.blockchainClient.SetState(t.Context(), ReorgAttemptStateKey, state))
 			}
 
+			// a validating reload retry is cleared only by a reset that validates inputs
+			f.ba.unminedReloadValidate.Store(true)
+			f.ba.unminedReloadPending.Store(true)
+
 			var during []byte
 
 			f.hook.Store(func() *func() {
@@ -499,6 +503,7 @@ func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *test
 				// still mined on it and rightly leaves it out
 				require.ErrorIs(t, err, errors.ErrBlockAssemblyReset)
 				require.Nil(t, during, "the reorg did not run")
+				require.False(t, f.ba.unminedReloadPending.Load(), "the reset in the reorg's place validated inputs")
 			}
 
 			tip, _ := f.ba.CurrentBlock()
@@ -509,4 +514,73 @@ func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *test
 			require.Equal(t, []byte{0}, after, "a finished reorg or reset clears the record")
 		})
 	}
+}
+
+// A fork reorg whose start cannot be read or recorded does not run: a run killed after it would leave no
+// count, so the next start could be killed the same way. A record that cannot be cleared once the reorg
+// finished is only logged: failing then would leave block assembly's tip behind the processor's.
+func TestFailedForkReorgAndReset_ReorgRecordErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail    stateFailingClient
+		reorged bool
+	}{
+		"reading the record fails":  {stateFailingClient{failGet: true}, false},
+		"saving the record fails":   {stateFailingClient{failSet: true}, false},
+		"clearing the record fails": {stateFailingClient{failClear: true}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFailedForkReorgBA(t)
+
+			fail := tc.fail
+			fail.ClientI = f.ba.blockchainClient
+			f.ba.blockchainClient = &fail
+
+			var ran atomic.Bool
+
+			f.hook.Store(func() *func() {
+				fn := func() { ran.Store(true) }
+
+				return &fn
+			}())
+
+			err := f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+			tip, _ := f.ba.CurrentBlock()
+
+			if tc.reorged {
+				require.NoError(t, err)
+				require.True(t, ran.Load(), "the reorg ran")
+				require.Equal(t, f.forkF2.Hash(), tip.Hash())
+
+				return
+			}
+
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errors.ErrBlockAssemblyReset)
+			require.False(t, ran.Load(), "the reorg did not run")
+			require.Equal(t, f.tipA.Hash(), tip.Hash())
+		})
+	}
+}
+
+// stateFailingClient fails the reads, the saves or the clears of the fork reorg's record.
+type stateFailingClient struct {
+	blockchain.ClientI
+
+	failGet, failSet, failClear bool
+}
+
+func (c *stateFailingClient) GetState(ctx context.Context, key string) ([]byte, error) {
+	if c.failGet && key == ReorgAttemptStateKey {
+		return nil, errors.NewStorageError("reading state[%s] failed", key)
+	}
+
+	return c.ClientI.GetState(ctx, key)
+}
+
+func (c *stateFailingClient) SetState(ctx context.Context, key string, data []byte) error {
+	if key == ReorgAttemptStateKey && (c.failSet && !bytes.Equal(data, []byte{0}) || c.failClear && bytes.Equal(data, []byte{0})) {
+		return errors.NewStorageError("writing state[%s] failed", key)
+	}
+
+	return c.ClientI.SetState(ctx, key, data)
 }

@@ -39,6 +39,9 @@ type reorgOutcome struct {
 
 	// coinbases says, for each lost and forward block in order, whether the UTXO store holds its coinbase.
 	coinbases []bool
+	// processed says, for each lost and forward block in order, whether the blockchain store has it
+	// processed by block assembly.
+	processed []bool
 
 	// positions is the lane position the tx map keeps for each tx in assembly, and laneBitmaps what the
 	// lane keeper holds for each chained subtree, both only for a scenario with lanePositions.
@@ -54,6 +57,7 @@ func (o reorgOutcome) clone() reorgOutcome {
 	o.minedKept = slices.Clone(o.minedKept)
 	o.dropped = slices.Clone(o.dropped)
 	o.coinbases = slices.Clone(o.coinbases)
+	o.processed = slices.Clone(o.processed)
 	o.positions = maps.Clone(o.positions)
 	o.laneBitmaps = maps.Clone(o.laneBitmaps)
 
@@ -107,6 +111,9 @@ func captureReorgOutcome(sc *reorgScenario, runErr error) reorgOutcome {
 	for _, block := range slices.Concat(sc.lostChain, sc.forward) {
 		meta, err := sc.utxo.Get(context.Background(), block.CoinbaseTx.TxIDChainHash())
 		o.coinbases = append(o.coinbases, err == nil && meta != nil)
+
+		_, blockMeta, err := sc.client.GetBlockHeader(context.Background(), block.Hash())
+		o.processed = append(o.processed, err == nil && blockMeta != nil && blockMeta.ProcessedAt != nil)
 	}
 
 	sc.stp.droppedMu.Lock()
@@ -269,6 +276,10 @@ func compareReorgOutcomes(a, b reorgOutcome, divergences []reorgDivergence) []st
 
 	if !slices.Equal(a.coinbases, b.coinbases) {
 		diffs = append(diffs, fmt.Sprintf("coinbases in the UTXO store, lost then forward blocks: %v vs %v", a.coinbases, b.coinbases))
+	}
+
+	if !slices.Equal(a.processed, b.processed) {
+		diffs = append(diffs, fmt.Sprintf("blocks processed by block assembly, lost then forward blocks: %v vs %v", a.processed, b.processed))
 	}
 
 	if !slices.Equal(a.dropped, b.dropped) {

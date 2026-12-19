@@ -886,6 +886,8 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 
 		block := sc.storeBlock(t, uint32(b+1), childHeader(lostParent, blockNonce), sc.lostIDs[lo:hi], true) //nolint:gosec // small index
 		require.NoError(t, sc.client.AddBlock(ctx, block, "", blockchainoptions.WithMinedSet(true)))
+		// block assembly processed it while it was on the chain; moving it back clears that
+		require.NoError(t, sc.client.SetBlockProcessedAt(ctx, block.Hash()))
 
 		sc.lostChain = append(sc.lostChain, block)
 		lostParent = block.Header
