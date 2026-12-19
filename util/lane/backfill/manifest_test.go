@@ -1062,3 +1062,23 @@ func allocatedBy(fn func()) uint64 {
 
 	return after.TotalAlloc - before.TotalAlloc
 }
+
+// A fresh start records an empty segment without writing a manifest, so its digest must be the one
+// CreateManifest and Finish give, or convert-lane-history would read the record as another segment.
+func TestEmptySegmentMatchesAFinishedManifest(t *testing.T) {
+	m, err := CreateManifest(filepath.Join(t.TempDir(), "m"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, m.Close()) }()
+
+	want, err := m.Finish()
+	require.NoError(t, err)
+
+	got, err := EmptySegment(testHeader())
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, got.First-1, got.Last, "it assigns nothing")
+
+	_, err = EmptySegment(Header{Segment: 0, First: 1_000_001})
+	require.Error(t, err, "segment 0 is no segment")
+}

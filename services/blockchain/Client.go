@@ -711,6 +711,22 @@ func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
 	return resp.GetFinished(), nil
 }
 
+// RecordFreshLaneConversion records the historical lane conversion complete for a node starting from
+// nothing (Interface.RecordFreshLaneConversion). A service too old to have the call fails with
+// LaneConversionUnsupportedError.
+func (c *Client) RecordFreshLaneConversion(ctx context.Context) error {
+	_, err := c.client.RecordFreshLaneConversion(ctx, &emptypb.Empty{})
+	if st := status.Convert(err); st.Code() == codes.Unimplemented && !strings.HasPrefix(st.Message(), "unknown service ") {
+		return &LaneConversionUnsupportedError{err: errors.UnwrapGRPC(err)}
+	}
+
+	if err != nil {
+		return errors.UnwrapGRPC(err)
+	}
+
+	return nil
+}
+
 // LaneCap returns where block assembly's restart window starts for a reload against target with the
 // cap at height (lane.Cap). A service too old to date the cap returns no cap time, which is an error.
 func (c *Client) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {

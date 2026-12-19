@@ -154,4 +154,10 @@ func TestTallyDigest(t *testing.T) {
 		change(tally, &s)
 		require.NotEqual(t, base, tally.Digest(s), name)
 	}
+
+	// Every process that records a fresh start records the same digest, which no audit gives.
+	fresh := FreshStartDigest(seg)
+	require.Equal(t, fresh, FreshStartDigest(seg))
+	require.NotEqual(t, fresh, NewTally(nil).Digest(seg))
+	require.NotEqual(t, fresh, FreshStartDigest(lane.ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}))
 }

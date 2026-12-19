@@ -762,3 +762,28 @@ func TestLaneAuditWorkerCount(t *testing.T) {
 		require.Equal(t, c.want, teranode_aerospike.LaneAuditWorkerCount(c.workers, c.partitions), "%+v", c)
 	}
 }
+
+// A node starting from nothing needs the UTXO set shown empty from its object count alone: the
+// health check's own record does not count, a transaction record does.
+func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
+	_, store, ctx, _ := initAerospikeOnOwnSet(t, test.CreateBaseTestSettings(t))
+	teranode_aerospike.ShortenHoldsNoRecordsWait(t, 3, 10*time.Millisecond)
+
+	empty, err := store.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.True(t, empty, "a set never written holds nothing")
+
+	_, _, err = store.Health(ctx, false)
+	require.NoError(t, err)
+
+	empty, err = store.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.True(t, empty, "the health check's record is no transaction")
+
+	_, err = store.Create(ctx, laneParent(t, 62, 1), 100)
+	require.NoError(t, err)
+
+	empty, err = store.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+}

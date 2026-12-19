@@ -530,6 +530,12 @@ A dry run builds only the index. A run that stops before the scan, because the n
 already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
 every table), so point `--work-dir` at a volume with room for it.
 
+A node starting from nothing needs no run. At `lanes`, with no complete segment recorded, a process
+whose UTXO store holds no record (an Aerospike set that counts no object past the health check's
+record, or utxoset tables with no row) asks the blockchain service to record an empty segment at
+genesis, complete. The service records it only while it holds no block above genesis and no other
+segment; otherwise the process refuses to start, as before, and names the reason.
+
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
 they may start; shadow is then not strict until a run without `--reopen` completes a segment again.

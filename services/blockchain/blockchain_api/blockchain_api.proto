@@ -166,6 +166,9 @@ service BlockchainAPI {
   // GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
   rpc GetLaneConversionFinished(google.protobuf.Empty) returns (GetLaneConversionFinishedResponse) {}
 
+  // RecordFreshLaneConversion records the historical lane conversion complete for a node starting from nothing, with an empty segment at the genesis block. It refuses a store holding any block above genesis or any other segment. The caller has proved the UTXO store holds no record.
+  rpc RecordFreshLaneConversion(google.protobuf.Empty) returns (google.protobuf.Empty) {}
+
   // GetBestBlockHeader retrieves the header of the current best block.
   rpc GetBestBlockHeader(google.protobuf.Empty) returns (GetBlockHeaderResponse) {}
 

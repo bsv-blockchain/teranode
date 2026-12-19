@@ -40,6 +40,16 @@ type LanePositionTaker interface {
 	ReturnLanePosition(position uint64, reason string, unwritten bool)
 }
 
+// RecordlessProber is a store that can show, cheaply and without a scan, that it holds no
+// transaction record. A node starting from nothing at utxostore_laneMigration lanes needs that, since
+// only then is there no record for the historical lane conversion to vouch for. A store without it
+// never counts as empty. Find it with As.
+type RecordlessProber interface {
+	// HoldsNoRecords reports whether the store holds no transaction record. Any doubt, such as a
+	// database node that does not answer, is false or an error, never true.
+	HoldsNoRecords(ctx context.Context) (bool, error)
+}
+
 // LanePositions is the part of a store that implements LanePositionTaker. With no source set, which
 // is every store with lane positions off, a create pays one nil check.
 type LanePositions struct {

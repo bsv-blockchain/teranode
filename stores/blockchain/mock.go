@@ -782,6 +782,10 @@ func (m *MockStore) LaneConversionBlocks(ctx context.Context, segment uint32) ([
 	panic(implementMe)
 }
 
+func (m *MockStore) RecordFreshLaneConversion(ctx context.Context, seg lane.ConversionSegment, auditDigest chainhash.Hash) error {
+	panic(implementMe)
+}
+
 func (m *MockStore) CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error {
 	panic(implementMe)
 }

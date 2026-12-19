@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -552,7 +554,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			if tt.remoteRecord {
 				laneConversionFinished = realLaneConversionFinished
 
-				appSettings.BlockChain.GRPCAddress = conversionBlockchainService(t, appSettings)
+				appSettings.BlockChain.GRPCAddress = conversionBlockchainService(t, appSettings, conversionBlockchainStore(t, true))
 
 				// The full wait, so the read's context outlives the check made inside Close.
 				laneStrictReadWait = time.Minute
@@ -944,6 +946,9 @@ func TestGetUtxoStoreGivesTheAllocatorTheDaemonLogger(t *testing.T) {
 // realLaneConversionFinished is laneConversionFinished before any test replaces it.
 var realLaneConversionFinished = laneConversionFinished
 
+// realRecordFreshLaneConversion is the real request to record a start from nothing.
+var realRecordFreshLaneConversion = recordFreshLaneConversion
+
 // conversionBlockchainStore opens a sqlitememory blockchain store, with one historical conversion
 // segment recorded complete when converted is set.
 func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Store {
@@ -1057,7 +1062,7 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 				cancel()
 			}
 
-			err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings)
+			err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings, nil)
 			if !tt.emptyStore {
 				wantAsked := max(tt.wantAsked, 1)
 				require.Equal(t, wantAsked, asked, "the conversion record is read until it answers")
@@ -1072,6 +1077,164 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 			require.Equal(t, tt.wantStrict, appSettings.UtxoStore.LaneStrict())
 		})
 	}
+}
+
+// At rows and lanes, a node starting from nothing (an empty UTXO store, a blockchain store holding only
+// genesis) starts and records the conversion complete at genesis, and its next start reads that
+// record. A UTXO record, a block above genesis, or a UTXO store that cannot show it is empty refuses as
+// before, recording nothing; shadow records nothing either.
+func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
+	origFinished, origRecord := laneConversionFinished, recordFreshLaneConversion
+	t.Cleanup(func() { laneConversionFinished, recordFreshLaneConversion = origFinished, origRecord })
+
+	laneConversionFinished, recordFreshLaneConversion = realLaneConversionFinished, realRecordFreshLaneConversion
+
+	tests := []struct {
+		name         string
+		step         settings.LaneMigration
+		utxoRecord   bool // the UTXO store holds one transaction
+		blockAbove   bool // the blockchain store holds a block above genesis
+		noProber     bool // the UTXO store cannot show it holds no record
+		remote       bool // the blockchain service is reached over gRPC
+		wantStarts   bool
+		wantRecorded bool
+		wantReason   string
+	}{
+		{name: "lanes, both stores empty", step: settings.LaneMigrationLanes, wantStarts: true, wantRecorded: true},
+		{name: "lanes, both stores empty, over gRPC", step: settings.LaneMigrationLanes, remote: true, wantStarts: true, wantRecorded: true},
+		{name: "rows, both stores empty", step: settings.LaneMigrationRows, wantStarts: true, wantRecorded: true},
+		{name: "shadow, both stores empty", step: settings.LaneMigrationShadow, wantStarts: true},
+		{name: "lanes, a UTXO record", step: settings.LaneMigrationLanes, utxoRecord: true, wantReason: "the UTXO store holds records"},
+		{name: "lanes, a block above genesis", step: settings.LaneMigrationLanes, blockAbove: true, wantReason: "not genesis"},
+		{name: "lanes, a block above genesis, over gRPC", step: settings.LaneMigrationLanes, blockAbove: true, remote: true, wantReason: "not genesis"},
+		{name: "lanes, a UTXO record and a block above genesis", step: settings.LaneMigrationLanes, utxoRecord: true, blockAbove: true, wantReason: "the UTXO store holds records"},
+		{name: "lanes, a UTXO store that cannot show it is empty", step: settings.LaneMigrationLanes, noProber: true, wantReason: "cannot show"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			appSettings := test.CreateBaseTestSettings(t)
+			appSettings.UtxoStore.LaneMigration = tt.step
+
+			chain := conversionBlockchainStore(t, false)
+
+			if tt.blockAbove {
+				genesis, _, err := chain.GetBestBlockHeader(ctx)
+				require.NoError(t, err)
+
+				_, _, err = chain.StoreBlock(ctx, blockAboveGenesis(t, genesis.Hash()), "")
+				require.NoError(t, err)
+			}
+
+			var (
+				utxoStore utxostore.Store
+				sqlStore  *utxosql.Store
+			)
+
+			if tt.noProber {
+				null, err := nullstore.NewNullStore()
+				require.NoError(t, err)
+
+				utxoStore = null
+			} else {
+				storeURL, err := url.Parse("sqlitememory:///fresh_" + strings.NewReplacer(" ", "_", ",", "").Replace(t.Name()))
+				require.NoError(t, err)
+
+				sqlStore, err = utxosql.New(ctx, ulogger.TestLogger{}, appSettings, storeURL)
+				require.NoError(t, err)
+
+				t.Cleanup(func() { require.NoError(t, sqlStore.Close(ctx)) })
+
+				if tt.utxoRecord {
+					_, err = sqlStore.Create(ctx, freshStartTx(t), 0)
+					require.NoError(t, err)
+				}
+
+				utxoStore = sqlStore
+			}
+
+			d := &Stores{blockchainInProcess: true, mainBlockchainStore: chain}
+			if tt.remote {
+				d = &Stores{}
+				appSettings.BlockChain.GRPCAddress = conversionBlockchainService(t, appSettings, chain)
+			}
+
+			decide := func() error {
+				return d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings, utxoStore)
+			}
+
+			err := decide()
+
+			segments, segErr := chain.LaneConversionSegments(ctx)
+			require.NoError(t, segErr)
+
+			if !tt.wantStarts {
+				require.ErrorIs(t, err, errors.ErrConfiguration)
+				require.ErrorContains(t, err, tt.wantReason)
+				require.Empty(t, segments, "nothing is recorded")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.step != settings.LaneMigrationShadow, appSettings.UtxoStore.LaneStrict())
+
+			if !tt.wantRecorded {
+				require.Empty(t, segments)
+
+				return
+			}
+
+			require.Len(t, segments, 1)
+			require.Equal(t, lane.BackfillFirstPosition-1, segments[0].Last, "an empty segment")
+
+			complete, completeErr := chain.LaneConversionComplete(ctx, segments[0].ID)
+			require.NoError(t, completeErr)
+			require.True(t, complete)
+
+			// The next start reads the record, even once the node holds records.
+			_, err = sqlStore.Create(ctx, freshStartTx(t), 0)
+			require.NoError(t, err)
+
+			require.NoError(t, decide())
+			require.True(t, appSettings.UtxoStore.LaneStrict())
+
+			again, segErr := chain.LaneConversionSegments(ctx)
+			require.NoError(t, segErr)
+			require.Equal(t, segments, again)
+		})
+	}
+}
+
+// blockAboveGenesis is a block at height 1 on genesis.
+func blockAboveGenesis(t *testing.T, genesis *chainhash.Hash) *model.Block {
+	t.Helper()
+
+	merkleRoot, err := chainhash.NewHashFromStr("6c487efd5e078c65988f78a52f6d9438a7a9eaf1b9446f78e692e81e8d593970")
+	require.NoError(t, err)
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	return &model.Block{
+		Header:           &model.BlockHeader{Version: 1, Timestamp: 1729259727, HashPrevBlock: genesis, HashMerkleRoot: merkleRoot, Bits: *bits},
+		Height:           1,
+		CoinbaseTx:       freshStartTx(t),
+		TransactionCount: 1,
+		Subtrees:         []*chainhash.Hash{},
+	}
+}
+
+// freshStartTx is a coinbase transaction, as a record for the UTXO store.
+func freshStartTx(t *testing.T) *bt.Tx {
+	t.Helper()
+
+	tx, err := bt.NewTxFromString("01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff17030100002f6d312d65752f29c267ffea1adb87f33b398fffffffff03ac505763000000001976a914c362d5af234dd4e1f2a1bfbcab90036d38b0aa9f88acaa505763000000001976a9143c22b6d9ba7b50b6d6e615c69d11ecb2ba3db14588acaa505763000000001976a914b7177c7deb43f3869eabc25cfd9f618215f34d5588ac00000000")
+	require.NoError(t, err)
+
+	return tx
 }
 
 // A complete conversion stops off from starting; a reopened segment lets off start and leaves shadow
@@ -1089,7 +1252,7 @@ func TestDecideLaneStrictAcrossAReopen(t *testing.T) {
 	decide := func(step settings.LaneMigration) (bool, error) {
 		appSettings := test.CreateBaseTestSettings(t)
 		appSettings.UtxoStore.LaneMigration = step
-		err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings)
+		err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings, nil)
 
 		return appSettings.UtxoStore.LaneStrict(), err
 	}
@@ -1152,12 +1315,12 @@ func (c *closeCountingClient) Close() error {
 
 // conversionBlockchainService serves a blockchain service over gRPC on a local port, over a real
 // store whose conversion is recorded complete, and returns its address.
-func conversionBlockchainService(t *testing.T, appSettings *settings.Settings) string {
+func conversionBlockchainService(t *testing.T, appSettings *settings.Settings, store blockchainstore.Store) string {
 	t.Helper()
 
 	ctx := context.Background()
 
-	authority, err := blockchain.New(ctx, ulogger.TestLogger{}, appSettings, conversionBlockchainStore(t, true), nil, blockchain.FSMStateRUNNING.String())
+	authority, err := blockchain.New(ctx, ulogger.TestLogger{}, appSettings, store, nil, blockchain.FSMStateRUNNING.String())
 	require.NoError(t, err)
 	require.NoError(t, authority.Init(ctx))
 	authority.SetSubscriptionManagerReadyForTesting(true)
