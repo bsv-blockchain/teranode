@@ -256,7 +256,7 @@ The store needs a **new database**. A schema check at startup refuses a database
 - **Identity rows leave through the pruner.** Before a `tx_body` partition drops, the carry's read judges each waiting identity row created below the drop bound by its own lane position. It deletes the row when the lane index judges that position settled at the pruner height, for example when a main-chain block at or below the pruner height took it at least the lane depth (`settings.LaneDepth`: the larger of the UTXO store retention and the coinbase maturity, 288 blocks by default) below the index's tip. The lane index folds a block's rows into its floors at that depth, so a floor answer proves it too. A locked row stays. Every other row stays and its body is carried, and the journal's copy-forward carries the spends of the rows that stay. With no ready lane index the pruner keeps every row and logs a warning.
 - **A retired transaction answers with no block while a UTXO or an undo copy of it remains.** `Get` answers it from those, and `Unspend` restores its coin at "no block yet". Once its last UTXO is spent and the undo copies of those spends have dropped, the store no longer holds it.
 
-Only the Aerospike and utxoset stores run at `lanes`, and neither runs it with `utxostore_useCreateFirstOrder` on.
+Only the Aerospike and utxoset stores run at `lanes`, and neither runs it with `utxostore_useCreateFirstOrder` on. utxoset refuses to open at `lanes` until `teranode-cli prepare-lane-schema` has installed the lane copy columns (`parent_lane_positions`, and `lane_position` on `utxo` and `spend_journal`): lane input is strict there, so without them every spend of a parent the store did not record itself would be refused.
 
 ## 14. Known limits
 

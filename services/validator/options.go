@@ -15,11 +15,14 @@ import (
 // Options defines the configuration options for validation operations
 type Options struct {
 	// SkipUtxoCreation determines whether UTXO creation should be skipped
-	// When true, the validator won't create new UTXOs for transaction outputs
+	// When true, the validator won't create new UTXOs for transaction outputs. Under strict lane
+	// input it cannot be combined with AddTXToBlockAssembly while block assembly runs: Validate
+	// refuses that before it spends.
 	SkipUtxoCreation bool
 
 	// AddTXToBlockAssembly determines whether transactions should be added to block assembly
-	// When true, validated transactions are forwarded to the block assembly process
+	// When true, validated transactions are forwarded to the block assembly process. It defaults to
+	// true, so a SkipUtxoCreation call under strict lane input must set it false.
 	AddTXToBlockAssembly bool
 
 	// SkipPolicyChecks determines whether policy checks should be skipped

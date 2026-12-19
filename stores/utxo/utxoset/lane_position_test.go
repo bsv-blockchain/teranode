@@ -111,7 +111,8 @@ func TestLaneColumnExistsOnlyWithTheFlagOn(t *testing.T) {
 }
 
 // rows, the step this build refuses, must not add the column, even for a tool that opens the store
-// without the daemon. lanes opens and adds it, as shadow does.
+// without the daemon. lanes refuses a database without the lane schema, whose strict lane input would
+// refuse every spend, and opens once prepare-lane-schema has installed it.
 func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -133,6 +134,13 @@ func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 	}
 
 	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	refused, err = New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "prepare-lane-schema")
+	require.Nil(t, refused)
+
+	require.NoError(t, s.PrepareLaneSchema(ctx))
 
 	opened, err := New(ctx, ulogger.TestLogger{}, &ts, u)
 	require.NoError(t, err)

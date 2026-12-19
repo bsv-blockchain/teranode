@@ -473,6 +473,15 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, errors.NewStorageError("[utxoset] lane copy columns", err)
 	}
 
+	// Lane input is strict at lanes, so a store without the copy columns would refuse every spend of a
+	// parent it did not record itself: it refuses to open instead.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && (!s.laneParentColumn || !s.laneCoinColumn) {
+		pool.Close()
+
+		return nil, errors.NewConfigurationError("[utxoset] utxostore_laneMigration=%s needs the lane schema (parent_lane_positions %t, utxo and spend_journal lane_position %t); run teranode-cli prepare-lane-schema with the node stopped",
+			tSettings.UtxoStore.LaneMigration, s.laneParentColumn, s.laneCoinColumn)
+	}
+
 	if s.laneShadow && (!s.laneParentColumn || !s.laneCoinColumn) {
 		logger.Warnf("[utxoset] lane positions are on but the lane schema is not fully installed (parent_lane_positions %t, utxo and spend_journal lane_position %t): records go without the missing copies, counted in teranode_lane_record_positions_total and teranode_lane_spend_positions_total; run teranode-cli prepare-lane-schema with the node stopped to install them",
 			s.laneParentColumn, s.laneCoinColumn)
