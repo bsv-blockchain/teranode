@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -507,6 +509,63 @@ func TestReorgDifferential_FastPathAppliesToTheForksOfALargeNetwork(t *testing.T
 			})
 		}
 	}
+}
+
+// pendingSetMinedClient reports the last winner as waiting for its setMined until the fast path has
+// read the lost block's header meta, which only its plan does, or until the deadline. On every poll
+// it checks that nothing was applied yet: the lost block's coinbase is still in the UTXO store.
+type pendingSetMinedClient struct {
+	blockchain.ClientI
+
+	sc           *reorgScenario
+	deadline     time.Time
+	planned      atomic.Bool
+	timedOut     atomic.Bool
+	appliedEarly atomic.Bool
+}
+
+func (c *pendingSetMinedClient) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if *hash == *c.sc.lost.Hash() {
+		c.planned.Store(true)
+	}
+
+	return c.ClientI.GetBlockHeader(ctx, hash)
+}
+
+func (c *pendingSetMinedClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
+	if meta, err := c.sc.utxo.Get(ctx, c.sc.lost.CoinbaseTx.TxIDChainHash()); err != nil || meta == nil {
+		c.appliedEarly.Store(true)
+	}
+
+	switch {
+	case c.planned.Load():
+		return nil, nil
+	case time.Now().After(c.deadline):
+		c.timedOut.Store(true)
+
+		return nil, nil
+	}
+
+	return []*model.Block{c.sc.forward[len(c.sc.forward)-1]}, nil
+}
+
+// The fast path plans while the winners' setMined is still running in block validation, and changes
+// nothing until it is done: on a large network the wait is minutes, and the plan no longer adds to it.
+func TestReorgDifferential_FastPathPlansWhileSetMinedIsPending(t *testing.T) {
+	t.Parallel()
+
+	var client *pendingSetMinedClient
+
+	requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
+		client = &pendingSetMinedClient{ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second)}
+		sc.stp.blockchainClient = client
+
+		return fastReorgPath(t, sc)
+	})
+
+	require.True(t, client.planned.Load(), "the fast path read the lost block's header")
+	require.False(t, client.timedOut.Load(), "the plan ran only after the wait for setMined")
+	require.False(t, client.appliedEarly.Load(), "the lost block's coinbase was removed before setMined was done")
 }
 
 // No decline reason depends on the map type, so the disk map runs only under heavy tests.

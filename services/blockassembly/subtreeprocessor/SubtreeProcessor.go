@@ -235,10 +235,14 @@ type SubtreeProcessor struct {
 	// txEra is the range of validated heights admitted to the template; nil admits all.
 	// droppedTxs holds the transactions kept out, so their descendants are kept out too.
 	// See tx_era.go.
-	txEra        atomic.Pointer[txEra]
-	droppedMu    sync.Mutex
-	droppedTxs   map[chainhash.Hash]struct{}
-	droppedCount atomic.Int64
+	txEra atomic.Pointer[txEra]
+
+	// awaitPendingBlocks ends a fork reorg's wait for pending blocks, which runs beside its reads and
+	// its plan; set for the length of a fork reorg only, and called before the reorg changes anything.
+	awaitPendingBlocks func() error
+	droppedMu          sync.Mutex
+	droppedTxs         map[chainhash.Hash]struct{}
+	droppedCount       atomic.Int64
 
 	// strandedHeld is the held-back transactions a move-back dropped because their parent was not
 	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
@@ -6448,12 +6452,22 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			stp.phases.done("disk_map_cleanup")
 		}()
 
-		// other operation, wait for all blocks to be processed first, mined_set etc.
-		if err = stp.WaitForPendingBlocks(ctx); err != nil {
-			return errors.NewProcessingError("[reorgBlocks] error waiting for blocks being mined", err)
-		}
+		// Nothing may change before every block is processed (mined_set etc.), which on a large network
+		// takes minutes of setMined in block validation. Reading and planning do not change anything, so
+		// the wait runs beside them; awaitPendingBlocks ends it before the first change.
+		join, stopWait := stp.waitForPendingBlocksBeside(ctx)
+		defer stopWait()
 
-		stp.phases.done("wait_pending_blocks")
+		stp.awaitPendingBlocks = func() error {
+			if waitErr := join(); waitErr != nil {
+				return errors.NewProcessingError("[reorgBlocks] error waiting for blocks being mined", waitErr)
+			}
+
+			stp.phases.done("wait_pending_blocks")
+
+			return nil
+		}
+		defer func() { stp.awaitPendingBlocks = nil }()
 
 		// The sizes the reorg starts from. A tx map longer than the assembly holds entries no
 		// subtree has, which an in-place reorg could not tell from real ones (issue 2269).
@@ -6578,6 +6592,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			movedBackBlockTxMap = fast.movedBack
 			fastMarkOnLongestChain = fast.markOnLongestChain
 			fastDrain = fast.drain
+		}
+	}
+
+	// the slow path changes the assembly from here on; after the fast path this returns at once
+	if stp.awaitPendingBlocks != nil {
+		if err = stp.awaitPendingBlocks(); err != nil {
+			return err
 		}
 	}
 
@@ -9448,6 +9469,30 @@ func (stp *SubtreeProcessor) waitForBlockBeingMined(ctx context.Context, blockHa
 // Returns:
 //   - error: Any error encountered during the waiting process or blockchain client calls
 func (stp *SubtreeProcessor) WaitForPendingBlocks(ctx context.Context) error {
+	return stp.waitForPendingBlocks(ctx, 30*time.Second)
+}
+
+// reorgPendingBlocksPoll is how often a fork reorg asks whether the blocks it waits for are processed.
+// The query is cheap, and every second the poll lags the last setMined is a second of the reorg.
+const reorgPendingBlocksPoll = time.Second
+
+// waitForPendingBlocksBeside starts the wait for pending blocks of a fork reorg in a goroutine. join
+// returns its result, waiting for it the first time; stop cancels the wait and returns once it ended.
+func (stp *SubtreeProcessor) waitForPendingBlocksBeside(ctx context.Context) (join func() error, stop func()) {
+	waitCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+
+	go func() { done <- stp.waitForPendingBlocks(waitCtx, reorgPendingBlocksPoll) }()
+
+	join = sync.OnceValue(func() error { return <-done })
+
+	return join, func() {
+		cancel()
+		_ = join()
+	}
+}
+
+func (stp *SubtreeProcessor) waitForPendingBlocks(ctx context.Context, maxBackoff time.Duration) error {
 	_, _, deferFn := tracing.Tracer("SubtreeProcessor").Start(ctx, "WaitForPendingBlocks",
 		tracing.WithParentStat(stp.stats),
 		tracing.WithLogMessage(stp.logger, "[WaitForPendingBlocks] checking for pending blocks"),
@@ -9482,7 +9527,7 @@ func (stp *SubtreeProcessor) WaitForPendingBlocks(ctx context.Context) error {
 		retry.WithExponentialBackoff(),
 		retry.WithBackoffDurationType(1*time.Second),
 		retry.WithBackoffFactor(2.0),
-		retry.WithMaxBackoff(30*time.Second),
+		retry.WithMaxBackoff(maxBackoff),
 	)
 
 	return err

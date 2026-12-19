@@ -112,6 +112,13 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 		return nil, nil
 	}
 
+	// the plan only read; the apply waits for the blocks being processed (setMined) like the slow path
+	if stp.awaitPendingBlocks != nil {
+		if err := stp.awaitPendingBlocks(); err != nil {
+			return nil, err
+		}
+	}
+
 	return stp.applyFastReorg(ctx, plan, moveBackBlocks, moveForwardBlocks)
 }
 
