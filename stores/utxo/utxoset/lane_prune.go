@@ -718,7 +718,8 @@ type laneIdentRow struct {
 // laneRetirement is what one carry's retirement did, for the log.
 type laneRetirement struct {
 	read, retired, carried int64
-	// young is how many settled rows stayed because a spend of theirs is not yet a full retention old.
+	// young is how many settled rows stayed because they, or a spend they made, are not yet a full
+	// retention old, or because the read of their spends failed.
 	young int64
 }
 
@@ -777,7 +778,7 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	}
 
 	if r.read > 0 {
-		s.logger.Infof("[utxoset] lane rule: read %d waiting identity rows created below height %d, retired %d settled at or below height %d, kept %d settled whose spends are younger than the retention, carried the bodies of %d",
+		s.logger.Infof("[utxoset] lane rule: read %d waiting identity rows created below height %d, retired %d settled at or below height %d, kept %d settled that are younger than the retention, made a spend that is, or whose spends could not be read, carried the bodies of %d",
 			r.read, bound, r.retired, height, r.young, r.carried)
 	}
 
@@ -866,8 +867,8 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // and its rows are carried as survivors; only a failed carry fails the batch, as a failed carry fails
 // the pass today.
 //
-// A settled row is retired only once every spend of it is a full retention below height
-// (youngSpenders), the journal's recorded height being the clock. Aerospike and Sql count from the
+// A settled row is retired only once it was created, and every spend of it is, a full retention below
+// height (youngSpenders reads the spends), the journal's recorded height being the clock. Aerospike and Sql count from the
 // spender's block instead: they delete it no sooner than the retention plus
 // utxostore_unminedTxRetention (432 at the defaults) after that block. The replay refusal reads the
 // newest height the journal recorded a spend at, and the copy-forward restamps a spend each time it
@@ -880,7 +881,7 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // creates before any spend is read (netBelowChunk), and a create-only conflicting write after
 // ErrSpent, when its parent keeps live outputs. A coinbase has no spends to replay, so any create
 // writes a retired coinbase again once its outputs are all spent, its outputs unspent. young counts
-// the settled rows kept so.
+// the settled rows kept so, and those kept because the read of their spends failed.
 func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
 	start := time.Now()
 
