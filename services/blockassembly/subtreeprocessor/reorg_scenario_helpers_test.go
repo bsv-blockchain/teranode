@@ -141,6 +141,10 @@ type reorgScenarioConfig struct {
 	emptyForwardFirst bool
 	emptyForwardLast  bool
 
+	// lostBlocks splits B's transactions, in order, over this many chained lost blocks (0 means one),
+	// all moved back by the reorg. lost is the last of them, the tip block assembly is on.
+	lostBlocks int
+
 	// noWinnerBlocks leaves out the forwardBlocks blocks that hold the winners; with both empty
 	// flags set, every forward block is empty. The winners are then mined by no block, so the
 	// expectations built from them do not hold.
@@ -198,6 +202,9 @@ type reorgScenario struct {
 	genesis   *model.BlockHeader
 	lost      *model.Block
 	forward   []*model.Block
+
+	// lostChain is the lost blocks, oldest first; lost is its last.
+	lostChain []*model.Block
 
 	// release stops the processor; it runs once, at the latest at the end of the test.
 	release func()
@@ -866,9 +873,26 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 	sc.blobStore = blob_memory.New()
 
 	nonce := uint32(sc.cfg.seed%1000)*100 + 1
-	sc.lost = sc.storeBlock(t, 1, childHeader(sc.genesis, nonce), sc.lostIDs, true)
+
+	lostBlocks := max(sc.cfg.lostBlocks, 1)
+	lostParent := sc.genesis
+
+	for b := range lostBlocks {
+		lo, hi := b*len(sc.lostIDs)/lostBlocks, (b+1)*len(sc.lostIDs)/lostBlocks
+		blockNonce := nonce
+		if b > 0 {
+			blockNonce = nonce + 90 + uint32(b) //nolint:gosec // small index
+		}
+
+		block := sc.storeBlock(t, uint32(b+1), childHeader(lostParent, blockNonce), sc.lostIDs[lo:hi], true) //nolint:gosec // small index
+		require.NoError(t, sc.client.AddBlock(ctx, block, "", blockchainoptions.WithMinedSet(true)))
+
+		sc.lostChain = append(sc.lostChain, block)
+		lostParent = block.Header
+	}
+
+	sc.lost = sc.lostChain[len(sc.lostChain)-1]
 	sc.lostCoinbase = sc.lost.CoinbaseTx
-	require.NoError(t, sc.client.AddBlock(ctx, sc.lost, "", blockchainoptions.WithMinedSet(true)))
 
 	parent := sc.genesis
 	total := sc.cfg.forwardBlocks
@@ -970,8 +994,10 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 		require.NoError(t, err)
 	}
 
-	_, _, err = sqlStore.SpendAndCreate(ctx, sc.lost.CoinbaseTx, sc.lost.Height, utxo.WithCreateOnly())
-	require.NoError(t, err)
+	for _, block := range sc.lostChain {
+		_, _, err = sqlStore.SpendAndCreate(ctx, block.CoinbaseTx, block.Height, utxo.WithCreateOnly())
+		require.NoError(t, err)
+	}
 
 	// The coinbase children spend one coinbase output each, at the height the output matures.
 	spendHeight := sc.lost.Height + uint32(tSettings.ChainCfgParams.CoinbaseMaturity) //nolint:gosec // small chain constant
@@ -1306,7 +1332,15 @@ func (sc *reorgScenario) run(t testing.TB) error {
 func (sc *reorgScenario) runWithoutDrain(t testing.TB) error {
 	t.Helper()
 
-	return sc.stp.reorgBlocks(context.Background(), []*model.Block{sc.lost}, sc.forward)
+	return sc.stp.reorgBlocks(context.Background(), sc.moveBackBlocks(), sc.forward)
+}
+
+// moveBackBlocks is the lost chain as block assembly moves it back: tip first.
+func (sc *reorgScenario) moveBackBlocks() []*model.Block {
+	back := slices.Clone(sc.lostChain)
+	slices.Reverse(back)
+
+	return back
 }
 
 func (sc *reorgScenario) hashes(ids []scenarioID) []chainhash.Hash {

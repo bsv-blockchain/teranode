@@ -483,6 +483,17 @@ func TestReorgDifferential_FastPathAppliesToTheForksOfALargeNetwork(t *testing.T
 		"empty forward block and most pending mined": func(cfg *reorgScenarioConfig) {
 			cfg.emptyForwardLast, cfg.pendingInWinners = true, 0.9
 		},
+		"two lost blocks":   func(cfg *reorgScenarioConfig) { cfg.lostBlocks = 2 },
+		"three lost blocks": func(cfg *reorgScenarioConfig) { cfg.lostBlocks = 3 },
+		"three lost blocks, most pending mined": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.pendingInWinners = 3, 0.9
+		},
+		"two lost blocks, lost children of lost parents": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.pendingSpendsLost, cfg.lostAlsoPending = 2, 12, 6
+		},
+		"two lost blocks with lane positions": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.lanePositions = 2, true
+		},
 	} {
 		for _, disk := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
@@ -692,16 +703,16 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 	})
 }
 
-// A fast path declines a reorg of more than one lost block: the coinbase interplay of several is not
-// covered. It leaves everything as it found it. Serial: it reads the package-level decline counter,
-// and pins that the counter and the fastPathOutcome hook report the same decline.
-func TestReorgScenario_FastPathDeclinesMoreThanOneBackBlock(t *testing.T) {
+// A fast path declines a reorg with no lost block, a catch-up. It leaves everything as it found it.
+// Serial: it reads the package-level decline counter, and pins that the counter and the
+// fastPathOutcome hook report the same decline.
+func TestReorgScenario_FastPathDeclinesNoBackBlock(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.settings.BlockAssembly.ReorgFastPath = true
 
 	watch := watchFastPath(sc.stp)
 	before := readFastPathCounts()
-	res, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost, sc.lost}, sc.forward, [][]chainhash.Hash{nil, nil})
+	res, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{}, sc.forward, nil)
 
 	require.NoError(t, err)
 	require.Nil(t, res)
@@ -1630,7 +1641,7 @@ func TestReorgScenario_FastPathDeclinesWhenALostSubtreeChangedBetweenTheTwoReads
 	read := func(effective []reorgDeltaNode) (*fastReorgPlan, string) {
 		plan := &fastReorgPlan{}
 
-		return plan, sc.stp.readEffectiveD1(t.Context(), plan, sc.lost, effective)
+		return plan, sc.stp.readEffectiveD1(t.Context(), plan, []*model.Block{sc.lost}, effective)
 	}
 
 	plan, reason := read(slices.Clone(delta.D1))

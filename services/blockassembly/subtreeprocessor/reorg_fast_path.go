@@ -112,7 +112,7 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 		return nil, nil
 	}
 
-	return stp.applyFastReorg(ctx, plan, moveBackBlocks[0], moveForwardBlocks)
+	return stp.applyFastReorg(ctx, plan, moveBackBlocks, moveForwardBlocks)
 }
 
 func (stp *SubtreeProcessor) declineFastPath(reason string) {
@@ -150,11 +150,15 @@ func installedNodeCount(subtrees []*subtreepkg.Subtree) int {
 // planFastReorg runs list A: every check, cheapest first, with the frozen set and the reads last. It
 // changes nothing. It returns the reason for declining when a check fails.
 func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, moveForwardBlocks []*model.Block, moveBackConflicting [][]chainhash.Hash) (*fastReorgPlan, string) {
-	if len(moveBackBlocks) != 1 || len(moveForwardBlocks) == 0 {
+	if len(moveBackBlocks) == 0 || len(moveForwardBlocks) == 0 {
 		return nil, "back_blocks"
 	}
 
+	// moveBackBlocks is tip first. The move-back leaves the oldest lost block's transactions first, so
+	// D1 is read in lostChain's order: parents before children across the lost blocks too.
 	lost := moveBackBlocks[0]
+	lostChain := slices.Clone(moveBackBlocks)
+	slices.Reverse(lostChain)
 
 	// A forward block with no subtrees (coinbase only, as a busy node mines) adds no transaction to the
 	// winners; its coinbase is applied with the others (applyFastReorg). At least one block must have
@@ -165,24 +169,30 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// Admission of a moved-back transaction (the tx era, the dropped set) and the drop of its pending
 	// descendants live in the slow path; the fast path declines rather than duplicate them.
-	if era := stp.txEra.Load(); era != nil && lost.Height != 0 && (lost.Height < era.lo || lost.Height > era.hi) {
-		return nil, "tx_era"
+	if era := stp.txEra.Load(); era != nil {
+		for _, block := range lostChain {
+			if block.Height != 0 && (block.Height < era.lo || block.Height > era.hi) {
+				return nil, "tx_era"
+			}
+		}
 	}
 
 	if stp.droppedCount.Load() > 0 {
 		return nil, "dropped_txs"
 	}
 
-	if lost.CoinbaseTx == nil {
-		return nil, "read_failed"
-	}
+	for _, block := range lostChain {
+		if block.CoinbaseTx == nil {
+			return nil, "read_failed"
+		}
 
-	if _, meta, err := stp.blockchainClient.GetBlockHeader(ctx, lost.Header.Hash()); err != nil || meta == nil {
-		stp.logger.Warnf("[reorgInPlace] cannot read the lost block's header meta, declining: %v", err)
+		if _, meta, err := stp.blockchainClient.GetBlockHeader(ctx, block.Header.Hash()); err != nil || meta == nil {
+			stp.logger.Warnf("[reorgInPlace] cannot read the header meta of lost block %s, declining: %v", block.String(), err)
 
-		return nil, "read_failed"
-	} else if meta.Invalid {
-		return nil, "invalid_block"
+			return nil, "read_failed"
+		} else if meta.Invalid {
+			return nil, "invalid_block"
+		}
 	}
 
 	for _, conflicting := range moveBackConflicting {
@@ -209,10 +219,10 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 		return nil, "retired_build_running"
 	}
 
-	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
-	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
+	// The lost blocks are charged like winners: D1 and their subtrees' nodes and inpoints grow with them.
+	var setBytes uint64
 
-	for _, block := range moveForwardBlocks {
+	for _, block := range slices.Concat(lostChain, moveForwardBlocks) {
 		setBytes += block.TransactionCount * fastPathSetBytesPerHash
 	}
 	// A canceled prepare can remain allocated until GC, even after its builder has ended.
@@ -235,13 +245,15 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 		}
 	}
 
-	switch hasChildren, err := stp.coinbaseHasChildren(ctx, lost); {
-	case err != nil:
-		stp.logger.Warnf("[reorgInPlace] cannot read the lost block's coinbase, declining: %v", err)
+	for _, block := range lostChain {
+		switch hasChildren, err := stp.coinbaseHasChildren(ctx, block); {
+		case err != nil:
+			stp.logger.Warnf("[reorgInPlace] cannot read the coinbase of lost block %s, declining: %v", block.String(), err)
 
-		return nil, "read_failed"
-	case hasChildren:
-		return nil, "coinbase_children"
+			return nil, "read_failed"
+		case hasChildren:
+			return nil, "coinbase_children"
+		}
 	}
 
 	plan := &fastReorgPlan{subtrees: subtrees}
@@ -262,9 +274,14 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
 
-	// the lost block was probed against the first winner's set while it was the tip, if it still is
-	if plan.delta = prepared.lostDelta(lost, plan.winners, workers); plan.delta == nil {
-		if plan.delta, err = stp.computeReorgDelta(ctx, moveBackBlocks, plan.winners, workers); err != nil {
+	// the lost block was probed against the first winner's set while it was the tip, if it still is and
+	// it is the only lost block
+	if len(lostChain) == 1 {
+		plan.delta = prepared.lostDelta(lost, plan.winners, workers)
+	}
+
+	if plan.delta == nil {
+		if plan.delta, err = stp.computeReorgDelta(ctx, lostChain, plan.winners, workers); err != nil {
 			stp.logger.Warnf("[reorgInPlace] cannot read the lost block, declining: %v", err)
 
 			return nil, "read_failed"
@@ -321,7 +338,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	plan.survivors = survivors
 
-	if reason := stp.readEffectiveD1(ctx, plan, lost, effective); reason != "" {
+	if reason := stp.readEffectiveD1(ctx, plan, lostChain, effective); reason != "" {
 		return nil, reason
 	}
 
@@ -431,70 +448,87 @@ func (stp *SubtreeProcessor) flagPending(plan *fastReorgPlan, suppressed map[cha
 	return found, survivors, deletes
 }
 
-// readEffectiveD1 reads the nodes and the inpoints of effective D1 from the lost block's subtrees that
+// readEffectiveD1 reads the nodes and the inpoints of effective D1 from the lost blocks' subtrees that
 // hold any, and refuses a lost transaction that spends a pending one: the move-back holds such a
-// child behind its pending parent, which this path does not reproduce. It returns the reason to decline.
-func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReorgPlan, lost *model.Block, effective []reorgDeltaNode) string {
+// transaction back behind its parent, which the in-place reorg cannot do.
+func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReorgPlan, lostChain []*model.Block, effective []reorgDeltaNode) string {
 	if len(effective) == 0 {
 		return ""
 	}
 
-	needed := make(map[int]int)
+	type subtreeKey struct{ block, subtree int }
 
-	var order []int
+	// one read per lost block that holds effective D1, of only the subtrees that hold some
+	needed := make(map[subtreeKey]int)
+	order := make([][]int, len(lostChain))
 
 	for _, node := range effective {
-		if _, ok := needed[node.Subtree]; !ok {
-			needed[node.Subtree] = -1
+		key := subtreeKey{node.Block, node.Subtree}
+		if _, ok := needed[key]; !ok {
+			needed[key] = -1
 
-			order = append(order, node.Subtree)
+			order[node.Block] = append(order[node.Block], node.Subtree)
 		}
 	}
 
-	slices.Sort(order)
+	nodes := make([][][]subtreepkg.Node, len(lostChain))
+	inpoints := make([][][]subtreepkg.TxInpoints, len(lostChain))
 
-	part := &model.Block{Header: lost.Header, Height: lost.Height, ID: lost.ID, TransactionCount: lost.TransactionCount}
+	for b, subtrees := range order {
+		if len(subtrees) == 0 {
+			continue
+		}
 
-	for i, subtree := range order {
-		needed[subtree] = i
+		slices.Sort(subtrees)
 
-		part.Subtrees = append(part.Subtrees, lost.Subtrees[subtree])
-	}
+		lost := lostChain[b]
+		part := &model.Block{Header: lost.Header, Height: lost.Height, ID: lost.ID, TransactionCount: lost.TransactionCount}
 
-	nodes, inpoints, _, err := stp.moveBackBlockGetSubtrees(ctx, part)
-	if err != nil {
-		stp.logger.Warnf("[reorgInPlace] cannot read the lost block's transactions, declining: %v", err)
+		for i, subtree := range subtrees {
+			needed[subtreeKey{b, subtree}] = i
 
-		return "read_failed"
+			part.Subtrees = append(part.Subtrees, lost.Subtrees[subtree])
+		}
+
+		var err error
+
+		if nodes[b], inpoints[b], _, err = stp.moveBackBlockGetSubtrees(ctx, part); err != nil {
+			stp.logger.Warnf("[reorgInPlace] cannot read the transactions of lost block %s, declining: %v", lost.String(), err)
+
+			return "read_failed"
+		}
 	}
 
 	plan.d1Nodes = make([]subtreepkg.Node, 0, len(effective))
 	plan.d1Inpoints = make([]subtreepkg.TxInpoints, 0, len(effective))
 
 	for _, d := range effective {
-		i := needed[d.Subtree]
+		i := needed[subtreeKey{d.Block, d.Subtree}]
+		blockNodes := nodes[d.Block]
 
-		if d.Node >= len(nodes[i]) || !nodes[i][d.Node].Hash.Equal(d.Hash) {
-			stp.logger.Warnf("[reorgInPlace] the lost block's subtree %d changed between two reads, declining", d.Subtree)
+		if d.Node >= len(blockNodes[i]) || !blockNodes[i][d.Node].Hash.Equal(d.Hash) {
+			stp.logger.Warnf("[reorgInPlace] subtree %d of lost block %s changed between two reads, declining", d.Subtree, lostChain[d.Block].String())
 
 			return "read_failed"
 		}
 
-		for _, parent := range inpoints[i][d.Node].ParentTxHashes {
+		for _, parent := range inpoints[d.Block][i][d.Node].ParentTxHashes {
 			if stp.currentTxMap.Exists(parent) {
 				return "d1_spends_pending"
 			}
 		}
 
-		plan.d1Nodes = append(plan.d1Nodes, nodes[i][d.Node])
-		plan.d1Inpoints = append(plan.d1Inpoints, inpoints[i][d.Node])
+		plan.d1Nodes = append(plan.d1Nodes, blockNodes[i][d.Node])
+		plan.d1Inpoints = append(plan.d1Inpoints, inpoints[d.Block][i][d.Node])
 	}
 
 	return ""
 }
 
 // applyFastReorg changes the pending set in place. From the coinbase removal on, a failure ends in a reset.
-func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorgPlan, lost *model.Block, moveForwardBlocks []*model.Block) (result *reorgFastResult, err error) {
+func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorgPlan, moveBackBlocks, moveForwardBlocks []*model.Block) (result *reorgFastResult, err error) {
+	lost := moveBackBlocks[0]
+
 	// Effective D1 is flagged mined in the store from the coinbase removal until it is in the installed
 	// subtrees, which is all a reset sweeps: record it first. It is cleared once installed, never in a
 	// failure path, and by the reset that read it.
@@ -507,8 +541,11 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 
 	txMapLength := stp.currentTxMap.Length()
 
-	if err = stp.removeCoinbaseUtxos(ctx, lost); err != nil && !errors.Is(err, errors.ErrTxNotFound) {
-		return nil, errors.NewProcessingError("[reorgInPlace][%s] error removing coinbase utxo", lost.String(), err)
+	// tip first, as the move-back removes them
+	for _, block := range moveBackBlocks {
+		if err = stp.removeCoinbaseUtxos(ctx, block); err != nil && !errors.Is(err, errors.ErrTxNotFound) {
+			return nil, errors.NewProcessingError("[reorgInPlace][%s] error removing coinbase utxo", block.String(), err)
+		}
 	}
 
 	// No children, so nothing should have left the assembly; if something did, the flags are stale. The
@@ -518,9 +555,11 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		return nil, errors.NewProcessingError("[reorgInPlace][%s] removing the coinbase changed the assembly, the flags are stale", lost.String())
 	}
 
-	if err = stp.blockchainClient.SetBlockProcessedAt(ctx, lost.Header.Hash(), true); err != nil {
-		// not critical, as in the move-back
-		stp.logger.Errorf("[reorgInPlace][%s] error clearing block processed_at timestamp: %v", lost.String(), err)
+	for _, block := range moveBackBlocks {
+		if err = stp.blockchainClient.SetBlockProcessedAt(ctx, block.Header.Hash(), true); err != nil {
+			// not critical, as in the move-back
+			stp.logger.Errorf("[reorgInPlace][%s] error clearing block processed_at timestamp: %v", block.String(), err)
+		}
 	}
 
 	stp.phases.done("fast_remove_coinbase")
