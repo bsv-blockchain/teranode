@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/txparse"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
@@ -843,7 +844,12 @@ func (s *Store) setObjectsPastHealth(ctx context.Context) (objects, allowed, cop
 
 		policy := aerospike.NewInfoPolicy()
 		if deadline, ok := ctx.Deadline(); ok {
-			policy.Timeout = time.Until(deadline)
+			remaining := time.Until(deadline)
+			if remaining < time.Millisecond {
+				return 0, 0, 0, context.DeadlineExceeded
+			}
+
+			policy.Timeout = remaining
 		}
 
 		info, infoErr := node.RequestInfo(policy, setCommand, nsCommand)
@@ -890,9 +896,9 @@ func (s *Store) healthRecordExists(ctx context.Context) (bool, error) {
 		return false, errors.NewProcessingError("could not build the health check's key", err)
 	}
 
-	policy := aerospike.NewPolicy()
-	if deadline, ok := ctx.Deadline(); ok {
-		policy.TotalTimeout = time.Until(deadline)
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	if boundErr := boundPolicyByContext(ctx, policy); boundErr != nil {
+		return false, boundErr
 	}
 
 	exists, err := s.client.Exists(policy, key)

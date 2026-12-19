@@ -1098,7 +1098,9 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 		probeErr   bool // the UTXO store cannot answer whether it holds a record
 		// recordedByAnother: another process records the start from nothing after this one's first read.
 		recordedByAnother bool
-		viaGetUtxoStore   bool // the process opens its store through GetUtxoStore
+		viaGetUtxoStore   bool  // the process opens its store through GetUtxoStore
+		recordErr         error // the blockchain service's answer to the record call
+		rereadErr         error // the answer to the second read of the conversion record
 		wantStarts        bool
 		wantRecorded      bool
 		wantUnavailable   bool // the start fails as a store that could not answer, not a refusal
@@ -1114,6 +1116,11 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 		{name: "lanes, a block above genesis, over gRPC", step: settings.LaneMigrationLanes, blockAbove: true, remote: true, wantReason: "above genesis"},
 		{name: "lanes, the UTXO store cannot answer", step: settings.LaneMigrationLanes, probeErr: true, wantUnavailable: true, wantReason: "could not read whether the UTXO store holds a record"},
 		{name: "lanes, another process recorded it and wrote a record", step: settings.LaneMigrationLanes, utxoRecord: true, recordedByAnother: true, wantStarts: true, wantRecorded: true},
+		{name: "lanes, a blockchain service too old to record", step: settings.LaneMigrationLanes, recordErr: &blockchain.LaneConversionUnsupportedError{}, wantReason: "refused to record"},
+		{name: "lanes, the blockchain store cannot record", step: settings.LaneMigrationLanes, recordErr: errors.NewStorageError("store down"), wantUnavailable: true, wantReason: "store down"},
+		{name: "lanes, a UTXO record, the second read fails", step: settings.LaneMigrationLanes, utxoRecord: true, rereadErr: errors.NewServiceError("no blockchain"), wantUnavailable: true, wantReason: "historical lane conversion has finished"},
+		{name: "lanes, the UTXO store cannot answer, the start cancelled before the second read", step: settings.LaneMigrationLanes, probeErr: true, rereadErr: context.Canceled, wantUnavailable: true, wantReason: "context canceled"},
+		{name: "lanes, a UTXO record, the start cancelled before the second read", step: settings.LaneMigrationLanes, utxoRecord: true, rereadErr: context.Canceled, wantUnavailable: true, wantReason: "context canceled"},
 		{name: "lanes, a UTXO record and a block above genesis", step: settings.LaneMigrationLanes, utxoRecord: true, blockAbove: true, wantReason: "the UTXO store holds records"},
 		{name: "lanes, a UTXO store that cannot show it is empty", step: settings.LaneMigrationLanes, noProber: true, wantReason: "cannot show"},
 	}
@@ -1138,6 +1145,7 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 			var (
 				utxoStore utxostore.Store
 				sqlStore  *utxosql.Store
+				failing   *failingProber
 			)
 
 			if tt.noProber {
@@ -1162,7 +1170,8 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 				utxoStore = sqlStore
 
 				if tt.probeErr {
-					utxoStore = &failingProber{Store: sqlStore}
+					failing = &failingProber{Store: sqlStore}
+					utxoStore = failing
 				}
 			}
 
@@ -1181,6 +1190,28 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 					reads++
 					if reads == 1 {
 						return false, nil
+					}
+
+					return realLaneConversionFinished(ctx, d, logger, s)
+				}
+
+				t.Cleanup(func() { laneConversionFinished = realLaneConversionFinished })
+			}
+
+			if tt.recordErr != nil {
+				recordFreshLaneConversion = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) error {
+					return tt.recordErr
+				}
+
+				t.Cleanup(func() { recordFreshLaneConversion = realRecordFreshLaneConversion })
+			}
+
+			if tt.rereadErr != nil {
+				reads := 0
+				laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, s *settings.Settings) (bool, error) {
+					reads++
+					if reads == 2 {
+						return false, tt.rereadErr
 					}
 
 					return realLaneConversionFinished(ctx, d, logger, s)
@@ -1227,6 +1258,14 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 
 				require.ErrorIs(t, err, want)
 				require.ErrorContains(t, err, tt.wantReason)
+
+				if errors.Is(tt.rereadErr, context.Canceled) {
+					require.ErrorIs(t, err, context.Canceled, "a cancelled start stays a clean shutdown")
+				}
+
+				if failing != nil {
+					require.True(t, failing.sawDeadline, "the probe is bounded")
+				}
 				require.Empty(t, segments, "nothing is recorded")
 
 				return
@@ -1267,9 +1306,12 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 // failingProber is a UTXO store that cannot answer whether it holds a record.
 type failingProber struct {
 	*utxosql.Store
+	sawDeadline bool
 }
 
-func (*failingProber) HoldsNoRecords(context.Context) (bool, error) {
+func (f *failingProber) HoldsNoRecords(ctx context.Context) (bool, error) {
+	_, f.sawDeadline = ctx.Deadline()
+
 	return false, errors.NewStorageError("no answer")
 }
 

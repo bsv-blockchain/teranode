@@ -336,12 +336,19 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 			reason, startErr := startFromNothing(ctx, d, logger, appSettings, store)
 			if reason != "" || startErr != nil {
 				// Another process starting from nothing may have recorded it since the first read, and
-				// written records or blocks the probe then saw.
-				if again, againErr := laneConversionFinished(ctx, d, logger, appSettings); againErr != nil || !again {
-					if startErr != nil {
-						return errors.NewServiceUnavailableError("[lane] cannot read whether the node is starting from nothing", startErr)
-					}
+				// written records or blocks the probe then saw. A cancelled start does not ask again.
+				again, againErr := false, ctx.Err()
+				if againErr == nil {
+					again, againErr = laneConversionFinished(ctx, d, logger, appSettings)
+				}
 
+				switch {
+				case againErr == nil && again:
+				case startErr != nil && !errors.Is(againErr, context.Canceled):
+					return errors.NewServiceUnavailableError("[lane] cannot read whether the node is starting from nothing", startErr)
+				case againErr != nil:
+					return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", againErr)
+				default:
 					return errors.NewConfigurationError("[lane] utxostore_laneMigration=%s needs the historical lane conversion complete, and its newest segment is not, or none is recorded, and the node is not starting from nothing (%s); stop every process and run teranode-cli convert-lane-history", step, reason)
 				}
 			}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -365,6 +366,21 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	_, err := current.LaneConversionFinished(context.Background())
 	require.Error(t, err)
 	require.False(t, errors.As(err, &unsupported), "a store error is not an older service")
+
+	// Nor is it a refusal: a store that cannot read its best block is a fault.
+	faulty := &LocalClient{store: &bestBlockFaultStore{Store: tc.server.store}}
+	err = faulty.RecordFreshLaneConversion(context.Background())
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.False(t, errors.Is(err, errors.ErrProcessing), err.Error())
+}
+
+// bestBlockFaultStore cannot read its best block.
+type bestBlockFaultStore struct {
+	blockchain_store.Store
+}
+
+func (*bestBlockFaultStore) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	return nil, nil, errors.NewStorageError("disk gone")
 }
 
 // The decision read from the store's own records: false with no segment, false until the newest

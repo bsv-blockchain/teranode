@@ -868,7 +868,7 @@ func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
 
 	// With no health record, one transaction record is not allowed for it, nor for one written
 	// after the count.
-	_, bare, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	bareClient, bare, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
 
 	_, err = bare.Create(ctx, laneParent(t, 62, 1), 100)
 	require.NoError(t, err)
@@ -888,4 +888,22 @@ func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
 	empty, err = bare.HoldsNoRecords(ctx)
 	require.NoError(t, err)
 	require.False(t, empty, "the health record came after the count")
+
+	// Far more objects than probe records could explain answer on the first read.
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(string) {})
+
+	bareNamespace, bareSet := bare.NamespaceAndSet()
+	for i := range 20 {
+		key, keyErr := aerospike.NewKey(bareNamespace, bareSet, fmt.Sprintf("record-%d", i))
+		require.NoError(t, keyErr)
+		require.NoError(t, bareClient.Put(nil, key, aerospike.BinMap{"n": i}))
+	}
+
+	waits := 0
+	teranode_aerospike.BetweenHoldsNoRecordsReads(t, func() { waits++ })
+
+	empty, err = bare.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+	require.Zero(t, waits, "no second read")
 }

@@ -441,6 +441,7 @@ func TestRecordFreshLaneConversion(t *testing.T) {
 		ctx := t.Context()
 		seg := freshSegment(t, s)
 
+		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, lane.ConversionSegment{}, chainhash.Hash{1}), "ID 0 is not a segment")
 		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, testSegment(1, seg.First, seg.First, seg.First), chainhash.Hash{1}), "not empty")
 
 		otherTip := seg
