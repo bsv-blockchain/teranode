@@ -240,6 +240,10 @@ type SubtreeProcessor struct {
 	droppedTxs   map[chainhash.Hash]struct{}
 	droppedCount atomic.Int64
 
+	// awaitPendingBlocks ends a fork reorg's wait for pending blocks, which runs beside its reads and
+	// its plan; set for the length of a fork reorg only, and called before the reorg changes anything.
+	awaitPendingBlocks func() error
+
 	// strandedHeld is the held-back transactions a move-back dropped because their parent was not
 	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
 	strandedHeld []chainhash.Hash
@@ -6448,12 +6452,26 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			stp.phases.done("disk_map_cleanup")
 		}()
 
-		// other operation, wait for all blocks to be processed first, mined_set etc.
-		if err = stp.WaitForPendingBlocks(ctx); err != nil {
-			return errors.NewProcessingError("[reorgBlocks] error waiting for blocks being mined", err)
-		}
+		// Neither the store nor the chain state may change before every block is processed (mined_set
+		// etc.), which on a large network takes minutes of setMined in block validation. The reads and the
+		// plan change neither; the head drain and forgetMinedSets change only the assembly in memory, as
+		// the processor would have had the reorg come later, and read nothing setMined writes. So the
+		// wait runs beside them, and awaitPendingBlocks ends it before the first change to either.
+		join, stopWait := stp.waitForPendingBlocksBeside(ctx)
+		defer stopWait()
 
-		stp.phases.done("wait_pending_blocks")
+		// the phase is the time the reorg was blocked on the wait, recorded once: a second call returns
+		// at once, after the fast path applied
+		stp.awaitPendingBlocks = sync.OnceValue(func() error {
+			if waitErr := join(); waitErr != nil {
+				return errors.NewProcessingError("[reorgBlocks] error waiting for blocks being mined", waitErr)
+			}
+
+			stp.phases.done("wait_pending_blocks")
+
+			return nil
+		})
+		defer func() { stp.awaitPendingBlocks = nil }()
 
 		// The sizes the reorg starts from. A tx map longer than the assembly holds entries no
 		// subtree has, which an in-place reorg could not tell from real ones (issue 2269).
@@ -6578,6 +6596,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			movedBackBlockTxMap = fast.movedBack
 			fastMarkOnLongestChain = fast.markOnLongestChain
 			fastDrain = fast.drain
+		}
+	}
+
+	// the slow path changes the assembly from here on; after the fast path this returns at once
+	if stp.awaitPendingBlocks != nil {
+		if err = stp.awaitPendingBlocks(); err != nil {
+			return err
 		}
 	}
 
@@ -9487,6 +9512,107 @@ func (stp *SubtreeProcessor) WaitForPendingBlocks(ctx context.Context) error {
 
 	return err
 }
+
+// reorgPendingBlocksPoll is how often a fork reorg asks whether the blocks it waits for are processed.
+// The query is cheap, and every second the poll lags the last setMined is a second of the reorg.
+const reorgPendingBlocksPoll = time.Second
+
+// waitForPendingBlocksBeside starts the wait for pending blocks of a fork reorg in a goroutine. join
+// returns its result, waiting for it the first time; stop cancels the wait and returns once it ended.
+// The progress hook is only called from the processor's goroutine: the wait hands each answered poll
+// to join, which beats for it while the processor is blocked on the wait. Until then the reorg's
+// reads and plan beat themselves.
+func (stp *SubtreeProcessor) waitForPendingBlocksBeside(ctx context.Context) (join func() error, stop func()) {
+	waitCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	polled := make(chan struct{}, 1)
+
+	go func() {
+		// outside the reorg's own recover: a panic fails the wait, and so the reorg, not the process
+		defer func() {
+			if r := recover(); r != nil {
+				done <- errors.NewProcessingError("[reorgBlocks] panic waiting for pending blocks: %v", r)
+			}
+		}()
+
+		done <- stp.pollPendingBlocks(waitCtx, reorgPendingBlocksPoll, func() {
+			select {
+			case polled <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	join = sync.OnceValue(func() error {
+		for {
+			select {
+			case err := <-done:
+				// an answered poll still waiting is beaten for too, whichever of the two select picked, so
+				// a wait that ended before the join beats the same number of times on every run
+				select {
+				case <-polled:
+					stp.reportProgress()
+				default:
+				}
+
+				return err
+			case <-polled:
+				stp.reportProgress()
+			}
+		}
+	})
+
+	return join, func() {
+		cancel()
+		_ = join()
+	}
+}
+
+// pollPendingBlocks waits, polling every interval, until no block is waiting for its mined status, and
+// calls beat on every answered poll: a call that keeps failing is not progress. Blocks still pending
+// are the expected state of a fork reorg's wait, not a failure, so they are logged at info, and at most
+// every reorgPendingBlocksLog. It ends only when no block is pending or ctx is done.
+func (stp *SubtreeProcessor) pollPendingBlocks(ctx context.Context, interval time.Duration, beat func()) error {
+	var logged time.Time
+
+	for {
+		blocks, err := stp.blockchainClient.GetBlocksMinedNotSet(ctx)
+
+		switch {
+		case err != nil && ctx.Err() == nil:
+			if time.Since(logged) >= reorgPendingBlocksLog {
+				stp.logger.Warnf("[reorgBlocks] cannot read the blocks waiting for their mined status, trying again: %v", err)
+
+				logged = time.Now()
+			}
+		case err == nil:
+			beat()
+
+			if len(blocks) == 0 {
+				return nil
+			}
+
+			for _, block := range blocks {
+				stp.logger.Debugf("[reorgBlocks] waiting for block %s to be processed, height %d, ID %d", block.Hash(), block.Height, block.ID)
+			}
+
+			if time.Since(logged) >= reorgPendingBlocksLog {
+				stp.logger.Infof("[reorgBlocks] waiting for %d blocks to be processed before the reorg changes anything", len(blocks))
+
+				logged = time.Now()
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// reorgPendingBlocksLog is the least time between two log lines of a fork reorg's wait.
+const reorgPendingBlocksLog = 30 * time.Second
 
 // DrainQueue is the public entry point for BlockAssembler to flush in-flight
 // children of conflicting or skipped parents from the input queue before the event-loop

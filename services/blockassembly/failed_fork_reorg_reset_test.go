@@ -1,7 +1,9 @@
 package blockassembly
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -328,7 +330,12 @@ func TestFailedForkReorgAndReset_NextPassResetsAndKeepsTheMovedBackTx(t *testing
 	f := newFailedForkReorgBA(t)
 	f.failForkReorgThenItsReset(t)
 
-	err := f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+	// neither the failed reorg nor its failed reset finished, so the start stays counted
+	record, err := f.ba.blockchainClient.GetState(t.Context(), ReorgAttemptStateKey)
+	require.NoError(t, err)
+	require.Equal(t, reorgAttemptState(f.tipA.Hash(), 1), record)
+
+	err = f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
 	require.ErrorIs(t, err, errors.ErrBlockAssemblyReset, "the next pass resets instead of reorging the rolled-back state")
 
 	tip, _ := f.ba.CurrentBlock()
@@ -439,4 +446,141 @@ func unminedSinceOfTx(t *testing.T, store utxo.Store, tx *bt.Tx) uint32 {
 	require.NoError(t, err)
 
 	return data.UnminedSince
+}
+
+// A reorg away from a tip that block assembly started twice without finishing, as when each run was
+// killed for memory, is not started a third time, whatever its target: block assembly resets instead.
+// The record is the only trace a killed run leaves, so it is kept until the reorg or reset finishes.
+func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		before  func(f *failedForkReorgBA) []byte
+		reorged bool
+	}{
+		{"no record", func(*failedForkReorgBA) []byte { return nil }, true},
+		{"started once before", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.tipA.Hash(), 1) }, true},
+		{"started twice before", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.tipA.Hash(), 2) }, false},
+		{"a reorg away from another tip started twice", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.forkF.Hash(), 2) }, true},
+		{"a record of another length", func(*failedForkReorgBA) []byte { return []byte{1, 2, 3} }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFailedForkReorgBA(t)
+
+			if state := tc.before(f); state != nil {
+				require.NoError(t, f.ba.blockchainClient.SetState(t.Context(), ReorgAttemptStateKey, state))
+			}
+
+			// a validating reload retry is cleared only by a reset that validates inputs
+			f.ba.unminedReloadValidate.Store(true)
+			f.ba.unminedReloadPending.Store(true)
+
+			var during []byte
+
+			f.hook.Store(func() *func() {
+				fn := func() {
+					var err error
+					during, err = f.ba.blockchainClient.GetState(context.Background(), ReorgAttemptStateKey)
+					require.NoError(t, err)
+				}
+
+				return &fn
+			}())
+
+			err := f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+			if tc.reorged {
+				require.NoError(t, err)
+
+				want := uint32(1)
+				if prior := tc.before(f); len(prior) == chainhash.HashSize+4 && bytes.Equal(prior[:chainhash.HashSize], f.tipA.Hash()[:]) {
+					want = binary.LittleEndian.Uint32(prior[chainhash.HashSize:]) + 1
+				}
+
+				require.Equal(t, reorgAttemptState(f.tipA.Hash(), want), during, "the reorg is recorded before it changes anything")
+				require.True(t, f.assemblyHas(t, f.a1), "a1 is back in block assembly once A is off the chain")
+				require.False(t, f.assemblyHas(t, f.f1), "f1 is mined by F")
+			} else {
+				// a1 is not checked: this fixture's best chain runs through A (A3), so the reset finds a1
+				// still mined on it and rightly leaves it out
+				require.ErrorIs(t, err, errors.ErrBlockAssemblyReset)
+				require.Nil(t, during, "the reorg did not run")
+				require.False(t, f.ba.unminedReloadPending.Load(), "the reset in the reorg's place validated inputs")
+			}
+
+			tip, _ := f.ba.CurrentBlock()
+			require.Equal(t, f.forkF2.Hash(), tip.Hash())
+
+			after, err := f.ba.blockchainClient.GetState(t.Context(), ReorgAttemptStateKey)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0}, after, "a finished reorg or reset clears the record")
+		})
+	}
+}
+
+// A fork reorg whose start cannot be read or recorded does not run: a run killed after it would leave no
+// count, so the next start could be killed the same way. A record that cannot be cleared once the reorg
+// finished is only logged: failing then would leave block assembly's tip behind the processor's.
+func TestFailedForkReorgAndReset_ReorgRecordErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail    stateFailingClient
+		reorged bool
+	}{
+		"reading the record fails":  {stateFailingClient{failGet: true}, false},
+		"saving the record fails":   {stateFailingClient{failSet: true}, false},
+		"clearing the record fails": {stateFailingClient{failClear: true}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFailedForkReorgBA(t)
+
+			fail := tc.fail
+			fail.ClientI = f.ba.blockchainClient
+			f.ba.blockchainClient = &fail
+
+			var ran atomic.Bool
+
+			f.hook.Store(func() *func() {
+				fn := func() { ran.Store(true) }
+
+				return &fn
+			}())
+
+			err := f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+			tip, _ := f.ba.CurrentBlock()
+
+			if tc.reorged {
+				require.NoError(t, err)
+				require.True(t, ran.Load(), "the reorg ran")
+				require.Equal(t, f.forkF2.Hash(), tip.Hash())
+
+				return
+			}
+
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errors.ErrBlockAssemblyReset)
+			require.False(t, ran.Load(), "the reorg did not run")
+			require.Equal(t, f.tipA.Hash(), tip.Hash())
+		})
+	}
+}
+
+// stateFailingClient fails the reads, the saves or the clears of the fork reorg's record.
+type stateFailingClient struct {
+	blockchain.ClientI
+
+	failGet, failSet, failClear bool
+}
+
+func (c *stateFailingClient) GetState(ctx context.Context, key string) ([]byte, error) {
+	if c.failGet && key == ReorgAttemptStateKey {
+		return nil, errors.NewStorageError("reading state[%s] failed", key)
+	}
+
+	return c.ClientI.GetState(ctx, key)
+}
+
+func (c *stateFailingClient) SetState(ctx context.Context, key string, data []byte) error {
+	if key == ReorgAttemptStateKey && (c.failSet && !bytes.Equal(data, []byte{0}) || c.failClear && bytes.Equal(data, []byte{0})) {
+		return errors.NewStorageError("writing state[%s] failed", key)
+	}
+
+	return c.ClientI.SetState(ctx, key, data)
 }

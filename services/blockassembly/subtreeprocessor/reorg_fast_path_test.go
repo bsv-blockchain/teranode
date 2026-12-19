@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,10 +19,12 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -456,15 +459,179 @@ func fastPathDeclineCases() map[string]struct {
 		"removeMap holds a lost transaction also pending": {"remove_map_overlap", func(cfg *reorgScenarioConfig) { cfg.removeMapLost = 3 }},
 		"removeMap holds raw D1":                          {"remove_map_overlap", func(cfg *reorgScenarioConfig) { cfg.removeMapD1 = 5 }},
 		"pending children of the coinbase":                {"coinbase_children", func(cfg *reorgScenarioConfig) { cfg.coinbaseChildren = 3 }},
-		"a duplicate pending hash":                        {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
-		"empty first forward block":                       {"empty_forward_block", func(cfg *reorgScenarioConfig) { cfg.emptyForwardFirst = true }},
-		"empty last forward block":                        {"empty_forward_block", func(cfg *reorgScenarioConfig) { cfg.emptyForwardLast = true }},
-		"conflict in the lost block":                      {"conflicting_back", func(cfg *reorgScenarioConfig) { cfg.conflictsInLost = 2 }},
-		"conflict in a winning block":                     {"conflicting_forward", func(cfg *reorgScenarioConfig) { cfg.conflictsInWinner = 2 }},
-		"lost child of a pending parent":                  {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending = 3 }},
-		"chain of lost children of a pending parent":      {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending, cfg.lostChildChain = 3, true }},
-		"the winners mine most of the pending set":        {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 }},
-		"the winners mine half the pending set":           {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.55 }},
+		"pending children of an older lost block's coinbase": {"coinbase_children", func(cfg *reorgScenarioConfig) {
+			cfg.coinbaseChildren, cfg.lostBlocks = 3, 2
+		}},
+		"a duplicate pending hash":    {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
+		"conflict in the lost block":  {"conflicting_back", func(cfg *reorgScenarioConfig) { cfg.conflictsInLost = 2 }},
+		"conflict in a winning block": {"conflicting_forward", func(cfg *reorgScenarioConfig) { cfg.conflictsInWinner = 2 }},
+		"every forward block empty": {"empty_forward_block", func(cfg *reorgScenarioConfig) {
+			cfg.noWinnerBlocks, cfg.emptyForwardFirst, cfg.emptyForwardLast = true, true, true
+			cfg.lostInWinners, cfg.pendingInWinners, cfg.winnerOnly = 0, 0, 0 // nothing is mined forward
+		}},
+		"lost child of a pending parent":             {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending = 3 }},
+		"chain of lost children of a pending parent": {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending, cfg.lostChildChain = 3, true }},
+	}
+}
+
+// The shapes of a large network's forks: winners that mined most or all of the pending set, and a
+// coinbase-only winner a node mined while it was busy. The fast path applies and ends where the slow
+// path does.
+func TestReorgDifferential_FastPathAppliesToTheForksOfALargeNetwork(t *testing.T) {
+	t.Parallel()
+
+	for name, tweak := range map[string]func(cfg *reorgScenarioConfig){
+		"the winners mine half the pending set":          func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.55 },
+		"the winners mine most of the pending set":       func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 },
+		"the winners mine nearly all of the pending set": func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.95 },
+		"empty first forward block":                      func(cfg *reorgScenarioConfig) { cfg.emptyForwardFirst = true },
+		"empty last forward block":                       func(cfg *reorgScenarioConfig) { cfg.emptyForwardLast = true },
+		"empty forward block and most pending mined": func(cfg *reorgScenarioConfig) {
+			cfg.emptyForwardLast, cfg.pendingInWinners = true, 0.9
+		},
+		"two lost blocks":   func(cfg *reorgScenarioConfig) { cfg.lostBlocks = 2 },
+		"three lost blocks": func(cfg *reorgScenarioConfig) { cfg.lostBlocks = 3 },
+		"three lost blocks, most pending mined": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.pendingInWinners = 3, 0.9
+		},
+		"two lost blocks, lost children of lost parents": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.pendingSpendsLost, cfg.lostAlsoPending = 2, 12, 6
+		},
+		"two lost blocks with lane positions": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.lanePositions = 2, true
+		},
+		"the winners mine all of the pending set and all of the lost block": func(cfg *reorgScenarioConfig) {
+			cfg.pendingInWinners, cfg.lostInWinners, cfg.lostAlsoPending, cfg.pendingSpendsLost, cfg.hitsAtFront = 1, 1, 0, 0, true
+		},
+		"the winners mine all of the pending set, two lost blocks": func(cfg *reorgScenarioConfig) {
+			cfg.pendingInWinners, cfg.lostBlocks, cfg.lostAlsoPending, cfg.pendingSpendsLost, cfg.hitsAtFront = 1, 2, 0, 0, true
+		},
+		"a coinbase-only lost block among three": func(cfg *reorgScenarioConfig) {
+			cfg.lost, cfg.lostBlocks, cfg.lostInWinners, cfg.lostAlsoPending, cfg.pendingSpendsLost = 2, 3, 0, 0, 1
+		},
+		"four lost blocks": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.hitsAtFront, cfg.pendingInWinners = 4, true, 0.7
+		},
+	} {
+		for _, disk := range differentialTxMaps() {
+			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
+				t.Parallel()
+
+				cfg := smallScenarioConfig()
+				cfg.diskTxMap = disk
+				tweak(&cfg)
+
+				requireFastPathMatchesSlow(t, cfg)
+			})
+		}
+	}
+}
+
+// pendingSetMinedClient reports the last winner as waiting for its setMined until the fast path has
+// read the lost block's header meta, which only its plan does, or until the deadline. On every poll
+// it checks that nothing was applied yet: the lost block's coinbase is still in the UTXO store.
+type pendingSetMinedClient struct {
+	blockchain.ClientI
+
+	sc           *reorgScenario
+	deadline     time.Time
+	onRelease    func() // called on the poll that ends the wait after the plan, when set
+	failAfter    bool   // the poll after the plan panics, which fails the wait
+	planned      atomic.Bool
+	timedOut     atomic.Bool
+	appliedEarly atomic.Bool
+}
+
+func (c *pendingSetMinedClient) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if *hash == *c.sc.lost.Hash() {
+		c.planned.Store(true)
+	}
+
+	return c.ClientI.GetBlockHeader(ctx, hash)
+}
+
+func (c *pendingSetMinedClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
+	if meta, err := c.sc.utxo.Get(ctx, c.sc.lost.CoinbaseTx.TxIDChainHash()); err != nil || meta == nil {
+		c.appliedEarly.Store(true)
+	}
+
+	switch {
+	case c.planned.Load():
+		if c.failAfter {
+			panic("the setMined poll failed")
+		}
+
+		if c.onRelease != nil {
+			c.onRelease()
+		}
+
+		return nil, nil
+	case time.Now().After(c.deadline):
+		c.timedOut.Store(true)
+
+		return nil, nil
+	}
+
+	return []*model.Block{c.sc.forward[len(c.sc.forward)-1]}, nil
+}
+
+// The fast path plans while the winners' setMined is still running in block validation, and changes
+// nothing until it is done: on a large network the wait is minutes, and the plan no longer adds to it.
+func TestReorgDifferential_FastPathPlansWhileSetMinedIsPending(t *testing.T) {
+	t.Parallel()
+
+	var client *pendingSetMinedClient
+
+	requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
+		client = &pendingSetMinedClient{ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second)}
+		sc.stp.blockchainClient = client
+
+		return fastReorgPath(t, sc)
+	})
+
+	require.True(t, client.planned.Load(), "the fast path read the lost block's header")
+	require.False(t, client.timedOut.Load(), "the plan ran only after the wait for setMined")
+	require.False(t, client.appliedEarly.Load(), "the lost block's coinbase was removed before setMined was done")
+}
+
+// A wait for setMined that fails ends the fast path before it changes anything: the reorg fails, and the
+// lost block's coinbase is still in the UTXO store for the reset that follows.
+func TestReorgScenario_FastPathAppliesNothingWhenTheWaitFails(t *testing.T) {
+	t.Parallel()
+
+	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.stp.blockchainClient = &pendingSetMinedClient{ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second), failAfter: true}
+
+	var rec fastPathRun
+
+	require.Error(t, recordingFastPath(&rec)(t, sc))
+	require.False(t, rec.applied)
+
+	meta, err := sc.utxo.Get(t.Context(), sc.lostCoinbase.TxIDChainHash())
+	require.NoError(t, err)
+	require.NotNil(t, meta, "the lost block's coinbase is still in the UTXO store")
+}
+
+// Both paths ask for the running cap of the new tip once the reorg is done, so the next block's walk
+// and the arrivals are held to it rather than to the cap of the block moved back.
+func TestReorgScenario_BothPathsAskForTheNewTipsCap(t *testing.T) {
+	t.Parallel()
+
+	for name, path := range map[string]reorgPath{"slow": slowReference, "fast": fastReorgPath} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := smallScenarioConfig()
+			cfg.lanePositions = true
+			sc := newReorgScenario(t, cfg)
+			sc.stp.laneCapRead = func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) { return &lane.Cap{}, nil }
+
+			require.NoError(t, path(t, sc))
+
+			read := sc.stp.capNextRead.Load()
+			require.NotNil(t, read, "a cap read is asked for")
+			require.Equal(t, sc.forward[len(sc.forward)-1].Hash(), read.hash)
+		})
 	}
 }
 
@@ -493,19 +660,55 @@ func TestReorgDifferential_FastPathDeclinesWhatItCannotProve(t *testing.T) {
 }
 
 // A reorg with an invalid lost block is followed by a reset in block assembly, so the fast path
-// leaves it to the slow path.
+// leaves it to the slow path, whichever of the lost blocks is invalid.
 func TestReorgScenario_FastPathDeclinesAnInvalidLostBlock(t *testing.T) {
 	t.Parallel()
 
-	sc := newReorgScenario(t, smallScenarioConfig())
+	for name, tc := range map[string]struct {
+		lostBlocks int
+		invalidate func(t *testing.T, sc *reorgScenario)
+	}{
+		"the tip of two lost blocks": {2, func(t *testing.T, sc *reorgScenario) {
+			_, err := sc.client.InvalidateBlock(t.Context(), sc.lost.Hash())
+			require.NoError(t, err)
+		}},
+		// invalidating a block invalidates its children too, so the older block alone is marked in its meta
+		"an older lost block": {2, func(t *testing.T, sc *reorgScenario) {
+			sc.stp.blockchainClient = &invalidHeaderClient{ClientI: sc.stp.blockchainClient, invalid: *sc.lostChain[0].Hash()}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err := sc.client.InvalidateBlock(t.Context(), sc.lost.Hash())
-	require.NoError(t, err)
+			cfg := smallScenarioConfig()
+			cfg.lostBlocks = tc.lostBlocks
+			sc := newReorgScenario(t, cfg)
+			tc.invalidate(t, sc)
 
-	var rec fastPathRun
+			var rec fastPathRun
 
-	require.NoError(t, recordingFastPath(&rec)(t, sc))
-	require.Equal(t, []string{"invalid_block"}, rec.reasons)
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, []string{"invalid_block"}, rec.reasons)
+		})
+	}
+}
+
+// invalidHeaderClient reports the header meta of one block as invalid.
+type invalidHeaderClient struct {
+	blockchain.ClientI
+
+	invalid chainhash.Hash
+}
+
+func (c *invalidHeaderClient) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	header, meta, err := c.ClientI.GetBlockHeader(ctx, hash)
+	if err == nil && meta != nil && *hash == c.invalid {
+		marked := *meta
+		marked.Invalid = true
+		meta = &marked
+	}
+
+	return header, meta, err
 }
 
 // A saved list of txs deleted with the lost block or a winning block is a sign of an interrupted
@@ -513,14 +716,21 @@ func TestReorgScenario_FastPathDeclinesAnInvalidLostBlock(t *testing.T) {
 func TestReorgScenario_FastPathDeclinesASavedReorgDeletedTxsFile(t *testing.T) {
 	t.Parallel()
 
-	for name, pick := range map[string]func(sc *reorgScenario) *model.Block{
-		"lost block":    func(sc *reorgScenario) *model.Block { return sc.lost },
-		"winning block": func(sc *reorgScenario) *model.Block { return sc.forward[1] },
+	for name, tc := range map[string]struct {
+		lostBlocks int
+		pick       func(sc *reorgScenario) *model.Block
+	}{
+		"lost block":       {1, func(sc *reorgScenario) *model.Block { return sc.lost }},
+		"older lost block": {2, func(sc *reorgScenario) *model.Block { return sc.lostChain[0] }},
+		"winning block":    {1, func(sc *reorgScenario) *model.Block { return sc.forward[1] }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
+			cfg := smallScenarioConfig()
+			cfg.lostBlocks = tc.lostBlocks
+
+			requireDeclinedLikeSlow(t, cfg, func(sc *reorgScenario) {
 				saved := encodeReorgDeletedTxs([]*reorgDeletedTx{{tx: sc.rawD1Tx(t, 0), unmined: true}})
-				require.NoError(t, sc.blobStore.Set(t.Context(), pick(sc).Hash()[:], fileformat.FileTypeReorgDeletedTxs, saved))
+				require.NoError(t, sc.blobStore.Set(t.Context(), tc.pick(sc).Hash()[:], fileformat.FileTypeReorgDeletedTxs, saved))
 			}, "journal")
 		})
 	}
@@ -653,6 +863,34 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 		requireFastPathDeclines(t, cfg, "memory")
 	})
 
+	t.Run("the heap grows while setMined is pending", func(t *testing.T) {
+		// the plan fits; by the end of the wait the intake has filled the heap to within 100 kB of three
+		// quarters of the limit, short of the apply's copy and subtrees (2 x 48 B per node, 144 kB here)
+		var grown atomic.Bool
+
+		reorgMemoryStats = func() (uint64, int64) {
+			if grown.Load() {
+				return (1<<30)/4*3 - 100_000, 1 << 30
+			}
+
+			return 1 << 20, 1 << 30
+		}
+
+		var rec fastPathRun
+
+		requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
+			sc.stp.blockchainClient = &pendingSetMinedClient{
+				ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second),
+				onRelease: func() { grown.Store(true) },
+			}
+
+			return recordingFastPath(&rec)(t, sc)
+		})
+
+		require.False(t, rec.applied)
+		require.Equal(t, []string{"memory"}, rec.reasons)
+	})
+
 	t.Run("the lost block tips it over", func(t *testing.T) {
 		// The winners' set and the pending set twice fit in the headroom; the lost block's 1000 hashes x 33 B do not.
 		limit := int64(1 << 20)
@@ -660,18 +898,30 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 
 		requireFastPathDeclines(t, smallScenarioConfig(), "memory")
 	})
+
+	t.Run("the older lost block tips it over", func(t *testing.T) {
+		// as above with the lost transactions in two blocks: the tip's half alone would fit
+		cfg := smallScenarioConfig()
+		cfg.lostBlocks = 2
+		limit := int64(1 << 20)
+		reorgMemoryStats = func() (uint64, int64) { return uint64(limit*3/4) - olderLostHeadroom, limit }
+
+		requireFastPathDeclines(t, cfg, "memory")
+	})
 }
 
-// A fast path declines a reorg of more than one lost block: the coinbase interplay of several is not
-// covered. It leaves everything as it found it. Serial: it reads the package-level decline counter,
-// and pins that the counter and the fastPathOutcome hook report the same decline.
-func TestReorgScenario_FastPathDeclinesMoreThanOneBackBlock(t *testing.T) {
+const olderLostHeadroom = 260_000
+
+// A fast path declines a reorg with no lost block, a catch-up. It leaves everything as it found it.
+// Serial: it reads the package-level decline counter, and pins that the counter and the
+// fastPathOutcome hook report the same decline.
+func TestReorgScenario_FastPathDeclinesNoBackBlock(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.settings.BlockAssembly.ReorgFastPath = true
 
 	watch := watchFastPath(sc.stp)
 	before := readFastPathCounts()
-	res, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost, sc.lost}, sc.forward, [][]chainhash.Hash{nil, nil})
+	res, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{}, sc.forward, nil)
 
 	require.NoError(t, err)
 	require.Nil(t, res)
@@ -1014,7 +1264,7 @@ func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
 		tweak  func(cfg *reorgScenarioConfig)
 	}{
 		"before the set is taken": {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
-		"after the set is taken":  {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 }},
+		"after the set is taken":  {"coinbase_children", func(cfg *reorgScenarioConfig) { cfg.coinbaseChildren = 3 }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := smallScenarioConfig()
@@ -1454,6 +1704,7 @@ func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
 
 	cfg := smallScenarioConfig()
 	cfg.emptyForwardLast = true
+	cfg.coinbaseChildren = 3 // a gate that still declines
 
 	keptBlocks := func(sc *reorgScenario) []chainhash.Hash {
 		sets := sc.stp.recentMined.load()
@@ -1473,7 +1724,7 @@ func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
 
 	declined := newReorgScenario(t, cfg)
 	require.NoError(t, recordingFastPath(&rec)(t, declined))
-	require.Equal(t, []string{"empty_forward_block"}, rec.reasons)
+	require.Equal(t, []string{"coinbase_children"}, rec.reasons)
 
 	want := sortedHashes([]chainhash.Hash{*declined.forward[0].Hash(), *declined.forward[1].Hash()})
 	require.Equal(t, want, keptBlocks(declined))
@@ -1514,6 +1765,15 @@ func TestReorgDifferential_FastPathDeclinesWhenTheTxEraRefusesTheLostBlock(t *te
 
 	require.NoError(t, recordingFastPath(&rec)(t, sc))
 	require.NotContains(t, rec.reasons, "tx_era")
+
+	// with several lost blocks each is held to the era: here the tip is in it and the older block is not
+	multi := cfg
+	multi.lostBlocks = 2
+	eraFromTip := func(sc *reorgScenario) { sc.stp.txEra.Store(&txEra{lo: sc.lost.Height, hi: sc.lost.Height + 100}) }
+	rec = fastPathRun{}
+
+	requireReorgEquivalent(t, multi, withSetup(slowReference, eraFromTip), withSetup(recordingFastPath(&rec), eraFromTip))
+	require.Equal(t, []string{"tx_era"}, rec.reasons)
 }
 
 func TestReorgDifferential_FastPathDeclinesWhenADroppedTxExists(t *testing.T) {
@@ -1599,7 +1859,7 @@ func TestReorgScenario_FastPathDeclinesWhenALostSubtreeChangedBetweenTheTwoReads
 	read := func(effective []reorgDeltaNode) (*fastReorgPlan, string) {
 		plan := &fastReorgPlan{}
 
-		return plan, sc.stp.readEffectiveD1(t.Context(), plan, sc.lost, effective)
+		return plan, sc.stp.readEffectiveD1(t.Context(), plan, []*model.Block{sc.lost}, effective)
 	}
 
 	plan, reason := read(slices.Clone(delta.D1))
