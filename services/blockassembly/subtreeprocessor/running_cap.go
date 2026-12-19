@@ -1528,8 +1528,10 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 	}
 	stp.droppedMu.Unlock()
 
-	stp.heldTransferMu.Lock()
-	defer stp.heldTransferMu.Unlock()
+	// placed counts those the pool now holds; the pool's count takes them only with the dropped set's
+	// removal below, so a slow placement (a full subtree waits on its storage) holds up no reader of
+	// the held count, which sees them in the dropped set meanwhile
+	placedCount := uint64(0)
 
 	for i, hash := range order {
 		if !ok[i] || slices.ContainsFunc(drops[i].inpoints.ParentTxHashes, func(parent chainhash.Hash) bool { _, no := refused[parent]; return no }) {
@@ -1541,8 +1543,11 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 		// One placed in a subtree whose completion then failed is in the pool all the same, and one
 		// the pool already holds is not placed again; neither stays dropped.
 		placed, err := stp.placeNodeAt(drops[i].node, drops[i].inpoints, drops[i].position, false)
+		if stp.readmitPlaceHook != nil {
+			stp.readmitPlaceHook()
+		}
 		if placed {
-			stp.txCount.Add(1)
+			placedCount++
 		}
 
 		if err != nil {
@@ -1563,6 +1568,10 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 	if len(readmitted) == 0 {
 		return
 	}
+
+	stp.heldTransferMu.Lock()
+	stp.txCount.Add(placedCount)
+
 	if stp.heldTransferHook != nil {
 		stp.heldTransferHook()
 	}
@@ -1587,6 +1596,7 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 
 	prometheusRunningCapDroppedSet.Set(float64(len(stp.capDropped)))
 	stp.droppedMu.Unlock()
+	stp.heldTransferMu.Unlock()
 
 	// unlocked after they are in the pool (the deferred unlockReadmitted), so a child the unlock lets
 	// through the validator finds its parent there

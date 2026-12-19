@@ -463,6 +463,8 @@ type SubtreeProcessor struct {
 	heldTransferHook func()
 	// heldReadHook runs while heldBase holds the transfer lock in tests only.
 	heldReadHook func()
+	// readmitPlaceHook runs after re-admission places each transaction, in tests only.
+	readmitPlaceHook func()
 
 	// unminedLoading counts the loads and reloads of the unmined transactions in progress. While it
 	// is positive the held count reads at least the in-memory limit; see SetUnminedLoading.

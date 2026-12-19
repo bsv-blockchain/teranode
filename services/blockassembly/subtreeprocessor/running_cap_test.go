@@ -79,6 +79,8 @@ type capLockStore struct {
 	lockFirst int
 	// mined are mined on the longest chain, so LockUnmined skips them
 	mined map[chainhash.Hash]bool
+	// onLock runs at the start of each LockUnmined call
+	onLock func()
 	// forkMined are contained in a fork block, so LockUnmined reports them when it locks them
 	forkMined map[chainhash.Hash]bool
 	// conflicting are reported in a conflict by BatchDecorate, which reports mined ones mined and
@@ -157,6 +159,10 @@ func (s *capLockStore) failing() bool {
 }
 
 func (s *capLockStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if s.onLock != nil {
+		s.onLock()
+	}
+
 	s.mu.Lock()
 	s.calls++
 	hang := (s.hangLock.Load() && s.calls >= s.hangFrom) || s.heldFor(len(hashes))
@@ -696,6 +702,17 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 
 			overBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropOverCap))
 			descBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))
+			storeLocks := 0
+			f.store.onLock = func() {
+				storeLocks++
+				if !f.stp.heldTransferMu.TryRLock() {
+					t.Error("queue admission waited on the store's lock call")
+				} else {
+					f.stp.heldTransferMu.RUnlock()
+				}
+			}
+			defer func() { f.store.onLock = nil }()
+
 			transfers := 0
 			f.stp.heldTransferHook = func() {
 				transfers++
@@ -719,6 +736,7 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 				return
 			}
 			require.Positive(t, transfers)
+			require.Positive(t, storeLocks)
 
 			f.requireInPool(t, false, stuck, child, grandchild)
 
@@ -2002,9 +2020,21 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 		}
 	}
 
+	placements := 0
+	f.stp.readmitPlaceHook = func() {
+		placements++
+		if !f.stp.heldTransferMu.TryRLock() {
+			t.Error("queue admission waited on re-admission's placement")
+		} else {
+			f.stp.heldTransferMu.RUnlock()
+		}
+	}
+
 	f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
 	require.Positive(t, readmitTransfers)
+	require.Positive(t, placements)
 	f.stp.heldTransferHook = nil
+	f.stp.readmitPlaceHook = nil
 
 	f.store.mu.Lock()
 	require.GreaterOrEqual(t, f.store.reads, 4, "read in batches of capReadmitReadKeys")
