@@ -13,13 +13,12 @@ import (
 )
 
 const laneSchemaLongHelp = `Installs the lane columns of the configured UTXO store: nullable, empty columns for the
-lane positions that the lane migration later fills. Run it at utxostore_laneMigration=off, before
-the historical conversion, with every teranode process of the node stopped, as a database role that
-owns the tables. It opens the store at off whatever utxostore_laneMigration says, so it also installs
-the columns a utxoset store at lanes refuses to open without. It takes no arguments and is safe to run again. The lane columns it adds are empty:
-it fills no existing row. It opens the store as the node does first, and that startup can create the
-store's base schema and its metadata rows on a new database. Start the node's processes afterwards so
-each sees the same schema. The blockchain store's lane tables are not this command's: every start of
+lane positions that the lane migration later fills. Run it before the historical conversion, with
+every teranode process of the node stopped, as a database role that owns the tables. It opens the
+store at off whatever utxostore_laneMigration says, so it also installs the columns a utxoset store at
+lanes refuses to open without. On a new database, opening the store can create its base schema and its
+metadata rows. The command takes no arguments and is safe to run again. The lane columns it adds are
+empty: it fills no existing row. Start the node's processes afterwards so each sees the same schema. The blockchain store's lane tables are not this command's: every start of
 the blockchain service creates them when its database role may CREATE. A role without CREATE needs
 the database owner to create the lane tables and the lane_map_lane_last and lane_floor_anchor indexes first, then grant
 SELECT and INSERT on lane_gap and the three lane_conversion tables, SELECT, INSERT and DELETE on
@@ -30,6 +29,15 @@ lane_close, and SELECT, INSERT and DELETE on lane_handout, which lease open, ren
 stale-lease sweep write. Without DELETE on lane_handout a lease open cannot continue a lane its
 previous lease released, so each restart starts the lane above its newest grant and leaves a gap.`
 
+// laneSchemaSettings returns a copy of tSettings at lane migration step off, whatever the node's step: a
+// utxoset store refuses to open at lanes until the columns exist, and this command installs them.
+func laneSchemaSettings(tSettings *settings.Settings) *settings.Settings {
+	atOff := *tSettings
+	atOff.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+	return &atOff
+}
+
 // laneSchemaExecute opens the configured UTXO store and installs its lane columns.
 func laneSchemaExecute(logger ulogger.Logger, tSettings *settings.Settings, out io.Writer) func(args []string) error {
 	return func(args []string) error {
@@ -39,12 +47,7 @@ func laneSchemaExecute(logger ulogger.Logger, tSettings *settings.Settings, out 
 
 		ctx := context.Background()
 
-		// Open at off whatever the node's step: a utxoset store refuses to open at lanes until these
-		// columns exist, and this command is how they get there.
-		atOff := *tSettings
-		atOff.UtxoStore.LaneMigration = settings.LaneMigrationOff
-
-		store, err := utxofactory.NewStore(ctx, logger, &atOff, "prepare-lane-schema", false)
+		store, err := utxofactory.NewStore(ctx, logger, laneSchemaSettings(tSettings), "prepare-lane-schema", false)
 		if err != nil {
 			return errors.NewStorageError("failed to open the UTXO store", err)
 		}

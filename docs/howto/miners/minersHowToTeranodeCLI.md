@@ -34,7 +34,7 @@ Usage: teranode-cli <command> [options]
     loadunminedbench     Benchmark loadUnminedTransactions with CPU and memory profiling
     logs                 Interactive log viewer with filtering and search
     monitor              Live TUI dashboard for monitoring node status
-    prepare-lane-schema  Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)
+    prepare-lane-schema  Install the UTXO store's lane columns, empty (node must be stopped)
     reconsiderblock      Reconsider a block that was previously marked as invalid
     remainderbench       Benchmark processRemainderTransactionsAndDequeue with CPU and memory profiling
     resetblockassembly   Reset block assembly state
@@ -134,8 +134,8 @@ Usage: teranode-cli <command> [options]
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
 | `prepare-lane-schema`| Install the UTXO store's lane columns, empty,  | none                                                             |
-|                      | at lane migration step off (node must be       |                                                                  |
-|                      | stopped; run as the tables' owner)             |                                                                  |
+|                      | (node must be stopped; run as the tables'      |                                                                  |
+|                      | owner)                                         |                                                                  |
 | `rewindblockchain`   | Rewind blockchain DB, UTXO store and subtree   | `--target-height` - Height to rewind to (default: Block Assembly's saved height) |
 |                      | blobs to Block Assembly's persisted height     | `--dry-run` - Report the plan without modifying any store        |
 |                      | (DESTRUCTIVE - node must be stopped)           | `--assume-yes` - Skip the interactive confirmation               |

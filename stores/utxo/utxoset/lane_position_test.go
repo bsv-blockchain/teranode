@@ -111,8 +111,8 @@ func TestLaneColumnExistsOnlyWithTheFlagOn(t *testing.T) {
 }
 
 // rows, the step this build refuses, must not add the column, even for a tool that opens the store
-// without the daemon. lanes refuses a database without the lane schema, whose strict lane input would
-// refuse every spend, and opens once prepare-lane-schema has installed it.
+// without the daemon. lanes refuses a database missing either kind of lane copy column, and opens once
+// prepare-lane-schema has installed them.
 func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -142,15 +142,20 @@ func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 
 	require.NoError(t, s.PrepareLaneSchema(ctx))
 
-	// One copy column missing is refused too.
-	_, err = s.pool.Exec(ctx, "ALTER TABLE spend_journal DROP COLUMN lane_position")
-	require.NoError(t, err)
+	// Either kind of copy column missing on its own is refused too.
+	for _, drop := range []string{
+		"ALTER TABLE spend_journal DROP COLUMN lane_position",
+		"ALTER TABLE tx_ident DROP COLUMN parent_lane_positions",
+	} {
+		_, err = s.pool.Exec(ctx, drop)
+		require.NoError(t, err)
 
-	refused, err = New(ctx, ulogger.TestLogger{}, &ts, u)
-	require.ErrorIs(t, err, errors.ErrConfiguration, "parent_lane_positions alone is not enough")
-	require.Nil(t, refused)
+		refused, err = New(ctx, ulogger.TestLogger{}, &ts, u)
+		require.ErrorIs(t, err, errors.ErrConfiguration, drop)
+		require.Nil(t, refused)
 
-	require.NoError(t, s.PrepareLaneSchema(ctx))
+		require.NoError(t, s.PrepareLaneSchema(ctx))
+	}
 
 	opened, err := New(ctx, ulogger.TestLogger{}, &ts, u)
 	require.NoError(t, err)

@@ -473,8 +473,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, errors.NewStorageError("[utxoset] lane copy columns", err)
 	}
 
-	// Lane input is strict at lanes, so a store without the copy columns would refuse every spend of a
-	// parent it did not record itself: it refuses to open instead, after openLaneColumns has added the
+	// Lane input is strict at lanes: without lane_position on utxo and spend_journal, every spend of a
+	// stored output would be refused, and without parent_lane_positions new records would keep no copy
+	// of their parents' positions. So the store refuses to open, after openLaneColumns has added the
 	// identity columns, as shadow would.
 	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && (!s.laneParentColumn || !s.laneCoinColumn) {
 		pool.Close()

@@ -46,6 +46,7 @@ func TestPrepareLaneSchemaOpensTheStoreAtOff(t *testing.T) {
 	var out bytes.Buffer
 	require.NoError(t, laneSchemaExecute(ulogger.TestLogger{}, tSettings, &out)(nil))
 	require.Contains(t, out.String(), "Lane schema installed")
+	require.Equal(t, settings.LaneMigrationOff, laneSchemaSettings(tSettings).UtxoStore.LaneMigration, "not shadow, which refuses a store without lane positions")
 	require.Equal(t, settings.LaneMigrationLanes, tSettings.UtxoStore.LaneMigration, "the node's settings are left as they were")
 }
 
