@@ -457,14 +457,44 @@ func fastPathDeclineCases() map[string]struct {
 		"removeMap holds raw D1":                          {"remove_map_overlap", func(cfg *reorgScenarioConfig) { cfg.removeMapD1 = 5 }},
 		"pending children of the coinbase":                {"coinbase_children", func(cfg *reorgScenarioConfig) { cfg.coinbaseChildren = 3 }},
 		"a duplicate pending hash":                        {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
-		"empty first forward block":                       {"empty_forward_block", func(cfg *reorgScenarioConfig) { cfg.emptyForwardFirst = true }},
-		"empty last forward block":                        {"empty_forward_block", func(cfg *reorgScenarioConfig) { cfg.emptyForwardLast = true }},
 		"conflict in the lost block":                      {"conflicting_back", func(cfg *reorgScenarioConfig) { cfg.conflictsInLost = 2 }},
 		"conflict in a winning block":                     {"conflicting_forward", func(cfg *reorgScenarioConfig) { cfg.conflictsInWinner = 2 }},
-		"lost child of a pending parent":                  {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending = 3 }},
-		"chain of lost children of a pending parent":      {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending, cfg.lostChildChain = 3, true }},
-		"the winners mine most of the pending set":        {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 }},
-		"the winners mine half the pending set":           {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.55 }},
+		"every forward block empty": {"empty_forward_block", func(cfg *reorgScenarioConfig) {
+			cfg.noWinnerBlocks, cfg.emptyForwardFirst, cfg.emptyForwardLast = true, true, true
+			cfg.lostInWinners, cfg.pendingInWinners, cfg.winnerOnly = 0, 0, 0 // nothing is mined forward
+		}},
+		"lost child of a pending parent":             {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending = 3 }},
+		"chain of lost children of a pending parent": {"d1_spends_pending", func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending, cfg.lostChildChain = 3, true }},
+	}
+}
+
+// The shapes of a large network's forks: winners that mined most or all of the pending set, and a
+// coinbase-only winner a node mined while it was busy. The fast path applies and ends where the slow
+// path does.
+func TestReorgDifferential_FastPathAppliesToTheForksOfALargeNetwork(t *testing.T) {
+	t.Parallel()
+
+	for name, tweak := range map[string]func(cfg *reorgScenarioConfig){
+		"the winners mine half the pending set":          func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.55 },
+		"the winners mine most of the pending set":       func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 },
+		"the winners mine nearly all of the pending set": func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.95 },
+		"empty first forward block":                      func(cfg *reorgScenarioConfig) { cfg.emptyForwardFirst = true },
+		"empty last forward block":                       func(cfg *reorgScenarioConfig) { cfg.emptyForwardLast = true },
+		"empty forward block and most pending mined": func(cfg *reorgScenarioConfig) {
+			cfg.emptyForwardLast, cfg.pendingInWinners = true, 0.9
+		},
+	} {
+		for _, disk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
+				t.Parallel()
+
+				cfg := smallScenarioConfig()
+				cfg.diskTxMap = disk
+				tweak(&cfg)
+
+				requireFastPathMatchesSlow(t, cfg)
+			})
+		}
 	}
 }
 
@@ -1014,7 +1044,7 @@ func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
 		tweak  func(cfg *reorgScenarioConfig)
 	}{
 		"before the set is taken": {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
-		"after the set is taken":  {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 }},
+		"after the set is taken":  {"coinbase_children", func(cfg *reorgScenarioConfig) { cfg.coinbaseChildren = 3 }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := smallScenarioConfig()
@@ -1454,6 +1484,7 @@ func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
 
 	cfg := smallScenarioConfig()
 	cfg.emptyForwardLast = true
+	cfg.coinbaseChildren = 3 // a gate that still declines
 
 	keptBlocks := func(sc *reorgScenario) []chainhash.Hash {
 		sets := sc.stp.recentMined.load()
@@ -1473,7 +1504,7 @@ func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
 
 	declined := newReorgScenario(t, cfg)
 	require.NoError(t, recordingFastPath(&rec)(t, declined))
-	require.Equal(t, []string{"empty_forward_block"}, rec.reasons)
+	require.Equal(t, []string{"coinbase_children"}, rec.reasons)
 
 	want := sortedHashes([]chainhash.Hash{*declined.forward[0].Hash(), *declined.forward[1].Hash()})
 	require.Equal(t, want, keptBlocks(declined))

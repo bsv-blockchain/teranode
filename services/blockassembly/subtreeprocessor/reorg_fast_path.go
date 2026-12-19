@@ -156,10 +156,11 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	lost := moveBackBlocks[0]
 
-	for _, block := range moveForwardBlocks {
-		if len(block.Subtrees) == 0 {
-			return nil, "empty_forward_block"
-		}
+	// A forward block with no subtrees (coinbase only, as a busy node mines) adds no transaction to the
+	// winners; its coinbase is applied with the others (applyFastReorg). At least one block must have
+	// subtrees, or there is no winners' set to build and nothing for the fast path to do.
+	if !slices.ContainsFunc(moveForwardBlocks, func(b *model.Block) bool { return len(b.Subtrees) > 0 }) {
+		return nil, "empty_forward_block"
 	}
 
 	// Admission of a moved-back transaction (the tx era, the dropped set) and the drop of its pending
@@ -313,10 +314,10 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 		return nil, "suppressed_not_pending"
 	}
 
-	// The in-place delete of more than is kept costs more than the rebuild it replaces.
-	if deletes > survivors {
-		return nil, "hits_exceed_survivors"
-	}
+	// No decline when the winners mined most of the pending set: the slow path this would fall back to
+	// also moves every lost transaction back and re-inserts every survivor at each forward step, which
+	// on a large network costs far more than the deletes. deletes stays counted for the phase line.
+	_ = deletes
 
 	plan.survivors = survivors
 
