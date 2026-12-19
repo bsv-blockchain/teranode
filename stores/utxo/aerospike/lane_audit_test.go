@@ -763,6 +763,43 @@ func TestLaneAuditWorkerCount(t *testing.T) {
 	}
 }
 
+// A node's answer counts only when it says how many objects the set holds: a missing or error answer,
+// or a set answer without a valid count, is an error rather than an empty set.
+func TestSetCountReadsOneNodesAnswer(t *testing.T) {
+	const setCommand, nsCommand = "sets/test/utxos", "namespace/test"
+
+	for _, tc := range []struct {
+		name       string
+		info       map[string]string
+		wantErr    bool
+		wantCount  int
+		wantCopies int
+	}{
+		{name: "objects and copies", info: map[string]string{setCommand: "objects=3:tombstones=0;", nsCommand: "effective_replication_factor=2;x=1"}, wantCount: 3, wantCopies: 2},
+		{name: "a set never written", info: map[string]string{setCommand: "", nsCommand: "effective_replication_factor=1"}, wantCopies: 1},
+		{name: "no replication factor", info: map[string]string{setCommand: "objects=1", nsCommand: "x=1"}, wantCount: 1},
+		{name: "no set answer", info: map[string]string{nsCommand: "effective_replication_factor=1"}, wantErr: true},
+		{name: "an error set answer", info: map[string]string{setCommand: "ERROR:80:not authenticated", nsCommand: "effective_replication_factor=1"}, wantErr: true},
+		{name: "no namespace answer", info: map[string]string{setCommand: "objects=1"}, wantErr: true},
+		{name: "an error namespace answer", info: map[string]string{setCommand: "objects=1", nsCommand: "ERROR:81:role violation"}, wantErr: true},
+		{name: "a set answer without a count", info: map[string]string{setCommand: "tombstones=0", nsCommand: "effective_replication_factor=1"}, wantErr: true},
+		{name: "a negative count", info: map[string]string{setCommand: "objects=-1", nsCommand: "effective_replication_factor=1"}, wantErr: true},
+		{name: "a count that is not a number", info: map[string]string{setCommand: "objects=many", nsCommand: "effective_replication_factor=1"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count, copies, err := teranode_aerospike.SetCount(tc.info, setCommand, nsCommand)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCount, count)
+			require.Equal(t, tc.wantCopies, copies)
+		})
+	}
+}
+
 // A node starting from nothing needs the UTXO set shown empty from its object count alone: the
 // health check's own record does not count, a transaction record does.
 func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
@@ -773,6 +810,19 @@ func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
 	empty, err := store.HoldsNoRecords(ctx)
 	require.NoError(t, err)
 	require.True(t, empty, "a set never written holds nothing")
+
+	bounded, cancelBounded := context.WithTimeout(ctx, time.Minute)
+	defer cancelBounded()
+
+	empty, err = store.HoldsNoRecords(bounded)
+	require.NoError(t, err)
+	require.True(t, empty, "the same within a deadline")
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = store.HoldsNoRecords(cancelled)
+	require.ErrorIs(t, err, context.Canceled)
 
 	// A starting process's probe record, gone by the next read, is no transaction.
 	namespace, set := store.NamespaceAndSet()
