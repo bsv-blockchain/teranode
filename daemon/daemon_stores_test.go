@@ -1101,6 +1101,7 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 		viaGetUtxoStore   bool  // the process opens its store through GetUtxoStore
 		recordErr         error // the blockchain service's answer to the record call
 		rereadErr         error // the answer to the second read of the conversion record
+		cancelInProbe     bool  // the start is cancelled while the UTXO store is probed
 		wantStarts        bool
 		wantRecorded      bool
 		wantUnavailable   bool // the start fails as a store that could not answer, not a refusal
@@ -1119,6 +1120,7 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 		{name: "lanes, a blockchain service too old to record", step: settings.LaneMigrationLanes, recordErr: &blockchain.LaneConversionUnsupportedError{}, wantReason: "refused to record"},
 		{name: "lanes, the blockchain store cannot record", step: settings.LaneMigrationLanes, recordErr: errors.NewStorageError("store down"), wantUnavailable: true, wantReason: "store down"},
 		{name: "lanes, a UTXO record, the second read fails", step: settings.LaneMigrationLanes, utxoRecord: true, rereadErr: errors.NewServiceError("no blockchain"), wantUnavailable: true, wantReason: "historical lane conversion has finished"},
+		{name: "lanes, the start cancelled during the probe", step: settings.LaneMigrationLanes, cancelInProbe: true, wantUnavailable: true, wantReason: "context canceled"},
 		{name: "lanes, the UTXO store cannot answer, the start cancelled before the second read", step: settings.LaneMigrationLanes, probeErr: true, rereadErr: context.Canceled, wantUnavailable: true, wantReason: "context canceled"},
 		{name: "lanes, a UTXO record, the start cancelled before the second read", step: settings.LaneMigrationLanes, utxoRecord: true, rereadErr: context.Canceled, wantUnavailable: true, wantReason: "context canceled"},
 		{name: "lanes, a UTXO record and a block above genesis", step: settings.LaneMigrationLanes, utxoRecord: true, blockAbove: true, wantReason: "the UTXO store holds records"},
@@ -1175,6 +1177,15 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 				}
 			}
 
+			decideCtx, cancelDecide := context.WithCancel(ctx)
+			t.Cleanup(cancelDecide)
+
+			if tt.cancelInProbe {
+				utxoStore = &cancellingProber{Store: sqlStore, cancel: cancelDecide}
+			}
+
+			reads := 0
+
 			d := &Stores{blockchainInProcess: true, mainBlockchainStore: chain}
 			if tt.remote {
 				d = &Stores{}
@@ -1185,7 +1196,6 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 				require.NoError(t, realRecordFreshLaneConversion(ctx, d, ulogger.TestLogger{}, appSettings))
 
 				// This process read the record before the other one wrote it.
-				reads := 0
 				laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, s *settings.Settings) (bool, error) {
 					reads++
 					if reads == 1 {
@@ -1207,7 +1217,6 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 			}
 
 			if tt.rereadErr != nil {
-				reads := 0
 				laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, s *settings.Settings) (bool, error) {
 					reads++
 					if reads == 2 {
@@ -1220,8 +1229,18 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 				t.Cleanup(func() { laneConversionFinished = realLaneConversionFinished })
 			}
 
+			if tt.cancelInProbe {
+				laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, s *settings.Settings) (bool, error) {
+					reads++
+
+					return realLaneConversionFinished(ctx, d, logger, s)
+				}
+
+				t.Cleanup(func() { laneConversionFinished = realLaneConversionFinished })
+			}
+
 			decide := func() error {
-				return d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings, utxoStore)
+				return d.decideLaneStrict(decideCtx, ulogger.TestLogger{}, appSettings, utxoStore)
 			}
 
 			if tt.viaGetUtxoStore {
@@ -1265,7 +1284,14 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 
 				if failing != nil {
 					require.True(t, failing.sawDeadline, "the probe is bounded")
+					require.LessOrEqual(t, failing.left, laneStrictReadWait, "by the conversion read wait")
 				}
+
+				if tt.cancelInProbe {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, 1, reads, "a cancelled start does not read the record again")
+				}
+
 				require.Empty(t, segments, "nothing is recorded")
 
 				return
@@ -1307,12 +1333,28 @@ func TestDecideLaneStrictStartsFromNothing(t *testing.T) {
 type failingProber struct {
 	*utxosql.Store
 	sawDeadline bool
+	left        time.Duration // how long the probe had
 }
 
 func (f *failingProber) HoldsNoRecords(ctx context.Context) (bool, error) {
-	_, f.sawDeadline = ctx.Deadline()
+	var deadline time.Time
+
+	deadline, f.sawDeadline = ctx.Deadline()
+	f.left = time.Until(deadline)
 
 	return false, errors.NewStorageError("no answer")
+}
+
+// cancellingProber is a UTXO store whose probe sees the start cancelled, and holds records.
+type cancellingProber struct {
+	*utxosql.Store
+	cancel context.CancelFunc
+}
+
+func (c *cancellingProber) HoldsNoRecords(context.Context) (bool, error) {
+	c.cancel()
+
+	return false, nil
 }
 
 // blockAboveGenesis is a block at height 1 on genesis.

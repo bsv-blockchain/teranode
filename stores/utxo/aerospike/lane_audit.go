@@ -842,14 +842,11 @@ func (s *Store) setObjectsPastHealth(ctx context.Context) (objects, allowed, cop
 			return 0, 0, 0, err
 		}
 
+		// The deadline can pass between the check above and here, so the timeout never drops to zero,
+		// which would mean none.
 		policy := aerospike.NewInfoPolicy()
 		if deadline, ok := ctx.Deadline(); ok {
-			remaining := time.Until(deadline)
-			if remaining < time.Millisecond {
-				return 0, 0, 0, context.DeadlineExceeded
-			}
-
-			policy.Timeout = remaining
+			policy.Timeout = max(time.Until(deadline), time.Millisecond)
 		}
 
 		info, infoErr := node.RequestInfo(policy, setCommand, nsCommand)

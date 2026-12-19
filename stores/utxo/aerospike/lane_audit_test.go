@@ -777,6 +777,8 @@ func TestSetCountReadsOneNodesAnswer(t *testing.T) {
 	}{
 		{name: "objects and copies", info: map[string]string{setCommand: "objects=3:tombstones=0;", nsCommand: "effective_replication_factor=2;x=1"}, wantCount: 3, wantCopies: 2},
 		{name: "a set never written", info: map[string]string{setCommand: "", nsCommand: "effective_replication_factor=1"}, wantCopies: 1},
+		{name: "a set never written, answered with a semicolon", info: map[string]string{setCommand: ";", nsCommand: "effective_replication_factor=1"}, wantCopies: 1},
+		{name: "pairs split by semicolons", info: map[string]string{setCommand: "tombstones=0;objects=4", nsCommand: "effective_replication_factor=1"}, wantCount: 4, wantCopies: 1},
 		{name: "no replication factor", info: map[string]string{setCommand: "objects=1", nsCommand: "x=1"}, wantCount: 1},
 		{name: "no set answer", info: map[string]string{nsCommand: "effective_replication_factor=1"}, wantErr: true},
 		{name: "an error set answer", info: map[string]string{setCommand: "ERROR:80:not authenticated", nsCommand: "effective_replication_factor=1"}, wantErr: true},
@@ -818,11 +820,31 @@ func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, empty, "the same within a deadline")
 
+	// A cancelled check sends nothing to the cluster, and one cancelled mid-count stops there.
+	var steps []string
+
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(step string) { steps = append(steps, step) })
+
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 
 	_, err = store.HoldsNoRecords(cancelled)
 	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, steps, "no count started")
+
+	midCount, cancelMidCount := context.WithCancel(ctx)
+	defer cancelMidCount()
+
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(step string) {
+		if step == "counting" {
+			cancelMidCount()
+		}
+	})
+
+	_, err = store.HoldsNoRecords(midCount)
+	require.ErrorIs(t, err, context.Canceled)
+
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(string) {})
 
 	// A starting process's probe record, gone by the next read, is no transaction.
 	namespace, set := store.NamespaceAndSet()
@@ -906,4 +928,17 @@ func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, empty)
 	require.Zero(t, waits, "no second read")
+
+	// A wait between reads that ends in cancellation ends the check.
+	slackClient, slack, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+
+	slackNamespace, slackSet := slack.NamespaceAndSet()
+	lingering, err := aerospike.NewKey(slackNamespace, slackSet, "lingering")
+	require.NoError(t, err)
+	require.NoError(t, slackClient.Put(nil, lingering, aerospike.BinMap{"n": 1}))
+
+	teranode_aerospike.FailBetweenHoldsNoRecordsReads(t, context.Canceled)
+
+	_, err = slack.HoldsNoRecords(ctx)
+	require.ErrorIs(t, err, context.Canceled)
 }

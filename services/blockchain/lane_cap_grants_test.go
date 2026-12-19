@@ -19,7 +19,10 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // capGrantsStore answers LaneCap with a fixed cap, or err, and records what it was asked for.
@@ -325,6 +328,9 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	}{
 		{"an older blockchain service", func(s *grpc.Server) { s.RegisterService(&older, &blockchain_api.UnimplementedBlockchainAPIServer{}) }, true},
 		{"a server with no blockchain service", func(*grpc.Server) {}, false},
+		{"a current service whose store fails", func(s *grpc.Server) {
+			s.RegisterService(&blockchain_api.BlockchainAPI_ServiceDesc, &faultyConversionAPI{})
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -372,6 +378,19 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	err = faulty.RecordFreshLaneConversion(context.Background())
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.False(t, errors.Is(err, errors.ErrProcessing), err.Error())
+}
+
+// faultyConversionAPI is a current blockchain service whose store fails both lane conversion calls.
+type faultyConversionAPI struct {
+	blockchain_api.UnimplementedBlockchainAPIServer
+}
+
+func (*faultyConversionAPI) GetLaneConversionFinished(context.Context, *emptypb.Empty) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
+	return nil, status.Error(codes.Internal, "store down")
+}
+
+func (*faultyConversionAPI) RecordFreshLaneConversion(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Internal, "store down")
 }
 
 // bestBlockFaultStore cannot read its best block.

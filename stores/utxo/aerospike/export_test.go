@@ -368,6 +368,15 @@ func BetweenHoldsNoRecordsReads(t *testing.T, fn func()) {
 	t.Cleanup(func() { holdsNoRecordsSleep = orig })
 }
 
+// FailBetweenHoldsNoRecordsReads makes each wait between two reads of the set's count end with err,
+// until the test ends.
+func FailBetweenHoldsNoRecordsReads(t *testing.T, err error) {
+	orig := holdsNoRecordsSleep
+	holdsNoRecordsSleep = func(context.Context, time.Duration) error { return err }
+
+	t.Cleanup(func() { holdsNoRecordsSleep = orig })
+}
+
 // OnHoldsNoRecordsStep runs fn at each step of a read of the set's count, until the test ends.
 func OnHoldsNoRecordsStep(t *testing.T, fn func(step string)) {
 	orig := holdsNoRecordsStep
