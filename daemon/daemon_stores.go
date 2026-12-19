@@ -333,9 +333,17 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 		}
 
 		if step != settings.LaneMigrationShadow && !finished {
-			reason := startFromNothing(ctx, d, logger, appSettings, store)
-			if reason != "" {
-				return errors.NewConfigurationError("[lane] utxostore_laneMigration=%s needs the historical lane conversion complete, and its newest segment is not, or none is recorded, and the node is not starting from nothing (%s); stop every process and run teranode-cli convert-lane-history", step, reason)
+			reason, startErr := startFromNothing(ctx, d, logger, appSettings, store)
+			if reason != "" || startErr != nil {
+				// Another process starting from nothing may have recorded it since the first read, and
+				// written records or blocks the probe then saw.
+				if again, againErr := laneConversionFinished(ctx, d, logger, appSettings); againErr != nil || !again {
+					if startErr != nil {
+						return errors.NewServiceUnavailableError("[lane] cannot read whether the node is starting from nothing", startErr)
+					}
+
+					return errors.NewConfigurationError("[lane] utxostore_laneMigration=%s needs the historical lane conversion complete, and its newest segment is not, or none is recorded, and the node is not starting from nothing (%s); stop every process and run teranode-cli convert-lane-history", step, reason)
+				}
 			}
 
 			finished = true
@@ -352,31 +360,40 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 // startFromNothing records the historical lane conversion complete at genesis when the node is
 // starting from nothing: the UTXO store proves it holds no record (utxostore.RecordlessProber), then
 // the blockchain service records an empty segment at genesis, complete, only while it holds no block
-// above genesis and no other segment. It returns "" once that is recorded, otherwise why not. The
-// probe comes first: a process that dies after it, or after the record, finds the same on its next
-// start, and the record is the same whichever process makes it.
-func startFromNothing(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings, store utxostore.Store) string {
+// above genesis and no other segment. It returns "" and no error once that is recorded. It returns
+// why not when the node is not starting from nothing, and an error when a store could not answer.
+// The probe comes first: a process that dies after it, or after the record, finds the same on its
+// next start, and the record is the same whichever process makes it.
+func startFromNothing(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings, store utxostore.Store) (string, error) {
 	prober, ok := utxostore.As[utxostore.RecordlessProber](store)
 	if !ok {
-		return "this UTXO store cannot show that it holds no record"
+		return "this UTXO store cannot show that it holds no record", nil
 	}
 
-	empty, err := prober.HoldsNoRecords(ctx)
+	probeCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
+	defer cancel()
+
+	empty, err := prober.HoldsNoRecords(probeCtx)
 	if err != nil {
-		return "could not read whether the UTXO store holds a record: " + err.Error()
+		return "", errors.NewStorageError("could not read whether the UTXO store holds a record", err)
 	}
 
 	if !empty {
-		return "the UTXO store holds records"
+		return "the UTXO store holds records", nil
 	}
 
 	if err = recordFreshLaneConversion(ctx, d, logger, appSettings); err != nil {
-		return "the UTXO store holds no record, and the blockchain store refused to record a start from nothing: " + err.Error()
+		var unsupported *blockchain.LaneConversionUnsupportedError
+		if errors.Is(err, errors.ErrProcessing) || errors.As(err, &unsupported) {
+			return "the UTXO store holds no record, and the blockchain store refused to record a start from nothing: " + err.Error(), nil
+		}
+
+		return "", err
 	}
 
 	logger.Infof("[lane] the UTXO store holds no record and the blockchain store only its genesis block, so the node starts from nothing: recorded the historical lane conversion complete at genesis")
 
-	return ""
+	return "", nil
 }
 
 // laneConversionReadRetry is how long a process at off waits before reading the conversion record

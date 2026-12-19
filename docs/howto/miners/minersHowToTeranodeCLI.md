@@ -531,8 +531,8 @@ already complete at the best block, and `--reopen` build neither. The index take
 every table), so point `--work-dir` at a volume with room for it.
 
 A node starting from nothing needs no run. At `lanes`, with no complete segment recorded, a process
-whose UTXO store holds no record (an Aerospike set that counts no object past the health check's
-record, or utxoset tables with no row) asks the blockchain service to record an empty segment at
+whose UTXO store holds no record (an Aerospike set, the only store `lanes` runs on, that counts no
+object past the health check's record) asks the blockchain service to record an empty segment at
 genesis, complete. The service records it only while it holds no block above genesis and no other
 segment; otherwise the process refuses to start, as before, and names the reason.
 

@@ -758,27 +758,43 @@ func auditSlots(bins aerospike.BinMap, tally *audit.Tally) {
 }
 
 // holdsNoRecordsTries and holdsNoRecordsWait bound how long HoldsNoRecords waits out the probe
-// records a starting process writes and deletes within moments (detectNativeOpSupport,
-// probeConflictingIndex). Vars so a test can shorten them.
+// records a starting process writes and deletes within moments (detectNativeTeranodeOpSupport,
+// detectNativeMarkLongestChainSupport, probeOutpointOnly, probeLaneSlotWrites, probeConflictingIndex).
+// Vars so a test can shorten them.
 var (
 	holdsNoRecordsTries = 10
 	holdsNoRecordsWait  = 500 * time.Millisecond
 )
 
-// holdsNoRecordsProbeSlack is how many objects past the health check's record a read may count and
-// still be read again: probe records come and go, while a store that holds transactions counts more.
+// holdsNoRecordsSleep waits between two reads of the set's count. A var so a test can act between them.
+var holdsNoRecordsSleep = func(ctx context.Context, wait time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(wait):
+		return nil
+	}
+}
+
+// holdsNoRecordsStep runs at each step of one read of the set's count: "counting" once the health
+// record has been looked for, "counted" once every node has answered. A var so a test can act there.
+var holdsNoRecordsStep = func(string) {}
+
+// holdsNoRecordsProbeSlack is how many objects per copy past the health check's record a read may
+// count and still be read again: probe records come and go, while a store that holds transactions
+// counts more.
 const holdsNoRecordsProbeSlack = 16
 
 // HoldsNoRecords implements utxo.RecordlessProber from the set's object count, which every node
 // reports through the info protocol, so it reads no record and starts no scan. Every node must
-// answer. The health check's record (Health) is the one record the store keeps for itself, so it is
-// allowed once on each copy, by the namespace's effective replication factor. A starting process's
-// probe records live for moments, so a small excess is read again, up to holdsNoRecordsTries times,
-// and any read that counts nothing past the health record proves the set empty: a transaction
-// record, once written, is never in a set that counts no object.
+// answer with the count. The health check's record (Health) is the one record the store keeps for
+// itself, so it is allowed once on each copy, by the namespace's effective replication factor. A
+// starting process's probe records live for moments, so a small excess is read again, up to
+// holdsNoRecordsTries times, and any read that counts nothing past the health record proves the set
+// empty: a transaction record, once written, is never in a set that counts no object.
 func (s *Store) HoldsNoRecords(ctx context.Context) (bool, error) {
 	for try := 1; ; try++ {
-		objects, allowed, err := s.setObjectsPastHealth()
+		objects, allowed, copies, err := s.setObjectsPastHealth(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -787,66 +803,136 @@ func (s *Store) HoldsNoRecords(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 
-		if objects > allowed+holdsNoRecordsProbeSlack || try >= holdsNoRecordsTries {
+		if objects > allowed+holdsNoRecordsProbeSlack*copies || try >= holdsNoRecordsTries {
 			s.logger.Infof("[lane] the UTXO set %s.%s counts %d objects, %d of them allowed for the health check's record, so it holds transaction records", s.namespace, s.setName, objects, allowed)
 			return false, nil
 		}
 
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(holdsNoRecordsWait):
+		if err = holdsNoRecordsSleep(ctx, holdsNoRecordsWait); err != nil {
+			return false, err
 		}
 	}
 }
 
-// setObjectsPastHealth returns the set's objects summed over every node, and how many of them the
-// health check's record accounts for: its copies when it exists, by the smallest effective
-// replication factor any node reports (one when none does), otherwise none.
-func (s *Store) setObjectsPastHealth() (objects, allowed int, err error) {
+// setObjectsPastHealth returns the set's objects summed over every node, how many of them the
+// health check's record accounts for, and how many copies the namespace keeps of each record (the
+// smallest effective replication factor any node reports, one when none does). The health record
+// is allowed only when it existed both before and after the count, so one written during the count
+// is not allowed for a record it did not cover.
+func (s *Store) setObjectsPastHealth(ctx context.Context) (objects, allowed, copies int, err error) {
+	healthBefore, err := s.healthRecordExists(ctx)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
 	nodes := s.client.GetNodes()
 	if len(nodes) == 0 {
-		return 0, 0, errors.NewStorageError("no aerospike node to ask how many objects the UTXO set holds")
+		return 0, 0, 0, errors.NewStorageError("no aerospike node to ask how many objects the UTXO set holds")
 	}
 
 	setCommand := "sets/" + s.namespace + "/" + s.setName
 	nsCommand := "namespace/" + s.namespace
-	replication := 0
+	copies = 0
+
+	holdsNoRecordsStep("counting")
 
 	for _, node := range nodes {
-		info, infoErr := node.RequestInfo(aerospike.NewInfoPolicy(), setCommand, nsCommand)
-		if infoErr != nil {
-			return 0, 0, errors.NewStorageError("could not read %s from node %s", setCommand, node.GetName(), infoErr)
+		if err = ctx.Err(); err != nil {
+			return 0, 0, 0, err
 		}
 
-		// A set never written reports nothing, which is no object.
-		n, _ := setStat(info[setCommand], "objects")
+		policy := aerospike.NewInfoPolicy()
+		if deadline, ok := ctx.Deadline(); ok {
+			policy.Timeout = time.Until(deadline)
+		}
+
+		info, infoErr := node.RequestInfo(policy, setCommand, nsCommand)
+		if infoErr != nil {
+			return 0, 0, 0, errors.NewStorageError("could not read %s from node %s", setCommand, node.GetName(), infoErr)
+		}
+
+		n, rf, countErr := setCount(info, setCommand, nsCommand)
+		if countErr != nil {
+			return 0, 0, 0, errors.NewStorageError("node %s", node.GetName(), countErr)
+		}
+
 		objects += n
 
-		if rf, ok := infoStat(info[nsCommand], "effective_replication_factor"); ok && rf > 0 && (replication == 0 || rf < replication) {
-			replication = rf
+		if rf > 0 && (copies == 0 || rf < copies) {
+			copies = rf
 		}
 	}
 
-	if objects == 0 {
-		return 0, 0, nil
+	copies = max(copies, 1)
+
+	holdsNoRecordsStep("counted")
+
+	if objects == 0 || !healthBefore {
+		return objects, 0, copies, nil
 	}
 
+	healthAfter, err := s.healthRecordExists(ctx)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	if !healthAfter {
+		return objects, 0, copies, nil
+	}
+
+	return objects, copies, copies, nil
+}
+
+// healthRecordExists reports whether the health check's record (Health) is in the set.
+func (s *Store) healthRecordExists(ctx context.Context) (bool, error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, "key")
 	if err != nil {
-		return 0, 0, errors.NewProcessingError("could not build the health check's key", err)
+		return false, errors.NewProcessingError("could not build the health check's key", err)
 	}
 
-	exists, err := s.client.Exists(nil, key)
+	policy := aerospike.NewPolicy()
+	if deadline, ok := ctx.Deadline(); ok {
+		policy.TotalTimeout = time.Until(deadline)
+	}
+
+	exists, err := s.client.Exists(policy, key)
 	if err != nil {
-		return 0, 0, errors.NewStorageError("could not read whether the health check's record exists", err)
+		return false, errors.NewStorageError("could not read whether the health check's record exists", err)
 	}
 
-	if !exists {
-		return objects, 0, nil
+	return exists, nil
+}
+
+// setCount reads one node's answer to the sets and namespace info commands: the set's objects and
+// the namespace's effective replication factor (0 when not reported). A missing answer, an error
+// answer, or a set answer without a valid object count is an error, so a node that does not say how
+// many objects it holds never counts as holding none. A set never written answers nothing, which is
+// no object.
+func setCount(info map[string]string, setCommand, nsCommand string) (objects, replication int, err error) {
+	setRaw, ok := info[setCommand]
+	if !ok || strings.HasPrefix(setRaw, "ERROR") {
+		return 0, 0, errors.NewProcessingError("no %s answer: %q", setCommand, setRaw)
 	}
 
-	return objects, max(replication, 1), nil
+	nsRaw, ok := info[nsCommand]
+	if !ok || strings.HasPrefix(nsRaw, "ERROR") {
+		return 0, 0, errors.NewProcessingError("no %s answer: %q", nsCommand, nsRaw)
+	}
+
+	if strings.TrimSpace(strings.Trim(setRaw, ";")) != "" {
+		n, found := setStat(setRaw, "objects")
+		if !found || n < 0 {
+			return 0, 0, errors.NewProcessingError("%s answer has no object count: %q", setCommand, setRaw)
+		}
+
+		objects = n
+	}
+
+	if rf, found := infoStat(nsRaw, "effective_replication_factor"); found && rf > 0 {
+		replication = rf
+	}
+
+	return objects, replication, nil
 }
 
 // setStat reads one integer statistic from a sets info response, whose name=value pairs are

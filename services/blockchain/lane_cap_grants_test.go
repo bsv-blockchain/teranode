@@ -304,15 +304,15 @@ func TestLaneConversionFinished(t *testing.T) {
 	}
 }
 
-// A service too old to have the call is LaneConversionUnsupportedError. A server with no blockchain
-// service (a wrong address) and a store error from a current service are not.
+// A service too old to have a lane conversion call is LaneConversionUnsupportedError, for either call.
+// A server with no blockchain service (a wrong address) and a store error from a current service are not.
 func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	// An older service's descriptor: the blockchain service without the conversion method.
 	older := blockchain_api.BlockchainAPI_ServiceDesc
 	older.Methods = nil
 
 	for _, method := range blockchain_api.BlockchainAPI_ServiceDesc.Methods {
-		if method.MethodName != "GetLaneConversionFinished" {
+		if method.MethodName != "GetLaneConversionFinished" && method.MethodName != "RecordFreshLaneConversion" {
 			older.Methods = append(older.Methods, method)
 		}
 	}
@@ -348,6 +348,10 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 			require.Error(t, err)
 
 			var unsupported *LaneConversionUnsupportedError
+			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
+
+			err = client.RecordFreshLaneConversion(context.Background())
+			require.Error(t, err)
 			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
 		})
 	}

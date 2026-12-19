@@ -724,4 +724,12 @@ func TestHoldsNoRecordsUtxoset(t *testing.T) {
 	empty, err = s.HoldsNoRecords(ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
+
+	// A row in a table past tx_ident counts too.
+	_, err = s.pool.Exec(ctx, "DELETE FROM tx_ident")
+	require.NoError(t, err)
+
+	empty, err = s.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty, "the utxo row is still there")
 }

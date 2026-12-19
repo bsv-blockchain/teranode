@@ -766,12 +766,27 @@ func TestLaneAuditWorkerCount(t *testing.T) {
 // A node starting from nothing needs the UTXO set shown empty from its object count alone: the
 // health check's own record does not count, a transaction record does.
 func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, test.CreateBaseTestSettings(t))
+	tSettings := test.CreateBaseTestSettings(t)
+	client, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
 	teranode_aerospike.ShortenHoldsNoRecordsWait(t, 3, 10*time.Millisecond)
 
 	empty, err := store.HoldsNoRecords(ctx)
 	require.NoError(t, err)
 	require.True(t, empty, "a set never written holds nothing")
+
+	// A starting process's probe record, gone by the next read, is no transaction.
+	namespace, set := store.NamespaceAndSet()
+	probe, err := aerospike.NewKey(namespace, set, "probe")
+	require.NoError(t, err)
+	require.NoError(t, client.Put(nil, probe, aerospike.BinMap{"probe": 1}))
+
+	teranode_aerospike.BetweenHoldsNoRecordsReads(t, func() {
+		_, _ = client.Delete(nil, probe)
+	})
+
+	empty, err = store.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.True(t, empty, "the probe record went before the next read")
 
 	_, _, err = store.Health(ctx, false)
 	require.NoError(t, err)
@@ -786,4 +801,41 @@ func TestHoldsNoRecordsCountsTheSet(t *testing.T) {
 	empty, err = store.HoldsNoRecords(ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
+
+	// A health record gone before the count is not allowed for the transaction the count finds.
+	health, err := aerospike.NewKey(namespace, set, "key")
+	require.NoError(t, err)
+
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(step string) {
+		if step == "counting" {
+			_, _ = client.Delete(nil, health)
+		}
+	})
+
+	empty, err = store.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty, "the health record went before the count")
+
+	// With no health record, one transaction record is not allowed for it, nor for one written
+	// after the count.
+	_, bare, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+
+	_, err = bare.Create(ctx, laneParent(t, 62, 1), 100)
+	require.NoError(t, err)
+
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(string) {})
+
+	empty, err = bare.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+
+	teranode_aerospike.OnHoldsNoRecordsStep(t, func(step string) {
+		if step == "counted" {
+			_, _, _ = bare.Health(ctx, false)
+		}
+	})
+
+	empty, err = bare.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty, "the health record came after the count")
 }

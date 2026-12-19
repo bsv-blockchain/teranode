@@ -447,6 +447,10 @@ func TestRecordFreshLaneConversion(t *testing.T) {
 		otherTip.SourceTipHash[0]++
 		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, otherTip, chainhash.Hash{1}), "not the stored genesis block")
 
+		otherID := seg
+		otherID.SourceTipBlockID++
+		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, otherID, chainhash.Hash{1}), "not the stored genesis block")
+
 		require.NoError(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}))
 		require.True(t, complete(t, s))
 

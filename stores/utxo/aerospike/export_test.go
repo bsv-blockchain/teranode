@@ -347,6 +347,32 @@ func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Re
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
 
+// NamespaceAndSet returns where the store keeps its records.
+func (s *Store) NamespaceAndSet() (string, string) {
+	return s.namespace, s.setName
+}
+
+// BetweenHoldsNoRecordsReads runs fn in place of each wait between two reads of the set's count,
+// until the test ends.
+func BetweenHoldsNoRecordsReads(t *testing.T, fn func()) {
+	orig := holdsNoRecordsSleep
+	holdsNoRecordsSleep = func(context.Context, time.Duration) error {
+		fn()
+
+		return nil
+	}
+
+	t.Cleanup(func() { holdsNoRecordsSleep = orig })
+}
+
+// OnHoldsNoRecordsStep runs fn at each step of a read of the set's count, until the test ends.
+func OnHoldsNoRecordsStep(t *testing.T, fn func(step string)) {
+	orig := holdsNoRecordsStep
+	holdsNoRecordsStep = fn
+
+	t.Cleanup(func() { holdsNoRecordsStep = orig })
+}
+
 // ShortenHoldsNoRecordsWait reads the set's count again at most tries times, wait apart, until the
 // test ends.
 func ShortenHoldsNoRecordsWait(t *testing.T, tries int, wait time.Duration) {

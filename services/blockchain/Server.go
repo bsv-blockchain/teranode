@@ -1914,19 +1914,15 @@ func (b *Blockchain) RecordFreshLaneConversion(ctx context.Context, _ *emptypb.E
 	return &emptypb.Empty{}, nil
 }
 
-// recordFreshLaneConversion records segment 1, empty, at the best block, complete, while that block
-// is genesis. Its manifest digest is the one an empty manifest for that header gives, and its audit
+// recordFreshLaneConversion records segment 1, empty, at the best block, complete. Its manifest digest is the one an empty manifest for that header gives, and its audit
 // digest is fixed for it, so convert-lane-history and the audit read the record as a conversion of
-// the genesis-only store, and every process that records it records the same. The store checks again,
-// under its segment lock, that it holds no block above genesis and no other segment.
+// the genesis-only store, and every process that records it records the same. The store refuses,
+// under its segment lock, when it holds a block above genesis, the best block is not its genesis
+// block, or another segment is recorded.
 func recordFreshLaneConversion(ctx context.Context, store blockchain_store.Store) error {
 	header, meta, err := store.GetBestBlockHeader(ctx)
 	if err != nil {
 		return errors.NewStorageError("could not read the best block", err)
-	}
-
-	if meta.Height != 0 {
-		return errors.NewProcessingError("the best block is at height %d, not genesis, so the node is not starting from nothing", meta.Height)
 	}
 
 	seg, err := backfill.EmptySegment(backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: meta.ID, SourceTipHash: *header.Hash()})
@@ -1943,14 +1939,14 @@ func OffAfterLaneConversionError(who string) error {
 	return errors.NewConfigurationError("[lane] %s at utxostore_laneMigration=off would create records without lane positions, and the historical lane conversion is complete, so a later start at shadow would trust it over them; stop every process and run teranode-cli convert-lane-history --reopen --manifest <path> first", who)
 }
 
-// LaneConversionUnsupportedError is LaneConversionFinished's error from a blockchain service too
-// old to have the call. Such a service predates the historical lane conversion.
+// LaneConversionUnsupportedError is the error of LaneConversionFinished or RecordFreshLaneConversion
+// from a blockchain service too old to have the call.
 type LaneConversionUnsupportedError struct {
 	err error
 }
 
 func (e *LaneConversionUnsupportedError) Error() string {
-	const msg = "the blockchain service has no lane conversion call: it runs a build older than the historical lane conversion"
+	const msg = "the blockchain service lacks this lane conversion call: it runs an older build"
 	if e.err == nil {
 		return msg
 	}

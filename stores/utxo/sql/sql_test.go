@@ -120,10 +120,18 @@ func TestCreate(t *testing.T) {
 
 	utxoStore, tx := setup(ctx, t)
 
+	empty, err := utxoStore.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.True(t, empty)
+
 	meta, err := utxoStore.Create(ctx, tx, 0)
 	require.NoError(t, err)
 
 	assert.Equal(t, uint64(259), meta.SizeInBytes)
+
+	empty, err = utxoStore.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty, "a store with a transaction holds a record")
 }
 
 // TestCreateMinedUnspendableSetsDAH verifies that a transaction created
