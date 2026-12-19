@@ -4010,6 +4010,35 @@ func (s *laneCaptureStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockH
 	return md, spends, err
 }
 
+// laneHandoffParent stores a parent with outputs spendable outputs at height 150, mined at lane 14
+// position 1 as the store wrapping it reports.
+func laneHandoffParent(t *testing.T, marker byte, outputs int) (utxostore.Store, *bt.Tx, *laneCaptureStore) {
+	t.Helper()
+
+	base := parentOutputsStore(t)
+	scripts := make([]*bscript.Script, outputs)
+
+	for i := range scripts {
+		scripts[i] = bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
+	}
+
+	parent := storedParent(t, base, marker, 150, scripts...)
+
+	return base, parent, &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
+}
+
+// readyForHandoff gives v what Validate needs to hand a transaction to block assembly, and returns
+// the block assembly it hands to.
+func readyForHandoff(v *Validator) *MockBlockAssemblyStore {
+	v.logger = ulogger.TestLogger{}
+	v.txValidator = NewTxValidator(v.logger, v.settings)
+	v.stats = gocore.NewStat("validator")
+	blockAssembly := &MockBlockAssemblyStore{}
+	v.blockAssembler = blockAssembly
+
+	return blockAssembly
+}
+
 // TestValidateHandsTheLanePositionToBlockAssembly: at shadow the validator hands block assembly
 // the lane position the create returned, and 0 for a record without one; at off it hands over 0
 // even when the store returns a position. The store under laneCaptureStore is SQL, which returns
@@ -4020,11 +4049,7 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	initPrometheusMetrics()
 
 	ctx := context.Background()
-	base := parentOutputsStore(t)
-
-	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
-	parent := storedParent(t, base, 0x72, 150, s0, s0, s0, s0, s0, s0)
-	store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
+	_, parent, store := laneHandoffParent(t, 0x72, 6)
 
 	for _, tc := range []struct {
 		name   string
@@ -4053,14 +4078,7 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 			}
 
 			store.parentsUnmined = tc.unmined
-
-			v.logger = ulogger.TestLogger{}
-			v.txValidator = NewTxValidator(ulogger.TestLogger{}, v.settings)
-			v.stats = gocore.NewStat("validator")
-
-			blockAssembly := &MockBlockAssemblyStore{}
-			v.blockAssembler = blockAssembly
-
+			blockAssembly := readyForHandoff(v)
 			store.own = tc.own
 
 			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{tc.vout})
@@ -4096,17 +4114,12 @@ func TestValidateRejectsSpendOnlyBlockAssemblyAtStrictLanes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			base := parentOutputsStore(t)
-			parent := storedParent(t, base, 0x73, 150, bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00}))
-			store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
+			base, parent, store := laneHandoffParent(t, 0x73, 1)
 			v := parentOutputsValidator(t, store)
 			v.settings.UtxoStore.LaneMigration = tc.migration
 			v.settings.UtxoStore.SetLaneConversionFinished(tc.converted)
 			v.settings.BlockAssembly.Disabled = tc.baDisabled
-			v.logger = ulogger.TestLogger{}
-			v.txValidator = NewTxValidator(v.logger, v.settings)
-			v.stats = gocore.NewStat("validator")
-			v.blockAssembler = &MockBlockAssemblyStore{}
+			readyForHandoff(v)
 
 			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
 			_, err := v.Validate(ctx, child, 201, WithSkipUtxoCreation(true), WithSkipPolicyChecks(true), WithSkipScriptValidation(true))

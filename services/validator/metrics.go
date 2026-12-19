@@ -259,8 +259,8 @@ var (
 	// spend-only (SkipUtxoCreation) shape because a record this call did not create is
 	// present, or on utxoset the journal recorded a spend to restore at least half the
 	// retention below the store's height, so its inputs are left spent. Through the validator
-	// that is a spend-only call passed an old explicit block height at off or shadow: at strict
-	// lane input it refuses the spend-only shape with block assembly before spending. Kept apart from the reappearance
+	// that happens only at off or shadow: at strict lane input it refuses the spend-only shape
+	// with block assembly before spending. Kept apart from the reappearance
 	// counter deliberately: that one means a record came back after this call deleted
 	// it, while this one means a record, or on utxoset such an old spend, was there when
 	// the unwind read — a different operator problem, and folding them would destroy the reappearance counter as the signal

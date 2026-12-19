@@ -776,17 +776,10 @@ var (
 
 // installRetireLaneIndex installs a lane index of a main chain of heights 1 to 450, block ID = height,
 // folding at the 288 retention, holding retirePositions, with fork block 5000 at height 410 off 409.
-func installRetireLaneIndex(t *testing.T) {
+func installRetireLaneIndex(t *testing.T) *lane.Index {
 	t.Helper()
 
-	hash := func(id uint32) chainhash.Hash {
-		var h chainhash.Hash
-		binary.LittleEndian.PutUint32(h[:], id)
-		h[31] = 5
-
-		return h
-	}
-
+	hash := retireBlockHash
 	rowsOf := func(positions ...uint64) []lane.MapRow {
 		byLane := map[uint8]*roaring64.Bitmap{}
 
@@ -826,6 +819,17 @@ func installRetireLaneIndex(t *testing.T) {
 
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	return idx
+}
+
+// retireBlockHash is the hash of block id in installRetireLaneIndex's chain.
+func retireBlockHash(id uint32) chainhash.Hash {
+	var h chainhash.Hash
+	binary.LittleEndian.PutUint32(h[:], id)
+	h[31] = 5
+
+	return h
 }
 
 // retireFixture is a waiting parent created at 1,000 and five waiting children, each spending one of
@@ -926,7 +930,7 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		// warns is part of the warning a pass at lanes logs when the lane rule cannot run.
 		warns string
 	}{
-		{name: "lanes", lanes: true, install: installRetireLaneIndex, retires: true},
+		{name: "lanes", lanes: true, install: func(t *testing.T) { installRetireLaneIndex(t) }, retires: true},
 		{name: "lanes, index not ready", lanes: true, notReady: true, warns: "lane index is not ready", install: func(t *testing.T) {
 			lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100))
 			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
@@ -934,8 +938,8 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		{name: "lanes, no reader", lanes: true, warns: "no lane reader runs", install: func(t *testing.T) {
 			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 		}},
-		{name: "lanes, no lane column", lanes: true, noColumn: true, warns: "no lane_position column", install: installRetireLaneIndex},
-		{name: "shadow", install: installRetireLaneIndex},
+		{name: "lanes, no lane column", lanes: true, noColumn: true, warns: "no lane_position column", install: func(t *testing.T) { installRetireLaneIndex(t) }},
+		{name: "shadow", install: func(t *testing.T) { installRetireLaneIndex(t) }},
 	}
 
 	for _, tc := range cases {
@@ -1352,6 +1356,45 @@ func TestLanesReorgPastTheSettleDepthReplaysAKeptTransaction(t *testing.T) {
 	_, _, err = s.SpendAndCreate(ctx, f.shallow, 1_728, utxo.WithLanePosition(retireShallowPos))
 	require.ErrorIs(t, err, errors.ErrTxExists, "the replay after a 150-block reorg finds the transaction still there, not a pruned spend (78)")
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
+}
+
+// A reorg of 151 blocks, past the old fold depth of 100 and short of the lane depth of 288, moves the
+// shallow transaction's block off the main chain: the index takes it in place, the transaction is
+// judged off the chain, its identity row stays, and it still reads back whole.
+func TestLanesReorgShorterThanTheLaneDepthKeepsTheMovedBackTransaction(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	idx := installRetireLaneIndex(t)
+	f := newRetireFixture(t, s, ctx)
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	// A fork from block 299 to height 451 that takes only filler positions, not the shallow
+	// transaction's, which block 300 took.
+	for h := uint32(300); h <= 451; h++ {
+		parent := retireBlockHash(6_000 + h - 1)
+		if h == 300 {
+			parent = retireBlockHash(299)
+		}
+
+		rows, err := lane.BuildMapRows(250, roaring64.BitmapOf(uint64(6_000+h)))
+		require.NoError(t, err)
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 6_000 + h, Height: h, Hash: retireBlockHash(6_000 + h), Parent: parent}, rows))
+	}
+
+	require.NoError(t, idx.SetTip(retireBlockHash(6_451)), "the index holds the 151 blocks the reorg takes back")
+	require.Equal(t, uint32(451), lanereader.Current().Snapshot().TipHeight())
+	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneKeep, Reason: lanereader.ReasonParentOffChain},
+		lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity).Retire(retireShallowPos, false, 1_728),
+		"only a block now off the main chain took the moved-back transaction")
+
+	_, err := s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "block 150 is still on the main chain, 301 deep, and its transaction is retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow), "the moved-back transaction keeps its identity row")
+
+	meta, err := s.Get(ctx, f.shallow.TxIDChainHash(), fields.Tx)
+	require.NoError(t, err)
+	require.Equal(t, f.shallow.TxID(), meta.Tx.TxID(), "the moved-back transaction reads back whole for block assembly")
 }
 
 // A settled transaction created fewer than the retention blocks below the pruner's height stays; one
