@@ -133,7 +133,7 @@ Usage: teranode-cli <command> [options]
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
-| `prepare-lane-schema`| Install the UTXO store's lane columns, empty,  | none                                                             |
+| `prepare-lane-schema`| Install the UTXO store's lane columns, empty   | none                                                             |
 |                      | (node must be stopped; run as the tables'      |                                                                  |
 |                      | owner)                                         |                                                                  |
 | `rewindblockchain`   | Rewind blockchain DB, UTXO store and subtree   | `--target-height` - Height to rewind to (default: Block Assembly's saved height) |

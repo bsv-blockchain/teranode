@@ -791,8 +791,9 @@ func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, on bool) (bool, er
 // three openLaneColumns opens: parent_lane_positions on every table that carries a record's
 // payload (parents), and lane_position on utxo and spend_journal (coins). It only looks. These
 // columns arrive with PrepareLaneSchema, run as the table owner with the node stopped, so a store
-// opened with lane positions on but without them writes what it can and counts the rest. Each needs
-// the identity columns too, because the statements that write them are the lane forms.
+// opened at shadow without them writes what it can and counts the rest, and New refuses to open at
+// lanes without them. Each needs the identity columns too, because the statements that write them are
+// the lane forms.
 func openLaneCopyColumns(ctx context.Context, pool *pgxpool.Pool, laneColumn bool) (parents, coins bool, err error) {
 	if !laneColumn {
 		return false, false, nil

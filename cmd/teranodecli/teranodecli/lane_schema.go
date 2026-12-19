@@ -18,8 +18,8 @@ every teranode process of the node stopped, as a database role that owns the tab
 store at off whatever utxostore_laneMigration says, so it also installs the columns a utxoset store at
 lanes refuses to open without. On a new database, opening the store can create its base schema and its
 metadata rows. The command takes no arguments and is safe to run again. The lane columns it adds are
-empty: it fills no existing row. Start the node's processes afterwards so each sees the same schema. The blockchain store's lane tables are not this command's: every start of
-the blockchain service creates them when its database role may CREATE. A role without CREATE needs
+empty: it fills no existing row. Start the node's processes afterwards so each sees the same schema.
+The blockchain store's lane tables are not this command's: every start of the blockchain service creates them when its database role may CREATE. A role without CREATE needs
 the database owner to create the lane tables and the lane_map_lane_last and lane_floor_anchor indexes first, then grant
 SELECT and INSERT on lane_gap and the three lane_conversion tables, SELECT, INSERT and DELETE on
 lane_map, whose rows for a block convert-lane-history rewrites when it writes positions on utxoset,
