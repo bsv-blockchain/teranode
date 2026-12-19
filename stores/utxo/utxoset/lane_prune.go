@@ -132,12 +132,7 @@ func (s *Store) newLaneJournalJudge(carry *copyForwardSet, retiring int) *laneJo
 		return nil
 	}
 
-	var retention uint32
-	if s.settings != nil {
-		retention = s.settings.GlobalBlockHeightRetention
-	}
-
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxoset, retention)
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxoset, s.replayRetention())
 	if j == nil {
 		return nil
 	}

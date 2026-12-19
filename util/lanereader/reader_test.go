@@ -971,6 +971,11 @@ func TestReaderFloorAnswersBelowIt(t *testing.T) {
 		require.Equal(t, uint32(2), s.AnchorHeight())
 		require.Equal(t, 0, s.Stats().Rows)
 
+		deeper := newReader(ulogger.TestLogger{}, store, 2)
+		deeper.foldDepth = 3 // as StartConnecting sets it from a retention above the settle depth
+		follow(t, deeper)
+		require.Equal(t, uint32(1), deeper.Snapshot().AnchorHeight(), "the build anchors at the fold depth, not the settle depth")
+
 		v := r.MainView()
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(2, 11)))
 		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(2, 12)), "a hole stays listed")

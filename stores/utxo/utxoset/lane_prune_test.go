@@ -770,6 +770,8 @@ var (
 	// inside the retention and exactly one retention below the pruner's height.
 	retireLatePos = lane.Pack(7, 407)
 	retireEdgePos = lane.Pack(7, 408)
+	// retireMidPos is block 200's position, 250 deep at tip 450: past 200 blocks, short of 288.
+	retireMidPos = lane.Pack(7, 411)
 )
 
 // installRetireLaneIndex installs a lane index of a main chain of heights 1 to 450, block ID = height,
@@ -809,7 +811,7 @@ func installRetireLaneIndex(t *testing.T) {
 		return rows
 	}
 
-	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos, retireLatePos, retireEdgePos}, 300: {retireShallowPos}}
+	took := map[uint32][]uint64{150: {retireParentPos, retireSettledPos, retireLatePos, retireEdgePos}, 200: {retireMidPos}, 300: {retireShallowPos}}
 
 	idx := lane.NewIndex(288)
 
@@ -1306,6 +1308,31 @@ func TestLanesSpendOnlyUnwindOfARetiredTransactionKeepsItsInputsSpent(t *testing
 	require.True(t, ok, "the unwind is refused, got %v", err)
 	require.Equal(t, utxo.UnwindUnownedRecord, unwindErr.Outcome)
 	require.Zero(t, rowCount(t, s, ctx, "utxo", f.parent), "the output the settled transaction spent stays spent")
+}
+
+// The retirement reads the store's retention, global_blockHeightRetention plus the adjustment: at
+// 200 plus 88 a transaction whose block is 250 deep, or one created 268 blocks back, stays.
+func TestLanesRetirementUsesTheAdjustedRetention(t *testing.T) {
+	s, ctx, f := newLanesRetireStore(t)
+
+	ts := *s.settings
+	ts.GlobalBlockHeightRetention, ts.UtxoStore.BlockHeightRetentionAdjustment = 200, 88
+	s.settings = &ts
+	require.EqualValues(t, 288, s.replayRetention(), "the retention New resolved, the adjustment included")
+
+	mid := mkTx(t, 1, 7_700)
+	_, err := s.Create(ctx, mid, 1_000, utxo.WithLanePosition(retireMidPos))
+	require.NoError(t, err)
+
+	late := mkTx(t, 1, 7_500)
+	_, err = s.Create(ctx, late, 1_460, utxo.WithLanePosition(retireLatePos))
+	require.NoError(t, err)
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.settled), "300 deep and created 728 back: retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", mid), "its block is 250 deep, short of 288")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", late), "created 268 blocks back, short of 288")
 }
 
 // A transaction whose block is 101 to 287 blocks deep keeps its identity row, so a reorg that deep
