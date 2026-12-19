@@ -1292,9 +1292,8 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 	return listed
 }
 
-// A row insert at least the late-row depth below the highest block, or under a stored floor's anchor
-// on its chain, deletes its lanes' floors at or above the block and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
-// insert and delete) or an unreadable count leaves neither the rows, the delete nor the count.
+// A late row insert deletes its lanes' floors at or above the block and bumps the count, so floors
+// computed before it are refused; a failed delete or an unreadable count leaves no rows, delete or count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	// Not parallel: a case holds laneWriteMu, which every SQLite store in the package shares, for 500 ms.
 

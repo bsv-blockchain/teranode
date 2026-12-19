@@ -274,7 +274,8 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 
 			mockStore := new(utxostore.MockUtxostore)
 			mockBC := &blockchain.Mock{}
-			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32{7}, nil).Once()
+			// A lane depth under 1,000 still reads the 1,000 newest block IDs.
+			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(1000)).Return([]uint32{7}, nil).Once()
 			iter := new(utxostore.MockUnminedTxIterator)
 			txHash := chainhash.HashH([]byte(tc.name))
 			iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{Node: &subtreepkg.Node{Hash: txHash}, LanePosition: tc.position}}, nil).Once()

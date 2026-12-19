@@ -118,9 +118,9 @@ func Install(t testing.TB, opts Options) *lanereader.Reader {
 	return r
 }
 
-// DepthCase is one row of the lane depth table. Every user of settings.LaneDepth is tested against
-// the same rows: the index's fold, the floor anchor, the floor keep and the pruner's lane rule, so
-// none of them can drift from the others.
+// DepthCase is one row of the lane depth table. The index's fold, the floor anchor, the floor keep,
+// the pruner's lane rule and Aerospike's push-back are tested against the same rows, so none of them
+// can drift from the others.
 type DepthCase struct {
 	Name       string
 	Retention  uint32 // global_blockHeightRetention

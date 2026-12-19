@@ -137,8 +137,9 @@ func (s *Settings) LaneDepthLowered() string {
 	return fmt.Sprintf("utxostore_allowRetentionBelowReorgDepth lowers the lane index depth to the UTXO store retention %d, below the coinbase maturity %d: the index folds, the floors anchor and the pruner's lane rule settles at %d blocks, so a reorg deeper than %d blocks fails", depth, maturity, depth, depth)
 }
 
-// laneDepthBeforeRetention is the fixed lane depth before it followed the UTXO store retention
-// (lane.DefaultSettleDepth): a floor writer still running that release anchors this far below its tip.
+// laneDepthBeforeRetention is the fixed lane depth before it followed the UTXO store retention (100,
+// the former util/lane settle depth): a floor writer still running that release anchors this far
+// below its tip.
 const laneDepthBeforeRetention = 100
 
 // LaneLateRowDepth is how far below the highest stored block a block must be for a lane map row

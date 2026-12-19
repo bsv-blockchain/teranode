@@ -2263,7 +2263,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 
 // loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
 // lanes, a saved tip at or below the lane index's floor anchor (block assembly was down while the
-// chain moved past the settle depth) can never be judged, so the start leaves the load to a reset onto
+// chain moved past the lane depth) can never be judged, so the start leaves the load to a reset onto
 // the current tip, as a reset whose reload failed is retried (retryFailedUnminedReload), at the first
 // heartbeat tick. Start also asks for a first reconcile, which moves block assembly over the blocks it
 // missed, their coinbases included, when it succeeds; if it has not, the reset does. Until the reset's

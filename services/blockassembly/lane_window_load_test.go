@@ -593,7 +593,7 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
-// Block assembly was down while the chain moved past the settle depth, so the lane index's floor
+// Block assembly was down while the chain moved past the lane depth, so the lane index's floor
 // anchor (910) is above its saved tip and can never judge that tip's chain: the start leaves the load
 // at once to a reset onto the current tip, whether the index still holds the tip block or not.
 func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
