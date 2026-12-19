@@ -1003,9 +1003,13 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 	spendHeight := sc.lost.Height + uint32(tSettings.ChainCfgParams.CoinbaseMaturity) //nolint:gosec // small chain constant
 	sc.cbChildTxs = make([]*bt.Tx, sc.cfg.coinbaseChildren)
 
+	// the oldest lost block's coinbase, which is the tip's when one block is lost: a check of only the tip
+	// would miss the children of an older one
+	spent := sc.lostChain[0].CoinbaseTx
+
 	for i := range sc.cbChildTxs {
 		child := bt.NewTx()
-		require.NoError(t, child.From(sc.lost.CoinbaseTx.TxIDChainHash().String(), uint32(i), sc.lost.CoinbaseTx.Outputs[i].LockingScript.String(), sc.lost.CoinbaseTx.Outputs[i].Satoshis)) //nolint:gosec // small index
+		require.NoError(t, child.From(spent.TxIDChainHash().String(), uint32(i), spent.Outputs[i].LockingScript.String(), spent.Outputs[i].Satoshis)) //nolint:gosec // small index
 		child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{})
 		child.Outputs = []*bt.Output{{Satoshis: 49_0000_0000, LockingScript: bscript.NewFromBytes([]byte{0x6a, 0x08, byte(i), byte(i >> 8), 0, 0, 0, 0, 0, 0})}}
 

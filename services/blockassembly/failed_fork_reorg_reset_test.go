@@ -330,7 +330,12 @@ func TestFailedForkReorgAndReset_NextPassResetsAndKeepsTheMovedBackTx(t *testing
 	f := newFailedForkReorgBA(t)
 	f.failForkReorgThenItsReset(t)
 
-	err := f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+	// neither the failed reorg nor its failed reset finished, so the start stays counted
+	record, err := f.ba.blockchainClient.GetState(t.Context(), ReorgAttemptStateKey)
+	require.NoError(t, err)
+	require.Equal(t, reorgAttemptState(f.tipA.Hash(), 1), record)
+
+	err = f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
 	require.ErrorIs(t, err, errors.ErrBlockAssemblyReset, "the next pass resets instead of reorging the rolled-back state")
 
 	tip, _ := f.ba.CurrentBlock()
@@ -456,6 +461,7 @@ func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *test
 		{"started once before", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.tipA.Hash(), 1) }, true},
 		{"started twice before", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.tipA.Hash(), 2) }, false},
 		{"a reorg away from another tip started twice", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.forkF.Hash(), 2) }, true},
+		{"a record of another length", func(*failedForkReorgBA) []byte { return []byte{1, 2, 3} }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFailedForkReorgBA(t)
@@ -481,7 +487,7 @@ func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *test
 				require.NoError(t, err)
 
 				want := uint32(1)
-				if prior := tc.before(f); prior != nil && bytes.Equal(prior[:chainhash.HashSize], f.tipA.Hash()[:]) {
+				if prior := tc.before(f); len(prior) == chainhash.HashSize+4 && bytes.Equal(prior[:chainhash.HashSize], f.tipA.Hash()[:]) {
 					want = binary.LittleEndian.Uint32(prior[chainhash.HashSize:]) + 1
 				}
 

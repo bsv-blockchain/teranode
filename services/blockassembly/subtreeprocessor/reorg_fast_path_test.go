@@ -24,6 +24,7 @@ import (
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -458,9 +459,12 @@ func fastPathDeclineCases() map[string]struct {
 		"removeMap holds a lost transaction also pending": {"remove_map_overlap", func(cfg *reorgScenarioConfig) { cfg.removeMapLost = 3 }},
 		"removeMap holds raw D1":                          {"remove_map_overlap", func(cfg *reorgScenarioConfig) { cfg.removeMapD1 = 5 }},
 		"pending children of the coinbase":                {"coinbase_children", func(cfg *reorgScenarioConfig) { cfg.coinbaseChildren = 3 }},
-		"a duplicate pending hash":                        {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
-		"conflict in the lost block":                      {"conflicting_back", func(cfg *reorgScenarioConfig) { cfg.conflictsInLost = 2 }},
-		"conflict in a winning block":                     {"conflicting_forward", func(cfg *reorgScenarioConfig) { cfg.conflictsInWinner = 2 }},
+		"pending children of an older lost block's coinbase": {"coinbase_children", func(cfg *reorgScenarioConfig) {
+			cfg.coinbaseChildren, cfg.lostBlocks = 3, 2
+		}},
+		"a duplicate pending hash":    {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
+		"conflict in the lost block":  {"conflicting_back", func(cfg *reorgScenarioConfig) { cfg.conflictsInLost = 2 }},
+		"conflict in a winning block": {"conflicting_forward", func(cfg *reorgScenarioConfig) { cfg.conflictsInWinner = 2 }},
 		"every forward block empty": {"empty_forward_block", func(cfg *reorgScenarioConfig) {
 			cfg.noWinnerBlocks, cfg.emptyForwardFirst, cfg.emptyForwardLast = true, true, true
 			cfg.lostInWinners, cfg.pendingInWinners, cfg.winnerOnly = 0, 0, 0 // nothing is mined forward
@@ -496,8 +500,20 @@ func TestReorgDifferential_FastPathAppliesToTheForksOfALargeNetwork(t *testing.T
 		"two lost blocks with lane positions": func(cfg *reorgScenarioConfig) {
 			cfg.lostBlocks, cfg.lanePositions = 2, true
 		},
+		"the winners mine all of the pending set and all of the lost block": func(cfg *reorgScenarioConfig) {
+			cfg.pendingInWinners, cfg.lostInWinners, cfg.lostAlsoPending, cfg.pendingSpendsLost, cfg.hitsAtFront = 1, 1, 0, 0, true
+		},
+		"the winners mine all of the pending set, two lost blocks": func(cfg *reorgScenarioConfig) {
+			cfg.pendingInWinners, cfg.lostBlocks, cfg.lostAlsoPending, cfg.pendingSpendsLost, cfg.hitsAtFront = 1, 2, 0, 0, true
+		},
+		"a coinbase-only lost block among three": func(cfg *reorgScenarioConfig) {
+			cfg.lost, cfg.lostBlocks, cfg.lostInWinners, cfg.lostAlsoPending, cfg.pendingSpendsLost = 2, 3, 0, 0, 1
+		},
+		"four lost blocks": func(cfg *reorgScenarioConfig) {
+			cfg.lostBlocks, cfg.hitsAtFront, cfg.pendingInWinners = 4, true, 0.7
+		},
 	} {
-		for _, disk := range []bool{false, true} {
+		for _, disk := range differentialTxMaps() {
 			t.Run(fmt.Sprintf("%s/disk=%v", name, disk), func(t *testing.T) {
 				t.Parallel()
 
@@ -519,6 +535,7 @@ type pendingSetMinedClient struct {
 
 	sc           *reorgScenario
 	deadline     time.Time
+	onRelease    func() // called on the poll that ends the wait after the plan, when set
 	planned      atomic.Bool
 	timedOut     atomic.Bool
 	appliedEarly atomic.Bool
@@ -539,6 +556,10 @@ func (c *pendingSetMinedClient) GetBlocksMinedNotSet(ctx context.Context) ([]*mo
 
 	switch {
 	case c.planned.Load():
+		if c.onRelease != nil {
+			c.onRelease()
+		}
+
 		return nil, nil
 	case time.Now().After(c.deadline):
 		c.timedOut.Store(true)
@@ -566,6 +587,29 @@ func TestReorgDifferential_FastPathPlansWhileSetMinedIsPending(t *testing.T) {
 	require.True(t, client.planned.Load(), "the fast path read the lost block's header")
 	require.False(t, client.timedOut.Load(), "the plan ran only after the wait for setMined")
 	require.False(t, client.appliedEarly.Load(), "the lost block's coinbase was removed before setMined was done")
+}
+
+// Both paths ask for the running cap of the new tip once the reorg is done, so the next block's walk
+// and the arrivals are held to it rather than to the cap of the block moved back.
+func TestReorgScenario_BothPathsAskForTheNewTipsCap(t *testing.T) {
+	t.Parallel()
+
+	for name, path := range map[string]reorgPath{"slow": slowReference, "fast": fastReorgPath} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := smallScenarioConfig()
+			cfg.lanePositions = true
+			sc := newReorgScenario(t, cfg)
+			sc.stp.laneCapRead = func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) { return &lane.Cap{}, nil }
+
+			require.NoError(t, path(t, sc))
+
+			read := sc.stp.capNextRead.Load()
+			require.NotNil(t, read, "a cap read is asked for")
+			require.Equal(t, sc.forward[len(sc.forward)-1].Hash(), read.hash)
+		})
+	}
 }
 
 // No decline reason depends on the map type, so the disk map runs only under heavy tests.
@@ -751,6 +795,33 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 		reorgMemoryStats = func() (uint64, int64) { return uint64(limit*3/4) - 200_000, limit }
 
 		requireFastPathDeclines(t, cfg, "memory")
+	})
+
+	t.Run("the heap grows while setMined is pending", func(t *testing.T) {
+		// the plan fits; by the end of the wait the intake has filled the heap, and the apply is refused
+		var grown atomic.Bool
+
+		reorgMemoryStats = func() (uint64, int64) {
+			if grown.Load() {
+				return 800 << 20, 1 << 30
+			}
+
+			return 1 << 20, 1 << 30
+		}
+
+		var rec fastPathRun
+
+		requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
+			sc.stp.blockchainClient = &pendingSetMinedClient{
+				ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second),
+				onRelease: func() { grown.Store(true) },
+			}
+
+			return recordingFastPath(&rec)(t, sc)
+		})
+
+		require.False(t, rec.applied)
+		require.Equal(t, []string{"memory"}, rec.reasons)
 	})
 
 	t.Run("the lost block tips it over", func(t *testing.T) {
@@ -1615,6 +1686,15 @@ func TestReorgDifferential_FastPathDeclinesWhenTheTxEraRefusesTheLostBlock(t *te
 
 	require.NoError(t, recordingFastPath(&rec)(t, sc))
 	require.NotContains(t, rec.reasons, "tx_era")
+
+	// with several lost blocks each is held to the era: here the tip is in it and the older block is not
+	multi := cfg
+	multi.lostBlocks = 2
+	eraFromTip := func(sc *reorgScenario) { sc.stp.txEra.Store(&txEra{lo: sc.lost.Height, hi: sc.lost.Height + 100}) }
+	rec = fastPathRun{}
+
+	requireReorgEquivalent(t, multi, withSetup(slowReference, eraFromTip), withSetup(recordingFastPath(&rec), eraFromTip))
+	require.Equal(t, []string{"tx_era"}, rec.reasons)
 }
 
 func TestReorgDifferential_FastPathDeclinesWhenADroppedTxExists(t *testing.T) {

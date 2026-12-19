@@ -95,6 +95,23 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 	defer stp.endReorgReservation()
 
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
+
+	// the plan only read; the apply waits for the blocks being processed (setMined) like the slow path
+	if plan != nil && stp.awaitPendingBlocks != nil {
+		if err := stp.awaitPendingBlocks(); err != nil {
+			stp.releaseForkPrepared()
+
+			return nil, err
+		}
+
+		// The gate sampled the heap before that wait, which on a large network lasts minutes while the
+		// intake queue grows by hundreds of millions of transactions. The sets the plan built are in the
+		// heap by now; what the apply has yet to allocate is checked against it again.
+		if !applyMemoryFits(plan) {
+			plan, reason = nil, "memory"
+		}
+	}
+
 	if plan == nil {
 		// the sets prepared for the winners are no use to the slow path, which allocates next: their
 		// builds are cancelled first, and waited for at most retiredBuildWait as the take does, for a
@@ -110,13 +127,6 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 		stp.declineFastPath(reason)
 
 		return nil, nil
-	}
-
-	// the plan only read; the apply waits for the blocks being processed (setMined) like the slow path
-	if stp.awaitPendingBlocks != nil {
-		if err := stp.awaitPendingBlocks(); err != nil {
-			return nil, err
-		}
 	}
 
 	return stp.applyFastReorg(ctx, plan, moveBackBlocks, moveForwardBlocks)
@@ -356,6 +366,19 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	return plan, ""
 }
 
+// applyMemoryFits reports whether the apply's own allocations, the flat copy of effective D1 and the
+// survivors and the subtrees built from it, fit within three quarters of GOMEMLIMIT beside the live heap.
+func applyMemoryFits(plan *fastReorgPlan) bool {
+	live, limit := reorgMemoryStats()
+	if limit <= 0 || limit >= 1<<62 {
+		return true
+	}
+
+	apply := 2 * uint64(len(plan.d1Nodes)+plan.survivors) * fastPathBytesPerPending //nolint:gosec // counts, never negative
+
+	return live+apply <= uint64(limit)/4*3 //nolint:gosec // limit is positive
+}
+
 // coinbaseHasChildren reports whether the lost block's coinbase has a recorded spender. It only reads:
 // the walk removeCoinbaseUtxos does locks the records.
 func (stp *SubtreeProcessor) coinbaseHasChildren(ctx context.Context, block *model.Block) (bool, error) {
@@ -457,76 +480,72 @@ func (stp *SubtreeProcessor) flagPending(plan *fastReorgPlan, suppressed map[cha
 
 // readEffectiveD1 reads the nodes and the inpoints of effective D1 from the lost blocks' subtrees that
 // hold any, and refuses a lost transaction that spends a pending one: the move-back holds such a
-// transaction back behind its parent, which the in-place reorg cannot do.
+// transaction back behind its parent, which the in-place reorg cannot do. effective is in D1's order,
+// block by block, so each block is read and taken from before the next: only one block's subtrees
+// are held at a time, as in the move-back.
 func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReorgPlan, lostChain []*model.Block, effective []reorgDeltaNode) string {
 	if len(effective) == 0 {
 		return ""
 	}
 
-	type subtreeKey struct{ block, subtree int }
+	plan.d1Nodes = make([]subtreepkg.Node, 0, len(effective))
+	plan.d1Inpoints = make([]subtreepkg.TxInpoints, 0, len(effective))
 
-	// one read per lost block that holds effective D1, of only the subtrees that hold some
-	needed := make(map[subtreeKey]int)
-	order := make([][]int, len(lostChain))
+	for from := 0; from < len(effective); {
+		b := effective[from].Block
+		to := from
 
-	for _, node := range effective {
-		key := subtreeKey{node.Block, node.Subtree}
-		if _, ok := needed[key]; !ok {
-			needed[key] = -1
+		// the subtrees of block b that hold effective D1, in order, each read once
+		needed := make(map[int]int)
 
-			order[node.Block] = append(order[node.Block], node.Subtree)
-		}
-	}
+		var order []int
 
-	nodes := make([][][]subtreepkg.Node, len(lostChain))
-	inpoints := make([][][]subtreepkg.TxInpoints, len(lostChain))
+		for ; to < len(effective) && effective[to].Block == b; to++ {
+			if _, ok := needed[effective[to].Subtree]; !ok {
+				needed[effective[to].Subtree] = -1
 
-	for b, subtrees := range order {
-		if len(subtrees) == 0 {
-			continue
+				order = append(order, effective[to].Subtree)
+			}
 		}
 
-		slices.Sort(subtrees)
+		slices.Sort(order)
 
 		lost := lostChain[b]
 		part := &model.Block{Header: lost.Header, Height: lost.Height, ID: lost.ID, TransactionCount: lost.TransactionCount}
 
-		for i, subtree := range subtrees {
-			needed[subtreeKey{b, subtree}] = i
+		for i, subtree := range order {
+			needed[subtree] = i
 
 			part.Subtrees = append(part.Subtrees, lost.Subtrees[subtree])
 		}
 
-		var err error
-
-		if nodes[b], inpoints[b], _, err = stp.moveBackBlockGetSubtrees(ctx, part); err != nil {
+		nodes, inpoints, _, err := stp.moveBackBlockGetSubtrees(ctx, part)
+		if err != nil {
 			stp.logger.Warnf("[reorgInPlace] cannot read the transactions of lost block %s, declining: %v", lost.String(), err)
 
 			return "read_failed"
 		}
-	}
 
-	plan.d1Nodes = make([]subtreepkg.Node, 0, len(effective))
-	plan.d1Inpoints = make([]subtreepkg.TxInpoints, 0, len(effective))
+		for _, d := range effective[from:to] {
+			i := needed[d.Subtree]
 
-	for _, d := range effective {
-		i := needed[subtreeKey{d.Block, d.Subtree}]
-		blockNodes := nodes[d.Block]
+			if d.Node >= len(nodes[i]) || !nodes[i][d.Node].Hash.Equal(d.Hash) {
+				stp.logger.Warnf("[reorgInPlace] subtree %d of lost block %s changed between two reads, declining", d.Subtree, lost.String())
 
-		if d.Node >= len(blockNodes[i]) || !blockNodes[i][d.Node].Hash.Equal(d.Hash) {
-			stp.logger.Warnf("[reorgInPlace] subtree %d of lost block %s changed between two reads, declining", d.Subtree, lostChain[d.Block].String())
-
-			return "read_failed"
-		}
-
-		for _, parent := range inpoints[d.Block][i][d.Node].ParentTxHashes {
-			if stp.currentTxMap.Exists(parent) {
-				return "d1_spends_pending"
+				return "read_failed"
 			}
+
+			for _, parent := range inpoints[i][d.Node].ParentTxHashes {
+				if stp.currentTxMap.Exists(parent) {
+					return "d1_spends_pending"
+				}
+			}
+
+			plan.d1Nodes = append(plan.d1Nodes, nodes[i][d.Node])
+			plan.d1Inpoints = append(plan.d1Inpoints, inpoints[i][d.Node])
 		}
 
-		plan.d1Nodes = append(plan.d1Nodes, blockNodes[i][d.Node])
-		plan.d1Inpoints = append(plan.d1Inpoints, inpoints[d.Block][i][d.Node])
+		from = to
 	}
 
 	return ""
@@ -730,6 +749,10 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	stp.protectQueuedReorgWinners(plan.winners)
 
 	stp.currentBlockHeader.Store(moveForwardBlocks[len(moveForwardBlocks)-1].Header)
+
+	// walks nothing, as an empty block's move does, but the next block's walk and the arrivals are held
+	// to the new tip's cap, as after the slow path's forward steps
+	stp.noteCapRead(moveForwardBlocks[len(moveForwardBlocks)-1])
 	stp.updatePrecomputedMiningData()
 	stp.closeRetiredSubtrees()
 

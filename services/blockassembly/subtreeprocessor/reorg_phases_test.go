@@ -208,6 +208,20 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	want = append(want, "mark_sets", "store_wait", "marks", "announce", "processed_at", "finalize")
 
 	require.Equal(t, want, logger.phases("reorgBlocks"))
+
+	// On the fast path the wait ends after the plan and before the apply, and is recorded once: the
+	// slow path's join after the fast path returns at once.
+	fast := newReorgScenario(t, cfg)
+	fast.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
+	fastLogger := &phaseLogger{}
+	fast.stp.logger = fastLogger
+
+	require.NoError(t, fastReorgPath(t, fast))
+
+	phases := fastLogger.phases("reorgBlocks")
+	require.Equal(t, 1, countOf(phases, "wait_pending_blocks"), "phases: %v", phases)
+	require.Less(t, slices.Index(phases, "fast_gates"), slices.Index(phases, "wait_pending_blocks"), "phases: %v", phases)
+	require.Less(t, slices.Index(phases, "wait_pending_blocks"), slices.Index(phases, "fast_remove_coinbase"), "phases: %v", phases)
 }
 
 // With a disk tx map the reorg releases the retired maps and their log directories before it

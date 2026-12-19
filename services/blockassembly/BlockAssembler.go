@@ -3711,7 +3711,7 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 
 	if reset {
 		// we have an invalid block in the reorg or reorg failed, we need to reset the block assembly and load the unmined transactions again
-		b.logger.Warnf("[BlockAssembler] reorg contains invalid block, resetting block assembly, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocks), len(moveForwardBlocks))
+		b.logger.Warnf("[BlockAssembler] reorg contains an invalid block, failed or was started too often, resetting block assembly, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocks), len(moveForwardBlocks))
 
 		// Only validate inputs when the Reorg itself failed — in that case
 		// getConflictingNodes() may miss conflicts not stored in subtree files and
