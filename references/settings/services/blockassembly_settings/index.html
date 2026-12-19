@@ -7784,7 +7784,7 @@
 <td>uint64</td>
 <td>0</td>
 <td>blockassembly_maxTransactionsInMemory</td>
-<td>Refuse ingest while this many transactions are held in memory (subtrees plus queue); block transactions are not refused; 0 = off</td>
+<td>Refuse ingest while this many transactions are held in memory (subtrees, queue and running-cap drops); block transactions are not refused; 0 = off</td>
 </tr>
 <tr>
 <td>MinedTxSetRetention</td>
@@ -7817,7 +7817,7 @@
 </tbody>
 </table>
 <h2 id="in-memory-transaction-limit">In-Memory Transaction Limit<a class="headerlink" href="#in-memory-transaction-limit" title="Permanent link">&para;</a></h2>
-<p><code>blockassembly_maxTransactionsInMemory</code> caps the transactions block assembly holds in RAM, counted as those already placed in subtrees plus those queued for ingest. It is checked where every transaction enters block assembly, the ingest queue reservation, so it applies to all ingress paths, including the validator's gRPC and HTTP listeners.</p>
+<p><code>blockassembly_maxTransactionsInMemory</code> caps the transactions block assembly holds in RAM, counted as those already placed in subtrees, those queued for ingest, and those the running cap keeps dropped until a block mines them or they expire. It is checked where every transaction enters block assembly, the ingest queue reservation, so it applies to all ingress paths, including the validator's gRPC and HTTP listeners.</p>
 <p>The limit assumes trusted gRPC callers. The <code>InBlock</code> flag on the validator <code>ValidateTransaction</code> request and on block assembly <code>AddTx</code> and <code>AddTxBatch</code> lifts the limit, like the other trust flags on those RPCs. The shipped profile sets <code>security_level_grpc = 0</code>, so an unauthenticated client that can reach the gRPC port can bypass the limit. Operators who expose gRPC must set <code>security_level_grpc</code>.</p>
 <p>A batch that would cross the limit is refused with the same resource-exhausted status as a full ingest queue (<code>blockassembly_maxQueueItems</code>):</p>
 <table>
@@ -7834,7 +7834,7 @@
 </tr>
 <tr>
 <td>Kafka ingest</td>
-<td>Dropped at once, with no in-place retry, because this bound clears when a block connects or a load or reset ends; alert on <code>teranode_validator_shed_dropped_total</code>. Enable <code>validator_kafkaBackpressureEnabled</code> so the backlog waits in Kafka. With it off, every Kafka transaction at the limit, or during a load or reset, is validated, refused, unwound and dropped</td>
+<td>Dropped at once, with no in-place retry, because this bound clears mostly when a block connects or a load or reset ends (only a held arrival the store already reports mined leaves sooner); alert on <code>teranode_validator_shed_dropped_total</code>. Enable <code>validator_kafkaBackpressureEnabled</code> so the backlog waits in Kafka. With it off, every Kafka transaction at the limit, or during a load or reset, is validated, refused, unwound and dropped</td>
 </tr>
 <tr>
 <td>Transaction inside a block (block validation, subtree validation, legacy sync)</td>
@@ -7842,7 +7842,7 @@
 </tr>
 </tbody>
 </table>
-<p>The limit is soft. The count includes transactions dequeued but not yet placed in a subtree, so it does not under-read while a drain pass runs. Transactions inside a block are admitted past the limit, and the overshoot is bounded by the blocks being validated. A batch larger than the whole limit is admitted alone while the node is below it. The clamp floor comes from this pod's <code>blockassembly_sendBatchSize</code>, but validator pods fill batches from their own config. The unmined-transaction reload at startup or reset, and transactions re-added from a reorged block, bypass the queue and are not limited: a node that restarts holding more than the limit loads them all and then refuses new ingest until blocks drain it. The held count reads full from construction of block assembly until its unmined load ends, during every reset, and while a failed reload waits for its retry, so mempool ingest is refused as held for that whole time, whatever the real count.</p>
+<p>The limit is soft. The count includes transactions dequeued but not yet placed in a subtree, so it does not under-read while a drain pass runs. Transactions inside a block are admitted past the limit, and the overshoot is bounded by the blocks being validated. A transaction the running cap holds as it arrives, for a parent over the cap, never reaches the queue reservation, so the limit does not refuse it; it is counted once held. A batch larger than the whole limit is admitted alone while the node is below it. The clamp floor comes from this pod's <code>blockassembly_sendBatchSize</code>, but validator pods fill batches from their own config. The unmined-transaction reload at startup or reset, and transactions re-added from a reorged block, bypass the queue and are not limited: a node that restarts holding more than the limit loads them all and then refuses new ingest until blocks drain it. The held count reads full from construction of block assembly until its unmined load ends, during every reset, and while a failed reload waits for its retry, so mempool ingest is refused as held for that whole time, whatever the real count.</p>
 <p>A value below one drain pass plus the coinbase placeholder is clamped up with a warning. Budget roughly 1KB of RAM per transaction when sizing.</p>
 <h3 id="early-shed-at-the-limit">Early shed at the limit<a class="headerlink" href="#early-shed-at-the-limit" title="Permanent link">&para;</a></h3>
 <p>A validator polls block assembly's held count and limit with the same queue-stats call as the Kafka backpressure controller, and shares that reading when the controller runs. Backpressure does not have to be enabled. While the held count is at the limit, the validator refuses an ingest transaction, one that did not arrive inside a block, before any UTXO store work. The refusal carries the same held marker as block assembly's own, so the Kafka handler, subtree validation, gRPC and HTTP treat it as a held shed: not invalid, counted once in <code>teranode_validator_held_limit_shed_transactions</code>, and warned at a bounded rate. A transaction inside a block is never refused early. The reading can lag by one poll interval, so a transaction that crosses the limit between two polls still takes the refusal and unwind in the table above. The gate fails open: with no fresh reading, no reported limit or a failed read, the validator takes the ordinary path.</p>
