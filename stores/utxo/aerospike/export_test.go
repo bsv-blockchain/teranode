@@ -346,3 +346,12 @@ func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Re
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
+
+// ShortenHoldsNoRecordsWait reads the set's count again at most tries times, wait apart, until the
+// test ends.
+func ShortenHoldsNoRecordsWait(t *testing.T, tries int, wait time.Duration) {
+	origTries, origWait := holdsNoRecordsTries, holdsNoRecordsWait
+	holdsNoRecordsTries, holdsNoRecordsWait = tries, wait
+
+	t.Cleanup(func() { holdsNoRecordsTries, holdsNoRecordsWait = origTries, origWait })
+}

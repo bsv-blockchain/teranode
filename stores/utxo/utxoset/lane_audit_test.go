@@ -706,3 +706,22 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 		{What: audit.CoinWithoutPosition, N: 1},
 	}, found, "counts %v", tally.Counts)
 }
+
+// A node starting from nothing needs the store shown empty: a store that holds one transaction does
+// not count as empty, whichever table holds it.
+func TestHoldsNoRecordsUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+
+	empty, err := s.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.True(t, empty, "a new store holds nothing")
+
+	_, err = s.Create(ctx, mkTx(t, 1, 5_000), 100)
+	require.NoError(t, err)
+
+	empty, err = s.HoldsNoRecords(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+}

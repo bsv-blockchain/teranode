@@ -9,8 +9,10 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -753,4 +755,113 @@ func auditSlots(bins aerospike.BinMap, tally *audit.Tally) {
 			tally.Inc(audit.SlotInvalid, 1)
 		}
 	}
+}
+
+// holdsNoRecordsTries and holdsNoRecordsWait bound how long HoldsNoRecords waits out the probe
+// records a starting process writes and deletes within moments (detectNativeOpSupport,
+// probeConflictingIndex). Vars so a test can shorten them.
+var (
+	holdsNoRecordsTries = 10
+	holdsNoRecordsWait  = 500 * time.Millisecond
+)
+
+// holdsNoRecordsProbeSlack is how many objects past the health check's record a read may count and
+// still be read again: probe records come and go, while a store that holds transactions counts more.
+const holdsNoRecordsProbeSlack = 16
+
+// HoldsNoRecords implements utxo.RecordlessProber from the set's object count, which every node
+// reports through the info protocol, so it reads no record and starts no scan. Every node must
+// answer. The health check's record (Health) is the one record the store keeps for itself, so it is
+// allowed once on each copy, by the namespace's effective replication factor. A starting process's
+// probe records live for moments, so a small excess is read again, up to holdsNoRecordsTries times,
+// and any read that counts nothing past the health record proves the set empty: a transaction
+// record, once written, is never in a set that counts no object.
+func (s *Store) HoldsNoRecords(ctx context.Context) (bool, error) {
+	for try := 1; ; try++ {
+		objects, allowed, err := s.setObjectsPastHealth()
+		if err != nil {
+			return false, err
+		}
+
+		if objects <= allowed {
+			return true, nil
+		}
+
+		if objects > allowed+holdsNoRecordsProbeSlack || try >= holdsNoRecordsTries {
+			s.logger.Infof("[lane] the UTXO set %s.%s counts %d objects, %d of them allowed for the health check's record, so it holds transaction records", s.namespace, s.setName, objects, allowed)
+			return false, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(holdsNoRecordsWait):
+		}
+	}
+}
+
+// setObjectsPastHealth returns the set's objects summed over every node, and how many of them the
+// health check's record accounts for: its copies when it exists, by the smallest effective
+// replication factor any node reports (one when none does), otherwise none.
+func (s *Store) setObjectsPastHealth() (objects, allowed int, err error) {
+	nodes := s.client.GetNodes()
+	if len(nodes) == 0 {
+		return 0, 0, errors.NewStorageError("no aerospike node to ask how many objects the UTXO set holds")
+	}
+
+	setCommand := "sets/" + s.namespace + "/" + s.setName
+	nsCommand := "namespace/" + s.namespace
+	replication := 0
+
+	for _, node := range nodes {
+		info, infoErr := node.RequestInfo(aerospike.NewInfoPolicy(), setCommand, nsCommand)
+		if infoErr != nil {
+			return 0, 0, errors.NewStorageError("could not read %s from node %s", setCommand, node.GetName(), infoErr)
+		}
+
+		// A set never written reports nothing, which is no object.
+		n, _ := setStat(info[setCommand], "objects")
+		objects += n
+
+		if rf, ok := infoStat(info[nsCommand], "effective_replication_factor"); ok && rf > 0 && (replication == 0 || rf < replication) {
+			replication = rf
+		}
+	}
+
+	if objects == 0 {
+		return 0, 0, nil
+	}
+
+	key, err := aerospike.NewKey(s.namespace, s.setName, "key")
+	if err != nil {
+		return 0, 0, errors.NewProcessingError("could not build the health check's key", err)
+	}
+
+	exists, err := s.client.Exists(nil, key)
+	if err != nil {
+		return 0, 0, errors.NewStorageError("could not read whether the health check's record exists", err)
+	}
+
+	if !exists {
+		return objects, 0, nil
+	}
+
+	return objects, max(replication, 1), nil
+}
+
+// setStat reads one integer statistic from a sets info response, whose name=value pairs are
+// separated by colons, or by semicolons on some servers.
+func setStat(response, name string) (int, bool) {
+	for _, pair := range strings.FieldsFunc(response, func(r rune) bool { return r == ':' || r == ';' }) {
+		key, value, found := strings.Cut(pair, "=")
+		if !found || key != name {
+			continue
+		}
+
+		n, err := strconv.Atoi(value)
+
+		return n, err == nil
+	}
+
+	return 0, false
 }

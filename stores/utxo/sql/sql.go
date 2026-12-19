@@ -482,6 +482,18 @@ func wrapDriverFault(err *error) {
 	*err = errors.NewStorageError("utxo store database fault", e)
 }
 
+// HoldsNoRecords implements utxo.RecordlessProber: the transactions table, which holds a row for
+// every transaction record, has none. EXISTS stops at the first row it finds.
+func (s *Store) HoldsNoRecords(ctx context.Context) (bool, error) {
+	var exists bool
+
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM transactions)").Scan(&exists); err != nil {
+		return false, errors.NewStorageError("could not read whether the UTXO store holds a transaction", err)
+	}
+
+	return !exists, nil
+}
+
 // Health checks the database connection and returns status information.
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (_ int, _ string, err error) {
 	defer wrapDriverFault(&err)

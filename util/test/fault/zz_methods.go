@@ -139,6 +139,7 @@ var methodErrors = map[string]map[string]bool{
 	"QueryOldUnminedTransactions":          {StoreUTXO: true},
 	"QueryStaleCreatingTxs":                {StoreUTXO: true},
 	"ReAssignUTXO":                         {StoreUTXO: true},
+	"RecordFreshLaneConversion":            {StoreBlockchain: true, StoreBlockchainStore: true},
 	"ReleaseConflictLocks":                 {StoreUTXO: true},
 	"ReleaseLaneLease":                     {StoreBlockchain: true, StoreBlockchainStore: true},
 	"ReleaseRollbackHold":                  {StoreUTXO: true},

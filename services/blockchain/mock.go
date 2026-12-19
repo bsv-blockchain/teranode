@@ -778,6 +778,13 @@ func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
 	return args.Bool(0), args.Error(1)
 }
 
+// RecordFreshLaneConversion mocks the RecordFreshLaneConversion method
+func (m *Mock) RecordFreshLaneConversion(ctx context.Context) error {
+	args := m.Called(ctx)
+
+	return args.Error(0)
+}
+
 // LaneCap mocks the LaneCap method
 func (m *Mock) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	args := m.Called(ctx, target, height)

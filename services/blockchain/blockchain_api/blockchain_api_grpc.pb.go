@@ -76,6 +76,7 @@ const (
 	BlockchainAPI_GetNewestLaneFloors_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetNewestLaneFloors"
 	BlockchainAPI_GetLaneMapRowsEndingAboveFloors_FullMethodName     = "/blockchain_api.BlockchainAPI/GetLaneMapRowsEndingAboveFloors"
 	BlockchainAPI_GetLaneConversionFinished_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneConversionFinished"
+	BlockchainAPI_RecordFreshLaneConversion_FullMethodName           = "/blockchain_api.BlockchainAPI/RecordFreshLaneConversion"
 	BlockchainAPI_GetBestBlockHeader_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
 	BlockchainAPI_CheckBlockIsInCurrentChain_FullMethodName          = "/blockchain_api.BlockchainAPI/CheckBlockIsInCurrentChain"
 	BlockchainAPI_CheckBlockIsAncestorOfBlock_FullMethodName         = "/blockchain_api.BlockchainAPI/CheckBlockIsAncestorOfBlock"
@@ -227,6 +228,8 @@ type BlockchainAPIClient interface {
 	GetLaneMapRowsEndingAboveFloors(ctx context.Context, in *GetLaneMapRowsEndingAboveFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
 	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
 	GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error)
+	// RecordFreshLaneConversion records the historical lane conversion complete for a node starting from nothing, with an empty segment at the genesis block. It refuses a store holding any block above genesis or any other segment. The caller has proved the UTXO store holds no record.
+	RecordFreshLaneConversion(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error)
 	// CheckBlockIsInCurrentChain verifies if specified blocks are in the main chain.
@@ -831,6 +834,16 @@ func (c *blockchainAPIClient) GetLaneConversionFinished(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *blockchainAPIClient) RecordFreshLaneConversion(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, BlockchainAPI_RecordFreshLaneConversion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) GetBestBlockHeader(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetBlockHeaderResponse)
@@ -1358,6 +1371,8 @@ type BlockchainAPIServer interface {
 	GetLaneMapRowsEndingAboveFloors(*GetLaneMapRowsEndingAboveFloorsRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
 	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
 	GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error)
+	// RecordFreshLaneConversion records the historical lane conversion complete for a node starting from nothing, with an empty segment at the genesis block. It refuses a store holding any block above genesis or any other segment. The caller has proved the UTXO store holds no record.
+	RecordFreshLaneConversion(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error)
 	// CheckBlockIsInCurrentChain verifies if specified blocks are in the main chain.
@@ -1591,6 +1606,9 @@ func (UnimplementedBlockchainAPIServer) GetLaneMapRowsEndingAboveFloors(*GetLane
 }
 func (UnimplementedBlockchainAPIServer) GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLaneConversionFinished not implemented")
+}
+func (UnimplementedBlockchainAPIServer) RecordFreshLaneConversion(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecordFreshLaneConversion not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBestBlockHeader not implemented")
@@ -2518,6 +2536,24 @@ func _BlockchainAPI_GetLaneConversionFinished_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockchainAPI_RecordFreshLaneConversion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).RecordFreshLaneConversion(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_RecordFreshLaneConversion_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).RecordFreshLaneConversion(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockchainAPI_GetBestBlockHeader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(emptypb.Empty)
 	if err := dec(in); err != nil {
@@ -3415,6 +3451,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetLaneConversionFinished",
 			Handler:    _BlockchainAPI_GetLaneConversionFinished_Handler,
+		},
+		{
+			MethodName: "RecordFreshLaneConversion",
+			Handler:    _BlockchainAPI_RecordFreshLaneConversion_Handler,
 		},
 		{
 			MethodName: "GetBestBlockHeader",

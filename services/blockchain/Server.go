@@ -50,6 +50,8 @@ import (
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -1895,6 +1897,44 @@ func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (
 	}
 
 	return store.LaneConversionComplete(ctx, newest)
+}
+
+// RecordFreshLaneConversion records the historical lane conversion complete, with an empty segment
+// at the genesis block, for a node starting from nothing (recordFreshLaneConversion).
+func (b *Blockchain) RecordFreshLaneConversion(ctx context.Context, _ *emptypb.Empty) (*emptypb.Empty, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "RecordFreshLaneConversion",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	if err := recordFreshLaneConversion(ctx, b.store); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+// recordFreshLaneConversion records segment 1, empty, at the best block, complete, while that block
+// is genesis. Its manifest digest is the one an empty manifest for that header gives, and its audit
+// digest is fixed for it, so convert-lane-history and the audit read the record as a conversion of
+// the genesis-only store, and every process that records it records the same. The store checks again,
+// under its segment lock, that it holds no block above genesis and no other segment.
+func recordFreshLaneConversion(ctx context.Context, store blockchain_store.Store) error {
+	header, meta, err := store.GetBestBlockHeader(ctx)
+	if err != nil {
+		return errors.NewStorageError("could not read the best block", err)
+	}
+
+	if meta.Height != 0 {
+		return errors.NewProcessingError("the best block is at height %d, not genesis, so the node is not starting from nothing", meta.Height)
+	}
+
+	seg, err := backfill.EmptySegment(backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: meta.ID, SourceTipHash: *header.Hash()})
+	if err != nil {
+		return err
+	}
+
+	return store.RecordFreshLaneConversion(ctx, seg, audit.FreshStartDigest(seg))
 }
 
 // OffAfterLaneConversionError is the refusal of a process at utxostore_laneMigration=off that would
