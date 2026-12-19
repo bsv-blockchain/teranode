@@ -1,13 +1,13 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-index 77092a6c7..508f2ccc0 100644
+index 626ac7c59..ad0956cc8 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -198,7 +198,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks,
- 	}
- 
- 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
--	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
-+	setBytes := uint64(0) // mutant: the lost block is not charged
- 
- 	for _, block := range moveForwardBlocks {
+@@ -239,7 +239,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks,
+ 	// The lost blocks are charged like winners: D1 and their subtrees' nodes and inpoints grow with them.
+ 	var setBytes uint64
+
+-	for _, block := range slices.Concat(lostChain, moveForwardBlocks) {
++	for _, block := range moveForwardBlocks { // mutant: the lost blocks are not charged
  		setBytes += block.TransactionCount * fastPathSetBytesPerHash
+ 	}
+ 	// A canceled prepare can remain allocated until GC, even after its builder has ended.
