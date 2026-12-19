@@ -1,7 +1,9 @@
 package blockassembly
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -439,4 +441,66 @@ func unminedSinceOfTx(t *testing.T, store utxo.Store, tx *bt.Tx) uint32 {
 	require.NoError(t, err)
 
 	return data.UnminedSince
+}
+
+// A reorg away from a tip that block assembly started twice without finishing, as when each run was
+// killed for memory, is not started a third time, whatever its target: block assembly resets instead.
+// The record is the only trace a killed run leaves, so it is kept until the reorg or reset finishes.
+func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		before  func(f *failedForkReorgBA) []byte
+		reorged bool
+	}{
+		{"no record", func(*failedForkReorgBA) []byte { return nil }, true},
+		{"started once before", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.tipA.Hash(), 1) }, true},
+		{"started twice before", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.tipA.Hash(), 2) }, false},
+		{"a reorg away from another tip started twice", func(f *failedForkReorgBA) []byte { return reorgAttemptState(f.forkF.Hash(), 2) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFailedForkReorgBA(t)
+
+			if state := tc.before(f); state != nil {
+				require.NoError(t, f.ba.blockchainClient.SetState(t.Context(), ReorgAttemptStateKey, state))
+			}
+
+			var during []byte
+
+			f.hook.Store(func() *func() {
+				fn := func() {
+					var err error
+					during, err = f.ba.blockchainClient.GetState(context.Background(), ReorgAttemptStateKey)
+					require.NoError(t, err)
+				}
+
+				return &fn
+			}())
+
+			err := f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+			if tc.reorged {
+				require.NoError(t, err)
+
+				want := uint32(1)
+				if prior := tc.before(f); prior != nil && bytes.Equal(prior[:chainhash.HashSize], f.tipA.Hash()[:]) {
+					want = binary.LittleEndian.Uint32(prior[chainhash.HashSize:]) + 1
+				}
+
+				require.Equal(t, reorgAttemptState(f.tipA.Hash(), want), during, "the reorg is recorded before it changes anything")
+				require.True(t, f.assemblyHas(t, f.a1), "a1 is back in block assembly once A is off the chain")
+				require.False(t, f.assemblyHas(t, f.f1), "f1 is mined by F")
+			} else {
+				// a1 is not checked: this fixture's best chain runs through A (A3), so the reset finds a1
+				// still mined on it and rightly leaves it out
+				require.ErrorIs(t, err, errors.ErrBlockAssemblyReset)
+				require.Nil(t, during, "the reorg did not run")
+			}
+
+			tip, _ := f.ba.CurrentBlock()
+			require.Equal(t, f.forkF2.Hash(), tip.Hash())
+
+			after, err := f.ba.blockchainClient.GetState(t.Context(), ReorgAttemptStateKey)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0}, after, "a finished reorg or reset clears the record")
+		})
+	}
 }

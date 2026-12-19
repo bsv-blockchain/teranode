@@ -2,6 +2,7 @@
 package blockassembly
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	cryptorand "crypto/rand"
@@ -3644,7 +3645,7 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 
 	b.logger.Infof("[BlockAssembler] handling reorg, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocksWithMeta), len(moveForwardBlocksWithMeta))
 
-	_, currentHeight := b.CurrentBlock()
+	currentHeader, currentHeight := b.CurrentBlock()
 
 	if why := reorgNeedsReset(len(moveBackBlocksWithMeta), len(moveForwardBlocksWithMeta), currentHeight, uint32(b.settings.ChainCfgParams.CoinbaseMaturity), b.settings.GetUtxoStoreBlockHeightRetention()); why != "" {
 		// large reorg, log it and Reset the block assembler
@@ -3684,8 +3685,22 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 	reset := hasInvalidBlock
 	reorgFailed := false
 
-	// now do the reorg in the subtree processor
-	if err = b.subtreeProcessor.Reorg(moveBackBlocks, moveForwardBlocks, subtreeprocessor.WithTipSeenAt(b.tipSeenAt)); err != nil {
+	// A run killed part way, as one out of memory is, comes back to a reorg away from the same tip and
+	// would be killed the same way, whichever block the chain has reached since. The starts are recorded
+	// before the reorg changes anything, and one started too often without finishing is replaced by a
+	// reset, whose reload holds less than a reorg does.
+	attempts, err := b.startReorgAttempt(ctx, currentHeader.Hash())
+	if err != nil {
+		return err
+	}
+
+	if attempts > maxReorgAttempts {
+		b.logger.Warnf("[BlockAssembler] a reorg away from %s was started %d times before without finishing, resetting to %s instead, moveBackBlocks: %d, moveForwardBlocks: %d", currentHeader.Hash(), attempts-1, header.Hash(), len(moveBackBlocks), len(moveForwardBlocks))
+
+		reset = true
+		reorgFailed = true
+	} else if err = b.subtreeProcessor.Reorg(moveBackBlocks, moveForwardBlocks, subtreeprocessor.WithTipSeenAt(b.tipSeenAt)); err != nil {
+		// now do the reorg in the subtree processor
 		b.logger.Warnf("[BlockAssembler] error doing reorg, will reset instead: %v", err)
 		// fallback to full reset
 		reset = true
@@ -3711,7 +3726,13 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 			return errors.NewProcessingError("error resetting block assembly after reorg with invalid block", err)
 		}
 
+		clearErr := b.endReorgAttempt(ctx)
+
 		prometheusBlockAssemblerReorgDuration.Observe(float64(time.Since(startTime).Microseconds()) / 1_000_000)
+
+		if clearErr != nil {
+			return errors.NewBlockAssemblyResetError("reorg fallback reset, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocks), len(moveForwardBlocks), clearErr)
+		}
 
 		// Return ErrBlockAssemblyReset so that processNewBlockAnnouncement knows not to
 		// overwrite the reset's setBestBlockHeader with a potentially stale value.
@@ -3719,7 +3740,61 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		return errors.NewBlockAssemblyResetError("reorg fallback reset, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocks), len(moveForwardBlocks))
 	}
 
+	// The reorg is done: failing it now would leave block assembly's best header behind the processor.
+	// The record names the tip block assembly left, so it cannot count a later reorg unless that tip
+	// comes back.
+	if err = b.endReorgAttempt(ctx); err != nil {
+		b.logger.Errorf("[BlockAssembler] reorg to %s done, but its record is left: %v", header.Hash(), err)
+	}
+
 	prometheusBlockAssemblerReorgDuration.Observe(float64(time.Since(startTime).Microseconds()) / 1_000_000)
+
+	return nil
+}
+
+// ReorgAttemptStateKey is the key under which block assembly records the fork reorg it is in: the
+// hash of the tip it moves away from, then how often a reorg away from it was started, a
+// little-endian uint32. A run killed part way leaves it, and the next start counts on from it.
+const ReorgAttemptStateKey = "BlockAssemblerReorgAttempt"
+
+// maxReorgAttempts is how often block assembly starts a fork reorg away from the same tip before it
+// resets instead.
+const maxReorgAttempts = 2
+
+func reorgAttemptState(from *chainhash.Hash, attempts uint32) []byte {
+	return binary.LittleEndian.AppendUint32(slices.Clone(from[:]), attempts)
+}
+
+// startReorgAttempt records one more start of a fork reorg away from from, and returns the starts so far,
+// this one included. A record of another tip is replaced: block assembly has left it.
+func (b *BlockAssembler) startReorgAttempt(ctx context.Context, from *chainhash.Hash) (uint32, error) {
+	data, err := b.blockchainClient.GetState(ctx, ReorgAttemptStateKey)
+
+	var attempts uint32
+
+	switch {
+	case err != nil && isStateNotFound(err):
+	case err != nil:
+		return 0, errors.NewStorageError("[BlockAssembler] error reading state[%s]", ReorgAttemptStateKey, err)
+	case len(data) == chainhash.HashSize+4 && bytes.Equal(data[:chainhash.HashSize], from[:]):
+		attempts = binary.LittleEndian.Uint32(data[chainhash.HashSize:])
+	}
+
+	attempts++
+
+	if err = b.blockchainClient.SetState(ctx, ReorgAttemptStateKey, reorgAttemptState(from, attempts)); err != nil {
+		return 0, errors.NewStorageError("[BlockAssembler] error saving state[%s], start %d of a reorg away from %s", ReorgAttemptStateKey, attempts, from, err)
+	}
+
+	return attempts, nil
+}
+
+// endReorgAttempt clears the record of the fork reorg once it, or the reset in its place, finished. The
+// state store keeps no empty value, so a cleared record is one zero byte, as the deep reorg halt's is.
+func (b *BlockAssembler) endReorgAttempt(ctx context.Context) error {
+	if err := b.blockchainClient.SetState(ctx, ReorgAttemptStateKey, []byte{0}); err != nil {
+		return errors.NewStorageError("[BlockAssembler] error clearing state[%s]", ReorgAttemptStateKey, err)
+	}
 
 	return nil
 }
