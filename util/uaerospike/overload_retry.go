@@ -119,8 +119,9 @@ func isOverloadError(err aerospike.Error) bool {
 // retryOnOverload runs do, retrying with capped exponential backoff while it
 // keeps failing with an overload result code, until the configured maxElapsed
 // budget is spent. Any other outcome — success or a non-overload error — is
-// returned immediately, and so is a write whose error chain does not show that
-// it was never applied (see neverApplied), since resending it could apply it twice. The connection-semaphore permit is released during
+// returned immediately, and so is a write that may have reached the server in an
+// earlier attempt (see writeMayHaveApplied), since resending it could apply it
+// twice. The connection-semaphore permit is released during
 // each backoff sleep and re-acquired before the retry: the server isn't
 // seeing the op while we sleep, so holding the slot would only starve other
 // callers (see the loop body and reacquirePermit).

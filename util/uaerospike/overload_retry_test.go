@@ -175,6 +175,7 @@ func TestRetryOnOverload(t *testing.T) {
 		{"a write refused after a timeout is not retried", true, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, 1},
 		{"a read refused after a timeout is retried", false, timeoutRefusalErr{breakerRefusalErr{overloadErr(types.MAX_RETRIES_EXCEEDED)}}, 2},
 		{"a write refused after an attempt that found the pool empty is retried", true, poolEmptyRefusalErr{overloadErr(types.DEVICE_OVERLOAD)}, 2},
+		{"a write in doubt after an attempt that was not a refusal is not retried", true, poolEmptyRefusalErr{&aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD, InDoubt: true}}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
@@ -211,6 +212,26 @@ func TestRetryOnOverload(t *testing.T) {
 
 		require.NotNil(t, err)
 		require.Equal(t, 2, calls)
+	})
+
+	t.Run("a retry that found the pool empty before the server refused it is retried again", func(t *testing.T) {
+		c := newOverloadTestClient(time.Second, time.Millisecond, 4*time.Millisecond)
+
+		calls := 0
+		err := c.retryOnOverload(true, func() aerospike.Error {
+			calls++
+			switch calls {
+			case 1:
+				return overloadErr(types.DEVICE_OVERLOAD)
+			case 2:
+				return poolEmptyRefusalErr{overloadErr(types.DEVICE_OVERLOAD)}
+			default:
+				return nil
+			}
+		})
+
+		require.Nil(t, err)
+		require.Equal(t, 3, calls)
 	})
 
 	t.Run("non-overload error returned immediately", func(t *testing.T) {
