@@ -10,7 +10,6 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -19,10 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // capGrantsStore answers LaneCap with a fixed cap, or err, and records what it was asked for.
@@ -308,15 +304,15 @@ func TestLaneConversionFinished(t *testing.T) {
 	}
 }
 
-// A service too old to have a lane conversion call is LaneConversionUnsupportedError, for either call.
-// A server with no blockchain service (a wrong address) and a store error from a current service are not.
+// A service too old to have the call is LaneConversionUnsupportedError. A server with no blockchain
+// service (a wrong address) and a store error from a current service are not.
 func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	// An older service's descriptor: the blockchain service without the conversion method.
 	older := blockchain_api.BlockchainAPI_ServiceDesc
 	older.Methods = nil
 
 	for _, method := range blockchain_api.BlockchainAPI_ServiceDesc.Methods {
-		if method.MethodName != "GetLaneConversionFinished" && method.MethodName != "RecordFreshLaneConversion" {
+		if method.MethodName != "GetLaneConversionFinished" {
 			older.Methods = append(older.Methods, method)
 		}
 	}
@@ -328,9 +324,6 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	}{
 		{"an older blockchain service", func(s *grpc.Server) { s.RegisterService(&older, &blockchain_api.UnimplementedBlockchainAPIServer{}) }, true},
 		{"a server with no blockchain service", func(*grpc.Server) {}, false},
-		{"a current service whose store fails", func(s *grpc.Server) {
-			s.RegisterService(&blockchain_api.BlockchainAPI_ServiceDesc, &faultyConversionAPI{})
-		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -356,10 +349,6 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 
 			var unsupported *LaneConversionUnsupportedError
 			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
-
-			err = client.RecordFreshLaneConversion(context.Background())
-			require.Error(t, err)
-			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
 		})
 	}
 
@@ -372,34 +361,6 @@ func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
 	_, err := current.LaneConversionFinished(context.Background())
 	require.Error(t, err)
 	require.False(t, errors.As(err, &unsupported), "a store error is not an older service")
-
-	// Nor is it a refusal: a store that cannot read its best block is a fault.
-	faulty := &LocalClient{store: &bestBlockFaultStore{Store: tc.server.store}}
-	err = faulty.RecordFreshLaneConversion(context.Background())
-	require.ErrorIs(t, err, errors.ErrStorageError)
-	require.False(t, errors.Is(err, errors.ErrProcessing), err.Error())
-}
-
-// faultyConversionAPI is a current blockchain service whose store fails both lane conversion calls.
-type faultyConversionAPI struct {
-	blockchain_api.UnimplementedBlockchainAPIServer
-}
-
-func (*faultyConversionAPI) GetLaneConversionFinished(context.Context, *emptypb.Empty) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
-	return nil, status.Error(codes.Internal, "store down")
-}
-
-func (*faultyConversionAPI) RecordFreshLaneConversion(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
-	return nil, status.Error(codes.Internal, "store down")
-}
-
-// bestBlockFaultStore cannot read its best block.
-type bestBlockFaultStore struct {
-	blockchain_store.Store
-}
-
-func (*bestBlockFaultStore) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	return nil, nil, errors.NewStorageError("disk gone")
 }
 
 // The decision read from the store's own records: false with no segment, false until the newest

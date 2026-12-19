@@ -206,10 +206,6 @@ func (c *LocalClient) LaneConversionFinished(ctx context.Context) (bool, error) 
 	return laneConversionFinished(ctx, c.store)
 }
 
-func (c *LocalClient) RecordFreshLaneConversion(ctx context.Context) error {
-	return recordFreshLaneConversion(ctx, c.store)
-}
-
 func (c *LocalClient) GetBlockStats(ctx context.Context) (*model.BlockStats, error) {
 	return c.store.GetBlockStats(ctx)
 }

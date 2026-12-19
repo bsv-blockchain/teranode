@@ -16,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
-	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/stretchr/testify/require"
@@ -410,107 +409,6 @@ func TestReopenLaneConversion(t *testing.T) {
 		require.Len(t, segs, 2)
 
 		require.NoError(t, s.ReopenLaneConversion(ctx, empty(3)))
-	})
-}
-
-// A node starting from nothing records an empty segment at genesis, complete, in one transaction:
-// again with the same digest is a no-op, and a half-recorded one (insert without completion) is
-// finished. A store with a block above genesis or another segment refuses.
-func TestRecordFreshLaneConversion(t *testing.T) {
-	t.Parallel() // a database of its own on the shared server
-
-	freshSegment := func(t *testing.T, s *SQL) lane.ConversionSegment {
-		header, meta, err := s.GetBestBlockHeader(t.Context())
-		require.NoError(t, err)
-		require.Zero(t, meta.Height)
-
-		seg, err := backfill.EmptySegment(backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: meta.ID, SourceTipHash: *header.Hash()})
-		require.NoError(t, err)
-
-		return seg
-	}
-
-	complete := func(t *testing.T, s *SQL) bool {
-		done, err := s.LaneConversionComplete(t.Context(), 1)
-		require.NoError(t, err)
-
-		return done
-	}
-
-	runLaneHandoutTests(t, "records", func(t *testing.T, s *SQL) {
-		ctx := t.Context()
-		seg := freshSegment(t, s)
-
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, lane.ConversionSegment{}, chainhash.Hash{1}), "ID 0 is not a segment")
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, testSegment(1, seg.First, seg.First, seg.First), chainhash.Hash{1}), "not empty")
-
-		otherTip := seg
-		otherTip.SourceTipHash[0]++
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, otherTip, chainhash.Hash{1}), "not the stored genesis block")
-
-		otherID := seg
-		otherID.SourceTipBlockID++
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, otherID, chainhash.Hash{1}), "not the stored genesis block")
-
-		require.NoError(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}))
-		require.True(t, complete(t, s))
-
-		require.NoError(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}), "a second process records the same")
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{2}), "another audit digest")
-
-		segs, err := s.LaneConversionSegments(ctx)
-		require.NoError(t, err)
-		require.Equal(t, []lane.ConversionSegment{seg}, segs)
-	})
-
-	runLaneHandoutTests(t, "finishes a half-recorded one", func(t *testing.T, s *SQL) {
-		ctx := t.Context()
-		seg := freshSegment(t, s)
-
-		require.NoError(t, s.InsertLaneConversionSegment(ctx, seg))
-		require.False(t, complete(t, s), "read first, as the start does")
-
-		require.NoError(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}))
-		require.True(t, complete(t, s))
-	})
-
-	runLaneHandoutTests(t, "another segment", func(t *testing.T, s *SQL) {
-		ctx := t.Context()
-		seg := freshSegment(t, s)
-
-		other := seg
-		other.ManifestDigest[0]++
-		require.NoError(t, s.InsertLaneConversionSegment(ctx, other))
-
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}), "not starting from nothing")
-	})
-
-	runLaneHandoutTests(t, "a segment above the fresh start", func(t *testing.T, s *SQL) {
-		ctx := t.Context()
-		seg := freshSegment(t, s)
-
-		require.NoError(t, s.InsertLaneConversionSegment(ctx, seg))
-
-		above := seg
-		above.ID = 2
-		above.ManifestDigest[0]++
-		require.NoError(t, s.InsertLaneConversionSegment(ctx, above))
-
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}), "not starting from nothing")
-	})
-
-	runLaneHandoutTests(t, "a block above genesis", func(t *testing.T, s *SQL) {
-		ctx := t.Context()
-		seg := freshSegment(t, s)
-
-		_, _, err := s.StoreBlock(ctx, block1, "")
-		require.NoError(t, err)
-
-		require.ErrorContains(t, s.RecordFreshLaneConversion(ctx, seg, chainhash.Hash{1}), "above genesis")
-
-		segs, err := s.LaneConversionSegments(ctx)
-		require.NoError(t, err)
-		require.Empty(t, segs, "nothing is recorded")
 	})
 }
 

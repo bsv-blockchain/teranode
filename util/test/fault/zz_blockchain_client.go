@@ -974,19 +974,6 @@ func (w *BlockchainClient) OpenLaneLease(p0 context.Context, p1 string) (r0 lane
 	return r0, r1, r2
 }
 
-func (w *BlockchainClient) RecordFreshLaneConversion(p0 context.Context) (r0 error) {
-	c := w.plan.enter(p0, StoreBlockchain, "RecordFreshLaneConversion", true)
-	if err := c.before(); err != nil {
-		r0 = c.after(err)
-		return r0
-	}
-
-	r0 = w.inner.RecordFreshLaneConversion(p0)
-	r0 = c.after(r0)
-
-	return r0
-}
-
 func (w *BlockchainClient) ReleaseLaneLease(p0 context.Context, p1 lane.Release) (r0 bool, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchain, "ReleaseLaneLease", true, p1)
 	if err := c.before(); err != nil {

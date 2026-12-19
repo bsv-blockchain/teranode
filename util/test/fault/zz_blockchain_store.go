@@ -961,19 +961,6 @@ func (w *BlockchainStore) OpenLaneLease(p0 context.Context, p1 options.LaneLease
 	return r0, r1, r2, r3
 }
 
-func (w *BlockchainStore) RecordFreshLaneConversion(p0 context.Context, p1 lane.ConversionSegment, p2 chainhash.Hash) (r0 error) {
-	c := w.plan.enter(p0, StoreBlockchainStore, "RecordFreshLaneConversion", true, p1, p2)
-	if err := c.before(); err != nil {
-		r0 = c.after(err)
-		return r0
-	}
-
-	r0 = w.inner.RecordFreshLaneConversion(p0, p1, p2)
-	r0 = c.after(r0)
-
-	return r0
-}
-
 func (w *BlockchainStore) ReleaseLaneLease(p0 context.Context, p1 options.LaneLeaseRelease) (r0 bool, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchainStore, "ReleaseLaneLease", true, p1)
 	if err := c.before(); err != nil {

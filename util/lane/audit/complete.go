@@ -103,16 +103,6 @@ func (t *Tally) EmptySegmentGaps() ([]Gap, error) {
 	return gaps, nil
 }
 
-// freshStartScope is the one scope line of the audit digest a node starting from nothing records:
-// it read no record, since there were none to read.
-const freshStartScope = "fresh start: the UTXO store held no record and the blockchain store only its genesis block"
-
-// FreshStartDigest is the audit digest of seg, the empty segment at genesis a node starting from
-// nothing records complete. It is fixed for seg, so every process that records it records the same.
-func FreshStartDigest(seg lane.ConversionSegment) chainhash.Hash {
-	return (&Tally{Scope: []string{freshStartScope}}).Digest(seg)
-}
-
 // digestVersion starts every audit digest, so a later change to what it covers changes every
 // digest rather than colliding with an old one.
 const digestVersion = "teranode lane conversion audit 1\n"

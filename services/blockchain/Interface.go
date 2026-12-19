@@ -170,12 +170,6 @@ type ClientI interface {
 	// process's lane input strict (settings.UtxoStoreSettings.LaneStrict).
 	LaneConversionFinished(ctx context.Context) (bool, error)
 
-	// RecordFreshLaneConversion records the historical lane conversion complete, with an empty
-	// segment at the genesis block, for a node starting from nothing. It fails while the blockchain
-	// store holds any block above genesis or another conversion segment. The caller must first prove
-	// the UTXO store holds no record.
-	RecordFreshLaneConversion(ctx context.Context) error
-
 	// SendNotification broadcasts a notification to subscribers.
 	//
 	// This method publishes a notification message to all active subscribers of the

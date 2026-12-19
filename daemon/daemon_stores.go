@@ -126,7 +126,7 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 	// that creates records checks the conversion is not complete.
 	if (appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneStrict) ||
 		(appSettings.UtxoStore.LaneMigration == settings.LaneMigrationOff && !d.skipLaneLease) {
-		if err := d.decideLaneStrict(ctx, logger, appSettings, store); err != nil {
+		if err := d.decideLaneStrict(ctx, logger, appSettings); err != nil {
 			if closeErr := store.Close(ctx); closeErr != nil {
 				logger.Warnf("[lane] could not close the UTXO store after failing to decide strict lane input: %v", closeErr)
 			}
@@ -218,32 +218,6 @@ var laneLeaseSource = func(ctx context.Context, d *Stores, logger ulogger.Logger
 // segment is complete: directly in a process that runs the blockchain service, otherwise over gRPC.
 // A var so a test can answer without a blockchain service.
 var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings) (bool, error) {
-	var finished bool
-
-	err := withLaneConversionClient(ctx, d, logger, appSettings, func(readCtx context.Context, client blockchain.ClientI) error {
-		var err error
-
-		finished, err = client.LaneConversionFinished(readCtx)
-
-		return err
-	})
-
-	return finished, err
-}
-
-// recordFreshLaneConversion asks the blockchain service to record the historical lane conversion
-// complete for a node starting from nothing (blockchain.ClientI.RecordFreshLaneConversion), the same
-// way laneConversionFinished reads the record. A var so a test can answer without a blockchain service.
-var recordFreshLaneConversion = func(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings) error {
-	return withLaneConversionClient(ctx, d, logger, appSettings, func(callCtx context.Context, client blockchain.ClientI) error {
-		return client.RecordFreshLaneConversion(callCtx)
-	})
-}
-
-// withLaneConversionClient calls ask with a blockchain client, bounded by laneStrictReadWait: a local
-// client over the store in a process that runs the blockchain service, otherwise a one-shot client
-// over gRPC, closed once ask returns.
-func withLaneConversionClient(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings, ask func(context.Context, blockchain.ClientI) error) error {
 	// The client answers this one question and is not used again, so connecting is bounded too.
 	readCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
 	defer cancel()
@@ -256,7 +230,7 @@ func withLaneConversionClient(ctx context.Context, d *Stores, logger ulogger.Log
 	if d.blockchainInProcess {
 		store, storeErr := d.GetBlockchainStore(ctx, logger, appSettings)
 		if storeErr != nil {
-			return storeErr
+			return false, storeErr
 		}
 
 		client, err = blockchain.NewLocalClient(logger, appSettings, store, nil, nil)
@@ -271,10 +245,10 @@ func withLaneConversionClient(ctx context.Context, d *Stores, logger ulogger.Log
 	}
 
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	return ask(readCtx, client)
+	return client.LaneConversionFinished(readCtx)
 }
 
 // newLaneStrictClient connects the one-shot blockchain client laneConversionFinished asks. A var so
@@ -297,23 +271,17 @@ func closeLaneStrictClient(logger ulogger.Logger, client blockchain.ClientI) {
 
 // decideLaneStrict records on appSettings, before any service reads it, whether this process's lane
 // input is strict (settings.UtxoStoreSettings.LaneStrict). At shadow that follows the conversion
-// record; rows and lanes are strict whatever it says, and refuse to start until the newest
-// conversion segment is complete, since their readers judge mined state from lane positions that
-// only a completed conversion vouches for. A process that cannot read the record does not start,
-// because guessing lenient would let input without positions through after conversion.
+// record, and a process that cannot read it does not start, because guessing lenient would let input
+// without positions through after conversion.
 //
-// A node starting from nothing at rows or lanes needs no conversion: every record it will hold is
-// written with a position. So at rows and lanes, with no complete segment recorded, a process whose
-// UTXO store (store) holds no record asks the blockchain service to record the conversion complete
-// at genesis, which that service does only while it holds no block above genesis (startFromNothing).
+// Rows and lanes are strict whatever the record says, so it is not read there. Converting a store
+// that holds records before it moves to lanes is the operator's step (convert-lane-history).
 //
 // At off a process refuses to start while the newest segment is complete: it would create records
 // without lane positions, and a later start at shadow would trust the completion over them. It waits
 // for the record rather than start without it (readLaneConversionAtOff).
-func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, store utxostore.Store) error {
-	step := appSettings.UtxoStore.LaneMigration
-
-	switch step {
+func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
+	switch appSettings.UtxoStore.LaneMigration {
 	case settings.LaneMigrationOff:
 		finished, err := d.readLaneConversionAtOff(ctx, logger, appSettings)
 		if err != nil {
@@ -326,34 +294,10 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 
 		return nil
 
-	case settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes:
+	case settings.LaneMigrationShadow:
 		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
 		if err != nil {
 			return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", err)
-		}
-
-		if step != settings.LaneMigrationShadow && !finished {
-			reason, startErr := startFromNothing(ctx, d, logger, appSettings, store)
-			if reason != "" || startErr != nil {
-				// Another process starting from nothing may have recorded it since the first read, and
-				// written records or blocks the probe then saw. A cancelled start does not ask again.
-				again, againErr := false, ctx.Err()
-				if againErr == nil {
-					again, againErr = laneConversionFinished(ctx, d, logger, appSettings)
-				}
-
-				switch {
-				case againErr == nil && again:
-				case startErr != nil && !errors.Is(againErr, context.Canceled):
-					return errors.NewServiceUnavailableError("[lane] cannot read whether the node is starting from nothing", startErr)
-				case againErr != nil:
-					return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", againErr)
-				default:
-					return errors.NewConfigurationError("[lane] utxostore_laneMigration=%s needs the historical lane conversion complete, and its newest segment is not, or none is recorded, and the node is not starting from nothing (%s); stop every process and run teranode-cli convert-lane-history", step, reason)
-				}
-			}
-
-			finished = true
 		}
 
 		appSettings.UtxoStore.SetLaneConversionFinished(finished)
@@ -362,45 +306,6 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 	logger.Infof("[lane] lane migration at %s: strict lane input %t", appSettings.UtxoStore.LaneMigration, appSettings.UtxoStore.LaneStrict())
 
 	return nil
-}
-
-// startFromNothing records the historical lane conversion complete at genesis when the node is
-// starting from nothing: the UTXO store proves it holds no record (utxostore.RecordlessProber), then
-// the blockchain service records an empty segment at genesis, complete, only while it holds no block
-// above genesis and no other segment. It returns "" and no error once that is recorded. It returns
-// why not when the node is not starting from nothing, and an error when a store could not answer.
-// The probe comes first: a process that dies after it, or after the record, finds the same on its
-// next start, and the record is the same whichever process makes it.
-func startFromNothing(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings, store utxostore.Store) (string, error) {
-	prober, ok := utxostore.As[utxostore.RecordlessProber](store)
-	if !ok {
-		return "this UTXO store cannot show that it holds no record", nil
-	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
-	defer cancel()
-
-	empty, err := prober.HoldsNoRecords(probeCtx)
-	if err != nil {
-		return "", errors.NewStorageError("could not read whether the UTXO store holds a record", err)
-	}
-
-	if !empty {
-		return "the UTXO store holds records", nil
-	}
-
-	if err = recordFreshLaneConversion(ctx, d, logger, appSettings); err != nil {
-		var unsupported *blockchain.LaneConversionUnsupportedError
-		if errors.Is(err, errors.ErrProcessing) || errors.As(err, &unsupported) {
-			return "the UTXO store holds no record, and the blockchain store refused to record a start from nothing: " + err.Error(), nil
-		}
-
-		return "", err
-	}
-
-	logger.Infof("[lane] the UTXO store holds no record and the blockchain store only its genesis block, so the node starts from nothing: recorded the historical lane conversion complete at genesis")
-
-	return "", nil
 }
 
 // laneConversionReadRetry is how long a process at off waits before reading the conversion record

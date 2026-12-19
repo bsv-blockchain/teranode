@@ -492,7 +492,10 @@ teranode-cli convert-lane-history --manifest <path> [options]
 ```
 
 Records the historical lane conversion complete, which makes lane input strict at
-`utxostore_laneMigration=shadow` from the next start of every process. It runs the
+`utxostore_laneMigration=shadow` from the next start of every process. Run it to completion before
+moving a store that holds records to `lanes`: no process checks that at start, and on a store not
+converted a spend of a parent without a lane position is refused. A node starting from nothing needs
+no conversion and starts at `lanes` directly. It runs the
 `audit-lane-coverage` scan over the whole store. On Aerospike it converts only a store synced at
 shadow, where every record already holds its lane position, and records an empty conversion segment
 at the best block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
@@ -529,12 +532,6 @@ and a run that numbers a manifest from that index also builds a set of placed tr
 A dry run builds only the index. A run that stops before the scan, because the newest segment is
 already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
 every table), so point `--work-dir` at a volume with room for it.
-
-A node starting from nothing needs no run. At `lanes`, with no complete segment recorded, a process
-whose UTXO store holds no record (an Aerospike set, the only store `lanes` runs on, that counts no
-object past the health check's record) asks the blockchain service to record an empty segment at
-genesis, complete. The service records it only while it holds no block above genesis and no other
-segment; otherwise the process refuses to start, as before, and names the reason.
 
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so

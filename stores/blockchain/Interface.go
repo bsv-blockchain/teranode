@@ -550,11 +550,6 @@ type Store interface {
 	// conflict.
 	ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error
 
-	// RecordFreshLaneConversion records an empty segment at the genesis block, complete, for a node
-	// starting from nothing: only while the store holds no block above genesis and no segment other
-	// than this one. Recording it again with the same digest is a no-op.
-	RecordFreshLaneConversion(ctx context.Context, seg lane.ConversionSegment, auditDigest chainhash.Hash) error
-
 	// LaneConversionSegments returns every recorded conversion segment by ID.
 	LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error)
 

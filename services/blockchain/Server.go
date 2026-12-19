@@ -50,8 +50,6 @@ import (
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
 	"github.com/bsv-blockchain/teranode/util/lane"
-	"github.com/bsv-blockchain/teranode/util/lane/audit"
-	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -1899,54 +1897,20 @@ func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (
 	return store.LaneConversionComplete(ctx, newest)
 }
 
-// RecordFreshLaneConversion records the historical lane conversion complete, with an empty segment
-// at the genesis block, for a node starting from nothing (recordFreshLaneConversion).
-func (b *Blockchain) RecordFreshLaneConversion(ctx context.Context, _ *emptypb.Empty) (*emptypb.Empty, error) {
-	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "RecordFreshLaneConversion",
-		tracing.WithParentStat(b.stats),
-	)
-	defer deferFn()
-
-	if err := recordFreshLaneConversion(ctx, b.store); err != nil {
-		return nil, errors.WrapGRPC(err)
-	}
-
-	return &emptypb.Empty{}, nil
-}
-
-// recordFreshLaneConversion records segment 1, empty, at the best block, complete. Its manifest digest is the one an empty manifest for that header gives, and its audit
-// digest is fixed for it, so convert-lane-history and the audit read the record as a conversion of
-// the genesis-only store, and every process that records it records the same. The store refuses,
-// under its segment lock, when it holds a block above genesis, the best block is not its genesis
-// block, or another segment is recorded.
-func recordFreshLaneConversion(ctx context.Context, store blockchain_store.Store) error {
-	header, meta, err := store.GetBestBlockHeader(ctx)
-	if err != nil {
-		return errors.NewStorageError("could not read the best block", err)
-	}
-
-	seg, err := backfill.EmptySegment(backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: meta.ID, SourceTipHash: *header.Hash()})
-	if err != nil {
-		return err
-	}
-
-	return store.RecordFreshLaneConversion(ctx, seg, audit.FreshStartDigest(seg))
-}
-
 // OffAfterLaneConversionError is the refusal of a process at utxostore_laneMigration=off that would
 // create records on a store whose historical lane conversion is complete. who names the process.
 func OffAfterLaneConversionError(who string) error {
 	return errors.NewConfigurationError("[lane] %s at utxostore_laneMigration=off would create records without lane positions, and the historical lane conversion is complete, so a later start at shadow would trust it over them; stop every process and run teranode-cli convert-lane-history --reopen --manifest <path> first", who)
 }
 
-// LaneConversionUnsupportedError is the error of LaneConversionFinished or RecordFreshLaneConversion
-// from a blockchain service too old to have the call.
+// LaneConversionUnsupportedError is LaneConversionFinished's error from a blockchain service too
+// old to have the call. Such a service predates the historical lane conversion.
 type LaneConversionUnsupportedError struct {
 	err error
 }
 
 func (e *LaneConversionUnsupportedError) Error() string {
-	const msg = "the blockchain service lacks this lane conversion call: it runs an older build"
+	const msg = "the blockchain service has no lane conversion call: it runs a build older than the historical lane conversion"
 	if e.err == nil {
 		return msg
 	}

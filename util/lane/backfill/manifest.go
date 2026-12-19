@@ -173,7 +173,12 @@ func CreateManifest(path string, h Header) (*Manifest, error) {
 		return fail(err)
 	}
 
-	if err = m.appendRecord(recordHeader, h.payload()); err != nil {
+	payload := binary.LittleEndian.AppendUint32(nil, h.Segment)
+	payload = binary.LittleEndian.AppendUint64(payload, h.First)
+	payload = binary.LittleEndian.AppendUint32(payload, h.SourceTipBlockID)
+	payload = append(payload, h.SourceTipHash[:]...)
+
+	if err = m.appendRecord(recordHeader, payload); err != nil {
 		return fail(err)
 	}
 
@@ -603,7 +608,18 @@ func (m *Manifest) appendRecord(typ byte, payload []byte) error {
 		return errors.NewProcessingError("manifest %s failed an earlier write; resume it before writing again", m.path)
 	}
 
-	if err := m.write(frameRecord(typ, payload)); err != nil {
+	frame := make([]byte, 0, frameHead+len(payload)+frameTail)
+	frame = append(frame, typ)
+	frame = binary.LittleEndian.AppendUint64(frame, uint64(len(payload)))
+	frame = binary.LittleEndian.AppendUint32(frame, crc32.Checksum(frame, crcTable))
+	frame = append(frame, payload...)
+
+	body := crc32.New(crcTable)
+	body.Write(frame[:9])
+	body.Write(payload)
+	frame = binary.LittleEndian.AppendUint32(frame, body.Sum32())
+
+	if err := m.write(frame); err != nil {
 		m.failed = true
 		return err
 	}
@@ -614,68 +630,6 @@ func (m *Manifest) appendRecord(typ byte, payload []byte) error {
 	}
 
 	return nil
-}
-
-// frameRecord frames one record: its type, payload length and their CRC, the payload, and the CRC
-// of all three.
-func frameRecord(typ byte, payload []byte) []byte {
-	frame := make([]byte, 0, frameHead+len(payload)+frameTail)
-	frame = append(frame, typ)
-	frame = binary.LittleEndian.AppendUint64(frame, uint64(len(payload)))
-	frame = binary.LittleEndian.AppendUint32(frame, crc32.Checksum(frame, crcTable))
-	frame = append(frame, payload...)
-
-	body := crc32.New(crcTable)
-	body.Write(frame[:9])
-	body.Write(payload)
-
-	return binary.LittleEndian.AppendUint32(frame, body.Sum32())
-}
-
-// payload is the header record's payload.
-func (h Header) payload() []byte {
-	payload := binary.LittleEndian.AppendUint32(nil, h.Segment)
-	payload = binary.LittleEndian.AppendUint64(payload, h.First)
-	payload = binary.LittleEndian.AppendUint32(payload, h.SourceTipBlockID)
-
-	return append(payload, h.SourceTipHash[:]...)
-}
-
-// endRecordPayload is the end record's payload.
-func endRecordPayload(prefixLast, last uint64) []byte {
-	payload := binary.LittleEndian.AppendUint64(nil, prefixLast)
-
-	return binary.LittleEndian.AppendUint64(payload, last)
-}
-
-// EmptySegment returns the segment, with its manifest digest, that a manifest for h assigning no
-// position finishes as, without writing the manifest: the digest covers only the magic, the header
-// record and the end record, so it is the one CreateManifest and Finish give for h.
-func EmptySegment(h Header) (lane.ConversionSegment, error) {
-	if err := h.check(); err != nil {
-		return lane.ConversionSegment{}, err
-	}
-
-	seg := lane.ConversionSegment{
-		ID:               h.Segment,
-		First:            h.First,
-		PrefixLast:       h.First - 1,
-		Last:             h.First - 1,
-		SourceTipBlockID: h.SourceTipBlockID,
-		SourceTipHash:    h.SourceTipHash,
-	}
-
-	if err := seg.Check(); err != nil {
-		return lane.ConversionSegment{}, err
-	}
-
-	digest := sha256.New()
-	digest.Write(append([]byte(manifestMagic), manifestVersion))
-	digest.Write(frameRecord(recordHeader, h.payload()))
-	digest.Write(frameRecord(recordEnd, endRecordPayload(seg.PrefixLast, seg.Last)))
-	copy(seg.ManifestDigest[:], digest.Sum(nil))
-
-	return seg, nil
 }
 
 // AppendBlock records the next main-chain block's assignment: its transactions, in assignment
@@ -760,7 +714,10 @@ func (m *Manifest) Finish() (lane.ConversionSegment, error) {
 		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s", m.path, err)
 	}
 
-	if err := m.appendRecord(recordEnd, endRecordPayload(seg.PrefixLast, seg.Last)); err != nil {
+	payload := binary.LittleEndian.AppendUint64(nil, seg.PrefixLast)
+	payload = binary.LittleEndian.AppendUint64(payload, seg.Last)
+
+	if err := m.appendRecord(recordEnd, payload); err != nil {
 		return lane.ConversionSegment{}, err
 	}
 

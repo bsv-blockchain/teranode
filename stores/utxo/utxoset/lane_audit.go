@@ -20,25 +20,6 @@ import (
 // which hold a coin's copy of its creator's position.
 var LaneAuditTables = []string{"tx_mined", "tx_ident", "preserved_parent", "utxo", "spend_journal"}
 
-// HoldsNoRecords implements utxo.RecordlessProber: none of LaneAuditTables, which hold every
-// transaction record and coin, has a row. Each EXISTS stops at the first row it finds, and the check
-// stops at the first table that has one.
-func (s *Store) HoldsNoRecords(ctx context.Context) (bool, error) {
-	for _, table := range []string{"tx_ident", "utxo", "tx_mined", "preserved_parent", "spend_journal"} {
-		var exists bool
-
-		if err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM "+table+")").Scan(&exists); err != nil {
-			return false, errors.NewStorageError("could not read whether %s holds a row", table, err)
-		}
-
-		if exists {
-			return false, nil
-		}
-	}
-
-	return true, nil
-}
-
 // laneAuditCoinTables are the LaneAuditTables that hold coins, not transaction records.
 var laneAuditCoinTables = []string{"utxo", "spend_journal"}
 
