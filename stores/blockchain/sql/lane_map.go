@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -516,6 +517,94 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 	}
 
 	return nil
+}
+
+// AddLaneMapPositions adds positions to one block's map rows of one lane, for the historical
+// conversion, which runs with every process stopped. The block's rows of that lane become the rows
+// of the union of the positions they list and the given ones, in one transaction under the block's
+// lane write lock; its rows of other lanes are kept. It returns how many positions the lane's rows
+// listed before and after. When the union adds nothing it writes nothing, so a run repeated after a
+// kill finds its earlier additions in place. A row added for a block at least 100 below the highest
+// stored block deletes that lane's floors at or above it, as a late insert does (markLateRows).
+func (s *SQL) AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (before, after uint64, err error) {
+	if positions == nil || positions.IsEmpty() {
+		return 0, 0, errors.NewProcessingError("block %d lane %d: no positions to add", blockID, laneNum)
+	}
+
+	unlock, err := s.lockLaneProcessUntil(ctx)
+	if err != nil {
+		return 0, 0, errors.NewStorageError("lane map addition for block %d", blockID, err)
+	}
+
+	defer unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, errors.NewStorageError("begin lane map addition for block %d", blockID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	if err = s.lockLaneWrite(ctx, tx, laneMapLockClass, blockID); err != nil {
+		return 0, 0, asStorageError(err, "lane map addition for block %d", blockID)
+	}
+
+	existing, err := queryLaneMapRows(ctx, tx, `SELECT block_id, lane, first, last, first_hole, tag, hole_data FROM lane_map WHERE block_id = $1 AND lane = $2 ORDER BY first`, int64(blockID), int(laneNum))
+	if err != nil {
+		return 0, 0, err
+	}
+
+	union := roaring64.New()
+
+	for _, r := range existing {
+		taken, pErr := r.Positions()
+		if pErr != nil {
+			return 0, 0, errors.NewProcessingError("block %d lane %d map row starting %d", blockID, laneNum, r.First, pErr)
+		}
+
+		union.Or(taken)
+	}
+
+	before = union.GetCardinality()
+	union.Or(positions)
+	after = union.GetCardinality()
+
+	if after == before {
+		return before, after, nil
+	}
+
+	rows, err := lane.BuildMapRows(laneNum, union)
+	if err != nil {
+		return 0, 0, errors.NewProcessingError("block %d", blockID, err)
+	}
+
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lane_map WHERE block_id = $1 AND lane = $2`, int64(blockID), int(laneNum)); err != nil {
+		return 0, 0, errors.NewStorageError("delete lane %d map rows of block %d", laneNum, blockID, err)
+	}
+
+	for _, r := range rows {
+		var holeData any
+		if r.HoleData != nil {
+			holeData = r.HoleData
+		}
+
+		if _, err = tx.ExecContext(ctx,
+			`INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			int64(blockID), int(r.Lane), positionArg(r.First), positionArg(r.Last), positionArg(r.FirstHole), int(r.Tag), holeData,
+		); err != nil {
+			return 0, 0, errors.NewStorageError("insert lane %d map row %d to %d of block %d", r.Lane, r.First, r.Last, blockID, err)
+		}
+	}
+
+	if err = s.markLateRows(ctx, tx, blockID, rows); err != nil {
+		return 0, 0, asStorageError(err, "lane map addition for block %d", blockID)
+	}
+
+	if err = tx.Commit(); err != nil {
+		return 0, 0, errors.NewStorageError("commit lane map addition for block %d", blockID, err)
+	}
+
+	return before, after, nil
 }
 
 // floorDeleteError wraps a failed lane_floor delete, naming the missing grant when PostgreSQL refused

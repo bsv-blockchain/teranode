@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1014,17 +1015,52 @@ func TestMarkTransactionsOnLongestChain_NativeResultsAndFallback(t *testing.T) {
 		hashes := seed(t, "per-record", 10)
 		store.SetNativeMarkForTest(true)
 
-		var nativeCalls atomic.Int64
+		var (
+			nativeCalls atomic.Int64
+			rejected    sync.Map // digest of each record a native batch rejected
+		)
+
+		marked := make(map[string]struct{}, len(hashes))
+		for _, h := range hashes {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), h[:])
+			require.NoError(t, err)
+
+			marked[string(key.Digest())] = struct{}{}
+		}
+
+		filtered := func(r aerospike.BatchRecordIfc) bool {
+			bw, ok := r.(*aerospike.BatchWrite)
+			return ok && bw.Policy != nil && bw.Policy.FilterExpression != nil
+		}
 
 		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 			if len(records) > 0 && isNative(records[0]) {
 				nativeCalls.Add(1)
 
 				for _, r := range records {
+					// a mark on the longest chain skips records with no unmined_since, natively too
+					assert.True(t, filtered(r), "a native record is sent without the filter")
+					rejected.Store(string(r.BatchRec().Key.Digest()), true)
 					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.PARAMETER_ERROR}
 				}
 
 				return nil
+			}
+
+			// the resend of a rejected record must reach the server whatever it holds, the rest of the
+			// mark's records not; page writes and the settle's reads are not the mark's writes
+			for _, r := range records {
+				if _, write := r.(*aerospike.BatchWrite); !write {
+					continue // the creating-record settle reads the same keys first
+				}
+
+				digest := string(r.BatchRec().Key.Digest())
+				if _, ok := marked[digest]; !ok {
+					continue
+				}
+
+				_, wasRejected := rejected.Load(digest)
+				assert.Equal(t, !wasRejected, filtered(r), "resent=%t", wasRejected)
 			}
 
 			return client.BatchOperate(policy, records)
@@ -1320,4 +1356,147 @@ func TestMarkTransactionsOnLongestChain_NativeProbe(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	require.False(t, store.DetectNativeMarkForTest(cancelled), "a cancelled context aborts the probe")
+}
+
+// After setMined on the longest chain a record has no unmined_since, and a mark on the longest chain
+// must leave it untouched: a reorg marks hundreds of millions of such records, and a write each is
+// what makes its marks slow.
+func TestMarkOnLongestChain_LeavesARecordSetMinedOnTheLongestChainAlone(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	defer deferFn()
+
+	const height = uint32(2000)
+
+	require.NoError(t, store.SetBlockHeight(height))
+
+	parent := bt.NewTx()
+	require.NoError(t, parent.From("2222222222222222222222222222222222222222222222222222222222222222", 0, "51", 10000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	uniqueTx(parent)
+
+	_, err := store.Create(ctx, parent, height)
+	require.NoError(t, err)
+
+	spent := bt.NewTx()
+	require.NoError(t, spent.From("3333333333333333333333333333333333333333333333333333333333333333", 0, "51", 10000))
+	require.NoError(t, spent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	uniqueTx(spent)
+
+	_, err = store.Create(ctx, spent, height)
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(spent.TxID(), 0, spent.Outputs[0].LockingScript.String(), spent.Outputs[0].Satoshis))
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
+	uniqueTx(child)
+
+	_, _, err = store.SpendAndCreate(ctx, child, height)
+	require.NoError(t, err)
+
+	cases := map[string]*chainhash.Hash{
+		"unspent outputs": parent.TxIDChainHash(),
+		"fully spent":     spent.TxIDChainHash(),
+		"spending child":  child.TxIDChainHash(),
+	}
+
+	for name, hash := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: height, OnLongestChain: true})
+			require.NoError(t, err)
+
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.NoError(t, err)
+
+			read := func() *aerospike.Record {
+				rec, gerr := client.Get(nil, key)
+				require.NoError(t, gerr)
+
+				return rec
+			}
+
+			before := read()
+			require.Nil(t, before.Bins[fields.UnminedSince.String()], "setMined on the longest chain clears unmined_since")
+
+			require.NoError(t, store.SetBlockHeight(height+5))
+			t.Cleanup(func() { _ = store.SetBlockHeight(height) })
+
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+
+			after := read()
+			require.Equal(t, before.Bins, after.Bins, "the mark changed the record")
+			require.Equal(t, before.Generation, after.Generation, "the mark wrote the record")
+		})
+	}
+
+	// The shape of a reorg's mark: one batch, nearly all of it filtered out, beside a missing record.
+	t.Run("in one batch beside a missing record", func(t *testing.T) {
+		hashes := make([]chainhash.Hash, 0, 4) // the fourth is the missing record
+		hashes = append(hashes, *parent.TxIDChainHash(), *spent.TxIDChainHash(), *child.TxIDChainHash())
+
+		generations := make([]uint32, len(hashes))
+		for i := range hashes {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hashes[i][:])
+			require.NoError(t, err)
+
+			rec, err := client.Get(nil, key)
+			require.NoError(t, err)
+
+			generations[i] = rec.Generation
+		}
+
+		missing := chainhash.HashH([]byte("mark-filter-missing"))
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, append(hashes, missing), true))
+
+		for i := range hashes {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hashes[i][:])
+			require.NoError(t, err)
+
+			rec, err := client.Get(nil, key)
+			require.NoError(t, err)
+			require.Equal(t, generations[i], rec.Generation, "the mark wrote record %d", i)
+		}
+	})
+}
+
+// While the running cap runs, a mark on the longest chain unlocks, so a locked record is not
+// filtered out even without unmined_since: the settle can clear it from a locked creating record.
+func TestMarkOnLongestChain_UnlocksALockedRecordWhileTheCapRuns(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	defer deferFn()
+
+	const height = uint32(2000)
+
+	require.NoError(t, store.SetBlockHeight(height))
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From("4444444444444444444444444444444444444444444444444444444444444444", 0, "51", 10000))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	uniqueTx(tx)
+
+	_, err := store.Create(ctx, tx, height)
+	require.NoError(t, err)
+
+	hash := tx.TxIDChainHash()
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 78, BlockHeight: height, OnLongestChain: true})
+	require.NoError(t, err)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+	require.NoError(t, err)
+	require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Locked.String(): true}))
+
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+
+	rec, err := client.Get(nil, key)
+	require.NoError(t, err)
+	require.Nil(t, rec.Bins[fields.UnminedSince.String()])
+	require.Equal(t, false, rec.Bins[fields.Locked.String()], "the mark must unlock")
 }

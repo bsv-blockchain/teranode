@@ -498,7 +498,8 @@ func BenchmarkStore_Create(b *testing.B) {
 // The create-first attempt token (attempt, 24 bytes) took it from 144 to 168 bytes. The creating
 // flag beside it fits in the padding of the other flags.
 func TestBatchStoreItemSize(t *testing.T) {
-	require.Equal(t, uintptr(168), unsafe.Sizeof(teranodeaerospike.BatchStoreItem{}))
+	// 176, the whole of the 176-byte size class it was already in at 168; createdAfter took the rest.
+	require.Equal(t, uintptr(176), unsafe.Sizeof(teranodeaerospike.BatchStoreItem{}))
 }
 
 // BenchmarkStore_CreateLanePosition is BenchmarkStore_Create with the store taking a position from
@@ -1191,4 +1192,46 @@ func TestCreateWithoutParentOutputs(t *testing.T) {
 			require.Equal(t, fx.utxoHash0, affected[0].UTXOHash)
 		})
 	}
+}
+
+// The create stamps createdAt after the parents' latest createdAt it is given, so a child sorts
+// after its parent on the unmined reload even when the parent's stamp is ahead of this clock.
+func TestCreateStampsAfterCreatedAfter(t *testing.T) {
+	client, store, ctx, deferFn := initAerospike(t, test.CreateBaseTestSettings(t), ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	newTx := func(t *testing.T, vout uint32) *bt.Tx {
+		tx := bt.NewTx()
+		require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: tests.Tx.TxIDChainHash(), Vout: vout, LockingScript: tests.Tx.Inputs[0].PreviousTxScript, Satoshis: tests.Tx.Inputs[0].PreviousTxSatoshis}))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+
+		return tx
+	}
+
+	createdAt := func(t *testing.T, tx *bt.Tx) int64 {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+
+		rec, aErr := client.Get(nil, key, fields.CreatedAt.String())
+		require.NoError(t, aErr)
+
+		return int64(rec.Bins[fields.CreatedAt.String()].(int))
+	}
+
+	ahead := time.Now().Add(time.Minute).UnixMilli()
+	parent := newTx(t, 9)
+	_, err := store.Create(ctx, parent, 0, utxo.WithCreatedAfter(ahead))
+	require.NoError(t, err)
+	require.Equal(t, ahead+1, createdAt(t, parent), "a floor ahead of this clock sets the stamp")
+
+	answers, err := store.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *parent.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.Equal(t, ahead+1, answers[0].CreatedAt, "the parent read returns the createdAt a child's create is given")
+
+	before := time.Now().UnixMilli()
+	other := newTx(t, 10)
+	_, err = store.Create(ctx, other, 0, utxo.WithCreatedAfter(1))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, createdAt(t, other), before, "a floor in the past leaves this clock's stamp")
 }

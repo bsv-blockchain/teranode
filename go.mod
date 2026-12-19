@@ -395,12 +395,12 @@ require (
 	github.com/bsv-blockchain/go-batcher/v2 v2.0.6
 	github.com/bsv-blockchain/go-bc v1.2.0
 	github.com/bsv-blockchain/go-bn v1.2.0
-	github.com/bsv-blockchain/go-bt/v2 v2.7.4
+	github.com/bsv-blockchain/go-bt/v2 v2.7.6
 	github.com/bsv-blockchain/go-chaincfg v1.6.2
 	github.com/bsv-blockchain/go-lockfree-queue v1.0.0
-	github.com/bsv-blockchain/go-p2p-message-bus v0.3.1
+	github.com/bsv-blockchain/go-p2p-message-bus v0.3.2
 	github.com/bsv-blockchain/go-safe-conversion v1.2.0
-	github.com/bsv-blockchain/go-sdk v1.7.3
+	github.com/bsv-blockchain/go-sdk v1.7.4
 	github.com/bsv-blockchain/go-subtree v1.6.4
 	github.com/bsv-blockchain/go-tx-map v1.5.1
 	github.com/bsv-blockchain/go-wire v1.5.0
@@ -428,7 +428,7 @@ require (
 	github.com/jarcoal/httpmock v1.4.1
 	github.com/jellydator/ttlcache/v3 v3.3.0
 	github.com/klauspost/compress v1.20.1
-	github.com/labstack/echo/v4 v4.16.2
+	github.com/labstack/echo/v4 v4.16.6
 	github.com/labstack/gommon v0.5.0
 	github.com/lib/pq v1.10.9
 	github.com/libp2p/go-libp2p v0.52.0

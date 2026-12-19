@@ -279,8 +279,9 @@ type Interface interface {
 	// or Stop) can be the one that observes the error.
 	TakeResetRequested() bool
 
-	// TakeDrainResetRequested reports, and clears, whether the queue drain the
-	// processor runs after answering MoveForwardBlock failed part-way. The txs
+	// TakeDrainResetRequested reports, and clears, whether a queue drain failed
+	// part-way: the one the processor runs after answering MoveForwardBlock, or
+	// a catch-up's (the backlog before its first block, the queue on its last). The txs
 	// it had taken off the queue are then in no subtree, and only a reset,
 	// which reloads unmined transactions from the UTXO store, brings them
 	// back. Unlike TakeResetRequested this is not a storage fault, so it is

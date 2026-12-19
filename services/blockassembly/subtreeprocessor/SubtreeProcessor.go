@@ -497,9 +497,13 @@ type SubtreeProcessor struct {
 	// reorgs — reorgBlocks runs serialised on stp.reorgBlockChan.
 	reverseCascadedConflictingSet map[chainhash.Hash]struct{}
 
-	// parallelReorgDrain is set while a fork reorg runs: its queue drains then run on every core when no
-	// conflict is in play (dequeueDuringReorg). Only the processor goroutine touches it.
+	// parallelReorgDrain is set while a fork reorg or a catch-up runs: its queue drains then run on every
+	// core when no conflict is in play (dequeueDuringReorg). Only the processor goroutine touches it.
 	parallelReorgDrain bool
+
+	// reorgDrainFailed is set when a parallel drain of dequeueDuringReorg failed, with what it took off
+	// the queue in no subtree; a catch-up then requests a reset. Only the processor goroutine touches it.
+	reorgDrainFailed bool
 
 	// blockchainClient provides access to blockchain data
 	blockchainClient blockchain.ClientI
@@ -6267,6 +6271,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			return errors.NewProcessingError("[reorgBlocks] timeout waiting for block being mined %s", moveForwardBlocks[len(moveForwardBlocks)-1].Hash().String())
 		}
 
+		// The catch-up's drains, of the backlog here and of the queue on its last block, run on every
+		// core where no conflict is in play, as a fork reorg's do. On one goroutine a backlog of
+		// hundreds of millions of transactions held a catch-up for minutes before its first block.
+		stp.parallelReorgDrain = true
+		stp.reorgDrainFailed = false
+
+		defer func() { stp.parallelReorgDrain = false }()
+
 		// Drain the backlog before moving forward, as the reorg branch below
 		// does: the drained txs then sit in the subtrees, which each block's
 		// remainder pass filters against that block. Draining only on the last
@@ -6274,8 +6286,18 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		// mined in an earlier block of the catch-up were mined again (issue
 		// 2050). Draining before the state capture below means a failed
 		// catch-up rolls back to the drained state instead of losing it.
-		if err = stp.dequeueDuringBlockMovement(nil, nil, nil, true); err != nil {
-			return errors.NewProcessingError("[reorgBlocks] error dequeueing transactions before catch-up", err)
+		if err = stp.dequeueDuringReorg(ctx, nil, nil, nil, true); err != nil {
+			// The parallel drain stops at a subtree it cannot complete, with what it took off the
+			// queue in no subtree, as the drain after a block does: a reset reloads the unmined
+			// transactions from the store. As on the last block, only a failed parallel drain does.
+			if stp.reorgDrainFailed {
+				stp.drainResetRequested.Store(true)
+			}
+
+			// the drain counts nothing on a failure; until the reset, count what the subtrees hold
+			stp.setTxCountFromSubtrees()
+
+			return errors.NewProcessingError("[reorgBlocks] error dequeueing transactions before catch-up, requesting a block assembly reset", err)
 		}
 
 		// A catch-up of empty blocks never reaches a moveForwardBlock
@@ -6357,6 +6379,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 			if _, _, err = stp.moveForwardBlock(ctx, block, skipNotificationsAndDequeue, processedConflictingHashesMap, skipNotificationsAndDequeue, true); err != nil {
 				rollback()
+
+				// The last block drains the queue. A drain that failed took transactions off the queue,
+				// and the rollback puts back state that does not hold them: a reset reloads them.
+				if stp.reorgDrainFailed {
+					stp.drainResetRequested.Store(true)
+				}
+
 				return err
 			}
 			// Finalize block processing - sets current block header etc. Any

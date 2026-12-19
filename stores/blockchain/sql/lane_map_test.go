@@ -1447,6 +1447,58 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	}
 }
 
+// AddLaneMapPositions unions positions into one lane of a block's rows, leaving its other lanes, and
+// a late addition deletes the lane's floors above it as a late insert does.
+func TestAddLaneMapPositions(t *testing.T) {
+	runLaneHandoutTests(t, "add positions", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		_, id := floorTestChain(t, s)
+		block := id(3)
+
+		lane3 := holedRows(t, 3, 1, 2, 3, 4, 5)
+		require.NoError(t, s.InsertLaneMapRows(ctx, block, append(holedRows(t, 8, 1, 2, 3, 6, 7, 8, 9, 10), lane3...)))
+		// The rows above went in late, so floors computed now carry the late-rows count 1.
+		require.NoError(t, s.InsertLaneFloors(ctx, id(50), 1, []lane.Floor{{Lane: 8, Position: 100}, {Lane: 9, Position: 100}}))
+
+		before, after, err := s.AddLaneMapPositions(ctx, block, 8, roaring64.BitmapOf(4, 5, 20))
+		require.NoError(t, err)
+		require.Equal(t, [2]uint64{8, 11}, [2]uint64{before, after})
+		requireRowsOf(t, s, uint64(block), append(holedRows(t, 3, 1, 2, 3, 4, 5), holedRows(t, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20)...))
+		require.Zero(t, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 8`), "block 3 is late, so lane 8's floor above it goes")
+		require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 9`), "a lane the addition takes nothing in keeps its floor")
+
+		// Positions the rows already list write nothing, so a floor of that lane computed since stays.
+		require.NoError(t, s.InsertLaneFloors(ctx, id(51), 2, []lane.Floor{{Lane: 8, Position: 100}}))
+		before, after, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.BitmapOf(4, 20))
+		require.NoError(t, err)
+		require.Equal(t, [2]uint64{11, 11}, [2]uint64{before, after})
+		require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 8`), "an addition that writes nothing keeps the lane's floor")
+
+		// No positions, a value no row can list, and a cancelled context are refused, writing nothing.
+		_, _, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.New())
+		require.ErrorContains(t, err, "no positions to add")
+		_, _, err = s.AddLaneMapPositions(ctx, block, 8, roaring64.BitmapOf(0))
+		require.Error(t, err)
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _, err = s.AddLaneMapPositions(cancelled, block, 8, roaring64.BitmapOf(30))
+		require.Error(t, err)
+		requireRowsOf(t, s, uint64(block), append(holedRows(t, 3, 1, 2, 3, 4, 5), holedRows(t, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20)...))
+
+		// A lane, or a block, with no rows yet.
+		before, after, err = s.AddLaneMapPositions(ctx, block, lane.BackfillLane, roaring64.BitmapOf(2, 3, 4))
+		require.NoError(t, err)
+		require.Equal(t, [2]uint64{0, 3}, [2]uint64{before, after})
+
+		_, after, err = s.AddLaneMapPositions(ctx, id(80), lane.CoinbaseLane, roaring64.BitmapOf(uint64(id(80))))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), after)
+		requireRowsOf(t, s, uint64(id(80)), holedRows(t, lane.CoinbaseLane, uint64(id(80))))
+	})
+}
+
 // floorTestChain stores a chain of 103 blocks and returns it, with the block ID at each height.
 func floorTestChain(t *testing.T, s *SQL) ([]*model.Block, func(height int) uint32) {
 	t.Helper()

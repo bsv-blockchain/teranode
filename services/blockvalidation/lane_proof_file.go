@@ -18,7 +18,8 @@ import (
 // reads for the rows, after the strict checks and before the rows insert, and checks it is still
 // there after the insert (confirmMinedProofFile). So at strict lane input a block this step marks
 // mined has its file, holding the positions its rows hold, unless the pruner deletes it after that
-// check. A pruner that acquired the file's deletion row before this step cancelled it works through
+// check. A run again that keeps a converted block's stored rows (judgeStoredLaneRows) writes the file
+// from the lane bitmaps files too, so it lacks the positions the conversion added to the rows. A pruner that acquired the file's deletion row before this step cancelled it works through
 // its batch one row at a time: pruner_blobDeletionBatchSize rows (1000 by default) plus the rows
 // the pass already tried, so up to twice the setting. That delete can land any time until it
 // reaches the row; only the backfill, or a run after mined_set is cleared, writes the file again.

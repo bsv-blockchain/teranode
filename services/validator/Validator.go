@@ -1201,6 +1201,9 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// for the others, under strict lane input and when there is one; nil otherwise. Block
 		// assembly's running cap holds a child whose such parent is over it.
 		unminedParentLanes []uint64
+		// createdAfter is the latest createdAt among the parents read, for the create; see
+		// utxo.WithCreatedAfter.
+		createdAfter int64
 	)
 
 	// OutpointOnlySpend: skip parent reads entirely. utxoHeights stays nil.
@@ -1219,7 +1222,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// gating nothing.
 		var allParentsMissing bool
 
-		if utxoHeights, parentLanes, unminedParentLanes, allParentsMissing, err = v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions); err != nil {
+		if utxoHeights, parentLanes, unminedParentLanes, createdAfter, allParentsMissing, err = v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions); err != nil {
 			if allParentsMissing && !validationOptions.InBlock && ctx.Err() == nil {
 				// Ingest only: block drivers skip every tx whose record resolves before
 				// the validator runs, so a block-sourced tx never has a record to bless.
@@ -1368,7 +1371,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 	// spend the tx's inputs and create its outputs + metadata in one store
 	// operation; the store reverses the spends if the create fails (except on
 	// ErrTxExists, which leaves the spends in place and is handled below)
-	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes); err != nil {
+	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes, createdAfter); err != nil {
 		if refused != nil {
 			*refused = spentUtxos
 		}
@@ -1582,6 +1585,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				conflictingCreateOpts := []utxo.CreateOption{utxo.WithCaller(createCaller(validationOptions)), utxo.WithIgnoreLocked(true)}
 				if validationOptions.OutpointOnlySpend {
 					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithSkipExtendedInputs(true))
+				}
+
+				// Stamped after the parents too, in case a reorg later clears the conflicting flag and
+				// the unmined reload sorts it.
+				if createdAfter > 0 {
+					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithCreatedAfter(createdAfter))
 				}
 
 				// settled and holdCleared let the create go round once more after each of the two steps
@@ -2195,7 +2204,6 @@ func (v *Validator) precheckTransaction(tx *bt.Tx, txID string, blockHeight uint
 	// The condition is `>`, mirroring the caller-asserted guard immediately above it, so it also
 	// admits a tip exactly at the highest checkpoint — a case for which the paragraph above claims
 	// no legitimate producer.
-	// Issue 4840, finding B-022.
 	if validationOptions.OutpointOnlySpend && blockState.Height > blockchain.HighestCheckpointHeight(v.settings.ChainCfgParams.Checkpoints) {
 		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend must not be used once the node's chain tip is past the highest checkpoint (tip height %d)", txID, blockState.Height)
 	}
@@ -2320,8 +2328,9 @@ func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID st
 // with lane positions on (utxostore_laneMigration shadow), the lane position of each distinct
 // parent in TxInpoints parent order, taken from the same parent reads. A parent the reads give no
 // position for is zero there. Under strict lane input it also returns those positions for the
-// parents still unmined on the longest chain, zero for the others, or nil when there is none.
-func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, []uint64, bool, error) {
+// parents still unmined on the longest chain, zero for the others, or nil when there is none. It
+// also returns the latest createdAt among the parents, zero when the store reads none.
+func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, []uint64, int64, bool, error) {
 	ctx, span, endSpan := tracing.Tracer("validator").Start(ctx, "getTransactionInputBlockHeightsAndExtendTx",
 		tracing.WithHistogram(getTransactionInputBlockHeights),
 	)
@@ -2337,10 +2346,12 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 	}
 
 	// get the utxo heights for each input
-	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes, unminedLanes, validationOptions.CandidateParent)
+	var createdAfter int64
+
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes, unminedLanes, validationOptions.CandidateParent, &createdAfter)
 	if err != nil {
 		span.RecordError(err)
-		return nil, nil, nil, allParentsMissing, err
+		return nil, nil, nil, 0, allParentsMissing, err
 	}
 
 	var unminedParentLanes []uint64
@@ -2348,7 +2359,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 		unminedParentLanes = utxo.ParentLanePositions(tx, unminedLanes)
 	}
 
-	return utxoHeights, utxo.ParentLanePositions(tx, inputLanes), unminedParentLanes, false, nil
+	return utxoHeights, utxo.ParentLanePositions(tx, inputLanes), unminedParentLanes, createdAfter, false, nil
 }
 
 // laneShadow reports whether lane positions are on (utxostore_laneMigration shadow or later): the
@@ -2874,7 +2885,7 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 // genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
 // every input from the store's own outputs closes that.
 func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput) ([]uint32, error) {
-	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil, nil, nil)
+	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil, nil, nil, nil)
 
 	return utxoHeights, err
 }
@@ -2889,7 +2900,7 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 // parent's lane position from the same answers. No read is added for it.
 // unminedLanes, set only with inputLanes, receives the position of each input's
 // parent the store reports unmined on the longest chain (ParentOutput.Unmined).
-func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64, candidate *chainhash.Hash) ([]uint32, bool, error) {
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64, candidate *chainhash.Hash, createdAfter *int64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
@@ -2989,6 +3000,10 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 
 		input.PreviousTxSatoshis = answer.Satoshis
 		input.PreviousTxScript = answer.LockingScript
+
+		if createdAfter != nil && answer.CreatedAt > *createdAfter {
+			*createdAfter = answer.CreatedAt
+		}
 
 		if inputLanes != nil {
 			if laneRefusal == nil {
@@ -3795,7 +3810,7 @@ func spendIgnoreOptions(validationOptions *Options) []utxo.CreateOption {
 // SkipUTXOHashCheck must likewise be set on that path so the store resolves
 // spends via outpoint lookup without a UTXO-hash comparison.
 func (v *Validator) spendAndCreateInUtxoStore(ctx context.Context, tx *bt.Tx, blockHeight uint32,
-	addToBlockAssembly bool, validationOptions *Options, parentLanes []uint64) (*meta.Data, []*utxo.Spend, error) {
+	addToBlockAssembly bool, validationOptions *Options, parentLanes []uint64, createdAfter int64) (*meta.Data, []*utxo.Spend, error) {
 	// NOTE: prometheusTransactionSpendUtxos keeps its name for dashboard
 	// continuity but now measures the combined spend+create (and any rollback),
 	// not just the spend. The primary path no longer records
@@ -3819,6 +3834,10 @@ func (v *Validator) spendAndCreateInUtxoStore(ctx context.Context, tx *bt.Tx, bl
 	// the inpoints. Only at utxostore_laneMigration shadow is the list not nil.
 	if parentLanes != nil {
 		opts = append(opts, utxo.WithParentLanePositions(parentLanes))
+	}
+
+	if createdAfter > 0 {
+		opts = append(opts, utxo.WithCreatedAfter(createdAfter))
 	}
 
 	txMetaData, spends, err := v.utxoStore.SpendAndCreate(ctx, tx, blockHeight, opts...)

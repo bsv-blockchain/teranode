@@ -11,9 +11,8 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// emptySegmentAccepts are the counts a store may hold and still complete a conversion segment that
-// assigns nothing. Every other count must be zero, so a count added later blocks completion until
-// someone decides it is safe.
+// emptySegmentAccepts are the counts a store may hold and still complete a conversion segment. Every
+// other count must be zero, so a count added later blocks completion until someone decides it is safe.
 var emptySegmentAccepts = map[Count]bool{
 	OwnLane: true, OwnCoinbaseLane: true,
 	ParentsNotApplicable: true, ParentsPresent: true,
@@ -39,20 +38,43 @@ var emptySegmentAccepts = map[Count]bool{
 	BlocksWithRows: true,
 }
 
+// conversionWritesAccepts are the counts a store whose conversion writes positions
+// (Tally.ConversionWrites) may also hold and complete.
+var conversionWritesAccepts = map[Count]bool{
+	// A record whose own position is in lane 255 holds one a recorded segment assigned: the run
+	// checks the namespace, so one outside every segment counts OwnConversionUnknown, a fault.
+	OwnConversionLane: true,
+	// A coinbase record stored before coinbases took lane 254: its position is checked against its
+	// block's rows like any record's, and the repair adds it there. Its coin is counted as skipped.
+	OwnCoinbaseElsewhere: true,
+	// A utxoset record written below the checkpoint stores no inpoints, so no copy can be built. Such
+	// a record is mined, and at lanes the copies read are unmined transactions' (block assembly's
+	// reload), so nothing reads its copy (orchestrator, 15 Dec; bsv-blockchain/teranode#2563).
+	ParentsNoInputs: true,
+	// Blocks from before shadow: each record such a block holds, and each coin except a coinbase's
+	// outside lane 254 (counted as skipped), is checked on its own against its block's rows, so the
+	// block itself needs no row.
+	BlocksBefore: true, BlocksReservedOnly: true,
+	// A mined block above the first with rows that the store queues no position against: its
+	// transactions held none when it was mined, so the conversion numbers them as below the first.
+	BlocksGapNothingQueued: true,
+}
+
 // Gap is a count that keeps a store from completing an empty conversion segment, and how many.
 type Gap struct {
 	What Count
 	N    int64
 }
 
-// EmptySegmentGaps returns every count that keeps the store from completing a conversion segment
-// that assigns no position, by name. None means the store is complete as it stands. One count is
-// accepted in part: one main-chain block below the first with rows, which is genesis, since its
-// coinbase has no position. A transaction record whose own position is in conversion lane 255 is
-// refused even inside a recorded segment, since only a conversion that writes positions assigns one,
-// and an empty segment cannot complete a store such a conversion left. When the chain carries the
-// recorded segments (its Namespace), a utxoset coin or journal row holding a lane 255 position
-// outside every one is refused too. Positions on Aerospike
+// EmptySegmentGaps returns every count that keeps the store from completing a conversion segment,
+// by name. None means the store is complete as it stands. On a store whose conversion writes no
+// positions (Aerospike), one count is accepted in part: one main-chain block below the first with
+// rows, which is genesis, since its coinbase has no position; and a record whose own position is in
+// lane 255 is refused, since only a conversion that writes positions assigns one. On a store whose
+// conversion writes them (Tally.ConversionWrites), conversionWritesAccepts are accepted too, a lane
+// 255 position only when the chain carries the recorded segments (its Namespace), which counts one
+// outside every segment as a fault. A utxoset coin or journal row holding a lane 255 position
+// outside every segment is refused too. Positions on Aerospike
 // pages whose master record is gone are counted without their lane, so they are not refused by
 // lane. It fails for a walk that did not start at genesis, because blocks below it were never
 // checked.
@@ -64,11 +86,12 @@ func (t *Tally) EmptySegmentGaps() ([]Gap, error) {
 	var gaps []Gap
 
 	for c, n := range t.Counts {
-		if n == 0 || emptySegmentAccepts[c] {
+		switch {
+		case n == 0 || emptySegmentAccepts[c]:
 			continue
-		}
-
-		if c == BlocksBefore && n == 1 {
+		case t.ConversionWrites && conversionWritesAccepts[c] && (c != OwnConversionLane || t.chain.Namespace != nil):
+			continue
+		case !t.ConversionWrites && c == BlocksBefore && n == 1:
 			continue
 		}
 

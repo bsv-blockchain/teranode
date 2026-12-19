@@ -607,6 +607,23 @@ func (r MapRow) Taken(p uint64, holeData *roaring64.Bitmap) (bool, error) {
 	return holeData.Contains(p), nil
 }
 
+// Positions returns every position the row's block took, after checking the row.
+func (r MapRow) Positions() (*roaring64.Bitmap, error) {
+	holes, err := r.Check()
+	if err != nil {
+		return nil, err
+	}
+
+	if holes != nil {
+		return holes, nil
+	}
+
+	bm := roaring64.New()
+	bm.AddRange(r.First, r.Last+1)
+
+	return bm, nil
+}
+
 // SameRow reports whether two rows say the same thing: lane, range, first hole, tag and the same
 // set of taken positions. A retried insert compares with it rather than with the bytes.
 func SameRow(a, b MapRow) (bool, error) {
