@@ -351,6 +351,16 @@ func TestApplyLockClearWorkReportsFailures(t *testing.T) {
 
 		for idx := uint32(0); idx <= 2; idx++ {
 			require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d must lose creating", idx)
+			require.NoError(t, client.PutBins(nil, recordKey(t, store, hash, idx), aerospike.NewBin(fields.Creating.String(), true)))
+		}
+
+		// A FILTERED_OUT transaction has its extra record count read first, which the cancel must not stop either.
+		err = store.applyLockClearWork(cancelled, lockClearWork{fullUnlock: []chainhash.Hash{*hash}})
+		require.ErrorContains(t, err, "failed to unlock 1 FILTERED_OUT txs", "only the unlock follows the cancel")
+		require.NotContains(t, err.Error(), "readExtraRecordCounts")
+
+		for idx := uint32(0); idx <= 2; idx++ {
+			require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d must lose creating after the count read", idx)
 		}
 	})
 }
