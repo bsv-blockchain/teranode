@@ -389,6 +389,12 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 					bins = append(bins, aerospike.NewBin(fields.Locked.String(), true))
 				}
 
+				// The master's delete-at height is above the extra records': a mine would raise theirs.
+				bins = append(bins, aerospike.NewBin(fields.DeleteAtHeight.String(), 500-100*int(min(idx, 1))))
+				if idx == 0 {
+					bins = append(bins, aerospike.NewBin(fields.DAHVersion.String(), 5))
+				}
+
 				require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, idx), bins...))
 			}
 
@@ -397,6 +403,10 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 			for idx := range records {
 				require.Equalf(t, slices.Contains(tc.wantKept, idx), hasCreating(t, client, store, txHash, idx), "creating on record %d", idx)
 				require.Equalf(t, slices.Contains(tc.locked, idx), lockedOf(t, txHash, idx), "locked on record %d", idx)
+
+				rec, err := client.Get(nil, recordKey(t, store, txHash, idx), fields.DeleteAtHeight.String())
+				require.NoError(t, err)
+				require.Equalf(t, 500-100*int(min(idx, 1)), rec.Bins[fields.DeleteAtHeight.String()], "delete-at height on record %d", idx)
 			}
 		})
 	}
@@ -440,6 +450,8 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 	// Aerospike refuses a batch over its batch-max-requests and fails every key in it. The limit is
 	// two keys here, so the extra record reads and writes of three transactions must be split.
 	t.Run("batches over the key limit are split", func(t *testing.T) {
+		require.LessOrEqual(t, clearBatchKeys, 5_000, "the limit in production must be within Aerospike's default batch-max-requests")
+
 		prevLimit := clearBatchKeys
 		clearBatchKeys = 2
 
