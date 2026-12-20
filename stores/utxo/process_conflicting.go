@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -1619,6 +1620,9 @@ func MarkConflictingRecursively(ctx context.Context, s ConflictMarker, hashes []
 	}
 
 	if len(levelErrs) > 0 {
+		// The last level's error comes first, so the cap never drops the one that ended the walk.
+		slices.Reverse(levelErrs)
+
 		return nil, markedOrder, errors.JoinCapped(10, levelErrs...)
 	}
 
