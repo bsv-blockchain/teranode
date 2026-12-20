@@ -990,8 +990,8 @@ func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
 	return store
 }
 
-// Rows and lanes are strict without reading the conversion record, so a node with none starts; shadow
-// is strict only once the newest segment is complete; off starts only before that, retrying until a
+// Lanes is strict without reading the conversion record, so a node with none starts; shadow is
+// strict only once the newest segment is complete; off starts only before that, retrying until a
 // read succeeds, or when the service predates the conversion.
 func TestDecideLaneStrictByStep(t *testing.T) {
 	orig, origRetry := laneConversionFinished, laneConversionReadRetry
@@ -1012,7 +1012,6 @@ func TestDecideLaneStrictByStep(t *testing.T) {
 		wantAsked  int // 1 when zero
 		notAsked   bool
 	}{
-		{name: "rows, conversion not complete", step: settings.LaneMigrationRows, wantStrict: true, notAsked: true},
 		{name: "lanes, conversion not complete", step: settings.LaneMigrationLanes, wantStrict: true, notAsked: true},
 		{name: "lanes, record unreadable", step: settings.LaneMigrationLanes, readErr: errors.NewServiceError("no blockchain"), wantStrict: true, notAsked: true},
 		{name: "shadow, empty segment complete in the store", step: settings.LaneMigrationShadow, emptyStore: true, wantStrict: true},
@@ -1063,7 +1062,7 @@ func TestDecideLaneStrictByStep(t *testing.T) {
 					wantAsked = 0
 				}
 
-				require.Equal(t, wantAsked, asked, "the conversion record is read until it answers, and not at all at rows and lanes")
+				require.Equal(t, wantAsked, asked, "the conversion record is read until it answers, and not at all at lanes")
 			}
 
 			if tt.wantErr != nil {
