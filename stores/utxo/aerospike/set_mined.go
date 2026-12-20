@@ -915,18 +915,18 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash,
 // 5,000 extra records.
 var clearBatchKeys = 4_000
 
-// batchOperateInChunks sends records through batchOperate in batches of at most clearBatchKeys,
-// each under the batch policy of the store cut to the deadline of ctx (deadlineBatchPolicy). It
-// returns the first error. When ctx has ended it sends no further batch and returns the error of an
-// earlier batch if there is one, else the error of ctx. With stopOnFail it also sends no further
-// batch after one fails, for a read whose result is dropped when any batch fails. Without it a
-// failed batch does not stop the others, so a failed write does not stop the unlock of the rest.
+// batchOperateInChunks sends records in batches of at most clearBatchKeys. No send starts after the
+// deadline of ctx, the repeat of an overloaded batch included (batchOperateWithin). A cancel without a
+// deadline stops the batches that are left, not the one in flight. It returns the first error. When
+// ctx has ended it returns the error of an earlier batch if there is one, else the error of ctx. With
+// stopOnFail it also sends no further batch after one fails, for a read whose result is dropped when
+// any batch fails. Without it a failed batch does not stop the others, so a failed write does not
+// stop the unlock of the rest.
 func (s *Store) batchOperateInChunks(ctx context.Context, records []aerospike.BatchRecordIfc, stopOnFail bool) error {
 	var first error
 
 	for start := 0; start < len(records); start += clearBatchKeys {
-		policy, err := s.deadlineBatchPolicy(ctx)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			if first == nil {
 				first = err
 			}
@@ -936,10 +936,9 @@ func (s *Store) batchOperateInChunks(ctx context.Context, records []aerospike.Ba
 
 		chunk := records[start:min(start+clearBatchKeys, len(records))]
 
-		// aErr is checked for nil before it is stored, so first never holds a typed nil.
-		if aErr := s.batchOperate(policy, chunk); aErr != nil {
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), chunk); err != nil {
 			if first == nil {
-				first = aErr
+				first = err
 			}
 
 			if stopOnFail {
@@ -993,7 +992,8 @@ func (s *Store) batchOperateInChunks(ctx context.Context, records []aerospike.Ba
 //
 // The reads and writes are sent in batches (batchOperateInChunks). A batch of page writes that fails,
 // or ctx ending before the next one, leaves every master with `creating`, and the other page
-// batches are still sent while ctx is live. A master batch that fails leaves only its own masters.
+// batches are still sent while ctx is live. A master batch that fails leaves only its own masters, and
+// ctx ending between two master batches leaves the masters of the batches not sent.
 func (s *Store) clearLockedOnRecordsMulti(ctx context.Context, items []lockClearItem) error {
 	if !slices.ContainsFunc(items, func(it lockClearItem) bool { return it.childCount > 0 || it.master }) {
 		return nil

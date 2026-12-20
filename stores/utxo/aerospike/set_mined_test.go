@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -619,14 +621,22 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 
 		hashes := flagged(t, 3)
 
-		cancelCtx, cancel := context.WithCancel(ctx)
+		// Half the store's own batch timeout, so a batch that ignores the deadline keeps the longer one.
+		limit := util.GetAerospikeBatchPolicy(store.settings).TotalTimeout / 2
+		require.Greater(t, limit, 10*time.Second, "precondition: the deadline leaves time for the test")
+
+		cancelCtx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 
-		var cancelled, afterCancel atomic.Int32
+		var cancelled, afterCancel, overDeadline atomic.Int32
 
 		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 			if cancelled.Load() > 0 {
 				afterCancel.Add(1)
+			}
+
+			if policy.TotalTimeout <= 0 || policy.TotalTimeout > limit {
+				overDeadline.Add(1)
 			}
 
 			applied := client.BatchOperate(policy, records)
@@ -644,6 +654,7 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 
 		require.Equal(t, int32(1), cancelled.Load(), "the first page write cancelled the context, and it was the only write sent")
 		require.Zero(t, afterCancel.Load(), "no batch is sent after the cancel")
+		require.Zero(t, overDeadline.Load(), "no batch gets more time than the caller has left")
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.ErrorIs(t, err, context.Canceled)
 
