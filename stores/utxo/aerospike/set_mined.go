@@ -632,18 +632,21 @@ func (s *Store) handleBatchRecordError(batchRecord aerospike.BatchRecordIfc, err
 // lockClearItem identifies a transaction whose pagination/extra records must
 // have the `locked` flag and the `creating` bin cleared as part of marking the
 // transaction mined. When the setMined UDF or expression write runs, it clears
-// the master's `locked` itself, and the pre-flight has cleared the master's
-// `creating` before it (clearCreatingWithoutAttempt). On the expression path's
-// FILTERED_OUT branch that write is skipped and the pre-flight leaves the
-// master, so an item whose master still has `creating` sets master, and the
-// master loses it here once its extra records are cleared. Its `locked` is left
-// to SetLocked(false). An expression write that ran sets master too when it
-// read the bin on the master: the pre-flight left a master that listed the
-// block, and an UnsetMined took the block ID away before the write.
+// the master's `locked` itself. The pre-flight has already cleared `creating` on
+// the extra records and then on the master (clearCreatingWithoutAttempt), which
+// leaves the bin on the master when an extra record failed or is missing. An
+// item whose master still has `creating` after the write sets master, and the
+// master loses it here once its extra records are cleared. On the expression
+// path's FILTERED_OUT branch the write is skipped and the item is built the same
+// way; its `locked` is left to SetLocked(false).
+//
+// keepLocked leaves the `locked` flag of the extra records as it is. The
+// pre-flight sets it, because the mined write has not run yet.
 type lockClearItem struct {
 	txID       *chainhash.Hash
 	childCount int  // number of pagination/extra records, cleared at indices 1..childCount
 	master     bool // also delete creating on the master record, index 0
+	keepLocked bool // do not clear the locked flag of the extra records
 	dah        pageDAH
 }
 
@@ -900,10 +903,9 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash,
 	return items, errors.JoinCapped(10, readErr...)
 }
 
-// clearLockedOnRecordsMulti clears the `locked` flag and deletes the `creating`
-// bin on the extra records of each item that no create-first attempt owns, then
-// deletes `creating` on the master
-// of each item that sets master.
+// clearLockedOnRecordsMulti clears the `locked` flag (unless the item sets keepLocked)
+// and deletes the `creating` bin on the extra records of each item that no create-first
+// attempt owns, then deletes `creating` on the master of each item that sets master.
 //
 // Why this exists (issue #1037): a transaction created WithLocked(true) — by the
 // block-validation quick-validate pipeline (services/blockvalidation/quick_validate.go)
@@ -921,14 +923,15 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash,
 // The `creating` bin has the same gap. Create sets it on every record and
 // clearCreatingFlag clears the extra records in one batch and the master last,
 // and skips the master if any extra record fails, which leaves `creating` on the
-// master and on each extra record that failed. The setMined pre-flight then
-// deletes it from the master only, so the master looks complete and nothing re-runs the create,
-// while every output on a stuck extra record is refused with CREATING. Deleting
-// the bin here, in the same write as the lock clear, makes those outputs
-// spendable once the transaction is mined. Create writes each record with its
-// full data in one put and this write is UPDATE_ONLY, so a cleared extra record
-// is never half-written. A record the create never wrote stays missing and comes
-// back KEY_NOT_FOUND below; this clear does not repair it.
+// master and on each extra record that failed. Every output on a stuck extra
+// record is refused with CREATING. Deleting the bin here, in the same write as
+// the lock clear, makes those outputs spendable. The setMined pre-flight and the
+// longest-chain mark call this function for the master records with `creating`
+// and no attempt token (clearCreatingWithoutAttempt), with keepLocked set. Create
+// writes each record with its full data in one put and this write is
+// UPDATE_ONLY, so a cleared extra record is never half-written. A record the
+// create never wrote stays missing and comes back KEY_NOT_FOUND below; this clear
+// does not repair it, and a repeat of Create does.
 //
 // A master without `creating` marks its transaction complete, so the master
 // item follows clearCreatingFlag's order: it is written in a second batch, and
@@ -984,10 +987,23 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 		}
 
 		// The pages of an owned master are unlocked and keep `creating`: the attempt may not have
-		// spent its inputs and its rollback deletes them, so only its roll-forward opens them.
-		ops := append([]*aerospike.Operation{clearLockedOp, clearCreatingOp}, it.dah.ops()...)
-		if owned[n] {
-			ops = append([]*aerospike.Operation{clearLockedOp}, it.dah.ops()...)
+		// spent its inputs and its rollback deletes them, so only its roll-forward opens them. An
+		// item that keeps the lock and is owned has nothing to write, and stays counted as incomplete
+		// above, so its master keeps `creating`.
+		var ops []*aerospike.Operation
+
+		if !it.keepLocked {
+			ops = append(ops, clearLockedOp)
+		}
+
+		if !owned[n] {
+			ops = append(ops, clearCreatingOp)
+		}
+
+		ops = append(ops, it.dah.ops()...)
+
+		if len(ops) == 0 {
+			continue
 		}
 
 		for i := uint32(1); i <= uint32(it.childCount); i++ { // nolint:gosec
@@ -1084,7 +1100,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	// a master without it is not rewritten and comes back FILTERED_OUT. So does a
 	// master that carries an attempt token or is rolling back: a create-first
 	// attempt owns it, its inputs may not be spent yet, and only a roll-forward
-	// may open it (clearCreatingWithoutAttempt has the same filter).
+	// may open it.
 	masterWritePolicy := util.GetAerospikeBatchWritePolicy(s.settings)
 	masterWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	masterWritePolicy.FilterExpression = finalizeFilter(nil)
@@ -1501,17 +1517,14 @@ func clearFailureReason(err error) string {
 // read is not negligible beside the mined write itself, most of all on the Lua write path;
 // BenchmarkSetMinedMulti measures the whole call.
 //
-// The expression write skips a master that already lists the block (FILTERED_OUT), and
-// applyLockClearWork then deletes creating on the extra records first and on the master last. The
-// pre-flight leaves that master to it: on that path its clear of the tokenless records takes the
-// filter of the write, so a master of a transaction with a missing extra record keeps the bin.
+// The pre-flight clears `creating` of the records with no attempt token in order, on the extra
+// records first and on the master last (clearCreatingWithoutAttempt), so a master without the bin
+// is a complete transaction. If an extra record cannot be cleared the call returns a storage error
+// before the mined write, and the retry repeats the clear. An extra record that is missing is not an
+// error, because a retry of setMined never writes it: the master keeps the bin, the mined write goes
+// on, and a repeat of Create writes the record and clears the bin.
 func (s *Store) rollForwardCreatingBeforeSetMined(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) error {
-	var legacyClearFilter *aerospike.Expression
-	if s.settings.Aerospike.EnableSetMinedFilterExpressions {
-		legacyClearFilter = blockIDNotListed(minedBlockInfo.BlockID)
-	}
-
-	_, err := s.rollForwardCreatingRecords(ctx, hashes, minedBlockInfo.BlockHeight, false, minedBlockInfo.OnLongestChain, legacyClearFilter)
+	_, err := s.rollForwardCreatingRecords(ctx, hashes, minedBlockInfo.BlockHeight, false, minedBlockInfo.OnLongestChain)
 
 	return err
 }
@@ -1544,9 +1557,9 @@ func (s *Store) rollForwardCreatingBeforeSetMined(ctx context.Context, hashes []
 // the stamp is returned, or with tolerant true it is the error of every creating record. A
 // roll-forward never completes a stamped record as conflicting (utxo.RollForwardCreating).
 //
-// legacyClearFilter, when it is not nil, narrows the clear of the tokenless records to the masters
-// it selects (clearCreatingWithoutAttempt).
-func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainhash.Hash, blockHeight uint32, tolerant, onLongestChain bool, legacyClearFilter *aerospike.Expression) (map[chainhash.Hash]error, error) {
+// The records with no attempt token are cleared on every record of the transaction, the extra
+// records first and the master last (clearCreatingWithoutAttempt).
+func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainhash.Hash, blockHeight uint32, tolerant, onLongestChain bool) (map[chainhash.Hash]error, error) {
 	failed := make(map[chainhash.Hash]error)
 
 	creating, unread := s.readCreatingRecords(ctx, hashes)
@@ -1598,7 +1611,7 @@ func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainh
 				failed[rec.hash] = stampErr
 			}
 
-			return failed, s.clearCreatingWithoutAttempt(legacy, legacyClearFilter)
+			return failed, s.clearCreatingWithoutAttempt(legacy)
 		}
 	}
 
@@ -1612,7 +1625,7 @@ func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainh
 		}
 	}
 
-	return failed, s.clearCreatingWithoutAttempt(legacy, legacyClearFilter)
+	return failed, s.clearCreatingWithoutAttempt(legacy)
 }
 
 // creatingRecord is a master record that the pre-flight read found with the creating bin.
@@ -1852,51 +1865,54 @@ func (s *Store) stampMarkOwed(records []*creatingRecord) error {
 	return nil
 }
 
-// clearCreatingWithoutAttempt deletes the creating bin from the master records that carry no
-// attempt token and are not rolling back. The setMined writes cleared this bin on every master
-// before create-first existed, and they no longer do, because they cannot tell such a record from
-// a tentative one. The filter tells them apart on the server, so a record that a create-first
-// attempt owns is never cleared here. The extra records are cleared by clearLockedOnRecordsMulti.
+// clearCreatingWithoutAttempt deletes the creating bin from every record of the transactions whose
+// master carries no attempt token and is not rolling back. The setMined writes cleared this bin on
+// every master before create-first existed, and they no longer do, because they cannot tell such a
+// record from a tentative one. A master without the bin marks its transaction complete, so the extra
+// records are cleared first and the master last, and the master keeps the bin when an extra record
+// failed or is missing (clearLockedOnRecordsMulti). The filter on the master tells the records
+// apart on the server, so a record that a create-first attempt owns is never cleared here.
 //
-// also, when it is not nil, is one more condition on the master. A master it refuses keeps the bin,
-// and that is not an error.
-func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash, also *aerospike.Expression) error {
+// The mined write has not run yet, and the longest-chain mark is not a mine, so this clear touches
+// neither the locked flag nor the delete-at height of the extra records.
+//
+// A transaction whose master has lost the bin since the pre-flight read was finished by someone
+// else and is left alone. With no hashes the call returns at once, so a call with nothing creating
+// makes no round trip. An error of the read does not stop the clear of the transactions it could
+// read. Every error is a storage error, so the caller keeps the block for a retry.
+func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash) error {
 	if len(hashes) == 0 {
 		return nil
 	}
 
-	writePolicy := util.GetAerospikeBatchWritePolicy(s.settings)
-	writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
-	writePolicy.FilterExpression = finalizeFilter(nil)
-
-	if also != nil {
-		writePolicy.FilterExpression = aerospike.ExpAnd(finalizeFilter(nil), also)
+	txIDs := make([]chainhash.Hash, len(hashes))
+	for i, h := range hashes {
+		txIDs[i] = *h
 	}
 
-	clearOp := aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))
-	records := make([]aerospike.BatchRecordIfc, 0, len(hashes))
+	items, err := s.readExtraRecordCounts(txIDs)
 
-	for _, h := range hashes {
-		key, err := aerospike.NewKey(s.namespace, s.setName, h[:])
-		if err != nil {
-			return errors.NewProcessingError("[setMined] failed to create key for %s", h.String(), err)
-		}
+	creating := make([]lockClearItem, 0, len(items))
 
-		records = append(records, aerospike.NewBatchWrite(writePolicy, key, clearOp))
-	}
-
-	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
-		return errors.NewStorageError("[setMined] failed to clear the creating bin of %d records with no attempt token", len(hashes), err)
-	}
-
-	for i, record := range records {
-		recErr := record.BatchRec().Err
-		if recErr == nil || isKeyNotFound(recErr) || isFilteredOut(recErr) {
+	for _, item := range items {
+		if !item.master {
 			continue
 		}
 
-		return errors.NewStorageError("[setMined] failed to clear the creating bin of %s", hashes[i].String(), recErr)
+		item.keepLocked = true
+		item.dah = pageDAH{}
+
+		creating = append(creating, item)
 	}
 
-	return nil
+	if clearErr := s.clearLockedOnRecordsMulti(creating); clearErr != nil {
+		if err == nil {
+			err = clearErr
+		} else {
+			// The clear error goes first, as in applyLockClearWork.
+			err = errors.Join(clearErr, err)
+		}
+	}
+
+	return err
 }

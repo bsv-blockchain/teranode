@@ -783,8 +783,7 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 }
 
 // blockIDNotListed selects a master whose blockIDs list does not hold blockID. It is the filter of
-// the expression mined write, and the setMined pre-flight uses it to leave a master that this write
-// skips (rollForwardCreatingBeforeSetMined).
+// the expression mined write, which skips a master that already lists the block (FILTERED_OUT).
 func blockIDNotListed(blockID uint32) *aerospike.Expression {
 	return aerospike.ExpEq(
 		aerospike.ExpListGetByValue(
@@ -1109,12 +1108,11 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		// flag) so it holds for any paginated tx. UnsetMined never uses this path
 		// (SetMinedMulti routes it to the UDF), so collecting here is always safe.
 		//
-		// The pre-flight clears `creating` on a master with no attempt token before this
-		// write, except on a master that lists the block: it leaves that one to the
-		// FILTERED_OUT branch above. An UnsetMined of the block that lands between the two
-		// takes the block ID away, so this write runs and the master still has the bin. The
-		// item then sets master, and the bin goes after the extra records, by the same rule
-		// and under the same filter as on the FILTERED_OUT branch.
+		// The pre-flight clears `creating` on the extra records and then on a master with no
+		// attempt token before this write. The master keeps the bin when an extra record is
+		// missing, so the write reads it back (masterStillCreating). The item then sets master,
+		// and the bin goes after the extra records, by the same rule and under the same filter
+		// as on the FILTERED_OUT branch.
 		//
 		// The same write repairs the extra records' DAH from the master's (see pageDAH).
 		masterCreating := masterStillCreating(batchRec.Record.Bins)

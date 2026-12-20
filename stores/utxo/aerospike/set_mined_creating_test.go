@@ -1,10 +1,13 @@
 package aerospike_test
 
 import (
+	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -160,11 +163,9 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 		}
 	}
 
-	// The pre-flight leaves a master that lists the block to the ordered clear of
-	// the FILTERED_OUT write. An UnsetMined of that block that lands between the
-	// two takes the block ID away, so the write runs after all and is not
-	// FILTERED_OUT. The call must still leave no `creating` bin on the mined
-	// transaction: nothing else clears a master whose unminedSince is gone.
+	// An UnsetMined of the block that lands between the pre-flight and the mined write takes the
+	// block ID away, so the write runs after all and is not FILTERED_OUT. The call must still leave
+	// no `creating` bin on the mined transaction.
 	for _, shape := range shapes {
 		t.Run("expressions/re-mine/unset before the write/"+shape.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -197,32 +198,31 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 				markCreating(t, client, store, parentHash, i)
 			}
 
+			masterKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 0))
+			require.NoError(t, err)
+
 			var (
-				batches  int
+				unsetRan bool
 				inUnset  bool
 				unsetErr error
 			)
 
-			// The pre-flight makes two batches before the mined write: the read of the
-			// creating state and the clear of the masters with no attempt token. The
-			// mined write itself does not go through this hook.
+			// The clear of the master is the last batch of the pre-flight, and it is the only batch that
+			// writes to the master before the mined write, which does not go through this hook.
 			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 				applied := client.BatchOperate(policy, records)
 
-				if inUnset {
+				if inUnset || unsetRan || !writesTo(records, masterKey) {
 					return applied
 				}
 
-				batches++
+				unset := mined
+				unset.UnsetMined = true
 
-				if batches == 2 {
-					unset := mined
-					unset.UnsetMined = true
-
-					inUnset = true
-					_, unsetErr = store.SetMinedMulti(ctx, hashes, unset)
-					inUnset = false
-				}
+				inUnset = true
+				_, unsetErr = store.SetMinedMulti(ctx, hashes, unset)
+				inUnset = false
+				unsetRan = true
 
 				return applied
 			})
@@ -234,7 +234,7 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NoError(t, unsetErr)
-			require.GreaterOrEqual(t, batches, 2, "the UnsetMined must have run between the pre-flight and the write")
+			require.True(t, unsetRan, "the UnsetMined must have run between the pre-flight and the write")
 			require.Equal(t, []uint32{11}, blockIDs[*parentHash])
 
 			// A FILTERED_OUT write reports the block too. The record itself tells the two apart: the
@@ -294,4 +294,185 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 			require.True(t, recordHasCreatingBin(t, client, store, parentHash, 0), "the master of an incomplete transaction must keep creating")
 		}
 	})
+}
+
+// writesTo reports whether the batch holds a write to key.
+func writesTo(records []aerospike.BatchRecordIfc, key *aerospike.Key) bool {
+	for _, rec := range records {
+		if _, isWrite := rec.(*aerospike.BatchWrite); isWrite && bytes.Equal(rec.BatchRec().Key.Digest(), key.Digest()) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// refuseWritesTo fails every batch write to key with a TIMEOUT that never reached the record, and
+// applies the other records of the batch. It returns the count of the writes it refused.
+func refuseWritesTo(store *teranode_aerospike.Store, client *uaerospike.Client, key *aerospike.Key) *atomic.Int32 {
+	var refused atomic.Int32
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		rest := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+		for _, rec := range records {
+			if writesTo([]aerospike.BatchRecordIfc{rec}, key) {
+				refused.Add(1)
+
+				rec.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+
+				continue
+			}
+
+			rest = append(rest, rec)
+		}
+
+		if len(rest) == 0 {
+			return nil
+		}
+
+		return client.BatchOperate(policy, rest)
+	})
+
+	return &refused
+}
+
+// TestSetMinedMultiClearsCreatingPagesBeforeTheMaster: a master without `creating` marks its
+// transaction complete, so SetMinedMulti must clear the pages first and leave the master alone
+// while a page failed or is missing. A page that fails stops the call before the mined write.
+func TestSetMinedMultiClearsCreatingPagesBeforeTheMaster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	// Ten outputs at batch size 4: the master and pages 1 and 2, with one vout on each.
+	vouts := []uint32{0, 5, 9}
+
+	for _, tc := range []struct {
+		name        string
+		expressions bool
+		reMine      bool
+		missingPage bool // page 2 is deleted; otherwise the clear of page 2 fails
+		calls       int  // an expression re-mine of a missing page is an error, and has its own test
+	}{
+		{name: "lua/first-mine/the clear of a page fails", calls: 2},
+		{name: "expressions/first-mine/the clear of a page fails", expressions: true, calls: 2},
+		{name: "lua/re-mine/the clear of a page fails", reMine: true, calls: 2},
+		{name: "expressions/re-mine/the clear of a page fails", expressions: true, reMine: true, calls: 2},
+		{name: "lua/first-mine/a page is missing", missingPage: true, calls: 2},
+		{name: "expressions/first-mine/a page is missing", expressions: true, missingPage: true, calls: 1},
+		{name: "lua/re-mine/a page is missing", reMine: true, missingPage: true, calls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			logger := ulogger.NewErrorTestLogger(t)
+			settings := test.CreateBaseTestSettings(t)
+
+			settings.UtxoStore.UtxoBatchSize = 4
+			settings.Aerospike.EnableSetMinedFilterExpressions = tc.expressions
+
+			client, store, _, cleanup := initAerospike(t, settings, logger)
+			defer cleanup()
+
+			const blockHeight = 604315
+
+			const blockID = 11
+
+			// createTransactionWithOutputs spends the zero hash, so the store treats the parent as a
+			// coinbase; spend it well past maturity.
+			const spendHeight = blockHeight + 1_000
+
+			parent := createTransactionWithOutputs(10)
+			parentHash := parent.TxIDChainHash()
+			hashes := []*chainhash.Hash{parentHash}
+
+			_, err := store.Create(ctx, parent, blockHeight)
+			require.NoError(t, err)
+
+			require.Equal(t, 2, totalExtraRecs(t, client, store, parentHash))
+
+			mined := utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: blockHeight, OnLongestChain: true}
+
+			if tc.reMine {
+				_, err = store.SetMinedMulti(ctx, hashes, mined)
+				require.NoError(t, err)
+			}
+
+			for i := uint32(0); i <= 2; i++ {
+				markCreating(t, client, store, parentHash, i)
+			}
+
+			page2Key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 2))
+			require.NoError(t, err)
+
+			var refused *atomic.Int32
+
+			if tc.missingPage {
+				_, err = client.Delete(nil, page2Key)
+				require.NoError(t, err)
+			} else {
+				refused = refuseWritesTo(store, client, page2Key)
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+			}
+
+			if !tc.reMine {
+				require.NotNil(t, recordBins(t, client, store, parentHash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "precondition: the transaction is unmined")
+			}
+
+			for call := range tc.calls {
+				_, err = store.SetMinedMulti(ctx, hashes, mined)
+
+				if tc.missingPage {
+					// A retry of setMined never writes the missing page, so an error would stall the block.
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, errors.ErrStorageError, "call %d", call)
+					require.GreaterOrEqual(t, int(refused.Load()), call+1, "the fault must have fired")
+				}
+
+				require.True(t, recordHasCreatingBin(t, client, store, parentHash, 0), "call %d: the master of an incomplete transaction must keep creating", call)
+				require.False(t, recordHasCreatingBin(t, client, store, parentHash, 1), "call %d: page 1 was cleared", call)
+
+				if !tc.reMine {
+					bins := recordBins(t, client, store, parentHash, 0, fields.BlockIDs, fields.UnminedSince)
+					listed, _ := bins[fields.BlockIDs.String()].([]interface{})
+
+					if tc.missingPage {
+						require.Contains(t, listed, blockID, "call %d: the mined write goes on", call)
+						require.Nil(t, bins[fields.UnminedSince.String()], "call %d: the mined write goes on", call)
+					} else {
+						require.NotContains(t, listed, blockID, "call %d: the block ID is not appended before the pages are clear", call)
+						require.NotNil(t, bins[fields.UnminedSince.String()], "call %d: unminedSince stays", call)
+					}
+				}
+			}
+
+			if tc.missingPage {
+				// A repeat of Create writes the missing page and then clears the bin.
+				_, err = store.Create(ctx, parent, blockHeight)
+				require.ErrorIs(t, err, errors.ErrTxExists, "the repeat of Create answers that the transaction exists, after it has written the page and cleared the bin")
+
+				exists, existsErr := client.Exists(nil, page2Key)
+				require.NoError(t, existsErr)
+				require.True(t, exists, "the repeat of Create wrote page 2")
+			} else {
+				store.SetBatchOperateFn(nil)
+
+				_, err = store.SetMinedMulti(ctx, hashes, mined)
+				require.NoError(t, err)
+
+				listed, _ := recordBins(t, client, store, parentHash, 0, fields.BlockIDs)[fields.BlockIDs.String()].([]interface{})
+				require.Contains(t, listed, blockID)
+			}
+
+			for i := uint32(0); i <= 2; i++ {
+				require.Falsef(t, recordHasCreatingBin(t, client, store, parentHash, i), "record %d must not have a creating bin once the transaction is complete", i)
+			}
+
+			for _, vout := range vouts {
+				_, err = store.Spend(ctx, spendOutput(t, parent, vout), spendHeight)
+				require.NoErrorf(t, err, "vout %d of a complete transaction must be spendable", vout)
+			}
+		})
+	}
 }
