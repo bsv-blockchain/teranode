@@ -839,7 +839,7 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 		ids = append(ids, txID)
 	}
 
-	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+	if err := s.batchOperateInChunks(records); err != nil {
 		return nil, errors.NewStorageError("[readExtraRecordCounts] failed to read the extra record count of %d txs", len(ids), err)
 	}
 
@@ -901,6 +901,29 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash,
 	}
 
 	return items, errors.JoinCapped(10, readErr...)
+}
+
+// clearBatchKeys is the most keys one batch of the creating clear sends. Aerospike refuses a batch
+// over its batch-max-requests, 5,000 keys by default, and one refused batch fails every key in it. The
+// longest-chain mark reaches the clear with a whole reorg, and one transaction can have more than
+// 5,000 extra records.
+var clearBatchKeys = 4_000
+
+// batchOperateInChunks sends records through batchOperate in batches of at most clearBatchKeys,
+// each under the batch policy of the store. It sends every chunk even when one fails, so a failed
+// chunk does not stop the others, and returns the first error.
+func (s *Store) batchOperateInChunks(records []aerospike.BatchRecordIfc) aerospike.Error {
+	var first aerospike.Error
+
+	for start := 0; start < len(records); start += clearBatchKeys {
+		chunk := records[start:min(start+clearBatchKeys, len(records))]
+
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), chunk); err != nil && first == nil {
+			first = err
+		}
+	}
+
+	return first
 }
 
 // clearLockedOnRecordsMulti clears the `locked` flag (unless the item sets keepLocked)
@@ -1060,7 +1083,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 		// is cleared. Each record's own error is still read below: a batch of one
 		// record runs as a single command, which returns that record's failure here
 		// as well as on the record. A failed node can leave its records with no error.
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), childRecords); err != nil {
+		if err := s.batchOperateInChunks(childRecords); err != nil {
 			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag", err))
 
 			for n := range incomplete {
@@ -1126,7 +1149,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	}
 
 	if len(masterRecords) > 0 {
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), masterRecords); err != nil {
+		if err := s.batchOperateInChunks(masterRecords); err != nil {
 			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear creating on %d master records", len(masterRecords), err))
 		}
 
@@ -1219,7 +1242,7 @@ func (s *Store) readOwnership(items []lockClearItem, recordKey func(*chainhash.H
 	// read runs one batch and hands each record that came back to use; a record that failed marks
 	// its item owned.
 	read := func(records []aerospike.BatchRecordIfc, refs []readRef, use func(readRef, *aerospike.BatchRecord)) error {
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		if err := s.batchOperateInChunks(records); err != nil {
 			for m := range owned {
 				owned[m] = true
 			}

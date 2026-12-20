@@ -437,6 +437,115 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 		}
 	})
 
+	// Aerospike refuses a batch over its batch-max-requests and fails every key in it. The limit is
+	// two keys here, so the extra record reads and writes of three transactions must be split.
+	t.Run("batches over the key limit are split", func(t *testing.T) {
+		prevLimit := clearBatchKeys
+		clearBatchKeys = 2
+
+		t.Cleanup(func() { clearBatchKeys = prevLimit })
+
+		hashes := make([]*chainhash.Hash, 3)
+
+		for i := range hashes {
+			tx := txWithOutputs(t, 10)
+
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes[i] = tx.TxIDChainHash()
+
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, hashes[i], idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+		}
+
+		var refused atomic.Int32
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if len(records) > clearBatchKeys {
+				refused.Add(1)
+
+				refusal := &aerospike.AerospikeError{ResultCode: types.BATCH_MAX_REQUESTS_EXCEEDED}
+				for _, r := range records {
+					r.BatchRec().Err = refusal
+				}
+
+				return refusal
+			}
+
+			return client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearCreatingWithoutAttempt(hashes)
+		store.batchOperateFn = nil
+
+		require.NoError(t, err)
+		require.Zero(t, refused.Load(), "no batch may be over the limit")
+
+		for _, hash := range hashes {
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d of %s must lose creating", idx, hash)
+			}
+		}
+	})
+
+	t.Run("a page write chunk that fails clears the other chunks and no master", func(t *testing.T) {
+		prevLimit := clearBatchKeys
+		clearBatchKeys = 2
+
+		t.Cleanup(func() { clearBatchKeys = prevLimit })
+
+		hashes := make([]*chainhash.Hash, 2)
+
+		for i := range hashes {
+			tx := txWithOutputs(t, 10)
+
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes[i] = tx.TxIDChainHash()
+
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, hashes[i], idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+		}
+
+		// The page writes are sent two to a batch: the pages of the first transaction, then the second's.
+		failedPage := recordKey(t, store, hashes[0], 1)
+
+		var failed atomic.Int32
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, r := range records {
+				if _, isWrite := r.(*aerospike.BatchWrite); isWrite && string(r.BatchRec().Key.Digest()) == string(failedPage.Digest()) {
+					failed.Add(1)
+
+					return aerospike.ErrNetwork
+				}
+			}
+
+			return client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearCreatingWithoutAttempt(hashes)
+		store.batchOperateFn = nil
+
+		require.Equal(t, int32(1), failed.Load(), "the fault must have fired")
+		require.ErrorIs(t, err, errors.ErrStorageError)
+
+		for _, hash := range hashes {
+			require.Truef(t, hasCreating(t, client, store, hash, 0), "no master is cleared when a page chunk failed: %s", hash)
+		}
+
+		for idx := uint32(1); idx <= 2; idx++ {
+			require.Truef(t, hasCreating(t, client, store, hashes[0], idx), "page %d of the failed chunk keeps creating", idx)
+			require.Falsef(t, hasCreating(t, client, store, hashes[1], idx), "page %d of the other chunk is cleared", idx)
+		}
+	})
+
 	t.Run("no hashes make no round trip", func(t *testing.T) {
 		var batches atomic.Int32
 
