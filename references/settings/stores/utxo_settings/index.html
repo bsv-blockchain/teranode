@@ -7591,7 +7591,7 @@
 <td>bool</td>
 <td>false</td>
 <td>utxostore_allowRetentionBelowReorgDepth</td>
-<td>utxoset only - start even when the spend journal retention is below 100 blocks or the stamp depth below twice the coinbase maturity; logs a warning per lowered value; retention must still be at least 2</td>
+<td>utxoset - start even when the spend journal retention is below 100 blocks or the stamp depth below twice the coinbase maturity; logs a warning per lowered value; retention must still be at least 2. Every store at utxostore_laneMigration shadow or later - the lane depth (index fold, floor anchor, pruner lane rule) is the retention, when above 0, instead of at least the coinbase maturity; a process running a lane reader warns once at start when that lowers it; set it the same in every service context, the blockchain service's included</td>
 </tr>
 <tr>
 <td>RetainWindowsIndefinitely</td>
