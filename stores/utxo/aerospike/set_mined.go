@@ -1901,8 +1901,9 @@ func (s *Store) stampMarkOwed(records []*creatingRecord) error {
 //
 // A transaction whose master has lost the bin since the pre-flight read was finished by someone
 // else and is left alone. With no hashes the call returns at once, so a call with nothing creating
-// makes no round trip. An error of the read does not stop the clear of the transactions it could
-// read. Every error is a storage error, so the caller keeps the block for a retry.
+// makes no round trip. A read error on one master does not stop the clear of the others, but when a
+// whole read batch fails nothing is cleared. Every error is a storage error, so the caller keeps the
+// block for a retry.
 func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash) error {
 	if len(hashes) == 0 {
 		return nil
