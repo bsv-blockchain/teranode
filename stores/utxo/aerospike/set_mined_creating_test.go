@@ -63,6 +63,61 @@ func spendOutput(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
 	return child
 }
 
+const (
+	creatingBlockHeight = 604315
+	creatingBlockID     = 11
+)
+
+// creatingFixture is a parent transaction, stored at batch size 4, with `creating` on every record.
+type creatingFixture struct {
+	client *uaerospike.Client
+	store  *teranode_aerospike.Store
+	parent *bt.Tx
+	hash   *chainhash.Hash
+	hashes []*chainhash.Hash
+	mined  utxo.MinedBlockInfo
+	extras int // the count of extra records
+}
+
+// newCreatingFixture stores a parent with the given outputs, mines it first when reMine is set, and
+// then puts `creating` on each of its records.
+func newCreatingFixture(t *testing.T, outputs int, expressions, reMine bool) *creatingFixture {
+	t.Helper()
+
+	settings := test.CreateBaseTestSettings(t)
+	settings.UtxoStore.UtxoBatchSize = 4
+	settings.Aerospike.EnableSetMinedFilterExpressions = expressions
+
+	client, store, _, cleanup := initAerospike(t, settings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(cleanup)
+
+	parent := createTransactionWithOutputs(outputs)
+	fx := &creatingFixture{
+		client: client,
+		store:  store,
+		parent: parent,
+		hash:   parent.TxIDChainHash(),
+		mined:  utxo.MinedBlockInfo{BlockID: creatingBlockID, BlockHeight: creatingBlockHeight, OnLongestChain: true},
+	}
+	fx.hashes = []*chainhash.Hash{fx.hash}
+
+	_, err := store.Create(context.Background(), parent, creatingBlockHeight)
+	require.NoError(t, err)
+
+	fx.extras = totalExtraRecs(t, client, store, fx.hash)
+
+	if reMine {
+		_, err = store.SetMinedMulti(context.Background(), fx.hashes, fx.mined)
+		require.NoError(t, err)
+	}
+
+	for i := uint32(0); i <= uint32(fx.extras); i++ { // nolint:gosec
+		markCreating(t, client, store, fx.hash, i)
+	}
+
+	return fx
+}
+
 // TestSetMinedMultiClearsCreatingOnExtraRecords: a mined transaction must lose
 // `creating` on every record, on both paths, including a same-block re-mine that
 // the expression path sees as FILTERED_OUT.
@@ -103,41 +158,16 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 
 				t.Run(name, func(t *testing.T) {
 					ctx := context.Background()
-					logger := ulogger.NewErrorTestLogger(t)
-					settings := test.CreateBaseTestSettings(t)
+					fx := newCreatingFixture(t, shape.outputs, useExpressions, reMine)
+					client, store, parent, parentHash, mined := fx.client, fx.store, fx.parent, fx.hash, fx.mined
 
-					settings.UtxoStore.UtxoBatchSize = 4
-					settings.Aerospike.EnableSetMinedFilterExpressions = useExpressions
-
-					client, store, _, cleanup := initAerospike(t, settings, logger)
-					defer cleanup()
-
-					const blockHeight = 604315
-
-					const blockID = 11
+					require.Equal(t, shape.extras, fx.extras)
 
 					// createTransactionWithOutputs spends the zero hash, so the store
 					// treats the parent as a coinbase; spend it well past maturity.
-					const spendHeight = blockHeight + 1_000
+					const spendHeight = creatingBlockHeight + 1_000
 
-					parent := createTransactionWithOutputs(shape.outputs)
-					parentHash := parent.TxIDChainHash()
-
-					_, err := store.Create(ctx, parent, blockHeight)
-					require.NoError(t, err)
-
-					require.Equal(t, shape.extras, totalExtraRecs(t, client, store, parentHash))
-
-					mined := utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: blockHeight, OnLongestChain: true}
-
-					if reMine {
-						_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{parentHash}, mined)
-						require.NoError(t, err)
-					}
-
-					for i := uint32(0); i <= uint32(shape.extras); i++ { // nolint:gosec
-						markCreating(t, client, store, parentHash, i)
-					}
+					var err error
 
 					// Precondition: the forged state really blocks a spend of an
 					// output on every record.
@@ -163,43 +193,21 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 		}
 	}
 
-	// An UnsetMined of the block that lands between the pre-flight and the mined write takes the
-	// block ID away, so the write runs after all and is not FILTERED_OUT. The call must still leave
-	// no `creating` bin on the mined transaction.
+	// An UnsetMined lands between the pre-flight and the mined write, and the record is creating
+	// again by then. The write runs and is not FILTERED_OUT, reads the bin back on the master, and
+	// the ordered clear that follows must leave no `creating` bin on the mined transaction.
 	for _, shape := range shapes {
-		t.Run("expressions/re-mine/unset before the write/"+shape.name, func(t *testing.T) {
+		t.Run("expressions/re-mine/unset and creating again before the write/"+shape.name, func(t *testing.T) {
 			ctx := context.Background()
-			logger := ulogger.NewErrorTestLogger(t)
-			settings := test.CreateBaseTestSettings(t)
+			fx := newCreatingFixture(t, shape.outputs, true, true)
+			client, store, parent, parentHash, hashes, mined := fx.client, fx.store, fx.parent, fx.hash, fx.hashes, fx.mined
 
-			settings.UtxoStore.UtxoBatchSize = 4
-			settings.Aerospike.EnableSetMinedFilterExpressions = true
+			const spendHeight = creatingBlockHeight + 1_000
 
-			client, store, _, cleanup := initAerospike(t, settings, logger)
-			defer cleanup()
+			masterKey, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 0))
+			require.NoError(t, keyErr)
 
-			const blockHeight = 604315
-
-			const spendHeight = blockHeight + 1_000
-
-			parent := createTransactionWithOutputs(shape.outputs)
-			parentHash := parent.TxIDChainHash()
-			hashes := []*chainhash.Hash{parentHash}
-
-			_, err := store.Create(ctx, parent, blockHeight)
-			require.NoError(t, err)
-
-			mined := utxo.MinedBlockInfo{BlockID: 11, BlockHeight: blockHeight, OnLongestChain: true}
-
-			_, err = store.SetMinedMulti(ctx, hashes, mined)
-			require.NoError(t, err)
-
-			for i := uint32(0); i <= uint32(shape.extras); i++ { // nolint:gosec
-				markCreating(t, client, store, parentHash, i)
-			}
-
-			masterKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 0))
-			require.NoError(t, err)
+			var err error
 
 			var (
 				unsetRan bool
@@ -223,6 +231,11 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 				_, unsetErr = store.SetMinedMulti(ctx, hashes, unset)
 				inUnset = false
 				unsetRan = true
+
+				// The record became creating again after the pre-flight cleared it.
+				for i := uint32(0); i <= uint32(shape.extras); i++ { // nolint:gosec
+					markCreating(t, client, store, parentHash, i)
+				}
 
 				return applied
 			})
@@ -365,45 +378,23 @@ func TestSetMinedMultiClearsCreatingPagesBeforeTheMaster(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			logger := ulogger.NewErrorTestLogger(t)
-			settings := test.CreateBaseTestSettings(t)
+			fx := newCreatingFixture(t, 10, tc.expressions, tc.reMine)
+			client, store, parent, parentHash, hashes, mined := fx.client, fx.store, fx.parent, fx.hash, fx.hashes, fx.mined
 
-			settings.UtxoStore.UtxoBatchSize = 4
-			settings.Aerospike.EnableSetMinedFilterExpressions = tc.expressions
+			require.Equal(t, 2, fx.extras)
 
-			client, store, _, cleanup := initAerospike(t, settings, logger)
-			defer cleanup()
+			const (
+				blockHeight = creatingBlockHeight
+				blockID     = creatingBlockID
+				// createTransactionWithOutputs spends the zero hash, so the store treats the parent as a
+				// coinbase; spend it well past maturity.
+				spendHeight = blockHeight + 1_000
+			)
 
-			const blockHeight = 604315
+			page2Key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 2))
+			require.NoError(t, keyErr)
 
-			const blockID = 11
-
-			// createTransactionWithOutputs spends the zero hash, so the store treats the parent as a
-			// coinbase; spend it well past maturity.
-			const spendHeight = blockHeight + 1_000
-
-			parent := createTransactionWithOutputs(10)
-			parentHash := parent.TxIDChainHash()
-			hashes := []*chainhash.Hash{parentHash}
-
-			_, err := store.Create(ctx, parent, blockHeight)
-			require.NoError(t, err)
-
-			require.Equal(t, 2, totalExtraRecs(t, client, store, parentHash))
-
-			mined := utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: blockHeight, OnLongestChain: true}
-
-			if tc.reMine {
-				_, err = store.SetMinedMulti(ctx, hashes, mined)
-				require.NoError(t, err)
-			}
-
-			for i := uint32(0); i <= 2; i++ {
-				markCreating(t, client, store, parentHash, i)
-			}
-
-			page2Key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 2))
-			require.NoError(t, err)
+			var err error
 
 			var refused *atomic.Int32
 

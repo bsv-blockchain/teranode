@@ -774,13 +774,18 @@ func (s *Store) applyLockClearWork(ctx context.Context, work lockClearWork) erro
 
 	items := work.items
 
+	// The mined write has already landed, so the clear ignores the cancellation and the deadline of
+	// ctx: stopping would leave the extra records refusing spends until a retry that a cancelled
+	// caller may never make.
+	clearCtx := context.WithoutCancel(ctx)
+
 	// SetLocked below clears `locked` on the fullUnlock transactions but never
 	// touches `creating`, so their records also go through the clear here. The
 	// FILTERED_OUT write returned neither the child count nor whether the master
 	// still has `creating`, so read both. A transaction whose read fails gets no
 	// item, and its master keeps `creating`.
 	if len(work.fullUnlock) > 0 {
-		extraItems, readErr := s.readExtraRecordCounts(work.fullUnlock)
+		extraItems, readErr := s.readExtraRecordCounts(clearCtx, work.fullUnlock)
 		if readErr != nil {
 			err = readErr
 		}
@@ -788,7 +793,7 @@ func (s *Store) applyLockClearWork(ctx context.Context, work lockClearWork) erro
 		items = append(items, extraItems...)
 	}
 
-	if clearErr := s.clearLockedOnRecordsMulti(items); clearErr != nil {
+	if clearErr := s.clearLockedOnRecordsMulti(clearCtx, items); clearErr != nil {
 		if err == nil {
 			err = clearErr
 		} else {
@@ -818,8 +823,9 @@ func (s *Store) applyLockClearWork(ctx context.Context, work lockClearWork) erro
 // readExtraRecordCounts reads the extra record count and the `creating` bin from
 // the master record of each transaction, and returns a lockClearItem for each one
 // with extra records or with `creating` on its master. A master that no longer
-// exists has nothing to clear.
-func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, error) {
+// exists has nothing to clear. The read is sent in batches (batchOperateInChunks) and stops at the
+// first batch that fails or when ctx ends, and then no transaction is returned.
+func (s *Store) readExtraRecordCounts(ctx context.Context, txIDs []chainhash.Hash) ([]lockClearItem, error) {
 	readPolicy := aerospike.NewBatchReadPolicy()
 	records := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
 	ids := make([]*chainhash.Hash, 0, len(txIDs))
@@ -839,7 +845,7 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 		ids = append(ids, txID)
 	}
 
-	if err := s.batchOperateInChunks(records); err != nil {
+	if err := s.batchOperateInChunks(ctx, records, true); err != nil {
 		return nil, errors.NewStorageError("[readExtraRecordCounts] failed to read the extra record count of %d txs", len(ids), err)
 	}
 
@@ -910,16 +916,35 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash,
 var clearBatchKeys = 4_000
 
 // batchOperateInChunks sends records through batchOperate in batches of at most clearBatchKeys,
-// each under the batch policy of the store. It sends every chunk even when one fails, so a failed
-// chunk does not stop the others, and returns the first error.
-func (s *Store) batchOperateInChunks(records []aerospike.BatchRecordIfc) aerospike.Error {
-	var first aerospike.Error
+// each under the batch policy of the store cut to the deadline of ctx (deadlineBatchPolicy). It
+// returns the first error. When ctx has ended it sends no further batch and returns the error of an
+// earlier batch if there is one, else the error of ctx. With stopOnFail it also sends no further
+// batch after one fails, for a read whose result is dropped when any batch fails. Without it a
+// failed batch does not stop the others, so a failed write does not stop the unlock of the rest.
+func (s *Store) batchOperateInChunks(ctx context.Context, records []aerospike.BatchRecordIfc, stopOnFail bool) error {
+	var first error
 
 	for start := 0; start < len(records); start += clearBatchKeys {
+		policy, err := s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			if first == nil {
+				first = err
+			}
+
+			return first
+		}
+
 		chunk := records[start:min(start+clearBatchKeys, len(records))]
 
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), chunk); err != nil && first == nil {
-			first = err
+		// aErr is checked for nil before it is stored, so first never holds a typed nil.
+		if aErr := s.batchOperate(policy, chunk); aErr != nil {
+			if first == nil {
+				first = aErr
+			}
+
+			if stopOnFail {
+				return first
+			}
 		}
 	}
 
@@ -965,7 +990,11 @@ func (s *Store) batchOperateInChunks(records []aerospike.BatchRecordIfc) aerospi
 // holding a lock. On an extra record it still withholds the master clear, and on
 // the FILTERED_OUT path SetLocked then fails on the missing record, so
 // SetMinedMulti returns an error.
-func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
+//
+// The reads and writes are sent in batches (batchOperateInChunks). A batch of page writes that fails,
+// or ctx ending before the next one, leaves every master with `creating`, and the other page
+// batches are still sent while ctx is live. A master batch that fails leaves only its own masters.
+func (s *Store) clearLockedOnRecordsMulti(ctx context.Context, items []lockClearItem) error {
 	if !slices.ContainsFunc(items, func(it lockClearItem) bool { return it.childCount > 0 || it.master }) {
 		return nil
 	}
@@ -1000,7 +1029,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	// The master decides whether a create-first attempt owns the transaction, not the page: a page
 	// can carry the token of an attempt that failed while its master is final, or no token while
 	// its master is owned.
-	owned, pageTokens, ownedErr := s.readOwnership(items, recordKey)
+	owned, pageTokens, ownedErr := s.readOwnership(ctx, items, recordKey)
 
 	for n, it := range items {
 		// Guard against a non-positive childCount: uint32(negative) would wrap to
@@ -1083,7 +1112,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 		// is cleared. Each record's own error is still read below: a batch of one
 		// record runs as a single command, which returns that record's failure here
 		// as well as on the record. A failed node can leave its records with no error.
-		if err := s.batchOperateInChunks(childRecords); err != nil {
+		if err := s.batchOperateInChunks(ctx, childRecords, false); err != nil {
 			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag", err))
 
 			for n := range incomplete {
@@ -1149,7 +1178,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	}
 
 	if len(masterRecords) > 0 {
-		if err := s.batchOperateInChunks(masterRecords); err != nil {
+		if err := s.batchOperateInChunks(ctx, masterRecords, false); err != nil {
 			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear creating on %d master records", len(masterRecords), err))
 		}
 
@@ -1185,8 +1214,9 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 // pageTokens holds, by item and page, the token each extra record held, nil for none: the write that
 // opens a page is filtered on it (attemptFilter). The pages are read before the master, so a master
 // read as not owned vouches for the pages as read: an attempt that wrote a page after its read owns
-// the master by the time the master is read, or its page fails the filter of the write.
-func (s *Store) readOwnership(items []lockClearItem, recordKey func(*chainhash.Hash, uint32) (*aerospike.Key, error)) ([]bool, [][][]byte, error) {
+// the master by the time the master is read, or its page fails the filter of the write. The reads
+// are sent in batches that stop at the first failure or when ctx ends, and then every item is owned.
+func (s *Store) readOwnership(ctx context.Context, items []lockClearItem, recordKey func(*chainhash.Hash, uint32) (*aerospike.Key, error)) ([]bool, [][][]byte, error) {
 	owned := make([]bool, len(items))
 	pageTokens := make([][][]byte, len(items))
 
@@ -1242,7 +1272,7 @@ func (s *Store) readOwnership(items []lockClearItem, recordKey func(*chainhash.H
 	// read runs one batch and hands each record that came back to use; a record that failed marks
 	// its item owned.
 	read := func(records []aerospike.BatchRecordIfc, refs []readRef, use func(readRef, *aerospike.BatchRecord)) error {
-		if err := s.batchOperateInChunks(records); err != nil {
+		if err := s.batchOperateInChunks(ctx, records, true); err != nil {
 			for m := range owned {
 				owned[m] = true
 			}
@@ -1634,7 +1664,7 @@ func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainh
 				failed[rec.hash] = stampErr
 			}
 
-			return failed, s.clearCreatingWithoutAttempt(legacy)
+			return failed, s.clearCreatingWithoutAttempt(ctx, legacy)
 		}
 	}
 
@@ -1648,7 +1678,7 @@ func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainh
 		}
 	}
 
-	return failed, s.clearCreatingWithoutAttempt(legacy)
+	return failed, s.clearCreatingWithoutAttempt(ctx, legacy)
 }
 
 // creatingRecord is a master record that the pre-flight read found with the creating bin.
@@ -1899,12 +1929,14 @@ func (s *Store) stampMarkOwed(records []*creatingRecord) error {
 // The mined write has not run yet, and the longest-chain mark is not a mine, so this clear touches
 // neither the locked flag nor the delete-at height of the extra records.
 //
-// A transaction whose master has lost the bin since the pre-flight read was finished by someone
-// else and is left alone. With no hashes the call returns at once, so a call with nothing creating
+// A transaction whose master lost the bin since the pre-flight read goes through the clear too, when
+// it still has extra records: a complete master with a creating extra record is the state this clear
+// prevents. Its master is not written, and an extra record that a create-first attempt owns stays
+// closed (readOwnership). With no hashes the call returns at once, so a call with nothing creating
 // makes no round trip. A read error on one master does not stop the clear of the others, but when a
-// whole read batch fails nothing is cleared. Every error is a storage error, so the caller keeps the
-// block for a retry.
-func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash) error {
+// whole read batch fails, or ctx ends, nothing is cleared after that point. Every error is a storage
+// error, so the caller keeps the block for a retry.
+func (s *Store) clearCreatingWithoutAttempt(ctx context.Context, hashes []*chainhash.Hash) error {
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -1914,22 +1946,14 @@ func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash) error {
 		txIDs[i] = *h
 	}
 
-	items, err := s.readExtraRecordCounts(txIDs)
+	items, err := s.readExtraRecordCounts(ctx, txIDs)
 
-	creating := make([]lockClearItem, 0, len(items))
-
-	for _, item := range items {
-		if !item.master {
-			continue
-		}
-
-		item.keepLocked = true
-		item.dah = pageDAH{}
-
-		creating = append(creating, item)
+	for i := range items {
+		items[i].keepLocked = true
+		items[i].dah = pageDAH{}
 	}
 
-	if clearErr := s.clearLockedOnRecordsMulti(creating); clearErr != nil {
+	if clearErr := s.clearLockedOnRecordsMulti(ctx, items); clearErr != nil {
 		if err == nil {
 			err = clearErr
 		} else {
