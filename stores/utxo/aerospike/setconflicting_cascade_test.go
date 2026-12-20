@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -297,7 +298,8 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 	})
 
 	// A batch that fails as a whole, or a cancelled context, stops the call before the rest of the
-	// transactions: their parent updates would most likely fail the same way, one timeout each.
+	// transactions: their parent updates would most likely fail the same way, one timeout each. Its
+	// error is kept even when more refusals came before it than the joined error holds.
 	for _, stop := range []string{"a parent batch that fails as a whole", "a context cancelled during the parent updates"} {
 		t.Run(stop+" stops SetConflicting before the rest", func(t *testing.T) {
 			*fx = *newTxFixtures(t)
@@ -322,13 +324,24 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			callCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
+			const refusals = 10
+
 			var writes int
 
 			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 				if _, read := records[0].(*aerospike.BatchRead); !read {
 					writes++
 
-					if writes == 1 {
+					if writes <= refusals {
+						for _, rec := range records {
+							rec.BatchRec().ResultCode = types.FAIL_FORBIDDEN
+							rec.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.FAIL_FORBIDDEN}
+						}
+
+						return nil
+					}
+
+					if writes == refusals+1 {
 						if stop == "a parent batch that fails as a whole" {
 							return aerospike.ErrTimeout
 						}
@@ -341,14 +354,19 @@ func TestSetConflictingCascade_Aerospike(t *testing.T) {
 			})
 			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
 
-			_, _, err = store.SetConflicting(callCtx, []chainhash.Hash{*tx1.TxIDChainHash(), *tx2.TxIDChainHash()}, true)
+			hashes := append(slices.Repeat([]chainhash.Hash{*tx1.TxIDChainHash()}, refusals+1), *tx2.TxIDChainHash())
+			_, _, err = store.SetConflicting(callCtx, hashes, true)
 			store.SetBatchOperateFn(nil)
 
-			require.Error(t, err)
-			require.Equal(t, 1, writes, "nothing is written after the first parent batch")
+			require.ErrorContains(t, err, "could not update the conflicting children of parent", "the refusals are reported")
+			require.Equal(t, refusals+1, writes, "nothing is written after the parent batch that stopped the call")
 
 			if stop == "a parent batch that fails as a whole" {
 				require.True(t, errors.IsTransientLocalError(err), "a failed parent batch is a store fault: %v", err)
+				require.ErrorContains(t, err, "could not update parent conflicting children")
+			} else {
+				require.ErrorIs(t, err, errors.ErrContextCanceled)
+				require.ErrorContains(t, err, "stopped before marking the rest of the batch")
 			}
 
 			for _, tx := range []*bt.Tx{tx1, tx2} {

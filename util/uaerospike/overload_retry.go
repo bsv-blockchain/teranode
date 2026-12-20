@@ -280,19 +280,20 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 
 		failed = overloadedRecords(failed, err)
 		if len(failed) == 0 {
-			// No overloaded records remain. A residual BATCH_FAILED from the
-			// last attempt means a non-overload record failure surfaced
-			// inside the retried subset — return it for the caller to handle.
-			if err != nil && !isOverloadError(err) {
+			// Nothing is left to resend. An error from the last attempt still
+			// stands: a BATCH_FAILED for a record failure inside the retried
+			// subset, or an overload whose records were held back because
+			// their writes may have been applied.
+			if err != nil {
 				return err
 			}
 
 			// The retried subset is clean, but if the initial call reported
-			// BATCH_FAILED and a non-overload per-record failure still remains
-			// — on a record that was never part of the overloaded subset — that
-			// top-level signal must be preserved, or callers that check only the
-			// top-level error would read the partial success as a full success.
-			if firstErr != nil && firstErr.Matches(types.BATCH_FAILED) && hasResidualNonOverloadFailure(records) {
+			// BATCH_FAILED and a per-record failure still remains — on a record
+			// that was never resent, held-back writes included — that top-level
+			// signal must be preserved, or callers that check only the top-level
+			// error would read the partial success as a full success.
+			if firstErr != nil && firstErr.Matches(types.BATCH_FAILED) && hasResidualFailure(records) {
 				return firstErr
 			}
 
@@ -310,7 +311,8 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 // that is not idempotent could apply it twice. The client's InDoubt flag alone cannot decide this,
 // because it also marks writes the breaker refused before sending, so a write flagged in doubt is
 // still resent when its error chain shows that no attempt reached the server (see neverApplied).
-// An unfinished record has no error of its own; the call's error stands for it.
+// An unfinished record has no error of its own; the call's error stands for it. A batch read is
+// always resent, as Get is.
 func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Error) []aerospike.BatchRecordIfc {
 	includeUnfinished := isOverloadError(callErr)
 
@@ -321,7 +323,7 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 
 		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
-			if !mayHaveApplied(br, callErr) {
+			if !mayHaveApplied(rec, callErr) {
 				failed = append(failed, rec)
 			}
 		case types.NO_RESPONSE:
@@ -329,14 +331,15 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 				continue
 			}
 
-			if !mayHaveApplied(br, callErr) {
+			if !mayHaveApplied(rec, callErr) {
 				failed = append(failed, rec)
 				continue
 			}
 
-			// The client leaves an unfinished in-doubt write with no error of its own; once the
+			// The client leaves an unfinished write with no error of its own; once the
 			// retries can make the call succeed, the record must still read as undecided.
 			if br.Err == nil {
+				br.InDoubt = true
 				br.Err = &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE, InDoubt: true}
 			}
 		default:
@@ -345,7 +348,7 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Err
 			// answer to a later attempt, so there is nothing to retry, even over an earlier breaker
 			// refusal; a TIMEOUT on top is held back anyway. Server codes are common on the hot paths
 			// and are skipped before Matches, which allocates when the code is not in its list.
-			if br.ResultCode < 0 && br.Err != nil && isOverloadError(br.Err) && !mayHaveApplied(br, callErr) {
+			if br.ResultCode < 0 && br.Err != nil && isOverloadError(br.Err) && !mayHaveApplied(rec, callErr) {
 				failed = append(failed, rec)
 			}
 		}
@@ -371,16 +374,24 @@ func writeMayHaveApplied(err aerospike.Error) bool {
 
 // mayHaveApplied reports whether an earlier attempt of the record's write may have reached the
 // server: the client flagged it in doubt or it timed out, and its error chain (the call's, when the
-// record has none) does not show every attempt refused. It is only asked of overloaded records, so
-// the many records that fail for other reasons pay nothing for it.
-func mayHaveApplied(br *aerospike.BatchRecord, callErr aerospike.Error) bool {
-	if !br.InDoubt && (br.Err == nil || !br.Err.Matches(timeoutResultCodes...)) {
+// record has none) does not show every attempt refused. The timeout is looked for in the call's error
+// too, because the client leaves a node's unfinished writes unflagged when the last record of its
+// batch is a read. It is only asked of overloaded records, so the many records that fail for other
+// reasons pay nothing for it.
+func mayHaveApplied(rec aerospike.BatchRecordIfc, callErr aerospike.Error) bool {
+	if _, read := rec.(*aerospike.BatchRead); read {
 		return false
 	}
+
+	br := rec.BatchRec()
 
 	chain := br.Err
 	if chain == nil {
 		chain = callErr
+	}
+
+	if !br.InDoubt && (chain == nil || !chain.Matches(timeoutResultCodes...)) {
+		return false
 	}
 
 	return !neverApplied(chain)
@@ -440,13 +451,13 @@ func neverApplied(err error) bool {
 	return true
 }
 
-// hasResidualNonOverloadFailure reports whether any record still carries a
-// non-overload error. Used at the batch success exit to detect a genuine
-// per-record failure that outlived the overload retries (it was never part of
-// the retried overloaded subset).
-func hasResidualNonOverloadFailure(records []aerospike.BatchRecordIfc) bool {
+// hasResidualFailure reports whether any record still carries an error. Used at
+// the batch success exit to detect a per-record failure that outlived the
+// overload retries: the client clears a record's error when it is resent, so it
+// is on a record that was not resent, or that failed again for another reason.
+func hasResidualFailure(records []aerospike.BatchRecordIfc) bool {
 	for _, rec := range records {
-		if recErr := rec.BatchRec().Err; recErr != nil && !isOverloadError(recErr) {
+		if rec.BatchRec().Err != nil {
 			return true
 		}
 	}

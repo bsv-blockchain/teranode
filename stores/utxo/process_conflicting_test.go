@@ -156,27 +156,29 @@ func TestMarkConflictingRecursively_SetConflictingError(t *testing.T) {
 	mockStore.AssertExpectations(t)
 }
 
-// TestMarkConflictingRecursively_LaterLevelErrorReturnsFlipped pins that a failure
-// below the first level still reports every hash the call may have flipped: the
-// levels already written plus the level whose write failed. Callers evict these
-// from subtree validation's txmeta cache, and a retry may never re-flip them.
+// TestMarkConflictingRecursively_LaterLevelErrorReturnsFlipped pins that a level that fails but
+// returns its children does not stop the walk, and that every hash the call may have flipped is
+// reported with the error. Callers evict these from subtree validation's txmeta cache.
 func TestMarkConflictingRecursively_LaterLevelErrorReturnsFlipped(t *testing.T) {
 	ctx := context.Background()
 	mockStore := &MockUtxostore{}
 
 	parentHash := createTestHash("partial-parent")
 	childHash := createTestHash("partial-child")
+	grandchildHash := createTestHash("partial-grandchild")
 
 	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{parentHash}, true).
 		Return([]*Spend{{TxID: &parentHash, Vout: 0}}, []chainhash.Hash{childHash}, nil)
 	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{childHash}, true).
-		Return([]*Spend(nil), []chainhash.Hash(nil), errors.NewStorageError("child write failed"))
+		Return([]*Spend(nil), []chainhash.Hash{grandchildHash}, errors.NewStorageError("child write failed"))
+	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{grandchildHash}, true).
+		Return([]*Spend(nil), []chainhash.Hash(nil), nil)
 
 	result, markedHashes, err := MarkConflictingRecursively(ctx, mockStore, []chainhash.Hash{parentHash})
 
-	require.Error(t, err)
+	require.ErrorContains(t, err, "child write failed")
 	require.Nil(t, result)
-	require.Equal(t, []chainhash.Hash{parentHash, childHash}, markedHashes)
+	require.Equal(t, []chainhash.Hash{parentHash, childHash, grandchildHash}, markedHashes)
 	mockStore.AssertExpectations(t)
 }
 

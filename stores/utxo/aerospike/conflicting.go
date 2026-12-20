@@ -113,17 +113,20 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 		// The parent updates are one batch per transaction and do not watch ctx.
 		if err := ctx.Err(); err != nil {
-			return nil, nil, errors.NewProcessingError("[SetConflicting] stopped before marking the rest of the batch", errors.JoinCapped(10, append(recordErrs, err)...))
+			stopErr := errors.NewContextCanceledError("[SetConflicting] stopped before marking the rest of the batch", err)
+
+			return nil, nil, errors.JoinCapped(10, append([]error{stopErr}, recordErrs...)...)
 		}
 
 		// The parents record this transaction before it is marked. A parent update that fails
 		// leaves the transaction unmarked: it is reported and the rest of the batch goes on. A
 		// parent that will always refuse is counted and does not block the mark on its own.
 		// A batch that failed as a whole (a timeout, a node down) stops the call, as later ones
-		// would most likely fail the same way.
+		// would most likely fail the same way. The error that stops the call is joined first, here and
+		// above, so the cap drops refusals and never the reason for stopping.
 		recordErr, batchErr := s.updateParentConflictingChildren(tx)
 		if batchErr != nil {
-			return nil, nil, errors.JoinCapped(10, append(recordErrs, batchErr)...)
+			return nil, nil, errors.JoinCapped(10, append([]error{batchErr}, recordErrs...)...)
 		}
 
 		if recordErr != nil {
