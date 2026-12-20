@@ -896,7 +896,7 @@ func (s *Client) GetBlockAssemblyState(ctx context.Context) (*blockassembly_api.
 	return state, nil
 }
 
-// GetBlockAssemblyQueueStats retrieves a slim, atomic-only view of the ingest
+// GetBlockAssemblyQueueStats retrieves a slim view of the ingest
 // queue (depth, head-batch age, and the drain floor the age is measured against)
 // for high-frequency control reads. It unwraps the protobuf response into native
 // Go types so callers never import the generated package.

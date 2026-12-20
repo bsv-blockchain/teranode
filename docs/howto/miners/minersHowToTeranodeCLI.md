@@ -516,6 +516,12 @@ only where a row holds nothing, so a killed run is resumed by running it again w
 `--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
 and records the segment complete.
 
+It converts only an Aerospike or utxoset UTXO store, so only those reach strict lane input. Do not
+switch a converted node to the SQL or pebble UTXO store. Pebble cannot write lane positions, so a
+converted node refuses it at startup. SQL starts, but does not support the lock block assembly's
+running cap takes on transactions over the cap under strict lane input, so every such lock fails.
+`utxostore_laneMigration=lanes` runs only on Aerospike and refuses any other store at startup.
+
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a

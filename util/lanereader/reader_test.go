@@ -2265,6 +2265,13 @@ func TestReaderCarriesOnFromItsFloorsPastAGap(t *testing.T) {
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 1)))
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 2)))
 
+		// The index started from its own floors keeps their claim to hold every lane from position 1, so
+		// a lane no row took reads not mined, never unjudged.
+		unseen := r.PlaceOnMain(lane.Pack(9, 1))
+		require.Empty(t, unseen.Unjudged)
+		require.False(t, unseen.Mined)
+		require.False(t, r.Snapshot().BeforeStart(lane.Pack(9, 1)))
+
 		// A block below the old anchor still waiting for its rows takes them after the gap.
 		require.NoError(t, store.InsertLaneMapRows(t.Context(), pending.id, takes(t, 6, 3)))
 		require.NoError(t, store.SetBlockMinedSet(t.Context(), &pending.hash, nil))

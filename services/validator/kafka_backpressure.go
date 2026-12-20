@@ -44,8 +44,9 @@ const defaultKafkaBackpressureStaleErrorLimit = 3
 
 // queueStatsReader is the slim signal source the controller reads each tick. It
 // is satisfied by blockassembly.ClientI and deliberately narrow so the read can
-// never touch the subtree-processor main loop (GetBlockAssemblyQueueStats is
-// backed by atomic loads only). It returns native Go types, so the controller
+// never touch the subtree-processor main loop (GetBlockAssemblyQueueStats reads
+// atomics, and its held count waits only while the running cap records a move
+// between the pool and its dropped set). It returns native Go types, so the controller
 // never imports the block-assembly protobuf.
 type queueStatsReader interface {
 	GetBlockAssemblyQueueStats(ctx context.Context) (blockassembly.QueueStats, error)

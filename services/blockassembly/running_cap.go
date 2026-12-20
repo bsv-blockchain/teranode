@@ -2,6 +2,8 @@ package blockassembly
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -473,8 +475,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	}
 
 	// the store locks only what the longest chain has not mined; one mined since the read is not
-	// kept as dropped. A descendant of a root that locked can only be mined with that root, after
-	// the root's lock, so it leaves with it when that block's move forgets the root.
+	// kept as dropped, and is passed below so its skipped children are judged at the next block.
 	if len(r.toLock) > 0 {
 		if err := b.lockReloadSkipped(ctx, r); err != nil {
 			return err
@@ -483,7 +484,8 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 
 	prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(r.locked))
 
-	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped)
+	// a record the lock found mined is noted, so a skipped child of it is judged at the next block
+	b.subtreeProcessor.RecordReloadCap(r.height, r.laneCap, r.skipped, slices.Collect(maps.Keys(r.mined))...)
 
 	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, %d kept as dropped, %d of them locked by this reload", r.overCap, r.height, r.descendants, len(r.skipped), r.locked)
 
