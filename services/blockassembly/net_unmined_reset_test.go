@@ -31,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -424,10 +425,10 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5, 6))
 	require.NoError(t, err)
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(lanetest.Depth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
 	require.NoError(t, idx.SetTip(*best.Hash()))
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 
 	txs := hashesNamed("lr0", "lr1", "lr2")
 	store.lanePositions = map[chainhash.Hash]uint64{
@@ -462,10 +463,10 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
 	require.NoError(t, err)
 
-	idx = lane.NewIndex(lane.DefaultSettleDepth)
+	idx = lane.NewIndex(lanetest.Depth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
 	require.NoError(t, idx.SetTip(*best.Hash()))
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 
 	// A lane the index holds nothing of stays unjudged, so the recheck records again before its mark off.
 	still := chainhash.HashH([]byte("lr3"))
@@ -610,10 +611,10 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
 	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
 	require.NoError(t, err)
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(lanetest.Depth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
 	require.NoError(t, idx.SetTip(*best.Hash()))
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 
 	// mined has no unminedSince, as a mined transaction's record has.
 	mined := laneTestTx(t, 7302)

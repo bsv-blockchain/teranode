@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -166,7 +167,7 @@ func laneWindowBlockID(height uint32) uint32 { return height + 10_000 }
 func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uint64, extra ...lane.IndexBlock) *lane.Index {
 	t.Helper()
 
-	return fillLaneWindowIndex(t, lane.NewIndex(lane.DefaultSettleDepth), from, takes, extra...)
+	return fillLaneWindowIndex(t, lane.NewIndex(lanetest.Depth), from, takes, extra...)
 }
 
 // fillLaneWindowIndex adds laneWindowIndex's blocks to idx.
@@ -210,7 +211,7 @@ func installLaneWindowIndex(t *testing.T, idx *lane.Index, real func(uint32, map
 	t.Helper()
 
 	laneReloadIndexView = real
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
 }
@@ -497,7 +498,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 
 	// The index spills block 1003's row and cannot read it back, so it cannot judge position 41.
 	t.Run("a parent the index cannot judge fails the reload at lanes", func(t *testing.T) {
-		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 			return nil, context.DeadlineExceeded
 		}, time.Second)), 900, map[uint32]map[uint8][]uint64{1003: {1: {40, 42}}})
 
@@ -522,7 +523,7 @@ func TestLaneWindowReloadParentCheck(t *testing.T) {
 		// Lane 3 caps nothing, so only the parent check asks about block 1002's row; lane 2 is capped
 		// below 1,000, so the cap's parent check asks about block 1001's.
 		takes := map[uint32]map[uint8][]uint64{1001: {2: {300, 302}}, 1002: {3: {18, 20, 22}}, 1003: {1: {40, 42, 44}}}
-		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+		idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
 			return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
 		}, time.Second)), 900, takes)
 
@@ -592,7 +593,7 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
-// Block assembly was down while the chain moved past the settle depth, so the lane index's floor
+// Block assembly was down while the chain moved past the lane depth, so the lane index's floor
 // anchor (910) is above its saved tip and can never judge that tip's chain: the start leaves the load
 // at once to a reset onto the current tip, whether the index still holds the tip block or not.
 func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
@@ -673,7 +674,7 @@ func TestLaneWindowReloadOnAShortChain(t *testing.T) {
 	// At 8 nothing has folded; at 120 the blocks up to 20, block 5 among them, are in the floors.
 	for _, tip := range []uint32{8, 120} {
 		t.Run(fmt.Sprint(tip), func(t *testing.T) {
-			idx := lane.NewIndex(lane.DefaultSettleDepth)
+			idx := lane.NewIndex(lanetest.Depth)
 
 			// Genesis is a block of only its coinbase, with no row from before the coinbase lane.
 			require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(0), Height: 0, Hash: laneTestHash(0), TxCount: 1}, nil))
@@ -808,7 +809,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 		{
 			name: "a cap block without rows",
 			index: func(t *testing.T) *lane.Index {
-				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				idx := lane.NewIndex(lanetest.Depth)
 				for h := uint32(900); h <= 1010; h++ {
 					var rows []lane.MapRow
 					if h != 1000 {

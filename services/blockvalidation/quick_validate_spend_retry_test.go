@@ -969,7 +969,7 @@ func TestRetryAfterStuckFlagsOnceSpentBudget(t *testing.T) {
 // off, the block-ID judge at shadow (none without a blockchain client), the rows judge at lanes.
 func TestBlockRefusedSpendCheckJudge(t *testing.T) {
 	// The rows judge must read the process's lane reader.
-	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100))
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
 	tSettings := test.CreateBaseTestSettings(t)

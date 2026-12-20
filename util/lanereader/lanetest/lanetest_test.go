@@ -2,8 +2,15 @@ package lanetest_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
@@ -86,4 +93,61 @@ func TestPlacementRowlessAndNotReady(t *testing.T) {
 
 	_, unjudged = none.BlocksTaking(lanetest.RowPos)
 	require.Equal(t, lanereader.KindNotReady, unjudged)
+}
+
+// warnLogger keeps the lane depth warnings a lane reader logs.
+type warnLogger struct {
+	ulogger.TestLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+func (l *warnLogger) Warnf(format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// The connect retry also warns, from its own goroutine, whenever it runs first.
+	if msg := fmt.Sprintf(format, args...); strings.Contains(msg, "utxostore_allowRetentionBelowReorgDepth") {
+		l.warns = append(l.warns, msg)
+	}
+}
+
+// A started lane reader folds its index and judges the pruner's lane rule at settings.LaneDepth, the
+// one depth the floor writer and the floor store read too, and warns once when the override lowers it.
+func TestLaneDepthDrivesTheReader(t *testing.T) {
+	for _, c := range lanetest.DepthCases {
+		t.Run(c.Name, func(t *testing.T) {
+			s := c.Settings()
+			s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			require.Equal(t, c.Want, s.LaneDepth())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(func() {
+				cancel()
+				lanereader.Start(context.Background(), nil, &settings.Settings{}, nil)
+			})
+
+			logger := &warnLogger{}
+			never := func(context.Context) (lanereader.Source, error) {
+				return nil, errors.NewServiceError("no blockchain service in this test")
+			}
+			r := lanereader.StartConnecting(ctx, logger, s, never, time.Hour)
+
+			require.Equal(t, c.Want, r.FoldDepth(), "the index folds at the lane depth")
+			require.Equal(t, c.Want, r.PruneJudge(lanereader.PruneStoreAerospike).Depth(), "the pruner's lane rule settles at it")
+
+			logger.mu.Lock()
+			defer logger.mu.Unlock()
+
+			if !c.Warns {
+				require.Empty(t, logger.warns)
+
+				return
+			}
+
+			require.Equal(t, []string{"[lanereader] " + s.LaneDepthLowered()}, logger.warns)
+			require.Contains(t, logger.warns[0], fmt.Sprintf("retention %d, below the coinbase maturity 100", c.Want))
+			require.Contains(t, logger.warns[0], fmt.Sprintf("a reorg deeper than %d blocks fails", c.Want))
+		})
+	}
 }

@@ -132,12 +132,7 @@ func (s *Store) newLaneJournalJudge(carry *copyForwardSet, retiring int) *laneJo
 		return nil
 	}
 
-	var retention uint32
-	if s.settings != nil {
-		retention = s.settings.GlobalBlockHeightRetention
-	}
-
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxoset, retention)
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxoset)
 	if j == nil {
 		return nil
 	}
@@ -588,10 +583,10 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // (carryUnminedBodySQL). At lanes that read is laneIdentsSQL: it walks each leaf's primary key in
 // txid order, with the marker and the height as filters, takes each row's lane position, and the
 // lane index judges it (lanereader.PruneJudge.Retire). Take transaction T created at height
-// 1,000 at lane 7 position 500, with the pruner at 1,400 and the index tip at 1,420. If block 1,300
-// took position 500, it is 120 deep and at or below the pruner's height, so T's identity row is
-// deleted. Had block 1,350 taken it, T would be 70 deep and its row would stay, its body carried as
-// today. A row only a fork block took, no block took, the index cannot judge, or with no position
+// 1,000 at lane 7 position 500, with the pruner at 1,600, the index tip at 1,620 and a lane depth of
+// 288. If block 1,300 took position 500, it is 320 deep and at or below the pruner's height, so T's
+// identity row is deleted. Had block 1,350 taken it, that block would be 270 deep and T's row would
+// stay, its body carried as today. A row only a fork block took, no block took, the index cannot judge, or with no position
 // stays too.
 //
 // The rest follows without a rule of its own. The copy-forward carries the spends of every
@@ -732,10 +727,11 @@ type laneRetirement struct {
 // the rest. ok is false when the lane rule cannot run here (no lane_position on tx_ident, no
 // Reader, or an index not ready), and then it has read nothing and the caller carries as today.
 //
-// The judge's depth is min(settle depth, journalKeep). The settle depth is the network's coinbase
-// maturity. At lanes journalKeep is at least the retention, so the depth is below the settle depth
-// only when the UTXO store retention is below it. Retiring a spender ends the carry of its undo
-// copies, which live journalKeep, so the depth is never longer than that.
+// The judge's depth is the lane depth (settings.LaneDepth), so a settled row's block is at least
+// the UTXO store retention deep, and the coinbase maturity deep when that is larger unless
+// utxostore_allowRetentionBelowReorgDepth is on. At lanes journalKeep is at least the retention,
+// and at least 100 unless utxostore_allowRetentionBelowReorgDepth is on, so the depth is never
+// longer than the undo copies a retirement stops carrying live.
 func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carried int64, ok bool, err error) {
 	if !s.laneColumn {
 		s.logger.Warnf("[utxoset] lane rule: tx_ident has no lane_position column, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
@@ -743,7 +739,7 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 		return 0, false, nil
 	}
 
-	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity, s.journalKeep())
+	j := lanereader.Current().PruneJudge(lanereader.PruneStoreUtxosetIdentity)
 	if j == nil {
 		s.logger.Warnf("[utxoset] lane rule: no lane reader runs in this process, so no identity row created below height %d retires on this pass; every waiting body is carried", bound)
 

@@ -2263,7 +2263,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 
 // loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
 // lanes, a saved tip at or below the lane index's floor anchor (block assembly was down while the
-// chain moved past the settle depth) can never be judged, so the start leaves the load to a reset onto
+// chain moved past the lane depth) can never be judged, so the start leaves the load to a reset onto
 // the current tip, as a reset whose reload failed is retried (retryFailedUnminedReload), at the first
 // heartbeat tick. Start also asks for a first reconcile, which moves block assembly over the blocks it
 // missed, their coinbases included, when it succeeds; if it has not, the reset does. Until the reset's
@@ -6093,7 +6093,12 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
-	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), 1000)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	headerCount := uint64(1000)
+	if atLanes {
+		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+	}
+	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
 		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
 	}
@@ -6110,7 +6115,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	var laneSnap *lane.IndexSnapshot
 	var laneView *lane.ChainView
 	laneReader := lanereader.Current()
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
 		laneSnap = laneReader.Snapshot()
 		if laneSnap != nil {

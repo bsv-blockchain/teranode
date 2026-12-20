@@ -37,6 +37,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -4010,7 +4011,7 @@ func TestSetState_AFailingRecheckRecordHoldsBackOnlyTheRecordedTip(t *testing.T)
 // answered or not, as a reset holds block assembly through such waits; one answered from memory does not.
 func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	takes := map[uint32]map[uint8][]uint64{1002: {3: {18, 20, 22}}}
-	idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+	idx := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
 		return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
 	}, time.Second)), 900, takes)
 
@@ -4031,7 +4032,7 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	require.NotEqual(t, lane.ViaUnread, b.laneLookupWait(t.Context(), view, lane.Pack(3, 19)).Via)
 	require.Greater(t, b.heartbeat.Age(), time.Minute, "read from memory, no beat")
 
-	failing := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+	failing := fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 		return nil, context.DeadlineExceeded
 	}, time.Second)), 900, takes)
 
@@ -4042,7 +4043,7 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	// Each caller that waits on a spilled row beats too. Position 20 sits past the row's first hole,
 	// so only the spilled row can say block 1002 takes it.
 	cold := func() *lane.Index {
-		return fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+		return fillLaneWindowIndex(t, lane.NewIndexWithOverflow(lanetest.Depth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
 			return laneWindowRows(t, id-laneWindowBlockID(0), takes), nil
 		}, time.Second)), 900, takes)
 	}
