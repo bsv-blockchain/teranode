@@ -562,6 +562,23 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, empty.height)
 		})
+
+		// At lanes the same holds: a late block's rows are read once the best block is mined.
+		tail := c.add(coinbaseOnly)
+		lanes := newReader(ulogger.TestLogger{}, source, 100)
+		lanes.minedWriteStopped = true
+		follow(t, lanes)
+
+		tailReads := source.of(tail.id)
+		lanes.rereadRows(ctx)
+		require.Equal(t, tailReads, source.of(tail.id), "not read again while the best block is not mined")
+
+		require.NoError(t, store.InsertLaneMapRows(ctx, tail.id, takes(t, 3, 200)))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &tail.hash, nil))
+		follow(t, lanes)
+		lanes.rereadRows(ctx)
+		require.Equal(t, tailReads+1, source.of(tail.id))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: tail.id, Height: tail.height}, lanes.MainView().Lookup(lane.Pack(3, 200)))
 	})
 }
 
@@ -893,6 +910,39 @@ func TestReaderCountsTheMinedWriteWindowApart(t *testing.T) {
 		requireCounted(t, ReaderValidator, KindLanesOnly, lane.ViaRow, func() {
 			r.CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(3, 8), false, 0)
 		})
+
+		// At lanes the mined write has stopped: b4, best and not mined_set, is never pending, within
+		// the minute or past it, and no write that has not finished is warned about.
+		lanesLogger := &warnLogger{}
+		lanes := newReader(lanesLogger, store, 100)
+		lanes.minedWriteStopped = true
+		lanes.now = func() time.Time { return stored4.Add(10 * time.Second) }
+		follow(t, lanes)
+		require.Nil(t, lanes.minedPending.Load())
+
+		requireCounted(t, ReaderValidator, KindLanesOnly, lane.ViaRow, func() {
+			lanes.CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(3, 8), false, 0)
+		})
+
+		lanes.now = func() time.Time { return stored4.Add(time.Hour) }
+		_, err = lanes.step(ctx, b4.hash)
+		require.NoError(t, err)
+		require.Nil(t, lanes.minedPending.Load())
+
+		for _, line := range lanesLogger.lines {
+			require.NotContains(t, line, "mined write has not finished", "no mined write is waited for")
+		}
+
+		// A failed read of the flag is still counted and warned about, worded for the late rows it
+		// stops the follower reading.
+		lanes.source = headerFailingSource{store}
+		errorsBefore := testutil.ToFloat64(prometheusLaneReaderFollowErrors)
+
+		_, err = lanes.step(ctx, b4.hash)
+		require.NoError(t, err)
+		require.Equal(t, errorsBefore+1, testutil.ToFloat64(prometheusLaneReaderFollowErrors))
+		require.Contains(t, lanesLogger.last(), "late rows are not read until a read succeeds")
+		require.Nil(t, lanes.minedPending.Load())
 	})
 }
 
@@ -2914,6 +2964,7 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	}, 10*time.Millisecond)
 
 	require.Same(t, r, Current())
+	require.False(t, r.minedWriteStopped, "set from the step: only lanes stops the mined write")
 
 	requireCounted(t, ReaderValidator, KindNotReady, lane.ViaNone, func() {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
@@ -2941,6 +2992,18 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 
 	require.Equal(t, lane.ViaUnread, r.MainView().Lookup(lane.Pack(2, 9)).Via)
 	require.Eventually(t, func() bool { return r.over.Stats().Failures == 1 }, 5*time.Second, time.Millisecond)
+
+	// At lanes the Reader is made knowing the mined write has stopped, before it is published.
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	lanesCtx, lanesCancel := context.WithCancel(t.Context())
+
+	defer lanesCancel()
+
+	lanes := StartConnecting(lanesCtx, ulogger.TestLogger{}, tSettings, func(context.Context) (Source, error) {
+		return nil, errors.NewServiceError("never")
+	}, time.Hour)
+	require.Same(t, lanes, Current())
+	require.True(t, lanes.minedWriteStopped)
 }
 
 // MinedOnMainChain is the stuck-flag clear's judge at rows and lanes: a position in a row of a block on

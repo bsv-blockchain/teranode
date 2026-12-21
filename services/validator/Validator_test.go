@@ -2925,6 +2925,17 @@ func laneShadowValidator(t *testing.T, store utxostore.Store) *Validator {
 	return v
 }
 
+// laneRowsValidator is parentOutputsValidator at utxostore_laneMigration lanes.
+func laneRowsValidator(t *testing.T, store utxostore.Store) *Validator {
+	t.Helper()
+
+	v := parentOutputsValidator(t, store)
+	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	v.logger = ulogger.TestLogger{}
+
+	return v
+}
+
 // At shadow the parents' lane positions come from the one parent read the validator already makes,
 // whether the store answers it or the caller prefetched the parent.
 func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {

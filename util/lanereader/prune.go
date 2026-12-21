@@ -384,15 +384,7 @@ func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
 // the spender record's own position (SlotChecks): a slot left at a position its spender burned when
 // two validators raced keeps the parent for good, since no block ever takes it.
 func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
-	if j == nil {
-		return PruneVerdict{}, nil
-	}
-
-	lanes, reason, d := j.decide(c)
-
-	j.verdicts[today][lanes][reason]++
-
-	v := PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+	v, spender, lanes, d := j.verdict(today, c)
 
 	switch {
 	case today == TodayDelete && lanes == lanesKeep:
@@ -401,11 +393,37 @@ func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVer
 		j.logDisagreement(1, c, v, d)
 	}
 
-	if reason == reasonSpenderUnmined {
-		return v, d.spender
+	return v, spender
+}
+
+// Decide is JudgeSpender without the disagreement log, for a store where the lane rule decides and
+// there is no old decision to disagree with. It counts the verdict beside today as JudgeSpender does,
+// so the counter and its today label do not change.
+func (j *PruneJudge) Decide(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
+	v, spender, _, _ := j.verdict(today, c)
+
+	return v, spender
+}
+
+// verdict runs the lane rule on c and counts it beside today. It returns the verdict, the spender
+// JudgeSpender returns, and the rule's lanes index and decider, which JudgeSpender needs to log a
+// disagreement.
+func (j *PruneJudge) verdict(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender, int, pruneDecider) {
+	if j == nil {
+		return PruneVerdict{}, nil, lanesCannot, pruneDecider{}
 	}
 
-	return v, nil
+	lanes, reason, d := j.decide(c)
+
+	j.verdicts[today][lanes][reason]++
+
+	v := PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+
+	if reason == reasonSpenderUnmined {
+		return v, d.spender, lanes, d
+	}
+
+	return v, nil, lanes, d
 }
 
 // decide is the lane rule: the lanes index, the reason and the position that decided.

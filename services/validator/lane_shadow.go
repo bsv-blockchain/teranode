@@ -11,7 +11,8 @@ const parentShadowLinearMax = 16
 // parentShadow is the lanes shadow of one transaction's parent read, at utxostore_laneMigration
 // shadow: each distinct parent is answered from the process's lane index once, beside the store's
 // answer, and the comparison counted (util/lanereader). It never changes the read's result. With
-// no lane index, at off, it does nothing.
+// no reader it does nothing: resolveParentOutputs sets none at off, when there is no lane index,
+// and none at lanes, where nothing compares a lane answer with the old one.
 type parentShadow struct {
 	reader *lanereader.Reader
 	seen   []chainhash.Hash

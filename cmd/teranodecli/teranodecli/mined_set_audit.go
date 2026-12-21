@@ -404,6 +404,8 @@ store and the subtree store from this node's settings. It changes no data, but o
 UTXO store runs that store's normal startup, which creates any missing schema (and on
 Postgres can start the index build the node itself runs).
 
+It refuses to run at utxostore_laneMigration=lanes, where the block ids it checks are not written.
+
 Exit codes: 0 when no block is affected and at least one block was checked (or there was
 nothing to audit), 1 when it finds an affected block or the run fails, and 2 when no block
 is affected but every audited block is UNCHECKED, which is not a pass.
@@ -427,6 +429,12 @@ func minedSetAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f
 			if v > math.MaxUint32 {
 				return errors.NewInvalidArgumentError("%s %d is above %d", name, v, uint64(math.MaxUint32))
 			}
+		}
+
+		// The audit looks for a block's id on its transactions, which the mined write no longer puts there
+		// at lanes, so a healthy block would be reported as affected.
+		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			return errors.NewConfigurationError("audit-mined-set checks the block ids that utxostore_laneMigration=lanes no longer writes, so it does not run there")
 		}
 
 		startHeight, endHeight, maxBlocks := uint32(*f.startHeight), uint32(*f.endHeight), uint32(*f.maxBlocks) //nolint:gosec // bounded above

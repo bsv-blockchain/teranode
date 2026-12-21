@@ -2226,7 +2226,9 @@ func merkleRootOf(hashes []chainhash.Hash) *chainhash.Hash {
 	return &level[0]
 }
 
-// minedWriteCountingStore counts the mined writes, SetMinedMulti calls, that reach its store.
+// minedWriteCountingStore counts the calls that write a record's old mined state that reach its
+// store: SetMinedMulti (block IDs, heights, subtree indexes, unminedSince), MarkTransactionsOnLongestChain
+// (unminedSince) and RemoveBlockIDs.
 type minedWriteCountingStore struct {
 	utxo.Store
 	writes atomic.Int64
@@ -2242,6 +2244,18 @@ func (s *minedWriteCountingStore) SetMinedMulti(ctx context.Context, hashes []*c
 	s.writes.Add(1)
 
 	return s.Store.SetMinedMulti(ctx, hashes, info)
+}
+
+func (s *minedWriteCountingStore) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
+	s.writes.Add(1)
+
+	return s.Store.MarkTransactionsOnLongestChain(ctx, txHashes, onLongestChain)
+}
+
+func (s *minedWriteCountingStore) RemoveBlockIDs(ctx context.Context, removals []utxo.BlockIDsRemoval) error {
+	s.writes.Add(1)
+
+	return s.Store.RemoveBlockIDs(ctx, removals)
 }
 
 // At lanes the setMined worker writes no record. It stores the block's rows, built from its lane
@@ -2297,6 +2311,8 @@ func TestMinedStepAtLanes(t *testing.T) {
 				counting := &minedWriteCountingStore{Store: f.bv.utxoStore}
 				f.bv.utxoStore = counting
 
+				answers := laneReaderAnswersEverywhere(t)
+
 				err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
 				if c.wantErr != nil {
 					require.ErrorIs(t, err, c.wantErr)
@@ -2309,6 +2325,12 @@ func TestMinedStepAtLanes(t *testing.T) {
 				require.Equal(t, c.mined, meta.MinedSet, "mined_set")
 				require.Equal(t, c.invalid, meta.Invalid, "invalid")
 				require.Equal(t, c.minedWrites, counting.writes.Load() > 0, "mined writes")
+
+				// At lanes nothing compares a lane answer with the old one, in any reader, even in the
+				// background.
+				if c.migration == settings.LaneMigrationLanes {
+					require.Never(t, func() bool { return laneReaderAnswersEverywhere(t) != answers }, 300*time.Millisecond, 10*time.Millisecond, "answers counted at lanes")
+				}
 
 				if c.mined {
 					require.Equal(t, want, storedRows(t, f))

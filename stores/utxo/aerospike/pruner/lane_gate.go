@@ -65,6 +65,13 @@ func stopsMinedWrite(m settings.LaneMigration) bool {
 	return m == settings.LaneMigrationLanes
 }
 
+// verifiesChildren reports whether defensive mode's child check runs (Service.verifyChildren): every
+// step but lanes, where the lane rule judges every spender and the children's unminedSince and
+// blockHeights are not kept up to date.
+func verifiesChildren(defensive bool, m settings.LaneMigration) bool {
+	return defensive && !stopsMinedWrite(m)
+}
+
 // waitLaneIndex waits until the process's lane index has a tip at or above height, the pass's wait
 // ends (startLanePass), or ctx ends.
 func (s *Service) waitLaneIndex(ctx context.Context, height uint32) {
@@ -141,7 +148,8 @@ func (l *laneShadow) gate(ctx context.Context, today []*aerospike.Result) map[*a
 	for i := range masters {
 		m := &masters[i]
 
-		v, s := l.judge.JudgeSpender(m.today, &m.c)
+		// The lane rule decides here, so there is no old decision to log a disagreement with.
+		v, s := l.judge.Decide(m.today, &m.c)
 
 		keep := m.today == lanereader.TodayKeep
 

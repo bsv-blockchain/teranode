@@ -700,21 +700,26 @@ func TestMinedSetAudit_NoSubtreesIsCoinbaseOnly(t *testing.T) {
 	require.Empty(t, result.Affected)
 }
 
-// TestMinedSetAudit_FlagValidation: the command refuses a missing end height and values
-// above uint32 before it connects to anything.
+// TestMinedSetAudit_FlagValidation: the command refuses a missing end height, values above uint32
+// and a node at lanes, where the block ids it checks are not written, before it connects to anything.
 func TestMinedSetAudit_FlagValidation(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-
 	for _, tc := range []struct {
 		name string
 		args []string
+		step settings.LaneMigration
 		want string
 	}{
+		{name: "lanes", args: []string{"--end-height=5"}, step: settings.LaneMigrationLanes, want: "utxostore_laneMigration=lanes"},
 		{name: "end height missing", args: nil, want: "--end-height is required"},
 		{name: "end height above uint32", args: []string{"--end-height=4294967296"}, want: "--end-height"},
 		{name: "max blocks above uint32", args: []string{"--end-height=5", "--max-blocks=4294967296"}, want: "--max-blocks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			if tc.step != "" {
+				tSettings.UtxoStore.LaneMigration = tc.step
+			}
+
 			fs := flag.NewFlagSet("audit-mined-set", flag.ContinueOnError)
 			execute := minedSetAuditExecute(ulogger.TestLogger{}, tSettings, registerMinedSetAuditFlags(fs))
 			require.NoError(t, fs.Parse(tc.args))

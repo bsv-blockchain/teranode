@@ -77,6 +77,7 @@ func newTestService(t *testing.T) *Service {
 		set:                 "test",
 		utxoBatchSize:       128,
 		defensiveEnabled:    false,
+		verifyChildren:      false,
 		fieldTxID:           fields.TxID.String(),
 		fieldUtxos:          fields.Utxos.String(),
 		fieldInputs:         fields.Inputs.String(),
@@ -153,6 +154,7 @@ func TestProcessRecordChunk_ClearsParentRefsOfConflictingRecords(t *testing.T) {
 	newSvc := func(t *testing.T, defensive bool, fn func(context.Context, *chainhash.Hash) error) *Service {
 		svc := newTestService(t)
 		svc.defensiveEnabled = defensive
+		svc.verifyChildren = verifiesChildren(defensive, svc.settings.UtxoStore.LaneMigration)
 		svc.fieldConflicting = fields.Conflicting.String()
 		svc.clearParentRefs = fn
 

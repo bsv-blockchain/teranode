@@ -639,6 +639,46 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 	require.Contains(t, log.last(), "decided by parent "+parent.Parent.String())
 }
 
+// TestPruneJudgeDecideCountsLikeJudgeSpenderAndNeverLogs: Decide gives JudgeSpender's verdict and
+// spender and counts it the same, but logs no disagreement in either direction, where JudgeSpender
+// does.
+func TestPruneJudgeDecideCountsLikeJudgeSpenderAndNeverLogs(t *testing.T) {
+	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)).build(300)
+	log := &warnLogger{}
+	r.logger = log
+
+	settled := candidate(lane.Pack(7, 500), lane.Pack(9, 40))
+	unmined := candidate(lane.Pack(7, 500), lane.Pack(9, 41))
+
+	j := r.PruneJudge(PruneStoreAerospike)
+	count := func(today, lanes, reason string) float64 {
+		return verdictCount(PruneStoreAerospike, today, lanes, reason)
+	}
+	before := count(PruneDelete, PruneKeep, ReasonSpenderUnmined)
+
+	for range disagreementsLogged + 1 {
+		v, spender := j.Decide(TodayDelete, unmined)
+		require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, v)
+		require.Same(t, &unmined.Spenders[0], spender, "the spender that kept the parent, as JudgeSpender returns it")
+	}
+
+	v, _ := j.Decide(TodayKeep, settled)
+	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, v)
+	require.Empty(t, log.warns, "Decide never logs")
+
+	j.Done()
+	require.Equal(t, before+float64(disagreementsLogged+1), count(PruneDelete, PruneKeep, ReasonSpenderUnmined), "and counts as JudgeSpender does")
+
+	gotJudged, _ := j.JudgeSpender(TodayDelete, unmined)
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, gotJudged)
+	require.Len(t, log.warns, 1, "JudgeSpender logs the same disagreement")
+
+	var none *PruneJudge
+	noneVerdict, noneSpender := none.Decide(TodayDelete, unmined)
+	require.Equal(t, PruneVerdict{}, noneVerdict)
+	require.Nil(t, noneSpender)
+}
+
 // TestPruneJudgeRetire walks each answer the identity rule gives transaction T at lane 7 position 500,
 // the index tip at 300 with folding at depth 150 so rows from 101 to 150 deep are settled rows, the
 // rule's depth 100, and the pruner at height 250 unless the case says otherwise.
