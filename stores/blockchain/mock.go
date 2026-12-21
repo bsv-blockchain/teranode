@@ -718,6 +718,10 @@ func (m *MockStore) AddLaneMapPositions(ctx context.Context, blockID uint32, lan
 	panic(implementMe)
 }
 
+func (m *MockStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error) {
+	panic(implementMe)
+}
+
 func (m *MockStore) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
 	panic(implementMe)
 }

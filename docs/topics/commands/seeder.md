@@ -111,12 +111,15 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    the grant. A coinbase takes the coinbase lane position of its block (lane
    254, at the block's ID), as a coinbase the node mines does.
 6. After the import, and before the BlockAssembler checkpoint, writes the rows
-   of every block of the main chain, in one call for each block: a seeded lane
-   map row in the seed's lane when the block has a record other than its
-   coinbase in the snapshot, which covers exactly those records and so leaves
-   out the block's fully spent transactions, and, for each block above
-   genesis, a seeded row for its coinbase in lane 254, whether or not the
-   snapshot holds the coinbase. Only genesis can be left without a row.
+   of every block of the main chain, 1,000 blocks to each call and one call at
+   a time, in height order. Each call is one database transaction, so a run
+   stopped between calls leaves whole batches, and a re-run writes nothing for
+   the blocks already in. The rows are a seeded lane map row in the seed's lane
+   when the block has a record other than its coinbase in the snapshot, which
+   covers exactly those records and so leaves out the block's fully spent
+   transactions, and, for each block above genesis, a seeded row for its
+   coinbase in lane 254, whether or not the snapshot holds the coinbase. Only
+   genesis can be left without a row.
 7. After the last row, and before it records the rows as written, stores the
    first lane floors at the anchor the lane depth below the snapshot's tip,
    using the calculator the pruner uses, so a node's lane index starts from
