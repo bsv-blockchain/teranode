@@ -113,7 +113,7 @@ func usage(msg string) {
 //
 // Side effects:
 //   - Starts a profiler server.
-//   - Processes headers and UTXOs concurrently.
+//   - Processes headers and UTXOs concurrently, except at utxostore_laneMigration shadow, where the headers go first.
 //   - Handles system signals for graceful termination.
 //   - Prints messages to stdout.
 //
@@ -299,15 +299,17 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}
 	}
 
-	// At shadow the UTXO pass writes lane state to the blockchain store, and at off it clears the
-	// done records a shadow seed of the same snapshot left. On SQLite, whose shared cache fails a
-	// second writer with a table lock instead of making it wait, the header pass then finishes first.
+	// At shadow the UTXO pass needs the block IDs the header pass stores, on any engine, so the
+	// header pass finishes first and a failure in it stops the run before any UTXO work. At off the
+	// import clears the done records a shadow seed of the same snapshot left. On SQLite, whose shared
+	// cache fails a second writer with a table lock instead of making it wait, the header pass then
+	// finishes first too.
 	headersFirst := false
 
-	if !skipUTXOs && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
+	if !skipUTXOs {
 		headersFirst = appSettings.UtxoStore.LaneMigration.Stamps()
 
-		if !headersFirst {
+		if !headersFirst && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
 			var err error
 
 			if headersFirst, err = holdsSeedRecords(ctx, blockchainStore, utxoFile); err != nil {

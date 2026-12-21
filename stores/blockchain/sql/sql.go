@@ -640,6 +640,34 @@ func (s *SQL) waitForBackground(ctx context.Context) bool {
 // These must be unique per schema-creation context and stable across releases.
 const blockchainSchemaLockID int64 = 7_265_726_101 // "tera" + "bc" in ASCII-ish
 
+// createHeightIndexSQL creates the blocks height index, for the Postgres schema, the SQLite schema
+// and CreateHeightIndex alike.
+const createHeightIndexSQL = `CREATE INDEX IF NOT EXISTS idx_height ON blocks (height);`
+
+// CreateHeightIndex creates the blocks height index idx_height on Postgres, under the advisory lock
+// the schema setup takes, and does nothing on SQLite, which creates it when the store opens. A store
+// opened with seeder=true skips the Postgres indexes, and every lane map row insert reads the
+// highest height of blocks (markLateRows), a full read of the table without this one. It creates
+// no other index, and a second call changes nothing. ctx carries no deadline of its own: building
+// the index on a large table takes as long as it takes.
+func CreateHeightIndex(ctx context.Context, db *usql.DB, engine util.SQLEngine) error {
+	if engine != util.Postgres {
+		return nil
+	}
+
+	if db == nil {
+		return errors.NewStorageError("could not create idx_height index: the blockchain store has no database handle")
+	}
+
+	return usql.WithAdvisoryLock(ctx, db, blockchainSchemaLockID, func() error {
+		if _, err := db.ExecContext(ctx, createHeightIndexSQL); err != nil {
+			return errors.NewStorageError("could not create idx_height index", err)
+		}
+
+		return nil
+	})
+}
+
 func createPostgresSchema(logger ulogger.Logger, db *usql.DB, withIndexes bool) error {
 	logger.Infof("[blockchain schema] acquiring advisory lock (id=%d) and checking schema", blockchainSchemaLockID)
 	return usql.WithAdvisoryLock(context.Background(), db, blockchainSchemaLockID, func() error {
@@ -1087,7 +1115,7 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 
 		// === NAVIGATION INDEXES ===
 		// Index for height-based lookups and range queries
-		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_height ON blocks (height);`); err != nil {
+		if _, err := db.Exec(createHeightIndexSQL); err != nil {
 			_ = db.Close()
 			return errors.NewStorageError("could not create idx_height index", err)
 		}
@@ -1560,7 +1588,7 @@ func createSqliteSchema(db *usql.DB) error {
 
 	// === NAVIGATION INDEXES ===
 	// Index for height-based lookups and range queries
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_height ON blocks (height);`); err != nil {
+	if _, err := db.Exec(createHeightIndexSQL); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create idx_height index", err)
 	}

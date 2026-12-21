@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -506,4 +507,73 @@ func TestClose_CancelsAPeriodicTickInFlight_PostgreSQL(t *testing.T) {
 			require.False(t, logger.anyContains(tc.logged, "deadline exceeded"), "a tick's query ran out its own timeout")
 		})
 	}
+}
+
+// A store opened as the seeder opens it has no idx_height, CreateHeightIndex adds it with the
+// definition a normal open gives it and no other index, and a second call changes nothing.
+func TestCreateHeightIndexOnASeederStore(t *testing.T) {
+	ctx := t.Context()
+
+	indexes := func(s *SQL) map[string]string {
+		rows, err := s.db.QueryContext(ctx, `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'blocks'`)
+		require.NoError(t, err)
+
+		defer func() { _ = rows.Close() }()
+
+		out := map[string]string{}
+
+		for rows.Next() {
+			var name, def string
+
+			require.NoError(t, rows.Scan(&name, &def))
+
+			out[name] = def
+		}
+
+		require.NoError(t, rows.Err())
+
+		return out
+	}
+
+	open := func(seeder bool) *SQL {
+		connStr, teardown, err := postgres.SetupTestPostgresContainer()
+		test.SkipIfContainerUnavailable(t, err)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = teardown() })
+
+		storeURL, err := url.Parse(connStr)
+		require.NoError(t, err)
+
+		if seeder {
+			q := storeURL.Query()
+			q.Set("seeder", "true")
+			storeURL.RawQuery = q.Encode()
+		}
+
+		s, err := New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close(ctx) })
+
+		return s
+	}
+
+	normal := indexes(open(false))
+	require.Contains(t, normal, "idx_height")
+
+	s := open(true)
+	before := indexes(s)
+	require.NotContains(t, before, "idx_height", "the seeder's store skips the indexes")
+
+	require.NoError(t, CreateHeightIndex(ctx, s.GetDB(), s.GetDBEngine()))
+	require.NoError(t, CreateHeightIndex(ctx, s.GetDB(), s.GetDBEngine()), "a second call")
+
+	after := indexes(s)
+	require.Equal(t, normal["idx_height"], after["idx_height"], "the definition a normal open creates")
+
+	delete(after, "idx_height")
+	require.Equal(t, before, after, "no other index is created")
+
+	// SQLite creates the index when it opens, so there is nothing to do and no database is read.
+	require.NoError(t, CreateHeightIndex(ctx, nil, util.Sqlite))
+	require.ErrorContains(t, CreateHeightIndex(ctx, nil, util.Postgres), "no database handle")
 }

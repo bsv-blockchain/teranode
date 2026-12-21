@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -818,22 +819,67 @@ func TestReadUTXOSetTip_ZstdWindowLimit(t *testing.T) {
 	}
 }
 
-// On SQLite at shadow the header pass finishes first, so a header file that fails stops the seed
+// At shadow the header pass finishes first, on any engine, so a header file that fails stops the seed
 // before it takes a grant or imports.
-func TestSeederOnSQLiteStopsOnAHeaderFailureBeforeItsLanes(t *testing.T) {
+func TestSeederStopsOnAHeaderFailureBeforeItsLanes(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+
+			if engine == "postgres" {
+				dsn, teardown, err := tpostgres.SetupTestPostgresContainer()
+				test.SkipIfContainerUnavailable(t, err)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = teardown() })
+
+				f.settings.BlockChain.StoreURL = mustURL(t, dsn)
+			}
+
+			headers := filepath.Join(f.dir, f.name+".utxo-headers")
+			data, err := os.ReadFile(headers)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(headers, data[:len(data)-10], 0o600))
+
+			require.ErrorContains(t, f.seed(false), "failed to process headers")
+
+			_, ok, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
+			require.NoError(t, err)
+			require.False(t, ok)
+
+			for _, w := range f.records {
+				require.False(t, utxoStoreHasRecord(t, f, &w.TxID), "no record is imported")
+			}
+		})
+	}
+}
+
+// At shadow on Postgres the header pass also finishes before the UTXO pass starts: the UTXO pass
+// reads the block IDs the header pass stores. The first block's store waits for the UTXO pass to
+// clear a done record, which never comes when the header pass runs alone.
+func TestSeederStoresHeadersBeforeTheUTXOPassOnPostgres(t *testing.T) {
 	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
 
-	headers := filepath.Join(f.dir, f.name+".utxo-headers")
-	data, err := os.ReadFile(headers)
+	dsn, teardown, err := tpostgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(headers, data[:len(data)-10], 0o600))
+	t.Cleanup(func() { _ = teardown() })
 
-	require.ErrorContains(t, f.seed(false), "failed to process headers")
+	f.settings.BlockChain.StoreURL = mustURL(t, dsn)
 
-	_, ok, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
-	require.NoError(t, err)
-	require.False(t, ok)
-	require.False(t, utxoStoreHasRecord(t, f, &f.records[0].TxID))
+	var order *headerOrderStore
+
+	openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain.Store, error) {
+		store, err := newBlockchainStore(logger, s)
+		order = &headerOrderStore{Store: store, tip: f.tip, cleared: make(chan struct{})}
+
+		return order, err
+	}
+	t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
+	require.NoError(t, f.seed(false))
+	openBlockchainStore = newBlockchainStore
+	require.False(t, order.overlap.Load(), "the UTXO pass cleared its records while the header pass stored blocks")
+	f.requireStamped(f.recordedGrant())
 }
 
 // A seed whose rows cannot be written leaves no BlockAssembler checkpoint, so a plain re-run does

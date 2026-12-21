@@ -81,25 +81,41 @@ If UTXO processing is not skipped:
 
 At `off` the seeder writes no lane positions. At `shadow` it also:
 
-1. Reads the UTXO file once more to count its records by block height. A
+1. Stores the headers first, before any UTXO work, on every engine, so a
+   failure in the header pass stops the run before a grant is taken or a
+   record is imported.
+2. Reads the UTXO file once more to count its records by block height. A
    snapshot is sorted by transaction ID, so this lets each block's records
-   take one run of positions.
-2. Takes one grant of positions from the blockchain store, sized to the
-   file's record count, and records it under the snapshot's tip hash. A
-   re-run of the same snapshot reuses it, so each record gets the same
-   position again. The grant is handed out at height 0 under the holder
+   take one run of positions. A second coinbase record at one height is
+   refused.
+3. Creates the blocks height index (`idx_height`) if the blockchain store is
+   Postgres opened in seeder mode, which skips the indexes, then reads the ID
+   of the main chain's block at each height. It refuses a main chain that does
+   not hold the snapshot's tip, a height with no block, a block above genesis
+   with ID 0, and a coinbase record at a height whose block has ID 0.
+4. Takes one grant of positions from the blockchain store, sized to the
+   file's records other than coinbases (at least one position), and records it
+   under the snapshot's tip hash. A re-run of the same snapshot reuses it, so
+   each record gets the same position again. A grant record from an older
+   build (version 1) is refused on every route, a plain re-run, `-force` and
+   `-recover-checkpoint` included, because that build numbered coinbases
+   inside the grant: wipe the UTXO store and the blockchain database, then seed
+   again. The grant is handed out at height 0 under the holder
    `seeder@<host>`, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
    grants. A lane whose only grant is the seed's caps nothing, so the restart
    judges its records by its other rules. Once the lane has later grants, its
    cap grant applies to the seeded records as it does to any other record.
-3. Gives each record the next position of its height; coinbases take the
-   positions after every height.
-4. After the import and the header pass, and before the BlockAssembler
-   checkpoint, writes one seeded lane map row for each block that has a record
-   other than its coinbase in the snapshot. The row covers exactly those
-   records, so it leaves out the block's fully spent transactions, and a block
-   with no such record gets no row.
+5. Gives each record other than a coinbase the next position of its height in
+   the grant. A coinbase takes the coinbase lane position of its block (lane
+   254, at the block's ID), as a coinbase the node mines does.
+6. After the import, and before the BlockAssembler checkpoint, writes the rows
+   of every block of the main chain, in one call for each block: a seeded lane
+   map row in the seed's lane when the block has a record other than its
+   coinbase in the snapshot, which covers exactly those records and so leaves
+   out the block's fully spent transactions, and, for each block above
+   genesis, a seeded row for its coinbase in lane 254, whether or not the
+   snapshot holds the coinbase. No block of the chain is left without a row.
 
 Taking a new grant needs a blockchain database that has never handed out a
 lane position. A re-run of the same snapshot reuses its recorded grant, and
