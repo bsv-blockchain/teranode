@@ -709,8 +709,9 @@ func TestMinedSetAudit_FlagValidation(t *testing.T) {
 		step settings.LaneMigration
 		want string
 	}{
-		{name: "lanes", args: []string{"--end-height=5"}, step: settings.LaneMigrationLanes, want: "utxostore_laneMigration=lanes"},
+		{name: "lanes", args: nil, step: settings.LaneMigrationLanes, want: "utxostore_laneMigration=lanes"},
 		{name: "end height missing", args: nil, want: "--end-height is required"},
+		{name: "end height missing at shadow", args: nil, step: settings.LaneMigrationShadow, want: "--end-height is required"},
 		{name: "end height above uint32", args: []string{"--end-height=4294967296"}, want: "--end-height"},
 		{name: "max blocks above uint32", args: []string{"--end-height=5", "--max-blocks=4294967296"}, want: "--max-blocks"},
 	} {

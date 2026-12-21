@@ -303,7 +303,7 @@ Defensive mode adds an additional safety layer to prevent deleting parent transa
 
 Prevent data loss by verifying that ALL spending children of a parent transaction are mined and stable (for at least `blockHeightRetention` blocks) before deleting the parent.
 
-At `utxostore_laneMigration=lanes` this child check does not run on Aerospike: the pruner's lane rule checks every spender instead.
+At `utxostore_laneMigration=lanes` this child check does not run on Aerospike. The pruner's lane rule decides there: a parent goes only when it and all its recorded spenders are mined deep enough, or when it is a conflicting transaction that no main-chain block took.
 
 **When to Enable:**
 

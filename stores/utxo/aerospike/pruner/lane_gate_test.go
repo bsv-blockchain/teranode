@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -789,7 +790,9 @@ func gateOnAerospikeAt(t *testing.T, step settings.LaneMigration) (*Service, *ua
 	return gateOnAerospikeWith(t, step, false)
 }
 
-// gateOnAerospikeWith is gateOnAerospikeAt with pruner_utxoDefensiveEnabled set to defensive.
+// gateOnAerospikeWith is gateOnAerospikeAt with pruner_utxoDefensiveEnabled set to defensive. It checks
+// that the service gates on the lane rule at rows and lanes only, and installs the lane index at the
+// steps that stamp lane positions.
 func gateOnAerospikeWith(t *testing.T, step settings.LaneMigration, defensive bool) (*Service, *uaerospike.Client, func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key) {
 	t.Helper()
 
@@ -801,9 +804,11 @@ func gateOnAerospikeWith(t *testing.T, step settings.LaneMigration, defensive bo
 	tSettings.Pruner.UTXOChunkSize = 1
 
 	service, client, _ := startPrunerService(t, tSettings)
-	require.True(t, service.laneGate, "rows and lanes gate the delete on the lane rule")
+	require.Equal(t, gatesOnLaneRule(step), service.laneGate)
 
-	installLaneIndex(t, laneIndexForTests(t))
+	if step.Stamps() {
+		installLaneIndex(t, laneIndexForTests(t))
+	}
 
 	put := func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key {
 		txID := chainhash.HashH([]byte(name))
@@ -841,11 +846,9 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 	return dah, version
 }
 
-// A real pass at rows, and at lanes where every master keeps unminedSince, with and at lanes without
-// defensive mode: settled records, a loser and an orphan page go; an unmined parent and a paged parent
-// with an unmined spender stay, pushed to the pass's height plus the lane depth, a page with the
-// version the query read and a master the next. The settled parent's spender is a child with no
-// blockHeights, which defensive mode's child check would call unstable; at lanes it is not run.
+// A real pass at rows, and at lanes with and without defensive mode: settled records, a loser and an
+// orphan page go; an unmined parent and a paged parent with an unmined spender stay, pushed to the
+// pass's height plus the lane depth. At lanes defensive mode's child check is not run.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	for _, tc := range []struct {
 		step      settings.LaneMigration
@@ -874,11 +877,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 				return bins
 			}
 
-			child := chainhash.HashH([]byte("settled's child"))
-			require.NoError(t, client.Put(aerospike.NewWritePolicy(0, 0), aerospikeKey(t, child), aerospike.BinMap{fields.TxID.String(): child.CloneBytes(), fields.UnminedSince.String(): 3}))
-
-			spentByChild := make([]byte, 2*chainhash.HashSize+4)
-			copy(spentByChild[chainhash.HashSize:], child[:])
+			spentByChild := putUnstableChild(t, client, "settled's child")
 
 			settled := put("settled", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled),
 				fields.Utxos.String(): []interface{}{spentByChild}}))
@@ -893,12 +892,15 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 
 			pushed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed)
 			parentPushed := lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed)
+			skippedBefore := testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
 			_, err := service.Prune(ctx, 5, "<test-hash>")
 			require.NoError(t, err)
+
+			require.Equal(t, skippedBefore, testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined), "a page's master that has neither bin is still read as present")
 
 			for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan, "conflict loser": loser} {
 				exists, eerr := client.Exists(nil, key)
@@ -927,6 +929,20 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	}
 }
 
+// putUnstableChild writes a child record that defensive mode's child check calls unstable, with
+// unminedSince set and no blockHeights, and returns the utxos bytes of an output it spent.
+func putUnstableChild(t *testing.T, client *uaerospike.Client, name string) []byte {
+	t.Helper()
+
+	child := chainhash.HashH([]byte(name))
+	require.NoError(t, client.Put(aerospike.NewWritePolicy(0, 0), aerospikeKey(t, child), aerospike.BinMap{fields.TxID.String(): child.CloneBytes(), fields.UnminedSince.String(): 3}))
+
+	spentByChild := make([]byte, 2*chainhash.HashSize+4)
+	copy(spentByChild[chainhash.HashSize:], child[:])
+
+	return spentByChild
+}
+
 // aerospikeKey is the key of the record of the transaction txID, its master record.
 func aerospikeKey(t *testing.T, txID chainhash.Hash) *aerospike.Key {
 	t.Helper()
@@ -938,38 +954,20 @@ func aerospikeKey(t *testing.T, txID chainhash.Hash) *aerospike.Key {
 }
 
 // Below lanes defensive mode's child check still runs: a settled parent whose spender is a child
-// with no blockHeights is kept, as it is with no lane reader. (At lanes the lane rule judges every
-// spender and deletes it: TestLaneGatePrunesOnAerospike.)
+// with no blockHeights is kept, as it is with no lane reader. (At lanes the lane rule decides and
+// deletes it: TestLaneGatePrunesOnAerospike.)
 func TestDefensiveChildCheckStillRunsBelowLanes(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
 		t.Run(string(step), func(t *testing.T) {
-			tSettings := createTestSettings()
-			tSettings.UtxoStore.LaneMigration = step
-			tSettings.Pruner.UTXODefensiveEnabled = true
-			tSettings.GlobalBlockHeightRetention = 288
-			tSettings.Pruner.UTXOPartitionQueries = 1
-			tSettings.Pruner.UTXOChunkSize = 1
-
-			service, client, _ := startPrunerService(t, tSettings)
+			service, client, put := gateOnAerospikeWith(t, step, true)
 			require.True(t, service.verifyChildren)
 
-			if step == settings.LaneMigrationShadow {
-				installLaneIndex(t, laneIndexForTests(t))
-			}
+			spentByChild := putUnstableChild(t, client, "child")
 
-			child := chainhash.HashH([]byte("child"))
-			require.NoError(t, client.Put(aerospike.NewWritePolicy(0, 0), aerospikeKey(t, child), aerospike.BinMap{fields.TxID.String(): child.CloneBytes(), fields.UnminedSince.String(): 3}))
-
-			spentByChild := make([]byte, 2*chainhash.HashSize+4)
-			copy(spentByChild[chainhash.HashSize:], child[:])
-
-			parent := chainhash.HashH([]byte("parent"))
-			parentKey := aerospikeKey(t, parent)
-			require.NoError(t, client.Put(aerospike.NewWritePolicy(0, 0), parentKey, aerospike.BinMap{
-				fields.TxID.String(): parent.CloneBytes(), fields.DeleteAtHeight.String(): 5, fields.TotalExtraRecs.String(): 0,
-				fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)), fields.SpentUtxos.String(): 1,
+			parentKey := put("parent", 0, aerospike.BinMap{
+				fields.TotalExtraRecs.String(): 0, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)), fields.SpentUtxos.String(): 1,
 				fields.SpendingLanePositions.String(): slotPositions(laneSettled), fields.Utxos.String(): []interface{}{spentByChild},
-			}))
+			})
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()

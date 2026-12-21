@@ -100,8 +100,6 @@ func TestDropUnminedRecords(t *testing.T) {
 	}
 }
 
-// TestDropUnminedRecords_Clears verifies which records are handed back for DAH clearing: only those
-// protected on positive evidence, with the pagination keys of a master, never uncertain keeps.
 // The page-master read asks for unminedSince and conflicting, and at lanes, where unminedSince is
 // stale, for conflicting alone.
 func TestReadMastersAsksForUnminedSinceBelowLanes(t *testing.T) {
@@ -137,6 +135,8 @@ func TestReadMastersAsksForUnminedSinceBelowLanes(t *testing.T) {
 	}
 }
 
+// TestDropUnminedRecords_Clears verifies which records are handed back for DAH clearing: only those
+// protected on positive evidence, with the pagination keys of a master, never uncertain keeps.
 func TestDropUnminedRecords_Clears(t *testing.T) {
 	svc := newTestService(t)
 	svc.fieldConflicting = "conflicting"

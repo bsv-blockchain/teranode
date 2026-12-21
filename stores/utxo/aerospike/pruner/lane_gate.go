@@ -66,8 +66,8 @@ func stopsMinedWrite(m settings.LaneMigration) bool {
 }
 
 // verifiesChildren reports whether defensive mode's child check runs (Service.verifyChildren): every
-// step but lanes, where the lane rule judges every spender and the children's unminedSince and
-// blockHeights are not kept up to date.
+// step but lanes, where the lane rule decides and the children's unminedSince and blockHeights are
+// not kept up to date.
 func verifiesChildren(defensive bool, m settings.LaneMigration) bool {
 	return defensive && !stopsMinedWrite(m)
 }
@@ -148,7 +148,8 @@ func (l *laneShadow) gate(ctx context.Context, today []*aerospike.Result) map[*a
 	for i := range masters {
 		m := &masters[i]
 
-		// The lane rule decides here, so there is no old decision to log a disagreement with.
+		// No disagreement is logged: at lanes no old decision is left to disagree with, and the daemon
+		// refuses rows at start.
 		v, s := l.judge.Decide(m.today, &m.c)
 
 		keep := m.today == lanereader.TodayKeep

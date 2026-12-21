@@ -421,6 +421,12 @@ func registerMinedSetAuditFlags(fs *flag.FlagSet) *minedSetAuditFlags {
 
 func minedSetAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *minedSetAuditFlags) func(args []string) error {
 	return func(args []string) error {
+		// The audit looks for a block's id on its transactions, which the mined write no longer puts there
+		// at lanes, so a healthy block would be reported as affected.
+		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			return errors.NewConfigurationError("audit-mined-set checks the block ids that utxostore_laneMigration=lanes no longer writes, so it does not run there")
+		}
+
 		if *f.endHeight == 0 {
 			return errors.NewInvalidArgumentError("--end-height is required")
 		}
@@ -429,12 +435,6 @@ func minedSetAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f
 			if v > math.MaxUint32 {
 				return errors.NewInvalidArgumentError("%s %d is above %d", name, v, uint64(math.MaxUint32))
 			}
-		}
-
-		// The audit looks for a block's id on its transactions, which the mined write no longer puts there
-		// at lanes, so a healthy block would be reported as affected.
-		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
-			return errors.NewConfigurationError("audit-mined-set checks the block ids that utxostore_laneMigration=lanes no longer writes, so it does not run there")
 		}
 
 		startHeight, endHeight, maxBlocks := uint32(*f.startHeight), uint32(*f.endHeight), uint32(*f.maxBlocks) //nolint:gosec // bounded above

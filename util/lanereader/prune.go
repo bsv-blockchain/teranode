@@ -369,10 +369,9 @@ func (j *PruneJudge) Behind(height uint32) bool {
 }
 
 // Judge answers c by the lane rule, counts the answer beside today's decision, and logs the first
-// disagreements of each direction. today is today's decision; the Aerospike store at rows or lanes
-// acts on the answer too, as a second gate on today's delete (PruneVerdict.Fate). It reads
-// no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
-// decoding of the candidates included (Time).
+// disagreements of each direction. today is today's decision. Its callers run at shadow, where the
+// store acts on today's decision alone. It reads no clock except to rate-limit a disagreement's log
+// line: the store times each batch it judges, the decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
 	v, _ := j.JudgeSpender(today, c)
 
@@ -397,8 +396,9 @@ func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVer
 }
 
 // Decide is JudgeSpender without the disagreement log, for a store where the lane rule decides and
-// there is no old decision to disagree with. It counts the verdict beside today as JudgeSpender does,
-// so the counter and its today label do not change.
+// there is no old decision to disagree with. The Aerospike store calls it at rows and lanes and acts
+// on the answer (PruneVerdict.Fate). It counts the verdict beside today as JudgeSpender does, so the
+// counter and its today label do not change.
 func (j *PruneJudge) Decide(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
 	v, spender, _, _ := j.verdict(today, c)
 

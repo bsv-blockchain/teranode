@@ -150,8 +150,8 @@ type Service struct {
 	defensiveEnabled bool
 	// verifyChildren is whether processRecordChunk reads the spenders of a parent and keeps the
 	// parent for an unstable one (batchVerifyChildrenSafety): defensive mode, except at
-	// utxostore_laneMigration lanes, where the lane gate judges every spender instead and the
-	// unminedSince and blockHeights the check reads are not kept up to date.
+	// utxostore_laneMigration lanes, where the lane rule decides and the unminedSince and blockHeights
+	// the check reads are not kept up to date.
 	verifyChildren                 bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
 	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
@@ -295,7 +295,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 	verifyChildren := verifiesChildren(settings.Pruner.UTXODefensiveEnabled, settings.UtxoStore.LaneMigration)
 
 	if settings.Pruner.UTXODefensiveEnabled && !verifyChildren {
-		opts.Logger.Infof("[pruner] pruner_utxoDefensiveEnabled is set and the child check is off at utxostore_laneMigration=%s, where the lane rule checks every spender; conflicting records still have their parent references cleared", settings.UtxoStore.LaneMigration)
+		opts.Logger.Infof("[pruner] pruner_utxoDefensiveEnabled is set and the child check is off at utxostore_laneMigration=%s, where the lane rule decides instead; conflicting records still have their parent references cleared", settings.UtxoStore.LaneMigration)
 	}
 
 	notifier := NewPrunerEventNotifier()
@@ -651,7 +651,7 @@ func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCou
 
 // queryBinNames is the bins the delete-at-height query reads: unminedSince except at lanes, and the
 // utxos bin only for the child check (verifyChildren). When the process has a lane reader, at
-// utxostore_laneMigration shadow, also those the lane rule needs (laneQueryBins).
+// utxostore_laneMigration shadow or lanes, also those the lane rule needs (laneQueryBins).
 func (s *Service) queryBinNames() []string {
 	laneShadow := lanereader.Current() != nil
 

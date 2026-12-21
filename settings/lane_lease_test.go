@@ -243,6 +243,7 @@ const (
 	shadowOnly    = "not run at lanes: a shadow comparison, or a repair of the old mined write"
 	existenceOnly = "reads the field only to learn whether the record exists"
 	verdictLabel  = "reads the block list only to word a refusal"
+	requestField  = "a field of a gRPC request, not of a record"
 	laterChange   = "block assembly, reorg repair or the creating sweep, whose uses of the old fields at lanes have their own change"
 )
 
@@ -250,14 +251,13 @@ const (
 // oldMinedStateComparisons the calls that compare the lane rows with it.
 var (
 	oldMinedStateFields      = []string{"BlockIDs", "BlockHeights", "SubtreeIdxs", "UnminedSince"}
-	oldMinedStateComparisons = []string{"CompareHeight", "CompareBlocks", "CountCoinbase", "ShadowDuplicates", "ObserveParent", "JudgeSpender"}
+	oldMinedStateComparisons = []string{"CompareHeight", "CompareBlocks", "CountCoinbase", "ShadowDuplicates", "ObserveParent", "JudgeSpender", "Judge", "BlockParents"}
 )
 
 // minedStateGuard is where the guard looks. Fields are looked for in the first group of directories,
 // comparisons in both.
 var (
-	minedStateFieldDirs = []string{"../model", "../services/validator", "../services/subtreevalidation", "../services/blockvalidation",
-		"../services/blockassembly", "../services/pruner", "../services/asset", "../services/legacy"}
+	minedStateFieldDirs      = []string{"../model", "../services"}
 	minedStateComparisonDirs = []string{"../stores/utxo", "../util/lanereader"}
 )
 
@@ -303,7 +303,11 @@ var oldMinedStateReaders = map[string]string{
 	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capReadmittable":                 branched,
 	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capValidatedHeight":              laterChange,
 
+	"services/blockchain/Server.go: Blockchain.CheckBlockIsAncestorOfBlock": requestField,
+	"services/blockchain/Server.go: Blockchain.CheckBlockIsInCurrentChain":  requestField,
+
 	"services/blockvalidation/BlockValidation.go: BlockValidation.minedInAncestor":           verdictLabel,
+	"services/blockvalidation/lane_readers.go: BlockValidation.laneParentsContext":           shadowOnly,
 	"services/blockvalidation/lane_readers.go: shadowLaneDuplicates":                         shadowOnly,
 	"services/blockvalidation/quick_validate.go: BlockValidation.collectWrittenUnspendables": existenceOnly,
 	"services/blockvalidation/quick_validate_heal.go: BlockValidation.countMissingRecords":   legacyRecords,
@@ -326,7 +330,8 @@ var oldMinedStateReaders = map[string]string{
 	"services/validator/lane_shadow.go: parentShadow.compare":                shadowOnly,
 	"services/validator/stored_at_height.go: readInputParent":                branched,
 
-	"stores/utxo/aerospike/pruner/lane_shadow.go: laneShadow.run": shadowOnly,
+	"stores/utxo/aerospike/pruner/lane_shadow.go: laneShadow.run":    shadowOnly,
+	"stores/utxo/utxoset/lane_prune.go: laneJournalJudge.judgeBatch": shadowOnly,
 
 	"util/lanereader/block_parents.go: BlockParents.ObserveParent": shadowOnly,
 	"util/lanereader/prune.go: PruneJudge.Judge":                   shadowOnly,
