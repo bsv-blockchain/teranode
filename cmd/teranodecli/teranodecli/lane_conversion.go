@@ -129,8 +129,8 @@ When the store is complete it writes the assignment manifest at --manifest, reco
 in the blockchain database, adds those coinbase rows, reads the best block again, and records the
 segment complete with a digest of the audit's counts. Each step can be repeated: run again after a
 failure at any point and it continues. A segment already complete at the same best block stays
-complete: the run, with or without --dry-run or --count-only, stops before the scan, after it adds
-any coinbase rows that are missing. If the best block moved after a
+complete: a run adds any coinbase rows that are missing and stops before the scan; with --dry-run or
+--count-only it reports how many are missing and stops there too. If the best block moved after a
 segment that assigns nothing was recorded but before it completed, the run records a new segment
 above it, and needs a new --manifest path. On utxoset a segment that assigned positions is not
 replaced: the node is reset (step 2).

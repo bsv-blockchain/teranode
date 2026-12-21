@@ -22,7 +22,8 @@ each sees the same schema. The blockchain store's lane tables are not this comma
 the blockchain service creates them when its database role may CREATE. A role without CREATE needs
 the database owner to create the lane tables and the lane_map_lane_last and lane_floor_anchor indexes first, then grant
 SELECT and INSERT on lane_gap and the three lane_conversion tables, SELECT, INSERT and DELETE on
-lane_map, whose rows for a block convert-lane-history rewrites when it writes positions on utxoset,
+lane_map, whose rows for a block convert-lane-history rewrites when it adds a missing coinbase row
+(on either store) and when it writes positions on utxoset,
 SELECT, INSERT and DELETE on lane_floor, which the floor writer and a late
 map-row insert delete from, SELECT, INSERT and UPDATE on lane_lease, SELECT and INSERT on
 lane_close, and SELECT, INSERT and DELETE on lane_handout, which lease open, renewal, release and the
