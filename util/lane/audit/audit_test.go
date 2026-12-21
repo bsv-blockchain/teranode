@@ -205,6 +205,7 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		{"seeded coinbase naming an earlier block", 0, true, true, lane.CoinbasePosition(10), 0, CoverCoinCoinbaseWrong, 0},
 		{"seeded coinbase past any block ID, below the walk", 0, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong, 102},
 		{"seeded coinbase naming a walked block, below the walk", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 102},
+		{"seeded coinbase naming a walked block, past the tip", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 102},
 		{"seeded in lane 255", 0, true, false, lane.Pack(lane.BackfillLane, 2), 0, "", 0},
 		{"seeded coinbase naming its height's block, where the conversion writes", 0, true, true, lane.CoinbasePosition(11), 11, "", 0},
 		{"seeded coinbase naming a later block, where the conversion writes", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 0},
@@ -225,6 +226,10 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			height := uint32(0)
 			if tc.mined {
 				height = 101
+			}
+
+			if strings.Contains(tc.name, "past the tip") {
+				height = 200
 			}
 
 			tally.AddCoin(tc.blockID, height, tc.mined, tc.coinbase, tc.own)

@@ -509,9 +509,9 @@ func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64
 	case coinbase && l == lane.CoinbaseLane && mined && t.seededBelowWalk(seeded, height, own):
 		t.Counts[CoverCoinSkipped]++
 		return
-	case coinbase && l == lane.CoinbaseLane && mined && seeded == 0 && height > 0 && (blockID != 0 || height < t.chain.FromHeight):
-		// Resolved to a walked block, or below the walk with a position that cannot be its block's
-		// (seededBelowWalk): only the block's own position is right.
+	case coinbase && l == lane.CoinbaseLane && mined && seeded == 0 && height > 0:
+		// Only its height's block's own position is right. A height that resolved to no block is above
+		// the tip, or below the walk with a position that cannot be its block's (seededBelowWalk).
 		if blockID == 0 || lane.CoinbasePosition(blockID) != own {
 			t.Counts[CoverCoinCoinbaseWrong]++
 			return
