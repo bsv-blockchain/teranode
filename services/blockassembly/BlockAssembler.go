@@ -3397,7 +3397,7 @@ func (b *BlockAssembler) getMiningCandidate(ctx context.Context, hold ...*subtre
 		return b.generateEmptyBlockCandidate(ctx, chainTipHeader, chainTipMeta.Height)
 	}
 
-	// The unmined transactions are not all loaded, or a reset is running, so a transaction taken in
+	// The unmined transactions are not all loaded, or the subtree processor is resetting, so a transaction taken in
 	// since may spend one that is not, and a template that held it without its parent is not a valid
 	// block. Hand out a coinbase-only template until a reload succeeds (see emptyCandidateWithoutPool).
 	// The count is read before the flag: a reset that ends in between changes it.
