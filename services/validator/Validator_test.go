@@ -2919,19 +2919,20 @@ func TestReadMTPsLocked_GuardFiresOnUnpopulatedStore(t *testing.T) {
 func laneShadowValidator(t *testing.T, store utxostore.Store) *Validator {
 	t.Helper()
 
-	v := parentOutputsValidator(t, store)
-	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-
-	return v
+	return laneValidatorAt(t, store, settings.LaneMigrationShadow)
 }
 
-// laneRowsValidator is parentOutputsValidator at utxostore_laneMigration lanes.
-func laneRowsValidator(t *testing.T, store utxostore.Store) *Validator {
+// laneValidatorAt is parentOutputsValidator at the utxostore_laneMigration step; at lanes it logs
+// to a test logger.
+func laneValidatorAt(t *testing.T, store utxostore.Store, step settings.LaneMigration) *Validator {
 	t.Helper()
 
 	v := parentOutputsValidator(t, store)
-	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-	v.logger = ulogger.TestLogger{}
+	v.settings.UtxoStore.LaneMigration = step
+
+	if step == settings.LaneMigrationLanes {
+		v.logger = ulogger.TestLogger{}
+	}
 
 	return v
 }

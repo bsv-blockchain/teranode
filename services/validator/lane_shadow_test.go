@@ -233,7 +233,7 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 		// The heights are the lane index's: the lower of the record's and the row's block, the row's
 		// block for a record with none, and unconfirmed for a position no block took.
 		for _, options := range []*Options{{}, {PrefetchedOutputs: prefetched}} {
-			heights, _, _, _, _, err := laneRowsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, lanesTx, lanesTx.TxID(), options)
+			heights, _, _, _, _, err := laneValidatorAt(t, store, settings.LaneMigrationLanes).getTransactionInputBlockHeightsAndExtendTx(ctx, lanesTx, lanesTx.TxID(), options)
 			require.NoError(t, err)
 			require.Equal(t, []uint32{unconfirmedParentHeight, 120, lanetest.RowHeight, lanetest.RowHeight}, heights)
 		}
@@ -327,7 +327,7 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 			beforeAll, _ := laneReaderAnswers(t, reader, lanereader.KindAgree)
 
 			for _, options := range []*Options{{}, {PrefetchedOutputs: prefetchedOutputs(tx, prefetched)}} {
-				_, _, _, _, _, err := laneRowsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), options)
+				_, _, _, _, _, err := laneValidatorAt(t, store, settings.LaneMigrationLanes).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), options)
 				require.NoError(t, err)
 			}
 

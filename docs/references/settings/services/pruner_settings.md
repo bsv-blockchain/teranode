@@ -275,7 +275,8 @@ Enable it for production environments with high transaction resubmission rates, 
 frequent reorgs, or wherever data integrity outweighs pruning speed.
 
 At `utxostore_laneMigration=lanes` this child check does not run on Aerospike, where the pruner's lane
-rule decides instead.
+rule decides instead. A record marked conflicting goes at its delete height whatever the lane rule or
+its spenders say.
 
 ## Context-Specific Configuration
 
