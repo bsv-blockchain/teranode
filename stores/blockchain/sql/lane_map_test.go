@@ -2402,6 +2402,12 @@ func TestWriteLaneMapBatchUnion(t *testing.T) {
 		require.Len(t, got, 3)
 
 		// Given again, or as a subset, the seeded row is a no-op, not a refusal.
+		before = dumpLaneMap(t, ctx, s)
+		changed, err = s.WriteLaneMapBatch(ctx, lane.RowsUnion, []lane.BlockRowSet{{BlockID: block, Rows: []lane.MapRow{seeded}}})
+		require.NoError(t, err)
+		require.Zero(t, changed)
+		require.Equal(t, before, dumpLaneMap(t, ctx, s))
+
 		changed, err = s.WriteLaneMapBatch(ctx, lane.RowsUnion, []lane.BlockRowSet{{BlockID: block, Rows: []lane.MapRow{{Lane: 21, First: 5, Last: 9, Tag: lane.RowTagRange}}}})
 		require.NoError(t, err)
 		require.Zero(t, changed)

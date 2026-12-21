@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -251,6 +252,10 @@ func coinbaseRowMissing(ctx context.Context, src laneConversionChain, b audit.Bl
 	return true, nil
 }
 
+// databaseFreeDisk reads the free disk of the database the coin step writes to. A variable so a
+// test, whose database has no disk of its own to read, can replace it.
+var databaseFreeDisk = utxoset.DatabaseFreeDisk
+
 // utxosetConversionWriter is the utxoset store's writer.
 type utxosetConversionWriter struct{ pool *pgxpool.Pool }
 
@@ -264,7 +269,7 @@ func (w utxosetConversionWriter) FillParentCopies(ctx context.Context, sentinelR
 
 func (w utxosetConversionWriter) WriteCoins(ctx context.Context, source utxoset.CoinSource, out io.Writer) (int64, error) {
 	return utxoset.WriteLaneCoinPositions(ctx, w.pool, source, utxoset.CoinWriteOptions{
-		MinFree: utxoset.LaneCoinMinFree, FreeDisk: utxoset.DatabaseFreeDisk(w.pool), Out: out,
+		MinFree: utxoset.LaneCoinMinFree, FreeDisk: databaseFreeDisk(w.pool), Out: out,
 	})
 }
 
@@ -475,7 +480,7 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 	}
 
 	if m != nil {
-		n, wErr := writeManifest(ctx, src, m, out)
+		n, wErr := writeManifest(ctx, src, m, index.SeededBlocks(), out)
 		wrote += n
 
 		if wErr != nil {
@@ -618,9 +623,9 @@ func conversionManifest(ctx context.Context, src laneConversionChain, plan segme
 }
 
 // writeManifest records the manifest's blocks with the segment, then writes each block's lane 255
-// row in batches (writeLaneRows). It writes no position: a record's position is written once every
-// row is.
-func writeManifest(ctx context.Context, src laneConversionChain, m *backfill.Manifest, out io.Writer) (int64, error) {
+// row in batches (writeLaneRows), tagged seeded for a block in seeded. It writes no position: a
+// record's position is written once every row is.
+func writeManifest(ctx context.Context, src laneConversionChain, m *backfill.Manifest, seeded *roaring.Bitmap, out io.Writer) (int64, error) {
 	blocks := m.Blocks()
 
 	seg, err := m.Segment()
@@ -641,6 +646,9 @@ func writeManifest(ctx context.Context, src laneConversionChain, m *backfill.Man
 		bm.AddRange(b.First, b.First+b.Count)
 
 		built, bErr := lane.BuildMapRows(lane.BackfillLane, bm)
+		if bErr == nil && seeded.Contains(b.BlockID) {
+			built, bErr = seededRange(built)
+		}
 
 		return lane.BlockRowSet{BlockID: b.BlockID, Rows: built}, bErr
 	}, out)
@@ -653,9 +661,24 @@ func writeManifest(ctx context.Context, src laneConversionChain, m *backfill.Man
 	return rows, nil
 }
 
+// seededRange tags the one range row of a seeded block as the seeder does (lane.RowTagSeededRange),
+// and refuses rows that are not one range, which the tag cannot describe.
+func seededRange(built []lane.MapRow) ([]lane.MapRow, error) {
+	if len(built) != 1 || built[0].Tag != lane.RowTagRange {
+		return nil, errors.NewProcessingError("the rows of a seeded block's lane are not one range row: %d rows", len(built))
+	}
+
+	built[0].Tag = lane.RowTagSeededRange
+
+	return built, nil
+}
+
 // writeCoinbases adds the lane 254 row, which lists the block's ID, to each block that has a
-// coinbase the scan found without a position, in batches (writeLaneRows). It writes no position.
+// coinbase the scan found without a position, in batches (writeLaneRows); a block a seeded copy
+// places the coinbase in gets the seeded tag. It writes no position.
 func writeCoinbases(ctx context.Context, src laneConversionChain, index *backfill.SourceIndex, out io.Writer) (int64, error) {
+	seeded := index.SeededBlocks()
+
 	var (
 		ids  []uint32
 		seen = map[uint32]struct{}{}
@@ -682,6 +705,10 @@ func writeCoinbases(ctx context.Context, src laneConversionChain, index *backfil
 
 	rows, err := writeLaneRows(ctx, src, len(ids), lane.CoinbaseLane, func(i int) (lane.BlockRowSet, error) {
 		built, bErr := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(ids[i])))
+		if bErr == nil && seeded.Contains(ids[i]) {
+			built, bErr = seededRange(built)
+		}
+
 		return lane.BlockRowSet{BlockID: ids[i], Rows: built}, bErr
 	}, out)
 	if err != nil {

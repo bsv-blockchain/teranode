@@ -51,6 +51,9 @@ var conversionWritesAccepts = map[Count]bool{
 	// a record is mined, and at lanes the copies read are unmined transactions' (block assembly's
 	// reload), so nothing reads its copy (orchestrator, 15 Dec; bsv-blockchain/teranode#2563).
 	ParentsNoInputs: true,
+	// A seeded record is mined below the snapshot's tip and has no parents, so it has no copy to
+	// write and nothing reads one.
+	ParentsSeededNoInputs: true,
 	// Blocks from before shadow: each record such a block holds, and each coin except a coinbase's
 	// outside lane 254 (counted as skipped), is checked on its own against its block's rows, so the
 	// block itself needs no row.

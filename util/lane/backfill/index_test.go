@@ -65,11 +65,13 @@ func TestJudge(t *testing.T) {
 		{"a coinbase in two main-chain blocks, as in 2010", []Copy{coinbase(mined(7, 700_000, 0)), coinbase(mined(8, 700_001, 0))}, CoinbaseUnpositioned, nil},
 		{"a coinbase mined only in a fork block", []Copy{coinbase(identity(mined(70, 700_000, 0)))}, CoinbaseOffMain, nil},
 		{"a coinbase whose copies name no block", []Copy{coinbase(Copy{Identity: true})}, CoinbaseOffMain, nil},
-		{"mined in a main-chain block", []Copy{identity(mined(7, 999, 2))}, NumberedInBlock, []placement{{700_000, 2, 7}}},
-		{"main-chain and fork block", []Copy{mined(70, 700_000, 0), mined(8, 700_001, 1)}, NumberedInBlock, []placement{{700_001, 1, 8}}},
-		{"the same place from two copies", []Copy{identity(mined(7, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7}}},
-		{"seeded: block ID 0 at its height", []Copy{identity(mined(0, 700_001, 0))}, NumberedInBlock, []placement{{700_001, 0, 8}}},
-		{"seeded, then mined again in another subtree of that block", []Copy{identity(mined(0, 700_000, 0)), mined(7, 700_000, 3)}, NumberedInBlock, []placement{{700_000, 3, 7}}},
+		{"mined in a main-chain block", []Copy{identity(mined(7, 999, 2))}, NumberedInBlock, []placement{{700_000, 2, 7, false}}},
+		{"main-chain and fork block", []Copy{mined(70, 700_000, 0), mined(8, 700_001, 1)}, NumberedInBlock, []placement{{700_001, 1, 8, false}}},
+		{"the same place from two copies", []Copy{identity(mined(7, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7, false}}},
+		{"seeded: block ID 0 at its height", []Copy{identity(mined(0, 700_001, 0))}, NumberedInBlock, []placement{{700_001, 0, 8, true}}},
+		{"two seeded copies of one block", []Copy{identity(mined(0, 700_001, 0)), mined(0, 700_001, 0)}, NumberedInBlock, []placement{{700_001, 0, 8, true}}},
+		{"seeded, then mined again in that block and subtree", []Copy{identity(mined(0, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7, false}}},
+		{"seeded, then mined again in another subtree of that block", []Copy{identity(mined(0, 700_000, 0)), mined(7, 700_000, 3)}, NumberedInBlock, []placement{{700_000, 3, 7, false}}},
 		{"seeded beside a main-chain block at another height", []Copy{identity(mined(0, 700_001, 0)), mined(7, 700_000, 0)}, TwoPlaces, nil},
 		{"seeded at a height past the tip", []Copy{identity(mined(0, 800_000, 0))}, SeededPastTip, nil},
 		{"seeded past the tip beside a main-chain block", []Copy{identity(mined(7, 700_000, 0)), mined(0, 800_000, 0)}, SeededPastTip, nil},
@@ -80,7 +82,7 @@ func TestJudge(t *testing.T) {
 		{"mined only in a fork block", []Copy{mined(70, 700_000, 0)}, NumberedInSuffix, nil},
 		{"unmined record", []Copy{{Identity: true}}, NumberedInSuffix, nil},
 		{"a coin naming no block, with no record", []Copy{{}}, Unplaced, nil},
-		{"a value that is not a position is no position", []Copy{identity(mined(7, 700_000, 0)), {Own: lane.Pack(3, 0)}}, NumberedInBlock, []placement{{700_000, 0, 7}}},
+		{"a value that is not a position is no position", []Copy{identity(mined(7, 700_000, 0)), {Own: lane.Pack(3, 0)}}, NumberedInBlock, []placement{{700_000, 0, 7, false}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, placed := judge(tc.copies, judgeChain)
@@ -98,19 +100,24 @@ func TestCoinbaseBlock(t *testing.T) {
 		name   string
 		copies []Copy
 		want   uint32
+		seeded bool
 		found  bool
 	}{
-		{"mined in a main-chain block", []Copy{mined(8, 700_001, 0)}, 8, true},
-		{"seeded at a main-chain height", []Copy{mined(0, 700_001, 0)}, 8, true},
-		{"in two main-chain blocks, as in 2010", []Copy{mined(8, 700_001, 0), mined(7, 700_000, 0)}, 7, true},
-		{"seeded past the tip", []Copy{mined(0, 800_000, 0)}, 0, false},
-		{"only in a fork block", []Copy{mined(70, 700_000, 0)}, 0, false},
-		{"not mined", []Copy{{Identity: true}}, 0, false},
+		{"mined in a main-chain block", []Copy{mined(8, 700_001, 0)}, 8, false, true},
+		{"seeded at a main-chain height", []Copy{mined(0, 700_001, 0)}, 8, true, true},
+		{"seeded, and mined again in that block", []Copy{mined(0, 700_001, 0), mined(8, 700_001, 0)}, 8, false, true},
+		{"seeded in a higher block than a real copy's", []Copy{mined(0, 700_001, 0), mined(7, 700_000, 0)}, 7, false, true},
+		{"seeded in a lower block than a real copy's", []Copy{mined(0, 700_000, 0), mined(8, 700_001, 0)}, 7, true, true},
+		{"in two main-chain blocks, as in 2010", []Copy{mined(8, 700_001, 0), mined(7, 700_000, 0)}, 7, false, true},
+		{"seeded past the tip", []Copy{mined(0, 800_000, 0)}, 0, false, false},
+		{"only in a fork block", []Copy{mined(70, 700_000, 0)}, 0, false, false},
+		{"not mined", []Copy{{Identity: true}}, 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, found := coinbaseBlock(tc.copies, judgeChain)
+			got, seeded, found := coinbaseBlock(tc.copies, judgeChain)
 			require.Equal(t, tc.found, found)
 			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.seeded, seeded)
 		})
 	}
 }
@@ -354,6 +361,56 @@ func TestSourceIndexOfAStoreSyncedAtShadow(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Equal(t, want.First-1, got.Last, "assigns no position")
+}
+
+// SeededBlocks lists the blocks only a seeded copy places a transaction or an unpositioned coinbase
+// in, found by Record or by Resolve's eight writers at once, and only once a writer has closed.
+func TestSourceIndexSeededBlocks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a resolve over every txid range", func(t *testing.T) {
+		x := openTestIndex(t)
+		w := x.Writer()
+
+		for _, txid := range []chainhash.Hash{edgeTxID(0x00, 0x00), edgeTxID(0x3f, 0x11), edgeTxID(0x7f, 0x11), edgeTxID(0xa0, 0x11), edgeTxID(0xff, 0xff)} {
+			require.NoError(t, w.AddCopy(txid, identity(mined(0, 700_001, 0))))
+		}
+
+		// Seeded and mined again in its block, and mined only for real: neither seeds a block.
+		require.NoError(t, w.AddCopy(edgeTxID(0x20, 0x11), identity(mined(0, 700_000, 0))))
+		require.NoError(t, w.AddCopy(edgeTxID(0x20, 0x11), mined(7, 700_000, 0)))
+		require.NoError(t, w.AddCopy(edgeTxID(0x60, 0x11), identity(mined(7, 700_000, 1))))
+		require.NoError(t, w.Close())
+		require.True(t, x.SeededBlocks().IsEmpty(), "Resolve has not run")
+
+		require.NoError(t, x.Resolve(ctx, judgeChain, func(Outcome, int64) {}))
+		require.Equal(t, []uint32{8}, x.SeededBlocks().ToArray())
+	})
+
+	t.Run("an unpositioned seeded coinbase", func(t *testing.T) {
+		x := openTestIndex(t)
+		w := x.Writer()
+
+		require.NoError(t, w.AddCopy(h("cb"), Copy{Identity: true, Coinbase: true}))
+		require.NoError(t, w.AddCopy(h("cb"), Copy{Coinbase: true, Mined: true, BlockID: 0, Height: 700_000}))
+		require.NoError(t, w.AddCopy(h("cbReal"), Copy{Coinbase: true, Mined: true, BlockID: 8, Height: 700_001}))
+		require.NoError(t, w.Close())
+		require.NoError(t, x.Resolve(ctx, judgeChain, func(Outcome, int64) {}))
+		require.Equal(t, []uint32{7}, x.SeededBlocks().ToArray())
+	})
+
+	t.Run("a record judged whole", func(t *testing.T) {
+		x := openTestIndex(t)
+		w := x.Writer()
+
+		_, err := w.Record(h("seeded"), []Copy{identity(mined(0, 700_001, 0))}, judgeChain)
+		require.NoError(t, err)
+		_, err = w.Record(h("real"), []Copy{identity(mined(7, 700_000, 0))}, judgeChain)
+		require.NoError(t, err)
+		require.True(t, x.SeededBlocks().IsEmpty(), "the writer holds it until it closes")
+		require.NoError(t, w.Close())
+		require.Equal(t, []uint32{8}, x.SeededBlocks().ToArray())
+	})
 }
 
 func mustSuffix(t *testing.T, m *Manifest) []chainhash.Hash {

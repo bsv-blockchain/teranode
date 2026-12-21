@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"io"
 	"slices"
+	"sync"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -86,9 +88,11 @@ const (
 // Fault reports whether the outcome means the store is wrong and the conversion must stop.
 func (o Outcome) Fault() bool { return o >= CopiesDisagree }
 
-// placement is one main-chain place a transaction is mined in.
+// placement is one main-chain place a transaction is mined in. seeded is set when only a seeded
+// copy (block ID 0) names the block.
 type placement struct {
 	height, subtree, blockID uint32
+	seeded                   bool
 }
 
 // judge decides from every copy of a transaction whether it takes a backfill position and where.
@@ -128,7 +132,7 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 				continue
 			}
 
-			seeded = append(seeded, placement{height: c.Height, subtree: c.Subtree, blockID: id})
+			seeded = append(seeded, placement{height: c.Height, subtree: c.Subtree, blockID: id, seeded: true})
 
 			continue
 		}
@@ -217,6 +221,10 @@ const indexBatchOps = 1 << 16
 // no compaction and has no Bloom filter: the tables a flush writes stay as they are.
 type SourceIndex struct {
 	db *scratchDB
+
+	// seededBlocks holds the blocks a seeded placement names, merged in as each writer closes.
+	seededMu     sync.Mutex
+	seededBlocks *roaring.Bitmap
 }
 
 // indexMemTable is the size of the index's memtable, large so that the tables it flushes are few; a
@@ -231,7 +239,17 @@ func OpenSourceIndex(dir string) (*SourceIndex, error) {
 		return nil, err
 	}
 
-	return &SourceIndex{db: db}, nil
+	return &SourceIndex{db: db, seededBlocks: roaring.New()}, nil
+}
+
+// SeededBlocks returns the IDs of the blocks that hold a transaction, or a coinbase, which only a
+// seeded copy places there, among what the closed writers recorded. A writer adds what it saw when
+// it closes, and nothing is stored: a new index starts empty.
+func (x *SourceIndex) SeededBlocks() *roaring.Bitmap {
+	x.seededMu.Lock()
+	defer x.seededMu.Unlock()
+
+	return x.seededBlocks.Clone()
 }
 
 // Close closes the index and removes its directory.
@@ -252,14 +270,18 @@ func (x *SourceIndex) FailWritesForTest(err error) {
 // IndexWriter writes to a SourceIndex in batches. One goroutine uses each writer; several writers
 // may write to one index at once.
 type IndexWriter struct {
+	index *SourceIndex
 	db    *scratchDB
 	batch *pebble.Batch
 	ops   int
+
+	// seeded gathers the blocks this writer recorded a seeded placement in, without a lock.
+	seeded roaring.Bitmap
 }
 
 // Writer returns a writer. Flush it before the index is read.
 func (x *SourceIndex) Writer() *IndexWriter {
-	return &IndexWriter{db: x.db, batch: x.db.NewBatch()}
+	return &IndexWriter{index: x, db: x.db, batch: x.db.NewBatch()}
 }
 
 // Record judges a transaction whose copies are all given at once, such as an Aerospike master
@@ -272,6 +294,10 @@ func (w *IndexWriter) Record(txid chainhash.Hash, copies []Copy, chain MainChain
 	switch outcome {
 	case NumberedInBlock:
 		for _, p := range placed {
+			if p.seeded {
+				w.seeded.Add(p.blockID)
+			}
+
 			var id [4]byte
 
 			binary.BigEndian.PutUint32(id[:], p.blockID)
@@ -344,6 +370,12 @@ func (w *IndexWriter) Close() error {
 	}
 
 	err := w.Flush()
+
+	if !w.seeded.IsEmpty() {
+		w.index.seededMu.Lock()
+		w.index.seededBlocks.Or(&w.seeded)
+		w.index.seededMu.Unlock()
+	}
 
 	// After a background error a commit may still hold the batch.
 	if w.db.failed() == nil {
@@ -452,9 +484,13 @@ func (w *IndexWriter) noteWrites(txid chainhash.Hash, copies []Copy, outcome Out
 
 	switch outcome {
 	case CoinbaseUnpositioned:
-		blockID, ok := coinbaseBlock(copies, chain)
+		blockID, seeded, ok := coinbaseBlock(copies, chain)
 		if !ok {
 			return nil
+		}
+
+		if seeded {
+			w.seeded.Add(blockID)
 		}
 
 		var id [4]byte
@@ -493,12 +529,11 @@ func (w *IndexWriter) noteWrites(txid chainhash.Hash, copies []Copy, outcome Out
 
 // coinbaseBlock is the lowest main-chain block a coinbase's copies name, and false when none names
 // a main-chain block. A duplicate coinbase (BIP30) sits in two blocks; the lower one holds its
-// position, as lane 254's audit expects.
-func coinbaseBlock(copies []Copy, chain MainChain) (uint32, bool) {
+// position, as lane 254's audit expects. seeded is set when only a seeded copy names that block.
+func coinbaseBlock(copies []Copy, chain MainChain) (blockID uint32, seeded, found bool) {
 	var (
-		best   uint32
-		height uint32
-		found  bool
+		height     uint32
+		bestSeeded bool
 	)
 
 	for _, c := range copies {
@@ -516,11 +551,14 @@ func coinbaseBlock(copies []Copy, chain MainChain) (uint32, bool) {
 		}
 
 		if ok && (!found || h < height) {
-			best, height, found = id, h, true
+			blockID, height, found, bestSeeded = id, h, true, c.BlockID == 0
 		}
 	}
 
-	return best, found
+	// A real copy naming the block as well is the one that knows it.
+	seeded = bestSeeded && !slices.ContainsFunc(copies, func(c Copy) bool { return c.Mined && c.BlockID == blockID })
+
+	return blockID, seeded, found
 }
 
 // Coinbases calls fn with each coinbase Resolve found without a position and the block whose

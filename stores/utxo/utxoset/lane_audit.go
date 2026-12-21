@@ -244,6 +244,11 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 			// Written below the checkpoint: no inpoints, so no copy can be built from them.
 			copyCount = audit.ParentsNoInputs
 		}
+		if copyCount == audit.ParentsMissing && slices.Contains(blockIDs, 0) && listsNoParents(inpoints) {
+			// A seeded record (block ID 0) has no inputs, so its inpoints list no parent and no copy
+			// can be built. A record that is not seeded and lists none is damaged, and stays missing.
+			copyCount = audit.ParentsSeededNoInputs
+		}
 		if copyCount == audit.ParentsPresent {
 			copyCount = tally.ParentCopyCount(entries)
 		}
@@ -373,6 +378,17 @@ func parentCopy(coinbase bool, b []byte) (audit.Count, []uint64) {
 	}
 
 	return audit.ParentsPresent, entries
+}
+
+// listsNoParents reports inpoints that decode and name no parent.
+func listsNoParents(inpoints []byte) bool {
+	if inpoints == nil {
+		return false
+	}
+
+	decoded, err := subtree.NewTxInpointsFromBytes(inpoints)
+
+	return err == nil && len(decoded.GetParentTxHashes()) == 0
 }
 
 // countParents judges a parent copy whose entries are valid against the distinct parents the row's

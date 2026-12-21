@@ -39,13 +39,14 @@ const (
 
 // What a record's copy of its parents' positions is.
 const (
-	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
-	ParentsMissing       Count = "parent copy: missing"
-	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
-	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
-	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
-	ParentsNoInputs      Count = "parent copy: missing, and the store keeps no inputs to build it from (a utxoset record written below the checkpoint)"
-	ParentsConversionOut Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
+	ParentsNotApplicable  Count = "parent copy: none needed (coinbase)"
+	ParentsMissing        Count = "parent copy: missing"
+	ParentsMalformed      Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
+	ParentsPresent        Count = "parent copy: present, one entry per distinct parent"
+	ParentsUncounted      Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
+	ParentsNoInputs       Count = "parent copy: missing, and the store keeps no inputs to build it from (a utxoset record written below the checkpoint)"
+	ParentsSeededNoInputs Count = "parent copy: none needed (a seeded record, stored without inputs)"
+	ParentsConversionOut  Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
 
 	// ParentsNotNeededBodyless is a missing copy on a record stored without its inputs, which only
 	// a record mined below the checkpoint is, so it has no parent list to build one from.
@@ -792,7 +793,7 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane, OwnConversionUnknown,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted, ParentsConversionOut,
-	ParentsNotNeededBodyless, ParentsNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
+	ParentsNotNeededBodyless, ParentsNoInputs, ParentsSeededNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,

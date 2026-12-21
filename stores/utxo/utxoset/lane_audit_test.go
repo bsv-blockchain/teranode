@@ -968,3 +968,53 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 		{What: audit.CoinWithoutPosition, N: 1},
 	}, found, "counts %v", tally.Counts)
 }
+
+// A seeded record (mined at block ID 0) whose inpoints list no parent needs no copy; a record that is
+// not seeded and lists none, or one that is seeded and lists a parent, is missing its copy.
+func TestAuditLaneCoverageOfARecordWithNoParentsUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+
+	seeded, damaged, withParent := mkTx(t, 1, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
+	for _, tx := range []*bt.Tx{seeded, damaged, withParent} {
+		_, err := s.Create(ctx, tx, 100)
+		require.NoError(t, err)
+	}
+
+	_, err := s.SetMinedMulti(ctx, append(hashes(seeded), append(hashes(damaged), hashes(withParent)...)...), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+
+	noParents := subtree.NewTxInpoints()
+	stored, err := noParents.Serialize()
+	require.NoError(t, err)
+
+	for _, table := range []string{"tx_ident", "tx_mined"} {
+		for _, tx := range []*bt.Tx{seeded, damaged} {
+			_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET tx_inpoints = $1, parent_lane_positions = NULL WHERE txid = $2`, stored, tx.TxIDChainHash()[:])
+			require.NoError(t, err)
+		}
+
+		_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET parent_lane_positions = NULL WHERE txid = $1`, withParent.TxIDChainHash()[:])
+		require.NoError(t, err)
+	}
+
+	for _, tx := range []*bt.Tx{seeded, withParent} {
+		_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET block_id = 0 WHERE txid = $1`, tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+	}
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	storeURL, err := url.Parse(dsn.(string))
+	require.NoError(t, err)
+
+	pool, err := OpenLaneAuditPool(ctx, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0), []string{"tx_ident", "tx_mined"}, 0, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), tally.Counts[audit.ParentsSeededNoInputs], "the seeded record's identity and containment rows")
+	require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing], "the damaged record's rows, and those of the seeded record that lists a parent")
+}

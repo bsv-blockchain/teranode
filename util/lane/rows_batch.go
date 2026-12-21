@@ -18,9 +18,10 @@ const (
 
 	// RowsUnion adds the given rows to what the block holds, lane by lane, as AddLaneMapPositions
 	// does: in each lane the rows given, the lane's rows become the union of what it lists and the
-	// given positions, and the block's other lanes are kept. It fails when a lane that needs new
-	// rows holds or is given a seeded range row (RowTagSeededRange), since the rebuilt rows would
-	// lose the tag.
+	// given positions, and the block's other lanes are kept. A lane the block holds no rows in gets
+	// the given rows as they are, tags kept. It fails when a lane that holds rows and needs new ones
+	// holds or is given a seeded range row (RowTagSeededRange), since the rebuilt rows would lose the
+	// tag.
 	RowsUnion
 )
 
