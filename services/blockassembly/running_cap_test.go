@@ -13,6 +13,8 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/unminedsort"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -40,6 +42,17 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 	}
 
 	return &lane.Cap{Height: height, Grants: []lane.CapGrant{{Lane: 3, First: 100}, {Lane: 4, First: lane.FirstPosition}}, Unknown: c.unknown}, nil
+}
+
+// capReloadRecorder records the hashes a reload hands RecordReloadCap as mined.
+type capReloadRecorder struct {
+	subtreeprocessor.Interface
+	mined []chainhash.Hash
+}
+
+func (r *capReloadRecorder) RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxo.UnminedTransaction, mined ...chainhash.Hash) {
+	r.mined = append(r.mined, mined...)
+	r.Interface.RecordReloadCap(tip, c, dropped, mined...)
 }
 
 // capPositionStore hands the reload each record's lane position, which the SQL store's unmined
@@ -440,6 +453,27 @@ func TestRunningCapReloadLock(t *testing.T) {
 		})
 	}
 
+	// A skipped descendant the lock reports mined is not kept; it goes to the subtree processor as mined,
+	// so its own skipped child is judged at the next block rather than left until expiry.
+	for _, diskSort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a skipped descendant the lock reports mined is handed on, disk sort %t", diskSort), func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, true, diskSort, capReloadClient{})
+			recorder := &capReloadRecorder{Interface: ba.subtreeProcessor}
+			ba.subtreeProcessor = recorder
+
+			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+			child := createCapRecord(t, utxoStore, stuck, 3, lane.Pack(3, 150), false)
+			grandchild := createCapRecord(t, utxoStore, child, 4, lane.Pack(3, 151), false)
+			utxoStore.mined = map[chainhash.Hash]bool{child: true}
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+			require.Equal(t, []chainhash.Hash{child}, recorder.mined)
+			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(grandchild))
+			require.True(t, capRecordLocked(t, utxoStore, grandchild), "kept as dropped until the next block judges it")
+		})
+	}
+
 	for _, hang := range []bool{false, true} {
 		t.Run(fmt.Sprintf("a failed lock fails the load, and the retry locks, lock outlives its deadline %t", hang), func(t *testing.T) {
 			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
@@ -512,6 +546,84 @@ func TestRunningCapReloadKeepsItsOwnCopyOfASkippedDescendant(t *testing.T) {
 	require.Equal(t, child, r.skipped[child].Node.Hash)
 	require.Equal(t, uint64(7), r.skipped[child].Node.Fee)
 	require.Equal(t, lane.Pack(3, 150), r.skipped[child].LanePosition)
+}
+
+// The disk-sorted reload finds every descendant of a skipped record before the drain, each stamped
+// before its parent here, by reading the sort until a read skips nothing new; it beats as it reads.
+// Where the cap only counts it reads nothing, and a read that fails fails the reload.
+func TestRunningCapReloadClosesSkippedOverTheSort(t *testing.T) {
+	old := reloadCloseBeatEvery
+	reloadCloseBeatEvery = 3
+
+	t.Cleanup(func() { reloadCloseBeatEvery = old })
+
+	root := chainhash.HashH([]byte("root"))
+
+	sorted := func(t *testing.T) (*unminedsort.Sorter, []chainhash.Hash) {
+		s, err := unminedsort.New(unminedsort.Options{BufferRecords: 1 << 20, WithInpoints: true, WithPositions: true})
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = s.Close() })
+
+		add := func(createdAt int64, name string, parent chainhash.Hash) chainhash.Hash {
+			hash := chainhash.HashH([]byte(name))
+			inpoints := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{parent}, []uint32{1, 0})
+			require.NoError(t, s.AddAt(createdAt, subtreepkg.Node{Hash: hash, Fee: 1}, &inpoints, 0, lane.Pack(3, 150)))
+
+			return hash
+		}
+
+		child := add(3, "child", root)
+		grandchild := add(2, "grandchild", child)
+		greatGrandchild := add(1, "great-grandchild", grandchild)
+		add(0, "sibling", chainhash.HashH([]byte("other")))
+
+		return s, []chainhash.Hash{child, grandchild, greatGrandchild}
+	}
+
+	t.Run("the cap acts", func(t *testing.T) {
+		s, descendants := sorted(t)
+		r := &reloadCap{acts: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+		beats := 0
+
+		reads, err := r.closeSkippedOver(t.Context(), s, func() { beats++ })
+		require.NoError(t, err)
+		require.Equal(t, 4, reads, "one read per inverted link, and one that finds nothing new")
+		require.Equal(t, 4+16/3, beats, "a beat at each read, and every 3 records counted across the reads")
+		require.Len(t, r.skipped, 4)
+		require.Equal(t, descendants, r.toLock, "each descendant is locked once")
+		require.Equal(t, 3, r.descendants)
+
+		for _, hash := range descendants {
+			require.Equal(t, hash, r.skipped[hash].Node.Hash, "kept as its own copy")
+		}
+	})
+
+	// where the cap only counts, or acts and skipped nothing, nothing is read
+	for name, r := range map[string]*reloadCap{
+		"the cap only counts":           {skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}},
+		"the cap acts and skipped none": {acts: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := sorted(t)
+			skipped := len(r.skipped)
+
+			reads, err := r.closeSkippedOver(t.Context(), s, func() { require.Fail(t, "nothing is read") })
+			require.NoError(t, err)
+			require.Zero(t, reads)
+			require.Len(t, r.skipped, skipped)
+		})
+	}
+
+	t.Run("a failed read fails the reload", func(t *testing.T) {
+		s, _ := sorted(t)
+		require.NoError(t, s.Drain(t.Context(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil }))
+
+		r := &reloadCap{acts: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+
+		_, err := r.closeSkippedOver(t.Context(), s, func() {})
+		require.ErrorContains(t, err, "reading the sorted records")
+	})
 }
 
 // The reload caps a position below its lane's cap grant, not one at it.

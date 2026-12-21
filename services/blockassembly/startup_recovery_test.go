@@ -38,6 +38,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -264,16 +265,17 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			if tc.index {
 				rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5))
 				require.NoError(t, err)
-				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				idx := lane.NewIndex(lanetest.Depth)
 				best := model.GenesisBlockHeader
 				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: 1, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
 				require.NoError(t, idx.SetTip(*best.Hash()))
-				lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+				lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 			}
 
 			mockStore := new(utxostore.MockUtxostore)
 			mockBC := &blockchain.Mock{}
-			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32{7}, nil).Once()
+			// A lane depth under 1,000 still reads the 1,000 newest block IDs.
+			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(1000)).Return([]uint32{7}, nil).Once()
 			iter := new(utxostore.MockUnminedTxIterator)
 			txHash := chainhash.HashH([]byte(tc.name))
 			iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{Node: &subtreepkg.Node{Hash: txHash}, LanePosition: tc.position}}, nil).Once()
@@ -299,6 +301,75 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("lanes: depth 1000 keeps the floor anchor in the counter-conflict check", func(t *testing.T) {
+		lanereader.Start(t.Context(), nil, test.CreateBaseTestSettings(t), nil)
+		t.Cleanup(func() { lanereader.Start(t.Context(), nil, test.CreateBaseTestSettings(t), nil) })
+
+		const depth = uint32(1000)
+		idx := lane.NewIndex(depth)
+		for h := uint32(1); h <= depth+1; h++ {
+			var rows []lane.MapRow
+			hash := laneTestHash(h)
+			if h == depth+1 {
+				hash = *model.GenesisBlockHeader.Hash()
+			}
+			if h == 1 {
+				var err error
+				rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+				require.NoError(t, err)
+			}
+			require.NoError(t, idx.AddBlock(lane.IndexBlock{
+				ID: counterBlockID(h), Height: h, Hash: hash, Parent: laneTestHash(h - 1), TxCount: 1,
+			}, rows))
+		}
+		require.NoError(t, idx.SetTip(*model.GenesisBlockHeader.Hash()))
+		require.Equal(t, uint32(1), idx.Snapshot().AnchorHeight())
+		lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+		// The first 1000 IDs stop at height 2, one short of the folded anchor.
+		ids := make([]uint32, 0, depth+1)
+		for h := depth + 1; h > 0; h-- {
+			ids = append(ids, counterBlockID(h))
+		}
+
+		txHash := chainhash.HashH([]byte("depth-1000-valid-tx"))
+		parentHash := chainhash.HashH([]byte("depth-1000-parent"))
+		counterHash := chainhash.HashH([]byte("depth-1000-unmined-rival"))
+		mockStore := new(utxostore.MockUtxostore)
+		mockBC := &blockchain.Mock{}
+		call := mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32(nil), nil).Once()
+		call.Run(func(args mock.Arguments) {
+			call.ReturnArguments[0] = ids[:args.Get(2).(uint64)]
+		})
+		iter := new(utxostore.MockUnminedTxIterator)
+		iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{
+			Node: &subtreepkg.Node{Hash: txHash}, LanePosition: lane.Pack(1, 70),
+		}}, nil).Once()
+		iter.On("Next", mock.Anything).Return(nil, nil).Once()
+		iter.On("Close").Return(nil).Once()
+		mockStore.On("GetUnminedTxIterator").Return(iter, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(txHash), mock.Anything).
+			Return(&meta.Data{TxInpoints: validationTestInpoints(t, parentHash)}, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.Utxos)).
+			Return(&meta.Data{SpendingDatas: []*spend.SpendingData{spend.NewSpendingData(&txHash, 0)}}, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
+			Return(&meta.Data{ConflictingChildren: []chainhash.Hash{counterHash}}, nil).Once()
+		mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), fieldsContain(fields.LanePosition)).
+			Return(&meta.Data{LanePosition: lane.Pack(1, 61)}, nil).Once()
+		t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t); iter.AssertExpectations(t) })
+
+		cfg := createTestSettings(t)
+		cfg.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		cfg.GlobalBlockHeightRetention = depth
+		require.Equal(t, depth, cfg.LaneDepth())
+		ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: mockStore, blockchainClient: mockBC}
+		ba.setBestBlockHeader(model.GenesisBlockHeader, depth+1)
+
+		count, err := ba.CheckInputValidation(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, count, "an unmined rival must not make a valid transaction appear invalid")
+		mockBC.AssertCalled(t, "GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(depth+1))
+	})
 }
 
 // CheckBlockAssemblyValidateInputs surfaces the invalid count as a gRPC error
@@ -401,21 +472,21 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	const confirmedBlockID = uint32(42)
 
 	takes := map[uint32][]uint64{905: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1003: {20}, 1004: {61}}
-	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 0) }
+	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lanetest.Depth, nil, takes, 0) }
 	// Settle depth 5: blocks up to 1005 are folded, so the floors are anchored above block 1003.
 	foldedIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, 5, nil, takes, 0) }
 	// Block 1009 took 40 and 42; its row's hole at 41 spills and cannot be read back.
 	unreadIdx := func(t *testing.T) *lane.Index {
-		return counterLaneIndex(t, lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return counterLaneIndex(t, lanetest.Depth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 			return nil, context.DeadlineExceeded
 		}, time.Second), map[uint32][]uint64{1009: {40, 42}}, 0)
 	}
 	// Block 1006's rows have not come.
-	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 1006) }
+	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lanetest.Depth, nil, takes, 1006) }
 	// Block 1009 took 40 and 42; its row's hole at 41 spills, and nothing has read it back since the
 	// restart.
 	coldIdx := func(t *testing.T) *lane.Index {
-		return counterLaneIndex(t, lane.DefaultSettleDepth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+		return counterLaneIndex(t, lanetest.Depth, lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
 			if id != counterBlockID(1009) {
 				return nil, nil
 			}
@@ -475,7 +546,7 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
 			if tc.index != nil {
-				lanereader.InstallIndex(ulogger.TestLogger{}, tc.index(t), lane.DefaultSettleDepth)
+				lanereader.InstallIndex(ulogger.TestLogger{}, tc.index(t))
 			}
 
 			mockStore := new(utxostore.MockUtxostore)

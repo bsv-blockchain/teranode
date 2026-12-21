@@ -216,8 +216,12 @@ type SQL struct {
 	// waits for them until its context's deadline, so none logs or queries the closed database
 	// after Close returns unless that deadline passed first.
 	background sync.WaitGroup
+	// lateRowDepth is settings.LaneLateRowDepth: a live floor writer with the same retention settings
+	// anchors at least this far below its tip, so a row insert this deep is late; a shallower one is
+	// late when under a stored floor's anchor on its chain (markLateRows).
 	// laneFloorKeep is how many blocks of lane floors a lane keeps below its newest one
-	// (laneFloorKeepBlocks). Read once at construction from settings.
+	// (laneFloorKeepBlocks). Both read once at construction from settings.
+	lateRowDepth  uint32
 	laneFloorKeep uint32
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
@@ -384,6 +388,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 		catchupCheckpointHeight: catchupCheckpointHeight(tSettings),
 		rawMinerTag:             tSettings.BlockChain.RawMinerTag,
 		useInMemoryChainCheck:   useInMemory,
+		lateRowDepth:            tSettings.LaneLateRowDepth(),
 		laneFloorKeep:           laneFloorKeepBlocks(tSettings),
 		chainCheckShadowCompare: tSettings.BlockChain.ChainCheckShadowCompare,
 		blockTimestampCache:     newBlockTimestampCache(),

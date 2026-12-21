@@ -144,9 +144,9 @@ type Service struct {
 	// Configuration values extracted from settings for performance
 	utxoBatchSize        int
 	blockHeightRetention uint32
-	// laneRetention is global_blockHeightRetention, which the lane rule's depth min(100, retention)
-	// takes at utxostore_laneMigration shadow.
-	laneRetention                  uint32
+	// laneDepth is the lane depth (settings.LaneDepth): how far the lane rule's push-back moves a kept
+	// parent's delete height (pushBack), the depth at which the rule next calls its spender settled.
+	laneDepth                      uint32
 	defensiveEnabled               bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
 	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
@@ -306,7 +306,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		batchPolicy:                    batchPolicy,
 		utxoBatchSize:                  settings.UtxoStore.UtxoBatchSize,
 		blockHeightRetention:           settings.GetUtxoStoreBlockHeightRetention(),
-		laneRetention:                  settings.GlobalBlockHeightRetention,
+		laneDepth:                      settings.LaneDepth(),
 		laneGate:                       gatesOnLaneRule(settings.UtxoStore.LaneMigration),
 		unminedSinceStale:              stopsMinedWrite(settings.UtxoStore.LaneMigration),
 		defensiveEnabled:               settings.Pruner.UTXODefensiveEnabled,

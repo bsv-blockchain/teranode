@@ -299,6 +299,8 @@ func TestApplyParentOutput_LaneHeights(t *testing.T) {
 		{name: "not mined with no record is the unconfirmed sentinel", lanes: true, chain: mainChain, answer: unmined(lanetest.UnminedPos), want: unconfirmedParentHeight},
 		{name: "a position the index cannot judge is sent back", lanes: true, chain: mainChain, answer: unmined(lanetest.UnloadedPos), wantSentBack: true},
 		{name: "a candidate chain that failed to load fails the batch", lanes: true, chain: unloadable, answer: unmined(lanetest.RowPos), wantErr: true},
+		{name: "with no candidate chain the main chain's row gives its height", lanes: true, answer: unmined(lanetest.RowPos), want: lanetest.RowHeight},
+		{name: "with no candidate chain a position the index cannot judge is sent back", lanes: true, answer: unmined(lanetest.UnloadedPos), wantSentBack: true},
 		{name: "at off the record's height stands", chain: mainChain, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.Tip},
 		{name: "at off not mined is the unconfirmed sentinel", chain: mainChain, answer: unmined(lanetest.RowPos), want: unconfirmedParentHeight},
 	} {

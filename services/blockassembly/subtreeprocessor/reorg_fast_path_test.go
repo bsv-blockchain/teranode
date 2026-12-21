@@ -1381,8 +1381,10 @@ func TestReorgFastPath_ForgetsTheCapDropsTheWinnersMine(t *testing.T) {
 	never := chainhash.HashH([]byte("cap-dropped-and-never-mined"))
 
 	var (
-		kept []chainhash.Hash
-		rec  fastPathRun
+		kept    []chainhash.Hash
+		notes   []uint32
+		highest uint32
+		rec     fastPathRun
 	)
 
 	path := func(t testing.TB, sc *reorgScenario) error {
@@ -1396,7 +1398,12 @@ func TestReorgFastPath_ForgetsTheCapDropsTheWinnersMine(t *testing.T) {
 
 		sc.stp.droppedMu.Lock()
 		kept = slices.Collect(maps.Keys(sc.stp.capDropped))
+		notes = []uint32{sc.stp.capReadmitFrom[sc.hash(sc.winnerIDs[0])], sc.stp.capReadmitFrom[sc.hash(sc.winnerIDs[len(sc.winnerIDs)-1])]}
 		sc.stp.droppedMu.Unlock()
+
+		for _, block := range sc.forward {
+			highest = max(highest, block.Height)
+		}
 
 		return err
 	}
@@ -1404,6 +1411,7 @@ func TestReorgFastPath_ForgetsTheCapDropsTheWinnersMine(t *testing.T) {
 	requireReorgEquivalent(t, cfg, slowReference, path)
 	require.Empty(t, rec.reasons, "the cap's drops do not make the fast path decline")
 	require.Equal(t, []chainhash.Hash{never}, kept)
+	require.Equal(t, []uint32{highest, highest}, notes, "the winners' notes take the highest forward block's height")
 }
 
 // A transaction the winners mine is confirmed, so its drop is forgotten as each slow-path step does,

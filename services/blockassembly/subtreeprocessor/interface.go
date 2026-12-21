@@ -71,7 +71,7 @@ type Interface interface {
 	AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) Admission
 
 	// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted,
-	// and already in subtrees.
+	// already in subtrees, and kept dropped by the running cap.
 	//
 	// Returns:
 	//   - int64: Transactions held in memory
@@ -116,8 +116,9 @@ type Interface interface {
 
 	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
 	// tip, and keeps as dropped the transactions it skipped for it, each as the reload read it; one
-	// the store declined to lock is kept whatever its lock state. See running_cap.go.
-	RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction)
+	// the store declined to lock is kept whatever its lock state. mined are the records its lock found
+	// mined, noted so their dropped children are judged at the next block. See running_cap.go.
+	RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction, mined ...chainhash.Hash)
 
 	// HoldChildrenOfCappedParents keeps out of the pool, where the cap acts, each arriving
 	// transaction with a parent still unmined on the longest chain whose lane position is over the
