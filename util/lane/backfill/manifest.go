@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -39,8 +40,10 @@ import (
 //	'E' end, once, last: [8] prefix last, [8] last
 //
 // The transaction at index i of a block or suffix record holds position first+i of the backfill
-// lane, and a block or suffix payload is exactly its fixed part plus count txids. Every record is
-// written and synced before the next, so a crash can only leave a partial last record: a frame
+// lane, and a block or suffix payload is exactly its fixed part plus count txids. A manifest built
+// with CreateManifest has every record written and synced before the next, so a crash can only
+// leave a partial last record (WriteManifest writes a whole manifest to a temporary file instead,
+// and links it into place only once it is finished and synced): a frame
 // head shorter than its 13 bytes, a head whose own CRC is good with a payload that runs past the
 // end of the file or, ending exactly there, fails its CRC, or zero bytes from the record's start to
 // the end of the file, which a filesystem that grows a file before its data is durable can leave.
@@ -118,6 +121,8 @@ type Manifest struct {
 	next     uint64 // the next position to assign
 	size     int64
 	readOnly bool
+	// deferSync leaves a record unsynced; WriteManifest syncs once after the end record.
+	deferSync bool
 	// failed is set when a write or sync of a record failed: what is on disk past the last good
 	// record is unknown, so nothing more is appended until ResumeManifest reloads the file.
 	failed bool
@@ -145,60 +150,199 @@ func CreateManifest(path string, h Header) (*Manifest, error) {
 		return nil, err
 	}
 
+	m, tmp, err := newTempManifest(path, h)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = m.writeStart(); err != nil {
+		m.discard(tmp)
+		return nil, err
+	}
+
+	if err = m.linkInto(tmp, false); err != nil {
+		return nil, err
+	}
+
+	return m, nil
+}
+
+// WriteManifest writes a whole manifest for a segment: number appends its blocks and suffix to the
+// manifest it is given and finishes it, and WriteManifest returns the segment number returns with
+// how many blocks the manifest holds. The file must not exist. Nothing is synced per record: the
+// manifest is written to a temporary file this call creates exclusively beside path, locked, synced
+// once after the end record, and linked to path, so a crash leaves either no manifest or a finished
+// one, and the segment is not recorded before the manifest is on disk. A failure leaves no
+// temporary file. Before it writes, it removes the temporary files an earlier killed call left
+// beside path that it can lock; one it cannot lock belongs to a running call and stays.
+func WriteManifest(path string, h Header, number func(*Manifest) (lane.ConversionSegment, error)) (lane.ConversionSegment, int, error) {
+	if err := h.check(); err != nil {
+		return lane.ConversionSegment{}, 0, err
+	}
+
+	return writeWhole(path, h, number, false)
+}
+
+// ReplaceManifest is WriteManifest for the manifest at old's path, which old holds open for
+// writing and which is not finished: the new manifest, with old's header, is written to a
+// temporary file first, and only then is the old file removed and the new one linked in its place.
+// A kill between the removal and the link leaves no manifest and a temporary file. The caller
+// closes old.
+func ReplaceManifest(old *Manifest, number func(*Manifest) (lane.ConversionSegment, error)) (lane.ConversionSegment, int, error) {
+	if old.readOnly || old.end {
+		return lane.ConversionSegment{}, 0, errors.NewProcessingError("manifest %s is not an unfinished manifest held for writing; it is not replaced", old.path)
+	}
+
+	return writeWhole(old.path, old.header, number, true)
+}
+
+func writeWhole(path string, h Header, number func(*Manifest) (lane.ConversionSegment, error), replace bool) (lane.ConversionSegment, int, error) {
+	m, tmp, err := newTempManifest(path, h)
+	if err != nil {
+		return lane.ConversionSegment{}, 0, err
+	}
+
+	m.deferSync = true
+
+	removeStaleTemps(path, tmp)
+
+	if err = m.writeStart(); err != nil {
+		m.discard(tmp)
+		return lane.ConversionSegment{}, 0, err
+	}
+
+	seg, err := number(m)
+	if err != nil {
+		m.discard(tmp)
+		return lane.ConversionSegment{}, 0, err
+	}
+
+	if !m.end || m.failed {
+		m.discard(tmp)
+		return lane.ConversionSegment{}, 0, errors.NewProcessingError("manifest %s was not written and finished whole", path)
+	}
+
+	if err = m.f.Sync(); err != nil {
+		m.discard(tmp)
+		return lane.ConversionSegment{}, 0, errors.NewStorageError("sync manifest %s", path, err)
+	}
+
+	if err = m.linkInto(tmp, replace); err != nil {
+		return lane.ConversionSegment{}, 0, err
+	}
+
+	_ = m.f.Close()
+
+	return seg, len(m.blocks), nil
+}
+
+// newTempManifest creates and locks the temporary file of a manifest to be linked to path. The
+// lock is taken before the file is linked into place, so a resumer that opens path at once finds
+// it held.
+func newTempManifest(path string, h Header) (*Manifest, string, error) {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return nil, errors.NewStorageError("create a temporary file for manifest %s", path, err)
+		return nil, "", errors.NewStorageError("create a temporary file for manifest %s", path, err)
 	}
 
 	tmp := f.Name()
 
-	// Lock before the file is linked into place, so a resumer that opens path at once finds it held.
 	if err = lockManifest(f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 
-		return nil, errors.NewProcessingError("manifest %s", path, err)
+		return nil, "", errors.NewProcessingError("manifest %s", path, err)
 	}
 
-	m := &Manifest{path: path, f: wrapManifestFile(f), digest: sha256.New(), header: h, next: h.First}
+	return &Manifest{path: path, f: wrapManifestFile(f), digest: sha256.New(), header: h, next: h.First}, tmp, nil
+}
 
-	fail := func(err error) (*Manifest, error) {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-
-		return nil, err
+// writeStart writes the magic and the header record.
+func (m *Manifest) writeStart() error {
+	if err := m.write(append([]byte(manifestMagic), manifestVersion)); err != nil {
+		return err
 	}
 
-	if err = m.write(append([]byte(manifestMagic), manifestVersion)); err != nil {
-		return fail(err)
-	}
-
+	h := m.header
 	payload := binary.LittleEndian.AppendUint32(nil, h.Segment)
 	payload = binary.LittleEndian.AppendUint64(payload, h.First)
 	payload = binary.LittleEndian.AppendUint32(payload, h.SourceTipBlockID)
 	payload = append(payload, h.SourceTipHash[:]...)
 
-	if err = m.appendRecord(recordHeader, payload); err != nil {
-		return fail(err)
+	return m.appendRecord(recordHeader, payload)
+}
+
+// discard closes the temporary file and removes it.
+func (m *Manifest) discard(tmp string) {
+	_ = m.f.Close()
+	_ = os.Remove(tmp)
+}
+
+// linkInto links the temporary file to the manifest's path, then removes the temporary name and
+// syncs the directory. A link, unlike a rename, refuses to replace a manifest another run created
+// meanwhile; with replace, the file at path is removed first. The file is closed on any failure,
+// and the temporary file is removed when the link did not happen. Once the manifest is in place a
+// failure must not remove it.
+func (m *Manifest) linkInto(tmp string, replace bool) error {
+	if replace {
+		if err := os.Remove(m.path); err != nil && !os.IsNotExist(err) {
+			m.discard(tmp)
+			return errors.NewStorageError("remove the unfinished manifest %s", m.path, err)
+		}
 	}
 
-	// A link, unlike a rename, refuses to replace a manifest another run created meanwhile.
-	if err = os.Link(tmp, path); err != nil {
-		return fail(errors.NewStorageError("create manifest %s", path, err))
+	if err := os.Link(tmp, m.path); err != nil {
+		m.discard(tmp)
+		return errors.NewStorageError("create manifest %s", m.path, err)
 	}
 
-	// The manifest is in place; from here a failure must not remove it through fail.
-	if err = os.Remove(tmp); err != nil {
+	if err := os.Remove(tmp); err != nil {
+		_ = m.f.Close()
+		return errors.NewStorageError("remove %s after creating manifest %s", tmp, m.path, err)
+	}
+
+	if err := syncDir(filepath.Dir(m.path)); err != nil {
+		_ = m.f.Close()
+		return err
+	}
+
+	return nil
+}
+
+// removeStaleTemps removes the files beside path that a killed WriteManifest may have left, named
+// as its temporary files are, except keep: each one it can open and lock, since one it cannot lock
+// is a running call's. Removing one that is a second name of a finished manifest leaves that
+// manifest in place. It matches names by prefix and suffix, as path may hold glob characters, and
+// leaves what it cannot read, open or remove.
+func removeStaleTemps(path, keep string) {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	prefix, suffix := base+".", ".tmp"
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+
+	for _, e := range entries {
+		name := e.Name()
+		stale := filepath.Join(dir, name)
+
+		if !e.Type().IsRegular() || stale == keep || len(name) <= len(prefix)+len(suffix) ||
+			!strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+
+		f, err := os.OpenFile(stale, os.O_RDWR, 0) //nolint:gosec // beside the operator-supplied manifest
+		if err != nil {
+			continue
+		}
+
+		if lockManifest(f) == nil {
+			_ = os.Remove(stale)
+		}
+
 		_ = f.Close()
-		return nil, errors.NewStorageError("remove %s after creating manifest %s", tmp, path, err)
 	}
-
-	if err = syncDir(filepath.Dir(path)); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-
-	return m, nil
 }
 
 // syncDir syncs a directory, so a file linked or removed in it survives a crash.
@@ -252,6 +396,14 @@ func openManifest(path string, resume bool) (*Manifest, error) {
 	if err = m.load(resume); err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+
+	// A run killed after it linked the manifest into place may not have synced the directory.
+	if resume {
+		if err = syncDir(filepath.Dir(path)); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 
 	return m, nil
@@ -595,10 +747,10 @@ func (m *Manifest) write(b []byte) error {
 	return nil
 }
 
-// appendRecord writes one framed record and syncs it. When either fails the record may be partly
-// on disk or wholly there, so the manifest is marked failed and refuses every later append, rather
-// than write the record a second time after a copy that may already be there; ResumeManifest
-// reloads the file and cuts a partial record.
+// appendRecord writes one framed record and, unless deferSync is set, syncs it. When either fails
+// the record may be partly on disk or wholly there, so the manifest is marked failed and refuses
+// every later append, rather than write the record a second time after a copy that may already be
+// there; ResumeManifest reloads the file and cuts a partial record.
 func (m *Manifest) appendRecord(typ byte, payload []byte) error {
 	if m.readOnly {
 		return errors.NewProcessingError("manifest %s was opened to read; resume it to write", m.path)
@@ -622,6 +774,10 @@ func (m *Manifest) appendRecord(typ byte, payload []byte) error {
 	if err := m.write(frame); err != nil {
 		m.failed = true
 		return err
+	}
+
+	if m.deferSync {
+		return nil
 	}
 
 	if err := m.f.Sync(); err != nil {

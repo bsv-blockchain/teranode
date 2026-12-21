@@ -801,6 +801,242 @@ func TestManifestCreateThatFailsLeavesNothing(t *testing.T) {
 	}
 }
 
+// sampleNumber appends what writeSample appends, as the number function of WriteManifest.
+func sampleNumber(m *Manifest) (lane.ConversionSegment, error) {
+	if _, err := m.AppendBlock(700_000, 700_000, txids(1, 3)); err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	if _, err := m.AppendBlock(700_001, 700_001, txids(2, 2)); err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	if _, err := m.AppendSuffix(txids(3, 1)); err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	return m.Finish()
+}
+
+// WriteManifest writes the bytes and digest a record-by-record manifest has, with one sync, after
+// the end record.
+func TestWriteManifestMatchesCreateManifestAndSyncsOnce(t *testing.T) {
+	dir := t.TempDir()
+	want := writeSample(t, filepath.Join(dir, "ref"))
+	made := withFaultyFiles(t, faultyFile{})
+	path := filepath.Join(dir, "whole")
+
+	seg, blocks, err := WriteManifest(path, testHeader(), sampleNumber)
+	require.NoError(t, err)
+	require.Equal(t, want, seg)
+	require.Equal(t, 2, blocks)
+	require.Empty(t, tempFiles(t, path))
+
+	wantBytes, err := os.ReadFile(filepath.Join(dir, "ref"))
+	require.NoError(t, err)
+	gotBytes, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, wantBytes, gotBytes)
+
+	require.Len(t, *made, 1)
+	require.Equal(t, 1, (*made)[0].syncs)
+	require.Equal(t, "wwwwwws", (*made)[0].ops, "magic, header, two blocks, suffix and end, then one sync")
+
+	m, err := OpenManifest(path)
+	require.NoError(t, err)
+
+	got, err := m.Segment()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoError(t, m.Close())
+}
+
+// A failed write or sync, a number function that fails and one that does not finish the manifest
+// each leave no manifest and no temporary file.
+func TestWriteManifestThatFailsLeavesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		faults faultyFile
+		number func(*Manifest) (lane.ConversionSegment, error)
+	}{
+		"write fails": {faultyFile{failWrite: true}, sampleNumber},
+		"write fails mid-way": {faultyFile{}, func(m *Manifest) (lane.ConversionSegment, error) {
+			m.f.(*faultyFile).failWrite = true
+			return sampleNumber(m)
+		}},
+		"sync fails": {faultyFile{failSync: true}, sampleNumber},
+		"number fails": {faultyFile{}, func(m *Manifest) (lane.ConversionSegment, error) {
+			_, err := m.AppendBlock(700_000, 700_000, txids(1, 3))
+			require.NoError(t, err)
+
+			return lane.ConversionSegment{}, errInjected
+		}},
+		"number does not finish": {faultyFile{}, func(m *Manifest) (lane.ConversionSegment, error) {
+			_, err := m.AppendBlock(700_000, 700_000, txids(1, 3))
+			require.NoError(t, err)
+
+			return lane.ConversionSegment{}, nil
+		}},
+	} {
+		withFaultyFiles(t, tc.faults)
+
+		path := filepath.Join(t.TempDir(), "m")
+
+		_, _, err := WriteManifest(path, testHeader(), tc.number)
+		require.Error(t, err, name)
+
+		_, err = os.Lstat(path)
+		require.True(t, os.IsNotExist(err), "%s: no manifest", name)
+		require.Empty(t, tempFiles(t, path), "%s: no temporary file", name)
+	}
+}
+
+// A file already at path stays as it is, and the leftover temporary name of a finished manifest is
+// unlinked without touching the manifest.
+func TestWriteManifestDoesNotReplaceAFileAtPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m")
+	want := writeSample(t, path)
+
+	require.NoError(t, os.Link(path, path+".7.tmp"))
+
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	_, _, err = WriteManifest(path, testHeader(), sampleNumber)
+	require.Error(t, err)
+
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.Empty(t, tempFiles(t, path), "the leftover name and this call's file are gone")
+
+	m, err := OpenManifest(path)
+	require.NoError(t, err)
+
+	got, err := m.Segment()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoError(t, m.Close())
+}
+
+// Before writing, WriteManifest removes the temporary files of a killed call that it can lock, and
+// no other file: not one a running call holds, nor a name that only looks alike, nor a directory.
+func TestWriteManifestRemovesOnlyTemporaryFilesItCanLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "m[1]*")
+	body := []byte("leftover")
+
+	stale := path + ".123.tmp"
+	running := path + ".456.tmp"
+	kept := []string{path + ".tmp", path + ".789.keep", path + "x.1.tmp", filepath.Join(dir, "other.1.tmp")}
+
+	for _, name := range append([]string{stale, running}, kept...) {
+		require.NoError(t, os.WriteFile(name, body, 0o600))
+	}
+
+	require.NoError(t, os.Mkdir(path+".999.tmp", 0o700))
+
+	holder, err := os.OpenFile(running, os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, lockManifest(holder))
+
+	_, _, err = WriteManifest(path, testHeader(), sampleNumber)
+	require.NoError(t, err)
+
+	_, err = os.Lstat(stale)
+	require.True(t, os.IsNotExist(err), "a leftover it can lock is removed")
+
+	for _, name := range append([]string{running}, kept...) {
+		got, err := os.ReadFile(name)
+		require.NoError(t, err, name)
+		require.Equal(t, body, got, name)
+	}
+
+	info, err := os.Stat(path + ".999.tmp")
+	require.NoError(t, err)
+	require.True(t, info.IsDir())
+
+	require.NoError(t, holder.Close())
+}
+
+// ReplaceManifest writes the new manifest whole before it touches the old file, then puts it in the
+// old file's place; a failure leaves the old file as it was.
+func TestReplaceManifestReplacesAnUnfinishedManifest(t *testing.T) {
+	dir := t.TempDir()
+	want := writeSample(t, filepath.Join(dir, "ref"))
+	wantBytes, err := os.ReadFile(filepath.Join(dir, "ref"))
+	require.NoError(t, err)
+
+	path := filepath.Join(dir, "m")
+	unfinished := func() *Manifest {
+		require.NoError(t, os.RemoveAll(path))
+
+		m, err := CreateManifest(path, testHeader())
+		require.NoError(t, err)
+		_, err = m.AppendBlock(700_000, 700_000, txids(1, 3))
+		require.NoError(t, err)
+		_, err = m.AppendBlock(700_001, 700_001, txids(2, 2))
+		require.NoError(t, err)
+		require.NoError(t, m.Close())
+
+		// The second record cut in the middle of its payload.
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.NoError(t, os.Truncate(path, info.Size()-20))
+
+		old, err := ResumeManifest(path)
+		require.NoError(t, err)
+
+		return old
+	}
+
+	old := unfinished()
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	_, _, err = ReplaceManifest(old, func(m *Manifest) (lane.ConversionSegment, error) {
+		_, err := m.AppendBlock(700_000, 700_000, txids(1, 3))
+		require.NoError(t, err)
+
+		return lane.ConversionSegment{}, errInjected
+	})
+	require.ErrorIs(t, err, errInjected)
+
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "the old file is as it was")
+	require.Empty(t, tempFiles(t, path))
+
+	seg, blocks, err := ReplaceManifest(old, sampleNumber)
+	require.NoError(t, err)
+	require.Equal(t, want, seg)
+	require.Equal(t, 2, blocks)
+	require.NoError(t, old.Close())
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, wantBytes, got)
+	require.Empty(t, tempFiles(t, path))
+
+	// A finished manifest, or one opened to read, is never replaced.
+	finished, err := ResumeManifest(path)
+	require.NoError(t, err)
+
+	_, _, err = ReplaceManifest(finished, sampleNumber)
+	require.Error(t, err)
+	require.NoError(t, finished.Close())
+
+	readOnly, err := OpenManifest(path)
+	require.NoError(t, err)
+
+	_, _, err = ReplaceManifest(readOnly, sampleNumber)
+	require.Error(t, err)
+	require.NoError(t, readOnly.Close())
+
+	got, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, wantBytes, got)
+}
+
 // A crash that leaves a record head and fewer bytes than its tail is a torn last record, which
 // ResumeManifest cuts.
 func TestManifestCutsAHeadWithoutItsTail(t *testing.T) {

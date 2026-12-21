@@ -766,8 +766,8 @@ func TestRunLaneConversionFindsTheLastIDComplete(t *testing.T) {
 }
 
 // A manifest at --manifest that already assigns positions belongs to a numbering run: this build
-// refuses to finish it as an empty segment, and --count-only refuses to continue it from a source
-// that no longer gives it. Neither records anything.
+// refuses to finish it as an empty segment, and --count-only refuses a finished one that the source
+// no longer gives, while it replaces an unfinished one. Neither records anything.
 func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 	c := newLaneConversionHarness(t)
 
@@ -795,17 +795,48 @@ func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 			countOnlyErr: "the suffix differs from the one already recorded",
 		},
 	} {
-		m, err := backfill.CreateManifest(filepath.Join(c.dir, name), header)
-		require.NoError(t, err)
-		require.NoError(t, tc.assign(m), name)
-		require.NoError(t, m.Close())
+		for _, finish := range []bool{true, false} {
+			name := fmt.Sprintf("%s, finished %v", name, finish)
 
-		out, err := c.run(c.chain, c.scan(), name, false)
-		require.ErrorContains(t, err, "assigns positions", "%s: %s", name, out)
+			m, err := backfill.CreateManifest(filepath.Join(c.dir, name), header)
+			require.NoError(t, err)
+			require.NoError(t, tc.assign(m), name)
 
-		out, err = c.runWith(c.chain, c.scan(), laneConversionOptions{manifest: filepath.Join(c.dir, name), countOnly: true})
-		require.ErrorContains(t, err, tc.countOnlyErr, "%s: %s", name, out)
-		require.Empty(t, c.segments(), name)
+			if finish {
+				_, err = m.Finish()
+				require.NoError(t, err, name)
+			}
+
+			require.NoError(t, m.Close())
+
+			before, err := os.ReadFile(filepath.Join(c.dir, name))
+			require.NoError(t, err)
+
+			out, err := c.run(c.chain, c.scan(), name, false)
+			require.ErrorContains(t, err, "assigns positions", "%s: %s", name, out)
+
+			out, err = c.runWith(c.chain, c.scan(), laneConversionOptions{manifest: filepath.Join(c.dir, name), countOnly: true})
+			require.Empty(t, c.segments(), name)
+
+			after, readErr := os.ReadFile(filepath.Join(c.dir, name))
+			require.NoError(t, readErr)
+
+			if finish {
+				require.ErrorContains(t, err, tc.countOnlyErr, "%s: %s", name, out)
+				require.Equal(t, before, after, name)
+
+				continue
+			}
+
+			require.NoError(t, err, "%s: %s", name, out)
+
+			replaced, err := backfill.OpenManifest(filepath.Join(c.dir, name))
+			require.NoError(t, err, name)
+			require.True(t, replaced.Finished(), name)
+			require.Empty(t, replaced.Blocks(), name)
+			require.False(t, replaced.HasSuffix(), name)
+			require.NoError(t, replaced.Close())
+		}
 	}
 }
 

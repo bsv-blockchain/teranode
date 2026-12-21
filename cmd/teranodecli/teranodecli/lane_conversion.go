@@ -140,20 +140,21 @@ gaps or not, prints how many positions it assigns in how many blocks and lists t
 no segment and no position. A fault or a failed read stops it before the manifest, as it stops a run
 without it, and so does a main-chain block without mined_set: its mined step has not finished, so
 its transactions could be counted in the suffix. Run it again with the same --manifest after a
-failure: it continues the manifest, and refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
+failure: it writes the manifest again, or checks a finished one against the frozen store and refuses
+one that the store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
-The scan builds its numbering index, and a run that numbers a manifest from it also builds the set
-of placed transactions, in a new directory under --work-dir (default: the directory of --manifest,
-or the system temp directory for a --dry-run without one), and removes it at the end, saying so if
-it cannot. The index takes disk in proportion
-to the records the scan reads (on utxoset, every row of every table), the set in proportion to the
-transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
+The scan builds its numbering index, and on Aerospike a run that numbers a manifest from it also builds
+the set of placed transactions, in a new directory under --work-dir (default: the directory of
+--manifest, or the system temp directory for a --dry-run without one), and removes it at the end,
+saying so if it cannot. utxoset builds no such set: its index places each transaction once. The
+index takes disk in proportion to the records the scan reads (on utxoset, every row of every
+table), the set in proportion to the transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
 while it is sorted and written: up to five full copies of it (the list read, the sorted and the
 ordered copies, the record and its frame), so about 160 bytes a suffix txid before the garbage
-collector frees the earlier ones. --seen-cache-mib sets the set's
+collector frees the earlier ones. On Aerospike, --seen-cache-mib sets the set's
 block cache in MiB (default 64): a larger cache spends memory to read the disk less often for each
-transaction placed. Each of the two also holds write buffers, 192 MiB at most while nothing reads
-it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
+transaction placed. It has no effect on utxoset. Each of the two also holds write buffers, 192 MiB
+at most while nothing reads it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
 random suffix, behind: remove it once no run is going.
 
 Stop every teranode process first. The command reads the best block at the start, after the scan
@@ -204,11 +205,11 @@ type laneConversionFlags struct {
 
 func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 	return &laneConversionFlags{
-		manifest:      fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
+		manifest:      fs.String("manifest", "", "Path of the assignment manifest to write, or to use again after a failed run"),
 		dryRun:        fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
 		countOnly:     fs.Bool("count-only", false, "Write the numbering's manifest and record no segment"),
 		workDir:       fs.String("work-dir", "", "Directory for the numbering's scratch data, removed at the end (default: the directory of --manifest)"),
-		seenCacheMiB:  fs.Int("seen-cache-mib", backfill.ScratchCacheMiB, "Block cache, in MiB, of the set of placed transactions"),
+		seenCacheMiB:  fs.Int("seen-cache-mib", backfill.ScratchCacheMiB, "Aerospike only: block cache, in MiB, of the set of placed transactions; utxoset builds no such set"),
 		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
 		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
@@ -681,64 +682,91 @@ func planSegment(ctx context.Context, src laneConversionChain, tipID uint32, tip
 // continue it. A manifest already at path must have the same header, so a run never continues a
 // manifest written for another segment or best block.
 func openSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, error) {
-	var (
-		m   *backfill.Manifest
-		err error
-	)
+	m, err := existingSegmentManifest(path, h)
+	if err != nil || m != nil {
+		return m, err
+	}
 
+	return backfill.CreateManifest(path, h)
+}
+
+// existingSegmentManifest opens the manifest at path for writing, and returns nil when nothing is
+// there. A manifest there must have the same header.
+func existingSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, error) {
 	_, statErr := os.Stat(path)
 
 	switch {
 	case statErr == nil:
-		m, err = backfill.ResumeManifest(path)
+		m, err := backfill.ResumeManifest(path)
+		if err != nil {
+			return nil, err
+		}
+
+		if err = checkManifestHeader(path, m, h); err != nil {
+			_ = m.Close()
+
+			return nil, err
+		}
+
+		return m, nil
 	case os.IsNotExist(statErr):
-		m, err = backfill.CreateManifest(path, h)
+		return nil, nil
 	default:
-		err = errors.NewStorageError("could not read manifest %s", path, statErr)
+		return nil, errors.NewStorageError("could not read manifest %s", path, statErr)
 	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if err = checkManifestHeader(path, m, h); err != nil {
-		_ = m.Close()
-
-		return nil, err
-	}
-
-	return m, nil
 }
 
-// numberManifest writes, or continues, the manifest of the segment from the numbering index, and
-// returns its segment and how many blocks it numbers in. NumberStream refuses a continued manifest
-// the frozen source no longer gives. The set of placed transactions is built afresh under work on
-// every run, a continued one included.
-func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, seenCacheMiB int, out io.Writer) (lane.ConversionSegment, int, error) {
-	m, err := openSegmentManifest(path, h)
+// numberManifest writes the manifest of the segment from the numbering index, and returns its
+// segment and how many blocks it numbers in. Nothing at opts.manifest: it is written whole. A
+// finished manifest with this run's header, left by a run killed before it recorded the segment:
+// NumberStream checks it against the index and refuses one the frozen source no longer gives. An
+// unfinished one with this run's header, left by a tool that wrote in place, was never recorded as
+// a segment, and is replaced. A set of placed transactions is built afresh under work on every run,
+// unless the store's conversion writes positions: there the index places each transaction once.
+func numberManifest(ctx context.Context, opts laneConversionOptions, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, out io.Writer) (lane.ConversionSegment, int, error) {
+	m, err := existingSegmentManifest(opts.manifest, h)
 	if err != nil {
 		return lane.ConversionSegment{}, 0, err
 	}
 
-	defer func() { _ = m.Close() }()
-
-	seen, err := openLaneConversionSeen(filepath.Join(work, "seen"), seenCacheMiB)
-	if err != nil {
-		return lane.ConversionSegment{}, 0, err
+	if m != nil {
+		defer func() { _ = m.Close() }()
 	}
 
-	// A set that cannot close or be removed is reported, as the numbering index is, and keeps the
-	// numbering: each duplicate check read the set before adding to it, and Add refuses once a
-	// background error is stored.
-	defer func() {
-		if closeErr := seen.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(out, "could not close the set of placed transactions in %s: %v\n", work, closeErr)
+	var seen backfill.Seen
+
+	if !opts.writes {
+		disk, seenErr := openLaneConversionSeen(filepath.Join(work, "seen"), opts.seenCacheMiB)
+		if seenErr != nil {
+			return lane.ConversionSegment{}, 0, seenErr
 		}
-	}()
 
-	seg, err := index.Number(ctx, m, chain, seen)
+		seen = disk
 
-	return seg, len(m.Blocks()), err
+		// A set that cannot close or be removed is reported, as the numbering index is, and keeps the
+		// numbering: each duplicate check read the set before adding to it, and Add refuses once a
+		// background error is stored.
+		defer func() {
+			if closeErr := disk.Close(); closeErr != nil {
+				_, _ = fmt.Fprintf(out, "could not close the set of placed transactions in %s: %v\n", work, closeErr)
+			}
+		}()
+	}
+
+	number := func(m *backfill.Manifest) (lane.ConversionSegment, error) {
+		return index.Number(ctx, m, chain, seen)
+	}
+
+	switch {
+	case m == nil:
+		return backfill.WriteManifest(opts.manifest, h, number)
+	case m.Finished():
+		seg, err := number(m)
+
+		return seg, len(m.Blocks()), err
+	default:
+		return backfill.ReplaceManifest(m, number)
+	}
 }
 
 // finishEmptyManifest writes, or continues, the manifest of a segment that assigns nothing, with
@@ -1152,7 +1180,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		// Every write of the recorded segment is in place: this run found none left to make.
 		seg = *plan.resume
 	} else {
-		if seg, _, err = numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB, out); err != nil {
+		if seg, _, err = numberManifest(ctx, opts, plan.header, index, chain, work, out); err != nil {
 			return err
 		}
 
@@ -1288,7 +1316,7 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 		return nil
 	}
 
-	seg, blocks, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB, out)
+	seg, blocks, err := numberManifest(ctx, opts, plan.header, index, chain, work, out)
 	if err != nil {
 		return err
 	}

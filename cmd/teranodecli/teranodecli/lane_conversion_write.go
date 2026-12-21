@@ -547,7 +547,7 @@ func conversionManifest(ctx context.Context, src laneConversionChain, plan segme
 		return nil, nil
 	case plan.resume != nil:
 	case tally.Counts[audit.NumberInBlock]+tally.Counts[audit.NumberInSuffix] > 0:
-		seg, _, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB, out)
+		seg, _, err := numberManifest(ctx, opts, plan.header, index, chain, work, out)
 		if err != nil {
 			return nil, err
 		}

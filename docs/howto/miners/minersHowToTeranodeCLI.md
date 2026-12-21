@@ -533,7 +533,7 @@ transactions in the suffix. It records no segment, fills nothing and writes no p
 as gaps and writes no manifest.
 
 A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
-and a run that numbers a manifest from that index also builds a set of placed transactions there.
+and on Aerospike a run that numbers a manifest from that index also builds a set of placed transactions there.
 A dry run builds only the index. A run that stops before the scan, because the newest segment is
 already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
 every table), so point `--work-dir` at a volume with room for it.
@@ -547,9 +547,9 @@ Options:
 - `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
 - `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
 - `--reopen`: Record an empty, unfinished segment above a complete one, with no audit; refuses `--count-only`
-- `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` to continue it
+- `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` after a failure, which writes it again or checks a finished one
 - `--work-dir`: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
-- `--seen-cache-mib`: Block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
+- `--seen-cache-mib`: Aerospike only: block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
 - `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
 
 `teranode-cli convert-lane-history --help` has the full rules.

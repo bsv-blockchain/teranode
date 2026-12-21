@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -609,6 +611,181 @@ func TestRunLaneConversionNumbersAboveAReopenedSegment(t *testing.T) {
 	require.Equal(t, uint32(len(segs)), newest.ID, "numbered above the reopened segment")
 	require.GreaterOrEqual(t, newest.Last, newest.First, "it assigns the mempool transaction's position")
 	require.True(t, lane.Valid(store.txs[txid].pos))
+}
+
+// segmentHeader is the manifest header a run of the harness numbers under.
+func (c *laneConversionHarness) segmentHeader() backfill.Header {
+	walked, tip, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(c.t, err)
+
+	return backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: walked.Blocks[len(walked.Blocks)-1].ID, SourceTipHash: tip.Hash}
+}
+
+// finishWriting runs the conversion until the segment is complete.
+func (c *laneConversionHarness) finishWriting(store *fakeConversionStore, manifest string) {
+	for i := 0; i < 3 && !c.finished(); i++ {
+		out, err := c.runWriting(c.chain, store, manifest)
+		require.NoError(c.t, err, out)
+	}
+
+	require.True(c.t, c.finished())
+}
+
+// A run killed after its manifest was finished and before the segment was recorded leaves a
+// manifest the next run records as it is, with no set of placed transactions built.
+func TestRunLaneConversionKeepsAFinishedManifestAfterAKill(t *testing.T) {
+	restore := openLaneConversionSeen
+	t.Cleanup(func() { openLaneConversionSeen = restore })
+
+	openLaneConversionSeen = func(string, int) (*backfill.DiskSeen, error) {
+		require.Fail(t, "a store whose conversion writes positions builds no set of placed transactions")
+		return nil, nil
+	}
+
+	c := newLaneConversionHarness(t)
+	store := newFakeConversionStore(c)
+	store.add("a", c.first, false)
+	store.add("b", c.first, false)
+	store.add("c", c.second, false)
+	store.add("unmined", 0, false)
+
+	path := c.dir + "/m"
+
+	out, err := c.runWith(&failingChain{SQL: c.chain, failInsert: true}, store.scan(), laneConversionOptions{manifest: path, writes: true, writer: store})
+	require.ErrorContains(t, err, "killed", out)
+	require.Empty(t, c.segments())
+
+	killed, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	m, err := backfill.OpenManifest(path)
+	require.NoError(t, err)
+
+	want, err := m.Segment()
+	require.NoError(t, err)
+	require.NoError(t, m.Close())
+
+	c.finishWriting(store, "m")
+
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, killed, after, "the next run uses the same manifest")
+
+	segs := c.segments()
+	require.Len(t, segs, 1)
+	require.Equal(t, want.ManifestDigest, segs[0].ManifestDigest)
+
+	left, err := filepath.Glob(path + ".*.tmp")
+	require.NoError(t, err)
+	require.Empty(t, left)
+}
+
+// An unfinished manifest with this run's header, as an earlier build wrote it in place, is
+// replaced by the numbering whole, a record cut in the middle included.
+func TestRunLaneConversionReplacesAnUnfinishedManifest(t *testing.T) {
+	for name, cut := range map[string]int64{"between records": 0, "in the middle of a record": 20} {
+		t.Run(name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			store := newFakeConversionStore(c)
+			store.add("a", c.first, false)
+			store.add("b", c.second, false)
+
+			path := c.dir + "/m"
+			stale := chainhash.HashH([]byte("not in the store"))
+
+			old, err := backfill.CreateManifest(path, c.segmentHeader())
+			require.NoError(t, err)
+			_, err = old.AppendBlock(c.first, 1, []chainhash.Hash{stale})
+			require.NoError(t, err)
+			_, err = old.AppendBlock(c.second, 2, []chainhash.Hash{stale})
+			require.NoError(t, err)
+			require.NoError(t, old.Close())
+
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.NoError(t, os.Truncate(path, info.Size()-cut))
+
+			c.finishWriting(store, "m")
+
+			m, err := backfill.OpenManifest(path)
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, m.Close()) }()
+
+			require.True(t, m.Finished())
+
+			for _, b := range m.Blocks() {
+				txids, err := m.BlockTxIDs(b.Seq)
+				require.NoError(t, err)
+				require.NotContains(t, txids, stale)
+			}
+
+			got, err := m.Segment()
+			require.NoError(t, err)
+
+			segs := c.segments()
+			require.Len(t, segs, 1)
+			require.Equal(t, got.ManifestDigest, segs[0].ManifestDigest)
+
+			left, err := filepath.Glob(path + ".*.tmp")
+			require.NoError(t, err)
+			require.Empty(t, left)
+		})
+	}
+}
+
+// A manifest for another header, finished or not, is refused and stays as it is, whether the run
+// stops at the path check or reaches numberManifest.
+func TestRunLaneConversionLeavesAManifestOfAnotherHeaderAlone(t *testing.T) {
+	for name, finish := range map[string]bool{"finished": true, "unfinished": false} {
+		t.Run(name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			store := newFakeConversionStore(c)
+			store.add("a", c.first, false)
+
+			path := c.dir + "/m"
+			other := c.segmentHeader()
+			other.Segment = 9
+
+			m, err := backfill.CreateManifest(path, other)
+			require.NoError(t, err)
+			_, err = m.AppendBlock(c.first, 1, []chainhash.Hash{chainhash.HashH([]byte("other"))})
+			require.NoError(t, err)
+
+			if finish {
+				_, err = m.Finish()
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, m.Close())
+
+			before, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			out, err := c.runWriting(c.chain, store, "m")
+			require.ErrorContains(t, err, "give a new --manifest path", out)
+			require.Empty(t, c.segments())
+
+			index, err := backfill.OpenSourceIndex(filepath.Join(c.dir, "index"))
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, index.Close()) }()
+
+			chain, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+			require.NoError(t, err)
+
+			_, _, err = numberManifest(c.ctx, laneConversionOptions{manifest: path, writes: true}, c.segmentHeader(), index, chain, c.dir, io.Discard)
+			require.ErrorContains(t, err, "give a new --manifest path")
+
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "the manifest is untouched")
+
+			left, err := filepath.Glob(path + ".*.tmp")
+			require.NoError(t, err)
+			require.Empty(t, left)
+		})
+	}
 }
 
 // A record whose position its main-chain block's rows miss is repaired: one "repair:" line per
