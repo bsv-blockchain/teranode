@@ -247,9 +247,10 @@ func TestStoreSeedHeadersLeavesTheStoreUsable(t *testing.T) {
 
 		storeSeedRun(t, ctx, s, chain[:20], 10)
 
-		best, _, err := s.GetBestBlockHeader(ctx)
+		best, bestMeta, err := s.GetBestBlockHeader(ctx)
 		require.NoError(t, err)
 		require.Equal(t, chain[19].Hash(), best.Hash())
+		require.EqualValues(t, bestMeta.ID, s.maxBlockID.Load(), "the chain check knows the run's last block")
 
 		_, meta, err := s.GetBlockHeader(ctx, chain[9].Hash())
 		require.NoError(t, err)
