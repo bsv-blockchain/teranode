@@ -24,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -1145,8 +1146,9 @@ func seedBlockIDs(ctx context.Context, store blockchain.Store, tip chainhash.Has
 // than a coinbase, and for each block with an ID other than 0 a RowTagSeededRange row for its
 // coinbase in lane.CoinbaseLane. The seeded tag lets the lane reader take the seeded coinbase
 // record's stand-in block ID 0 for its block. Rows are insert-only and a retry with the same rows
-// writes nothing, so it is safe to run again.
-func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip) error {
+// writes nothing, so it is safe to run again. After the last row it stores the first lane floors
+// (storeFirstLaneFloors), then records the rows as written.
+func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip, depth uint32) error {
 	if len(lanes.blockIDs) != len(lanes.layout.counts) {
 		return errors.NewProcessingError("the seed holds %d block IDs for %d heights", len(lanes.blockIDs), len(lanes.layout.counts))
 	}
@@ -1195,11 +1197,101 @@ func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchai
 		return err
 	}
 
+	// The loop above stops early on a cancelled context.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := storeFirstLaneFloors(ctx, logger, store, lanes, tip, depth); err != nil {
+		return err
+	}
+
 	if err := setSeededRowsWritten(ctx, store, tip.hash, true); err != nil {
 		return err
 	}
 
 	logger.Infof("[seeder lanes] wrote %d seeded lane rows in lane %d and %d coinbase rows in lane %d", seedRows, lanes.grant.Lane, coinbaseRows, lane.CoinbaseLane)
+
+	return nil
+}
+
+// storeFirstLaneFloors stores each lane's floor at the anchor depth blocks below the snapshot's tip,
+// as the pruner does on every block (services/pruner), using the same calculator
+// (lanereader.ComputeFloors). A lane floor says up to which position a lane's positions are taken as
+// of the anchor, so a node's lane index starts from it instead of walking the chain from genesis,
+// which the node does at each start until the pruner stores its first floors. It stores nothing
+// when the tip is not above the anchor depth. A failed read, calculation or insert is logged and the
+// seed goes on, since the pruner stores the floors later; a cancelled context is returned, so the
+// seed is not recorded complete. Floors already stored by an earlier run are stored again as
+// nothing.
+func storeFirstLaneFloors(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip, depth uint32) error {
+	if tip.height <= depth || uint64(tip.height-depth) >= uint64(len(lanes.blockIDs)) {
+		return nil
+	}
+
+	start := time.Now()
+
+	// A failure other than the seed's own cancellation costs the node a walk from genesis at its
+	// starts until the pruner stores floors, which is not worth failing the seed for.
+	failed := func(what string, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+
+		logger.Warnf("[seeder lanes] could not %s, so the node's starts walk from genesis until the pruner stores lane floors: %v", what, err)
+
+		return nil
+	}
+
+	// Read before any floor or row of this call, so a late row insert after it changes the count.
+	var (
+		lateRows uint64
+		err      error
+	)
+
+	if err = withDBTimeout(ctx, func(ctx context.Context) error {
+		lateRows, err = store.LaneLateRows(ctx)
+
+		return err
+	}); err != nil {
+		return failed("read the late lane map rows count", err)
+	}
+
+	anchor, ok, err := lanereader.FloorAnchor(ctx, store, tip.hash, depth)
+	if err != nil {
+		return failed("find the lane floor anchor", err)
+	}
+
+	if !ok {
+		return nil
+	}
+
+	computed, err := lanereader.ComputeFloors(ctx, store, anchor, true)
+	if err != nil {
+		return failed("compute the lane floors", err)
+	}
+
+	floors := make([]lane.Floor, 0, len(computed))
+
+	for _, f := range computed {
+		if f.Err != nil {
+			logger.Warnf("[seeder lanes] lane %d gets no floor at anchor %s: %v", f.Lane, anchor.String(), f.Err)
+
+			continue
+		}
+
+		floors = append(floors, f.Floor)
+	}
+
+	anchorID := lanes.blockIDs[tip.height-depth]
+
+	if err = withDBTimeout(ctx, func(ctx context.Context) error {
+		return store.InsertLaneFloors(ctx, anchorID, lateRows, floors)
+	}); err != nil {
+		return failed("store the lane floors", err)
+	}
+
+	logger.Infof("[seeder lanes] stored %d lane floors at anchor height %d in %s", len(floors), tip.height-depth, time.Since(start))
 
 	return nil
 }

@@ -416,7 +416,7 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}
 
 		if utxoTip.lanes != nil {
-			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip); err != nil {
+			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip, appSettings.LaneDepth()); err != nil {
 				return errors.NewProcessingError("seeder failed to write the seeded lane rows", err)
 			}
 		}
