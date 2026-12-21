@@ -734,10 +734,9 @@ func refuseBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings
 // for the seed, one without its lane columns, skipStore, and worker counts out of range. The caller
 // leaves it out for a run that will not import.
 //
-// It opens the store from a copy of appSettings, because seedingExternalStoreURL leaves a URL it
-// has already tuned alone and returns no sync path for it, so tuning appSettings here would make
-// processUTXOs drop the final sync. It writes nothing beyond what opening the store does, and
-// closes the store before the header pass starts. processUTXOs makes every check again.
+// It opens the store from a copy of appSettings, so the run's own settings are tuned in one place,
+// processUTXOs. It writes nothing beyond what opening the store does, and closes the store before the
+// header pass starts. processUTXOs makes every check again.
 func refuseSeedBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
 	if err := refuseSkipStoreAtShadow(); err != nil {
 		return err
@@ -813,8 +812,8 @@ func checkWorkerCounts(workerCount, multiRecordWorkerCount int) error {
 
 // openSeedUTXOStore tunes appSettings for a seed (the UTXO store URL and its external store
 // concurrency), opens the UTXO store and probes the final filesystem sync. It returns the store and
-// the directory to sync after the import, "" when none is needed. appSettings is changed and
-// must not be tuned a second time, so a check that only opens the store passes a copy.
+// the directory to sync after the import, "" when none is needed. It changes appSettings, so a check
+// that only opens the store passes a copy.
 func openSeedUTXOStore(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (utxo.Store, string, error) {
 	// Seeding-only store tuning. The default "data" still fsyncs each external
 	// blob's content but skips the per-blob directory fsync: after a host crash
