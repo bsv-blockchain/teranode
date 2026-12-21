@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +36,29 @@ func laneConversionPool(t *testing.T, ctx context.Context, s *Store) *pgxpool.Po
 	t.Cleanup(pool.Close)
 
 	return pool
+}
+
+// testCoinPositions is a CoinSource's positions by txid.
+type testCoinPositions map[chainhash.Hash]uint64
+
+func (p testCoinPositions) Position(txid chainhash.Hash) (uint64, bool) {
+	position, ok := p[txid]
+	return position, ok
+}
+
+func (p testCoinPositions) Len() int { return len(p) }
+
+// source gives the positions of the transactions in a partition, as the conversion's source does.
+func (p testCoinPositions) source(_ context.Context, leaf int16) (CoinPositions, error) {
+	out := testCoinPositions{}
+
+	for txid, position := range p {
+		if LeafFor(txid[:]) == leaf {
+			out[txid] = position
+		}
+	}
+
+	return out, nil
 }
 
 // positionsOf is every lane position a table holds for a transaction, NULL as lane.None.
@@ -301,30 +328,19 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
 
-	// Four outputs, so the last ones sit past the first round of three line pointers a page.
 	numbered, kept := mkTx(t, 4, 5_000), mkTx(t, 2, 6_000)
 	_, err := s.Create(ctx, numbered, 100)
 	require.NoError(t, err)
 	_, err = s.Create(ctx, kept, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
 	require.NoError(t, err)
 
-	positions := map[chainhash.Hash]uint64{
+	positions := testCoinPositions{
 		*numbered.TxIDChainHash(): lane.Pack(lane.BackfillLane, 2),
 		*kept.TxIDChainHash():     lane.Pack(lane.BackfillLane, 3),
 	}
-	source := func(leaf int16, emit func(chainhash.Hash, uint64) error) error {
-		for txid, p := range positions {
-			if LeafFor(txid[:]) == leaf {
-				if err := emit(txid, p); err != nil {
-					return err
-				}
-			}
-		}
+	source := positions.source
 
-		return nil
-	}
-
-	// Above the step's 4GB, set with ALTER SYSTEM as an operator might, so the step lowers it and sets
+	// Above the step's 16GB, set with ALTER SYSTEM as an operator might, so the step lowers it and sets
 	// it back rather than resetting it.
 	setWal := func(q string) {
 		t.Helper()
@@ -334,7 +350,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	setWal(`ALTER SYSTEM SET max_wal_size = '8GB'`)
+	setWal(`ALTER SYSTEM SET max_wal_size = '32GB'`)
 	t.Cleanup(func() { setWal(`ALTER SYSTEM RESET max_wal_size`) })
 
 	walSize := func() string {
@@ -347,7 +363,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		var v string
 		require.NoError(t, pool.QueryRow(ctx, `SHOW max_wal_size`).Scan(&v))
 
-		return v == "8GB"
+		return v == "32GB"
 	}, 10*time.Second, 50*time.Millisecond)
 
 	original := walSize()
@@ -394,7 +410,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, err, out.String())
 	require.Equal(t, int64(4), n)
 	require.Contains(t, out.String(), "coins: partition 0: free disk 100 GiB at /data")
-	require.Contains(t, out.String(), "max_wal_size lowered from 8GB to 4GB")
+	require.Contains(t, out.String(), "max_wal_size lowered from 32GB to 16GB")
 	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "utxo", numbered))
 	require.Equal(t, []uint64{lane.Pack(3, 5), lane.Pack(3, 5)}, positionsOf(t, ctx, s, "utxo", kept), "a held position stays")
 	walBack()
@@ -404,7 +420,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO lane_conversion_wal_setting VALUES (1, $1, true)`, original)
 	require.NoError(t, err)
-	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
+	setWal(`ALTER SYSTEM SET max_wal_size = '16GB'`)
 
 	out.Reset()
 	n, err = WriteLaneCoinPositions(ctx, pool, source, opts)
@@ -429,10 +445,21 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 			conns = append(conns, conn)
 
-			var lockTimeout, hashJoin string
-			require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('enable_hashjoin')`).Scan(&lockTimeout, &hashJoin))
+			var lockTimeout, nestLoop, mergeJoin, planCache, statementTimeout string
+
+			var parallelDefault bool
+
+			var prepared int
+			require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('enable_nestloop'), current_setting('enable_mergejoin'), current_setting('plan_cache_mode'),
+  current_setting('statement_timeout'), current_setting('max_parallel_workers_per_gather') = (SELECT boot_val FROM pg_settings WHERE name = 'max_parallel_workers_per_gather'),
+  (SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'lane_coin_%')`).Scan(&lockTimeout, &nestLoop, &mergeJoin, &planCache, &statementTimeout, &parallelDefault, &prepared))
 			require.Equal(t, "10s", lockTimeout)
-			require.Equal(t, "on", hashJoin)
+			require.Equal(t, "on", nestLoop)
+			require.Equal(t, "on", mergeJoin)
+			require.Equal(t, "force_custom_plan", planCache)
+			require.Equal(t, "0", statementTimeout)
+			require.True(t, parallelDefault)
+			require.Zero(t, prepared)
 		}
 	}()
 
@@ -444,7 +471,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO lane_conversion_wal_setting VALUES (1, $1, true)`, original)
 	require.NoError(t, err)
-	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
+	setWal(`ALTER SYSTEM SET max_wal_size = '16GB'`)
 
 	out.Reset()
 	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
@@ -477,7 +504,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	// A user missing any one of the three grants (seeing where max_wal_size was set, changing it,
 	// reloading) is refused before anything changes; given all three, it puts back the operator's
 	// ALTER SYSTEM value.
-	none := func(int16, func(chainhash.Hash, uint64) error) error { return nil }
+	none := testCoinPositions{}.source
 
 	for missing := range laneWalGrants {
 		rolePool := laneConversionRolePool(t, ctx, s, pool)
@@ -485,7 +512,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 		_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
 		require.ErrorContains(t, err, "nothing was changed", "without %s", laneWalGrants[missing])
-		require.Equal(t, "8GB", walSize(), "without %s", laneWalGrants[missing])
+		require.Equal(t, "32GB", walSize(), "without %s", laneWalGrants[missing])
 		walBack()
 	}
 
@@ -497,7 +524,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 	var inFile string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
-	require.Equal(t, "8GB", inFile, "the lowered value is not left for a later reload")
+	require.Equal(t, "32GB", inFile, "the lowered value is not left for a later reload")
 	walBack()
 
 	// So does a reload that returns false, as it does when the server could not be signalled.
@@ -506,7 +533,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	laneWalReloadSQL = "SELECT pg_reload_conf()"
 	require.ErrorContains(t, err, "returned false")
 	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
-	require.Equal(t, "8GB", inFile)
+	require.Equal(t, "32GB", inFile)
 	walBack()
 
 	// A put-back whose reload returns false keeps the record, so the next run puts the value back.
@@ -521,19 +548,19 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 	out.Reset()
 	require.NoError(t, RecoverLaneCoinStep(ctx, pool, &out))
-	require.Contains(t, out.String(), "max_wal_size put back to 8GB")
+	require.Contains(t, out.String(), "max_wal_size put back to 32GB")
 	walBack()
 
 	// An ALTER SYSTEM that wrote the lowered value but returned an error, as a lost reply leaves it,
 	// is undone too.
-	_, err = pool.Exec(ctx, `ALTER SYSTEM SET max_wal_size = '4GB'`) // written, not reloaded
+	_, err = pool.Exec(ctx, `ALTER SYSTEM SET max_wal_size = '16GB'`) // written, not reloaded
 	require.NoError(t, err)
 	laneWalLowerSQL = "SELECT pg_alter_missing()"
 	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
 	laneWalLowerSQL = "ALTER SYSTEM SET max_wal_size = '" + laneCoinWalSize + "'"
 	require.ErrorContains(t, err, "lower max_wal_size")
 	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
-	require.Equal(t, "8GB", inFile)
+	require.Equal(t, "32GB", inFile)
 	walBack()
 
 	// So is one whose connection closes during the put-back, on a fresh connection.
@@ -547,9 +574,9 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
 	laneWalReloadSQL, lanePutBackStarting = "SELECT pg_reload_conf()", func(*pgxpool.Conn) {}
 	require.ErrorContains(t, err, "reload the configuration")
-	require.Contains(t, out.String(), "max_wal_size put back to 8GB")
+	require.Contains(t, out.String(), "max_wal_size put back to 32GB")
 	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
-	require.Equal(t, "8GB", inFile)
+	require.Equal(t, "32GB", inFile)
 	walBack()
 
 	// A reload whose connection closes under it, as a cancel can close it, is undone on a fresh
@@ -582,9 +609,9 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		laneWalReloadSQL = "SELECT pg_reload_conf()"
 		require.NoError(t, <-killed)
 		require.ErrorContains(t, err, "reload the configuration")
-		require.Contains(t, out.String(), "max_wal_size put back to 8GB", "max conns %d", p.Config().MaxConns)
+		require.Contains(t, out.String(), "max_wal_size put back to 32GB", "max conns %d", p.Config().MaxConns)
 		require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
-		require.Equal(t, "8GB", inFile)
+		require.Equal(t, "32GB", inFile)
 		walBack()
 	}
 
@@ -594,17 +621,169 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	out.Reset()
 	_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
 	require.NoError(t, err, out.String())
-	require.Contains(t, out.String(), "max_wal_size lowered from 8GB to 4GB")
+	require.Contains(t, out.String(), "max_wal_size lowered from 32GB to 16GB")
 	walBack()
 
-	// At or below 4GB, the step leaves it.
-	setWal(`ALTER SYSTEM SET max_wal_size = '4GB'`)
-	require.Eventually(t, func() bool { return walSize() == "4GB" }, 10*time.Second, 50*time.Millisecond)
+	// At or below 16GB, the step leaves it.
+	setWal(`ALTER SYSTEM SET max_wal_size = '16GB'`)
+	require.Eventually(t, func() bool { return walSize() == "16GB" }, 10*time.Second, 50*time.Millisecond)
 
 	out.Reset()
 	_, err = WriteLaneCoinPositions(ctx, pool, none, opts)
 	require.NoError(t, err, out.String())
-	require.Contains(t, out.String(), "max_wal_size is 4GB, no higher than 4GB, so it is left")
+	require.Contains(t, out.String(), "max_wal_size is 16GB, no higher than 16GB, so it is left")
+
+	// The step over partition 0 of many page ranges and bands, with several writers, from the same
+	// server settings as above.
+	setWal(`ALTER SYSTEM SET max_wal_size = '32GB'`)
+	walBack()
+
+	bandOpts := CoinWriteOptions{MinFree: 1, Out: &out, FreeDisk: func(context.Context) (uint64, string, error) { return 100 << 30, "/data", nil }}
+	seed := func(txs, outputs int) (map[int64]chainhash.Hash, testCoinPositions) {
+		t.Helper()
+
+		_, sErr := pool.Exec(ctx, `TRUNCATE utxo`)
+		require.NoError(t, sErr)
+
+		txids := seedCoinRows(t, ctx, pool, txs, outputs)
+
+		return txids, coinSeedPositions(txids)
+	}
+
+	// Each output takes its transaction's position, a held one stays, one without a source position
+	// stays empty, the count is exact, and a second run writes nothing. A pool of one connection
+	// writes with the step's own.
+	t.Run("many ranges, bands and writers", func(t *testing.T) {
+		const txs, outputs = 300, 12
+
+		txids, positions := seed(txs, outputs)
+
+		var pages int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT pg_relation_size('utxo_p0') / 8192`).Scan(&pages))
+		require.Greater(t, pages, int64(40), "a partition of several ranges")
+
+		var expected, without int64
+
+		for i := int64(1); i <= txs; i++ {
+			switch {
+			case i%7 == 0: // holds a position
+			case i%5 == 0:
+				without += outputs
+			default:
+				expected += outputs
+			}
+		}
+
+		bands := atomic.Int64{}
+		tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters, afterBand: func(context.Context) error { bands.Add(1); return nil }}
+
+		out.Reset()
+		n, wErr := writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+		require.NoError(t, wErr, out.String())
+		require.Equal(t, expected, n)
+		require.Greater(t, bands.Load(), 3*(pages/4), "each page took several bands")
+		require.Contains(t, out.String(), fmt.Sprintf("%d transactions, %d outputs written, %d outputs without a position", len(positions), expected, without))
+		require.Equal(t, without, int64(checkCoinSeed(t, ctx, pool, positions, txids, true)))
+
+		n, wErr = writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+		require.NoError(t, wErr)
+		require.Zero(t, n, "a second run writes nothing")
+
+		_, wErr = pool.Exec(ctx, `UPDATE utxo_p0 SET lane_position = NULL WHERE satoshis % 7 <> 0`)
+		require.NoError(t, wErr)
+
+		n, wErr = writeLaneCoinPositions(ctx, onePool, positions.source, bandOpts, tune)
+		require.NoError(t, wErr)
+		require.Equal(t, expected, n, "a pool of one connection")
+		checkCoinSeed(t, ctx, pool, positions, txids, true)
+		walBack()
+	})
+
+	// A run stopped part way has written whole bands only; the next run writes the rest, and
+	// max_wal_size is back after each.
+	t.Run("killed part way", func(t *testing.T) {
+		txids, positions := seed(300, 12)
+
+		var owed int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE satoshis % 5 <> 0 AND satoshis % 7 <> 0`).Scan(&owed))
+
+		killed, kill := context.WithCancel(ctx)
+		defer kill()
+
+		bands := atomic.Int64{}
+		tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters, afterBand: func(context.Context) error {
+			if bands.Add(1) == 20 {
+				kill()
+			}
+
+			return nil
+		}}
+
+		n, wErr := writeLaneCoinPositions(killed, pool, positions.source, bandOpts, tune)
+		require.Error(t, wErr)
+		require.Positive(t, n)
+		walBack()
+
+		var left int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL AND satoshis % 5 <> 0 AND satoshis % 7 <> 0`).Scan(&left))
+		require.Positive(t, left, "some outputs are still to write")
+		require.Less(t, left, owed, "and some were written")
+		checkCoinSeed(t, ctx, pool, positions, txids, false)
+
+		tune.afterBand = nil
+		n, wErr = writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+		require.NoError(t, wErr)
+		require.Equal(t, left, n)
+		checkCoinSeed(t, ctx, pool, positions, txids, true)
+		walBack()
+	})
+
+	// A row that changed between its read and its write stops the run with both counts; a connection
+	// whose plan is not a TID range scan is refused with the plan, before anything is written.
+	t.Run("refusals", func(t *testing.T) {
+		_, positions := seed(60, 6)
+		tune := coinTuning{pageSpan: 4, rotation: 4, writers: 2}
+
+		var once sync.Once
+
+		changing := tune
+		changing.afterRead = func(ctx context.Context, _ int16, _ int64) error {
+			var hErr error
+
+			once.Do(func() {
+				_, hErr = s.pool.Exec(ctx, `UPDATE utxo_p0 SET lane_position = 5 WHERE ctid = (SELECT ctid FROM utxo_p0 WHERE satoshis = 1 LIMIT 1)`)
+			})
+
+			return hErr
+		}
+
+		_, wErr := writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, changing)
+		require.ErrorContains(t, wErr, "outputs of partition 0 pages")
+		require.ErrorContains(t, wErr, "meant to write")
+		walBack()
+
+		dsn, ok := storeDSNs.Load(s)
+		require.True(t, ok)
+		noTid, pErr := url.Parse(dsn.(string))
+		require.NoError(t, pErr)
+		q := noTid.Query()
+		q.Set("enable_tidscan", "off")
+		noTid.RawQuery = q.Encode()
+
+		noTidPool, pErr := OpenLaneConversionPool(ctx, noTid)
+		require.NoError(t, pErr)
+		t.Cleanup(noTidPool.Close)
+
+		var before, after int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL`).Scan(&before))
+
+		_, wErr = writeLaneCoinPositions(ctx, noTidPool, positions.source, bandOpts, tune)
+		require.ErrorContains(t, wErr, "not planned as a TID range scan")
+		require.ErrorContains(t, wErr, "Seq Scan")
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL`).Scan(&after))
+		require.Equal(t, before, after, "nothing was written")
+		walBack()
+	})
 }
 
 // roleConversionPool is a conversion pool logged in as a role of its own, granted only CREATE on
@@ -684,7 +863,7 @@ func TestLaneConversionWritesFailWithoutWriting(t *testing.T) {
 	require.Error(t, err)
 	_, err = heldLanePositions(cancelled, pool, map[chainhash.Hash]struct{}{*tx.TxIDChainHash(): {}})
 	require.Error(t, err)
-	_, err = WriteLaneCoinPositions(cancelled, pool, func(int16, func(chainhash.Hash, uint64) error) error { return nil }, CoinWriteOptions{Out: io.Discard})
+	_, err = WriteLaneCoinPositions(cancelled, pool, testCoinPositions{}.source, CoinWriteOptions{Out: io.Discard})
 	require.Error(t, err)
 	require.Error(t, RecoverLaneCoinStep(cancelled, pool, io.Discard))
 	_, _, err = DatabaseFreeDisk(pool)(cancelled)
@@ -711,4 +890,298 @@ func TestLaneConversionWritesFailWithoutWriting(t *testing.T) {
 		require.NotEmpty(t, where)
 		require.NotZero(t, free)
 	}
+}
+
+// A utxo row's size on its page, from its stored column sizes, matches the line pointer length
+// Postgres gives a row stored with those sizes, for each shape the conversion reads: rows written
+// after lane_position was added, and rows written before it, which have no slot for it.
+func TestLaneCoinRowSizeMatchesRealPages(t *testing.T) {
+	s, ctx := newLaneStore(t)
+
+	incompressible := func(n int) string { // n bytes that do not compress
+		return `(SELECT decode(substr(string_agg(md5(g::text), ''), 1, ` + fmt.Sprint(2*n) + `), 'hex') FROM generate_series(1, ` + fmt.Sprint(n/16+1) + `) g)`
+	}
+
+	cases := []struct {
+		name     string
+		script   string // a bytea expression
+		override string // a bytea expression, or NULL
+		position bool
+	}{
+		{"a 25-byte script", `decode(repeat('ab', 25), 'hex')`, "NULL", false},
+		{"a 25-byte script, position held", `decode(repeat('ab', 25), 'hex')`, "NULL", true},
+		{"a script of 126 bytes, the longest with a 1-byte header", `decode(repeat('ab', 126), 'hex')`, "NULL", true},
+		{"a script of 127 bytes, the shortest with a 4-byte header", `decode(repeat('ab', 127), 'hex')`, "NULL", true},
+		{"a script of 128 bytes", `decode(repeat('ab', 128), 'hex')`, "NULL", false},
+		{"a script of 1,000 bytes stored in the row", incompressible(1000), "NULL", true},
+		{"a script of 2,500 bytes stored outside the row", incompressible(2500), "NULL", false},
+		{"a script of 2,500 bytes stored outside the row, position held", incompressible(2500), "NULL", true},
+		{"a script that compresses to more than 127 bytes", `(SELECT decode(repeat(substr(string_agg(md5(g::text), ''), 1, 400), 10), 'hex') FROM generate_series(1, 14) g)`, "NULL", true},
+		{"a hash_override and no position", `decode(repeat('ab', 40), 'hex')`, `decode(repeat('cd', 32), 'hex')`, false},
+		{"a hash_override and a position", `decode(repeat('ab', 40), 'hex')`, `decode(repeat('cd', 32), 'hex')`, true},
+		{"a hash_override and a long script", `decode(repeat('ab', 300), 'hex')`, `decode(repeat('cd', 200), 'hex')`, true},
+	}
+
+	const insertBefore = `INSERT INTO utxo (satoshis, created_height, spendable_from, leaf, ukey, txid, script, hash_override)
+  SELECT 1, 1, 0, 0, '00000000-0000-0000-0000-000000000001', decode(md5(random()::text) || md5(random()::text), 'hex'), %s, %s RETURNING ctid`
+
+	// Rows written before the column exists.
+	before := map[string]pgtype.TID{}
+
+	for _, tc := range cases {
+		if tc.position {
+			continue
+		}
+
+		var tid pgtype.TID
+		require.NoError(t, s.pool.QueryRow(ctx, fmt.Sprintf(insertBefore, tc.script, tc.override)).Scan(&tid))
+
+		before[tc.name] = tid
+	}
+
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+
+	_, err := s.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pageinspect`)
+	require.NoError(t, err)
+
+	lineLength := func(tid pgtype.TID) (script, override, length int) {
+		t.Helper()
+
+		// The sizes as stored, which a RETURNING of the row being inserted does not show.
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT coalesce(pg_column_size(script), 0), coalesce(pg_column_size(hash_override), 0) FROM utxo_p0 WHERE ctid = $1`, tid).Scan(&script, &override))
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT lp_len FROM heap_page_items(get_raw_page('utxo_p0', $1)) WHERE lp = $2`, int32(tid.BlockNumber), int32(tid.OffsetNumber)).Scan(&length))
+
+		return script, override, length
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			position := "NULL"
+			if tc.position {
+				position = "7"
+			}
+
+			var tid pgtype.TID
+
+			require.NoError(t, s.pool.QueryRow(ctx, `INSERT INTO utxo (satoshis, created_height, spendable_from, leaf, ukey, txid, script, hash_override, lane_position)
+  SELECT 1, 1, 0, 0, '00000000-0000-0000-0000-000000000001', decode(md5(random()::text) || md5(random()::text), 'hex'), `+tc.script+`, `+tc.override+`, `+position+` RETURNING ctid`).Scan(&tid))
+
+			script, override, length := lineLength(tid)
+			require.Equal(t, length, coinRowSize(script, override, tc.position), "script %d, hash_override %d", script, override)
+
+			// A row written before the column has no slot for it, and no null bitmap when it has a
+			// hash_override: the size reads 8 too high, so its new version may move.
+			if old, ok := before[tc.name]; ok {
+				script, override, length = lineLength(old)
+
+				want := coinRowSize(script, override, false)
+				if override > 0 {
+					want -= 8
+				}
+
+				require.Equal(t, length, want, "before the column: script %d, hash_override %d", script, override)
+			}
+		})
+	}
+}
+
+// A page's rows are split into bands that fit its free room, with the rest in one last band when not
+// even the smallest fits, and every band takes at least one row.
+func TestLaneCoinBandsPlan(t *testing.T) {
+	// A row of 100 bytes grows to 108: it costs 116 in a band, 112 and its line pointer, and the
+	// page then has 12 less room, as the old version is freed.
+	rows := func(n int) []coinBandRow {
+		out := make([]coinBandRow, n)
+		for i := range out {
+			out[i] = coinBandRow{old: 100, new: 108}
+		}
+
+		return out
+	}
+
+	for _, tc := range []struct {
+		name string
+		free int
+		rows []coinBandRow
+		want []int
+	}{
+		{"no rows", 800, nil, nil},
+		{"all fit in one band", 1_000, rows(8), []int{8}},
+		{"bands of what fits, the room shrinking by the growth", 400, rows(10), []int{3, 6, 8, 10}},
+		{"the room runs out: the rest are one last band", 130, rows(4), []int{1, 2, 4}},
+		{"not even the smallest fits: all are one band", 50, rows(3), []int{3}},
+		{"a band always takes one row", 300, []coinBandRow{{400, 408}, {100, 108}, {100, 108}}, []int{1, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, planCoinBands(tc.free, tc.rows, nil))
+		})
+	}
+}
+
+// seedCoinRows inserts txs transactions of outputs outputs each into partition 0, with the
+// transaction's number in satoshis, and returns each number's txid. A multiple of 7 holds a position
+// already, a multiple of 11 has a hash_override, a multiple of 97 a script stored outside the page.
+func seedCoinRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, txs, outputs int) map[int64]chainhash.Hash {
+	t.Helper()
+
+	_, err := pool.Exec(ctx, `INSERT INTO utxo (satoshis, created_height, spendable_from, leaf, ukey, txid, script, hash_override, lane_position)
+SELECT t.i, 1, 0, 0, (substr(encode(t.txid, 'hex'), 1, 24) || lpad(to_hex(v), 8, '0'))::uuid, t.txid,
+       CASE WHEN t.i % 97 = 0 THEN (SELECT decode(string_agg(md5(t.i::text || g::text), ''), 'hex') FROM generate_series(1, 140) g)
+            ELSE decode(repeat('ab', 20 + (t.i % 50) * 3), 'hex') END,
+       CASE WHEN t.i % 11 = 0 THEN decode(repeat('cd', 32), 'hex') END,
+       CASE WHEN t.i % 7 = 0 THEN (3::bigint << 56) | t.i END
+  FROM (SELECT i, set_byte(decode(md5(i::text) || md5(i::text || 'x'), 'hex'), 0, 0) AS txid FROM generate_series(1, $1::int) i) t,
+       generate_series(0, $2::int - 1) v`, txs, outputs)
+	require.NoError(t, err)
+
+	rows, err := pool.Query(ctx, `SELECT DISTINCT satoshis, txid FROM utxo_p0`)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	txids := map[int64]chainhash.Hash{}
+
+	for rows.Next() {
+		var (
+			i    int64
+			txid []byte
+		)
+
+		require.NoError(t, rows.Scan(&i, &txid))
+
+		txids[i] = chainhash.Hash(txid)
+	}
+
+	require.NoError(t, rows.Err())
+	require.Len(t, txids, txs)
+
+	return txids
+}
+
+// coinSeedPositions gives the transactions of seedCoinRows their positions: none for a multiple of
+// 5, a different one from the held one for a multiple of 7.
+func coinSeedPositions(txids map[int64]chainhash.Hash) testCoinPositions {
+	positions := testCoinPositions{}
+
+	for i, txid := range txids {
+		if i%5 != 0 {
+			positions[txid] = lane.Pack(lane.BackfillLane, uint64(1_000_000+i)) //nolint:gosec // a small test value
+		}
+	}
+
+	return positions
+}
+
+// checkCoinSeed checks every row of seedCoinRows against positions: a held position stays, a
+// transaction with a position gives it to all its outputs, and one without leaves them empty. It
+// returns how many rows hold none.
+func checkCoinSeed(t *testing.T, ctx context.Context, pool *pgxpool.Pool, want testCoinPositions, txids map[int64]chainhash.Hash, complete bool) (empty int) {
+	t.Helper()
+
+	rows, err := pool.Query(ctx, `SELECT satoshis, lane_position FROM utxo_p0`)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			i        int64
+			position *int64
+		)
+
+		require.NoError(t, rows.Scan(&i, &position))
+
+		switch {
+		case i%7 == 0:
+			require.NotNil(t, position)
+			require.Equal(t, lane.Pack(3, uint64(i)), lane.FromSigned(*position), "a held position stays: transaction %d", i) //nolint:gosec // a small test value
+		case position == nil:
+			empty++
+
+			if complete {
+				_, inSource := want[txids[i]]
+				require.False(t, inSource, "transaction %d has a position and none was written", i)
+			}
+		default:
+			require.Equal(t, want[txids[i]], lane.FromSigned(*position), "transaction %d", i)
+		}
+	}
+
+	require.NoError(t, rows.Err())
+
+	return empty
+}
+
+// A plan is accepted only with a TID range scan of the partition and none of the scans or joins that
+// read a row at a time.
+func TestLaneCoinPlanCheck(t *testing.T) {
+	node := func(kind, relation string, children ...string) string {
+		out := `{"Node Type": "` + kind + `"`
+		if relation != "" {
+			out += `, "Relation Name": "` + relation + `"`
+		}
+
+		if len(children) > 0 {
+			out += `, "Plans": [` + strings.Join(children, ",") + `]`
+		}
+
+		return out + "}"
+	}
+	plan := func(root string) []byte { return []byte(`[{"Plan": ` + root + `}]`) }
+
+	good := plan(node("ModifyTable", "utxo_p0", node("Hash Join", "", node("Tid Range Scan", "utxo_p0"), node("Hash", "", node("Function Scan", "")))))
+	require.NoError(t, checkCoinPlan(good, `"utxo_p0"`))
+	require.NoError(t, checkCoinPlan(plan(node("Tid Range Scan", "utxo_p0")), `"utxo_p0"`))
+
+	for name, bad := range map[string][]byte{
+		"a nested loop":             plan(node("Nested Loop", "", node("Tid Range Scan", "utxo_p0"), node("Tid Scan", "utxo_p1"))),
+		"a tid scan of it":          plan(node("Nested Loop", "", node("Function Scan", ""), node("Tid Scan", "utxo_p0"))),
+		"a seq scan of it":          plan(node("Seq Scan", "utxo_p0")),
+		"an index scan of it":       plan(node("Hash Join", "", node("Tid Range Scan", "utxo_p0"), node("Index Scan", "utxo_p0"))),
+		"a range scan of another":   plan(node("Tid Range Scan", "utxo_p1")),
+		"an empty plan":             []byte(`[]`),
+		"something that is no plan": []byte(`no`),
+	} {
+		require.Error(t, checkCoinPlan(bad, `"utxo_p0"`), name)
+	}
+}
+
+// A fresh, vacuumed partition written by 16 writers keeps most of its updates on their page. It has
+// a database of its own, since the statistics of other tests' sessions reach it up to 10 seconds late.
+func TestWriteLaneCoinPositionsStayOnThePage(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+	pool := laneConversionPool(t, ctx, s)
+
+	const txs, outputs = 20_000, 10
+
+	txids := seedCoinRows(t, ctx, pool, txs, outputs)
+
+	// Every transaction has a position, so every output not already held is written.
+	positions := testCoinPositions{}
+	for i, txid := range txids {
+		positions[txid] = lane.Pack(lane.BackfillLane, uint64(1_000_000+i)) //nolint:gosec // a small test value
+	}
+
+	_, err := pool.Exec(ctx, `VACUUM utxo_p0`)
+	require.NoError(t, err)
+
+	opts := CoinWriteOptions{MinFree: 1, Out: io.Discard, FreeDisk: func(context.Context) (uint64, string, error) { return 100 << 30, "/data", nil }}
+
+	n, err := writeLaneCoinPositions(ctx, pool, positions.source, opts, coinTuning{pageSpan: 8, rotation: 8, writers: coinWriters})
+	require.NoError(t, err)
+	require.Positive(t, n)
+
+	var updated, hot int64
+
+	require.Eventually(t, func() bool {
+		_, fErr := pool.Exec(ctx, `SELECT pg_stat_force_next_flush()`)
+		require.NoError(t, fErr)
+		require.NoError(t, pool.QueryRow(ctx, `SELECT coalesce(n_tup_upd, 0), coalesce(n_tup_hot_upd, 0) FROM pg_stat_user_tables WHERE relname = 'utxo_p0'`).Scan(&updated, &hot))
+
+		return updated >= n
+	}, 30*time.Second, 200*time.Millisecond, "the statistics of the %d updates arrive", n)
+
+	share := float64(hot) / float64(updated)
+	t.Logf("%d of %d updates were HOT: %.1f%% (%d outputs written)", hot, updated, 100*share, n)
+	require.GreaterOrEqual(t, share, 0.8)
 }

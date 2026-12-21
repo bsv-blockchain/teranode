@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -361,7 +362,25 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 
 	if m != nil {
 		defer func() { _ = m.Close() }()
+	}
 
+	// The coin step runs when there is a numbering, a coinbase to number or a position to copy. Its
+	// position files are built first, in the work directory, before anything is written: a run killed
+	// while it builds them has changed nothing, and the next run starts from its scan.
+	var coins *backfill.PositionFiles
+
+	anyFills, err := hasCopyFills(ctx, index)
+	if err != nil {
+		return 0, err
+	}
+
+	if m != nil || anyFills || tally.Counts[audit.NumberCoinbase] > 0 {
+		if coins, err = backfill.WritePositionFiles(ctx, filepath.Join(work, "positions"), m, index); err != nil {
+			return 0, err
+		}
+	}
+
+	if m != nil {
 		n, wErr := writeManifest(ctx, src, w, m, out)
 		if wErr != nil {
 			return wrote, wErr
@@ -425,19 +444,19 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 		_, _ = fmt.Fprintf(out, "write: copied the position %d transactions hold on one row to their rows without one: %s\n", filled, formatCounts(fillCounts))
 	}
 
-	if m != nil || filled > 0 || tally.Counts[audit.NumberCoinbase] > 0 {
-		coins, cErr := w.WriteCoins(ctx, coinSource(ctx, m, index), out)
-		wrote += coins
+	if coins != nil {
+		written, cErr := w.WriteCoins(ctx, coinSource(coins), out)
+		wrote += written
 
 		if cErr != nil {
 			return wrote, cErr
 		}
 
-		_, _ = fmt.Fprintf(out, "write: %d unspent outputs took their transaction's position\n", coins)
+		_, _ = fmt.Fprintf(out, "write: %d unspent outputs took their transaction's position\n", written)
 	}
 
-	// A run stopped after its last coin write, before putting max_wal_size back or dropping the coin
-	// positions table, leaves the next run no coin to write, so both are recovered here too.
+	// A run stopped after its last coin write, before putting max_wal_size back, leaves the next run
+	// no coin to write, so it is recovered here too.
 	if err = w.RecoverCoinStep(ctx, out); err != nil {
 		return wrote, err
 	}
@@ -456,81 +475,31 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 	return wrote, nil
 }
 
-// coinSource is every position the coin step writes, by leaf: the manifest's (nil when the run
-// writes none), each unpositioned coinbase's lane 254 one, and each position copied between rows.
-func coinSource(ctx context.Context, m *backfill.Manifest, index *backfill.SourceIndex) utxoset.CoinSource {
-	// A copy fill holding a lane 255 position of m's segment is one of m's transactions that a killed
-	// run left part written. Only m's numbering writes those positions, and m gives it already.
-	var seg lane.ConversionSegment
-
-	if m != nil {
-		var err error
-		if seg, err = m.Segment(); err != nil {
-			return func(int16, func(chainhash.Hash, uint64) error) error { return err }
+// coinSource loads one partition's positions from the position files: the manifest's, each
+// unpositioned coinbase's lane 254 one, and each position copied between rows. The files hold every
+// partition, so the leaf rule stays the store's.
+func coinSource(files *backfill.PositionFiles) utxoset.CoinSource {
+	return func(ctx context.Context, leaf int16) (utxoset.CoinPositions, error) {
+		positions, err := files.Load(ctx, func(firstByte byte) bool { return utxoset.LeafFor([]byte{firstByte}) == leaf })
+		if err != nil {
+			return nil, err
 		}
+
+		return positions, nil
+	}
+}
+
+// errFillFound stops hasCopyFills at the first fill.
+var errFillFound = errors.NewProcessingError("a fill is found")
+
+// hasCopyFills reports whether the index holds a position to copy between rows.
+func hasCopyFills(ctx context.Context, index *backfill.SourceIndex) (bool, error) {
+	err := index.CopyFills(ctx, func(chainhash.Hash, uint64) error { return errFillFound })
+	if errors.Is(err, errFillFound) {
+		return true, nil
 	}
 
-	fromManifest := func(position uint64) bool {
-		l, p := lane.Unpack(position)
-		return m != nil && l == lane.BackfillLane && p >= seg.First && p <= seg.Last
-	}
-
-	return func(leaf int16, emit func(chainhash.Hash, uint64) error) error {
-		keep := func(txid chainhash.Hash, position uint64) error {
-			if utxoset.LeafFor(txid[:]) != leaf {
-				return nil
-			}
-
-			return emit(txid, position)
-		}
-
-		if m != nil {
-			for _, b := range m.Blocks() {
-				txids, err := m.BlockTxIDs(b.Seq)
-				if err != nil {
-					return err
-				}
-
-				for i, txid := range txids {
-					if err = keep(txid, lane.Pack(lane.BackfillLane, b.First+uint64(i))); err != nil {
-						return err
-					}
-				}
-			}
-
-			if m.HasSuffix() {
-				txids, first, err := m.SuffixTxIDs()
-				if err != nil {
-					return err
-				}
-
-				for i, txid := range txids {
-					if err = keep(txid, lane.Pack(lane.BackfillLane, first+uint64(i))); err != nil {
-						return err
-					}
-				}
-			}
-		}
-
-		if err := index.Coinbases(ctx, func(txid chainhash.Hash, blockID uint32) error {
-			position, err := backfill.CoinbasePosition(blockID)
-			if err != nil {
-				return err
-			}
-
-			return keep(txid, position)
-		}); err != nil {
-			return err
-		}
-
-		return index.CopyFills(ctx, func(txid chainhash.Hash, position uint64) error {
-			if fromManifest(position) {
-				return nil
-			}
-
-			return keep(txid, position)
-		})
-	}
+	return false, err
 }
 
 // conversionManifest is the manifest whose positions the run writes, its segment recorded: the

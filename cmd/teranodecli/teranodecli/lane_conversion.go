@@ -74,10 +74,13 @@ with the same --manifest:
   4. Each coinbase without a position takes the lane 254 position of its lowest main-chain block,
      row first.
   5. A position a transaction holds on one row is copied to its rows without one.
-  6. The unspent outputs, one partition at a time on one connection, by updates that stay on their
-     page. Before each partition it prints the free disk (the least across the data directory,
-     pg_wal and the tablespaces, read on this host, so run it on the database's host) and stops if
-     that is below 20 GiB. It lowers max_wal_size to 4GB for this step only, recording the server's
+  6. The unspent outputs, one partition at a time, with up to 16 connections, by updates that stay
+     on their page: each page is written in several bands of the few rows its free room holds, with
+     other page ranges written between two bands of one page, so the room of the old row versions
+     is freed in between. Before each partition it prints the free disk (the least across the data
+     directory, pg_wal and the tablespaces, read on this host, so run it on the database's host)
+     and stops if that is below 20 GiB, and about every minute it prints the pages done. It lowers
+     max_wal_size to 16GB for this step only, recording the server's
      value first and putting it back when the step ends; after a kill, the next writing run puts it
      back first, once its stores are open (a dry run leaves it). That needs a superuser, or a
      user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON
@@ -148,7 +151,9 @@ the set of placed transactions, in a new directory under --work-dir (default: th
 --manifest, or the system temp directory for a --dry-run without one), and removes it at the end,
 saying so if it cannot. utxoset builds no such set: its index places each transaction once. The
 index takes disk in proportion to the records the scan reads (on utxoset, every row of every
-table), the set in proportion to the transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
+table), the set in proportion to the transactions numbered. A utxoset run that writes also
+builds, in the same directory, the position files its coin step reads: 40 bytes per transaction
+written (about 15 GB on mainnet, twice that while they are sorted). Memory holds one block's numbered txids at a time, and the whole suffix
 while it is sorted and written: up to five full copies of it (the list read, the sorted and the
 ordered copies, the record and its frame), so about 160 bytes a suffix txid before the garbage
 collector frees the earlier ones. On Aerospike, --seen-cache-mib sets the set's

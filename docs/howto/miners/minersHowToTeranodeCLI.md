@@ -505,9 +505,11 @@ from what it recorded when run again.
 On utxoset a run writes the numbering. It first repairs blocks whose lane rows miss positions the
 store says they took (one `repair:` line per block and lane), records the segment, then writes lane
 255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
-rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
-partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
-`max_wal_size` to 4GB for that step only and puts it back after; after a kill, the next writing run
+rows of one transaction, the unspent outputs one partition at a time, and parent copies. The unspent
+outputs are written with up to 16 connections, each page in several bands of the few rows its free
+room holds, so the room of the old row versions is freed between two bands. Before each partition of
+unspent outputs it prints the free disk and stops below 20 GiB; it lowers
+`max_wal_size` to 16GB for that step only and puts it back after; after a kill, the next writing run
 puts it back first, once its stores are open. That needs a superuser, or a user
 granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
 `EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
@@ -536,7 +538,9 @@ A run that scans builds a scratch index under `--work-dir`, by default the manif
 and on Aerospike a run that numbers a manifest from that index also builds a set of placed transactions there.
 A dry run builds only the index. A run that stops before the scan, because the newest segment is
 already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
-every table), so point `--work-dir` at a volume with room for it.
+every table), so point `--work-dir` at a volume with room for it. A utxoset run that writes also
+keeps the position files of its unspent output step there: 40 bytes per transaction written, about
+15 GB on mainnet, and twice that while they are sorted.
 
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
@@ -548,7 +552,7 @@ Options:
 - `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
 - `--reopen`: Record an empty, unfinished segment above a complete one, with no audit; refuses `--count-only`
 - `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` after a failure, which writes it again or checks a finished one
-- `--work-dir`: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
+- `--work-dir`: Directory for the scratch index, placed set and position files, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
 - `--seen-cache-mib`: Aerospike only: block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
 - `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
 

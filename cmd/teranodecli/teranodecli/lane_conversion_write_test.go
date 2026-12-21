@@ -181,7 +181,7 @@ func (f *fakeConversionStore) listed(blockID uint32, v uint64) (bool, error) {
 	return false, nil
 }
 
-func (f *fakeConversionStore) WriteCoins(_ context.Context, source utxoset.CoinSource, _ io.Writer) (int64, error) {
+func (f *fakeConversionStore) WriteCoins(ctx context.Context, source utxoset.CoinSource, _ io.Writer) (int64, error) {
 	if f.failCoins {
 		return 0, errors.NewStorageError("killed while writing unspent outputs")
 	}
@@ -189,26 +189,22 @@ func (f *fakeConversionStore) WriteCoins(_ context.Context, source utxoset.CoinS
 	var n int64
 
 	for leaf := int16(0); leaf < utxoset.NumLeaves; leaf++ {
-		seen := map[chainhash.Hash]bool{}
+		positions, err := source(ctx, leaf)
+		if err != nil {
+			return n, err
+		}
 
-		if err := source(leaf, func(txid chainhash.Hash, position uint64) error {
-			require.Equal(f.c.t, leaf, utxoset.LeafFor(txid[:]), "a transaction is given in its own leaf")
-
-			// The scratch table's primary key refuses a transaction given twice.
-			if seen[txid] {
-				return errors.NewStorageError("duplicate key: %s given twice", txid)
+		for txid, tx := range f.txs {
+			position, ok := positions.Position(txid)
+			if utxoset.LeafFor(txid[:]) != leaf {
+				require.False(f.c.t, ok, "a partition's positions hold only its own transactions")
+				continue
 			}
 
-			seen[txid] = true
-
-			if tx, ok := f.txs[txid]; ok && !lane.Valid(tx.coinPos) {
+			if ok && !lane.Valid(tx.coinPos) {
 				tx.coinPos = position
 				n++
 			}
-
-			return nil
-		}); err != nil {
-			return n, err
 		}
 	}
 

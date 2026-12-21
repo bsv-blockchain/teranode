@@ -1,12 +1,16 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -14,7 +18,9 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
@@ -39,7 +45,7 @@ func OpenLaneConversionPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Po
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
 	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
 	cfg.ConnConfig.RuntimeParams["lock_timeout"] = laneAuditLockTimeout
-	cfg.MaxConns = 2
+	cfg.MaxConns = coinWriters + 2
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -564,28 +570,58 @@ func heldLanePositions(ctx context.Context, pool *pgxpool.Pool, want map[chainha
 	return out, nil
 }
 
-// The coin step: each unspent output of a numbered transaction gets its position by an in-place
-// update that stays on its page (a HOT update), since lane_position is in no index. A partition is
-// walked in physical order, coinPageSpan pages at a time, each range in short committed
-// transactions that update at most coinRoundWidth rows a page, so pruning frees the old row versions
-// before the next round. Measured on mainnet's row shape: 95% of updates stay on their page, the
-// table grows by the filled column only, and no second copy of a partition is needed.
+// The coin step: each unspent output of a numbered transaction gets its position by an update that
+// stays on its page where it can (a HOT update, which writes no index entry, since lane_position is
+// in no index). A new row version needs room on its page, and Postgres frees the room of dead
+// versions when a later statement reads the page in a table or range scan. So a page is written in
+// bands of the few rows its free room holds, and the next band of a page is written only after the
+// other ranges of its group (up to coinRotation) have had their turn, with no statement open in
+// between. A partition is split into ranges of coinPageSpan pages, walked by up to coinWriters
+// connections.
 
 const (
-	coinPageSpan   = 2_048
-	coinRoundWidth = 3
+	coinPageSpan = 2_048
+
+	// coinRotation is how many consecutive ranges a writer works through together, a band of each
+	// in turn, so a page's next band comes after the turns of the group's other ranges.
+	coinRotation = 16
+
+	// coinWriters is the most connections the step writes with, beside its own.
+	coinWriters = 16
+
+	// coinStatementTimeout bounds one statement of a writer's connection.
+	coinStatementTimeout = "10min"
+
+	// coinProgressEvery is how often a partition's progress line is printed.
+	coinProgressEvery = time.Minute
 
 	// LaneCoinMinFree is the free disk below which the coin step stops before its next partition.
 	LaneCoinMinFree uint64 = 20 << 30
 
 	// laneCoinWalSize is the max_wal_size the coin step runs under, so the WAL its updates write is
 	// recycled at checkpoints rather than kept up to the server's own, larger, setting.
-	laneCoinWalSize = "4GB"
+	laneCoinWalSize = "16GB"
+
+	heapPageHeaderSize = 24
+	linePointerSize    = 4
+
+	// coinExternalAbove is the size above which a script or hash_override is taken to be stored
+	// outside the page, where a row holds an 18-byte pointer to it.
+	coinExternalAbove = 2_000
+	coinExternalSize  = 18
 )
 
-// CoinSource calls emit with each transaction of one leaf whose unspent outputs take a position, and
-// that position.
-type CoinSource func(leaf int16, emit func(txid chainhash.Hash, position uint64) error) error
+// CoinPositions is the positions of the transactions one partition's unspent outputs take.
+type CoinPositions interface {
+	// Position is the position of txid, and false when it has none. It is called by several
+	// goroutines at once.
+	Position(txid chainhash.Hash) (uint64, bool)
+	// Len is how many transactions it holds.
+	Len() int
+}
+
+// CoinSource loads the positions of the transactions whose outputs lie in one partition.
+type CoinSource func(ctx context.Context, leaf int16) (CoinPositions, error)
 
 // CoinWriteOptions are the coin step's limits and where it reports.
 type CoinWriteOptions struct {
@@ -596,13 +632,33 @@ type CoinWriteOptions struct {
 	Out      io.Writer
 }
 
+// coinTuning is what the coin step's callers leave at its defaults and a test lowers.
+type coinTuning struct {
+	pageSpan int64
+	rotation int
+	writers  int
+
+	// afterRead runs once a range is read and planned, before any of its bands is written, and
+	// afterBand after each band is written. An error from either stops the run.
+	afterRead func(ctx context.Context, leaf int16, firstPage int64) error
+	afterBand func(ctx context.Context) error
+}
+
+func defaultCoinTuning() coinTuning {
+	return coinTuning{pageSpan: coinPageSpan, rotation: coinRotation, writers: coinWriters}
+}
+
 // WriteLaneCoinPositions gives each unspent output of a transaction source names its position, a
-// partition at a time, on one connection, writing only an output that holds none. It lowers
-// max_wal_size for its own duration, recording the server's value first so a run killed while it
-// was lowered puts it back on the next run, and puts it back when it returns. Before each partition
-// it prints the free disk and stops with an error when that is below opts.MinFree.
-// It returns how many outputs it wrote.
+// partition at a time, writing only an output that holds none. It writes with up to 16 connections
+// beside its own, as bands of the rows each page has room for (see above). It lowers max_wal_size for
+// its own duration, recording the server's value first so a run killed while it was lowered puts it
+// back on the next run, and puts it back when it returns. Before each partition it prints the free
+// disk and stops with an error when that is below opts.MinFree. It returns how many outputs it wrote.
 func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, opts CoinWriteOptions) (written int64, err error) {
+	return writeLaneCoinPositions(ctx, pool, source, opts, defaultCoinTuning())
+}
+
+func writeLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, opts CoinWriteOptions, tune coinTuning) (written int64, err error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] acquire the coin step's connection", err)
@@ -630,24 +686,6 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 		}
 	}()
 
-	// The planner switches hold for this connection only, and go back to their defaults before it
-	// returns to the pool. The pool's lock_timeout stays, so a wait for a lock fails rather than hangs.
-	defer func() {
-		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-
-		if _, rErr := conn.Exec(resetCtx, `RESET enable_hashjoin; RESET enable_mergejoin`); rErr != nil {
-			// The pool is not given back a connection with the switches still set.
-			_ = conn.Conn().Close(resetCtx)
-		}
-	}()
-
-	for _, q := range []string{"SET enable_hashjoin = off", "SET enable_mergejoin = off"} {
-		if _, err = conn.Exec(ctx, q); err != nil {
-			return 0, errors.NewStorageError("[utxoset] prepare the coin step's connection", err)
-		}
-	}
-
 	for leaf := int16(0); leaf < NumLeaves; leaf++ {
 		free, where, fErr := opts.FreeDisk(ctx)
 		if fErr != nil {
@@ -661,7 +699,7 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 				leaf, free>>30, where, opts.MinFree>>30)
 		}
 
-		n, lErr := writeLeafCoins(ctx, conn, leaf, source, opts.Out)
+		n, lErr := writeLeafCoins(ctx, pool, conn, leaf, source, opts.Out, tune)
 		written += n
 
 		if lErr != nil {
@@ -672,135 +710,632 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 	return written, nil
 }
 
-// laneCoinPositionsTable holds one partition's transactions and positions while the coin step walks
-// it. A plain table, logged as every other.
+// laneCoinPositionsTable is the table an older version of the coin step loaded one partition's
+// positions into; RecoverLaneCoinStep drops one a killed older run left.
 const laneCoinPositionsTable = "lane_conversion_coin_positions"
 
-// The coin step's walk of one partition, named by %s: the highest line pointer in a page range, and
-// the update of one round of it.
+// The coin step's statements for one partition, named by %s. R reads every visible row of a page
+// range, in physical order, with the sizes of the variable columns. W sets the positions of the rows
+// one band names, each found by its address and its txid, and only where the row holds none.
 const (
-	laneCoinMaxOffsetSQL = `SELECT max((ctid::text::point)[1])::int FROM %s WHERE ctid >= $1::tid AND ctid < $2::tid`
-	laneCoinUpdateSQL    = `UPDATE %s u SET lane_position = p.pos FROM ` + laneCoinPositionsTable + ` p
- WHERE u.ctid >= $1::tid AND u.ctid < $2::tid AND (u.ctid::text::point)[1] BETWEEN $3 AND $4
-   AND u.lane_position IS NULL AND p.txid = u.txid`
+	laneCoinReadSQL = `SELECT ctid, txid, lane_position, coalesce(pg_column_size(script), 0), coalesce(pg_column_size(hash_override), 0)
+  FROM %s WHERE ctid >= $1::tid AND ctid < $2::tid`
+	laneCoinWriteSQL = `UPDATE %s u SET lane_position = k.pos
+  FROM unnest($3::tid[], $4::bytea[], $5::bigint[]) AS k(tid, txid, pos)
+ WHERE u.ctid >= $1::tid AND u.ctid < $2::tid AND u.ctid = k.tid AND u.txid = k.txid AND u.lane_position IS NULL`
+
+	laneCoinReadName  = "lane_coin_read"
+	laneCoinWriteName = "lane_coin_write"
 )
 
-func writeLeafCoins(ctx context.Context, conn *pgxpool.Conn, leaf int16, source CoinSource, out io.Writer) (int64, error) {
-	if _, err := conn.Exec(ctx, `DROP TABLE IF EXISTS `+laneCoinPositionsTable); err != nil {
-		return 0, errors.NewStorageError("[utxoset] drop the coin positions table", err)
+// coinConnSettings are set on a writer's connection and reset before it goes back to the pool: the
+// planner must join the band's rows to a TID range scan of the pages, not look each row up.
+var coinConnSettings = []struct{ name, value string }{
+	{"enable_nestloop", "off"},
+	{"enable_mergejoin", "off"},
+	{"max_parallel_workers_per_gather", "0"},
+	{"plan_cache_mode", "force_generic_plan"},
+	{"statement_timeout", coinStatementTimeout},
+}
+
+// coinAlign8 rounds n up to a multiple of 8, as a page stores a row.
+func coinAlign8(n int) int { return (n + 7) &^ 7 }
+
+// coinVarlenaEnd is the offset after a variable-length column of the given stored size placed at off.
+// A column over 127 bytes has a 4-byte header and starts at a multiple of 4; a shorter one has a
+// 1-byte header and no alignment. One over coinExternalAbove is held outside the page, as a pointer.
+func coinVarlenaEnd(off, size int) int {
+	if size > coinExternalAbove {
+		size = coinExternalSize
 	}
 
-	if _, err := conn.Exec(ctx, `CREATE TABLE `+laneCoinPositionsTable+` (txid bytea PRIMARY KEY, pos bigint NOT NULL)`); err != nil {
-		return 0, errors.NewStorageError("[utxoset] create the coin positions table", err)
+	if size > 127 {
+		off = (off + 3) &^ 3
 	}
 
-	defer func() {
-		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
+	return off + size
+}
 
-		// A table left behind is dropped by the next run's first partition.
-		if _, err := conn.Exec(dropCtx, `DROP TABLE IF EXISTS `+laneCoinPositionsTable); err != nil {
-			_, _ = fmt.Fprintf(out, "coins: the coin positions table was not dropped (%v); the next run drops it\n", err)
+// coinRowSize is the size on its page of a utxo row's tuple, from the stored sizes of its script and
+// hash_override (0 when hash_override is NULL) and whether it holds a lane position. The tuple has a
+// 23-byte header, then a null bitmap of 2 bytes (12 columns) when any column is NULL, padded to a
+// multiple of 8, then the columns: satoshis (8), four int4, leaf and flags (2 each), ukey (16), txid
+// (32 and a 1-byte header), script, hash_override, then the position at a multiple of 8. It is
+// exact for a row whose script and hash_override are stored uncompressed in the row or outside it.
+func coinRowSize(scriptSize, overrideSize int, hasPosition bool) int {
+	hasOverride := overrideSize > 0
+
+	header := 24
+	if !hasOverride || !hasPosition {
+		header = 32
+	}
+
+	size := 8 + 4*4 + 2*2 + 16 + 1 + chainhash.HashSize
+	size = coinVarlenaEnd(size, scriptSize)
+
+	if hasOverride {
+		size = coinVarlenaEnd(size, overrideSize)
+	}
+
+	if hasPosition {
+		size = coinAlign8(size) + 8
+	}
+
+	return header + size
+}
+
+// coinBandRow is the size of a row to write as it is on its page and as its new version will be.
+type coinBandRow struct{ old, new int }
+
+// planCoinBands splits the rows to write on one page, in line pointer order, into bands that each
+// fit the room the page has: a band takes rows while their new versions, each with its line pointer,
+// fit free, and always at least one. The old versions stay until a later read of the page frees
+// them, so after a band free is what it was less what the band's rows grew and their new line
+// pointers. When not even the smallest row left fits, the rest are one last band: they will move to
+// another page whatever the order. It appends to ends the index after each band's last row.
+func planCoinBands(free int, rows []coinBandRow, ends []int) []int {
+	ends = ends[:0]
+
+	for start := 0; start < len(rows); {
+		smallest := coinAlign8(rows[start].new) + linePointerSize
+		for _, r := range rows[start+1:] {
+			smallest = min(smallest, coinAlign8(r.new)+linePointerSize)
 		}
-	}()
 
-	loaded, err := loadLeafPositions(ctx, conn, leaf, source)
+		if smallest > free {
+			return append(ends, len(rows))
+		}
+
+		end, taken := start, 0
+
+		for end < len(rows) {
+			cost := coinAlign8(rows[end].new) + linePointerSize
+			if end > start && taken+cost > free {
+				break
+			}
+
+			taken += cost
+			end++
+		}
+
+		for _, r := range rows[start:end] {
+			free -= coinAlign8(r.new) - coinAlign8(r.old) + linePointerSize
+		}
+
+		ends = append(ends, end)
+		start = end
+	}
+
+	return ends
+}
+
+// coinWrite is one row a band writes: its address, its txid and its position.
+type coinWrite struct {
+	txid     chainhash.Hash
+	position int64
+	block    uint32
+	offset   uint16
+	band     uint16
+}
+
+// coinRange is the pages from (inclusive) to (exclusive) of a partition, with the rows of them to
+// write once read, and how many rows each band takes.
+type coinRange struct {
+	from, to int64
+	rows     []coinWrite
+	bands    []int
+}
+
+// coinPageRow is a row of the page being read that is to be written.
+type coinPageRow struct {
+	write coinWrite
+	size  coinBandRow
+}
+
+// coinProgress prints a partition's progress about every coinProgressEvery, from whichever writer
+// reports, and keeps the counts for its final line.
+type coinProgress struct {
+	mu          sync.Mutex
+	out         io.Writer
+	leaf        int16
+	totalPages  int64
+	started     time.Time
+	lastPrinted time.Time
+	pages       int64
+	written     int64
+	unnumbered  int64
+}
+
+func (p *coinProgress) add(pages, written, unnumbered int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.pages += pages
+	p.written += written
+	p.unnumbered += unnumbered
+
+	if now := time.Now(); now.Sub(p.lastPrinted) >= coinProgressEvery {
+		p.lastPrinted = now
+		_, _ = fmt.Fprintf(p.out, "coins: partition %d: %d of %d pages, %d outputs written, %s\n", p.leaf, p.pages, p.totalPages, p.written, now.Sub(p.started).Round(time.Second))
+	}
+}
+
+func (p *coinProgress) finish(transactions int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	_, _ = fmt.Fprintf(p.out, "coins: partition %d: %d transactions, %d outputs written, %d outputs without a position, %s\n",
+		p.leaf, transactions, p.written, p.unnumbered, time.Since(p.started).Round(time.Second))
+}
+
+// writeLeafCoins writes one partition's outputs with writers connections, the step's own conn among
+// them when the pool has no other.
+func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.Conn, leaf int16, source CoinSource, out io.Writer, tune coinTuning) (int64, error) {
+	positions, err := source(ctx, leaf)
 	if err != nil {
 		return 0, err
 	}
 
-	if loaded == 0 {
+	if positions.Len() == 0 {
 		_, _ = fmt.Fprintf(out, "coins: partition %d: no transaction to write\n", leaf)
 		return 0, nil
 	}
 
-	if _, err = conn.Exec(ctx, `ANALYZE `+laneCoinPositionsTable); err != nil {
-		return 0, errors.NewStorageError("[utxoset] analyze the coin positions table", err)
-	}
-
 	partition := pgx.Identifier{fmt.Sprintf("utxo_p%d", leaf)}.Sanitize()
 
-	var pages int64
-	if err = conn.QueryRow(ctx, `SELECT pg_relation_size($1::regclass) / current_setting('block_size')::bigint`, partition).Scan(&pages); err != nil {
+	var pages, blockSize int64
+	if err = stepConn.QueryRow(ctx, `SELECT pg_relation_size($1::regclass) / current_setting('block_size')::bigint, current_setting('block_size')::bigint`, partition).Scan(&pages, &blockSize); err != nil {
 		return 0, errors.NewStorageError("[utxoset] read the size of partition %d", leaf, err)
 	}
 
-	started := time.Now()
+	ranges := (pages + tune.pageSpan - 1) / tune.pageSpan
+	groups := (ranges + int64(tune.rotation) - 1) / int64(tune.rotation)
 
-	var written int64
+	writers := min(int64(tune.writers), int64(pool.Config().MaxConns)-1, groups)
+	writers = max(writers, 1)
 
-	for from := int64(0); from < pages; from += coinPageSpan {
-		lo, hi := fmt.Sprintf("(%d,0)", from), fmt.Sprintf("(%d,0)", from+coinPageSpan)
+	progress := &coinProgress{out: out, leaf: leaf, totalPages: pages, started: time.Now(), lastPrinted: time.Now()}
 
-		var maxOffset *int32
-		if err = conn.QueryRow(ctx, fmt.Sprintf(laneCoinMaxOffsetSQL, partition), lo, hi).Scan(&maxOffset); err != nil {
-			return written, errors.NewStorageError("[utxoset] read partition %d pages %d to %d", leaf, from, from+coinPageSpan, err)
-		}
-
-		if maxOffset == nil {
-			continue
-		}
-
-		for round := int32(0); round*coinRoundWidth < *maxOffset; round++ {
-			tag, uErr := conn.Exec(ctx, fmt.Sprintf(laneCoinUpdateSQL, partition), lo, hi, round*coinRoundWidth+1, (round+1)*coinRoundWidth)
-			if uErr != nil {
-				return written, errors.NewStorageError("[utxoset] write positions to partition %d pages %d to %d", leaf, from, from+coinPageSpan, uErr)
-			}
-
-			written += tag.RowsAffected()
-		}
-
-		if (from/coinPageSpan)%500 == 499 {
-			_, _ = fmt.Fprintf(out, "coins: partition %d: %d of %d pages, %d outputs written, %s\n", leaf, from+coinPageSpan, pages, written, time.Since(started).Round(time.Second))
-		}
-	}
-
-	_, _ = fmt.Fprintf(out, "coins: partition %d: %d transactions, %d outputs written, %s\n", leaf, loaded, written, time.Since(started).Round(time.Second))
-
-	return written, nil
-}
-
-// loadLeafPositions copies one leaf's transactions and positions from source into the positions
-// table, a batch at a time.
-func loadLeafPositions(ctx context.Context, conn *pgxpool.Conn, leaf int16, source CoinSource) (int64, error) {
 	var (
-		loaded int64
-		batch  [][]any
+		nextGroup atomic.Int64
+		written   atomic.Int64
 	)
 
-	flush := func() error {
-		if len(batch) == 0 {
+	g, gctx := errgroup.WithContext(ctx)
+
+	for range writers {
+		g.Go(func() error {
+			w := &coinWriter{
+				pool: pool, leaf: leaf, partition: partition, positions: positions, blockSize: int(blockSize), pages: pages,
+				progress: progress, tune: tune, written: &written,
+			}
+			if pool.Config().MaxConns <= 1 {
+				w.conn = stepConn
+			}
+
+			return w.run(gctx, &nextGroup, groups)
+		})
+	}
+
+	err = g.Wait()
+	if err != nil {
+		return written.Load(), err
+	}
+
+	progress.finish(positions.Len())
+
+	return written.Load(), nil
+}
+
+// coinWriter is one connection's share of a partition.
+type coinWriter struct {
+	pool      *pgxpool.Pool
+	conn      *pgxpool.Conn // the step's own when the pool has no other
+	leaf      int16
+	partition string
+	positions CoinPositions
+	blockSize int
+	pages     int64
+	progress  *coinProgress
+	tune      coinTuning
+	written   *atomic.Int64
+
+	prepared []string
+	page     []coinPageRow
+	sizes    []coinBandRow
+	ends     []int
+}
+
+// run takes groups of ranges from nextGroup until none is left.
+func (w *coinWriter) run(ctx context.Context, nextGroup *atomic.Int64, groups int64) (err error) {
+	if w.conn == nil {
+		conn, aErr := w.pool.Acquire(ctx)
+		if aErr != nil {
+			return errors.NewStorageError("[utxoset] acquire a coin writer's connection", aErr)
+		}
+
+		defer conn.Release()
+
+		w.conn = conn
+	}
+
+	// Before the connection goes back to the pool, its statements are deallocated and its settings
+	// reset, and a connection where that fails is closed.
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		w.cleanUp(cleanCtx)
+	}()
+
+	if err = w.prepare(ctx); err != nil {
+		return err
+	}
+
+	for {
+		group := nextGroup.Add(1) - 1
+		if group >= groups {
 			return nil
 		}
 
-		n, err := conn.CopyFrom(ctx, pgx.Identifier{laneCoinPositionsTable}, []string{"txid", "pos"}, pgx.CopyFromRows(batch))
-		if err != nil {
-			return errors.NewStorageError("[utxoset] load partition %d's positions", leaf, err)
+		if err = ctx.Err(); err != nil {
+			return err
 		}
 
-		loaded += n
-		batch = batch[:0]
+		if err = w.writeGroup(ctx, group); err != nil {
+			return err
+		}
+	}
+}
 
+// prepare sets the connection's planner settings, prepares the two statements by name and checks
+// that each is planned as a TID range scan of its partition.
+func (w *coinWriter) prepare(ctx context.Context) error {
+	for _, s := range coinConnSettings {
+		if _, err := w.conn.Exec(ctx, "SET "+s.name+" = '"+s.value+"'"); err != nil {
+			return errors.NewStorageError("[utxoset] prepare the coin step's connection", err)
+		}
+	}
+
+	for _, st := range []struct{ name, sql, args string }{
+		{laneCoinReadName, fmt.Sprintf(laneCoinReadSQL, w.partition), "'(0,0)'::tid, '(1,0)'::tid"},
+		{laneCoinWriteName, fmt.Sprintf(laneCoinWriteSQL, w.partition), "'(0,0)'::tid, '(1,0)'::tid, '{}'::tid[], '{}'::bytea[], '{}'::bigint[]"},
+	} {
+		if _, err := w.conn.Conn().Prepare(ctx, st.name, st.sql); err != nil {
+			return errors.NewStorageError("[utxoset] prepare the coin step's %s statement", st.name, err)
+		}
+
+		w.prepared = append(w.prepared, st.name)
+
+		var plan []byte
+		if err := w.conn.QueryRow(ctx, "EXPLAIN (FORMAT JSON) EXECUTE "+st.name+"("+st.args+")", pgx.QueryExecModeSimpleProtocol).Scan(&plan); err != nil {
+			return errors.NewStorageError("[utxoset] plan the coin step's %s statement", st.name, err)
+		}
+
+		if err := checkCoinPlan(plan, w.partition); err != nil {
+			return errors.NewProcessingError("[utxoset] the coin step's %s statement is not planned as a TID range scan of %s, so it would not free the pages it reads: %v", st.name, w.partition, err)
+		}
+	}
+
+	return nil
+}
+
+// checkCoinPlan is nil when an EXPLAIN (FORMAT JSON) plan has a TID range scan of partition and no
+// sequential, TID or index scan of it and no nested loop. The error holds the plan.
+func checkCoinPlan(plan []byte, partition string) error {
+	var doc []struct {
+		Plan map[string]any `json:"Plan"`
+	}
+
+	if err := json.Unmarshal(plan, &doc); err != nil || len(doc) == 0 {
+		return errors.NewProcessingError("the plan does not parse: %s", plan, err)
+	}
+
+	var (
+		rangeScan bool
+		bad       string
+	)
+
+	var walk func(node map[string]any)
+
+	walk = func(node map[string]any) {
+		kind, _ := node["Node Type"].(string)
+		relation, _ := node["Relation Name"].(string)
+		name := pgx.Identifier{relation}.Sanitize()
+
+		switch {
+		case kind == "Tid Range Scan" && name == partition:
+			rangeScan = true
+		case kind == "Nested Loop", name == partition && (kind == "Seq Scan" || kind == "Tid Scan" || kind == "Index Scan"):
+			bad = kind
+		}
+
+		children, _ := node["Plans"].([]any)
+		for _, c := range children {
+			if child, ok := c.(map[string]any); ok {
+				walk(child)
+			}
+		}
+	}
+
+	walk(doc[0].Plan)
+
+	if rangeScan && bad == "" {
 		return nil
 	}
 
-	err := source(leaf, func(txid chainhash.Hash, position uint64) error {
-		if err := lane.CheckPosition(position); err != nil {
-			return errors.NewProcessingError("[utxoset] position of %s", txid, err)
-		}
-
-		batch = append(batch, []any{append([]byte(nil), txid[:]...), lane.ToSigned(position)})
-		if len(batch) < 100_000 {
-			return nil
-		}
-
-		return flush()
-	})
-	if err != nil {
-		return loaded, err
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, plan); err != nil {
+		compact.Reset()
+		compact.Write(plan)
 	}
 
-	return loaded, flush()
+	reason := "it has no Tid Range Scan of the partition"
+	if bad != "" {
+		reason = "it has a " + bad
+	}
+
+	return errors.NewProcessingError("%s; plan: %s", reason, compact.String())
+}
+
+// cleanUp deallocates the statements the writer prepared and resets its settings, and closes the
+// connection when either fails, so the pool never gets one back with them still set.
+func (w *coinWriter) cleanUp(ctx context.Context) {
+	failed := false
+
+	for _, name := range w.prepared {
+		if err := w.conn.Conn().Deallocate(ctx, name); err != nil {
+			failed = true
+		}
+	}
+
+	resets := make([]string, 0, len(coinConnSettings))
+	for _, s := range coinConnSettings {
+		resets = append(resets, "RESET "+s.name)
+	}
+
+	if _, err := w.conn.Exec(ctx, strings.Join(resets, "; ")); err != nil {
+		failed = true
+	}
+
+	if failed {
+		_ = w.conn.Conn().Close(ctx)
+	}
+}
+
+// writeGroup reads, plans and writes the first band of each range of a group in turn, then each
+// range's next band in turn, so no page gets its next band until the other ranges have had theirs.
+func (w *coinWriter) writeGroup(ctx context.Context, group int64) error {
+	first := group * int64(w.tune.rotation)
+	ranges := make([]*coinRange, 0, w.tune.rotation)
+
+	for i := range int64(w.tune.rotation) {
+		from := (first + i) * w.tune.pageSpan
+		if from >= w.pages {
+			break
+		}
+
+		ranges = append(ranges, &coinRange{from: from, to: min(from+w.tune.pageSpan, w.pages)})
+	}
+
+	for _, r := range ranges {
+		if err := w.readRange(ctx, r); err != nil {
+			return err
+		}
+
+		if w.tune.afterRead != nil {
+			if err := w.tune.afterRead(ctx, w.leaf, r.from); err != nil {
+				return err
+			}
+		}
+
+		if err := w.writeBand(ctx, r, 0); err != nil {
+			return err
+		}
+	}
+
+	for band := 1; ; band++ {
+		more := false
+
+		for _, r := range ranges {
+			if band >= len(r.bands) {
+				continue
+			}
+
+			more = true
+
+			if err := w.writeBand(ctx, r, band); err != nil {
+				return err
+			}
+		}
+
+		if !more {
+			return nil
+		}
+	}
+}
+
+// readRange reads every visible row of a range (R) and plans the bands of each page (P).
+func (w *coinWriter) readRange(ctx context.Context, r *coinRange) error {
+	rows, err := w.conn.Query(ctx, laneCoinReadName, pgtype.TID{BlockNumber: uint32(r.from), Valid: true}, pgtype.TID{BlockNumber: uint32(r.to), Valid: true}) //nolint:gosec // a page number is below 2^32
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read partition %d pages %d to %d", w.leaf, r.from, r.to, err)
+	}
+
+	defer rows.Close()
+
+	var (
+		tid          pgtype.TID
+		txid         pgtype.DriverBytes
+		position     pgtype.Int8
+		scriptSize   int32
+		overrideSize int32
+		block        uint32
+		used         int
+		unnumbered   int64
+	)
+
+	w.page = w.page[:0]
+
+	// flush plans the page read so far, from the room its rows leave.
+	flush := func() {
+		w.planPage(r, w.blockSize-heapPageHeaderSize-used)
+		w.page, used = w.page[:0], 0
+	}
+
+	for rows.Next() {
+		if err = rows.Scan(&tid, &txid, &position, &scriptSize, &overrideSize); err != nil {
+			return errors.NewStorageError("[utxoset] read partition %d pages %d to %d", w.leaf, r.from, r.to, err)
+		}
+
+		if len(txid) != chainhash.HashSize {
+			return errors.NewProcessingError("[utxoset] partition %d has a row with a txid of %d bytes", w.leaf, len(txid))
+		}
+
+		if used > 0 && tid.BlockNumber != block {
+			flush()
+		}
+
+		block = tid.BlockNumber
+		size := coinRowSize(int(scriptSize), int(overrideSize), position.Valid)
+		used += coinAlign8(size) + linePointerSize
+
+		if position.Valid {
+			continue
+		}
+
+		var id chainhash.Hash
+
+		copy(id[:], txid)
+
+		pos, ok := w.positions.Position(id)
+		if !ok {
+			unnumbered++
+			continue
+		}
+
+		if err = lane.CheckPosition(pos); err != nil {
+			return errors.NewProcessingError("[utxoset] position of %s", id, err)
+		}
+
+		w.page = append(w.page, coinPageRow{
+			write: coinWrite{txid: id, position: lane.ToSigned(pos), block: tid.BlockNumber, offset: tid.OffsetNumber},
+			size:  coinBandRow{old: size, new: coinRowSize(int(scriptSize), int(overrideSize), true)},
+		})
+	}
+
+	if err = rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset] read partition %d pages %d to %d", w.leaf, r.from, r.to, err)
+	}
+
+	if used > 0 {
+		flush()
+	}
+
+	w.progress.add(0, 0, unnumbered)
+
+	return nil
+}
+
+// planPage appends the rows of the page just read to the range, each with its band.
+func (w *coinWriter) planPage(r *coinRange, free int) {
+	if len(w.page) == 0 {
+		return
+	}
+
+	w.sizes = w.sizes[:0]
+	for _, row := range w.page {
+		w.sizes = append(w.sizes, row.size)
+	}
+
+	w.ends = planCoinBands(free, w.sizes, w.ends)
+
+	start := 0
+
+	for band, end := range w.ends {
+		for _, row := range w.page[start:end] {
+			row.write.band = uint16(band) //nolint:gosec // a page holds fewer than 65,536 rows
+			r.rows = append(r.rows, row.write)
+		}
+
+		for len(r.bands) <= band {
+			r.bands = append(r.bands, 0)
+		}
+
+		r.bands[band] += end - start
+		start = end
+	}
+}
+
+// writeBand writes the rows of band of a range (W), and drops the range's rows after its last.
+func (w *coinWriter) writeBand(ctx context.Context, r *coinRange, band int) error {
+	var written int64
+
+	if band < len(r.bands) {
+		n := r.bands[band]
+		tids := make([]pgtype.TID, 0, n)
+		txids := make([][]byte, 0, n)
+		positions := make([]int64, 0, n)
+
+		for i := range r.rows {
+			row := &r.rows[i]
+			if int(row.band) != band {
+				continue
+			}
+
+			tids = append(tids, pgtype.TID{BlockNumber: row.block, OffsetNumber: row.offset, Valid: true})
+			txids = append(txids, row.txid[:])
+			positions = append(positions, row.position)
+		}
+
+		tag, err := w.conn.Exec(ctx, laneCoinWriteName, pgtype.TID{BlockNumber: uint32(r.from), Valid: true}, pgtype.TID{BlockNumber: uint32(r.to), Valid: true}, tids, txids, positions) //nolint:gosec // a page number is below 2^32
+		if err != nil {
+			return errors.NewStorageError("[utxoset] write positions to partition %d pages %d to %d", w.leaf, r.from, r.to, err)
+		}
+
+		if tag.RowsAffected() != int64(len(tids)) {
+			return errors.NewProcessingError("[utxoset] the coin step wrote %d outputs of partition %d pages %d to %d band %d and meant to write %d; a row changed since it was read, so nothing more is written",
+				tag.RowsAffected(), w.leaf, r.from, r.to, band, len(tids))
+		}
+
+		written = tag.RowsAffected()
+		w.written.Add(written)
+	}
+
+	pages := int64(0)
+
+	if band+1 >= len(r.bands) {
+		pages = r.to - r.from
+		r.rows = nil
+	}
+
+	w.progress.add(pages, written, 0)
+
+	if band < len(r.bands) && w.tune.afterBand != nil {
+		return w.tune.afterBand(ctx)
+	}
+
+	return nil
 }
 
 // laneWalSettingTable records the server's max_wal_size while the coin step runs under its own.
