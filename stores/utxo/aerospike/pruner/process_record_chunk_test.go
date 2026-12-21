@@ -222,6 +222,25 @@ func TestProcessRecordChunk_ClearsParentRefsOfConflictingRecords(t *testing.T) {
 		require.Equal(t, 0, calls)
 	})
 
+	t.Run("no child is read when the child check is off, whatever defensive mode says", func(t *testing.T) {
+		svc := newSvc(t, true, nil)
+		svc.verifyChildren = false
+
+		spent := make([]byte, 2*chainhash.HashSize+4)
+		copy(spent[chainhash.HashSize:], childTxID[:])
+
+		chunk := build(svc, nil)
+		chunk[0].Record.Bins[svc.fieldUtxos] = []interface{}{spent}
+
+		// The service has no Aerospike client, so reading the child would panic.
+		require.NotPanics(t, func() {
+			processed, skipped, err := svc.processRecordChunk(ctx, 1000, chunk)
+			require.NoError(t, err)
+			require.Equal(t, 1, processed)
+			require.Equal(t, 0, skipped)
+		})
+	})
+
 	t.Run("defensive mode without a clear function deletes as before", func(t *testing.T) {
 		svc := newSvc(t, true, nil)
 
