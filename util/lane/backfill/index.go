@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/cockroachdb/pebble/v2"
+	"golang.org/x/sync/errgroup"
 )
 
 // MainChain is the frozen main chain a source index places transactions on.
@@ -341,10 +342,52 @@ func (w *IndexWriter) Close() error {
 	return err
 }
 
+// resolveRanges is how many ranges of txid Resolve judges at once, split by the txid's first byte.
+const resolveRanges = 8
+
 // Resolve judges every transaction whose copies AddCopy gathered, writes those that take a
-// position, and calls count with each outcome.
-func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(Outcome)) error {
-	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{copyKeyPrefix}, UpperBound: []byte{copyKeyPrefix + 1}})
+// position, and once every one is judged calls count from the calling goroutine with each outcome
+// and how many transactions took it. It judges resolveRanges ranges of txid at once, so chain is
+// read by several goroutines: its methods must be safe for that.
+func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(o Outcome, n int64)) error {
+	var counts [resolveRanges]map[Outcome]int64
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	for i := range resolveRanges {
+		counts[i] = map[Outcome]int64{}
+
+		lower := []byte{copyKeyPrefix, byte(i * (256 / resolveRanges))}
+		upper := []byte{copyKeyPrefix, byte((i + 1) * (256 / resolveRanges))}
+
+		if i == resolveRanges-1 {
+			upper = []byte{copyKeyPrefix + 1}
+		}
+
+		g.Go(func() error { return x.resolveRange(gctx, chain, lower, upper, counts[i]) })
+	}
+
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	for _, byOutcome := range counts {
+		for o, n := range byOutcome {
+			count(o, n)
+		}
+	}
+
+	return nil
+}
+
+// resolveRange judges the transactions whose copy keys lie in [lower, upper), with its own iterator
+// and writer, and adds each outcome to counts.
+func (x *SourceIndex) resolveRange(ctx context.Context, chain MainChain, lower, upper []byte, counts map[Outcome]int64) (err error) {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+
+	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
 		return errors.NewStorageError("could not read the numbering index", err)
 	}
@@ -352,7 +395,7 @@ func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(O
 	defer func() { _ = it.Close() }()
 
 	w := x.Writer()
-	defer func() { _ = w.Close() }()
+	defer w.CloseInto(&err)
 
 	for it.First(); it.Valid(); it.Next() {
 		if err = ctx.Err(); err != nil {
@@ -377,14 +420,14 @@ func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(O
 			return err
 		}
 
-		count(outcome)
+		counts[outcome]++
 	}
 
 	if err = it.Error(); err != nil {
 		return errors.NewStorageError("could not read the numbering index", err)
 	}
 
-	return w.Close()
+	return nil
 }
 
 // noteWrites records what a conversion that writes positions writes for a transaction besides its

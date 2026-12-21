@@ -23,6 +23,30 @@ func TestRepairs(t *testing.T) {
 		own             uint64
 	}
 
+	apply := func(tally *Tally, n note) {
+		switch {
+		case n.coin:
+			tally.RepairFromCoin(n.blockID, n.own)
+		case n.preserved:
+			tally.RepairFromPreserved(n.blockID, n.own)
+		default:
+			tally.RepairFromRecord(n.blockID, n.own)
+		}
+	}
+
+	repairsOf := func(tally *Tally) map[uint32]map[uint8][]uint64 {
+		got := map[uint32]map[uint8][]uint64{}
+
+		for id, lanes := range tally.Repairs() {
+			got[id] = map[uint8][]uint64{}
+			for l, bm := range lanes {
+				got[id][l] = bm.ToArray()
+			}
+		}
+
+		return got
+	}
+
 	cases := []struct {
 		name  string
 		notes []note
@@ -59,33 +83,34 @@ func TestRepairs(t *testing.T) {
 			tally := NewTally(chain)
 
 			for _, n := range tc.notes {
-				switch {
-				case n.coin:
-					tally.RepairFromCoin(n.blockID, n.own)
-				case n.preserved:
-					tally.RepairFromPreserved(n.blockID, n.own)
-				default:
-					tally.RepairFromRecord(n.blockID, n.own)
-				}
+				apply(tally, n)
 			}
 
-			got := func() map[uint32]map[uint8][]uint64 {
-				got := map[uint32]map[uint8][]uint64{}
-				for id, lanes := range tally.Repairs() {
-					got[id] = map[uint8][]uint64{}
-					for l, bm := range lanes {
-						got[id][l] = bm.ToArray()
-					}
-				}
-
-				return got
-			}
+			got := func() map[uint32]map[uint8][]uint64 { return repairsOf(tally) }
 
 			if tc.want == nil {
 				tc.want = map[uint32]map[uint8][]uint64{}
 			}
 
 			require.Equal(t, tc.want, got())
+
+			// Each note on a tally of its own, merged in either order, gives the same result.
+			for _, backwards := range []bool{false, true} {
+				merged := NewTally(chain)
+
+				for i := range tc.notes {
+					j := i
+					if backwards {
+						j = len(tc.notes) - 1 - i
+					}
+
+					part := NewTally(chain)
+					apply(part, tc.notes[j])
+					merged.Merge(part)
+				}
+
+				require.Equal(t, tc.want, repairsOf(merged), "merged one note at a time, backwards %v", backwards)
+			}
 
 			for _, lanes := range tally.Repairs() {
 				for _, bm := range lanes {

@@ -147,7 +147,7 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	tally.ConversionWrites = true
 
 	for o := backfill.Positioned; o <= backfill.CoinbaseOffMain; o++ {
-		tally.CountNumbering(o)
+		tally.CountNumbering(o, 1)
 	}
 
 	require.Len(t, tally.Counts, 8, "every outcome but Positioned")
@@ -162,7 +162,7 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	// A store whose conversion writes no coinbase position (Aerospike) counts an unplaced coinbase as
 	// it always did.
 	readOnly := NewTally(testChain(0))
-	readOnly.CountNumbering(backfill.CoinbaseOffMain)
+	readOnly.CountNumbering(backfill.CoinbaseOffMain, 1)
 	require.Equal(t, map[Count]int64{NumberCoinbase: 1}, readOnly.Counts)
 }
 

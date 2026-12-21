@@ -195,7 +195,7 @@ func (c *laneConversionHarness) numberingScan(unpositioned map[string]uint32) la
 				return nil, err
 			}
 
-			tally.CountNumbering(outcome)
+			tally.CountNumbering(outcome, 1)
 		}
 
 		return tally, w.Close()

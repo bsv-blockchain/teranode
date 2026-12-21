@@ -105,16 +105,16 @@ var numberingCounts = map[backfill.Outcome]Count{
 	backfill.CoinbaseOffMain:      NumberCoinbaseOffMain,
 }
 
-// CountNumbering counts one numbering outcome. A coinbase in no main-chain block is a fault only
+// CountNumbering counts n transactions with numbering outcome o. A coinbase in no main-chain block is a fault only
 // where the conversion writes coinbase positions (ConversionWrites), since it has no block to take
 // one from; elsewhere it is counted as any coinbase without a position.
-func (t *Tally) CountNumbering(o backfill.Outcome) {
+func (t *Tally) CountNumbering(o backfill.Outcome, n int64) {
 	if o == backfill.CoinbaseOffMain && !t.ConversionWrites {
 		o = backfill.CoinbaseUnpositioned
 	}
 
 	if c, ok := numberingCounts[o]; ok {
-		t.Counts[c]++
+		t.Counts[c] += n
 	}
 }
 
@@ -351,7 +351,8 @@ type Tally struct {
 	ConversionWrites bool
 
 	// repair gathers, per main-chain block, the lane 0 to 253 positions the store says the block
-	// took (repair.go). One scan fills it; Merge does not carry it.
+	// took (repair.go). Merge carries it, so tallies filled apart give what one tally given all the
+	// notes would.
 	repair *repairSet
 }
 
@@ -603,7 +604,8 @@ func (t *Tally) Inc(c Count, n int64) {
 	}
 }
 
-// Merge adds other's counts and queued positions into t. Both must check against the same chain.
+// Merge adds other's counts, queued positions and noted repairs into t. Both must check against
+// the same chain. It takes over other's maps, so other is not used after it.
 func (t *Tally) Merge(other *Tally) {
 	for c, n := range other.Counts {
 		t.Counts[c] += n
@@ -632,6 +634,8 @@ func (t *Tally) Merge(other *Tally) {
 			}
 		}
 	}
+
+	t.mergeRepairs(other)
 
 	t.Scope = append(t.Scope, other.Scope...)
 	t.ReadFailure = cmp.Or(t.ReadFailure, other.ReadFailure) // workers merge as they finish, so not the earliest

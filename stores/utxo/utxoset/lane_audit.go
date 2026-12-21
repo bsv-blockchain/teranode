@@ -2,9 +2,11 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
@@ -13,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 )
 
 // LaneAuditTables are the tables AuditLaneCoverage can read: the three that hold a transaction's
@@ -26,13 +29,18 @@ var laneAuditCoinTables = []string{"utxo", "spend_journal"}
 // laneAuditLockTimeout bounds each lock wait of the audit pool's sessions.
 const laneAuditLockTimeout = "10s"
 
-// laneAuditProgressRows is how many rows of a table pass between two progress calls.
+// laneAuditProgressRows is how many rows of a table pass between two progress calls. It is also how
+// many rows a reader of a coin table tallies before it merges its tally into the table's.
 const laneAuditProgressRows = 1_000_000
+
+// laneAuditCoinReaders is how many connections read the utxo table at once: each reads half of one
+// of its leaf partitions.
+const laneAuditCoinReaders = 16
 
 // OpenLaneAuditPool opens a pool on the store's database in which every transaction is read only,
 // so the server refuses any write the audit could make. It runs none of the schema steps New runs.
-// A lock wait is bounded: a sampled parent lookup on the second connection that queued behind
-// another session's lock request, itself queued behind the scan, would otherwise wait for ever.
+// A lock wait is bounded: a sampled parent lookup that queued behind another session's lock
+// request, itself queued behind a scan, would otherwise wait for ever.
 func OpenLaneAuditPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Pool, error) {
 	cfg, _, err := poolConfig(storeURL)
 	if err != nil {
@@ -42,7 +50,7 @@ func OpenLaneAuditPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Pool, e
 	cfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
 	cfg.ConnConfig.RuntimeParams["lock_timeout"] = laneAuditLockTimeout
-	cfg.MaxConns = 2
+	cfg.MaxConns = laneAuditCoinReaders
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -100,13 +108,20 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 
 // AuditLaneCoverage reads tables, a subset of LaneAuditTables, and tallies their lane positions
 // against chain. It writes nothing to the store. Stop teranode first, so the counts are of one
-// state. progress, if set, is called every million rows of a table and after each table.
+// state. progress, if set, is called every million rows of a table and after each table; the rows
+// it is given are the table's running total, and two calls never run at once.
 //
 // numbering, when set, gets every row as a copy of its transaction, and once every table is read
 // each transaction that takes a backfill position, judged from all its copies. It needs every table,
 // since a transaction's copies can sit in any of them. A coin names no subtree, so each block is one
 // subtree for numbering, in txid order.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64)) (*audit.Tally, error) {
+	return auditLaneCoverage(ctx, pool, chain, tables, parentSamples, numbering, progress, laneAuditProgressRows)
+}
+
+// auditLaneCoverage is AuditLaneCoverage with the rows a coin reader tallies before it merges its
+// tally into the table's.
+func auditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, numbering *backfill.SourceIndex, progress func(table string, rows int64), mergeRows int64) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
 	// The conversion's scan builds a numbering index, and an audit of a store with a recorded
 	// conversion segment checks the segments (chain.Namespace): both judge the store as one whose
@@ -147,9 +162,9 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 			// its blocks are those of its tx_mined rows.
 			rows, err = auditRecordTable(ctx, pool, tally, samples, number, table, "b.ids", progress)
 		case "utxo":
-			rows, err = auditCoinTable(ctx, pool, tally, number, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, progress)
+			rows, err = auditCoinTable(ctx, pool, chain, tally, numbering, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, mergeRows, progress)
 		default: // spend_journal
-			rows, err = auditCoinTable(ctx, pool, tally, number, table, audit.JournalWithPosition, audit.JournalWithoutPosition, audit.JournalInvalid, progress)
+			rows, err = auditCoinTable(ctx, pool, chain, tally, numbering, table, audit.JournalWithPosition, audit.JournalWithoutPosition, audit.JournalInvalid, mergeRows, progress)
 		}
 
 		if err != nil {
@@ -447,21 +462,148 @@ const laneAuditOwnPositionsSQL = `SELECT array_agg(DISTINCT lane_position) FROM 
 // writes that block onto the coins when it deletes the creator's identity row; once the creator's
 // tx_mined partition is dropped too, the coins may hold the only copy of its position the store
 // keeps (preserved_parent can keep another).
-func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, number *backfill.IndexWriter, table string, with, without, invalid audit.Count, progress func(string, int64)) (int64, error) {
-	// Numbering needs the creator's txid; a plain audit does not read it.
-	txidColumn := "NULL::bytea"
-	if number != nil {
-		txidColumn = "txid"
+//
+// Table utxo is read by laneAuditCoinReaders readers at once, each over half a leaf partition;
+// spend_journal by one. Each reader tallies into a tally of its own, which it merges into tally,
+// under a mutex, every mergeRows rows and when it ends. chain is the one tally checks against.
+func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tally *audit.Tally, numbering *backfill.SourceIndex, table string, with, without, invalid audit.Count, mergeRows int64, progress func(string, int64)) (int64, error) {
+	from := []string{table}
+
+	if table == "utxo" {
+		var err error
+
+		if from, err = laneAuditUtxoRanges(ctx, pool); err != nil {
+			return 0, err
+		}
 	}
 
-	rows, err := pool.Query(ctx, `SELECT mined_height, block_id, flags, lane_position, `+txidColumn+` FROM `+table)
+	fold := &coinFold{
+		into: tally, newTally: func() *audit.Tally {
+			part := audit.NewTally(chain)
+			part.ConversionWrites = tally.ConversionWrites
+
+			return part
+		},
+		table: table, with: with, without: without, invalid: invalid, progress: progress,
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(laneAuditCoinReaders)
+
+	for _, source := range from {
+		g.Go(func() error { return auditCoinRows(gctx, pool, fold, numbering, source, mergeRows) })
+	}
+
+	err := g.Wait()
+
+	return fold.rows, err
+}
+
+// laneAuditUtxoRanges lists what to read of table utxo, one entry per reader, each the text after
+// FROM: a leaf partition by its own name, split at half its pages by a ctid bound into two Tid Range
+// Scans. The second has no upper bound, so a row past the page count is still read. A partition
+// of fewer than two pages is one entry, read whole.
+func laneAuditUtxoRanges(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
+	rows, err := pool.Query(ctx, `SELECT relid::regclass::text, pg_relation_size(relid) / current_setting('block_size')::bigint
+		FROM pg_partition_tree('utxo') WHERE isleaf ORDER BY 1`)
 	if err != nil {
-		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
+		return nil, errors.NewStorageError("[utxoset] list the partitions of utxo", err)
 	}
 
 	defer rows.Close()
 
-	var n, present, bad int64
+	var ranges []string
+
+	for rows.Next() {
+		var (
+			name  string
+			pages int64
+		)
+
+		if err = rows.Scan(&name, &pages); err != nil {
+			return nil, errors.NewStorageError("[utxoset] read the partitions of utxo", err)
+		}
+
+		if pages < 2 {
+			ranges = append(ranges, name)
+			continue
+		}
+
+		half := pages / 2
+		ranges = append(ranges, fmt.Sprintf("%s WHERE ctid < '(%d,0)'::tid", name, half), fmt.Sprintf("%s WHERE ctid >= '(%d,0)'::tid", name, half))
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset] read the partitions of utxo", err)
+	}
+
+	if len(ranges) == 0 {
+		return nil, errors.NewProcessingError("[utxoset] utxo has no leaf partitions to read")
+	}
+
+	return ranges, nil
+}
+
+// coinFold gathers what the readers of one coin table tally. Its mutex also serialises progress.
+type coinFold struct {
+	mu       sync.Mutex
+	into     *audit.Tally
+	newTally func() *audit.Tally
+	table    string
+	rows     int64 // the table's rows merged so far, over every reader
+	progress func(string, int64)
+
+	with, without, invalid audit.Count
+}
+
+// merge adds a reader's tally, and the n rows it read, present of them with a valid position and bad
+// of them with a value that is not one, to the table's. Unless last, it then reports the running total.
+func (f *coinFold) merge(part *audit.Tally, n, present, bad int64, last bool) {
+	part.Inc(f.with, present)
+	part.Inc(f.without, n-present-bad)
+	part.Inc(f.invalid, bad)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.into.Merge(part)
+	f.rows += n
+
+	if !last && f.progress != nil {
+		f.progress(f.table, f.rows)
+	}
+}
+
+// auditCoinRows reads one statement's coin rows, for the one reader that runs it. It merges its
+// tally every mergeRows rows and when it ends, whether or not it failed, so no reader holds a whole
+// tally of the blocks it saw to the end. With numbering set it adds each row to the index through a
+// writer of its own, which it closes before it returns.
+func auditCoinRows(ctx context.Context, pool *pgxpool.Pool, fold *coinFold, numbering *backfill.SourceIndex, from string, mergeRows int64) (err error) {
+	var (
+		part            = fold.newTally()
+		n, present, bad int64 // since the last merge
+		number          *backfill.IndexWriter
+		lastTxID        chainhash.Hash
+		lastCopy        backfill.Copy
+		haveLast        bool
+		txidColumn      = "NULL::bytea" // numbering needs the creator's txid; a plain audit does not read it
+	)
+
+	defer func() { fold.merge(part, n, present, bad, true) }()
+
+	if numbering != nil {
+		txidColumn = "txid"
+		number = numbering.Writer()
+
+		defer number.CloseInto(&err)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT mined_height, block_id, flags, lane_position, `+txidColumn+` FROM `+from)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read %s", fold.table, err)
+	}
+
+	defer rows.Close()
 
 	for rows.Next() {
 		var (
@@ -472,7 +614,7 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 		)
 
 		if err = rows.Scan(&minedHeight, &blockID, &flags, &own, &txid); err != nil {
-			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
+			return errors.NewStorageError("[utxoset] read a %s row", fold.table, err)
 		}
 
 		if number != nil {
@@ -483,8 +625,14 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 				c.Own = lane.FromSigned(*own)
 			}
 
-			if err = addCopy(number, txid, c); err != nil {
-				return n, err
+			// A transaction's coins that say the same thing add one copy, as the index keeps each
+			// distinct copy once. The key is copied: pgx may reuse the bytes it scanned into.
+			if len(txid) != chainhash.HashSize || !haveLast || chainhash.Hash(txid) != lastTxID || c != lastCopy {
+				if err = addCopy(number, txid, c); err != nil {
+					return err
+				}
+
+				lastTxID, lastCopy, haveLast = chainhash.Hash(txid), c, true
 			}
 		}
 
@@ -497,26 +645,22 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally,
 
 			// The rows check below queues journal rows as well as unspent outputs, so the repair reads
 			// both: a creator whose outputs are all spent keeps its position on its journal rows only.
-			if minedHeight > 0 && number != nil {
-				tally.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+			if minedHeight > 0 && numbering != nil {
+				part.RepairFromCoin(uint32(blockID), lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
 			}
 
-			tally.AddCoin(uint32(blockID), uint32(minedHeight), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs and heights are stored from uint32
+			part.AddCoin(uint32(blockID), uint32(minedHeight), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs and heights are stored from uint32
 		}
 
-		n++
-		if progress != nil && n%laneAuditProgressRows == 0 {
-			progress(table, n)
+		if n++; n >= mergeRows {
+			fold.merge(part, n, present, bad, false)
+			part, n, present, bad = fold.newTally(), 0, 0, 0
 		}
 	}
 
 	if err = rows.Err(); err != nil {
-		return n, errors.NewStorageError("[utxoset] read %s", table, err)
+		return errors.NewStorageError("[utxoset] read %s", fold.table, err)
 	}
 
-	tally.Inc(with, present)
-	tally.Inc(without, n-present-bad)
-	tally.Inc(invalid, bad)
-
-	return n, nil
+	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -175,13 +176,30 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 	require.NoError(t, w.AddCopy(h("cb2"), Copy{Coinbase: true, Mined: true, BlockID: 8, Height: 700_001}))
 	require.NoError(t, w.AddCopy(h("cb2"), Copy{Coinbase: true, Mined: true, BlockID: 7, Height: 700_000}))
 	require.NoError(t, w.AddCopy(h("cbfork"), Copy{Coinbase: true, Mined: true, BlockID: 70, Height: 700_000}))
+
+	// Transactions in each of the eight txid ranges Resolve judges, with the lowest and highest txid
+	// there is, and at the edges of the ranges: some mined in block 7's subtree 2, some unmined.
+	var (
+		inBlock = []chainhash.Hash{edgeTxID(0x00, 0x00), edgeTxID(0x1f, 0x11), edgeTxID(0x20, 0x11), edgeTxID(0x7f, 0x11),
+			edgeTxID(0x9f, 0x11), edgeTxID(0xa0, 0x11), edgeTxID(0xdf, 0x11), edgeTxID(0xff, 0xff)}
+		unmined = []chainhash.Hash{edgeTxID(0x3f, 0x11), edgeTxID(0x5f, 0x11), edgeTxID(0xe0, 0x11)}
+	)
+
+	for _, txid := range inBlock {
+		require.NoError(t, w.AddCopy(txid, identity(mined(7, 700_000, 2))))
+	}
+
+	for _, txid := range unmined {
+		require.NoError(t, w.AddCopy(txid, Copy{Identity: true}))
+	}
+
 	require.NoError(t, w.Close())
 	require.NoError(t, w.Close(), "a second Close does nothing")
 	require.Nil(t, w.batch, "the batch went back to pebble's pool once")
 
-	outcomes := map[Outcome]int{}
-	require.NoError(t, x.Resolve(context.Background(), judgeChain, func(o Outcome) { outcomes[o]++ }))
-	require.Equal(t, map[Outcome]int{NumberedInBlock: 1, Positioned: 2, CoinbaseUnpositioned: 1, CoinbaseOffMain: 1}, outcomes)
+	outcomes := map[Outcome]int64{}
+	require.NoError(t, x.Resolve(context.Background(), judgeChain, func(o Outcome, n int64) { outcomes[o] += n }))
+	require.Equal(t, map[Outcome]int64{NumberedInBlock: 1 + int64(len(inBlock)), NumberedInSuffix: int64(len(unmined)), Positioned: 2, CoinbaseUnpositioned: 1, CoinbaseOffMain: 1}, outcomes)
 
 	fills := map[chainhash.Hash]uint64{}
 	require.NoError(t, x.CopyFills(context.Background(), func(txid chainhash.Hash, position uint64) error {
@@ -203,13 +221,25 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 	blocks := m.Blocks()
 	require.Len(t, blocks, 2)
 	require.Equal(t, uint32(7), blocks[0].BlockID)
-	require.Equal(t, uint64(3), blocks[0].Count)
+	require.Equal(t, uint64(3+len(inBlock)-2), blocks[0].Count, "numbering leaves out the coinbase placeholder, all 0xff, and the zero txid, which a block's coinbase is without one")
+
+	src, err := x.Source(context.Background(), testHeader().SourceTipBlockID, testHeader().SourceTipHash, judgeChain)
+	require.NoError(t, err)
+
+	for b, bErr := range src.Blocks {
+		require.NoError(t, bErr)
+
+		if b.BlockID == 7 {
+			require.Equal(t, inBlock, b.Subtrees[2].TxIDs, "the index holds one txid of each range in subtree 2, in txid order")
+		}
+	}
 
 	first, err := m.BlockTxIDs(0)
 	require.NoError(t, err)
 	require.Equal(t, h("B"), first[0], "subtree 0 before subtree 1")
-	require.ElementsMatch(t, []chainhash.Hash{h("A"), h("C")}, first[1:])
+	require.ElementsMatch(t, []chainhash.Hash{h("A"), h("C")}, first[1:3])
 	require.Negative(t, compareHash(first[1], first[2]), "txid order within a subtree")
+	require.Equal(t, inBlock[1:len(inBlock)-1], first[3:], "subtree 2 in txid order")
 
 	second, err := m.BlockTxIDs(1)
 	require.NoError(t, err)
@@ -217,13 +247,66 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 
 	suffix, _, err := m.SuffixTxIDs()
 	require.NoError(t, err)
-	require.Equal(t, []chainhash.Hash{h("unmined")}, suffix)
+	wantSuffix := append([]chainhash.Hash{h("unmined")}, unmined...)
+	slices.SortFunc(wantSuffix, compareHash)
+	require.Equal(t, wantSuffix, suffix, "the suffix is in txid order")
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, err = x.Source(cancelled, testHeader().SourceTipBlockID, testHeader().SourceTipHash, judgeChain)
 	require.ErrorIs(t, err, context.Canceled, "reading the suffix stops at a cancel")
+}
+
+// edgeTxID is a txid whose first byte is first and whose others are rest.
+func edgeTxID(first, rest byte) chainhash.Hash {
+	var txid chainhash.Hash
+
+	for i := range txid {
+		txid[i] = rest
+	}
+
+	txid[0] = first
+
+	return txid
+}
+
+// A range's damaged copy value, or a cancelled context, fails Resolve, which counts nothing and
+// leaves no iterator open.
+func TestSourceIndexResolveStopsOnAnError(t *testing.T) {
+	prepare := func(t *testing.T) *SourceIndex {
+		x := openTestIndex(t)
+		w := x.Writer()
+
+		for _, first := range []byte{0x00, 0x30, 0x55, 0x70, 0x90, 0xb0, 0xd0, 0xff} {
+			require.NoError(t, w.AddCopy(edgeTxID(first, 0x11), identity(mined(7, 700_000, 0))))
+		}
+
+		require.NoError(t, w.Close())
+
+		return x
+	}
+
+	counted := func(Outcome, int64) { require.Fail(t, "an outcome was counted after a failure") }
+
+	t.Run("a damaged copy value", func(t *testing.T) {
+		x := prepare(t)
+		damaged := x.Writer()
+		require.NoError(t, damaged.batch.Set(copyKey(edgeTxID(0xd1, 0x22)), []byte{1, 2, 3}, nil))
+		damaged.ops++
+		require.NoError(t, damaged.Close())
+
+		require.ErrorContains(t, x.Resolve(context.Background(), judgeChain, counted), "not a whole number of copies")
+	})
+
+	t.Run("a cancelled context", func(t *testing.T) {
+		x := prepare(t)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		require.ErrorIs(t, x.Resolve(ctx, judgeChain, counted), context.Canceled)
+	})
 }
 
 func compareHash(a, b chainhash.Hash) int {

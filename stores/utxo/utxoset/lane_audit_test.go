@@ -3,10 +3,14 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"math"
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -19,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -304,9 +309,10 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	defer func() { require.NoError(t, repairIndex.Close()) }()
 
-	deep := audit.NewTally(audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0))
+	deepChain := audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0)
+	deep := audit.NewTally(deepChain)
 	for _, table := range []string{"utxo", "spend_journal"} {
-		_, err = auditCoinTable(ctx, pool, deep, repairIndex.Writer(), table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
+		_, err = auditCoinTable(ctx, pool, deepChain, deep, repairIndex, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, laneAuditProgressRows, nil)
 		require.NoError(t, err)
 	}
 
@@ -321,9 +327,9 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, map[uint32]map[uint8][]uint64{11: {3: {5, 7, 9}}}, repaired)
 
 	// A coin scan that numbers nothing notes nothing to repair.
-	plain := audit.NewTally(audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 14, Height: 1_540}}, 0))
+	plain := audit.NewTally(deepChain)
 	for _, table := range []string{"utxo", "spend_journal"} {
-		_, err = auditCoinTable(ctx, pool, plain, nil, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, nil)
+		_, err = auditCoinTable(ctx, pool, deepChain, plain, nil, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, laneAuditProgressRows, nil)
 		require.NoError(t, err)
 	}
 
@@ -589,6 +595,188 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 	}
 
 	chain.Namespace = nil
+}
+
+// The utxo table is read by many connections over halves of its leaf partitions: a leaf with rows in
+// both halves is read once, a merge after every row gives the tally and repairs of one merge at the
+// end, a pool of one connection still reads it, and a cancel stops every reader.
+func TestAuditLaneCoverageReadsEveryUtxoRowOnce(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneStore(t)
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+
+	s = reopenWithFlag(t, s, true)
+
+	// big has many pages in one leaf, and only its coins keep its position. coinOnly's coins are
+	// deeper in block 12 than named's containment row, which wins over them.
+	big, named, coinOnly := mkTx(t, 500, 5_000), mkTx(t, 2, 5_100), mkTx(t, 3, 5_200)
+
+	for _, c := range []struct {
+		tx       *bt.Tx
+		blockID  uint32
+		height   uint32
+		position uint64
+	}{{big, 11, 100, lane.Pack(3, 5)}, {named, 12, 101, lane.Pack(3, 6)}, {coinOnly, 12, 101, lane.Pack(3, 7)}} {
+		_, err := s.Create(ctx, c.tx, 100, utxo.WithLanePosition(c.position),
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: c.blockID, BlockHeight: c.height, OnLongestChain: true}))
+		require.NoError(t, err)
+	}
+
+	for _, tx := range []*bt.Tx{big, coinOnly} {
+		for _, table := range []string{"tx_ident", "tx_mined"} {
+			_, err := s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, tx.TxIDChainHash()[:])
+			require.NoError(t, err)
+		}
+	}
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	storeURL, err := url.Parse(dsn.(string))
+	require.NoError(t, err)
+
+	pool, err := OpenLaneAuditPool(ctx, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	require.Equal(t, int32(laneAuditCoinReaders), pool.Config().MaxConns)
+
+	var total int64
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo`).Scan(&total))
+
+	// Every range is a Tid Range Scan, and each half of big's leaf holds some of its rows.
+	ranges, err := laneAuditUtxoRanges(ctx, pool)
+	require.NoError(t, err)
+
+	var leaf string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT tableoid::regclass::text FROM utxo WHERE txid = $1 LIMIT 1`, big.TxIDChainHash()[:]).Scan(&leaf))
+
+	var rangesSum int64
+
+	halves := 0
+
+	for _, r := range ranges {
+		var n int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+r).Scan(&n))
+
+		rangesSum += n
+
+		if !strings.HasPrefix(r, leaf+" WHERE ctid") {
+			continue
+		}
+
+		halves++
+
+		require.Positive(t, n, "%s", r)
+	}
+
+	require.Equal(t, 2, halves, "big's leaf is two ranges, each with rows")
+	require.Equal(t, total, rangesSum, "the ranges cover the table once")
+
+	for _, r := range ranges {
+		if !strings.Contains(r, "WHERE ctid") {
+			continue
+		}
+
+		var plan []string
+
+		prows, qErr := pool.Query(ctx, `EXPLAIN SELECT mined_height, block_id, flags, lane_position, txid FROM `+r)
+		require.NoError(t, qErr)
+
+		for prows.Next() {
+			var line string
+			require.NoError(t, prows.Scan(&line))
+
+			plan = append(plan, line)
+		}
+
+		prows.Close()
+		require.NoError(t, prows.Err())
+		require.Contains(t, strings.Join(plan, "\n"), "Tid Range Scan", "%s", r)
+	}
+
+	chain := audit.NewChain([]audit.Block{{ID: 0, Height: 0}, {ID: 11, Height: 100, MinedSet: true}, {ID: 12, Height: 101, MinedSet: true}, {ID: 14, Height: 1_600}}, 0)
+
+	scan := func(t *testing.T, mergeRows int64, progress func(string, int64)) *audit.Tally {
+		index, iErr := backfill.OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+		require.NoError(t, iErr)
+
+		defer func() { require.NoError(t, index.Close()) }()
+
+		tally, aErr := auditLaneCoverage(ctx, pool, chain, LaneAuditTables, 0, index, progress, mergeRows)
+		require.NoError(t, aErr)
+
+		return tally
+	}
+
+	repairsOf := func(tally *audit.Tally) map[uint32]map[uint8][]uint64 {
+		out := map[uint32]map[uint8][]uint64{}
+
+		for id, lanes := range tally.Repairs() {
+			out[id] = map[uint8][]uint64{}
+			for l, bm := range lanes {
+				out[id][l] = bm.ToArray()
+			}
+		}
+
+		return out
+	}
+
+	var (
+		inProgress atomic.Bool
+		reported   []int64
+	)
+
+	everyRow := scan(t, 1, func(table string, rows int64) {
+		if !inProgress.CompareAndSwap(false, true) {
+			t.Errorf("two progress calls at once")
+		}
+
+		defer inProgress.Store(false)
+
+		if table == "utxo" {
+			reported = append(reported, rows)
+		}
+	})
+	atTheEnd := scan(t, math.MaxInt64, nil)
+
+	require.Equal(t, total, everyRow.Counts[audit.CoinWithPosition]+everyRow.Counts[audit.CoinWithoutPosition]+everyRow.Counts[audit.CoinInvalid], "no row missed or read twice")
+	require.Equal(t, atTheEnd.Counts, everyRow.Counts)
+	require.Equal(t, repairsOf(atTheEnd), repairsOf(everyRow))
+	require.Equal(t, map[uint32]map[uint8][]uint64{11: {3: {5}}, 12: {3: {6}}}, repairsOf(everyRow), "block 12's containment row wins over its coins")
+	require.True(t, slices.IsSorted(reported), "the running total only rises: %v", reported)
+	require.Equal(t, total, reported[len(reported)-1], "the last call is the table's total")
+
+	// A pool of one connection queues the readers.
+	cfg, err := pgxpool.ParseConfig(dsn.(string))
+	require.NoError(t, err)
+
+	cfg.MaxConns = 1
+
+	single, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(single.Close)
+
+	queued := audit.NewTally(chain)
+	rows, err := auditCoinTable(ctx, single, chain, queued, nil, "utxo", audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, laneAuditProgressRows, nil)
+	require.NoError(t, err)
+	require.Equal(t, total, rows)
+	require.Equal(t, everyRow.Counts[audit.CoinWithPosition], queued.Counts[audit.CoinWithPosition])
+
+	// A cancel after the first merge stops every reader before the call returns, and a cancelled
+	// context before it reads nothing.
+	cancelled, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	_, err = auditCoinTable(cancelled, pool, chain, audit.NewTally(chain), nil, "utxo", audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, 1,
+		func(string, int64) { cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	released := func() bool { return pool.Stat().AcquiredConns() == 0 }
+	require.Eventually(t, released, 5*time.Second, 10*time.Millisecond, "no reader still holds a connection")
+
+	_, err = auditCoinTable(cancelled, pool, chain, audit.NewTally(chain), nil, "utxo", audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, 1, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Eventually(t, released, 5*time.Second, 10*time.Millisecond)
 }
 
 // laneAuditRowStore is a sqlitememory blockchain store whose map rows list, per block ID, the
