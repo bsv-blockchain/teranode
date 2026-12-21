@@ -1217,8 +1217,8 @@ func TestSeedWorkerCounts(t *testing.T) {
 	require.Equal(t, []int{7, 9}, []int{workers, multi})
 }
 
-// runBounded reports timedOut for a call that failed after its deadline, and for no other: not
-// one that finished, failed before the deadline, or was cancelled by its caller.
+// runBounded reports timedOut when the call returns an error and its context has met its deadline,
+// whatever the error says, and not otherwise.
 func TestRunBounded(t *testing.T) {
 	saved := seederDBTimeout
 	seederDBTimeout = 50 * time.Millisecond
@@ -1238,6 +1238,7 @@ func TestRunBounded(t *testing.T) {
 		{"a call that finishes", context.Background(), func(context.Context) error { return nil }, false, false},
 		{"a call that fails", context.Background(), func(context.Context) error { return errors.NewStorageError("failed") }, false, true},
 		{"a call that runs out of time", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, true, true},
+		{"a call that fails on its own after the time limit", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return errors.NewStorageError("failed") }, true, true},
 		{"a call that finishes after the time limit", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return nil }, false, false},
 		{"a call its caller cancelled", cancelled, func(ctx context.Context) error { return ctx.Err() }, false, true},
 	}

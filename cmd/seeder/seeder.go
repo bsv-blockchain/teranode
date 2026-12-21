@@ -527,9 +527,8 @@ func storeHeaders(ctx context.Context, blockchainStore blockchain.Store, blocks 
 	return nil
 }
 
-// runBounded is withDBTimeout that also reports timedOut: the call gave back an error, and its
-// context had passed its deadline by then. It does not check that the deadline caused the error. A
-// call that returns nil is never reported as timed out.
+// runBounded is withDBTimeout that also reports timedOut: true when the call returns an error and
+// its context's Err is context.DeadlineExceeded at that moment, whatever the error itself is.
 func runBounded(ctx context.Context, fn func(ctx context.Context) error) (timedOut bool, err error) {
 	err = withDBTimeout(ctx, func(ctx context.Context) error {
 		callErr := fn(ctx)
