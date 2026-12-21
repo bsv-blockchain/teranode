@@ -1059,6 +1059,12 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "32GB", walSize(), "max_wal_size was not touched")
 	walBack()
 
+	// Options without a free disk read or a place to report are refused the same way.
+	_, err = WriteLaneCoinPositions(ctx, pool, none, CoinWriteOptions{MinFree: 1})
+	require.ErrorContains(t, err, "needs opts.FreeDisk and opts.Out")
+	require.Equal(t, "32GB", walSize(), "max_wal_size was not touched")
+	walBack()
+
 	// A reload whose connection closes under it, as a cancel can close it, is undone on a fresh
 	// connection, also from a pool of two connections.
 	twoCfg := oneCfg.Copy()
@@ -1421,12 +1427,16 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		}
 
 		// A pool with no connection to spare beside the step's and the writers' is read only before each
-		// partition: the reading during a partition would wait for a connection a writer holds. The read
-		// before a partition takes a connection too, from the real free disk read, under a deadline.
-		for _, maxConns := range []int32{2, 3} {
-			t.Run(fmt.Sprintf("a pool of %d connections", maxConns), func(t *testing.T) {
+		// partition, and one with exactly one, as the command's, also during it. Every read takes a
+		// connection, from the real free disk read, under a deadline.
+		for _, pc := range []struct {
+			maxConns int32
+			writers  int
+			during   bool
+		}{{2, coinWriters, false}, {3, coinWriters, false}, {4, 2, true}} {
+			t.Run(fmt.Sprintf("a pool of %d connections and %d writers", pc.maxConns, pc.writers), func(t *testing.T) {
 				cfg := oneCfg.Copy()
-				cfg.MaxConns = maxConns
+				cfg.MaxConns = pc.maxConns
 				small, pErr := pgxpool.NewWithConfig(ctx, cfg)
 				require.NoError(t, pErr)
 				t.Cleanup(small.Close)
@@ -1449,7 +1459,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 				}}
 
 				// Each band takes a millisecond, so a reading every 5 would run many times during the partition.
-				tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters, afterBand: func(context.Context) error {
+				tune := coinTuning{pageSpan: 4, rotation: 4, writers: pc.writers, afterBand: func(context.Context) error {
 					time.Sleep(time.Millisecond)
 					return nil
 				}}
@@ -1459,7 +1469,12 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 				_, wErr := writeLaneCoinPositions(deadline, small, positions.source, opts, tune)
 				require.NoError(t, wErr)
-				require.Equal(t, int64(NumLeaves), calls.Load(), "the free disk was read once before each partition and never during one")
+
+				if pc.during {
+					require.Greater(t, calls.Load(), int64(NumLeaves), "the free disk was read during a partition too")
+				} else {
+					require.Equal(t, int64(NumLeaves), calls.Load(), "the free disk was read once before each partition and never during one")
+				}
 				checkCoinSeed(t, ctx, pool, positions, txids, true)
 				walBack()
 			})
@@ -1597,7 +1612,7 @@ func TestLaneConversionWritesFailWithoutWriting(t *testing.T) {
 	require.Error(t, err)
 	_, err = heldLanePositions(cancelled, pool, map[chainhash.Hash]struct{}{*tx.TxIDChainHash(): {}})
 	require.Error(t, err)
-	_, err = WriteLaneCoinPositions(cancelled, pool, testCoinPositions{}.source, CoinWriteOptions{Out: io.Discard})
+	_, err = WriteLaneCoinPositions(cancelled, pool, testCoinPositions{}.source, CoinWriteOptions{Out: io.Discard, FreeDisk: func(context.Context) (uint64, string, error) { return 100 << 30, "/data", nil }})
 	require.Error(t, err)
 	require.Error(t, RecoverLaneCoinStep(cancelled, pool, io.Discard))
 	_, _, err = DatabaseFreeDisk(pool)(cancelled)

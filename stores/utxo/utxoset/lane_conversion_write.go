@@ -924,7 +924,7 @@ type CoinSource func(ctx context.Context, leaf int16) (CoinPositions, error)
 type CoinWriteOptions struct {
 	// MinFree is the free disk below which the step stops, before a partition and every
 	// coinDiskCheckEvery while one is written; FreeDisk reads it (DatabaseFreeDisk unless a test
-	// stands in). FreeDisk and Out are both required: there is no default for either.
+	// stands in). FreeDisk and Out are both required: the step refuses options without either.
 	MinFree  uint64
 	FreeDisk func(ctx context.Context) (uint64, string, error)
 	Out      io.Writer
@@ -968,6 +968,10 @@ func writeLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 	// The step holds a connection for its whole run, and opts.FreeDisk (DatabaseFreeDisk) takes another.
 	if pool.Config().MaxConns < 2 {
 		return 0, errors.NewProcessingError("[utxoset] the coin step needs its own connection and one more for reading the free disk, and the pool has %d", pool.Config().MaxConns)
+	}
+
+	if opts.FreeDisk == nil || opts.Out == nil {
+		return 0, errors.NewProcessingError("[utxoset] the coin step needs opts.FreeDisk and opts.Out")
 	}
 
 	conn, err := pool.Acquire(ctx)
