@@ -1585,8 +1585,8 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 }
 
 // Another session holds a lock on PostgreSQL: the header pass, the first checkpoint read, the tip header
-// read and the checkpoint write give up at the bound with an error, a batch of headers leaves none of
-// itself stored, and a run again after the lock is released does the work.
+// read and the checkpoint write give up at the bound with an error, and a run again after the
+// lock is released does the work.
 func TestSeederStepsGiveUpOnALockAnotherSessionHolds(t *testing.T) {
 	saved := seederDBTimeout
 	seederDBTimeout = time.Second
@@ -1699,7 +1699,7 @@ func TestSeederStepsGiveUpOnALockAnotherSessionHolds(t *testing.T) {
 			if c.headers {
 				var stored int
 				require.NoError(t, store.(*blockchainsql.SQL).GetDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocks`).Scan(&stored))
-				require.Equal(t, 1, stored, "only genesis: none of the timed-out batch is stored")
+				require.Equal(t, 1, stored, "only genesis: the batch was cut off at its third block, before its commit")
 			}
 
 			require.NoError(t, c.run(ctx, f, f.blockchainStore()))
@@ -2534,10 +2534,38 @@ func (s *failBatchStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMo
 	return s.Store.WriteLaneMapBatch(ctx, mode, blocks)
 }
 
-// A seed killed between row batches leaves the rows of the batches that were in and does not record
-// the rows as written. A re-run with -recover-checkpoint, the way to write the rows when no checkpoint
-// is there, writes the rest, as nothing for the blocks already in, stores the floors, and ends with
-// the rows of an uninterrupted seed.
+// A row batch outside 1 to lane.MaxRowsBatch blocks is refused as a configuration error, before any
+// WriteLaneMapBatch call.
+func TestSeederRefusesARowsBatchOutOfBounds(t *testing.T) {
+	saved := seededRowsBatch
+
+	t.Cleanup(func() { seededRowsBatch = saved })
+
+	for _, size := range []int{0, lane.MaxRowsBatch + 1} {
+		seededRowsBatch = size
+
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 50, []uint32{10, 20})
+		f.useLaneDepth100()
+
+		var counting *failBatchStore
+
+		openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
+			store, err := newBlockchainStore(logger, s)
+			counting = &failBatchStore{Store: store}
+
+			return counting, err
+		}
+		t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
+		err := f.seed(false)
+		require.ErrorContains(t, err, "outside 1 to", "batch of %d", size)
+		require.ErrorIs(t, err, errors.ErrConfiguration, "batch of %d", size)
+		require.Zero(t, counting.calls.Load(), "batch of %d: nothing is written", size)
+	}
+}
+
+// A seed killed between row batches leaves the rows already in and does not record the rows as written.
+// A re-run with -recover-checkpoint writes the rest and ends with the rows of an uninterrupted seed.
 func TestSeederKilledBetweenRowBatchesFinishesOnRerun(t *testing.T) {
 	ctx := context.Background()
 	heights := []uint32{50, 200, 250, 390, 395, 300, 50, 120, 130, 140, 150, 160, 170, 396}

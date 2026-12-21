@@ -27,10 +27,13 @@ import (
 // refuses (refuseUnfinishedQuickValidation). The ID and Invalid
 // options make no sense for a run and are refused with an error.
 //
-// A run that fails leaves nothing of it stored. Every read of the pool is made before the
-// transaction begins: on SQLite's shared cache a pool read while this goroutine's transaction holds
-// the write lock waits for ever. So the parent is read and the median-time cache is warmed with the
-// parent's ancestors first, and the cache is cleared and filled again from those ancestors at the
+// A run whose transaction fails leaves nothing of it stored; a commit whose reply is lost may have
+// stored it, and a run again skips what is stored. The caller's time limit does not cut short the wait
+// for slowPathMu, which StoreBlock and StoreSeedHeaders take with Lock.
+//
+// Every read of the pool is made before the transaction begins: on SQLite's shared cache a pool read
+// while this goroutine's transaction holds the write lock waits for ever. So the parent is read and the
+// median-time cache is warmed with the parent's ancestors first, and the cache is cleared and filled again from those ancestors at the
 // start of each attempt, as an earlier attempt's entries describe rows that were rolled back.
 func (s *SQL) StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerID string, opts ...options.StoreBlockOption) (bool, error) {
 	storeBlockOptions := options.StoreBlockOptions{}
@@ -218,9 +221,24 @@ func (s *SQL) anyReserved(ctx context.Context, hashes []chainhash.Hash) (bool, e
 			raw[i] = hashes[i][:]
 		}
 
-		var found bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM block_id_reservations WHERE hash = ANY($1))`, raw).Scan(&found); err != nil {
+		// QueryContext, not QueryRowContext: the pool's retries and circuit breaker cover it.
+		res, err := s.db.QueryContext(ctx, `SELECT EXISTS (SELECT 1 FROM block_id_reservations WHERE hash = ANY($1))`, raw)
+		if err != nil {
 			return false, errors.NewStorageError("failed to look up the durable block-id reservations of a run of blocks", err)
+		}
+
+		defer func() { _ = res.Close() }()
+
+		var found bool
+
+		if res.Next() {
+			if err = res.Scan(&found); err != nil {
+				return false, errors.NewStorageError("failed to scan the durable block-id reservations of a run of blocks", err)
+			}
+		}
+
+		if err = res.Err(); err != nil {
+			return false, errors.NewStorageError("failed to read the durable block-id reservations of a run of blocks", err)
 		}
 
 		return found, nil

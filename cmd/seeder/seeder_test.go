@@ -219,11 +219,9 @@ func (s *passGateStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, _ uint32,
 	return nil, nil, nil
 }
 
-// Each pass opens the pieces itself, so each must check its own bytes. One pass is held
-// while the other reads the set to its end; then the last piece changes in a way that
-// keeps every count, and the held pass must fail its checksum. Each pass is held once.
-// The set is larger than the read-ahead blocks hold, so the held pass cannot have opened
-// the last piece before it changes.
+// Each pass opens the pieces itself, so each must check its own bytes: a pass held while the
+// other reads the set to its end must fail its checksum when the last piece changes with every
+// count kept. The set is larger than the read-ahead blocks hold, so the held pass has not opened that piece.
 func TestImportUTXOSet_EveryPassChecksItsOwnBytes(t *testing.T) {
 	for _, gateMulti := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held multi-record pass=%t", gateMulti), func(t *testing.T) {

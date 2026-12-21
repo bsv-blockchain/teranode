@@ -48,20 +48,22 @@ func (s *SQL) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks 
 
 	defer unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, errors.NewStorageError("begin lane map batch of %d blocks", len(work), err)
-	}
+	// RetryTx runs the transaction again after a lock conflict. A second run reads the rows the first
+	// may have committed and writes nothing for them, so a retry is safe; the count returned is that
+	// of the last attempt only.
+	var changed int
 
-	defer func() { _ = tx.Rollback() }()
+	err = s.db.RetryTx(ctx, nil, func(tx *sql.Tx) error {
+		changed = 0
 
-	changed, err := s.writeLaneMapBatchTx(ctx, tx, mode, work)
+		var txErr error
+
+		changed, txErr = s.writeLaneMapBatchTx(ctx, tx, mode, work)
+
+		return txErr
+	})
 	if err != nil {
 		return 0, asStorageError(err, "lane map batch of %d blocks", len(work))
-	}
-
-	if err = tx.Commit(); err != nil {
-		return 0, errors.NewStorageError("commit lane map batch of %d blocks", len(work), err)
 	}
 
 	return changed, nil
@@ -368,7 +370,7 @@ func (s *SQL) applyLaneMapBatch(ctx context.Context, tx *sql.Tx, plan *laneMapBa
 
 	for _, d := range plan.deletes {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM lane_map WHERE block_id = $1 AND lane = $2`, int64(d.BlockID), int(d.Lane)); err != nil {
-			return errors.NewStorageError("delete lane %d map rows of block %d", d.Lane, d.BlockID, err)
+			return storageTxError(err, "delete lane %d map rows of block %d", d.Lane, d.BlockID)
 		}
 	}
 
@@ -382,7 +384,7 @@ func (s *SQL) applyLaneMapBatch(ctx context.Context, tx *sql.Tx, plan *laneMapBa
 			`INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 			int64(r.BlockID), int(r.Lane), positionArg(r.First), positionArg(r.Last), positionArg(r.FirstHole), int(r.Tag), holeData,
 		); err != nil {
-			return errors.NewStorageError("insert lane %d map row %d to %d of block %d", r.Lane, r.First, r.Last, r.BlockID, err)
+			return storageTxError(err, "insert lane %d map row %d to %d of block %d", r.Lane, r.First, r.Last, r.BlockID)
 		}
 	}
 
@@ -551,7 +553,7 @@ func (s *SQL) blockHeights(ctx context.Context, tx *sql.Tx, changed []changedBlo
 			var id, height int64
 
 			if err = res.Scan(&id, &height, &highest); err != nil {
-				return nil, 0, errors.NewStorageError("scan the height of a block", err)
+				return nil, 0, storageTxError(err, "scan the height of a block")
 			}
 
 			heights[uint32(id)] = height //nolint:gosec // an ID read for a uint32 one
@@ -573,7 +575,7 @@ func (s *SQL) blockHeights(ctx context.Context, tx *sql.Tx, changed []changedBlo
 		}
 
 		if err != nil {
-			return nil, 0, errors.NewStorageError("read the height of block %d", c.blockID, err)
+			return nil, 0, storageTxError(err, "read the height of block %d", c.blockID)
 		}
 
 		heights[c.blockID] = height
@@ -606,7 +608,7 @@ func floorAnchorsUnder(ctx context.Context, tx *sql.Tx, height int64) (map[uint3
 		var id int64
 
 		if err = res.Scan(&id); err != nil {
-			return nil, errors.NewStorageError("scan a block ID under a lane floor", err)
+			return nil, storageTxError(err, "scan a block ID under a lane floor")
 		}
 
 		under[uint32(id)] = true //nolint:gosec // an ID read for a uint32 one

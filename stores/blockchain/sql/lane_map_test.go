@@ -2450,6 +2450,91 @@ func TestWriteLaneMapBatchRefusals(t *testing.T) {
 	})
 }
 
+// A lock conflict inside the batch's transaction is retried, and the second run writes the rows once.
+// Postgres only: there a trigger can raise one.
+func TestWriteLaneMapBatchRetriesALockConflict(t *testing.T) {
+	runLaneBatchTests(t, "conflict", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		f := newBatchFixture(t, ctx, newStore())
+		if f.s.engine != util.Postgres {
+			t.Skip("a SQLite trigger cannot raise a lock conflict")
+		}
+
+		// Retries are off on Postgres unless postgres_retryEnabled is set.
+		f.s.db.SetRetryConfig(usql.RetryConfig{MaxAttempts: 3, BaseDelay: time.Millisecond, Enabled: true})
+
+		for _, q := range []string{
+			`CREATE SEQUENCE lane_map_conflicts`,
+			`CREATE FUNCTION conflict_once() RETURNS trigger AS 'BEGIN IF nextval(''lane_map_conflicts'') = 1 THEN RAISE EXCEPTION ''injected conflict'' USING ERRCODE = ''deadlock_detected''; END IF; RETURN NULL; END' LANGUAGE plpgsql`,
+			`CREATE TRIGGER conflict_once BEFORE INSERT ON lane_map FOR EACH STATEMENT EXECUTE FUNCTION conflict_once()`,
+		} {
+			_, err := f.s.db.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+
+		before := countRows(t, f.s, `SELECT count(*) FROM lane_map`)
+
+		changed, err := f.s.WriteLaneMapBatch(ctx, lane.RowsInsert, []lane.BlockRowSet{
+			{BlockID: f.id(99), Rows: holedRows(t, 7, 1, 3)},
+			{BlockID: f.id(95), Rows: holedRows(t, 20, 1, 3)},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, changed, "the count is the last attempt's")
+		require.Equal(t, 2, countRows(t, f.s, `SELECT last_value FROM lane_map_conflicts`), "one conflict, then the insert")
+		require.Equal(t, before+2, countRows(t, f.s, `SELECT count(*) FROM lane_map`), "the rows are written once")
+	})
+}
+
+// Every statement of the batch's transaction returns the driver's error as it is, so that RetryTx can
+// classify it: an expired deadline is one it retries, and a storage error wrapped around it keeps the
+// text but not the type. Each statement runs here, on both engines, on a context that has expired.
+func TestWriteLaneMapBatchStatementsReturnDriverErrorsRaw(t *testing.T) {
+	runLaneBatchTests(t, "raw errors", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		f := newBatchFixture(t, ctx, newStore())
+
+		tx, err := f.s.db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+
+		defer func() { _ = tx.Rollback() }()
+
+		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer cancel()
+
+		row := holedRows(t, 7, 1, 3)[0]
+		changed := []changedBlock{{blockID: f.id(99), lanes: []uint8{7}}}
+
+		for name, run := range map[string]func() error{
+			"query the stored rows": func() error {
+				_, storedErr := f.s.storedBatchRows(expired, tx, []lane.BlockRowSet{{BlockID: f.id(10), Rows: []lane.MapRow{row}}})
+
+				return storedErr
+			},
+			"delete": func() error {
+				return f.s.applyLaneMapBatch(expired, tx, &laneMapBatchPlan{deletes: []lane.BlockMapRow{{BlockID: f.id(10), MapRow: lane.MapRow{Lane: 9}}}})
+			},
+			"insert": func() error {
+				return f.s.applyLaneMapBatch(expired, tx, &laneMapBatchPlan{inserts: []lane.BlockMapRow{{BlockID: f.id(99), MapRow: row}}})
+			},
+			"read the heights": func() error {
+				_, _, heightsErr := f.s.blockHeights(expired, tx, changed)
+
+				return heightsErr
+			},
+			"look for floors": func() error {
+				_, floorsErr := floorAnchorsUnder(expired, tx, 1)
+
+				return floorsErr
+			},
+		} {
+			err := run()
+			require.Error(t, err, name)
+			require.True(t, usql.IsRetriable(err), name)
+
+			var typed *errors.Error
+			require.False(t, errors.As(err, &typed), "%s: the driver's error is returned as it is", name)
+		}
+	})
+}
+
 // On Postgres a batch and a single-block insert of the same blocks, with the same rows, at the same
 // time both succeed and leave one set of rows.
 func TestWriteLaneMapBatchRacesASingleInsert(t *testing.T) {

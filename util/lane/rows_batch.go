@@ -1,7 +1,8 @@
 package lane
 
 // BlockRowSet is the map rows to write for one block, for a call that writes many blocks' rows at
-// once (blockchain.Store.WriteLaneMapBatch). Each row keeps its own tag.
+// once (blockchain.Store.WriteLaneMapBatch). Each row keeps its own tag. A block given no rows is
+// skipped, in either mode, and its stored rows are not checked.
 type BlockRowSet struct {
 	BlockID uint32
 	Rows    []MapRow

@@ -482,7 +482,7 @@ func storeHeaders(ctx context.Context, blockchainStore blockchain.Store, blocks 
 
 		switch {
 		case timedOut:
-			return errors.NewProcessingError("storing the headers at heights %d to %d ran out of time after %s, so none of them is stored", blocks[0].Height, blocks[len(blocks)-1].Height, seederDBTimeout, err)
+			return errors.NewProcessingError("storing the headers at heights %d to %d ran out of time after %s; a re-run skips the ones that are stored", blocks[0].Height, blocks[len(blocks)-1].Height, seederDBTimeout, err)
 		case err != nil && !errors.Is(err, errors.ErrBlockExists):
 			// An error that says a block exists leaves nothing written: the blocks go through
 			// StoreBlock, which skips what is stored.

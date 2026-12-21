@@ -51,7 +51,7 @@ If header processing is not skipped:
 
     - A `model.Block` object is created.
     - The block is added to a batch of 1,000. A full batch, and the last partial one, is stored in one transaction by the SQL blockchain store, which skips the leading blocks that are already stored, so a run again over a stopped one continues where it stopped. A store without that call, or a batch the SQL store cannot store that way, is stored block by block.
-    - Each batch, and each block stored on its own, has a 2 minute limit. A batch that runs out of time leaves none of itself stored, and the error names its first and last height.
+    - Each batch, and each block stored on its own, has a 2 minute limit on its database calls. A batch that runs out of time is an error that names its first and last height, and a run again skips the headers that are stored.
 4. The command keeps track of the number of headers processed and total transaction count.
 
 ### 2.3 Processing UTXOs

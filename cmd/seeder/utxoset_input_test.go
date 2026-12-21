@@ -1,6 +1,7 @@
 package seeder
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -191,12 +192,9 @@ func requireReadAheadsFull(t *testing.T, want int) {
 	}
 }
 
-// Close must stop the stream: a decoder left open would go on opening and
-// decompressing the remaining pieces for whoever still holds the reader, and a
-// read-ahead goroutine left running would go on reading the decoder. Each case
-// closes the stream at one point, hashed or not, and nothing may be left running.
-// The large set holds more than the blocks can, so closing part-way through it
-// finds every goroutine waiting with full blocks.
+// Close must stop the stream: a decoder or a read-ahead goroutine left running would go on reading
+// the pieces for whoever holds the reader. Each case closes the stream at one point, hashed or not,
+// and nothing may be left running.
 func TestUTXOSetStream_CloseStopsReading(t *testing.T) {
 	plain := writeCompleteSnapshotFile(t, benchWrappers("close", 3000, 0))
 	zstFile, _ := compressedSnapshot(t, plain, 0)
@@ -325,6 +323,10 @@ func TestUTXOSetStream_VerifyNeedsTheEnd(t *testing.T) {
 			require.ErrorContains(t, s.verify(hex.EncodeToString(make([]byte, sha256.Size)), path), "checksum mismatch")
 		})
 	}
+
+	// A read error is no end: the checksum of what was read is not looked at, even when it matches.
+	failed := &utxoSetStream{reader: bufio.NewReader(iotest.ErrReader(errors.NewProcessingError("the read failed"))), sum: sha256.New()}
+	require.ErrorContains(t, failed.verify(hex.EncodeToString(failed.sum.Sum(nil)), "a failing file"), "did not end cleanly")
 }
 
 // within runs fn and fails the test, naming what, when it has not returned in five seconds.

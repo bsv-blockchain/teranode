@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
@@ -197,12 +198,13 @@ func (c *countingHeaderStore) StoreBlock(ctx context.Context, block *model.Block
 	return c.Store.StoreBlock(ctx, block, peerID, opts...)
 }
 
-// batchingHeaderStore passes StoreSeedHeaders on to the SQL store under it, or answers refuse, and
-// counts the runs.
+// batchingHeaderStore passes StoreSeedHeaders on to the SQL store under it, or answers refuse, or
+// answers that a block exists, and counts the runs.
 type batchingHeaderStore struct {
 	*countingHeaderStore
-	refuse bool
-	runs   int
+	refuse      bool
+	blockExists bool
+	runs        int
 }
 
 func (b *batchingHeaderStore) StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (bool, error) {
@@ -212,11 +214,16 @@ func (b *batchingHeaderStore) StoreSeedHeaders(ctx context.Context, blocks []*mo
 		return false, nil
 	}
 
+	if b.blockExists {
+		return false, errors.NewBlockExistsError("a block of the run is stored")
+	}
+
 	return b.Store.(seedHeaderStorer).StoreSeedHeaders(ctx, blocks, peerID, opts...)
 }
 
 // processHeaders stores a re-run over a prefix that ends part way through a batch, whether the store
-// takes a run, refuses it, or has no StoreSeedHeaders, and ends with every block stored once.
+// takes a run, refuses it, answers that a block exists, or has no StoreSeedHeaders, and ends with every
+// block stored once.
 func TestProcessHeaders_StoresInBatchesAndResumesOverAStoredPrefix(t *testing.T) {
 	lowerSeedHeadersBatch(t, 4)
 
@@ -238,6 +245,14 @@ func TestProcessHeaders_StoresInBatchesAndResumesOverAStoredPrefix(t *testing.T)
 			name: "a store that refuses the run",
 			wrap: func(store blockchain_store.Store) (blockchain_store.Store, func() (int, int)) {
 				wrapped := &batchingHeaderStore{countingHeaderStore: &countingHeaderStore{Store: store}, refuse: true}
+
+				return wrapped, func() (int, int) { return wrapped.storeBlockCalls, wrapped.runs }
+			},
+		},
+		{
+			name: "a store whose run answers that a block exists",
+			wrap: func(store blockchain_store.Store) (blockchain_store.Store, func() (int, int)) {
+				wrapped := &batchingHeaderStore{countingHeaderStore: &countingHeaderStore{Store: store}, blockExists: true}
 
 				return wrapped, func() (int, int) { return wrapped.storeBlockCalls, wrapped.runs }
 			},
