@@ -1217,8 +1217,8 @@ func TestSeedWorkerCounts(t *testing.T) {
 	require.Equal(t, []int{7, 9}, []int{workers, multi})
 }
 
-// runBounded reports timedOut when the call returns an error and its context has met its deadline,
-// whatever the error says, and not otherwise.
+// runBounded reports timedOut when the call returns an error and its context's Err is
+// context.DeadlineExceeded, whatever the error says, and not otherwise.
 func TestRunBounded(t *testing.T) {
 	saved := seederDBTimeout
 	seederDBTimeout = 50 * time.Millisecond
