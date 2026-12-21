@@ -144,7 +144,11 @@ type BlockAssembler struct {
 	// pendingReloadHeld is set while the unmined transactions are not loaded: from a failed reload,
 	// or a start that left the load to a reset, until a reload succeeds. Mining candidates are
 	// coinbase-only meanwhile (unminedPoolOut), and the held count reads full.
-	pendingReloadHeld     atomic.Bool
+	pendingReloadHeld atomic.Bool
+	// poolResets counts the starts and ends of the subtree processor's resets, so it is odd while
+	// one runs. A mining candidate compares it across its read of the template data, because a
+	// reset can empty the pool, fail and be retried within that read. Resets run one at a time.
+	poolResets            atomic.Uint64
 	unminedReloadValidate atomic.Bool
 	unminedReloadFailedAt atomic.Int64
 
@@ -1443,15 +1447,22 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 		b.bestTipResetReplayPending.Store(true)
 	}
 
+	b.poolResets.Add(1)
+
 	resp = b.subtreeProcessor.Reset(baBestBlockHeader, moveBackBlocks, moveForwardBlocks, useFastForwardReset, postProcessFn)
+
+	// A reset that emptied the pool and failed before its reload ran, or in it, left no note of
+	// the missing pool: the one inside postProcessFn runs only when the reload returns an error.
+	if resp.Err != nil && resp.Rotated && !reloadRan.Load() && ctx.Err() == nil {
+		b.noteFailedUnminedReload(shouldValidateInputs)
+	}
+
+	// The count ends after the note, so a candidate that read data around the reset sees either the
+	// flag or a changed count.
+	b.poolResets.Add(1)
+
 	if resp.Err != nil {
 		b.logger.Errorf("[BlockAssembler][Reset] resetting error resetting subtree processor: %v", resp.Err)
-
-		// A reset that emptied the pool and failed before its reload ran, or in it, left no note of
-		// the missing pool: the one inside postProcessFn runs only when the reload returns an error.
-		if resp.Rotated && !reloadRan.Load() && ctx.Err() == nil {
-			b.noteFailedUnminedReload(shouldValidateInputs)
-		}
 
 		if !resp.Rotated {
 			// The subtree processor failed before its tx map rotation, so it still holds its
@@ -3386,10 +3397,12 @@ func (b *BlockAssembler) getMiningCandidate(ctx context.Context, hold ...*subtre
 		return b.generateEmptyBlockCandidate(ctx, chainTipHeader, chainTipMeta.Height)
 	}
 
-	// The unmined transactions are not all loaded, so a transaction taken in since may spend one that
-	// is not, and a template that held it without its parent is not a valid block. Hand out a
-	// coinbase-only template until a reload succeeds (see emptyCandidateWithoutPool).
-	if b.unminedPoolOut() {
+	// The unmined transactions are not all loaded, or a reset is running, so a transaction taken in
+	// since may spend one that is not, and a template that held it without its parent is not a valid
+	// block. Hand out a coinbase-only template until a reload succeeds (see emptyCandidateWithoutPool).
+	// The count is read before the flag: a reset that ends in between changes it.
+	resets := b.poolResets.Load()
+	if b.unminedPoolOut() || resets%2 == 1 {
 		return b.emptyCandidateWithoutPool(ctx, baBestBlockHeader, baBestBlockHeight)
 	}
 
@@ -3426,10 +3439,11 @@ func (b *BlockAssembler) getMiningCandidate(ctx context.Context, hold ...*subtre
 		}
 	}
 
-	// Reading the data can wait up to 5 s for the subtree processor, and a reset can fail its reload
-	// meanwhile, after which the data can hold a new child without its parent. The check above
-	// came before that wait.
-	if b.unminedPoolOut() {
+	// Reading the data can wait up to 5 s for the subtree processor, and a reset can empty the pool
+	// meanwhile, even fail and be retried, after which the data can hold a new child without its
+	// parent. A changed count means one ran since the check above, and its failure note may not be
+	// set yet.
+	if b.unminedPoolOut() || b.poolResets.Load() != resets {
 		return b.emptyCandidateWithoutPool(ctx, baBestBlockHeader, baBestBlockHeight)
 	}
 

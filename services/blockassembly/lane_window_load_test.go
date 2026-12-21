@@ -973,8 +973,12 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 			return !ba.unminedReloadPending.Load() && !ba.unminedPoolOut() && ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined)
 		}, 30*time.Second, 50*time.Millisecond, "the reset onto the block assembly already stands on loads the unmined transactions")
 
-		_, subtrees, err = ba.GetMiningCandidate(t.Context())
-		require.NoError(t, err)
+		// Candidates stay coinbase-only until the reset has returned, which is just after its reload.
+		require.Eventually(t, func() bool {
+			_, subtrees, err = ba.GetMiningCandidate(t.Context())
+
+			return err == nil && len(subtrees) > 0
+		}, 30*time.Second, 50*time.Millisecond, "the candidate carries the pool once the reset ended")
 		require.Equal(t, []chainhash.Hash{unmined, child}, candidateTxHashes(subtrees), "the parent comes before its child")
 	})
 

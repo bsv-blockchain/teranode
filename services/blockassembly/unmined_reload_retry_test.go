@@ -601,42 +601,191 @@ func TestReset_FailureAfterTheRotationLeavesThePoolOut(t *testing.T) {
 	}
 }
 
-// readFailsReloadSubtreeProcessor counts the reads of the template data. It can fail the unmined
-// reload during a read, which can wait for the subtree processor, and then returns data that holds a
-// transaction.
+// readFailsReloadSubtreeProcessor counts the reads of the template data and runs onRead inside each,
+// where a reload or a reset can happen while a candidate waits for the subtree processor. Its Reset
+// stands in for the processor's when resetFn is set.
 type readFailsReloadSubtreeProcessor struct {
 	subtreeprocessor.Interface
 
-	ba    *BlockAssembler
-	data  *subtreeprocessor.PrecomputedMiningData
-	fail  bool
-	reads atomic.Int32
+	data    *subtreeprocessor.PrecomputedMiningData
+	onRead  func()
+	resetFn func(postProcess func() error) subtreeprocessor.ResetResponse
+	reads   atomic.Int32
 }
 
 func (s *readFailsReloadSubtreeProcessor) GetPrecomputedMiningData() *subtreeprocessor.PrecomputedMiningData {
 	s.reads.Add(1)
 
-	if s.fail {
-		s.ba.noteFailedUnminedReload(false)
+	if s.onRead != nil {
+		s.onRead()
 	}
 
 	return s.data
 }
 
-// A candidate is coinbase-only while the unmined transactions are not loaded: when that is known
-// before the template data is read, which is then not read, and when a reload fails during the read,
-// after which the data can hold a new child without its parent.
+func (s *readFailsReloadSubtreeProcessor) Reset(header *model.BlockHeader, moveBack, moveForward []*model.Block, fastForward bool, postProcess func() error) subtreeprocessor.ResetResponse {
+	if s.resetFn == nil {
+		return s.Interface.Reset(header, moveBack, moveForward, fastForward, postProcess)
+	}
+
+	return s.resetFn(postProcess)
+}
+
+// heldReset is a reset that block assembly runs whose subtree processor Reset waits to be released,
+// and then fails after the tx map rotation.
+type heldReset struct {
+	entered chan struct{}
+	release chan struct{}
+	done    chan struct{}
+}
+
+func newHeldReset() *heldReset {
+	return &heldReset{entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
+}
+
+func (h *heldReset) reset(t *testing.T, postProcess func() error) subtreeprocessor.ResetResponse {
+	close(h.entered)
+
+	select {
+	case <-h.release:
+	case <-time.After(10 * time.Second):
+		t.Error("the held reset was never released")
+	}
+
+	return subtreeprocessor.ResetResponse{Err: errors.NewServiceError("the reset failed after the rotation"), Rotated: true}
+}
+
+// start runs the reset in a goroutine and waits until its Reset is entered.
+func (h *heldReset) start(t *testing.T, ba *BlockAssembler, tip *model.BlockHeader) {
+	go func() {
+		defer close(h.done)
+
+		_, _ = ba.resetToBlockWithResponse(t.Context(), tip, 0, true)
+	}()
+
+	h.waitEntered(t)
+}
+
+func (h *heldReset) waitEntered(t *testing.T) {
+	select {
+	case <-h.entered:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the reset never reached the subtree processor")
+	}
+}
+
+func (h *heldReset) finish(t *testing.T) {
+	close(h.release)
+
+	select {
+	case <-h.done:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the held reset did not end")
+	}
+}
+
+// A candidate is coinbase-only while the unmined transactions are not loaded, and while a reset
+// overlaps its read of the template data: a reset can empty the pool, fail and be retried within
+// that read, or fail without having been noted yet.
 func TestGetMiningCandidate_CoinbaseOnlyWhileThePoolIsOut(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		outBefore    bool
-		failInRead   bool
+		name string
+		// arrange sets the case up before the candidate is asked for, and returns what runs after it.
+		arrange      func(t *testing.T, ba *BlockAssembler, spy *readFailsReloadSubtreeProcessor, tip *model.BlockHeader) func()
 		wantNumTxs   uint32
 		wantDataRead int32
 	}{
-		{name: "out before the read", outBefore: true, wantNumTxs: 0, wantDataRead: 0},
-		{name: "the reload fails during the read", failInRead: true, wantNumTxs: 0, wantDataRead: 1},
-		{name: "loaded", wantNumTxs: 1, wantDataRead: 1},
+		{
+			name: "out before the read",
+			arrange: func(_ *testing.T, ba *BlockAssembler, _ *readFailsReloadSubtreeProcessor, _ *model.BlockHeader) func() {
+				ba.noteFailedUnminedReload(false)
+
+				return func() {}
+			},
+			wantNumTxs: 0, wantDataRead: 0,
+		},
+		{
+			name: "the reload fails during the read",
+			arrange: func(_ *testing.T, ba *BlockAssembler, spy *readFailsReloadSubtreeProcessor, _ *model.BlockHeader) func() {
+				spy.onRead = func() { ba.noteFailedUnminedReload(false) }
+
+				return func() {}
+			},
+			wantNumTxs: 0, wantDataRead: 1,
+		},
+		{
+			name: "a reset fails and its retry succeeds during the read",
+			arrange: func(t *testing.T, ba *BlockAssembler, spy *readFailsReloadSubtreeProcessor, tip *model.BlockHeader) func() {
+				calls := 0
+				spy.resetFn = func(postProcess func() error) subtreeprocessor.ResetResponse {
+					calls++
+					if calls == 1 {
+						return subtreeprocessor.ResetResponse{Err: errors.NewServiceError("the reset failed after the rotation"), Rotated: true}
+					}
+
+					return subtreeprocessor.ResetResponse{Err: postProcess(), Rotated: true}
+				}
+				spy.onRead = func() {
+					for range 2 {
+						_, _ = ba.resetToBlockWithResponse(t.Context(), tip, 0, true)
+					}
+				}
+
+				return func() {
+					require.Equal(t, 2, calls)
+					require.False(t, ba.unminedPoolOut(), "the retry loaded the pool before the second check")
+				}
+			},
+			wantNumTxs: 0, wantDataRead: 1,
+		},
+		{
+			name: "a reset has failed and is not noted yet",
+			arrange: func(t *testing.T, ba *BlockAssembler, spy *readFailsReloadSubtreeProcessor, tip *model.BlockHeader) func() {
+				held := newHeldReset()
+				spy.resetFn = func(postProcess func() error) subtreeprocessor.ResetResponse { return held.reset(t, postProcess) }
+				spy.onRead = func() { held.start(t, ba, tip) }
+
+				return func() {
+					require.False(t, ba.unminedPoolOut(), "the failed reset is not noted yet")
+					held.finish(t)
+					require.True(t, ba.unminedPoolOut(), "the failed reset is noted")
+				}
+			},
+			wantNumTxs: 0, wantDataRead: 1,
+		},
+		{
+			name: "a reset runs as the request arrives",
+			arrange: func(t *testing.T, ba *BlockAssembler, spy *readFailsReloadSubtreeProcessor, tip *model.BlockHeader) func() {
+				held := newHeldReset()
+				spy.resetFn = func(postProcess func() error) subtreeprocessor.ResetResponse { return held.reset(t, postProcess) }
+				held.start(t, ba, tip)
+
+				return func() { held.finish(t) }
+			},
+			wantNumTxs: 0, wantDataRead: 0,
+		},
+		{
+			name: "a reset finished before the request",
+			arrange: func(t *testing.T, ba *BlockAssembler, spy *readFailsReloadSubtreeProcessor, tip *model.BlockHeader) func() {
+				spy.resetFn = func(postProcess func() error) subtreeprocessor.ResetResponse {
+					return subtreeprocessor.ResetResponse{Err: postProcess(), Rotated: true}
+				}
+
+				_, err := ba.resetToBlockWithResponse(t.Context(), tip, 0, true)
+				require.NoError(t, err)
+				require.False(t, ba.unminedPoolOut())
+
+				return func() {}
+			},
+			wantNumTxs: 1, wantDataRead: 1,
+		},
+		{
+			name: "loaded",
+			arrange: func(*testing.T, *BlockAssembler, *readFailsReloadSubtreeProcessor, *model.BlockHeader) func() {
+				return func() {}
+			},
+			wantNumTxs: 1, wantDataRead: 1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			initPrometheusMetrics()
@@ -645,6 +794,7 @@ func TestGetMiningCandidate_CoinbaseOnlyWhileThePoolIsOut(t *testing.T) {
 			ba := items.blockAssembler
 			genesis := genesisHeader(t, items)
 			ba.setBestBlockHeader(genesis, 0)
+			ba.subtreeProcessor.InitCurrentBlockHeader(genesis)
 
 			tree, err := subtreepkg.NewTreeByLeafCount(2)
 			require.NoError(t, err)
@@ -653,22 +803,20 @@ func TestGetMiningCandidate_CoinbaseOnlyWhileThePoolIsOut(t *testing.T) {
 
 			spy := &readFailsReloadSubtreeProcessor{
 				Interface: ba.subtreeProcessor,
-				ba:        ba,
 				data:      &subtreeprocessor.PrecomputedMiningData{PreviousHeader: genesis, Subtrees: []*subtreepkg.Subtree{tree}, UpdatedAt: time.Now()},
-				fail:      tc.failInRead,
 			}
 			ba.subtreeProcessor = spy
 			ba.setCurrentRunningState(StateRunning)
 
-			if tc.outBefore {
-				ba.noteFailedUnminedReload(false)
-			}
+			after := tc.arrange(t, ba, spy, genesis)
 
 			candidate, candidateSubtrees, err := ba.GetMiningCandidate(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, tc.wantNumTxs, candidate.NumTxs)
 			require.Equal(t, tc.wantNumTxs == 0, len(candidateSubtrees) == 0)
 			require.Equal(t, tc.wantDataRead, spy.reads.Load())
+
+			after()
 		})
 	}
 }

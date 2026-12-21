@@ -212,11 +212,12 @@ func (b *BlockAssembler) unminedPoolOut() bool {
 	return b.pendingReloadHeld.Load()
 }
 
-// emptyCandidateWithoutPool is the mining candidate while unminedPoolOut: a coinbase-only template
-// on the given tip. A transaction taken in since the pool went out can spend one that is not loaded,
-// and a template that held it without its parent would not be a valid block.
+// emptyCandidateWithoutPool is the mining candidate while unminedPoolOut, or while a reset ran
+// during the read of the template data: a coinbase-only template on the given tip. A transaction
+// taken in since the pool went out can spend one that is not loaded, and a template that held it
+// without its parent would not be a valid block.
 func (b *BlockAssembler) emptyCandidateWithoutPool(ctx context.Context, header *model.BlockHeader, height uint32) (*model.MiningCandidate, []*subtree.Subtree, error) {
-	b.logger.Warnf("[GetMiningCandidate] the unmined transactions are not loaded, because a reload failed or was left to a later reset, so a coinbase-only template on %s is returned until a reload succeeds", header.Hash())
+	b.logger.Warnf("[GetMiningCandidate] the unmined transactions are not loaded, or a reset ran while the template was read, so a coinbase-only template on %s is returned", header.Hash())
 
 	return b.generateEmptyBlockCandidate(ctx, header, height)
 }

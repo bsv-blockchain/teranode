@@ -128,7 +128,7 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 
 **BA-CANDIDATE-011.** The service SHALL expose `GetCandidateBlock`, which returns the full Bitcoin-wire-format block bytes for a previously issued candidate identified by ID. The operation MUST return `NotFound` if the candidate ID has expired or is unknown.
 
-**BA-CANDIDATE-012.** While a reload of the unmined transactions has failed, or a start left it to a later reset, the service MUST return a coinbase-only candidate until a reload succeeds, because a transaction taken in meanwhile may spend one that is not loaded.
+**BA-CANDIDATE-012.** While a reload of the unmined transactions has failed, or a start left it to a later reset, the service MUST return a coinbase-only candidate until a reload succeeds, because a transaction taken in meanwhile may spend one that is not loaded. A candidate whose read of the template data overlaps a reset MUST be coinbase-only too.
 
 ### Mining Solution Contract (`BA-SOLUTION-NNN`)
 
