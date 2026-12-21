@@ -1,6 +1,7 @@
 package teranodecli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -1013,6 +1014,28 @@ func TestRunLaneConversionNumbersAMinedBlockWithoutRows(t *testing.T) {
 	require.Error(t, err, out)
 	require.Contains(t, out, string(audit.BlocksGapMined), "a store whose conversion writes nothing")
 	require.Empty(t, c.segments())
+}
+
+// A cancelled context stops the coinbase row fill with its error, writing no row and printing no
+// summary, whether it writes or only counts.
+func TestFillCoinbaseRowsReturnsACancelledContext(t *testing.T) {
+	for _, write := range []bool{true, false} {
+		t.Run(fmt.Sprintf("write %t", write), func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+
+			ctx, cancel := context.WithCancel(c.ctx)
+			cancel()
+
+			var out bytes.Buffer
+
+			fill, err := fillCoinbaseRows(ctx, c.chain, []audit.Block{{ID: c.first, Height: 1, MinedSet: true}, {ID: c.second, Height: 2, MinedSet: true}}, write, &out)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, coinbaseFill{}, fill)
+			require.Empty(t, out.String())
+			require.Empty(t, c.coinbaseRow(c.first))
+			require.Empty(t, c.coinbaseRow(c.second))
+		})
+	}
 }
 
 // A dry run on a store whose conversion writes positions says what a run would write, and writes

@@ -493,14 +493,26 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 
 		lanes[r.Lane] = true
 
-		if _, err = tx.ExecContext(ctx,
-			`DELETE FROM lane_floor WHERE lane = $1 AND EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $2)`,
-			int(r.Lane), height,
-		); err != nil {
+		if err = deleteLaneFloorsFrom(ctx, tx, r.Lane, height); err != nil {
 			return floorDeleteError(err, "delete lane %d floors at or above block %d", r.Lane, blockID)
 		}
 	}
 
+	return addLateRows(ctx, tx, fmt.Sprintf("block %d", blockID))
+}
+
+// deleteLaneFloorsFrom deletes a lane's floors anchored at a block of at least height.
+func deleteLaneFloorsFrom(ctx context.Context, tx *sql.Tx, laneNum uint8, height int64) error {
+	_, err := tx.ExecContext(ctx,
+		`DELETE FROM lane_floor WHERE lane = $1 AND EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $2)`,
+		int(laneNum), height)
+
+	return err
+}
+
+// addLateRows adds one to the late-rows count, in the transaction of the late insert, which holds the
+// floor lock. what names the insert in the error.
+func addLateRows(ctx context.Context, tx *sql.Tx, what string) error {
 	count, err := laneLateRows(ctx, tx)
 	if err != nil {
 		return err
@@ -513,7 +525,7 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 		`INSERT INTO state (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP`,
 		laneLateRowsKey, data[:],
 	); err != nil {
-		return errors.NewStorageError("count block %d's late lane map rows", blockID, err)
+		return errors.NewStorageError("count %s's late lane map rows", what, err)
 	}
 
 	return nil

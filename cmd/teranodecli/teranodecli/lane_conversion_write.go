@@ -111,6 +111,11 @@ func fillCoinbaseRows(ctx context.Context, src laneConversionChain, blocks []aud
 		return coinbaseFill{}, err
 	}
 
+	// The loop above stops early on a cancelled context, which g.Wait may not report.
+	if err := ctx.Err(); err != nil {
+		return coinbaseFill{}, err
+	}
+
 	fill := coinbaseFill{present: present.Load(), added: added.Load(), left: left.Load()}
 
 	verb := "added"

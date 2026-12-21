@@ -368,12 +368,17 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		tally.Inc(audit.BlockIDsUnreadable, 1)
 	}
 
-	// A record naming one block and one height has its height judged, which a seeded coinbase needs.
-	// An unreadable heights bin leaves Height 0, so the record is judged as it was without it.
+	// A seeded record names block ID 0 and its height, which a seeded coinbase is judged at: the
+	// greatest height among its block ID 0 entries, as the utxoset audit reads it. Unreadable bins
+	// or lists of different lengths leave Height 0, so the record is judged as it was without it.
 	var height uint32
 
-	if heights, heightsOK := binUint32s(bins[fields.BlockHeights.String()]); readable && heightsOK && len(blockIDs) == 1 && len(heights) == 1 {
-		height = heights[0]
+	if heights, heightsOK := binUint32s(bins[fields.BlockHeights.String()]); readable && heightsOK && len(blockIDs) == len(heights) {
+		for i, id := range blockIDs {
+			if id == 0 {
+				height = max(height, heights[i])
+			}
+		}
 	}
 
 	tally.Add(audit.Record{

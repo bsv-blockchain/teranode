@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -56,6 +57,82 @@ type FloorSource interface {
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+}
+
+// BoundedFloorSource gives each call to Source at most Timeout.
+type BoundedFloorSource struct {
+	Source  FloorSource
+	Timeout time.Duration
+}
+
+func (b BoundedFloorSource) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.GetBlockHeader(ctx, blockHash)
+}
+
+func (b BoundedFloorSource) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.GetBlockHeaders(ctx, blockHash, numberOfHeaders)
+}
+
+func (b BoundedFloorSource) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.GetBlockByID(ctx, id)
+}
+
+func (b BoundedFloorSource) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.CheckBlockIsAncestorOfBlock(ctx, blockIDs, blockHash)
+}
+
+func (b BoundedFloorSource) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneMapRows(ctx, blockID)
+}
+
+func (b BoundedFloorSource) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneMapRowsEndingAboveFloors(ctx, bounds)
+}
+
+func (b BoundedFloorSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (b BoundedFloorSource) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+func (b BoundedFloorSource) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.NewestLaneFloors(ctx, belowHeight)
+}
+
+func (b BoundedFloorSource) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
 }
 
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.

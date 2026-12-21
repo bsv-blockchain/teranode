@@ -113,7 +113,8 @@ func usage(msg string) {
 //
 // Side effects:
 //   - Starts a profiler server.
-//   - Processes headers and UTXOs concurrently, except at utxostore_laneMigration shadow, where the headers go first.
+//   - Processes headers and UTXOs concurrently, except that the headers go first at utxostore_laneMigration
+//     shadow and lanes, and on SQLite at off when the store already holds an earlier seed's records.
 //   - Handles system signals for graceful termination.
 //   - Prints messages to stdout.
 //

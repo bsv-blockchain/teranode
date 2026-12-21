@@ -31,6 +31,7 @@ import (
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -303,6 +304,20 @@ func newSeedFixture(t *testing.T, migration settings.LaneMigration, tipHeight ui
 
 	f.writeHeaders(headerRecords)
 	f.writeSet()
+
+	// Spend 100 block IDs first, so the blocks above genesis get their height plus 100 as their ID
+	// and an ID cannot pass for a height.
+	chainStore, err := blockchainsql.New(ulogger.TestLogger{}, s.BlockChain.StoreURL, s)
+	require.NoError(t, err)
+
+	for i := range 100 {
+		_, err = chainStore.AssignBlockID(t.Context(), &chainhash.Hash{0xAB, byte(i)})
+		require.NoError(t, err)
+	}
+
+	_, err = chainStore.ClearBlockIDReservations(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, chainStore.Close(t.Context()))
 
 	return f
 }
@@ -1383,6 +1398,22 @@ func (s *blockingStore) ReleaseLaneLease(ctx context.Context, req blockchainopti
 	return s.Store.ReleaseLaneLease(ctx, req)
 }
 
+func (s *blockingStore) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if err := s.wait(ctx, "GetBlockHeaders"); err != nil {
+		return nil, nil, err
+	}
+
+	return s.Store.GetBlockHeaders(ctx, hash, count)
+}
+
+func (s *blockingStore) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if err := s.wait(ctx, "GetBlockHeader"); err != nil {
+		return nil, nil, err
+	}
+
+	return s.Store.GetBlockHeader(ctx, hash)
+}
+
 func (s *blockingStore) GetBlockHeadersByHeight(ctx context.Context, lo, hi uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
 	if err := s.wait(ctx, "GetBlockHeadersByHeight"); err != nil {
 		return nil, nil, err
@@ -1391,16 +1422,17 @@ func (s *blockingStore) GetBlockHeadersByHeight(ctx context.Context, lo, hi uint
 	return s.Store.GetBlockHeadersByHeight(ctx, lo, hi)
 }
 
-func (s *blockingStore) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error {
-	if err := s.wait(ctx, "InsertLaneMapRows"); err != nil {
-		return err
+func (s *blockingStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error) {
+	if err := s.wait(ctx, "WriteLaneMapBatch"); err != nil {
+		return 0, err
 	}
 
-	return s.Store.InsertLaneMapRows(ctx, blockID, rows)
+	return s.Store.WriteLaneMapBatch(ctx, mode, blocks)
 }
 
 // Each blockchain store call the seed's lanes make fails once the bound passes when it never
-// answers, except the lease release, which only logs and lets the lease lapse.
+// answers, except the lease release and the floor step's reads, which only log and let the seed
+// complete.
 func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 	saved := seederDBTimeout
 	require.Equal(t, 2*time.Minute, saved, "the bound in production")
@@ -1434,14 +1466,20 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 		{"OpenLaneLease", 1, false, true, false},
 		{"ReleaseLaneLease", 1, false, false, false},
 		{"GetBlockHeadersByHeight", 1, true, true, false},
-		{"InsertLaneMapRows", 1, true, true, false},
+		{"WriteLaneMapBatch", 1, true, true, false},
 		{"SetState", 1, true, true, false},
+		{"GetBlockHeaders", 1, true, false, false},
+		{"GetBlockHeader", 1, true, false, false},
 	}
 
 	for _, c := range cases {
 		t.Run(c.block+" "+strconv.FormatInt(c.nth, 10)+map[bool]string{true: " pending", false: ""}[c.pending], func(t *testing.T) {
 			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
-			ctx := context.Background()
+
+			// An unbounded blocked call ends at this deadline, so it fails the test by name instead of hanging.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
 			bc := f.blockchainStore()
 			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
 
@@ -1468,7 +1506,13 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 				if c.block == "GetBlockHeadersByHeight" {
 					_, err = readSeededBlockIDs(ctx, store, f.tip, f.tipH)
 				} else {
-					err = writeSeededRows(ctx, ulogger.TestLogger{}, store, lanes, &utxoSetTip{hash: f.tip, height: f.tipH}, f.settings.LaneDepth())
+					// The floor step needs a depth below the tip's height of 8.
+					depth := f.settings.LaneDepth()
+					if c.block == "GetBlockHeaders" || c.block == "GetBlockHeader" {
+						depth = 3
+					}
+
+					err = writeSeededRows(ctx, ulogger.TestLogger{}, store, lanes, &utxoSetTip{hash: f.tip, height: f.tipH}, depth)
 				}
 			} else {
 				_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, f.settings, f.tip, f.grantRecords())
@@ -1898,10 +1942,8 @@ func TestSeederSeedsAFileOfOnlyCoinbases(t *testing.T) {
 	f.requireStamped(grant)
 }
 
-// The lane reader, loading the rows a seed wrote the way a process does at start, answers a
-// seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then,
-// also one far below the tip, which a start with no stored floor folds; a seeded coinbase is judged
-// by its row and by the floor like any other parent, and no block above genesis is without rows.
+// The lane reader answers a seeded parent, a coinbase included, by its row or by the floor, and the
+// pruner's lane rule settles it once its block is deep enough; no block above genesis is without rows.
 func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	const tipHeight = 400
 
@@ -2037,8 +2079,12 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, metas, 1)
 
+	rows, err := f.blockchainStore().LaneMapRows(ctx, metas[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, []lane.MapRow{{Lane: lane.CoinbaseLane, First: uint64(metas[0].ID), Last: uint64(metas[0].ID), Tag: lane.RowTagSeededRange}}, rows)
+
 	// The seed stored the first floors at the anchor the lane depth below the tip, for the seed's lane
-	// and the coinbase lane, and the coinbase lane's floor lists nothing.
+	// and the coinbase lane.
 	bc := f.blockchainStore()
 	anchorID := f.blockIDs()[tipHeight-100]
 
@@ -2058,7 +2104,15 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 
 	coinbaseFloor, err := bc.LaneFloor(ctx, lane.CoinbaseLane, anchorID)
 	require.NoError(t, err)
-	require.Empty(t, coinbaseFloor.Listed, "every coinbase at or below the anchor is taken, none is stuck")
+
+	// The 100 block IDs the fixture spent hold no block, so no coinbase takes positions 1 to 100;
+	// every coinbase at or below the anchor is taken, none is stuck.
+	listed, err := coinbaseFloor.Check()
+	require.NoError(t, err)
+
+	unused := roaring64.New()
+	unused.AddRange(1, 101)
+	require.True(t, unused.Equals(listed), "listed %v", listed)
 
 	// A reader built from the stored floors gives the answers of one built with none, at the seed's
 	// lane depth and at a smaller and a larger one, and the first reads no block below the walk's
@@ -2174,9 +2228,8 @@ func (s floorInsertStore) InsertLaneFloors(ctx context.Context, anchorBlockID ui
 }
 
 // The seed stores the first lane floors after its last row. A failed insert is logged and the seed
-// completes; a cancelled context leaves the seed not recorded complete, and a re-run writes the
-// same rows as nothing, without a late row, and stores the floors; a chain no taller than the lane
-// depth gets none.
+// completes; a cancelled context leaves it not recorded complete, and a re-run stores the floors
+// without a late row; a chain no taller than the lane depth gets none.
 func TestSeederStoresItsFirstLaneFloors(t *testing.T) {
 	ctx := context.Background()
 	heights := []uint32{50, 200, 250, 390, 395, 300, 50, 120, 130, 140, 150, 160, 170, 396}
@@ -2282,6 +2335,136 @@ func TestSeederStoresItsFirstLaneFloors(t *testing.T) {
 			f.requireStamped(f.recordedGrant())
 		})
 	}
+}
+
+// failBatchStore fails its failAt-th WriteLaneMapBatch call, as a seed killed between batches stops.
+type failBatchStore struct {
+	blockchain_store.Store
+	failAt int64
+	calls  atomic.Int64
+}
+
+func (s *failBatchStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error) {
+	if s.calls.Add(1) == s.failAt {
+		return 0, errors.NewStorageError("stopped at batch %d", s.failAt)
+	}
+
+	return s.Store.WriteLaneMapBatch(ctx, mode, blocks)
+}
+
+// storeSideBlock stores a block at height 1 beside the fixture's own, before any seed, so that every
+// block ID of the seeded chain differs from its height.
+func (f *seedFixture) storeSideBlock() {
+	f.t.Helper()
+
+	ctx := context.Background()
+	bc := f.blockchainStore()
+
+	genesis, err := bc.GetBlockByID(ctx, 0)
+	require.NoError(f.t, err)
+
+	cb := makeCoinbaseTx(f.t, 201, 202)
+	side := &model.Block{
+		Header: &model.BlockHeader{Version: 1, Timestamp: 1700000001, Nonce: 777, HashPrevBlock: genesis.Header.Hash(),
+			HashMerkleRoot: cb.TxIDChainHash(), Bits: genesis.Header.Bits},
+		CoinbaseTx:       cb,
+		TransactionCount: 3,
+		Height:           1,
+	}
+
+	_, _, err = bc.StoreBlock(ctx, side, "")
+	require.NoError(f.t, err)
+}
+
+// A seed killed between row batches leaves the rows of the batches that were in and does not record
+// the rows as written. A re-run with -recover-checkpoint, the way to write the rows when no checkpoint
+// is there, writes the rest, as nothing for the blocks already in, stores the floors, and ends with
+// the rows of an uninterrupted seed.
+func TestSeederKilledBetweenRowBatchesFinishesOnRerun(t *testing.T) {
+	ctx := context.Background()
+	heights := []uint32{50, 200, 250, 390, 395, 300, 50, 120, 130, 140, 150, 160, 170, 396}
+
+	saved := seededRowsBatch
+	seededRowsBatch = 20
+
+	t.Cleanup(func() { seededRowsBatch = saved })
+
+	newFixture := func() *seedFixture {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 400, heights)
+		f.useLaneDepth100()
+		f.storeSideBlock()
+
+		return f
+	}
+
+	whole := newFixture()
+	require.NoError(t, whole.seed(false))
+
+	f := newFixture()
+
+	openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
+		store, err := newBlockchainStore(logger, s)
+
+		return &failBatchStore{Store: store, failAt: 3}, err
+	}
+	t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
+	require.ErrorContains(t, f.seed(false), "stopped at batch 3")
+	openBlockchainStore = newBlockchainStore
+
+	ids := f.blockIDs()
+	require.NotEqual(t, uint32(1), ids[1], "block IDs differ from heights")
+
+	bc := f.blockchainStore()
+
+	// Every block above genesis has its coinbase row: 20 blocks in each of the two batches that went in.
+	for h := 1; h <= int(f.tipH); h++ {
+		rows, err := bc.LaneMapRows(ctx, ids[h])
+		require.NoError(t, err)
+
+		if h <= 40 {
+			require.NotEmpty(t, rows, "height %d is in a batch that went in", h)
+		} else {
+			require.Empty(t, rows, "height %d is in a batch that did not", h)
+		}
+	}
+
+	written, err := seededRowsWritten(ctx, bc, f.tip)
+	require.NoError(t, err)
+	require.False(t, written, "the rows are not recorded as written")
+
+	anchors, err := bc.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Empty(t, anchors, "no floors before the last batch")
+
+	// With no checkpoint written, the run that writes the rows again is the one with -recover-checkpoint.
+	require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+
+	written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+	require.NoError(t, err)
+	require.True(t, written)
+
+	wantIDs, wholeStore, gotStore := whole.blockIDs(), whole.blockchainStore(), f.blockchainStore()
+	require.Equal(t, wantIDs, f.blockIDs())
+
+	for h := range wantIDs {
+		want, err := wholeStore.LaneMapRows(ctx, wantIDs[h])
+		require.NoError(t, err)
+
+		got, err := gotStore.LaneMapRows(ctx, ids[h])
+		require.NoError(t, err)
+		require.Equal(t, want, got, "height %d", h)
+	}
+
+	wantAnchors, err := wholeStore.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, wantAnchors)
+
+	gotAnchors, err := gotStore.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Equal(t, wantAnchors, gotAnchors, "the re-run stored the floors")
+
+	f.requireStamped(f.recordedGrant())
 }
 
 // laneAnswers returns the lane reader's answer counters by reader, kind and what answered.

@@ -25,7 +25,6 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
-	"golang.org/x/sync/errgroup"
 )
 
 // Lane positions for a seed, at utxostore_laneMigration shadow.
@@ -1044,8 +1043,9 @@ func checkLaneSchema(ctx context.Context, store utxo.Store) error {
 	return nil
 }
 
-// seededRowsConcurrency bounds the row inserts in flight.
-const seededRowsConcurrency = 16
+// seededRowsBatch is how many blocks one WriteLaneMapBatch call of writeSeededRows takes. A variable so
+// the benchmark can set it; it must not pass lane.MaxRowsBatch.
+var seededRowsBatch = 1000
 
 // seededHeadersBatch is how many heights of headers one read fetches.
 const seededHeadersBatch = 10_000
@@ -1142,28 +1142,50 @@ func seedBlockIDs(ctx context.Context, store blockchain.Store, tip chainhash.Has
 	return ids, nil
 }
 
-// writeSeededRows writes the rows of every block of the snapshot's main chain, one InsertLaneMapRows
-// call for each block: a RowTagSeededRange row in the seed's lane when the block holds a record other
-// than a coinbase, and for each block with an ID other than 0 a RowTagSeededRange row for its
-// coinbase in lane.CoinbaseLane. The seeded tag lets the lane reader take the seeded coinbase
-// record's stand-in block ID 0 for its block. Rows are insert-only and a retry with the same rows
-// writes nothing, so it is safe to run again. After the last row it stores the first lane floors
-// (storeFirstLaneFloors), then records the rows as written.
+// writeSeededRows writes the rows of every block of the snapshot's main chain, seededRowsBatch blocks
+// to each WriteLaneMapBatch call, one call at a time in height order: a RowTagSeededRange row in the
+// seed's lane when the block holds a record other than a coinbase, and for each block with an ID other
+// than 0 a RowTagSeededRange row for its coinbase in lane.CoinbaseLane. The seeded tag lets the lane
+// reader take the seeded coinbase record's stand-in block ID 0 for its block. A call is one
+// transaction, rows are insert-only and a retry with the same rows writes nothing, so a run stopped
+// between calls leaves whole batches and is safe to run again. After the last batch it stores the
+// first lane floors (storeFirstLaneFloors), then records the rows as written.
 func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchain.Store, lanes *seededLanes, tip *utxoSetTip, depth uint32) error {
 	if len(lanes.blockIDs) != len(lanes.layout.counts) {
 		return errors.NewProcessingError("the seed holds %d block IDs for %d heights", len(lanes.blockIDs), len(lanes.layout.counts))
 	}
 
+	if seededRowsBatch < 1 || seededRowsBatch > lane.MaxRowsBatch {
+		return errors.NewConfigurationError("the seeded rows batch is %d blocks, outside 1 to %d", seededRowsBatch, lane.MaxRowsBatch)
+	}
+
 	var seedRows, coinbaseRows int
 
-	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(seededRowsConcurrency)
+	batch := make([]lane.BlockRowSet, 0, seededRowsBatch)
 
-	for h, id := range lanes.blockIDs {
-		if gCtx.Err() != nil {
-			break
+	write := func() error {
+		if len(batch) == 0 {
+			return nil
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if err := withDBTimeout(ctx, func(ctx context.Context) error {
+			_, err := store.WriteLaneMapBatch(ctx, lane.RowsInsert, batch)
+
+			return err
+		}); err != nil {
+			return errors.NewStorageError("could not write the seeded lane rows of %d blocks from block %d", len(batch), batch[0].BlockID, err)
+		}
+
+		batch = make([]lane.BlockRowSet, 0, seededRowsBatch)
+
+		return nil
+	}
+
+	for h, id := range lanes.blockIDs {
 		var rows []lane.MapRow
 
 		if n := lanes.layout.counts[h]; n > 0 {
@@ -1183,22 +1205,19 @@ func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchai
 
 		slices.SortFunc(rows, func(a, b lane.MapRow) int { return int(a.Lane) - int(b.Lane) })
 
-		g.Go(func() error {
-			if err := withDBTimeout(gCtx, func(ctx context.Context) error {
-				return store.InsertLaneMapRows(ctx, id, rows)
-			}); err != nil {
-				return errors.NewStorageError("could not write the seeded lane rows of block %d", id, err)
-			}
+		batch = append(batch, lane.BlockRowSet{BlockID: id, Rows: rows})
 
-			return nil
-		})
+		if len(batch) == seededRowsBatch {
+			if err := write(); err != nil {
+				return err
+			}
+		}
 	}
 
-	if err := g.Wait(); err != nil {
+	if err := write(); err != nil {
 		return err
 	}
 
-	// The loop above stops early on a cancelled context.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1258,7 +1277,10 @@ func storeFirstLaneFloors(ctx context.Context, logger ulogger.Logger, store bloc
 		return failed("read the late lane map rows count", err)
 	}
 
-	anchor, ok, err := lanereader.FloorAnchor(ctx, store, tip.hash, depth)
+	// Each read of the floor step gets seederDBTimeout, as every other call of the seed's lanes does.
+	bounded := lanereader.BoundedFloorSource{Source: store, Timeout: seederDBTimeout}
+
+	anchor, ok, err := lanereader.FloorAnchor(ctx, bounded, tip.hash, depth)
 	if err != nil {
 		return failed("find the lane floor anchor", err)
 	}
@@ -1267,7 +1289,7 @@ func storeFirstLaneFloors(ctx context.Context, logger ulogger.Logger, store bloc
 		return nil
 	}
 
-	computed, err := lanereader.ComputeFloors(ctx, store, anchor, true)
+	computed, err := lanereader.ComputeFloors(ctx, bounded, anchor, true)
 	if err != nil {
 		return failed("compute the lane floors", err)
 	}

@@ -77,6 +77,8 @@ const chainWalkCacheTTL = 10 * time.Minute
 
 const errCouldNotCreateBlocksTable = "could not create blocks table"
 
+const errCouldNotCreateHeightIndex = "could not create idx_height index"
+
 // blockIDReservationTTL bounds how long a block-id reservation (AssignBlockID)
 // survives in the in-memory L1 cache without a commit. Reservations are normally
 // cleared on commit; the TTL only reclaims L1 entries for blocks that are fetched
@@ -668,7 +670,7 @@ func CreateHeightIndex(ctx context.Context, db *usql.DB, engine util.SQLEngine) 
 
 	return usql.WithAdvisoryLock(ctx, db, blockchainSchemaLockID, func() error {
 		if _, err := db.ExecContext(ctx, createHeightIndexSQL); err != nil {
-			return errors.NewStorageError("could not create idx_height index", err)
+			return errors.NewStorageError(errCouldNotCreateHeightIndex, err)
 		}
 
 		return nil
@@ -1124,7 +1126,7 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 		// Index for height-based lookups and range queries
 		if _, err := db.Exec(createHeightIndexSQL); err != nil {
 			_ = db.Close()
-			return errors.NewStorageError("could not create idx_height index", err)
+			return errors.NewStorageError(errCouldNotCreateHeightIndex, err)
 		}
 
 		// Index for parent lookups (GetChainTips LEFT JOIN, recursive CTEs)
@@ -1597,7 +1599,7 @@ func createSqliteSchema(db *usql.DB) error {
 	// Index for height-based lookups and range queries
 	if _, err := db.Exec(createHeightIndexSQL); err != nil {
 		_ = db.Close()
-		return errors.NewStorageError("could not create idx_height index", err)
+		return errors.NewStorageError(errCouldNotCreateHeightIndex, err)
 	}
 
 	// Index for parent lookups (GetChainTips LEFT JOIN, recursive CTEs)
