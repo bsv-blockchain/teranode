@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"time"
@@ -433,4 +434,25 @@ func TestPrivateIPColocationWhitelist(t *testing.T) {
 	for _, ip := range []string{"8.8.8.8", "2001:4860:4860::8888"} {
 		require.False(t, contains(ip), "whitelist must not cover public IP %s", ip)
 	}
+}
+
+// go-p2p-message-bus needs the patched pubsub so a node restarted while its old
+// process is still up stays in its topics, and a dependency's replace does not
+// reach this module, so go.mod must carry it.
+func TestBuildInfo_PubsubReplacedByPatchedFork(t *testing.T) {
+	info, ok := debug.ReadBuildInfo()
+	require.True(t, ok, "build info unavailable")
+
+	for _, dep := range info.Deps {
+		if dep.Path != "github.com/libp2p/go-libp2p-pubsub" {
+			continue
+		}
+
+		require.NotNil(t, dep.Replace, "go-libp2p-pubsub must be replaced by the patched fork in go.mod")
+		require.Equal(t, "github.com/bsv-blockchain/go-libp2p-pubsub", dep.Replace.Path)
+
+		return
+	}
+
+	require.Fail(t, "go-libp2p-pubsub is not a dependency of the test binary")
 }

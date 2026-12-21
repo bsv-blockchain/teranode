@@ -69,7 +69,8 @@ const (
 
 	// banSweepInterval is how often connected peers are re-checked against the
 	// IP ban list. Without a libp2p connection gater banned peers can redial at
-	// will, so the sweep re-disconnects them at the application layer.
+	// will, so the sweep closes their connections again and drops them from the
+	// registry.
 	banSweepInterval = 1 * time.Minute
 
 	// Default values for peer map cleanup (reduced to prevent memory exhaustion)
