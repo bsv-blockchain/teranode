@@ -272,8 +272,9 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 // BenchmarkSeederHeadersAndRows times the header pass, the block ID read and the lane rows of a seed
 // (processHeaders, readSeededBlockIDs, writeSeededRows) on a real mainnet utxo-headers file, against
 // a fresh database on a PostgreSQL server you started. SEEDER_BENCH_MAX_HEADERS keeps only the first
-// n headers, and SEEDER_BENCH_ROWS_BATCH sets how many blocks one row write takes (seededRowsBatch), or
-// a comma-separated list of sizes, each timed on empty lane tables; the metrics are the last one's.
+// n headers, SEEDER_BENCH_HEADERS_BATCH sets how many headers go in one transaction (seedHeadersBatch),
+// and SEEDER_BENCH_ROWS_BATCH sets how many blocks one row write takes (seededRowsBatch), or a
+// comma-separated list of sizes, each timed on empty lane tables; the metrics are the last one's.
 //
 //	SEEDER_BENCH_HEADERS=<file> SEEDER_BENCH_PG=postgres://user:pass@host:port/postgres go test -bench=BenchmarkSeederHeadersAndRows -benchtime=1x -run '^$' -timeout=60m ./cmd/seeder/
 func BenchmarkSeederHeadersAndRows(b *testing.B) {
@@ -295,6 +296,14 @@ func BenchmarkSeederHeadersAndRows(b *testing.B) {
 		require.Positive(b, n)
 
 		maxHeaders = n
+	}
+
+	if v := os.Getenv("SEEDER_BENCH_HEADERS_BATCH"); v != "" {
+		size, err := strconv.Atoi(v)
+		require.NoError(b, err)
+
+		defer func(old int) { seedHeadersBatch = old }(seedHeadersBatch)
+		seedHeadersBatch = size
 	}
 
 	rowsBatches := []int{seededRowsBatch}

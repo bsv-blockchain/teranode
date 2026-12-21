@@ -434,6 +434,90 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	return nil
 }
 
+// seedHeadersBatch is how many headers processHeaders hands a seedHeaderStorer at a time. A variable
+// only so a test can lower it. On the 980,601 mainnet headers 10,000 was no faster than 1,000, and a
+// smaller batch stays further inside its time limit.
+var seedHeadersBatch = 1000
+
+// seedHeaderStorer is a blockchain store that stores a run of headers in one transaction. The SQL
+// store has it; a wrapper that embeds blockchain.Store does not show it, and its headers go through
+// StoreBlock.
+type seedHeaderStorer interface {
+	StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (bool, error)
+}
+
+// seedHeaderOptions are the options the header pass stores every block with.
+func seedHeaderOptions() []blockchainoptions.StoreBlockOption {
+	return []blockchainoptions.StoreBlockOption{
+		blockchainoptions.WithMinedSet(true),
+		blockchainoptions.WithSubtreesSet(true),
+		blockchainoptions.WithPersistedAt(), // Mark as persisted now, since we're seeding and the block persister won't be able to do it later
+	}
+}
+
+// storeHeaders stores the blocks, which are a run of the snapshot's chain in order. A store with
+// StoreSeedHeaders is tried first, with one seederDBTimeout for the whole call; when it has none, or
+// answers false because the run cannot be stored that way, each block goes through StoreBlock, each
+// with a seederDBTimeout of its own. A call that runs out of time is an error that says so, and is
+// never read as ErrBlockExists, which a block already stored may be answered with.
+func storeHeaders(ctx context.Context, blockchainStore blockchain.Store, blocks []*model.Block) error {
+	if storer, ok := blockchainStore.(seedHeaderStorer); ok {
+		var stored bool
+
+		timedOut, err := runBounded(ctx, func(ctx context.Context) error {
+			var storeErr error
+
+			stored, storeErr = storer.StoreSeedHeaders(ctx, blocks, "headers", seedHeaderOptions()...)
+
+			return storeErr
+		})
+
+		switch {
+		case timedOut:
+			return errors.NewProcessingError("storing the headers at heights %d to %d ran out of time after %s, so none of them is stored", blocks[0].Height, blocks[len(blocks)-1].Height, seederDBTimeout, err)
+		case err != nil && !errors.Is(err, errors.ErrBlockExists):
+			// An error that says a block exists leaves nothing written: the blocks go through
+			// StoreBlock, which skips what is stored.
+			return errors.NewProcessingError("failed to add blocks", err)
+		case err == nil && stored:
+			return nil
+		}
+	}
+
+	for _, block := range blocks {
+		timedOut, err := runBounded(ctx, func(ctx context.Context) error {
+			_, _, storeErr := blockchainStore.StoreBlock(ctx, block, "headers", seedHeaderOptions()...)
+
+			return storeErr
+		})
+
+		switch {
+		case timedOut:
+			return errors.NewProcessingError("storing the header at height %d ran out of time after %s", block.Height, seederDBTimeout, err)
+		case err != nil && !errors.Is(err, errors.ErrBlockExists):
+			return errors.NewProcessingError("failed to add block", err)
+		}
+		// ErrBlockExists is not fatal: a prior run already stored this block
+		// (e.g. a -force re-run after the header pass rejected a bad file), so
+		// storing it again is an idempotent replay.
+	}
+
+	return nil
+}
+
+// runBounded is withDBTimeout that also reports whether the bound ended the call: its context
+// finished with its deadline, whatever error the call gave back.
+func runBounded(ctx context.Context, fn func(ctx context.Context) error) (timedOut bool, err error) {
+	err = withDBTimeout(ctx, func(ctx context.Context) error {
+		callErr := fn(ctx)
+		timedOut = callErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+
+		return callErr
+	})
+
+	return timedOut, err
+}
+
 // processHeaders reads the UTXO headers from a file and stores them in the blockchain store.
 //
 //nolint:gocognit // Requires refactoring to reduce cognitive complexity
@@ -497,9 +581,42 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 
 	var blockIndex *utxopersister.BlockIndex
 
+	// The blocks are stored seedHeadersBatch at a time, by a store that can (seedHeaderStorer), and
+	// one by one by StoreBlock otherwise. A batch is stored before the record count is checked below,
+	// so the count of persisted blocks that message gives stays true.
+	batch := make([]*model.Block, 0, seedHeadersBatch)
+
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+
+		if flushErr := storeHeaders(ctx, blockchainStore, batch); flushErr != nil {
+			return flushErr
+		}
+
+		for _, block := range batch {
+			headersProcessed++
+			txCount += block.TransactionCount
+
+			if block.Height%10000 == 0 {
+				fmt.Printf("Processed to block height %d\n", block.Height)
+			}
+		}
+
+		batch = batch[:0]
+
+		return nil
+	}
+
 	for {
 		blockIndex, err = utxopersister.NewUTXOHeaderFromReader(reader, isV1)
 		if err != nil {
+			// The blocks read before the end or the error are stored either way.
+			if flushErr := flush(); flushErr != nil {
+				return flushErr
+			}
+
 			if errors.Is(err, io.EOF) {
 				break
 			}
@@ -514,33 +631,17 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 			continue
 		}
 
-		block := &model.Block{
+		batch = append(batch, &model.Block{
 			Header:           blockIndex.BlockHeader,
 			CoinbaseTx:       blockIndex.CoinbaseTx,
 			TransactionCount: blockIndex.TxCount,
 			Height:           blockIndex.Height,
-		}
+		})
 
-		_, _, err = blockchainStore.StoreBlock(
-			ctx,
-			block,
-			"headers",
-			blockchainoptions.WithMinedSet(true),
-			blockchainoptions.WithSubtreesSet(true),
-			blockchainoptions.WithPersistedAt(), // Mark as persisted now, since we're seeding and the block persister won't be able to do it later
-		)
-		if err != nil && !errors.Is(err, errors.ErrBlockExists) {
-			return errors.NewProcessingError("failed to add block", err)
-		}
-		// ErrBlockExists is not fatal: a prior run already stored this block
-		// (e.g. a -force re-run after the header pass rejected a bad file), so
-		// storing it again is an idempotent replay.
-
-		headersProcessed++
-		txCount += blockIndex.TxCount
-
-		if blockIndex.Height%10000 == 0 {
-			fmt.Printf("Processed to block height %d\n", blockIndex.Height)
+		if len(batch) == seedHeadersBatch {
+			if err = flush(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1862,9 +1963,18 @@ func newBlockchainStore(logger ulogger.Logger, appSettings *settings.Settings) (
 
 // blockAssemblerStateExists reports whether a BlockAssembler checkpoint is
 // already persisted in the blockchain store. A missing checkpoint is the normal
-// state of an unseeded node and is not treated as an error.
+// state of an unseeded node and is not treated as an error. A read that runs out of time is an
+// error, never "no state": the seed stops rather than import over a checkpoint it could not read.
 func blockAssemblerStateExists(ctx context.Context, store blockchain.Store) (bool, error) {
-	data, err := store.GetState(ctx, blockassembly.StateKey)
+	var data []byte
+
+	err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var getErr error
+
+		data, getErr = store.GetState(ctx, blockassembly.StateKey)
+
+		return getErr
+	})
 	if err != nil {
 		if isNoState(err) {
 			return false, nil
@@ -1919,12 +2029,23 @@ func isNoState(err error) bool {
 // seed is inconsistent and we refuse to write, rather than let block assembly
 // adopt a header the node has no record of.
 func writeBlockAssemblerState(ctx context.Context, logger ulogger.Logger, store blockchain.Store, tip *utxoSetTip) error {
-	header, _, err := store.GetBlockHeader(ctx, &tip.hash)
+	var header *model.BlockHeader
+
+	err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var getErr error
+
+		header, _, getErr = store.GetBlockHeader(ctx, &tip.hash)
+
+		return getErr
+	})
 	if err != nil {
 		return errors.NewProcessingError("cannot set BlockAssembler state: header for utxo-set tip %s (height %d) not found in blockchain store", tip.hash.String(), tip.height, err)
 	}
 
-	if err = store.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(header, tip.height)); err != nil {
+	err = withDBTimeout(ctx, func(ctx context.Context) error {
+		return store.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(header, tip.height))
+	})
+	if err != nil {
 		return errors.NewStorageError("failed to set BlockAssembler state", err)
 	}
 

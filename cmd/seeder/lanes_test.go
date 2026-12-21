@@ -1374,6 +1374,26 @@ func (s *blockingStore) SetState(ctx context.Context, key string, data []byte) e
 	return s.Store.SetState(ctx, key, data)
 }
 
+func (s *blockingStore) StoreBlock(ctx context.Context, block *model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (uint64, uint32, error) {
+	if err := s.wait(ctx, "StoreBlock"); err != nil {
+		return 0, 0, err
+	}
+
+	return s.Store.StoreBlock(ctx, block, peerID, opts...)
+}
+
+func (s *blockingStore) StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (bool, error) {
+	if err := s.wait(ctx, "StoreSeedHeaders"); err != nil {
+		return false, err
+	}
+
+	if storer, ok := s.Store.(seedHeaderStorer); ok {
+		return storer.StoreSeedHeaders(ctx, blocks, peerID, opts...)
+	}
+
+	return false, nil
+}
+
 func (s *blockingStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
 	if err := s.wait(ctx, "LaneGrantAtOrAbove"); err != nil {
 		return lane.CapGrant{}, false, err
@@ -1453,27 +1473,39 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 		wantErr bool
 		// pending sets up a stopped earlier attempt, so the grant looks up later grants again.
 		pending bool
+		// stage names a step outside the lanes: headers (a batch, from a store that takes one), fallback
+		// (one StoreBlock call each), checkpointRead, tipHeader or checkpointWrite.
+		stage string
+		// wantText is text the error must hold.
+		wantText string
 	}{
-		{"LaneGrantAtOrAbove", 2, false, true, true},
-		{"GetState", 1, false, true, false},
-		{"GetState", 2, false, true, true},
-		{"GetState", 3, false, true, true},
-		{"LaneGrantAtOrAbove", 1, false, true, false},
-		{"SetState", 1, false, true, false},
-		{"SetState", 2, false, true, false},
-		{"SetState", 3, false, true, false},
-		{"SetState", 4, false, true, false},
-		{"OpenLaneLease", 1, false, true, false},
-		{"ReleaseLaneLease", 1, false, false, false},
-		{"GetBlockHeadersByHeight", 1, true, true, false},
-		{"WriteLaneMapBatch", 1, true, true, false},
-		{"SetState", 1, true, true, false},
-		{"GetBlockHeaders", 1, true, false, false},
-		{"GetBlockHeader", 1, true, false, false},
+		{"LaneGrantAtOrAbove", 2, false, true, true, "", ""},
+		{"GetState", 1, false, true, false, "", ""},
+		{"GetState", 2, false, true, true, "", ""},
+		{"GetState", 3, false, true, true, "", ""},
+		{"LaneGrantAtOrAbove", 1, false, true, false, "", ""},
+		{"SetState", 1, false, true, false, "", ""},
+		{"SetState", 2, false, true, false, "", ""},
+		{"SetState", 3, false, true, false, "", ""},
+		{"SetState", 4, false, true, false, "", ""},
+		{"OpenLaneLease", 1, false, true, false, "", ""},
+		{"ReleaseLaneLease", 1, false, false, false, "", ""},
+		{"GetBlockHeadersByHeight", 1, true, true, false, "", ""},
+		{"WriteLaneMapBatch", 1, true, true, false, "", ""},
+		{"SetState", 1, true, true, false, "", ""},
+		{"GetBlockHeaders", 1, true, false, false, "", ""},
+		{"GetBlockHeader", 1, true, false, false, "", ""},
+		{"StoreSeedHeaders", 2, false, true, false, "headers", "heights 5 to 8 ran out of time"},
+		{"StoreBlock", 3, false, true, false, "fallback", "header at height 3 ran out of time"},
+		{"GetState", 1, false, true, false, "checkpointRead", ""},
+		{"GetBlockHeader", 1, false, true, false, "tipHeader", ""},
+		{"SetState", 1, false, true, false, "checkpointWrite", ""},
 	}
 
+	lowerSeedHeadersBatch(t, 4)
+
 	for _, c := range cases {
-		t.Run(c.block+" "+strconv.FormatInt(c.nth, 10)+map[bool]string{true: " pending", false: ""}[c.pending], func(t *testing.T) {
+		t.Run(c.block+" "+strconv.FormatInt(c.nth, 10)+map[bool]string{true: " pending", false: ""}[c.pending]+" "+c.stage, func(t *testing.T) {
 			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
 
 			// An unbounded blocked call ends at this deadline, so it fails the test by name instead of hanging.
@@ -1481,7 +1513,11 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 			defer cancel()
 
 			bc := f.blockchainStore()
-			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+			headersFile := filepath.Join(f.dir, f.name+".utxo-headers")
+
+			if c.stage != "headers" && c.stage != "fallback" {
+				require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, headersFile))
+			}
 
 			if c.pending {
 				require.NoError(t, bc.SetState(ctx, seederStateKey(seederPendingKeyPrefix, f.tip), f.tip[:]))
@@ -1515,7 +1551,23 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 					err = writeSeededRows(ctx, ulogger.TestLogger{}, store, lanes, &utxoSetTip{hash: f.tip, height: f.tipH}, depth)
 				}
 			} else {
-				_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, f.settings, f.tip, f.grantRecords())
+				switch c.stage {
+				case "headers":
+					err = processHeaders(ctx, ulogger.TestLogger{}, store, headersFile)
+				case "fallback":
+					// A store without StoreSeedHeaders, so each block goes through StoreBlock.
+					err = processHeaders(ctx, ulogger.TestLogger{}, &struct{ blockchain_store.Store }{store}, headersFile)
+				case "checkpointRead":
+					_, err = blockAssemblerStateExists(ctx, store)
+				case "tipHeader", "checkpointWrite":
+					err = writeBlockAssemblerState(ctx, ulogger.TestLogger{}, store, &utxoSetTip{hash: f.tip, height: f.tipH})
+				default:
+					_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, f.settings, f.tip, f.grantRecords())
+				}
+			}
+
+			if c.wantText != "" {
+				require.ErrorContains(t, err, c.wantText)
 			}
 
 			if c.wantErr {
@@ -1527,6 +1579,135 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 			require.Less(t, time.Since(start), 4*time.Second, "within a few times the 1 s bound")
 			require.LessOrEqual(t, store.bound, seederDBTimeout, "the blocked call had no more than the configured bound")
 			require.Greater(t, store.bound, seederDBTimeout-200*time.Millisecond, "the blocked call had the configured bound")
+		})
+	}
+}
+
+// Another session holds a lock on PostgreSQL: the header pass, the first checkpoint read, the tip header
+// read and the checkpoint write give up at the bound with an error, a batch of headers leaves none of
+// itself stored, and a run again after the lock is released does the work.
+func TestSeederStepsGiveUpOnALockAnotherSessionHolds(t *testing.T) {
+	saved := seederDBTimeout
+	seederDBTimeout = time.Second
+
+	t.Cleanup(func() { seederDBTimeout = saved })
+
+	lowerSeedHeadersBatch(t, 4)
+
+	cases := []struct {
+		name string
+		// lock is the SQL the other session runs to hold its lock, given the hash of the block at height 3.
+		lock    func(hash chainhash.Hash) (string, []any)
+		headers bool
+		// run makes the call the lock stops and returns its error.
+		run     func(ctx context.Context, f *seedFixture, store blockchain_store.Store) error
+		wantErr string
+	}{
+		{
+			// The session's uncommitted row has the hash of the third block, so the batch's insert of
+			// it waits for the session after the first two are written in the batch's transaction.
+			name: "a batch of headers",
+			lock: func(hash chainhash.Hash) (string, []any) {
+				return `INSERT INTO blocks (parent_id, version, hash, previous_hash, merkle_root, block_time, n_bits, nonce, height,
+					chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id)
+					VALUES (0, 1, $1, $2, $2, 0, $2, 0, 3, $2, 0, 0, 0, $2, $2, 'lock')`, []any{hash[:], make([]byte, 32)}
+			},
+			headers: true,
+			run: func(ctx context.Context, f *seedFixture, store blockchain_store.Store) error {
+				return processHeaders(ctx, ulogger.TestLogger{}, store, filepath.Join(f.dir, f.name+".utxo-headers"))
+			},
+			wantErr: "heights 1 to 4 ran out of time",
+		},
+		{
+			name: "the first checkpoint read",
+			lock: func(chainhash.Hash) (string, []any) { return "LOCK TABLE state IN ACCESS EXCLUSIVE MODE", nil },
+			run: func(ctx context.Context, f *seedFixture, store blockchain_store.Store) error {
+				_, err := blockAssemblerStateExists(ctx, store)
+
+				return err
+			},
+			wantErr: "deadline exceeded",
+		},
+		{
+			name: "the tip header read",
+			lock: func(chainhash.Hash) (string, []any) { return "LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE", nil },
+			run: func(ctx context.Context, f *seedFixture, store blockchain_store.Store) error {
+				return writeBlockAssemblerState(ctx, ulogger.TestLogger{}, store, &utxoSetTip{hash: f.tip, height: f.tipH})
+			},
+			wantErr: "deadline exceeded",
+		},
+		{
+			name: "the checkpoint write",
+			lock: func(chainhash.Hash) (string, []any) { return "LOCK TABLE state IN SHARE MODE", nil },
+			run: func(ctx context.Context, f *seedFixture, store blockchain_store.Store) error {
+				return writeBlockAssemblerState(ctx, ulogger.TestLogger{}, store, &utxoSetTip{hash: f.tip, height: f.tipH})
+			},
+			wantErr: "deadline exceeded",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+
+			dsn, teardown, err := tpostgres.SetupTestPostgresContainer()
+			test.SkipIfContainerUnavailable(t, err)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = teardown() })
+
+			f.settings.BlockChain.StoreURL = mustURL(t, dsn)
+
+			// An unbounded blocked call ends at this deadline, so it fails the test by name instead of hanging.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			headersFile := filepath.Join(f.dir, f.name+".utxo-headers")
+
+			// The hash of the third block, from the same file stored in a store of its own.
+			scratch := newTestBlockchainStore(t)
+			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, scratch, headersFile))
+
+			third, err := scratch.GetBlockByID(ctx, 3)
+			require.NoError(t, err)
+
+			holder := f.blockchainStore()
+			store := f.blockchainStore()
+
+			if !c.headers {
+				require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, holder, headersFile))
+			}
+
+			session, err := holder.(*blockchainsql.SQL).GetDB().BeginTx(ctx, nil)
+			require.NoError(t, err)
+
+			defer func() { _ = session.Rollback() }()
+
+			query, args := c.lock(*third.Hash())
+			_, err = session.ExecContext(ctx, query, args...)
+			require.NoError(t, err)
+
+			start := time.Now()
+
+			err = c.run(ctx, f, store)
+			require.ErrorContains(t, err, c.wantErr)
+			require.NotErrorIs(t, err, errors.ErrBlockExists)
+			require.Less(t, time.Since(start), 5*time.Second, "within a few times the 1 s bound")
+
+			require.NoError(t, session.Rollback())
+
+			if c.headers {
+				var stored int
+				require.NoError(t, store.(*blockchainsql.SQL).GetDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocks`).Scan(&stored))
+				require.Equal(t, 1, stored, "only genesis: none of the timed-out batch is stored")
+			}
+
+			require.NoError(t, c.run(ctx, f, f.blockchainStore()))
+
+			if c.headers {
+				best, _, bestErr := f.blockchainStore().GetBestBlockHeader(ctx)
+				require.NoError(t, bestErr)
+				require.Equal(t, f.tip, *best.Hash(), "the run again stores every header")
+			}
 		})
 	}
 }
@@ -2352,30 +2533,6 @@ func (s *failBatchStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMo
 	return s.Store.WriteLaneMapBatch(ctx, mode, blocks)
 }
 
-// storeSideBlock stores a block at height 1 beside the fixture's own, before any seed, so that every
-// block ID of the seeded chain differs from its height.
-func (f *seedFixture) storeSideBlock() {
-	f.t.Helper()
-
-	ctx := context.Background()
-	bc := f.blockchainStore()
-
-	genesis, err := bc.GetBlockByID(ctx, 0)
-	require.NoError(f.t, err)
-
-	cb := makeCoinbaseTx(f.t, 201, 202)
-	side := &model.Block{
-		Header: &model.BlockHeader{Version: 1, Timestamp: 1700000001, Nonce: 777, HashPrevBlock: genesis.Header.Hash(),
-			HashMerkleRoot: cb.TxIDChainHash(), Bits: genesis.Header.Bits},
-		CoinbaseTx:       cb,
-		TransactionCount: 3,
-		Height:           1,
-	}
-
-	_, _, err = bc.StoreBlock(ctx, side, "")
-	require.NoError(f.t, err)
-}
-
 // A seed killed between row batches leaves the rows of the batches that were in and does not record
 // the rows as written. A re-run with -recover-checkpoint, the way to write the rows when no checkpoint
 // is there, writes the rest, as nothing for the blocks already in, stores the floors, and ends with
@@ -2392,7 +2549,6 @@ func TestSeederKilledBetweenRowBatchesFinishesOnRerun(t *testing.T) {
 	newFixture := func() *seedFixture {
 		f := newSeedFixture(t, settings.LaneMigrationShadow, 400, heights)
 		f.useLaneDepth100()
-		f.storeSideBlock()
 
 		return f
 	}

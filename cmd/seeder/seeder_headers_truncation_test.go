@@ -12,6 +12,8 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
@@ -122,6 +124,173 @@ func TestProcessHeaders_BoundaryAlignedCut_ReturnsError(t *testing.T) {
 	// Only genesis was read and genesis is never stored, so no block was persisted.
 	require.ErrorContains(t, err, "the 0 blocks stored so far",
 		"the count must be the blocks actually stored, not the records read")
+
+	// Blocks read before the cut are held in a batch that is not full; they are stored before the
+	// check, so the count includes them.
+	lowerSeedHeadersBatch(t, 4)
+
+	realStore := newTestBlockchainStore(t)
+	records, _ := headerChainRecords(t, realStore, 5)
+
+	path = writeUtxoHeadersFile(t, 8, records...)
+	err = processHeaders(context.Background(), ulogger.TestLogger{}, realStore, path)
+	require.ErrorContains(t, err, "record count mismatch")
+	require.ErrorContains(t, err, "the 5 blocks stored so far", "the batch held at the end of the file is stored first")
+}
+
+// lowerSeedHeadersBatch sets the number of headers processHeaders stores at a time for the test.
+func lowerSeedHeadersBatch(t *testing.T, size int) {
+	t.Helper()
+
+	saved := seedHeadersBatch
+	seedHeadersBatch = size
+
+	t.Cleanup(func() { seedHeadersBatch = saved })
+}
+
+// headerChainRecords builds the records of a headers file for heights 0 to count on store's genesis
+// block, and the blocks of heights 1 to count.
+func headerChainRecords(t *testing.T, store blockchain_store.Store, count uint32) ([][]byte, []*model.Block) {
+	t.Helper()
+
+	genesis, err := store.GetBlockByID(context.Background(), 0)
+	require.NoError(t, err)
+
+	genesisRecord, err := blockToIndexBytes(t, genesis, genesis.Header.Hash())
+	require.NoError(t, err)
+
+	records := [][]byte{genesisRecord}
+	blocks := make([]*model.Block, 0, count)
+	prev := genesis.Header.Hash()
+
+	for height := uint32(1); height <= count; height++ {
+		coinbase := makeCoinbaseTx(t, byte(height), byte(height>>8))
+		block := &model.Block{
+			Header: &model.BlockHeader{Version: 1, Timestamp: 1700000000 + height, Nonce: height, HashPrevBlock: prev,
+				HashMerkleRoot: coinbase.TxIDChainHash(), Bits: genesis.Header.Bits},
+			CoinbaseTx:       coinbase,
+			TransactionCount: 3,
+			Height:           height,
+		}
+
+		record, recordErr := blockToIndexBytes(t, block, block.Header.Hash())
+		require.NoError(t, recordErr)
+
+		records = append(records, record)
+		blocks = append(blocks, block)
+		prev = block.Header.Hash()
+	}
+
+	return records, blocks
+}
+
+// countingHeaderStore counts the blocks that reach StoreBlock; a store with no StoreSeedHeaders
+// of its own, as a wrapper that embeds blockchain.Store is.
+type countingHeaderStore struct {
+	blockchain_store.Store
+	storeBlockCalls int
+}
+
+func (c *countingHeaderStore) StoreBlock(ctx context.Context, block *model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (uint64, uint32, error) {
+	c.storeBlockCalls++
+
+	return c.Store.StoreBlock(ctx, block, peerID, opts...)
+}
+
+// batchingHeaderStore passes StoreSeedHeaders on to the SQL store under it, or answers refuse, and
+// counts the runs.
+type batchingHeaderStore struct {
+	*countingHeaderStore
+	refuse bool
+	runs   int
+}
+
+func (b *batchingHeaderStore) StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (bool, error) {
+	b.runs++
+
+	if b.refuse {
+		return false, nil
+	}
+
+	return b.Store.(seedHeaderStorer).StoreSeedHeaders(ctx, blocks, peerID, opts...)
+}
+
+// processHeaders stores a re-run over a prefix that ends part way through a batch, whether the store
+// takes a run, refuses it, or has no StoreSeedHeaders, and ends with every block stored once.
+func TestProcessHeaders_StoresInBatchesAndResumesOverAStoredPrefix(t *testing.T) {
+	lowerSeedHeadersBatch(t, 4)
+
+	tests := []struct {
+		name        string
+		wrap        func(store blockchain_store.Store) (blockchain_store.Store, func() (storeBlockCalls, runs int))
+		wantBatched bool
+	}{
+		{
+			name: "a store that takes a run",
+			wrap: func(store blockchain_store.Store) (blockchain_store.Store, func() (int, int)) {
+				wrapped := &batchingHeaderStore{countingHeaderStore: &countingHeaderStore{Store: store}}
+
+				return wrapped, func() (int, int) { return wrapped.storeBlockCalls, wrapped.runs }
+			},
+			wantBatched: true,
+		},
+		{
+			name: "a store that refuses the run",
+			wrap: func(store blockchain_store.Store) (blockchain_store.Store, func() (int, int)) {
+				wrapped := &batchingHeaderStore{countingHeaderStore: &countingHeaderStore{Store: store}, refuse: true}
+
+				return wrapped, func() (int, int) { return wrapped.storeBlockCalls, wrapped.runs }
+			},
+		},
+		{
+			name: "a store with no StoreSeedHeaders",
+			wrap: func(store blockchain_store.Store) (blockchain_store.Store, func() (int, int)) {
+				wrapped := &countingHeaderStore{Store: store}
+
+				return wrapped, func() (int, int) { return wrapped.storeBlockCalls, 0 }
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			inner := newTestBlockchainStore(t)
+			store, counts := test.wrap(inner)
+			records, blocks := headerChainRecords(t, inner, 14)
+
+			// The first run stops after 6 blocks, part way through its second batch of 4.
+			firstRun := writeUtxoHeadersFile(t, 6, records[:7]...)
+			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, store, firstRun))
+
+			// The second run reads all 14: its first batch is stored already, its second half so, and
+			// the rest is stored in batches of 4 and a last batch of 2.
+			secondRun := writeUtxoHeadersFile(t, 14, records...)
+			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, store, secondRun))
+
+			for height, block := range blocks {
+				stored, err := inner.GetBlockByID(ctx, uint64(height+1))
+				require.NoError(t, err)
+				require.Equal(t, block.Hash().String(), stored.Hash().String(), "height %d", height+1)
+
+				_, meta, err := inner.GetBlockHeader(ctx, block.Hash())
+				require.NoError(t, err)
+				require.Equal(t, uint64(3), meta.TxCount)
+			}
+
+			best, _, err := inner.GetBestBlockHeader(ctx)
+			require.NoError(t, err)
+			require.Equal(t, blocks[13].Hash().String(), best.Hash().String())
+
+			storeBlockCalls, runs := counts()
+			if test.wantBatched {
+				require.Zero(t, storeBlockCalls, "every block goes in a run")
+				require.Equal(t, 6, runs, "two runs for the first file and four for the second, the first of them stored already")
+			} else {
+				require.Positive(t, storeBlockCalls, "the blocks go through StoreBlock")
+			}
+		})
+	}
 }
 
 // TestProcessHeaders_V1File_FinishesCleanly guards the V1 (no-coinbase) path
