@@ -984,7 +984,7 @@ func TestSeederRefusesAnEarlierImportBeforeTheHeaderPass(t *testing.T) {
 		{
 			name: "hashPrefix that is not a number",
 			setup: func(t *testing.T, f *seedFixture) {
-				f.settings.Block.BlockStore = mustURL(t, f.settings.Block.BlockStore.String()+"?hashPrefix=abc")
+				f.settings.Block.BlockStore = mustURL(t, f.settings.Block.BlockStore.String()+"?hashPrefix=notANumberAbc")
 			},
 			want: "hashPrefix is not a number",
 		},
@@ -996,7 +996,9 @@ func TestSeederRefusesAnEarlierImportBeforeTheHeaderPass(t *testing.T) {
 				f := newSeedFixture(t, migration, 8, fixtureHeights)
 				c.setup(t, f)
 
-				require.ErrorContains(t, f.seed(false), c.want)
+				err := f.seed(false)
+				require.ErrorContains(t, err, c.want)
+				require.NotContains(t, err.Error(), "notANumberAbc", "no part of the block store URL is quoted")
 				requireNothingSeeded(t, f)
 			})
 		}

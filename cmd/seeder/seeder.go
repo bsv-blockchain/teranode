@@ -584,7 +584,7 @@ func openSeedBlockStore(logger ulogger.Logger, appSettings *settings.Settings) (
 
 		hashPrefix, err = strconv.Atoi(blockStoreURL.Query().Get("hashPrefix"))
 		if err != nil {
-			return nil, errors.NewConfigurationError("the blockstore URL's hashPrefix is not a number", err)
+			return nil, errors.NewConfigurationError("the blockstore URL's hashPrefix is not a number")
 		}
 	}
 
