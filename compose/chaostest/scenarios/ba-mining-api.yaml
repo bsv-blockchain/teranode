@@ -1,0 +1,226 @@
+id: ba-mining-api
+name: Block assembly - the external miner API accepts good work and refuses bad, stale and repeated work
+description: >
+  The path a real miner takes, which regtest's `generate` bypasses: getminingcandidate with the
+  candidate's own coinbase, a nonce ground against nBits, submitminingsolution. On every
+  teranode, with the wallet sending so candidates carry transactions: a valid solution is
+  accepted and the others follow; a nonce that misses the target, a solution to a job that a
+  block from another node made stale, and the same solution sent twice are refused, and none of
+  them moves any tip. Also asks each node for its difficulty and its verbose mempool, which reads
+  the candidate too, has the asset service serve a candidate as a legacy block, and validates
+  A's whole block template with teranode-cli checkblocktemplate.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 3
+steps:
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+
+  - name: no auto-mining
+    action: automine
+    with: { enabled: false }
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: let candidates fill
+    action: wait
+    with: { seconds: 30 }
+
+  # ---- read-only mining calls ---------------------------------------------------------------
+
+  - name: A - difficulty
+    action: rpc
+    with: { node: A, method: getdifficulty }
+
+  - name: B - difficulty
+    action: rpc
+    with: { node: B, method: getdifficulty }
+
+  - name: A - verbose mempool (reads the candidate)
+    action: rpc
+    with: { node: A, method: getrawmempool, params: [true] }
+
+  - name: C - candidate without the coinbase
+    action: rpc
+    with: { node: C, method: getminingcandidate, params: [false] }
+    as: bare
+    assert:
+      - check: expr
+        with: { left: "${bare.result.height}", op: "!=", right: "0" }
+
+  # The asset service serves a candidate as a whole legacy block, for SVNode's getblocktemplate
+  # proposal mode: block assembly builds it from the candidate's job (GetCandidateBlock).
+  - name: C - the candidate as a legacy block from the asset service
+    action: exec
+    with: { node: C, cmd: "curl -s -o /dev/null -w '%{http_code}' 'http://localhost:8090/api/v1/block_legacy/${bare.result.id}?type=miningcandidate'" }
+    as: legacy
+    assert:
+      - { check: expr, with: { left: "${legacy.output}", right: "200" }, message: the asset service served the candidate block }
+
+  - name: C - an unknown candidate is not found
+    action: exec
+    with: { node: C, cmd: "curl -s -o /dev/null -w '%{http_code}' 'http://localhost:8090/api/v1/block_legacy/0101010101010101010101010101010101010101010101010101010101010101?type=miningcandidate'" }
+    as: unknown
+    assert:
+      - { check: expr, with: { left: "${unknown.output}", right: "404" } }
+
+  # teranode-cli checkblocktemplate asks block assembly for its whole candidate block
+  # (GetBlockAssemblyBlockCandidate) and validates it as a block. allowFail: the template is built
+  # with nBits ffffffff, a negative compact target (0), so it never meets difficulty; known defect.
+  - name: A - its block template validates
+    action: exec
+    with: { node: A, cmd: "/app/teranode-cli checkblocktemplate", allowFail: true }
+    timeout: 5m
+
+  # ---- one valid external block from each node ----------------------------------------------
+
+  - name: A - external miner, valid solution
+    action: external_mine
+    with: { node: A, mode: valid }
+    as: va
+    assert:
+      - { check: expr, with: { left: "${va.accepted}", right: "true" }, message: "A accepted a valid solution (${va.error})" }
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+      - { check: tip_is, with: { node: B, hash: "${va.hash}" }, timeout: 10s, message: the block is the one the miner hashed }
+
+  - name: B - external miner, valid solution
+    action: external_mine
+    with: { node: B, mode: valid }
+    as: vb
+    assert:
+      - { check: expr, with: { left: "${vb.accepted}", right: "true" }, message: "B accepted a valid solution (${vb.error})" }
+      - { check: tip_is, with: { node: C, hash: "${vb.hash}" }, timeout: 180s }
+
+  - name: C - external miner, valid solution
+    action: external_mine
+    with: { node: C, mode: valid }
+    as: vc
+    assert:
+      - { check: expr, with: { left: "${vc.accepted}", right: "true" }, message: "C accepted a valid solution (${vc.error})" }
+      - { check: tip_is, with: { node: A, hash: "${vc.hash}" }, timeout: 180s }
+
+  # ---- bad work -------------------------------------------------------------------------------
+
+  - name: A - a nonce that misses the target
+    action: external_mine
+    with: { node: A, mode: badNonce }
+    as: bad
+    assert:
+      - { check: expr, with: { left: "${bad.accepted}", right: "false" }, message: a header above the target is refused }
+      - { check: tip_is, with: { node: A, hash: "${vc.hash}" }, timeout: 10s, message: the tip did not move }
+
+  # A solution that loses the race is still a valid block: it extends the old tip, so it becomes
+  # a competing block at C's height and the fleet splits until the next block decides.
+  - name: B - a solution that lost the race to C's block
+    action: external_mine
+    with: { node: B, mode: stale, staleBy: C }
+    as: stale
+    assert:
+      - { check: expr, with: { left: "${stale.accepted}", right: "true" }, message: "the late solution is accepted as a competing block (${stale.error})" }
+      # Mining before A has validated a sibling just adds a third block at that height.
+      - { check: height, with: { node: A, atLeast: "${stale.height}" }, timeout: 120s, message: A holds one of the competing blocks }
+
+  - name: let A's block assembly follow its tip
+    action: wait
+    with: { seconds: 10 }
+
+  - name: A mines on whichever sibling it holds; the race is decided
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: decided
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s, message: every node follows the longer chain }
+
+  - name: C - the same valid solution twice
+    action: external_mine
+    with: { node: C, mode: duplicate }
+    as: dup
+    assert:
+      - { check: expr, with: { left: "${dup.accepted}", right: "true" }, message: "the first submission is accepted (${dup.error})" }
+      - { check: expr, with: { left: "${dup.secondAccepted}", right: "false" }, message: the repeat is refused, should: true }
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: B - a solution for a job id that never existed
+    action: rpc
+    with:
+      node: B
+      method: submitminingsolution
+      params: [{ id: "0000000000000000000000000000000000000000000000000000000000000001", nonce: 1, coinbase: "00", time: 1, version: 1 }]
+      allowError: true
+    as: nojob
+    assert:
+      - { check: expr, with: { left: "${nojob.error}", op: "!=", right: "" }, message: an unknown job is refused }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the backlog out through the external API
+    action: external_mine
+    with: { node: A, mode: valid }
+    as: drain
+    assert:
+      - { check: expr, with: { left: "${drain.accepted}", right: "true" } }
+
+  - name: and once more with generate
+    action: mine
+    with: { node: B, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${proofs.mismatched}", right: "0" } }
+      - { check: expr, with: { left: "${proofs.meetsMin}", right: "true" }, message: "${proofs.summary}" }

@@ -1,0 +1,241 @@
+id: ba-store-failures
+name: Block assembly - subtree store writes fail, the disk tx map fills, a reorg meets a frozen store
+description: >
+  Needs an image built with the failpoints build tag (EXTRA_BUILD_TAGS=coverflush,failpoints)
+  and the stack generated with --node-profile 2=ba-disk (B keeps its tx map on disk, on a
+  512 MB tmpfs of its own). With the wallet sending: (e) every subtree file B's block assembly
+  writes fails for a minute (a failpoint error in /tmp/teranode-failpoints), so it retries
+  them with back-off, and once the store works again B mines a block every node accepts.
+  (f) B's tx map file system is filled to the last byte, so the disk tx map fails under block
+  assembly and resets it; once space is freed B mines on. (g) A's block assembly is held while
+  C's longer fork arrives, then A's Aerospike is frozen and the hold released, so the reorg of
+  A's own block runs into a store that does not answer and must put its subtrees back and
+  recover. After each fault the node must rejoin the longest chain and mine a block every node
+  accepts; the run ends with chain and proof audits.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 3
+  failSeconds: 60
+  freezeSeconds: 40
+  rejoinTimeout: 420s
+  armDir: /tmp/teranode-failpoints
+  txmapDir: /app/data/ba-txmap
+steps:
+  - name: B runs the disk tx map (--node-profile 2=ba-disk)
+    action: exec
+    with: { node: B, cmd: "grep -c '^blockassembly_txMapDirs.docker.teranode2' /app/settings_local.conf || true" }
+    as: profile
+    assert:
+      - { check: expr, with: { left: "${profile.output}", right: "1" }, message: "generate the stack with --node-profile 2=ba-disk" }
+
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    timeout: 10m
+
+  - name: no auto-mining
+    action: automine
+    with: { enabled: false }
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - { name: let a backlog build, action: wait, with: { seconds: 30 } }
+
+  # ---- (e) B's subtree store writes fail -------------------------------------------------------
+
+  - { name: (e) mark, action: mark, as: me }
+
+  - name: (e) fail every subtree file B's block assembly writes
+    action: exec
+    with: { node: B, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-store-write.fail" }
+
+  - name: (e) A mines while B's writes fail
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: (e) hold the failure
+    action: wait
+    with: { seconds: "${failSeconds}" }
+    assert:
+      - check: log_count
+        with: { node: B, pattern: "failed to (retry )?store subtree", since: "${me.at}", min: 2 }
+        timeout: 10s
+        message: B's block assembly failed to store subtrees and retried (is the image built with failpoints?)
+
+  - name: (e) B's store works again
+    action: exec
+    with: { node: B, cmd: "rm -f ${armDir}/blockassembly_subtree-store-write.fail" }
+
+  - name: (e) let the retries back off and land
+    action: wait
+    with: { seconds: 90 }
+
+  - name: (e) B mines; every node accepts its block
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  # ---- (f) B's disk tx map file system fills up ------------------------------------------------
+
+  - { name: (f) mark, action: mark, as: mf }
+
+  - name: (f) fill B's tx map file system
+    action: exec
+    with: { node: B, cmd: "dd if=/dev/zero of=${txmapDir}/filler bs=1M 2>&1 | tail -1; df -h ${txmapDir} | tail -1", allowFail: true }
+
+  - name: (f) A mines; B moves onto the block with a full disk
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - check: log_count
+        with: { node: B, pattern: "disk tx map", since: "${mf.at}", min: 1 }
+        timeout: 180s
+        message: the full disk failed B's disk tx map
+
+  - name: (f) free the space
+    action: exec
+    with: { node: B, cmd: "rm -f ${txmapDir}/filler" }
+
+  - name: (f) B is running
+    action: chaos
+    with: { node: B, action: start }
+
+  - name: (f) B mines after the space came back
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  # ---- (g) A's reorg runs into a frozen store ---------------------------------------------------
+
+  - name: (g) cut A off
+    action: partition
+    with: { nodes: [A], plane: p2p, on: true }
+
+  - name: (g) A mines its own fork block
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: (g) C mines a longer fork
+    action: mine
+    with: { node: C, blocks: 3 }
+    as: gc
+
+  - name: (g) hold A's block assembly
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_hold-block-announcement.hold" }
+
+  - { name: (g) mark, action: mark, as: mg }
+
+  - name: (g) rejoin A - it validates C's fork while held
+    action: partition
+    with: { nodes: [A], plane: p2p, on: false }
+    assert:
+      - { check: tip_is, with: { node: A, hash: "${gc.last}" }, timeout: "${rejoinTimeout}" }
+
+  - name: (g) freeze A's Aerospike
+    action: chaos
+    with: { node: aerospike-1, action: pause }
+
+  - name: (g) release A's block assembly into the frozen store
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_hold-block-announcement.hold" }
+
+  - name: (g) hold the freeze
+    action: wait
+    with: { seconds: "${freezeSeconds}" }
+
+  - name: (g) thaw A's Aerospike
+    action: chaos
+    with: { node: aerospike-1, action: unpause }
+
+  - name: (g) A is running
+    action: chaos
+    with: { node: A, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: (g) A mines on C's fork
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: no failpoint is left
+    action: exec
+    with: { node: A, cmd: "rm -rf ${armDir}" }
+
+  - name: nor on B
+    action: exec
+    with: { node: B, cmd: "rm -rf ${armDir} ${txmapDir}/filler" }
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the backlog out
+    action: mine
+    with: { node: C, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${proofs.mismatched}", right: "0" } }
+      - { check: expr, with: { left: "${proofs.meetsMin}", right: "true" }, message: "no transaction lost across the store failures (${proofs.summary})" }

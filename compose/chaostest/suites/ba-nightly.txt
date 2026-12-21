@@ -1,0 +1,30 @@
+# Block assembly suite for Stack A: drives block assembly through the mining API, operator
+# resets, restarts and crashes with a backlog, conflicting spends under SIGKILL, reorgs (to a
+# deep coinbase reorg above height 1000), the deep-reorg halt, store and Kafka stalls.
+# Generate the stack with the per-node profiles these scenarios need:
+#   compose/chaostest/chaosctl.sh stack up a --node-profile 1=ba-newarch,2=ba-disk+ba-lanes-cap,3=ba-bounded
+# ba-newarch turns on main's fork-reorg fast path and stored-prefix template on node 1;
+# ba-lanes-cap puts node 2 at lanes shadow-strict so its running cap acts.
+# Run: compose/chaostest/chaosctl.sh scenario run --suite ba-nightly --reset
+# ba-backpressure needs a flood: run it on its own with --under-load io-heavy --workers 40.
+# ba-conflict-wal, ba-best-tip-replay, ba-store-failures, ba-coinbase-recovery and the
+# new-architecture scenarios arm util/failpoint seams, so the image needs EXTRA_BUILD_TAGS=coverflush,failpoints.
+# One scenario id per line; blank lines and # comments are ignored.
+ba-mining-api
+ba-operator-resets
+ba-restart-backlog
+ba-conflict-crash
+ba-reorg-matrix
+ba-deep-reorg-halt
+ba-store-faults
+ba-conflict-wal
+ba-best-tip-replay
+ba-store-failures
+ba-coinbase-recovery
+ba-fast-reorg
+ba-fast-reorg-faults
+ba-stored-prefix
+ba-lag-gate
+ba-running-cap
+# ba-snapshot-stall fails until a slow snapshot subtree write stops freezing the subtree processor (known-failures.txt).
+ba-snapshot-stall

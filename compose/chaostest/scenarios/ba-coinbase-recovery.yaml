@@ -1,0 +1,126 @@
+id: ba-coinbase-recovery
+name: Block assembly - coinbase writes lost, found and repaired at the next start
+description: >
+  Needs an image built with the failpoints build tag (EXTRA_BUILD_TAGS=coverflush,failpoints).
+  While a failpoint file in /tmp/teranode-failpoints is present, A's block assembly skips the
+  write of each block's coinbase outputs as if it were lost, so the canonical coinbases of
+  three blocks B mines are missing from A's UTXO store. A is then restarted: its start-up
+  divergence check must find the gap, scope it and repair it. The proof is spending: once the
+  repaired coinbases mature, one of them is spent through A, which can only validate it with
+  the record back. Every node must stay on one chain throughout, and the run ends with a chain
+  audit.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  fee: 500
+  rejoinTimeout: 420s
+  armDir: /tmp/teranode-failpoints
+  lost: blockassembly_coinbase-write-lost.fail
+steps:
+  - name: converge every node, above coinbase maturity
+    action: mine
+    with: { node: B, blocks: 105 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - { name: mark, action: mark, as: m0 }
+
+  - name: lose A's coinbase writes
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/${lost}" }
+
+  - name: B mines three blocks; A applies them without their coinbases
+    action: mine
+    with: { node: B, blocks: 3 }
+    as: gap
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - check: log_count
+        with: { node: A, contains: "not written: failpoint blockassembly/coinbase-write-lost", since: "${m0.at}", min: 3 }
+        timeout: 60s
+        message: A skipped three coinbase writes (is the image built with failpoints?)
+
+  - name: remember the last height without a coinbase on A
+    action: set
+    with: { lostHeight: "${tip(B)}" }
+
+  - name: A's coinbase writes work again
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/${lost}" }
+
+  - name: B mines one more block, with its coinbase written
+    action: mine
+    with: { node: B, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - { name: mark before the restart, action: mark, as: m1 }
+
+  - name: restart A; its start-up check finds and repairs the gap
+    action: chaos
+    with: { node: A, action: restart }
+    timeout: 5m
+    assert:
+      - check: log_count
+        with: { node: A, pattern: "canonical coinbase missing at height [0-9]+", since: "${m1.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+        message: the start-up divergence check found the missing coinbases
+      - check: log_count
+        with: { node: A, pattern: "repaired [0-9]+ coinbase", since: "${m1.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+        message: recovery repaired them
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: A mines; every node accepts its block
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- the repaired coinbase is spendable through A ------------------------------------------
+
+  - name: mature the repaired coinbases (1/2)
+    action: mine
+    with: { node: B, blocks: 50 }
+    timeout: 5m
+  - name: mature the repaired coinbases (2/2)
+    action: mine
+    with: { node: B, blocks: 50 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - { name: the coinbase lost on A, action: coinbase, with: { node: B, height: "${lostHeight}" }, as: cb }
+  - { name: a key, action: newkey, with: { name: "ba-cbr-${cb.txid}" }, as: k }
+  - { name: spend it, action: spend, with: { node: B, txid: "${cb.txid}", vout: 0, key: miner, to: "${k.name}", fee: "${fee}" }, as: s }
+
+  - name: A accepts the spend, so it holds the repaired coinbase
+    action: submit
+    with: { target: A, tx: "${s}" }
+    assert:
+      - { check: mempool_has, with: { node: A, txid: "${s.txid}" }, timeout: 60s }
+
+  - name: A mines the spend; every node accepts it
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s.txid}" }, timeout: 60s }
+
+  - name: no failpoint is left
+    action: exec
+    with: { node: A, cmd: "rm -rf ${armDir}" }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }

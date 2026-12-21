@@ -1,0 +1,397 @@
+id: ba-stored-prefix
+name: Block assembly - the stored-prefix template and the subtree store queue under store faults
+description: >
+  Main's stored-prefix template (blockassembly_storedPrefixTemplate, on for A in ba-newarch) publishes
+  a mining template only up to the first chained subtree not yet in the subtree store, and the
+  store queue (8 MB on A) stages the meta builds and writes. A's subtrees are 128 items, so the
+  wallet's load chains a subtree every few seconds. (a) The store fails for about a minute: the
+  template stops growing, the oldest-unstored gauge rises, the candidate can still be served as a
+  block, and after recovery A's next block is valid. (b) The store is slow (the writer slots are
+  held) and a fork reorg comes: A waits for at most 2 subtree stores for 30s, then the reorg fails
+  and block assembly resets; after the store recovers A mines a valid block. (c) The store fails
+  past the retry budget (about 110s), so the retries give up and the watcher must send the
+  subtrees again. (d) A is killed with the queue full of held writes. (e) resetblockassembly runs
+  with writes held: they end cancelled, not failed. (f) Every meta build fails, which pins the cut.
+  The run ends with chain and proof audits.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 10
+  rejoinTimeout: 420s
+  armDir: /tmp/teranode-failpoints
+  cli: /app/teranode-cli
+  gauge: teranode_subtreeprocessor_stored_prefix_oldest_unstored_seconds
+  failed: teranode_blockassembly_subtree_store_failed_total
+steps:
+  - name: converge every node, with mature coinbases
+    action: mine
+    with: { node: A, blocks: 105 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: A runs the stored-prefix template with 128-item subtrees
+    action: exec
+    with: { node: A, cmd: "grep -E '^blockassembly_storedPrefixTemplate\\.docker\\.teranode1 *= *true' /app/settings_local.conf && grep -E '^maximum_merkle_items_per_subtree\\.docker\\.teranode1 *= *128' /app/settings_local.conf" }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 20000000, count: 48, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+    assert:
+      - check: wallet_tx_status
+        with: { txid: "${fund.txid}", arcade: MINED }
+        timeout: 180s
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 4, shape: opreturn }
+
+  - name: let A chain subtrees
+    action: wait
+    with: { seconds: 60 }
+
+  - name: A's template holds transactions
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: c0
+    assert:
+      - { check: expr, with: { left: "${c0.result.num_tx}", op: "!=", right: "1" }, message: the load reaches A's template, should: true }
+
+  - name: mine the warm-up
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  # ---- (a) the store fails for a minute ------------------------------------------------------
+
+  - name: (a) failed stores before
+    action: metric
+    with: { node: A, name: "${failed}" }
+    as: fa0
+
+  - name: (a) A's subtree store fails
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-store-write.fail" }
+
+  - name: (a) let subtrees chain unstored
+    action: wait
+    with: { seconds: 20 }
+
+  - name: (a) A's template now
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: ca1
+
+  - name: (a) more subtrees chain, none stored
+    action: wait
+    with: { seconds: 30 }
+    assert:
+      - { check: metric, with: { node: A, name: "${gauge}", atLeast: 20 }, timeout: 30s, message: the oldest unstored subtree has waited 20s or more }
+
+  - name: (a) the template has not grown
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: ca2
+    assert:
+      - { check: expr, with: { left: "${ca2.result.num_tx}", right: "${ca1.result.num_tx}" }, message: "the template stops at the unstored subtree (${ca1.result.num_tx} then ${ca2.result.num_tx})", should: true }
+
+  - name: (a) A serves the candidate as a block
+    action: exec
+    with: { node: A, cmd: "curl -s -o /dev/null -w '%{http_code}' 'http://localhost:8090/api/v1/block_legacy/${ca2.result.id}?type=miningcandidate'" }
+    as: legacyA
+    assert:
+      - { check: expr, with: { left: "${legacyA.output}", right: "200" }, message: every subtree the candidate names can be read }
+
+  - name: (a) the store works again
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_subtree-store-write.fail" }
+    assert:
+      - { check: metric, with: { node: A, name: "${gauge}", atMost: 15 }, timeout: 180s, message: the retries stored the backlog }
+
+  - name: (a) the template grew again
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: ca3
+    assert:
+      - { check: expr, with: { left: "${ca3.result.num_tx}", op: "!=", right: "${ca2.result.num_tx}" }, message: the template grew once the backlog was stored, should: true }
+
+  - name: (a) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  # ---- (b) a slow store and a fork reorg -----------------------------------------------------
+
+  # The reorg waits only for the first 2 subtrees of the set it rebuilds; for them to be unstored,
+  # every subtree stored before the hold must be mined first.
+  - name: (b) A mines what is stored
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: (b) A's store writes hold their slots
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-store-slow.hold" }
+
+  - { name: (b) cut C off, action: partition, with: { nodes: [C], plane: p2p, on: true } }
+
+  - name: (b) A mines the block it will lose, with what was stored before the hold
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B] }, timeout: 120s }
+
+  - name: (b) unstored subtrees chain behind the held writes
+    action: wait
+    with: { seconds: 35 }
+
+  - { name: (b) C mines a competitor, action: mine, with: { node: C, blocks: 1 } }
+  - { name: (b) a mature coinbase, action: coinbase, with: { node: A, height: "${tip(A) - 100}" }, as: cbfbefix }
+  - { name: (b) key, action: newkey, with: { name: "ba-fast-befix-${cbfbefix.txid}" }, as: kfbefix }
+  - { name: (b) a spend for the child, action: spend, with: { node: A, txid: "${cbfbefix.txid}", vout: 0, key: miner, to: "${kfbefix.name}", fee: 500 }, as: sfbefix }
+  - name: (b) the spend to C only (cut off, it gets no load)
+    action: submit
+    with: { target: C, tx: "${sfbefix}" }
+    assert:
+      - { check: mempool_has, with: { node: C, txid: "${sfbefix.txid}" }, timeout: 60s, message: C holds a transaction for the child block }
+  - { name: (b) C mines the competitor's child, action: mine, with: { node: C, blocks: 1 }, as: fb }
+
+  - { name: (b) mark, action: mark, as: mb }
+
+  - name: (b) rejoin C - A's reorg waits for its stores past the 30s deadline
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - check: log_count
+        with: { node: A, pattern: "refused until a reset|needs a reset after a failed fork reorg|will reset instead|was not stored|store.*deadline|deadline.*store", since: "${mb.at}", min: 1 }
+        timeout: 120s
+        message: the reorg gave up on its stores and block assembly must reset
+
+  - name: (b) the store recovers
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_subtree-store-slow.hold" }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${fb.last}" }, timeout: 10s }
+      - { check: log_count, with: { node: A, contains: "unmined transaction loading completed", since: "${mb.at}", min: 1 }, timeout: 180s, message: A reloaded its pool after the reset and takes requests again }
+
+  - name: (b) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- (c) an outage past the retry budget ---------------------------------------------------
+
+  - name: (c) failed stores before
+    action: metric
+    with: { node: A, name: "${failed}" }
+    as: fc0
+
+  - name: (c) A's subtree store fails
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-store-write.fail" }
+
+  - name: (c) past the retries' budget
+    action: wait
+    with: { seconds: 150 }
+    assert:
+      - { check: metric, with: { node: A, name: "${failed}", since: "${fc0.value}", min: 1 }, timeout: 60s, message: the retries gave up on a subtree }
+
+  - name: (c) the store works again
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_subtree-store-write.fail" }
+    assert:
+      - { check: metric, with: { node: A, name: "${gauge}", atMost: 15 }, timeout: 300s, message: the watcher sent the given-up subtrees again and they are stored }
+
+  - name: (c) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- (d) killed with the queue full --------------------------------------------------------
+
+  - name: (d) A's store writes hold their slots
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-store-slow.hold" }
+
+  - name: (d) the queue fills
+    action: wait
+    with: { seconds: 30 }
+
+  - { name: (d) flush A's coverage, action: chaos, with: { node: A, action: flush } }
+
+  - { name: (d) mark, action: mark, as: md }
+
+  - name: (d) kill A
+    action: chaos
+    with: { node: A, action: kill }
+
+  - name: (d) start A again
+    action: chaos
+    with: { node: A, action: start }
+
+  - name: (d) release the hold the restart kept
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_subtree-store-slow.hold" }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - { check: log_count, with: { node: A, contains: "unmined transaction loading completed", since: "${md.at}", min: 1 }, timeout: 180s, message: A reloaded its pool after the reset and takes requests again }
+
+  - name: (d) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- (e) resetblockassembly with writes held -----------------------------------------------
+
+  - name: (e) failed stores before
+    action: metric
+    with: { node: A, name: "${failed}" }
+    as: fe0
+
+  - name: (e) A's store writes hold their slots
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-store-slow.hold" }
+
+  - name: (e) writes pile up
+    action: wait
+    with: { seconds: 20 }
+
+  - { name: (e) mark, action: mark, as: me }
+
+  - name: (e) reset block assembly
+    action: exec
+    with: { node: A, cmd: ["${cli}", resetblockassembly] }
+
+  - name: (e) release the writes
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_subtree-store-slow.hold" }
+    assert:
+      - { check: metric, with: { node: A, name: "${failed}", since: "${fe0.value}", max: 0 }, timeout: 30s, message: the writes the reset cut short ended cancelled, not failed, should: true }
+      - { check: log_count, with: { node: A, contains: "unmined transaction loading completed", since: "${me.at}", min: 1 }, timeout: 180s, message: A reloaded its pool after the reset and takes requests again }
+
+  - name: (e) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- (f) every meta build fails ------------------------------------------------------------
+
+  - name: (f) failed stores before
+    action: metric
+    with: { node: A, name: "${failed}" }
+    as: ff0
+
+  - name: (f) A's meta builds fail
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_subtree-meta-build.fail" }
+
+  - name: (f) subtrees chain with no meta
+    action: wait
+    with: { seconds: 30 }
+    assert:
+      - { check: metric, with: { node: A, name: "${failed}", since: "${ff0.value}", min: 1 }, timeout: 60s, message: a subtree with no meta is a failed store }
+
+  - name: (f) A's template now
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: cf1
+
+  - { name: (f) a little later, action: wait, with: { seconds: 20 } }
+
+  - name: (f) the cut has not moved
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: cf2
+    assert:
+      - { check: expr, with: { left: "${cf2.result.num_tx}", right: "${cf1.result.num_tx}" }, message: "the cut stays at the subtree with no meta (${cf1.result.num_tx} then ${cf2.result.num_tx})", should: true }
+
+  - name: (f) meta builds work again
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_subtree-meta-build.fail" }
+
+  - name: (f) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- end -----------------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: once more, for a subtree the cut held back
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: mempool_diff, with: { nodes: [A, C] }, timeout: 120s, message: A's pool matches C's after the store faults, should: true }
+
+  - name: C mines what only B and C were sent while A was down
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - check: expr
+        with: { left: "${proofs.mismatched}", right: "0" }
+        message: no proof is wrong on any node
+      - check: expr
+        with: { left: "${proofs.meetsMin}", right: "true" }
+        message: no wallet transaction was lost to the store faults (${proofs.summary})

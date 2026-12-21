@@ -1,0 +1,104 @@
+id: ba-snapshot-stall
+name: Block assembly - one slow snapshot write must not freeze the subtree processor
+description: >
+  While A has no complete subtree, its subtree processor stores a snapshot of the open subtree for
+  a mining candidate and for the periodic announcement, and waits for that store on its own
+  goroutine with no deadline (incompleteSubtreeMiningData and the announcement ticker, both on
+  processorCtx). Here one snapshot write is held (failpoint blockassembly/snapshot-store-slow, which
+  holds only writes without a writer slot). A healthy node keeps taking transactions and moves its
+  template onto a block C mines meanwhile; today it does neither until the write ends (known failure).
+  The load is 1 tx/s so A's 128-item subtree stays open and the announcement snapshots it every 10s.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 1
+  armDir: /tmp/teranode-failpoints
+steps:
+  - name: converge every node, with mature coinbases
+    action: mine
+    with: { node: A, blocks: 105 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+
+  - name: start a light send, so A's subtree stays open
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: A mines, so it has no complete subtree
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - { name: mark, action: mark, as: ms }
+
+  - name: A's snapshot writes are slow
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_snapshot-store-slow.hold" }
+    assert:
+      - check: log_count
+        with: { node: A, contains: "FAILPOINT HOLD: blockassembly/snapshot-store-slow", since: "${ms.at}", min: 1 }
+        timeout: 60s
+        message: a snapshot write of A's open subtree is held
+
+  - name: A keeps taking transactions while one snapshot write is slow
+    action: wait
+    with: { seconds: 1 }
+    assert:
+      - check: log_count
+        with: { node: A, contains: "the consumer has not dequeued", since: "${ms.at}", max: 0 }
+        timeout: 60s
+        message: "a slow snapshot write stopped A's subtree processor taking transactions"
+
+  - name: C mines a block meanwhile
+    action: mine
+    with: { node: C, blocks: 1 }
+    as: cm
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - { name: a moment for A's block assembly, action: wait, with: { seconds: 20 } }
+
+  - name: A's template builds on C's block
+    action: rpc
+    with: { node: A, method: getminingcandidate, params: [false] }
+    as: ac
+    assert:
+      - check: expr
+        with: { left: "${ac.result.prevhash}", right: "${cm.last}" }
+        message: "A's block assembly did not move to C's block while a snapshot write was slow"
+
+  - name: the snapshot write ends
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_snapshot-store-slow.hold" }
+
+  - name: A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain

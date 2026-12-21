@@ -6,3 +6,5 @@ freeze-timing-skew:C mines blockInside                      # no invalid-block v
 freeze-fork-remine:C keeps mining on its fork               # no invalid-block verdict published on Kafka
 wallet-sustained-flow:top up the wallet                     # wallet balance does not count the fan-out's coins
 multinode-chain-integrity-steady:audit every wallet transaction's proof   # a tx in flight at Chronicle (height 200) is never mined; fix in bsv-blockchain/teranode PR 2382, remove this line once it merges
+ba-conflict-wal:(3) A mines on                 # after a crash mid-reorg the replayed reverse conflict intent leaves both spends in block assembly, so A mines a block with duplicate inputs; no fix yet
+ba-snapshot-stall:A keeps taking transactions  # one slow snapshot subtree write blocks the subtree processor (no transactions, empty candidates, no reorg) until it ends; no fix yet

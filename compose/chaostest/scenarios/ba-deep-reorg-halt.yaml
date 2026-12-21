@@ -1,0 +1,128 @@
+id: ba-deep-reorg-halt
+name: Block assembly - a reorg deeper than retention halts block assembly until an operator reset
+description: >
+  Needs the stack generated with --node-profile 3=ba-bounded (C keeps 5 blocks of UTXO
+  retention). C, cut off, mines a 6-block fork; B mines a longer chain. When C rejoins, its
+  blockchain follows B, but block assembly would have to move back 6 blocks, more than C can
+  still undo, so it must halt and ask for an operator instead of building on a state it cannot
+  trust: no mining candidate while halted. An operator reset (teranode-cli resetblockassembly)
+  lifts the halt; C then mines a block every node accepts.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  forkBlocks: 6
+  cli: /app/teranode-cli
+steps:
+  - name: C runs with a 5-block retention (--node-profile 3=ba-bounded)
+    action: exec
+    with: { node: C, cmd: "grep -c '^global_blockHeightRetention.docker.teranode3 = 5' /app/settings_local.conf || true" }
+    as: profile
+    assert:
+      - { check: expr, with: { left: "${profile.output}", right: "1" }, message: "generate the stack with --node-profile 3=ba-bounded" }
+
+  - name: converge every node, past coinbase maturity
+    action: mine
+    with: { node: A, blocks: 101 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # same_tip can pass while a node that took a burst of blocks is still in catch-up, where it
+  # refuses to mine; wait until it answers getminingcandidate.
+  - name: A is back to RUNNING and can mine
+    action: exec
+    with: { node: A, cmd: "for i in $(seq 1 90); do curl -s -u bitcoin:bitcoin -d '{\"method\":\"getminingcandidate\",\"params\":[]}' localhost:9292 | grep -q '\"error\":null' && exit 0; sleep 2; done; exit 1" }
+    timeout: 4m
+
+  - name: B is back to RUNNING and can mine
+    action: exec
+    with: { node: B, cmd: "for i in $(seq 1 90); do curl -s -u bitcoin:bitcoin -d '{\"method\":\"getminingcandidate\",\"params\":[]}' localhost:9292 | grep -q '\"error\":null' && exit 0; sleep 2; done; exit 1" }
+    timeout: 4m
+
+  - name: C is back to RUNNING and can mine
+    action: exec
+    with: { node: C, cmd: "for i in $(seq 1 90); do curl -s -u bitcoin:bitcoin -d '{\"method\":\"getminingcandidate\",\"params\":[]}' localhost:9292 | grep -q '\"error\":null' && exit 0; sleep 2; done; exit 1" }
+    timeout: 4m
+
+  - name: mark
+    action: mark
+    as: m0
+
+  - name: cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: C mines a fork deeper than its retention
+    action: mine
+    with: { node: C, blocks: "${forkBlocks}" }
+    as: fork
+
+  - name: B mines a longer chain
+    action: mine
+    with: { node: B, blocks: "${forkBlocks + 3}" }
+    as: main
+    assert:
+      - { check: same_tip, with: { nodes: [A, B] }, timeout: 180s, message: "A follows B before C rejoins, so A's later block extends the main chain" }
+
+  - name: rejoin C
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - check: log_count
+        with: { node: C, contains: "MANUAL INTERVENTION REQUIRED", since: "${m0.at}", min: 1 }
+        timeout: 300s
+        message: C's block assembly halted on the deep reorg
+      - check: tip_is
+        with: { node: C, hash: "${main.last}" }
+        timeout: 300s
+        message: C's blockchain still follows the longest chain
+        should: true
+
+  - name: no candidate while halted
+    action: rpc
+    with: { node: C, method: getminingcandidate, params: [false], allowError: true }
+    as: halted
+    assert:
+      - { check: expr, with: { left: "${halted.error}", op: "!=", right: "" }, message: a halted block assembly hands out no work }
+
+  - name: the halt survives new blocks from others
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: later
+    assert:
+      - { check: tip_is, with: { node: C, hash: "${later.last}" }, timeout: 180s, should: true }
+
+  - name: still no candidate
+    action: rpc
+    with: { node: C, method: getminingcandidate, params: [false], allowError: true }
+    as: stillHalted
+    assert:
+      - { check: expr, with: { left: "${stillHalted.error}", op: "!=", right: "" } }
+
+  - name: operator reset on C
+    action: exec
+    with: { node: C, cmd: ["${cli}", resetblockassembly] }
+    timeout: 10m
+    assert:
+      - check: log_count
+        with: { node: C, contains: "deep reorg halt lifted by an operator reset", since: "${m0.at}", min: 1 }
+        timeout: 120s
+
+  - name: C mines again, on the longest chain
+    action: mine
+    with: { node: C, blocks: 1 }
+    as: back
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${back.last}" }, timeout: 10s, message: A and B accept C's block }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
