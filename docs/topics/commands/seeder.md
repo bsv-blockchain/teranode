@@ -101,8 +101,8 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    each record gets the same position again. A grant record from an older
    build (version 1) is refused on every route, a plain re-run, `-force` and
    `-recover-checkpoint` included, because that build numbered coinbases
-   inside the grant: wipe the UTXO store and the blockchain database, then re-run
-   with `-force`, which the block store's record of the old import needs. The grant is handed out at height 0 under the holder
+   inside the grant. Wipe the UTXO store, the blockchain database and the block store, then run the seeder again without `-force`.
+   The block store holds the record of the old import, so it is wiped with the other two. The grant is handed out at height 0 under the holder
    `seeder@<host>`, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
    grants. A lane whose only grant is the seed's caps nothing, so the restart
@@ -230,6 +230,26 @@ Options:
 - `-force`: (Optional) Always re-import the UTXO set, even if `lastProcessed.dat` or BlockAssembler state already exists. This is the right flag after wiping or recreating the UTXO store, and whenever you are unsure what the UTXO store holds. Cannot be combined with `-skipUTXOs`.
 - `-recover-checkpoint`: (Optional) Write the missing BlockAssembler checkpoint without importing anything, when `lastProcessed.dat` and the seeder's imported-tip record (`seederImportedTip.dat`) prove a completed import of this exact snapshot (same tip height and tip hash). Dangerous: both records live in the block store and say nothing about what the UTXO store currently holds, so never use it after wiping or recreating the UTXO store. If the records do not match the snapshot, the seeder refuses and writes nothing. Mutually exclusive with `-force`. Cannot be combined with `-skipUTXOs`.
 - `-skipChecksum`: (Optional) Skip checksum verification (see below). Only for callers that have already verified the files against their sidecars.
+
+### Re-seeding
+
+A plain run, with neither `-force` nor `-recover-checkpoint`, skips the import when both the block store and the blockchain database record a finished seed.
+It refuses when only one of them does, or when the block store records an import that stopped partway. That refusal comes before the header pass.
+A full re-seed wipes all three stores, because the block store holds the record of the earlier import (`lastProcessed.dat`).
+If the snapshot files are kept in the block store, move them out before the wipe.
+After a full wipe a plain run is the right one, and it is better than `-force`, because `-force` skips the check for an import that stopped partway.
+Use `-force` when the UTXO store was wiped and the block store was kept.
+
+### Finishing a seed that was killed
+
+On a first seed at `shadow` or `lanes`, a plain re-run refuses in both of these cases, and its error names the flag to use.
+
+| Killed during | What to do |
+|---|---|
+| The import of a compressed UTXO set | Wipe the UTXO store, keep the blockchain database and the block store, and re-run with `-force`. |
+| The lane rows, after the import finished | Re-run with `-recover-checkpoint`. It writes the missing rows and the checkpoint without importing again. It refuses if the block store holds no record of the finished import. In that case re-run with `-force`, which imports again. |
+
+Use `-recover-checkpoint` only if the UTXO store has not been wiped or changed since the seeder was killed. Otherwise wipe it and re-run with `-force`.
 
 ### Checksum verification
 
