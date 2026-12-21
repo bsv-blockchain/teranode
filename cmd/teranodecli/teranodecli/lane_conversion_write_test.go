@@ -6,6 +6,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,9 +241,14 @@ func (f *fakeConversionStore) FillParentCopies(ctx context.Context, sentinelRow 
 type killChain struct {
 	*blockchainsql.SQL
 	failBlocks bool
-	adds       int
+	adds       atomic.Int64 // counted across the fill's concurrent additions
 	failAdd    int
 	waitAdd    int // the addition that waits, as on a lock another session holds, until its deadline
+
+	// failCoinbaseAdd is the lane 254 addition that fails, counting from 1: a run killed in the
+	// coinbase row fill, whose additions are the only ones in that lane of a store with no coinbase.
+	failCoinbaseAdd int
+	coinbaseAdds    atomic.Int64
 
 	badRows uint32 // a block whose rows fail their check
 	// undecodable is a block whose rows are read but do not decode.
@@ -270,12 +276,16 @@ func (k *killChain) InsertLaneConversionBlocks(ctx context.Context, segment uint
 }
 
 func (k *killChain) AddLaneMapPositions(ctx context.Context, blockID uint32, l uint8, positions *roaring64.Bitmap) (uint64, uint64, error) {
-	k.adds++
-	if k.adds == k.failAdd {
+	if l == lane.CoinbaseLane && k.failCoinbaseAdd > 0 && int(k.coinbaseAdds.Add(1)) == k.failCoinbaseAdd {
+		return 0, 0, errors.NewStorageError("killed while adding coinbase rows")
+	}
+
+	adds := int(k.adds.Add(1))
+	if adds == k.failAdd {
 		return 0, 0, errors.NewStorageError("killed while adding rows")
 	}
 
-	if k.adds == k.waitAdd {
+	if adds == k.waitAdd {
 		<-ctx.Done()
 		return 0, 0, errors.NewStorageError("killed waiting on a lock", ctx.Err())
 	}
@@ -628,7 +638,7 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 
 		rows, err := c.chain.LaneMapRows(c.ctx, c.first)
 		require.NoError(t, err)
-		require.Equal(t, holedOrWhole(t, 3, 5, 9), rows)
+		require.Equal(t, append(holedOrWhole(t, 3, 5, 9), holedOrWhole(t, lane.CoinbaseLane, uint64(c.first))...), rows, "the repaired row, and the coinbase row the run completes with")
 	})
 
 	t.Run("a dry run", func(t *testing.T) {
@@ -779,16 +789,16 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 
 // A mined block without rows above the first with rows that no record or coin names a position in, as
 // mainnet's coinbase-only blocks mined before coinbases took lane 254, is numbered like a block before
-// shadow, whether the store still holds its transactions or not; a store that writes nothing refuses it.
+// shadow and gets its coinbase row; a store that writes nothing refuses it.
 func TestRunLaneConversionNumbersAMinedBlockWithoutRows(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		held  func(store *fakeConversionStore, block uint32)
 		lanes map[uint8]bool
 	}{
-		{name: "its coinbase long spent", held: func(*fakeConversionStore, uint32) {}},
+		{name: "its coinbase long spent", held: func(*fakeConversionStore, uint32) {}, lanes: map[uint8]bool{lane.CoinbaseLane: true}},
 		{name: "its coinbase held", held: func(s *fakeConversionStore, b uint32) { s.add("coinbase", b, true) }, lanes: map[uint8]bool{lane.CoinbaseLane: true}},
-		{name: "a transaction held", held: func(s *fakeConversionStore, b uint32) { s.add("a", b, false) }, lanes: map[uint8]bool{lane.BackfillLane: true}},
+		{name: "a transaction held", held: func(s *fakeConversionStore, b uint32) { s.add("a", b, false) }, lanes: map[uint8]bool{lane.CoinbaseLane: true, lane.BackfillLane: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newLaneConversionHarness(t)
@@ -817,11 +827,9 @@ func TestRunLaneConversionNumbersAMinedBlockWithoutRows(t *testing.T) {
 				lanes[r.Lane] = true
 			}
 
-			if tc.lanes == nil {
-				require.Empty(t, lanes, "nothing held, so nothing to list")
-			} else {
-				require.Equal(t, tc.lanes, lanes, "its transactions are numbered in its rows")
-			}
+			require.Equal(t, tc.lanes, lanes, "its transactions are numbered and its coinbase listed in its rows")
+			require.Equal(t, []uint64{uint64(rowless)}, c.coinbaseRow(rowless), "the row lists the block's own ID")
+			c.requireCoinbaseRows()
 		})
 	}
 
