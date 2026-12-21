@@ -243,7 +243,7 @@ On a first seed at `shadow` or `lanes`, a plain re-run refuses in both of these 
 | Killed during | What to do |
 |---|---|
 | The import of a compressed UTXO set | Wipe the UTXO store, keep the blockchain database and the block store, and re-run with `-force`. |
-| The lane rows, after the import finished | Re-run with `-recover-checkpoint`. It writes the missing rows and the checkpoint without importing again. |
+| The lane rows, after the import finished | Re-run with `-recover-checkpoint`. It writes the missing rows and the checkpoint without importing again. It refuses if the block store holds no record of the finished import. In that case re-run with `-force`, which imports again. |
 
 Use `-recover-checkpoint` only if the UTXO store has not been wiped or changed since the seeder was killed. Otherwise wipe it and re-run with `-force`.
 
