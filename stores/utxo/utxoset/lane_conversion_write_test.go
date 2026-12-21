@@ -1060,10 +1060,12 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	walBack()
 
 	// Options without a free disk read or a place to report are refused the same way.
-	_, err = WriteLaneCoinPositions(ctx, pool, none, CoinWriteOptions{MinFree: 1})
-	require.ErrorContains(t, err, "needs opts.FreeDisk and opts.Out")
-	require.Equal(t, "32GB", walSize(), "max_wal_size was not touched")
-	walBack()
+	for _, missing := range []CoinWriteOptions{{MinFree: 1, Out: io.Discard}, {MinFree: 1, FreeDisk: opts.FreeDisk}} {
+		_, err = WriteLaneCoinPositions(ctx, pool, none, missing)
+		require.ErrorContains(t, err, "needs opts.FreeDisk and opts.Out")
+		require.Equal(t, "32GB", walSize(), "max_wal_size was not touched")
+		walBack()
+	}
 
 	// A reload whose connection closes under it, as a cancel can close it, is undone on a fresh
 	// connection, also from a pool of two connections.

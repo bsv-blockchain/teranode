@@ -1336,12 +1336,13 @@ func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.C
 	endWatch()
 	<-watched
 
-	if err != nil {
-		// A writer that was stopped for the disk reports its context's cancellation: the reason is the cause.
-		if cause := context.Cause(runCtx); cause != nil && ctx.Err() == nil {
-			err = cause
-		}
+	// A writer stopped for the disk reports its context's cancellation, and a stop that comes as the
+	// last writer ends leaves no writer error at all: either way the reason is the cause.
+	if cause := context.Cause(runCtx); cause != nil && ctx.Err() == nil {
+		err = cause
+	}
 
+	if err != nil {
 		return written.Load(), err
 	}
 
