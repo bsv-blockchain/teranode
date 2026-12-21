@@ -240,6 +240,18 @@ If the snapshot files are kept in the block store, move them out before the wipe
 After a full wipe a plain run is the right one, and it is better than `-force`, because `-force` skips the check for an import that stopped partway.
 Use `-force` when the UTXO store was wiped and the block store was kept.
 
+### Settings the import would refuse
+
+A run that will import at `shadow` or `lanes` makes these refusals before the header pass, so an operator with a wrong setting does not wait for the headers first:
+
+- A UTXO store that cannot be opened for the seed: one that `lanes` does not run on, `utxostore_useCreateFirstOrder` at `lanes`, a store that cannot write lane positions, or one that cannot be reached.
+- A utxoset store without its lane columns (run `teranode-cli prepare-lane-schema` first).
+- `skipStore`.
+- A `seeder_externalStoreFsyncMode` that is not `full`, `data` or `none`, and an external store directory whose filesystem cannot be synced.
+- A `workerCount` or `multiRecordWorkerCount` outside 1 to 1,048,576.
+
+The check opens the UTXO store, which creates its empty schema as the import would, writes nothing else, and closes it again. The import makes the same checks again, because the stores can change while the headers are stored. A run that does not import (`-skipUTXOs`, `-recover-checkpoint`, a plain re-run of a completed seed) makes none of them. At `off` nothing changes: the headers and the UTXO set start together, so these refusals come with the headers being stored.
+
 ### Finishing a seed that was killed
 
 On a first seed at `shadow` or `lanes`, a plain re-run refuses in both of these cases, and its error names the flag to use.

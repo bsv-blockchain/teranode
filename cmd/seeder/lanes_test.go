@@ -972,6 +972,7 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 			case err := <-done:
 				if strings.HasPrefix(name, "utxoset") {
 					require.ErrorContains(t, err, "prepare-lane-schema")
+					requireNoHeaderStored(t, f)
 
 					store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, f.settings, f.settings.UtxoStore.UtxoStore)
 					require.NoError(t, err)
