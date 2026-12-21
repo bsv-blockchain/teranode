@@ -843,7 +843,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 
 	openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
 		store, err := newBlockchainStore(logger, s)
-		return &failCheckpointReadStore{Store: store, failAt: 2}, err
+		return &failCheckpointReadStore{Store: store, failAt: 3}, err
 	}
 	t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
 
@@ -1275,11 +1275,12 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 	require.False(t, ok)
 	require.ErrorContains(t, err, "version 1")
 	require.ErrorContains(t, err, tip.String())
-	require.ErrorContains(t, err, "wipe the UTXO store AND the blockchain database")
+	require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store")
 }
 
 // failCheckpointReadStore is a blockchain store whose failAt-th read of the BlockAssembler
-// checkpoint fails: the skip check reads it first, a rows-only re-run second.
+// checkpoint fails: the check before the header pass reads it first, the skip check second, a
+// rows-only re-run third.
 type failCheckpointReadStore struct {
 	blockchain_store.Store
 	reads  atomic.Int64
@@ -1891,7 +1892,7 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 		requireRefused := func(route string, err error) {
 			require.ErrorContains(t, err, "version 1", route)
 			require.ErrorContains(t, err, f.tip.String(), route)
-			require.ErrorContains(t, err, "wipe the UTXO store AND the blockchain database", route)
+			require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store", route)
 		}
 
 		requireRefused("a plain re-run", f.seed(false))
