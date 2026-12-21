@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -470,6 +471,49 @@ func (c *laneConversionHarness) runWriting(src laneConversionChain, store *fakeC
 	return c.runWith(laneConversionSource(src, view, true), store.scan(), laneConversionOptions{manifest: c.dir + "/" + manifest, writes: true, writer: store})
 }
 
+// leaveAKilledIndex leaves a numbering index under dir as a run killed during its scan does: files
+// flushed, never closed, never removed. It holds a wrong copy of transaction a, which the store has,
+// and one transaction the store does not. It returns the files it left.
+func (c *laneConversionHarness) leaveAKilledIndex(dir string) map[string]int64 {
+	c.t.Helper()
+
+	buildDir := filepath.Join(c.t.TempDir(), "index")
+	building, err := backfill.OpenSourceIndex(buildDir)
+	require.NoError(c.t, err)
+
+	w := building.Writer()
+	require.NoError(c.t, w.AddCopy(chainhash.HashH([]byte("a")), backfill.Copy{Identity: true, Mined: true, BlockID: c.second, Subtree: 5}))
+	require.NoError(c.t, w.AddCopy(chainhash.HashH([]byte("foreign")), backfill.Copy{Identity: true, Mined: true, BlockID: c.second}))
+	require.NoError(c.t, w.Close())
+	require.NoError(c.t, building.FlushForTest())
+
+	// Copied while the index is open, which is how a kill leaves the files.
+	require.NoError(c.t, os.CopyFS(filepath.Join(dir, "index"), os.DirFS(buildDir)))
+	require.NoError(c.t, building.Close())
+
+	left := listFiles(c.t, dir)
+	require.True(c.t, slices.ContainsFunc(slices.Collect(maps.Keys(left)), func(name string) bool { return filepath.Ext(name) == ".sst" }), "the killed run's content is on disk")
+
+	return left
+}
+
+// listFiles is every file under dir with its size.
+func listFiles(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+
+	files := map[string]int64{}
+
+	require.NoError(t, filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			files[path] = info.Size()
+		}
+
+		return err
+	}))
+
+	return files
+}
+
 // A run killed at any point of its writes is finished by the next run with the same manifest: that
 // run counts no fault, the one segment completes, and every transaction holds one position. The
 // run that writes completes in the same invocation.
@@ -481,8 +525,11 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 		name  string
 		chain func(c *laneConversionHarness, k *killChain)
 		store func(*fakeConversionStore)
+		// leftover leaves the scratch index of an earlier killed run in the work directory.
+		leftover bool
 	}{
 		{name: "no kill"},
+		{name: "no kill, a scratch index left behind by an earlier kill", leftover: true},
 		{name: "after the segment, before its blocks", chain: func(_ *laneConversionHarness, k *killChain) { k.failBlocks = true }},
 		{name: "mid lane 255 rows", chain: func(c *laneConversionHarness, k *killChain) {
 			k.failRow, k.after = laneRow{lane.BackfillLane, c.second}, laneRow{lane.BackfillLane, c.first}
@@ -493,6 +540,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 		}},
 		{name: "after all rows, before any record position", store: func(f *fakeConversionStore) { f.failWrite = 1 }},
 		{name: "mid record positions", store: func(f *fakeConversionStore) { f.failMidRecords = true }},
+		{name: "mid record positions, a scratch index left behind by an earlier kill", leftover: true, store: func(f *fakeConversionStore) { f.failMidRecords = true }},
 		{name: "mid unspent outputs", store: func(f *fakeConversionStore) { f.failCoins = true }},
 		{name: "after the unspent outputs, before max_wal_size is put back", store: func(f *fakeConversionStore) { f.failAfterCoins = true }},
 		{name: "mid parent copies", store: func(f *fakeConversionStore) { f.failFill = true }},
@@ -507,6 +555,14 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 			store.add("c", c.second, false)
 			store.add("unmined", 0, false)
 			cb := store.add("coinbase", c.second, true)
+
+			var left map[string]int64
+
+			killedDir := filepath.Join(c.dir, "lane-conversion-killed")
+			if tc.leftover {
+				left = c.leaveAKilledIndex(killedDir)
+				require.NotEmpty(t, left)
+			}
 
 			kill := &killChain{SQL: c.chain}
 			if tc.chain != nil {
@@ -616,6 +672,10 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 			out, err = c.runWriting(c.chain, store, "m")
 			require.NoError(t, err, out)
 			require.Equal(t, writes, store.writeCalls)
+
+			if tc.leftover {
+				require.Equal(t, left, listFiles(t, killedDir), "no run opened, changed or removed the killed run's scratch index")
+			}
 		})
 	}
 

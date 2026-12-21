@@ -21,15 +21,18 @@ const diskSeenBatch = 1 << 16
 // told otherwise, so a numbering's memory does not grow with the store.
 const ScratchCacheMiB = 64
 
-// scratchCompactions is how many compactions a scratch database may run at once.
+// scratchCompactions is how many compactions a scratch database that looks up keys may run at once.
 const scratchCompactions = 4
 
-// scratchMemTable is the size of a scratch database's memtable, and scratchMemTables how many it
-// holds at once while no iterator is open: pebble's limit before it stalls writes, plus one it keeps
-// for reuse. Pebble reserves each memtable's size from the block cache, so openScratchDB adds that
-// much to the cache it is asked for; without it a 64 MiB cache holds no block at all. An open
-// iterator keeps the memtables it started with reserved after they flush, so while one runs beside
-// writes (the index's Resolve) blocks can get less than the size asked for.
+// scratchMemTable is the memtable size of a scratch database that looks up keys, and scratchMemTables
+// how many memtables a database holds at once while no iterator is open: pebble's limit before it
+// stalls writes, plus one it keeps for reuse. They are pebble's memory, outside the Go heap when it
+// is built with cgo and inside it when not, so it counts against GOMEMLIMIT. The index's memtable is
+// larger, so its tables are few, and its set is 3 * indexMemTable, 768 MiB. An open iterator keeps
+// the memtables it started with until it closes, so beside Resolve's iterators the index can hold up
+// to twice that. Pebble reserves each memtable's size from the block cache, so openScratchDB adds
+// scratchMemTables times the memtable to the cache it is asked for; without it a 64 MiB cache holds
+// no block at all.
 const (
 	scratchMemTable  = 64 << 20
 	scratchMemTables = 3
@@ -62,7 +65,7 @@ func OpenDiskSeen(dir string, cacheMiB int) (*DiskSeen, error) {
 		return nil, err
 	}
 
-	db, err := openScratchDB(dir, nil, int64(cacheMiB)<<20)
+	db, err := openScratchDB(dir, nil, int64(cacheMiB)<<20, scratchShape{memTable: scratchMemTable})
 	if err != nil {
 		return nil, err
 	}
@@ -160,30 +163,50 @@ func (d *scratchDB) commit(b *pebble.Batch) error {
 	}
 }
 
+// scratchShape is how a scratch database is used.
+type scratchShape struct {
+	// memTable is the size of the memtable.
+	memTable int64
+	// bulk is set for a database that is written in bulk and only read back in key order, with no
+	// lookup by key: it runs no compaction, which only rewrites data, and has no Bloom filter.
+	bulk bool
+}
+
 // openScratchDB creates a pebble database in dir, which must not exist, for data the conversion
-// rebuilds on every run: it keeps no write-ahead log, its block cache is bounded, and every level
-// has a Bloom filter, so a lookup of a missing key rarely reads a block.
-func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*scratchDB, error) {
+// rebuilds on every run: it keeps no write-ahead log and never syncs, and its block cache is
+// bounded. Unless the shape is bulk, every level has a Bloom filter, so a lookup of a missing key
+// rarely reads a block, and compactions keep the tables a lookup checks few.
+func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64, shape scratchShape) (*scratchDB, error) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		return nil, errors.NewProcessingError("%s already exists; the conversion builds its scratch data in a new directory", dir)
 	}
 
-	cache := pebble.NewCache(cacheBytes + scratchMemTables*scratchMemTable)
+	cache := pebble.NewCache(cacheBytes + scratchMemTables*shape.memTable)
 	defer cache.Unref()
 
 	opts := &pebble.Options{
-		Cache: cache, DisableWAL: true, MemTableSize: scratchMemTable, MemTableStopWritesThreshold: scratchMemTables - 1,
+		Cache: cache, DisableWAL: true, MemTableSize: uint64(shape.memTable), MemTableStopWritesThreshold: scratchMemTables - 1,
 		Merger: merger, Logger: quietLogger{},
 	}
-	// Up to four compactions at once, against pebble's default of one: a lookup checks every
-	// level 0 table, so a backlog there slows every Add.
-	opts.CompactionConcurrencyRange = func() (int, int) { return 1, scratchCompactions }
-	for i := range opts.Levels {
-		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+
+	if shape.bulk {
+		// Level 0 limits so high that a write never waits on the number of level 0 tables.
+		opts.DisableAutomaticCompactions = true
+		opts.L0CompactionThreshold, opts.L0StopWritesThreshold, opts.L0CompactionFileThreshold = 1<<20, 1<<20, 1<<30
+	} else {
+		// Up to four compactions at once, against pebble's default of one: a lookup checks every
+		// level 0 table, so a backlog there slows every Add.
+		opts.CompactionConcurrencyRange = func() (int, int) { return 1, scratchCompactions }
+		for i := range opts.Levels {
+			opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		}
 	}
 
+	// Nothing in the directory has to survive a crash: it must not exist when opened, is removed on
+	// close, and no run reads another run's scratch data. A block that was lost still fails its checksum.
+	opts.FS = unsyncedFS{FS: vfs.Default}
 	if scratchFS != nil {
-		opts.FS = scratchFS
+		opts.FS = unsyncedFS{FS: scratchFS}
 	}
 
 	d := &scratchDB{dir: dir, faulted: make(chan struct{})}
@@ -204,6 +227,41 @@ func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*scratc
 
 	return d, nil
 }
+
+// unsyncedFS is a file system whose created files and directory handles ignore every sync. A
+// database on it still writes, so a full volume still fails the write.
+type unsyncedFS struct{ vfs.FS }
+
+func (fs unsyncedFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	return unsynced(fs.FS.Create(name, category))
+}
+
+func (fs unsyncedFS) ReuseForWrite(oldname, newname string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	return unsynced(fs.FS.ReuseForWrite(oldname, newname, category))
+}
+
+func (fs unsyncedFS) OpenDir(name string) (vfs.File, error) {
+	return unsynced(fs.FS.OpenDir(name))
+}
+
+// Unwrap returns the file system underneath, as vfs.Root expects of a wrapper.
+func (fs unsyncedFS) Unwrap() vfs.FS { return fs.FS }
+
+func unsynced(f vfs.File, err error) (vfs.File, error) {
+	if err != nil {
+		return nil, err
+	}
+
+	return unsyncedFile{File: f}, nil
+}
+
+type unsyncedFile struct{ vfs.File }
+
+func (unsyncedFile) Sync() error { return nil }
+
+func (unsyncedFile) SyncData() error { return nil }
+
+func (unsyncedFile) SyncTo(int64) (bool, error) { return false, nil }
 
 // quietLogger drops pebble's routine lines, such as one per database opened, and passes on its
 // errors.

@@ -2,6 +2,8 @@ package backfill
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,7 +13,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // testChain is a frozen main chain: block ID to height, and height to block ID.
@@ -397,6 +401,168 @@ func TestSourceIndexRefusesABlockOffTheChain(t *testing.T) {
 	require.ErrorContains(t, err, "which the main chain does not hold")
 }
 
+// A memtable far below the data flushes many level 0 tables that nothing compacts, and the numbering
+// read from them equals the one from an index that never flushed.
+func TestSourceIndexNumbersTheSameFromFlushedTables(t *testing.T) {
+	type numbering struct {
+		outcomes  map[Outcome]int64
+		fills     map[chainhash.Hash]uint64
+		coinbases map[chainhash.Hash]uint32
+		blocks    []lane.ConversionBlock
+		txids     [][]chainhash.Hash
+		suffix    []chainhash.Hash
+	}
+
+	build := func(t *testing.T, memTable int64, flushBetween bool) (numbering, *pebble.Metrics) {
+		restore := indexMemTable
+		indexMemTable = memTable
+		t.Cleanup(func() { indexMemTable = restore })
+
+		x := openTestIndex(t)
+		ctx := context.Background()
+
+		flush := func() {
+			if flushBetween {
+				require.NoError(t, x.db.Flush())
+			}
+		}
+
+		// The copies of one transaction come in three flushes: the identity row, then the same
+		// place twice, then a copy elsewhere.
+		w := x.Writer()
+		require.NoError(t, w.AddCopy(h("split"), Copy{Identity: true}))
+		require.NoError(t, w.Flush())
+		flush()
+
+		var g errgroup.Group
+
+		for writer := range 4 {
+			g.Go(func() error {
+				bulk := x.Writer()
+
+				for i := range 6000 {
+					txid := h(fmt.Sprintf("bulk-%d-%d", writer, i))
+					subtree := uint32(i % 3)
+
+					if err := bulk.AddCopy(txid, identity(mined(7, 700_000, subtree))); err != nil {
+						return err
+					}
+
+					if err := bulk.AddCopy(txid, mined(7, 700_000, subtree)); err != nil {
+						return err
+					}
+
+					if i%500 == 499 {
+						if err := bulk.Flush(); err != nil {
+							return err
+						}
+					}
+				}
+
+				return bulk.Close()
+			})
+		}
+
+		require.NoError(t, g.Wait())
+
+		require.NoError(t, w.AddCopy(h("split"), mined(7, 700_000, 1)))
+		require.NoError(t, w.AddCopy(h("split"), mined(7, 700_000, 1)))
+		require.NoError(t, w.Flush())
+		flush()
+		require.NoError(t, w.AddCopy(h("split"), mined(7, 700_000, 1)))
+
+		// A coinbase, a suffix transaction, and one holding a position on one copy only.
+		require.NoError(t, w.AddCopy(h("coinbase"), Copy{Identity: true, Coinbase: true, Mined: true, BlockID: 7, Height: 700_000}))
+		require.NoError(t, w.AddCopy(h("suffix"), Copy{Identity: true}))
+		require.NoError(t, w.AddCopy(h("held"), mined(7, 700_000, 0)))
+		require.NoError(t, w.AddCopy(h("held"), Copy{Mined: true, BlockID: 7, Own: lane.Pack(2, 4)}))
+		require.NoError(t, w.Close())
+		flush()
+
+		var got numbering
+
+		got.outcomes, got.fills, got.coinbases = map[Outcome]int64{}, map[chainhash.Hash]uint64{}, map[chainhash.Hash]uint32{}
+
+		require.NoError(t, x.Resolve(ctx, judgeChain, func(o Outcome, n int64) { got.outcomes[o] += n }))
+		require.NoError(t, x.CopyFills(ctx, func(txid chainhash.Hash, position uint64) error {
+			got.fills[txid] = position
+			return nil
+		}))
+		require.NoError(t, x.Coinbases(ctx, func(txid chainhash.Hash, blockID uint32) error {
+			got.coinbases[txid] = blockID
+			return nil
+		}))
+
+		m, err := numberIndex(t, x, judgeChain, filepath.Join(t.TempDir(), "m"))
+		require.NoError(t, err)
+
+		got.blocks = m.Blocks()
+
+		for i := range got.blocks {
+			txids, tErr := m.BlockTxIDs(uint32(i))
+			require.NoError(t, tErr)
+
+			got.txids = append(got.txids, txids)
+		}
+
+		got.suffix = mustSuffix(t, m)
+
+		return got, x.db.Metrics()
+	}
+
+	control, controlMetrics := build(t, indexMemTable, false)
+	require.Zero(t, controlMetrics.Flush.Count, "a memtable large enough takes the whole index")
+	require.Equal(t, map[Outcome]int64{NumberedInBlock: 24_001, NumberedInSuffix: 1, Positioned: 1, CoinbaseUnpositioned: 1}, control.outcomes)
+	require.Equal(t, map[chainhash.Hash]uint64{h("held"): lane.Pack(2, 4)}, control.fills)
+	require.Equal(t, map[chainhash.Hash]uint32{h("coinbase"): 7}, control.coinbases)
+	require.Len(t, control.txids[0], 24_001)
+
+	flushed, flushedMetrics := build(t, 256<<10, true)
+	require.GreaterOrEqual(t, flushedMetrics.Flush.Count, int64(20), "the data went through many flushes")
+	require.GreaterOrEqual(t, flushedMetrics.Levels[0].TablesCount, int64(20), "level 0 held the tables")
+	require.Zero(t, flushedMetrics.Compact.Count, "the index runs no compaction")
+	require.Equal(t, control, flushed)
+}
+
+// leaveAKilledIndex leaves a scratch directory as a run killed while it built an index does, files
+// flushed and never closed: a wrong copy of A, which the store holds, and a transaction it does not.
+func leaveAKilledIndex(t *testing.T, dir string) {
+	t.Helper()
+
+	building := filepath.Join(t.TempDir(), "building")
+	x, err := OpenSourceIndex(building)
+	require.NoError(t, err)
+
+	w := x.Writer()
+	require.NoError(t, w.AddCopy(h("A"), identity(mined(8, 700_001, 5))))
+	require.NoError(t, w.AddCopy(h("foreign"), identity(mined(7, 700_000, 0))))
+	require.NoError(t, w.Close())
+	require.NoError(t, x.db.Flush())
+
+	// The files as they stand while the index is still open, as a kill leaves them.
+	require.NoError(t, os.CopyFS(dir, os.DirFS(building)))
+	require.NoError(t, x.Close())
+}
+
+// dirListing is every file under dir with its size.
+func dirListing(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+
+	files := map[string]int64{}
+
+	require.NoError(t, filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			files[path] = info.Size()
+		}
+
+		return err
+	}))
+
+	return files
+}
+
+// A scratch directory a killed run left behind is never opened again: an index refuses it and
+// leaves its files as they were.
 func TestOpenSourceIndexRefusesAnExistingDirectory(t *testing.T) {
 	dir := t.TempDir()
 
@@ -409,6 +575,22 @@ func TestOpenSourceIndexRefusesAnExistingDirectory(t *testing.T) {
 
 	_, err = os.Stat(filepath.Join(dir, "new"))
 	require.True(t, os.IsNotExist(err), "Close removes the directory it created")
+
+	killed := filepath.Join(dir, "killed")
+	leaveAKilledIndex(t, killed)
+
+	before := dirListing(t, killed)
+	require.NotEmpty(t, before)
+	require.True(t, slices.ContainsFunc(slices.Collect(maps.Keys(before)), func(name string) bool { return filepath.Ext(name) == ".sst" }), "the killed run's content is on disk")
+
+	_, err = OpenSourceIndex(killed)
+	require.ErrorContains(t, err, "already exists")
+	require.ErrorContains(t, err, killed)
+	require.Equal(t, before, dirListing(t, killed), "the refused open leaves the files alone")
+
+	_, err = OpenDiskSeen(killed, ScratchCacheMiB)
+	require.ErrorContains(t, err, "already exists")
+	require.Equal(t, before, dirListing(t, killed))
 }
 
 // A deferred close that cannot commit the writer's last batch fails its caller, unless the caller

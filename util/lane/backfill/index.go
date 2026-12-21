@@ -212,13 +212,21 @@ const indexBatchOps = 1 << 16
 //
 // The order within a subtree is txid order: the store keeps which block and subtree a transaction
 // is in, not where in the subtree.
+//
+// Every access is a bulk write or a read in key order, never a lookup by key, so its database runs
+// no compaction and has no Bloom filter: the tables a flush writes stay as they are.
 type SourceIndex struct {
 	db *scratchDB
 }
 
-// OpenSourceIndex creates an empty index in dir, which must not exist. Close removes dir.
+// indexMemTable is the size of the index's memtable, large so that the tables it flushes are few; a
+// test lowers it to flush often.
+var indexMemTable int64 = 256 << 20
+
+// OpenSourceIndex creates an empty index in dir, which must not exist, and never reads one a killed
+// run left behind. Close removes dir.
 func OpenSourceIndex(dir string) (*SourceIndex, error) {
-	db, err := openScratchDB(dir, &pebble.Merger{Name: "teranode.lane.numbering.copies.v1", Merge: mergeCopies}, ScratchCacheMiB<<20)
+	db, err := openScratchDB(dir, &pebble.Merger{Name: "teranode.lane.numbering.copies.v1", Merge: mergeCopies}, ScratchCacheMiB<<20, scratchShape{memTable: indexMemTable, bulk: true})
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +237,11 @@ func OpenSourceIndex(dir string) (*SourceIndex, error) {
 // Close closes the index and removes its directory.
 func (x *SourceIndex) Close() error {
 	return x.db.close()
+}
+
+// FlushForTest writes the memtable to disk, so a test can leave files behind as a killed run does.
+func (x *SourceIndex) FlushForTest() error {
+	return x.db.Flush()
 }
 
 // FailWritesForTest makes later index commits return err, including a writer's final close.
