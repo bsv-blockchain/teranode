@@ -261,9 +261,10 @@ func (b *BlockAssembler) followBestTipChanges(ctx context.Context) bool {
 // and is not read again; the pool reload it may need is kept apart (skippedForkReloadPending).
 // At lanes a block with a transaction the lane index could not judge yet, although its lane
 // position is valid, is not recorded: the run counts it, marks and pools the transactions it
-// could judge, and reads the block again on a later run, once the index holds the best block and
-// its rows. Before a load of the unmined transactions (beforeReload) the block is recorded, since
-// that load judges every record by the rows itself.
+// could judge, and keeps the others (skippedForkUnjudged). A later run looks up only those, once
+// the index holds the best block and its rows, without reading the block's subtrees again.
+// Before a load of the unmined transactions (beforeReload) the block is recorded, since that load
+// judges every record by the rows itself.
 //
 // It returns an error when the run did not finish, for example on a fork block it cannot read or
 // at lanes one with a transaction the lane index could not judge yet.
@@ -338,6 +339,19 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		b.skippedForkBlocksMarked = make(map[chainhash.Hash]uint32)
 	}
 
+	// A block that is not a fork block this run, such as one that joined the best chain or fell
+	// below the floor, has to be read in full if it is one again.
+	inRun := make(map[chainhash.Hash]struct{}, len(forkBlocks))
+	for _, fb := range forkBlocks {
+		inRun[*fb.header.Hash()] = struct{}{}
+	}
+
+	for hash := range b.skippedForkUnjudged {
+		if _, listed := inRun[hash]; !listed {
+			delete(b.skippedForkUnjudged, hash)
+		}
+	}
+
 	// The held transactions of fork blocks whose subtree is gone are repaired, or at least
 	// recorded, before any other step of the run can fail: a restart in between would find an
 	// empty pool and could not find them again (repairHeldTxsOfGoneBlocks).
@@ -394,7 +408,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			}
 		}
 
-		hashes, err := b.blockTxHashes(ctx, fb.header, nil)
+		// A block kept for the lane index is looked up again by its unjudged transactions alone.
+		hashes, kept := b.skippedForkUnjudged[hash]
+
+		var err error
+		if !kept {
+			hashes, err = b.blockTxHashes(ctx, fb.header, nil)
+		}
+
 		if err != nil {
 			// Its files went after goneForkBlocks found them. The subtree read reports any
 			// failure of its fallback read as not found too, so the store is asked directly; a
@@ -473,18 +494,27 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			// The block may have joined the best chain during the run and could leave it again
 			// without block assembly moving onto it, so it is read again on a later run.
 			if len(onBest) > 0 {
+				delete(b.skippedForkUnjudged, hash)
+
 				continue
 			}
 		}
 
 		// The transactions it could judge are marked above; the others wait for the lane index.
 		if len(unjudgedHashes) > 0 && !beforeReload {
-			b.logger.Infof("[BlockAssembler] the lane index cannot judge %d transactions of fork block %s yet, reading it again on a later run", len(unjudgedHashes), hash)
+			b.logger.Infof("[BlockAssembler] the lane index cannot judge %d transactions of fork block %s yet, looking them up again on a later run", len(unjudgedHashes), hash)
+
+			if b.skippedForkUnjudged == nil {
+				b.skippedForkUnjudged = make(map[chainhash.Hash][]chainhash.Hash)
+			}
+
+			b.skippedForkUnjudged[hash] = unjudgedHashes
 			unjudged++
 
 			continue
 		}
 
+		delete(b.skippedForkUnjudged, hash)
 		b.skippedForkBlocksMarked[hash] = fb.meta.Height
 	}
 
@@ -1031,6 +1061,7 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 	for _, fb := range gone {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_subtree_lost").Inc()
 		b.logger.Errorf("[BlockAssembler] giving up the mark of the skipped transactions of fork block %s, whose subtree is gone, but those block assembly holds", fb.header.Hash())
+		delete(b.skippedForkUnjudged, *fb.header.Hash())
 		b.skippedForkBlocksMarked[*fb.header.Hash()] = fb.meta.Height
 	}
 

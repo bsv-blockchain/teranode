@@ -334,8 +334,11 @@ type BlockAssembler struct {
 	// subtree is gone mined, while their mark off the longest chain is unfinished; the record
 	// under SkippedForkMarkStateKey carries them, so a start repairs them although its pool is
 	// empty. skippedForkAtStart is set while Start runs the mark, before the pool is loaded. All
-	// are owned by the block-processing loop, and by Start before it.
+	// are owned by the block-processing loop, and by Start before it. skippedForkUnjudged holds, of
+	// a fork block kept for the lane index after its other transactions were marked, the ones the
+	// index could not judge, so a later run looks up only those; it is in memory only.
 	skippedForkBlocksMarked  map[chainhash.Hash]uint32
+	skippedForkUnjudged      map[chainhash.Hash][]chainhash.Hash
 	skippedForkHeldRepair    []chainhash.Hash
 	skippedForkAtStart       bool
 	skippedForkMarkPending   bool

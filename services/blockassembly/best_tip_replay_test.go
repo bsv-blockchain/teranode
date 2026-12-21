@@ -2159,6 +2159,7 @@ func TestMarkSkippedForkTxs_ReadsOnlyForksWithRetainedSubtrees(t *testing.T) {
 
 	stale := chainhash.HashH([]byte("recorded below the floor"))
 	ba.skippedForkBlocksMarked = map[chainhash.Hash]uint32{stale: 1}
+	ba.skippedForkUnjudged = map[chainhash.Hash][]chainhash.Hash{stale: {*y.TxIDChainHash()}}
 
 	require.Equal(t, uint32(3), ba.skippedForkMarkFloor(3))
 	require.NoError(t, ba.markSkippedForkTxs(t.Context(), false))
@@ -2166,6 +2167,7 @@ func TestMarkSkippedForkTxs_ReadsOnlyForksWithRetainedSubtrees(t *testing.T) {
 	require.Zero(t, unminedSince(t, items, y), "F is below the floor and not read")
 	require.NotContains(t, ba.skippedForkBlocksMarked, *f.Hash(), "F was not read, so not given up either")
 	require.NotContains(t, ba.skippedForkBlocksMarked, stale, "a record below the floor is dropped")
+	require.Empty(t, ba.skippedForkUnjudged, "the unjudged transactions of a block that is no fork block of this run are dropped")
 }
 
 // TestFollowBestHeader_FailedMoveBacksOff: a fallback move that fails leaves the mark it owes
@@ -4234,6 +4236,8 @@ type laneProof struct {
 	reader    *lanereader.Reader
 	positions map[chainhash.Hash]uint64
 	coinbases map[chainhash.Hash]*bt.Tx
+	// rows are the lane rows insertRows stored, by block hash.
+	rows map[chainhash.Hash]lane.BlockRows
 }
 
 // laneBlobStore is the subtree processor's subtree store. With failFirstDel set, the first delete
@@ -4293,7 +4297,7 @@ func newLaneProof(t *testing.T, aero *laneAerospike, opts ...func(*settings.Sett
 		}
 	})
 
-	return &laneProof{items: items, store: store, stp: stp, log: logger, blobs: blobs, reader: reader, positions: map[chainhash.Hash]uint64{}, coinbases: map[chainhash.Hash]*bt.Tx{}}
+	return &laneProof{items: items, store: store, stp: stp, log: logger, blobs: blobs, reader: reader, positions: map[chainhash.Hash]uint64{}, coinbases: map[chainhash.Hash]*bt.Tx{}, rows: map[chainhash.Hash]lane.BlockRows{}}
 }
 
 // create stores tx at lane position pos, spending its inputs when spend is set.
@@ -4408,6 +4412,48 @@ func (proof *laneProof) insertRows(t *testing.T, header *model.BlockHeader, txs 
 	rows, err := lane.BuildBlockRows([]lane.LaneBitmaps{bitmaps, lane.CoinbaseLaneBitmaps(meta.ID)})
 	require.NoError(t, err)
 	require.NoError(t, proof.items.blockchainClient.InsertLaneMapRows(ctx, header.Hash(), rows.Rows))
+	proof.rows[*header.Hash()] = rows
+}
+
+// installBlockByBlockIndex makes the process's lane index one built from the rows of chain, block by
+// block and not from genesis. Such an index cannot judge a position of a lane none of its rows
+// holds (IndexSnapshot.BeforeStart), though it judges the lanes it holds.
+func (proof *laneProof) installBlockByBlockIndex(t *testing.T, chain ...*model.BlockHeader) {
+	t.Helper()
+
+	idx := lane.NewIndex(proof.reader.FoldDepth())
+
+	for _, header := range chain {
+		_, meta, err := proof.items.blockchainClient.GetBlockHeader(t.Context(), header.Hash())
+		require.NoError(t, err)
+
+		// The genesis block has no rows, and holds only its coinbase.
+		block := lane.IndexBlock{ID: meta.ID, Height: meta.Height, Hash: *header.Hash(), Parent: *header.HashPrevBlock}
+		if len(proof.rows[*header.Hash()].Rows) == 0 {
+			block.TxCount = 1
+		}
+
+		require.NoError(t, idx.AddBlock(block, proof.rows[*header.Hash()].Rows))
+	}
+
+	require.NoError(t, idx.SetTip(*chain[len(chain)-1].Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+}
+
+// requireJudgement asserts what the process's lane index says of tx's position on the chain ending
+// at tip: whether it judges it, and when it does, that no row of the chain takes it.
+func (proof *laneProof) requireJudgement(t *testing.T, tx *bt.Tx, tip *model.BlockHeader, wantJudged bool) {
+	t.Helper()
+
+	snap := lanereader.Current().Snapshot()
+	require.NotNil(t, snap)
+
+	view, held := snap.ViewFrom(*tip.Hash())
+	require.True(t, held, "precondition: the lane index holds the block %s", tip.Hash())
+
+	taken, judged := lanereader.JudgeTaken(snap, view, proof.positions[*tx.TxIDChainHash()])
+	require.Equal(t, wantJudged, judged, "precondition: the lane index judging the position")
+	require.False(t, taken, "precondition: no row of the chain takes the position")
 }
 
 // waitForIndexTip waits for the lane index to hold tip as its tip, with a row for every block of
@@ -4528,8 +4574,8 @@ func (proof *laneProof) inPool(tx *bt.Tx) bool {
 // never held; F was the best tip for a moment, then C2 and C3 on A1, without Y, overtook it.
 type laneSkippedFork struct {
 	*laneProof
-	a1, f, c2, c3 *model.BlockHeader
-	y             *bt.Tx
+	genesis, a1, f, c2, c3 *model.BlockHeader
+	y                      *bt.Tx
 	// shared is a tx both F and C2 took, and stamped a creating record F took, when the shape asks.
 	shared, stamped *bt.Tx
 }
@@ -4543,6 +4589,8 @@ type laneForkShape struct {
 	shared bool
 	// neverBest stores F after C3, so F never was the best tip.
 	neverBest bool
+	// otherLane puts Y in lane 2 instead of lane 1.
+	otherLane bool
 	// stamped adds a creating record that F took, stamped markOwed; stampedOnBest has C2 take it too.
 	stamped, stampedOnBest bool
 }
@@ -4566,11 +4614,16 @@ func skippedForkAtLanesShaped(t *testing.T, aero *laneAerospike, shape laneForkS
 	funding := laneTestTx(t, 7001)
 	proof.create(t, funding, 1, lane.Pack(1, 5), false)
 
+	yPosition := lane.Pack(1, 9)
+	if shape.otherLane {
+		yPosition = lane.Pack(2, 9)
+	}
+
 	y := laneTestChild(t, funding)
-	proof.create(t, y, 1, lane.Pack(1, 9), true)
+	proof.create(t, y, 1, yPosition, true)
 
 	a1Txs, forkTxs, rivalTxs := []*bt.Tx{funding}, []*bt.Tx{y}, []*bt.Tx(nil)
-	fork := &laneSkippedFork{laneProof: proof, y: y}
+	fork := &laneSkippedFork{laneProof: proof, y: y, genesis: genesis}
 
 	if shape.shared {
 		fork.shared = laneTestTx(t, 7003)
@@ -4770,6 +4823,7 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 	require.False(t, marked, "F is not recorded, so a later run reads it again")
 	require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
 	require.Contains(t, ba.skippedForkRecheck, *fork.y.TxIDChainHash(), "the index could not judge Y")
+	require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y, the tx that waits for the index")
 	require.False(t, fork.inPool(fork.y), "Y waits for the index")
 
 	fork.landRows(t)
@@ -4781,7 +4835,58 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 	require.False(t, ba.skippedForkMarkPending, "nothing is owed")
 	require.False(t, ba.skippedForkReloadPending, "no pool reload is owed")
 	require.Empty(t, ba.skippedForkRecheck, "the index judged every tx")
+	require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
 	require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
+}
+
+// While the lane index cannot judge one position of F, each pass looks up only that tx, so the pool
+// is reloaded once in total, for the tx the index judged, and not once per pass.
+func TestFollowBestHeader_AtLanesPartlyJudgedForkBlockReloadsThePoolOnce(t *testing.T) {
+	aero := newLaneAerospike(t)
+	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{stamped: true, otherLane: true})
+	items := fork.items
+	ba := items.blockAssembler
+	ctx := t.Context()
+
+	const reload = "reading the lane window"
+
+	// Z is in lane 1, which the index holds, and Y in lane 2, which it holds nothing of.
+	fork.installBlockByBlockIndex(t, fork.genesis, fork.a1, fork.c2, fork.c3)
+	fork.requireJudgement(t, fork.stamped, fork.c3, true)
+	fork.requireJudgement(t, fork.y, fork.c3, false)
+
+	ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
+	loadsBefore := fork.log.count(reload)
+
+	for range 3 {
+		ba.skippedForkMarkRetryAt = time.Time{}
+		ba.processNewBlockAnnouncement(ctx)
+	}
+
+	requireBlockAssemblyTip(t, items, fork.c3)
+	require.Equal(t, 1, fork.log.count(reload)-loadsBefore, "the passes reloaded the pool once, for Z")
+	require.NotContains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is not recorded")
+	require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
+	require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y")
+	require.False(t, fork.inPool(fork.stamped), "the pool does not hold a creating record")
+
+	// A lane index that follows the chain from genesis judges Y.
+	lanereader.Start(ctx, ulogger.TestLogger{}, ba.settings, items.blockchainClient)
+	require.Eventually(t, func() bool {
+		snap := lanereader.Current().Snapshot()
+
+		return snap != nil && snap.MainBlocksWithoutRows() == 0 && snap.TipID() != 0
+	}, 30*time.Second, 25*time.Millisecond, "the lane index follows the chain")
+	fork.requireJudgement(t, fork.y, fork.c3, true)
+
+	ba.skippedForkMarkRetryAt = time.Time{}
+	ba.processNewBlockAnnouncement(ctx)
+
+	require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is recorded once Y is judged")
+	require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
+	require.False(t, ba.skippedForkMarkPending, "nothing is owed")
+	require.True(t, fork.inPool(fork.y), "the pool holds Y, which the reload kept")
+	require.Equal(t, 1, fork.log.count(reload)-loadsBefore, "Y was in the pool already, so the pool was not reloaded again")
 }
 
 // A tx both F and the best chain took is not pooled by the pass, and the pass reloads the pool once
