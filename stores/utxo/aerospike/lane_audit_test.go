@@ -300,20 +300,21 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	})
 
 	// Seeded coinbases in lane 254 name block ID 0 and their height, which is block 11's: one names
-	// its own height's block, one names block 12, and one has an unreadable heights bin, which
-	// leaves it judged without a height.
-	seededCoinbase := func(txid chainhash.Hash, position uint64, heights interface{}) {
+	// its own height's block, one names block 12, one has an unreadable heights bin, which leaves it
+	// judged without a height, and one also names block 12 and takes its height from the entry for ID 0.
+	seededCoinbase := func(txid chainhash.Hash, position uint64, blockIDs, heights interface{}) {
 		put(txid[:], aerospike.BinMap{
 			fields.TxID.String():         txid[:],
 			fields.IsCoinbase.String():   true,
-			fields.BlockIDs.String():     []interface{}{0},
+			fields.BlockIDs.String():     blockIDs,
 			fields.BlockHeights.String(): heights,
 			fields.LanePosition.String(): signed(position),
 		})
 	}
-	seededCoinbase(chainhash.Hash{0x31}, lane.CoinbasePosition(11), []interface{}{100})
-	seededCoinbase(chainhash.Hash{0x32}, lane.CoinbasePosition(12), []interface{}{100})
-	seededCoinbase(chainhash.Hash{0x33}, lane.CoinbasePosition(11), "one hundred")
+	seededCoinbase(chainhash.Hash{0x31}, lane.CoinbasePosition(11), []interface{}{0}, []interface{}{100})
+	seededCoinbase(chainhash.Hash{0x32}, lane.CoinbasePosition(12), []interface{}{0}, []interface{}{100})
+	seededCoinbase(chainhash.Hash{0x33}, lane.CoinbasePosition(11), []interface{}{0}, "one hundred")
+	seededCoinbase(chainhash.Hash{0x34}, lane.CoinbasePosition(11), []interface{}{12, 0}, []interface{}{101, 100})
 
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
@@ -341,16 +342,16 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, map[audit.Count]int64{
 		audit.OwnLane:                  21, // A, D, E, G to J and the created records with a position
 		audit.OwnNone:                  3,  // B, K and the unpositioned parent
-		audit.OwnCoinbaseLane:          2,  // C and the seeded coinbase at its height's block
+		audit.OwnCoinbaseLane:          3,  // C and the two seeded coinbases at their height's block
 		audit.OwnCoinbaseLaneWrong:     2,  // the seeded coinbases naming another block and with no readable height
-		audit.CoverQueued:              21, // A, C, the seeded coinbase, G to J and the created records with a position
+		audit.CoverQueued:              22, // A, C, the two seeded coinbases, G to J and the created records with a position
 		audit.CoverNoOwn:               5,  // B, K, the unpositioned parent and the two seeded coinbases at fault
 		audit.CoverOffMain:             2,  // D and E
 		audit.ParentsPresent:           8,  // the children with one entry for each distinct parent, inline and external
 		audit.ParentsUncounted:         3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
 		audit.ParentsMissing:           3,  // B and the two parents
 		audit.ParentsNotNeededBodyless: 1,  // K
-		audit.ParentsNotApplicable:     4,  // C and the three seeded coinbases
+		audit.ParentsNotApplicable:     5,  // C and the four seeded coinbases
 		audit.ParentsMalformed:         9,  // D, E, G to J, the inline and trimmed children with two entries for one parent, and the one short of a parent
 		audit.ParentsSampleMatch:       4,
 		audit.ParentsSampleWrong:       2,
@@ -370,8 +371,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.Unrecognised:             2, // the record with no txid and the one holding only heights
 		audit.BlockIDsUnreadable:       2, // B and D
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 28}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 21, lane.CoinbaseLane: 4}, tally.Lanes)
+	require.Equal(t, map[string]int64{"aerospike master record": 29}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 21, lane.CoinbaseLane: 5}, tally.Lanes)
 	require.Equal(t, int64(20), tally.Faults())
 
 	// A point read that fails is counted, and the scan goes on: with a read policy that times out

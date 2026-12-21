@@ -843,16 +843,22 @@ func testSeededStoreAtLanes(t *testing.T, postgres bool) {
 	require.NoError(t, err, "block C is accepted after the restart")
 	requireAccepted(blockC, txC)
 
-	// The pruner stores its first floors.
+	// The pruner stores floors above the seeder's, which are at the anchor seededRetention blocks
+	// below the seeded tip.
 	var floors []lane.StoredFloor
 
 	require.Eventually(t, func() bool {
 		var floorsErr error
 
 		floors, floorsErr = td.BlockchainStore.NewestLaneFloors(td.Ctx, math.MaxUint32)
+		if floorsErr != nil {
+			return false
+		}
 
-		return floorsErr == nil && len(floors) > 0
-	}, 60*time.Second, 200*time.Millisecond, "the pruner stores its first lane floors")
+		return slices.ContainsFunc(floors, func(floor lane.StoredFloor) bool {
+			return floor.Lane == lane.CoinbaseLane && floor.AnchorHeight > seededTipHeight-seededRetention
+		})
+	}, 60*time.Second, 200*time.Millisecond, "the pruner stores floors above the seeder's")
 
 	for _, floor := range floors {
 		t.Logf("lane %d floor: position %d, listed %d bytes, anchor block %d at height %d", floor.Lane, floor.Position, len(floor.Listed), floor.AnchorBlockID, floor.AnchorHeight)

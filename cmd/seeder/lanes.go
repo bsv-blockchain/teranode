@@ -1258,7 +1258,10 @@ func storeFirstLaneFloors(ctx context.Context, logger ulogger.Logger, store bloc
 		return failed("read the late lane map rows count", err)
 	}
 
-	anchor, ok, err := lanereader.FloorAnchor(ctx, store, tip.hash, depth)
+	// Each read of the floor step gets seederDBTimeout, as every other call of the seed's lanes does.
+	bounded := lanereader.BoundedFloorSource{Source: store, Timeout: seederDBTimeout}
+
+	anchor, ok, err := lanereader.FloorAnchor(ctx, bounded, tip.hash, depth)
 	if err != nil {
 		return failed("find the lane floor anchor", err)
 	}
@@ -1267,7 +1270,7 @@ func storeFirstLaneFloors(ctx context.Context, logger ulogger.Logger, store bloc
 		return nil
 	}
 
-	computed, err := lanereader.ComputeFloors(ctx, store, anchor, true)
+	computed, err := lanereader.ComputeFloors(ctx, bounded, anchor, true)
 	if err != nil {
 		return failed("compute the lane floors", err)
 	}
