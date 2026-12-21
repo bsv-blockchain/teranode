@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -364,12 +365,26 @@ func TestStoreSeedHeadersSkipsStoredBlocks(t *testing.T) {
 		burnBlockIDs(t, ctx, s, 5)
 		storeSeedRun(t, ctx, s, chain[:7], 7)
 
-		hooks := 0
-		s.storedHook = func() { hooks++ }
+		// The hook runs inside the call, after the commit. A forked-set node must hold the rebuild guard
+		// there, and a reservation another caller made meanwhile must not outlive the stored block.
+		last := *chain[24].Hash()
+		hooks, guards := 0, int32(0)
+		s.storedHook = func() {
+			hooks++
+			guards = s.mainChainRebuilding.Load()
+			s.blockIDReservations.Set(last, 999, ttlcache.DefaultTTL)
+		}
+		s.useInMemoryChainCheck = true
 
 		storeSeedRun(t, ctx, s, chain, 25)
+
+		s.useInMemoryChainCheck = false
+
 		require.Equal(t, 26, blockRowCount(t, s))
 		require.Equal(t, 1, hooks, "one write for the run")
+		require.EqualValues(t, 1, guards, "the guard is held during the run")
+		require.Zero(t, s.mainChainRebuilding.Load(), "and released after it")
+		require.Nil(t, s.blockIDReservations.Get(last))
 
 		storeSeedRun(t, ctx, s, chain[:25], 25)
 		require.Equal(t, 26, blockRowCount(t, s))
