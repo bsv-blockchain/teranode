@@ -1049,9 +1049,9 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 	}
 }
 
-// openLaneAerospikeStores opens one Aerospike container twice: at shadow, for the writes made
-// before the switch, and at lanes.
-func openLaneAerospikeStores(t *testing.T) (shadow, lanes *utxoaerospike.Store) {
+// openLaneAerospikeStores opens one Aerospike container and a store on it at each of steps, and
+// closes each store before the container goes.
+func openLaneAerospikeStores(t *testing.T, steps ...settings.LaneMigration) []*utxoaerospike.Store {
 	t.Helper()
 
 	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
@@ -1059,7 +1059,8 @@ func openLaneAerospikeStores(t *testing.T) (shadow, lanes *utxoaerospike.Store) 
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cleanup() })
 
-	open := func(step settings.LaneMigration) *utxoaerospike.Store {
+	stores := make([]*utxoaerospike.Store, 0, len(steps))
+	for _, step := range steps {
 		storeURL, err := url.Parse(aerospikeURL)
 		require.NoError(t, err)
 
@@ -1069,11 +1070,12 @@ func openLaneAerospikeStores(t *testing.T) (shadow, lanes *utxoaerospike.Store) 
 		store, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
 		require.NoError(t, err)
 		require.NoError(t, store.SetBlockHeight(1005))
+		t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 
-		return store
+		stores = append(stores, store)
 	}
 
-	return open(settings.LaneMigrationShadow), open(settings.LaneMigrationLanes)
+	return stores
 }
 
 // forkBlockClient also gives the height of block id, which is off the chain.
@@ -1104,7 +1106,8 @@ func TestLaneWindowReloadAtLanesAfterTheSwitch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			capTime := time.Now().Add(-time.Minute)
-			shadow, lanes := openLaneAerospikeStores(t)
+			stores := openLaneAerospikeStores(t, settings.LaneMigrationShadow, settings.LaneMigrationLanes)
+			shadow, lanes := stores[0], stores[1]
 
 			// Block 2004 is a child of block 1003 that a reorg left.
 			forkID := uint32(2004)
@@ -1236,7 +1239,7 @@ func TestLaneWindowReloadAtLanesTheMoveUnlocksACappedRecordItsBlockMined(t *test
 	}
 
 	ctx := t.Context()
-	_, lanes := openLaneAerospikeStores(t)
+	lanes := openLaneAerospikeStores(t, settings.LaneMigrationLanes)[0]
 
 	parentPos := lane.Pack(1, 16)
 	minedPos, cappedPos := lane.Pack(2, 500), lane.Pack(2, 600)
