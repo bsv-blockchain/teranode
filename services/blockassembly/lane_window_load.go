@@ -33,17 +33,21 @@ import (
 // Before it reads, the reload waits, bounded by laneRestartViewWait, for the lane index to hold the
 // target and the rows of every block from the cap's scan height to the target. A target the index
 // folded into floors its chain does not hold, below the floor anchor, fails at once, since no wait
-// gives those rows back (laneReloadBelowAnchorError). Each record is judged by one lookup of its
-// lane position: where the store asked whether to read its parents, the answer it read them by is
-// carried on the record (utxo.LaneWindowRecord.Answer) and judged. A lookup, the parent check's included, that needs a spilled row not
+// gives those rows back (laneReloadBelowAnchorError). So does a target that is no longer on the best
+// chain, the only chain the index follows after a restart, while the index gives no complete view of
+// its chain (laneReloadOffBestChainError); a failed or unanswered question whether it is does not end
+// the wait. Each record is judged by one lookup of its lane position: where the store asked whether
+// to read its parents, the answer it read them by is carried on the record
+// (utxo.LaneWindowRecord.Answer) and judged. A lookup, the parent check's included, that needs a spilled row not
 // in the overflow cache waits for its read, bounded (lane.ChainView.LookupWait), so an empty cache
 // after a restart is read back. A record it still cannot judge (no lane position, a row the index
 // cannot read back, or a record to load that came without its parents) fails the reload, as do a
 // store that cannot read the window and a cap that cannot be read, which leaves the window nowhere
 // to start. A record with more parents than the store carries positions for
 // cannot be judged by the rows, so the running cap skips and locks it (laneWindowLoad.parentsNotCarried). A failed reload is retried as today: a reset's reload by
-// its retry, a start's by the start failing, except a start below the floor anchor, which leaves the
-// load to a reset onto the current tip (BlockAssembler.loadUnminedAtStart).
+// its retry, a start's by the start failing, except a start whose target can never be judged
+// (laneReloadNeedsNewTarget), which leaves the load to a reset onto the current tip
+// (BlockAssembler.loadUnminedAtStart).
 
 // laneReloadIndexView is the lane index's view of the target's chain, nil while the index does not
 // hold the target. A variable so a test can give its own index.
@@ -261,7 +265,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		fromHeight = min(rc.laneCap.Height, rc.laneCap.ScanHeight)
 	}
 
-	view, err := b.waitLaneWindowView(ctx, rc.height, ids, fromHeight)
+	view, err := b.waitLaneWindowView(ctx, rc.height, rc.hash, ids, fromHeight)
 	if err != nil {
 		return nil, err
 	}
@@ -508,11 +512,20 @@ func (l *laneWindowLoad) Close() error {
 
 // waitLaneWindowView waits, bounded by laneRestartViewWait, for the lane index to hold the target at
 // targetHeight on the chain ids and the rows of every block of that chain from fromHeight to the
-// target, and returns its view of the chain.
-func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight uint32, ids map[uint32]bool, fromHeight uint32) (*lane.ChainView, error) {
+// target, and returns its view of the chain. It fails at once, without waiting, when the target can
+// never be judged (laneReloadNeedsNewTarget): the index folded its chain below the floor anchor, or the
+// target at targetHash is not on the best chain. Each look at the index that gives no complete view
+// asks the blockchain service whether the target is on the best chain, for at most
+// laneReloadChainCheckWait; only an answer that it is not ends the wait. A complete view is used as it
+// is, with no question asked.
+func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight uint32, targetHash chainhash.Hash, ids map[uint32]bool, fromHeight uint32) (*lane.ChainView, error) {
 	deadline := time.Now().Add(laneRestartViewWait)
 
 	var blocks, withoutRows uint64
+
+	// chainCheckErr is the error of the last question whether the target is on the best chain, while
+	// the questions fail; it is logged when the first one fails, when one is answered, and when the wait ends.
+	var chainCheckErr error
 
 	for {
 		// a reset's reload holds block assembly, and this wait can be long
@@ -533,7 +546,36 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 			return nil, laneReloadBelowAnchorError(targetHeight, anchor, "the index does not hold the target block and never will")
 		}
 
+		// The index gave no usable view. After a restart it follows only the best chain, so a target
+		// that has left that chain is never held. A question that fails or times out is not an answer:
+		// the wait goes on as if it had not been asked.
+		if remaining := time.Until(deadline); remaining > 0 {
+			onChain, err := b.askTargetOnBestChain(ctx, targetHash, min(remaining, laneReloadChainCheckWait))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			switch {
+			case err != nil:
+				if chainCheckErr == nil {
+					b.logger.Warnf("[loadUnminedTransactions] cannot tell whether the reload target at %d %s is on the best chain, so the reload goes on waiting for the lane index: %v", targetHeight, targetHash.String(), err)
+				}
+
+				chainCheckErr = err
+			case !onChain:
+				return nil, laneReloadOffBestChainError(targetHeight, targetHash)
+			case chainCheckErr != nil:
+				b.logger.Infof("[loadUnminedTransactions] the reload target at %d %s is on the best chain, now that the question is answered", targetHeight, targetHash.String())
+
+				chainCheckErr = nil
+			}
+		}
+
 		if time.Now().After(deadline) {
+			if chainCheckErr != nil {
+				b.logger.Warnf("[loadUnminedTransactions] the wait for the lane index ends with the question whether the reload target at %d %s is on the best chain still failing: %v", targetHeight, targetHash.String(), chainCheckErr)
+			}
+
 			if blocks == 0 {
 				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index did not reach the reload target at %d within %s", targetHeight, laneRestartViewWait)
 			}
@@ -553,9 +595,19 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 	}
 }
 
-// laneReloadBelowAnchorKey tags the error of a reload whose target's chain the lane index folded into
-// floors that chain does not hold (laneReloadBelowAnchor).
-const laneReloadBelowAnchorKey = "lane_reload_below_anchor"
+// askTargetOnBestChain asks, for at most wait, whether the reload target is on the best chain.
+func (b *BlockAssembler) askTargetOnBestChain(ctx context.Context, targetHash chainhash.Hash, wait time.Duration) (bool, error) {
+	askCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+
+	return b.isBlockOnLongestChain(askCtx, targetHash)
+}
+
+// laneReloadNeedsNewTargetKey tags the error of a reload whose target can never be judged, so the
+// load is left to a reset onto a newer one (laneReloadNeedsNewTarget): its chain was folded into
+// floors that chain does not hold (laneReloadBelowAnchorError), or it left the best chain
+// (laneReloadOffBestChainError).
+const laneReloadNeedsNewTargetKey = "lane_reload_needs_new_target"
 
 // laneReloadBelowAnchorError is the error of a reload against the target at targetHeight, whose
 // chain the lane index cannot judge below its floor anchor, for the reason why: block assembly was
@@ -563,15 +615,27 @@ const laneReloadBelowAnchorKey = "lane_reload_below_anchor"
 // Only a reload against a newer target can be judged.
 func laneReloadBelowAnchorError(targetHeight, anchorHeight uint32, why string) error {
 	e := errors.NewProcessingError("[loadUnminedTransactions] the reload target at %d cannot be judged against the lane index's floor anchor at %d: %s", targetHeight, anchorHeight, why)
-	e.SetData(laneReloadBelowAnchorKey, true)
+	e.SetData(laneReloadNeedsNewTargetKey, true)
 
 	return e
 }
 
-// laneReloadBelowAnchor reports whether err, or an error it wraps, is laneReloadBelowAnchorError's.
-func laneReloadBelowAnchor(err error) bool {
+// laneReloadOffBestChainError is the error of a reload against the target at targetHeight with
+// block hash targetHash, which is not on the best chain: after a restart the lane index is built from
+// the best chain and follows only it, so it never holds the target and waiting cannot help. Only a
+// reload against a newer target can be judged.
+func laneReloadOffBestChainError(targetHeight uint32, targetHash chainhash.Hash) error {
+	e := errors.NewProcessingError("[loadUnminedTransactions] the reload target at %d %s is not on the best chain, which is the only chain the lane index follows after a restart", targetHeight, targetHash.String())
+	e.SetData(laneReloadNeedsNewTargetKey, true)
+
+	return e
+}
+
+// laneReloadNeedsNewTarget reports whether err, or an error it wraps, is laneReloadBelowAnchorError's
+// or laneReloadOffBestChainError's.
+func laneReloadNeedsNewTarget(err error) bool {
 	for cur := err; cur != nil; {
-		if e, ok := cur.(*errors.Error); ok && e.GetData(laneReloadBelowAnchorKey) == true {
+		if e, ok := cur.(*errors.Error); ok && e.GetData(laneReloadNeedsNewTargetKey) == true {
 			return true
 		}
 
@@ -585,6 +649,10 @@ func laneReloadBelowAnchor(err error) bool {
 
 	return false
 }
+
+// laneReloadChainCheckWait bounds each of waitLaneWindowView's questions whether the reload target is
+// still on the best chain. A variable so a test can shorten it.
+var laneReloadChainCheckWait = 5 * time.Second
 
 // laneReloadPoll is how often waitLaneWindowView looks at the index. A variable so a test can
 // shorten it.
