@@ -2607,6 +2607,38 @@ func TestSeederRefusesARowsBatchOutOfBounds(t *testing.T) {
 	}
 }
 
+// schemaStore answers whether a UTXO store's lane columns are installed.
+type schemaStore struct {
+	utxo.Store
+
+	installed bool
+	err       error
+}
+
+func (s *schemaStore) LaneSchemaInstalled(context.Context) (bool, error) { return s.installed, s.err }
+
+// A store with no lane columns, or that cannot say, is refused; one that has them, or has no way to
+// say, is not.
+func TestCheckLaneSchema(t *testing.T) {
+	ctx := context.Background()
+
+	require.NoError(t, checkLaneSchema(ctx, utxostoreNoSchemaChecker{}))
+	require.NoError(t, checkLaneSchema(ctx, &schemaStore{installed: true}))
+	require.ErrorContains(t, checkLaneSchema(ctx, &schemaStore{}), "prepare-lane-schema")
+	require.ErrorContains(t, checkLaneSchema(ctx, &schemaStore{err: errors.NewStorageError("down")}), "could not check")
+}
+
+// utxostoreNoSchemaChecker is a UTXO store that cannot report its lane columns.
+type utxostoreNoSchemaChecker struct{ utxo.Store }
+
+// A snapshot's block IDs and heights that disagree in number are refused before any row is written.
+func TestSeededRowsRefuseBlockIDsThatDisagreeWithTheLayout(t *testing.T) {
+	lanes := &seededLanes{layout: &seedLayout{counts: make([]uint32, 3)}, blockIDs: make([]uint32, 2)}
+
+	err := writeSeededRows(context.Background(), ulogger.TestLogger{}, nil, lanes, &utxoSetTip{}, 0)
+	require.ErrorContains(t, err, "the seed holds 2 block IDs for 3 heights")
+}
+
 // A seed killed between row batches leaves the rows already in and does not record the rows as written.
 // A re-run with -recover-checkpoint writes the rest and ends with the rows of an uninterrupted seed.
 func TestSeederKilledBetweenRowBatchesFinishesOnRerun(t *testing.T) {
@@ -2997,16 +3029,26 @@ func TestCountSeedLayoutParallelGivesWay(t *testing.T) {
 	records[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: fake}}
 	carrier := newPieceSnapshot(t, records)
 
+	// A script of outputs that look like a record at every 24th offset, in a piece the cut starts inside.
+	// The budget is lowered so that the search for a start in it gives up at once.
+	defer func(steps int) { countStartSteps = steps }(countStartSteps)
+
+	countStartSteps = 1 << 20
+	hostile := pieceSnapshotRecords(600)
+	hostile[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: hostileOutputs(1000, 65_000)[recordHeaderBytes:]}}
+	hostileSnapshot := newPieceSnapshot(t, hostile)
+
 	cases := []struct {
 		name   string
 		path   string
 		reason string
 	}{
-		{"a piece smaller than one record", writeSnapshotPieces(t, s.data, s.starts[200]+10, s.starts[200]+20), "no record start found"},
-		{"a piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[200], s.starts[210]), "no record start found"},
-		{"a last piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[300], s.starts[590]), "no record start found"},
-		{"a last piece of the footer alone", writeSnapshotPieces(t, s.data, s.starts[300], footer), "no record start found"},
-		{"a cut inside the footer", writeSnapshotPieces(t, s.data, s.starts[300], footer+8), "no record start found"},
+		{"a piece that looks like records at every offset", writeSnapshotPieces(t, hostileSnapshot.data, hostileSnapshot.starts[200]+100), "no record start found within"},
+		{"a piece smaller than one record", writeSnapshotPieces(t, s.data, s.starts[200]+10, s.starts[200]+20), "the piece ends after"},
+		{"a piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[200], s.starts[210]), "the piece ends after"},
+		{"a last piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[300], s.starts[590]), "the piece ends after"},
+		{"a last piece of the footer alone", writeSnapshotPieces(t, s.data, s.starts[300], footer), "the piece ends after"},
+		{"a cut inside the footer", writeSnapshotPieces(t, s.data, s.starts[300], footer+8), "the piece ends after"},
 		// The first start found in the second piece is the one inside the carrier's script.
 		{"scripts that look like records at the start of a piece", writeSnapshotPieces(t, carrier.data, carrier.starts[200]+56), "do not make whole records"},
 	}
@@ -3033,6 +3075,33 @@ func TestCountSeedLayoutParallelGivesWay(t *testing.T) {
 	}
 }
 
+// The steps of the search for a start are one budget over all the buffer sizes: a piece whose first
+// 1.5 MiB are random bytes finds its start in the second, after the steps of the first and of the second.
+func TestCountSeedLayoutParallelSharesItsStepsAcrossBufferSizes(t *testing.T) {
+	withCountWorkers(t, 3)
+
+	defer func(steps int) { countStartSteps = steps }(countStartSteps)
+
+	noise := make([]byte, 3<<19)
+	_, err := rand.New(rand.NewSource(20261221)).Read(noise) //nolint:gosec // a fixed test sequence
+	require.NoError(t, err)
+
+	records := pieceSnapshotRecords(300)
+	records[100].UTXOs[0].Script = noise
+	s := newPieceSnapshot(t, records)
+	path := writeSnapshotPieces(t, s.data, s.starts[100]+60)
+
+	countStartSteps = 3 << 20
+	_, taken, err := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, path)
+	require.NoError(t, err)
+	require.True(t, taken)
+
+	countStartSteps = 2 << 20
+	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, path)
+	require.False(t, taken)
+	require.ErrorContains(t, err, "no record start found within")
+}
+
 // A set the count side by side does not apply to is counted in one pass without a warning.
 func TestCountSeedLayoutParallelAppliesToPiecesOnly(t *testing.T) {
 	withCountWorkers(t, 3)
@@ -3047,6 +3116,10 @@ func TestCountSeedLayoutParallelAppliesToPiecesOnly(t *testing.T) {
 
 	plain := filepath.Join(t.TempDir(), "snapshot.utxo-set")
 	require.NoError(t, os.WriteFile(plain, s.data, 0o600))
+
+	// Pieces in a directory that is not named as a compressed set are no set to count side by side.
+	unnamed := filepath.Join(t.TempDir(), "snapshot.utxo-set")
+	require.NoError(t, os.Rename(writeSnapshotPieces(t, s.data, s.starts[50]), unnamed))
 
 	for name, path := range map[string]string{"a plain file": plain, "one compressed file": oneFile, "a directory of one piece": onePiece} {
 		t.Run(name, func(t *testing.T) {
@@ -3065,12 +3138,34 @@ func TestCountSeedLayoutParallelAppliesToPiecesOnly(t *testing.T) {
 		})
 	}
 
+	_, untaken, unnamedErr := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, unnamed)
+	require.NoError(t, unnamedErr)
+	require.False(t, untaken, "a directory not named as a compressed set")
+
 	// With one worker there is nothing to read side by side.
 	pieces := writeSnapshotPieces(t, s.data, s.starts[50])
 	countWorkers = 1
 	_, taken, err := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, pieces)
 	require.NoError(t, err)
 	require.False(t, taken)
+
+	// A tip above the most is left to the count in one pass, which refuses it, without a warning.
+	countWorkers = 3
+	high := bytes.Clone(s.data)
+	binary.LittleEndian.PutUint32(high[len(fileformat.NewHeader(fileformat.FileTypeUtxoSet).Bytes())+32:], maxSeedTipHeight+1)
+
+	logger := &recordingLogger{}
+	tall := writeSnapshotPieces(t, high, s.starts[50])
+
+	layout, taken, err := countSeedLayoutParallel(context.Background(), logger, tall)
+	require.NoError(t, err)
+	require.False(t, taken)
+	require.Nil(t, layout)
+	require.Empty(t, logger.infos, "nothing was counted")
+
+	_, err = countSeedLayout(context.Background(), logger, tall)
+	require.ErrorContains(t, err, "names tip height")
+	require.Empty(t, logger.warns)
 }
 
 // What the count in one pass refuses, the count in pieces refuses with the same error: the side-by-side
@@ -3138,6 +3233,15 @@ func TestCountSeedLayoutParallelRefusesWhatSerialRefuses(t *testing.T) {
 
 			return writeSnapshotPieces(t, data, cuts(s)...)
 		}, "the footer says"},
+		{"a wrong footer UTXO count", func() string {
+			data := bytes.Clone(s.data)
+			binary.LittleEndian.PutUint64(data[len(data)-8:], binary.LittleEndian.Uint64(data[len(data)-8:])+1)
+
+			return writeSnapshotPieces(t, data, cuts(s)...)
+		}, "the footer says"},
+		{"a last record cut short", func() string {
+			return writeSnapshotPieces(t, s.data[:len(s.data)-utxopersister.FooterSize-5], cuts(s)...)
+		}, "the last piece ends"},
 		{"a height above the tip", func() string {
 			return withRecords(func(records []*utxopersister.UTXOWrapper) { records[400].Height = 250 })
 		}, "above the tip"},
@@ -3288,6 +3392,10 @@ func TestCountSeedLayoutParallelStops(t *testing.T) {
 	}
 
 	requireNoneLeft()
+
+	// A context cancelled before the workers start is no success: no piece was counted.
+	_, _, err = countSeedPieces(cancelled, mustPieces(t, path), 200, 4)
+	require.ErrorIs(t, err, context.Canceled)
 
 	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, damaged)
 	require.False(t, taken)

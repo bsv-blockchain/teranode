@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -363,15 +364,82 @@ func TestScanRecord(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			size, ok := scanRecord(c.b, tip, false)
+			budget := 100
+
+			size, ok := scanRecord(c.b, tip, false, &budget)
 			require.Equal(t, c.size > 0, ok)
 			require.Equal(t, c.size, size)
 
-			size, ok = scanRecord(c.b, tip, true)
+			size, ok = scanRecord(c.b, tip, true, &budget)
 			require.Equal(t, c.strictSize > 0, ok)
 			require.Equal(t, c.strictSize, size)
 		})
 	}
+
+	t.Run("a budget used up", func(t *testing.T) {
+		two := record(5, output(0), output(1))
+
+		budget := 2
+		size, ok := scanRecord(two, tip, true, &budget)
+		require.True(t, ok, "a step for each of the two outputs")
+		require.Equal(t, len(two), size)
+		require.Zero(t, budget)
+
+		budget = 1
+		_, ok = scanRecord(two, tip, true, &budget)
+		require.False(t, ok, "the second output has no step left")
+		require.Negative(t, budget)
+	})
+}
+
+// hostileOutputs is a record header that claims claimed outputs, and outputs of 24 bytes each whose
+// script holds the height and output count of such a header, so that every 24th offset from the first
+// looks like the start of a record that claims claimed outputs. The value of an output is all ones, which
+// makes the record after claimed outputs claim too many to be one.
+func hostileOutputs(claimed, outputs int) []byte {
+	b := make([]byte, recordHeaderBytes+outputs*24)
+	binary.LittleEndian.PutUint32(b[36:40], uint32(claimed)) //nolint:gosec // a test count
+
+	for off := recordHeaderBytes; off+24 <= len(b); off += 24 {
+		binary.LittleEndian.PutUint64(b[off+4:], ^uint64(0))
+		binary.LittleEndian.PutUint32(b[off+12:], 8)
+		binary.LittleEndian.PutUint32(b[off+20:], uint32(claimed)) //nolint:gosec // a test count
+	}
+
+	return b
+}
+
+// findRecordStart takes a step for each offset and each output, finds the start of whole records, and
+// gives up, with a budget below zero, on bytes that look like a record at every 24th offset.
+func TestFindRecordStartBudget(t *testing.T) {
+	s := newPieceSnapshot(t, pieceSnapshotRecords(60))
+	cut := s.starts[3] + 17
+
+	budget := 1 << 20
+	start, ok := findRecordStart(s.data[cut:], 200, &budget)
+	require.True(t, ok)
+	require.Equal(t, s.starts[4]-cut, start)
+	require.Positive(t, budget)
+	require.Less(t, budget, 1<<20, "the steps were taken")
+
+	// With nothing to walk, each offset takes one step.
+	budget = 5000
+	_, ok = findRecordStart(make([]byte, 1000), 200, &budget)
+	require.False(t, ok)
+	require.Equal(t, 4000, budget)
+
+	hostile := hostileOutputs(1000, 4000)
+
+	budget = 1 << 20
+	_, ok = findRecordStart(hostile, 200, &budget)
+	require.False(t, ok)
+	require.Negative(t, budget, "gave up: the budget is used up")
+	require.Greater(t, budget, -3, "and stopped at once")
+
+	budget = 1 << 30
+	_, ok = findRecordStart(hostile, 200, &budget)
+	require.False(t, ok, "no start in it")
+	require.Positive(t, budget, "with enough steps it ends having found none")
 }
 
 // A recordTracker keeps what is read since mark up to its limit, and fails the read that passes it.
@@ -536,6 +604,27 @@ func (s *stutter) Read(p []byte) (int, error) {
 	return 0, s.tail
 }
 
+// trickle returns an empty read, then one byte, until its data ends with io.EOF.
+type trickle struct {
+	data  []byte
+	empty bool
+}
+
+func (s *trickle) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		return 0, io.EOF
+	}
+
+	s.empty = !s.empty
+	if s.empty {
+		return 0, nil
+	}
+
+	p[0], s.data = s.data[0], s.data[1:]
+
+	return 1, nil
+}
+
 // endless fills every Read, and counts them.
 type endless struct {
 	calls atomic.Int64
@@ -630,12 +719,13 @@ func TestReadAhead_ErrorComesAfterTheBytesAndStays(t *testing.T) {
 func TestReadAhead_NoProgress(t *testing.T) {
 	cases := []struct {
 		name string
-		src  *stutter
+		src  io.Reader
 		want error
 		data string
 	}{
 		{"for ever from the start", &stutter{}, io.ErrNoProgress, ""},
 		{"for ever after some bytes", &stutter{data: []byte("abc")}, io.ErrNoProgress, "abc"},
+		{"empty reads that are not in a row", &trickle{data: bytes.Repeat([]byte("x"), 3*readAheadMaxEmptyReads)}, io.EOF, strings.Repeat("x", 3*readAheadMaxEmptyReads)},
 		{"a few times, then the set", &stutter{empties: readAheadMaxEmptyReads - 1, data: []byte("abc"), tail: io.EOF}, io.EOF, "abc"},
 	}
 

@@ -652,8 +652,9 @@ const (
 // returns its size, or false when it is cut short or, with strict, does not look like a record of a
 // set with the given tip: a height above the tip, no output, or an output index above
 // utxopersister.MaxOutputIndex. A length is checked against the bytes in b before it is followed, so
-// a record claiming more than b holds costs no allocation and no more than len(b) / 16 steps.
-func scanRecord(b []byte, tipHeight uint32, strict bool) (int, bool) {
+// a record claiming more than b holds costs no allocation. Each output it walks takes one step from
+// budget, and when that falls below zero scanRecord gives up and returns false.
+func scanRecord(b []byte, tipHeight uint32, strict bool, budget *int) (int, bool) {
 	if len(b) < recordHeaderBytes {
 		return 0, false
 	}
@@ -675,7 +676,8 @@ func scanRecord(b []byte, tipHeight uint32, strict bool) (int, bool) {
 	off := recordHeaderBytes
 
 	for range outputs {
-		if len(b)-off < recordOutputBytes {
+		*budget--
+		if *budget < 0 || len(b)-off < recordOutputBytes {
 			return 0, false
 		}
 
@@ -698,13 +700,21 @@ func scanRecord(b []byte, tipHeight uint32, strict bool) (int, bool) {
 
 // findRecordStart returns the first offset in b from which countStartRecords whole records in a
 // row, each inside b, look right (see scanRecord), or false when there is none. It reads b in
-// place and allocates nothing.
-func findRecordStart(b []byte, tipHeight uint32) (int, bool) {
+// place and allocates nothing. Each offset it tries takes one step from budget, as does each output
+// scanRecord walks: a record of many small outputs tried at many offsets would otherwise keep it busy
+// for as long as b is long times its length. When budget falls below zero it returns false, so a
+// false with a negative budget means it gave up, not that b holds no start.
+func findRecordStart(b []byte, tipHeight uint32, budget *int) (int, bool) {
 	for start := range b {
+		*budget--
+		if *budget < 0 {
+			return 0, false
+		}
+
 		off := start
 
 		for range countStartRecords {
-			n, ok := scanRecord(b[off:], tipHeight, true)
+			n, ok := scanRecord(b[off:], tipHeight, true, budget)
 			if !ok {
 				off = -1
 

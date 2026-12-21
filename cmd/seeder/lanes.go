@@ -256,6 +256,12 @@ var countWorkers = min(8, runtime.GOMAXPROCS(0))
 // countReadBuffer is the size of the buffer a worker reads a piece through.
 const countReadBuffer = 1 << 20
 
+// countStartSteps is the steps one piece's search for its first record start may take (see
+// findRecordStart): above the about 127 million offsets a piece whose cut falls in a script of 64 MiB
+// of random bytes tries over all its buffer sizes, and a few seconds of work when used up. A variable
+// so that a test can lower it.
+var countStartSteps = 1 << 29
+
 // countSeedLayoutParallel counts the records of a compressed set that comes as two or more pieces,
 // side by side, and returns the layout countSeedLayoutSerial gives. It is a fast path that may fail
 // where the count in one pass would not, and so reports whether it was taken: when it was not, err
@@ -271,8 +277,9 @@ const countReadBuffer = 1 << 20
 // piece i-1 followed by the head of piece i must parse as whole records exactly, and those records
 // are counted too. A start found in piece i is a true record start when that holds, given that the
 // last record start in piece i-1 was one, and piece 0's is, so a wrong guess at a start is always
-// caught. Any other trouble, a footer that does not match included, also stops the count: the
-// caller then reads the whole set in one pass, which gives the answer or its own error.
+// caught. Any other trouble, a footer that does not match or a search for a start that uses up its
+// steps (countStartSteps) included, also stops the count: the caller then reads the whole set in one
+// pass, which gives the answer or its own error.
 func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFile string) (*seedLayout, bool, error) {
 	pieces := piecesForParallelCount(utxoFile)
 	if pieces == nil {
@@ -512,7 +519,10 @@ func joinPieces(tipHeight uint32, counters []*seedCounter, edges []pieceEdges) (
 
 	for i := 1; i < len(edges); i++ {
 		for rest := slices.Concat(edges[i-1].tail, edges[i].head); len(rest) > 0; {
-			n, ok := scanRecord(rest, tipHeight, false)
+			// A scan of rest walks at most len(rest) / 16 outputs, so this budget is never used up.
+			budget := len(rest)
+
+			n, ok := scanRecord(rest, tipHeight, false, &budget)
 			if !ok {
 				return nil, nil, errors.NewProcessingError("the end of piece %d and the start of piece %d do not make whole records: the first record start found in piece %d was wrong, or a piece is damaged", i-1, i, i)
 			}
@@ -626,9 +636,13 @@ func (w *countWorker) countPiece(ctx context.Context, index int, path string) (p
 
 // findStart reads the start of a piece other than the first into a buffer that starts at
 // countHeadStart bytes and doubles to countHeadMax, until findRecordStart finds a first record start
-// in it. It returns the bytes before the start, and a reader of the records from the start on.
+// in it. It returns the bytes before the start, and a reader of the records from the start on. The
+// search for a start takes at most countStartSteps steps (see findRecordStart) over all the buffer
+// sizes together, so that a piece built to look like records at every offset ends the search with an
+// error, which sends the count to the pass over the whole set, and does not keep the worker busy.
 func (w *countWorker) findStart(ctx context.Context, src *utxoSetDecoder, reader *bufio.Reader) ([]byte, io.Reader, error) {
 	buf := make([]byte, 0, countHeadStart)
+	budget := countStartSteps
 
 	for {
 		n, err := io.ReadFull(reader, buf[len(buf):cap(buf)])
@@ -643,8 +657,12 @@ func (w *countWorker) findStart(ctx context.Context, src *utxoSetDecoder, reader
 			return nil, nil, err
 		}
 
-		if off, ok := findRecordStart(buf, w.counter.tipHeight); ok {
+		if off, ok := findRecordStart(buf, w.counter.tipHeight, &budget); ok {
 			return bytes.Clone(buf[:off]), io.MultiReader(bytes.NewReader(buf[off:]), reader), nil
+		}
+
+		if budget < 0 {
+			return nil, nil, errors.NewProcessingError("no record start found within %d steps", countStartSteps)
 		}
 
 		if ended {

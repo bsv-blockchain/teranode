@@ -204,6 +204,7 @@ type batchingHeaderStore struct {
 	*countingHeaderStore
 	refuse      bool
 	blockExists bool
+	failWith    error
 	runs        int
 }
 
@@ -216,6 +217,10 @@ func (b *batchingHeaderStore) StoreSeedHeaders(ctx context.Context, blocks []*mo
 
 	if b.blockExists {
 		return false, errors.NewBlockExistsError("a block of the run is stored")
+	}
+
+	if b.failWith != nil {
+		return false, b.failWith
 	}
 
 	return b.Store.(seedHeaderStorer).StoreSeedHeaders(ctx, blocks, peerID, opts...)
@@ -306,6 +311,20 @@ func TestProcessHeaders_StoresInBatchesAndResumesOverAStoredPrefix(t *testing.T)
 			}
 		})
 	}
+}
+
+// A run that fails with an error other than ErrBlockExists stops the header pass: the blocks do not
+// go on to StoreBlock, one at a time.
+func TestProcessHeaders_StopsWhenARunFails(t *testing.T) {
+	inner := newTestBlockchainStore(t)
+	store := &batchingHeaderStore{countingHeaderStore: &countingHeaderStore{Store: inner}, failWith: errors.NewStorageError("the run failed")}
+	records, _ := headerChainRecords(t, inner, 6)
+
+	err := processHeaders(context.Background(), ulogger.TestLogger{}, store, writeUtxoHeadersFile(t, 6, records...))
+	require.ErrorContains(t, err, "failed to add blocks")
+	require.ErrorContains(t, err, "the run failed")
+	require.Zero(t, store.storeBlockCalls)
+	require.Equal(t, 1, store.runs)
 }
 
 // TestProcessHeaders_V1File_FinishesCleanly guards the V1 (no-coinbase) path

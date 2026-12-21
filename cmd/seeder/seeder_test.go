@@ -1201,6 +1201,56 @@ func blockStoreSeedRecords(t *testing.T, f *seedFixture) map[string]string {
 	return records
 }
 
+// seedWorkerCounts takes the multi-record default from the external store's concurrency, 1,024 when
+// that is not positive, and either count from its setting.
+func TestSeedWorkerCounts(t *testing.T) {
+	workers, multi := seedWorkerCounts(256)
+	require.Equal(t, []int{16384, 256}, []int{workers, multi})
+
+	workers, multi = seedWorkerCounts(0)
+	require.Equal(t, []int{16384, 1024}, []int{workers, multi})
+
+	setSeederConfig(t, "workerCount", "7")
+	setSeederConfig(t, "multiRecordWorkerCount", "9")
+
+	workers, multi = seedWorkerCounts(256)
+	require.Equal(t, []int{7, 9}, []int{workers, multi})
+}
+
+// runBounded reports a call the time limit ended, and no other: not one that finished, failed
+// on its own, or was cancelled by its caller.
+func TestRunBounded(t *testing.T) {
+	saved := seederDBTimeout
+	seederDBTimeout = 50 * time.Millisecond
+
+	t.Cleanup(func() { seederDBTimeout = saved })
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := []struct {
+		name         string
+		ctx          context.Context
+		fn           func(ctx context.Context) error
+		wantTimedOut bool
+		wantErr      bool
+	}{
+		{"a call that finishes", context.Background(), func(context.Context) error { return nil }, false, false},
+		{"a call that fails", context.Background(), func(context.Context) error { return errors.NewStorageError("failed") }, false, true},
+		{"a call that runs out of time", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, true, true},
+		{"a call that finishes after the time limit", context.Background(), func(ctx context.Context) error { <-ctx.Done(); return nil }, false, false},
+		{"a call its caller cancelled", cancelled, func(ctx context.Context) error { return ctx.Err() }, false, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			timedOut, err := runBounded(c.ctx, c.fn)
+			require.Equal(t, c.wantTimedOut, timedOut)
+			require.Equal(t, c.wantErr, err != nil)
+		})
+	}
+}
+
 // At a step that stamps lane positions, a setting the UTXO pass would refuse is refused before the
 // header pass, on fresh stores and over an earlier seed (-force, new blockchain database): no header
 // is stored, and the block store's and the UTXO store's records are as they were.
@@ -1325,6 +1375,31 @@ func TestSeederRefusesAnUnusableSeedBeforeTheHeaderPass(t *testing.T) {
 		}
 	}
 
+	// Runs that never import make none of these refusals.
+	t.Run("-skipUTXOs", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		setSeederConfig(t, "workerCount", "0")
+
+		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, true, false, false, true))
+
+		best, _, err := f.blockchainStore().GetBestBlockHeader(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, f.tip, *best.Hash())
+	})
+
+	t.Run("-recover-checkpoint", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		ctx := context.Background()
+
+		bc := f.blockchainStore()
+		require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+		_, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
+		require.NoError(t, err)
+
+		setSeederConfig(t, "workerCount", "0")
+		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+	})
+
 	// A re-run that skips the import because the seed completed has no use for those settings.
 	t.Run("a completed seed run again", func(t *testing.T) {
 		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
@@ -1388,6 +1463,9 @@ func TestSeederReseedAfterAWipe(t *testing.T) {
 
 		require.ErrorContains(t, f.seed(false), "lastProcessed.dat exists but no BlockAssembler checkpoint")
 		requireNothingSeeded(t, f)
+
+		// A run that imports nothing is not refused for a missing checkpoint.
+		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, true, false, false, true))
 
 		require.NoError(t, f.seed(true))
 		f.requireStamped(f.recordedGrant())

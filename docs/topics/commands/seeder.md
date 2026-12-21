@@ -260,7 +260,7 @@ A run that will import at `shadow` or `lanes` makes these refusals before the he
 - A `seeder_externalStoreFsyncMode` that is not `full`, `data` or `none`, and an external store directory whose filesystem cannot be synced.
 - A `workerCount` or `multiRecordWorkerCount` outside 1 to 1,048,576.
 
-The check opens the UTXO store as the import would, and closes it again. Opening creates an empty schema on PostgreSQL, and on Aerospike writes and removes a few test records. The import makes the same checks again, because the stores can change while the headers are stored. A run that does not import (`-skipUTXOs`, `-recover-checkpoint`, a plain re-run of a completed seed) makes none of them. At `off` nothing changes: the headers and the UTXO set start together, so these refusals come with the headers being stored.
+The check opens the UTXO store as the import would, and closes it again. Opening creates an empty schema on PostgreSQL. On Aerospike it writes and removes a few test records, creates the store's indexes, and, in an empty namespace, records `utxostore_utxoBatchSize`. A later run with another value is then refused, so if that setting was the mistake, wipe the UTXO store before the next run. The import makes the same checks again, because the stores can change while the headers are stored. A run that does not import (`-skipUTXOs`, `-recover-checkpoint`, a plain re-run of a completed seed) makes none of them. At `off` nothing changes: the headers and the UTXO set start together, so these refusals come with the headers being stored.
 
 ### Finishing a seed that was killed
 
