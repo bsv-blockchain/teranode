@@ -644,12 +644,16 @@ const blockchainSchemaLockID int64 = 7_265_726_101 // "tera" + "bc" in ASCII-ish
 // and CreateHeightIndex alike.
 const createHeightIndexSQL = `CREATE INDEX IF NOT EXISTS idx_height ON blocks (height);`
 
+// heightIndexTimeout bounds CreateHeightIndex, its waits for the schema lock and for transactions
+// writing blocks included. A var so a test can shorten it.
+var heightIndexTimeout = 10 * time.Minute
+
 // CreateHeightIndex creates the blocks height index idx_height on Postgres, under the advisory lock
 // the schema setup takes, and does nothing on SQLite, which creates it when the store opens. A store
 // opened with seeder=true skips the Postgres indexes, and every lane map row insert reads the
 // highest height of blocks (markLateRows), a full read of the table without this one. It creates
-// no other index, and a second call changes nothing. ctx carries no deadline of its own: building
-// the index on a large table takes as long as it takes.
+// no other index, and a second call changes nothing. It gives up after heightIndexTimeout, since
+// every other opening of the store waits on the lock it holds.
 func CreateHeightIndex(ctx context.Context, db *usql.DB, engine util.SQLEngine) error {
 	if engine != util.Postgres {
 		return nil
@@ -658,6 +662,9 @@ func CreateHeightIndex(ctx context.Context, db *usql.DB, engine util.SQLEngine) 
 	if db == nil {
 		return errors.NewStorageError("could not create idx_height index: the blockchain store has no database handle")
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, heightIndexTimeout)
+	defer cancel()
 
 	return usql.WithAdvisoryLock(ctx, db, blockchainSchemaLockID, func() error {
 		if _, err := db.ExecContext(ctx, createHeightIndexSQL); err != nil {

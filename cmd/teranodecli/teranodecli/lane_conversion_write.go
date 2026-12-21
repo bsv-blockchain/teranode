@@ -68,8 +68,7 @@ const coinbaseFillProgress = 100_000
 type coinbaseFill struct{ present, added, left int64 }
 
 // fillCoinbaseRows gives each main-chain block except the one with ID 0 whose rows hold no lane 254
-// position the row that lists its own ID, the position of its coinbase, so no main-chain block is
-// left without rows. A block whose mined step has not run is left, since that step writes its
+// position the row that lists its own ID, the position of its coinbase. A block whose mined step has not run is left, since that step writes its
 // rows. Each addition keeps the block's other rows and does nothing on a repeat
 // (addLaneMapPositions). Any read or write error stops the run, and the blocks already written stay.
 // With write false it reads only.

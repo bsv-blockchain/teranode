@@ -115,7 +115,7 @@ At `off` the seeder writes no lane positions. At `shadow` it also:
    coinbase in the snapshot, which covers exactly those records and so leaves
    out the block's fully spent transactions, and, for each block above
    genesis, a seeded row for its coinbase in lane 254, whether or not the
-   snapshot holds the coinbase. No block of the chain is left without a row.
+   snapshot holds the coinbase. Only genesis can be left without a row.
 7. After the last row, and before it records the rows as written, stores the
    first lane floors at the anchor the lane depth below the snapshot's tip,
    using the calculator the pruner uses, so a node's lane index starts from

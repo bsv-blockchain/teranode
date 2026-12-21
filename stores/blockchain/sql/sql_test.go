@@ -564,6 +564,25 @@ func TestCreateHeightIndexOnASeederStore(t *testing.T) {
 	before := indexes(s)
 	require.NotContains(t, before, "idx_height", "the seeder's store skips the indexes")
 
+	// A transaction writing blocks holds the build up, which gives up rather than keep the schema lock.
+	writer, err := s.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	defer func() { _ = writer.Rollback() }()
+
+	_, err = writer.ExecContext(ctx, `LOCK TABLE blocks IN ROW EXCLUSIVE MODE`)
+	require.NoError(t, err)
+
+	bound := heightIndexTimeout
+	heightIndexTimeout = 500 * time.Millisecond
+
+	defer func() { heightIndexTimeout = bound }()
+
+	require.ErrorContains(t, CreateHeightIndex(ctx, s.GetDB(), s.GetDBEngine()), "could not create idx_height index")
+	require.NoError(t, writer.Rollback())
+
+	heightIndexTimeout = bound
+
 	require.NoError(t, CreateHeightIndex(ctx, s.GetDB(), s.GetDBEngine()))
 	require.NoError(t, CreateHeightIndex(ctx, s.GetDB(), s.GetDBEngine()), "a second call")
 

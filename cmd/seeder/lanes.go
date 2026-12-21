@@ -260,11 +260,11 @@ type seedPositioner struct {
 	grant        lane.Grant
 	blockIDs     []uint32
 	seen         []uint32
-	coinbaseSeen uint64
+	coinbaseSeen []bool
 }
 
 func (s *seededLanes) positioner() *seedPositioner {
-	return &seedPositioner{layout: s.layout, grant: s.grant, blockIDs: s.blockIDs, seen: make([]uint32, len(s.layout.counts))}
+	return &seedPositioner{layout: s.layout, grant: s.grant, blockIDs: s.blockIDs, seen: make([]uint32, len(s.layout.counts)), coinbaseSeen: make([]bool, len(s.layout.coinbaseAt))}
 }
 
 // next returns the packed lane position of the record in frame, the next one read: a coinbase takes
@@ -278,12 +278,13 @@ func (p *seedPositioner) next(frame []byte) (uint64, error) {
 
 	switch {
 	case coinbase:
-		if p.coinbaseSeen >= p.layout.coinbase {
-			return lane.None, errors.NewProcessingError("the file holds more coinbases than the %d counted", p.layout.coinbase)
-		}
-
 		if uint64(height) >= uint64(len(p.layout.coinbaseAt)) || !p.layout.coinbaseAt[height] {
 			return lane.None, errors.NewProcessingError("the file holds a coinbase at height %d that was not counted", height)
+		}
+
+		// Both would take the one coinbase lane position of the block.
+		if p.coinbaseSeen[height] {
+			return lane.None, errors.NewProcessingError("the file holds a second coinbase at height %d", height)
 		}
 
 		if uint64(height) >= uint64(len(p.blockIDs)) {
@@ -295,7 +296,7 @@ func (p *seedPositioner) next(frame []byte) (uint64, error) {
 			return lane.None, errors.NewProcessingError("the coinbase at height %d is of block ID 0, which has no coinbase lane position", height)
 		}
 
-		p.coinbaseSeen++
+		p.coinbaseSeen[height] = true
 
 		return position, nil
 	case uint64(height) >= uint64(len(p.seen)) || p.seen[height] >= p.layout.counts[height]:
@@ -1054,7 +1055,7 @@ const seededHeadersBatch = 10_000
 // seeder's store skips on Postgres and every row insert reads through. It refuses a main chain that
 // does not hold the snapshot's tip at tipHeight, a height with no block, and a block above height 0
 // with ID 0, which a coinbase lane position cannot name. The calls take the bound of the seed's
-// other lane calls, but the index build does not: it takes as long as the table needs.
+// other lane calls, and the index build its own (sqlstore.CreateHeightIndex).
 func readSeededBlockIDs(ctx context.Context, store blockchain.Store, tip chainhash.Hash, tipHeight uint32) ([]uint32, error) {
 	if err := sqlstore.CreateHeightIndex(ctx, store.GetDB(), store.GetDBEngine()); err != nil {
 		return nil, errors.NewStorageError("could not create the blocks height index the seeded rows are written through", err)

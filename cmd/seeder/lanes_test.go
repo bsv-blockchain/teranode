@@ -209,7 +209,21 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	cb := one(6)[0]
 	cb.Coinbase = true
 	_, err = p.next(cb.Bytes())
-	require.ErrorContains(t, err, "more coinbases")
+	require.ErrorContains(t, err, "coinbase at height 6 that was not counted")
+
+	// The count saw coinbases at heights 7 and 8, and the pass reads two at height 7.
+	first, second := one(7)[0], one(8)[0]
+	first.Coinbase, second.Coinbase = true, true
+	layout, err = countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{first, second}))
+	require.NoError(t, err)
+
+	p = (&seededLanes{layout: layout, blockIDs: slices.Repeat([]uint32{9}, len(layout.counts))}).positioner()
+	_, err = p.next(first.Bytes())
+	require.NoError(t, err)
+
+	second.Height = 7
+	_, err = p.next(second.Bytes())
+	require.ErrorContains(t, err, "second coinbase at height 7")
 }
 
 // seedFixture is a chain of headers and a UTXO set for whole-seeder tests, with stores that
@@ -1887,7 +1901,7 @@ func TestSeederSeedsAFileOfOnlyCoinbases(t *testing.T) {
 // The lane reader, loading the rows a seed wrote the way a process does at start, answers a
 // seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then,
 // also one far below the tip, which a start with no stored floor folds; a seeded coinbase is judged
-// by its row and by the floor like any other parent, and no block of the chain is without rows.
+// by its row and by the floor like any other parent, and no block above genesis is without rows.
 func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	const tipHeight = 400
 
@@ -1992,7 +2006,7 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	taken, unjudged, err := r.BlockRepeats(ctx, f.tip, fresh)
 	require.NoError(t, err)
 	require.Zero(t, taken)
-	require.Empty(t, unjudged, "no block of the seeded chain is without rows")
+	require.Empty(t, unjudged, "no block above genesis is without rows")
 
 	for _, i := range []int{of(395, false), of(200, false)} {
 		_, position := lane.Unpack(pos(i))
