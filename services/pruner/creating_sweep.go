@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 // defaultCreatingSweepMaxPerPass is the per-pass cap used when
@@ -74,19 +75,22 @@ type handOff struct {
 //
 // A record that belongs to a block is only ever completed. That is a record that carries block IDs,
 // or the markOwed stamp that the pre-flight of a longest-chain mark puts on a creating record it
-// finds (meta.Data.MarkOwed). Its transaction is in a block, so the sweep never rolls it back,
-// whatever its re-spend answers: a rollback unspends by txid, and would free outputs that a mined
-// transaction spent. It is not announced to block assembly either, which would offer a mined
-// transaction for the next template. Its roll-forward ignores locks, as the pre-flight's does.
+// finds (meta.Data.MarkOwed), or at lanes one that the lane index says the main chain mined
+// (minedByRow). Its transaction is in a block, so the sweep does not roll it back, whatever its
+// re-spend answers: a rollback unspends by txid, and would free outputs that a mined transaction
+// spent. It is not announced to block assembly either, which would offer a mined transaction for the
+// next template. Its roll-forward ignores locks, as the pre-flight's does. At lanes no mined write
+// unlocks it, so the sweep does. At lanes a record with a lane position that the index cannot judge
+// is not rolled back or announced either, and waits for a later pass.
 //
 // A record whose finalize had begun cannot be rolled back, also when its transaction lost an input
 // to another transaction or is conflicting. The roll-forward completes such a record as conflicting
 // (utxo.IsEndedConflicting). The sweep does not announce it and does not unlock it, and the reload
-// of block assembly skips a conflicting record. A record that belongs to a block is the exception:
-// the roll-forward never marks it conflicting, because its block may be on the current chain. It
-// stays creating, and the sweep logs an error and counts a failure for it on every pass, until its
-// block leaves the longest chain: the mark off the chain removes the stamp, and the roll-forward
-// then completes a record with no block ID as conflicting.
+// of block assembly skips a conflicting record. A record with block IDs or the stamp is the
+// exception: the roll-forward never marks it conflicting, because its block may be on the current
+// chain. It stays creating, and the sweep logs an error and counts a failure for it on every pass,
+// until its block leaves the longest chain: the mark off the chain removes the stamp, and the
+// roll-forward then completes a record with no block ID as conflicting.
 //
 // Convergence above the cap, at off and shadow. The query has no cursor: every pass asks for one page of at most
 // pruner_creatingTxSweepMaxPerPass records from the whole range. A record whose parent is still
@@ -253,8 +257,9 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		if md.MarkOwed || len(md.BlockIDs) > 0 {
-			complete, blockers := s.completeBlockOwned(ctx, blockHeight, hash, md)
+		rowMined, _ := s.minedByRow(md.LanePosition)
+		if md.MarkOwed || len(md.BlockIDs) > 0 || rowMined {
+			complete, blockers := s.completeBlockOwned(ctx, blockHeight, hash, md, pass)
 			if complete {
 				progressed++
 			}
@@ -312,6 +317,14 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				// spender's state. A claim still being retried can land after the read, but its child
 				// cannot then become final.
 				if !unwinnable && s.outputSpent(ctx, blockHeight, md.Tx) {
+					return nil
+				}
+
+				// A block may have come since the record was judged above.
+				if mined, judged := s.minedByRow(md.LanePosition); mined || (!judged && lane.Valid(md.LanePosition)) {
+					s.logger.Warnf("[pruner][creating-sweep][%d] %s cannot be completed, but it is not rolled back while the lane index says it is mined (%t) or cannot say, will retry next block: %v", blockHeight, hash, mined, rfErr)
+					prunerCreatingSweepFailures.Inc()
+
 					return nil
 				}
 
@@ -456,10 +469,12 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 }
 
 // completeBlockOwned rolls forward a creating record whose transaction is in a block: one that
-// carries block IDs, or the markOwed stamp of a longest-chain mark. It reports whether the record
-// is complete. The record is never rolled back and never announced to block assembly, whatever the
-// roll-forward answers, and it is not unlocked here: the write that marks it mined unlocks it.
-func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, hash chainhash.Hash, md *meta.Data) (complete bool, creatingBlockers []chainhash.Hash) {
+// carries block IDs or the markOwed stamp of a longest-chain mark, or at lanes one the lane index
+// says was mined. It reports whether the record is complete. It does not roll the record back or
+// announce it to block assembly. Below lanes it does not unlock it either: the write that marks it
+// mined does. At lanes no such write runs, so a record completed here, unless as conflicting, is
+// unlocked, and put on the retry list if that fails.
+func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, hash chainhash.Hash, md *meta.Data, pass *handOffPass) (complete bool, creatingBlockers []chainhash.Hash) {
 	if rfSpends, _, rfErr := utxo.RollForwardCreating(ctx, s.logger, s.utxoStore, md.Tx, md.Attempt, blockHeight, utxo.WithIgnoreLocked(true)); rfErr != nil {
 		if utxo.IsEndedConflicting(rfErr) {
 			s.logger.Warnf("[pruner][creating-sweep][%d] completed %s, which belongs to a block (owed the longest-chain mark %t, block IDs %d), as conflicting: %v", blockHeight, hash, md.MarkOwed, len(md.BlockIDs), rfErr)
@@ -487,6 +502,13 @@ func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, has
 	}
 
 	s.logger.Infof("[pruner][creating-sweep][%d] completed %s, which belongs to a block (owed the longest-chain mark %t, block IDs %d), and did not announce it", blockHeight, hash, md.MarkOwed, len(md.BlockIDs))
+
+	if s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		entry := handOff{hash: hash, stage: stageUnlock}
+		if !s.completeHandOff(ctx, blockHeight, &entry, pass) {
+			s.queueHandOff(blockHeight, entry)
+		}
+	}
 
 	return true, nil
 }
@@ -789,9 +811,26 @@ func (s *Server) retryHandOff(ctx context.Context, pass *handOffPass, op func() 
 // the stage the entry still owes. FinalizeTransaction clears creating but not the lock: the
 // tentative create carried WithLocked(true) on the block-assembly path, so without the unlock the
 // record stays locked and its outputs unspendable. Both steps are idempotent, and the entry keeps
-// the stage reached, so an announce that succeeded is not made again. It reports whether the
-// hand-off is complete.
+// the stage reached, so an announce that succeeded is not made again. At lanes a record the lane
+// index says is mined is only unlocked, and one the index cannot judge is left as it is. It reports
+// whether the hand-off is complete.
 func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
+	if e.stage == stageAnnounce {
+		mined, judged := s.minedByRow(e.lanePosition)
+		if !judged {
+			s.logger.Warnf("[pruner][creating-sweep][%d] the lane index cannot say whether %s is mined, leaving it locked for a later pass", blockHeight, e.hash)
+			prunerCreatingSweepFailures.Inc()
+
+			return false
+		}
+
+		if mined {
+			s.logger.Infof("[pruner][creating-sweep][%d] %s is mined on the main chain, so it is unlocked and not announced", blockHeight, e.hash)
+
+			e.stage = stageUnlock
+		}
+	}
+
 	if e.stage == stageAnnounce {
 		if pass.announceDown {
 			return false
@@ -841,6 +880,19 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	}
 
 	return true
+}
+
+// minedByRow asks the lane index whether the main chain mined position. Below lanes it looks nothing
+// up and answers not mined. judged is false at lanes when the index cannot say, or when a main-chain
+// block has no rows yet, so that "not mined" may be wrong.
+func (s *Server) minedByRow(position uint64) (mined, judged bool) {
+	if s.settings == nil || !s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return false, true
+	}
+
+	placed := lanereader.Current().PlaceOnMain(position)
+
+	return placed.Mined, placed.Mined || (placed.Unjudged == "" && !placed.Rowless)
 }
 
 // unminedParentLanePositions is what the validator hands block assembly for its running cap
@@ -936,9 +988,10 @@ func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 }
 
 // drainHandOffs finishes the entries of earlier passes. It reads each record first: one that is
-// gone, mined or no longer locked was finished by another component and its entry is dropped, and
-// one that shows anything else is kept and logged. The passes run one after the other in the pruner
-// processor, so the list has one writer at a time; the lock covers any other caller.
+// gone or no longer locked, or below lanes mined, was finished by another component and its entry is
+// dropped, and one that shows a state it cannot act on is kept and logged. The passes run one after
+// the other in the pruner processor, so the list has one writer at a time; the lock covers any other
+// caller.
 func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *handOffPass) {
 	s.handOffMu.Lock()
 	entries := s.handOffs
@@ -974,6 +1027,7 @@ func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *ha
 // only. SetLocked writes the master first and the pagination records after it, so an unlock that
 // failed on the pages leaves the master unlocked. An entry at the unlock stage is therefore not
 // finished by an unlocked master: its unlock runs again, which is idempotent and covers the pages.
+// At lanes block IDs do not mean the record is unlocked, so they do not drop an entry.
 func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
 	md, err := s.utxoStore.Get(ctx, &e.hash, fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs)
 
@@ -986,7 +1040,7 @@ func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handO
 		s.logger.Warnf("[pruner][creating-sweep][%d] reading %s for its hand-off failed, will retry next block: %v", blockHeight, e.hash, err)
 
 		return true
-	case len(md.BlockIDs) > 0:
+	case len(md.BlockIDs) > 0 && !s.settings.UtxoStore.LaneMigration.StopsMinedWrites():
 		s.logger.Infof("[pruner][creating-sweep][%d] dropped the hand-off of %s: it is mined, which clears its locks", blockHeight, e.hash)
 
 		return false
@@ -1000,7 +1054,8 @@ func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handO
 		return true
 	}
 
-	if s.blockAssemblyClient == nil {
+	// An owed unlock needs no block assembly client.
+	if s.blockAssemblyClient == nil && e.stage != stageUnlock {
 		return true
 	}
 
