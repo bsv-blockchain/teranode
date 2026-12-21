@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -198,6 +199,8 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		if err = s.BeginConflictIntent(ctx, intent); err != nil {
 			return nil, nil, errors.NewProcessingError("failed to record conflict WAL intent", err)
 		}
+
+		failpoint.Inject(failpoint.UTXOConflictIntentBegun)
 		// Begin gives a new intent a planning checklist and leaves an existing record as it is, so a
 		// record that still has no checklist is a legacy intent. This avoids a scan of the whole WAL.
 		if recovery, err = s.LoadConflictRecovery(ctx, intent.IntentID()); err != nil {
@@ -549,6 +552,8 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	if beginErr := s.BeginConflictIntent(ctx, walIntent); beginErr != nil {
 		return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting] failed to record WAL intent before processing", beginErr)
 	}
+
+	failpoint.Inject(failpoint.UTXOReverseConflictIntentBegun)
 
 	cascadedConflictingSet := make(map[chainhash.Hash]struct{}, 2*len(demotedTxHashes))
 	touchedSet := make(map[chainhash.Hash]struct{}, 2*len(demotedTxHashes))

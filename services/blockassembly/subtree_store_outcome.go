@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 )
 
 // Production values; tests shorten them. Package level so that no field on BlockAssembly or
@@ -291,6 +292,10 @@ func (ba *BlockAssembly) announceLate(ctx context.Context, subtreeRetry *subtree
 // not be read long after the caller was answered. A read error that does not clear delays ErrChan by
 // the sum of the pauses (about 0.7 s).
 func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request subtreeprocessor.NewSubtreeRequest) ([]byte, bool) {
+	if failpoint.Fails(failpoint.BlockAssemblySubtreeMetaBuild) {
+		return nil, false
+	}
+
 	backoff := metaBuildBackoff
 
 	for attempt := 0; ; attempt++ {

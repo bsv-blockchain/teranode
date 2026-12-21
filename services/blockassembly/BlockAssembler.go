@@ -32,6 +32,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -1673,6 +1674,8 @@ func (b *BlockAssembler) processNewBlockAnnouncement(ctx context.Context) {
 	// owes (deferred after the drain, so it runs before it).
 	b.skippedForkMarkRan = false
 	defer b.runOwedSkippedForkWork(ctx)
+
+	failpoint.Hold(failpoint.BlockAssemblyHoldBlockAnnouncement)
 
 	b.lastBestTipReplay.Store(time.Now().UnixNano())
 
