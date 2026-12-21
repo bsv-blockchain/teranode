@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -22,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -343,6 +345,22 @@ func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height 
 	})
 
 	return ba, store
+}
+
+// candidateTxHashes is the transactions of a candidate's subtrees in block order, without the coinbase
+// placeholder.
+func candidateTxHashes(subtrees []*subtree.Subtree) []chainhash.Hash {
+	hashes := []chainhash.Hash{}
+
+	for _, st := range subtrees {
+		for _, node := range st.Nodes {
+			if !node.Hash.IsEqual(subtree.CoinbasePlaceholderHash) {
+				hashes = append(hashes, node.Hash)
+			}
+		}
+	}
+
+	return hashes
 }
 
 // laneWindowChain makes ba's blockchain client answer whether the reload target is on the best chain
@@ -892,10 +910,14 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 
 	// The best chain moves back to the saved tip between the check and the reset the start left the
 	// load to. That reset's target is the block assembly already stands on, and it still reloads.
+	// Until then a child of an unloaded transaction can arrive, and no candidate may carry it alone.
 	t.Run("the best chain returns to the saved tip before the reset", func(t *testing.T) {
+		initPrometheusMetrics()
+
 		idx := laneWindowIndex(t, 900, nil)
 
 		ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+		ba.heartbeatInterval = time.Hour
 		held := laneReloadIndexView
 		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		ba.SetSkipWaitForPendingBlocks(true)
@@ -906,17 +928,40 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 		client.best, client.bestHeight = savedTip, 1005
 		ba.blockchainClient = client
 
+		// The processor is parked on the saved tip, as a start after a saved state leaves it.
+		ba.subtreeProcessor.InitCurrentBlockHeader(savedTip)
+
 		var onChain atomic.Bool
 
 		laneWindowChain(ba, func(context.Context) (bool, error) { return onChain.Load(), nil })
 		laneReloadIndexView = func(uint32, map[uint32]bool) *lane.ChainView { return nil }
 
 		unmined := store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
+		child := store.add(t, unmined, 2, lane.Pack(1, 31), false, func(r *utxo.LaneWindowRecord) {
+			r.ParentLanePositions = []uint64{lane.Pack(1, 30)}
+		})
+
+		reloadFailures := testutil.ToFloat64(prometheusBlockAssemblyProcessingStuck.WithLabelValues("unmined_reload"))
 
 		require.NoError(t, ba.Start(t.Context()))
 		t.Cleanup(func() { ba.subtreeProcessor.Stop(context.Background()) })
 		require.True(t, ba.unminedReloadPending.Load(), "the start left the load to a reset")
 		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined))
+		require.Equal(t, reloadFailures+1, testutil.ToFloat64(prometheusBlockAssemblyProcessingStuck.WithLabelValues("unmined_reload")))
+		require.Eventually(t, func() bool { return ba.GetCurrentRunningState() == StateRunning }, 10*time.Second, 10*time.Millisecond)
+
+		// The child arrives the way the propagation service delivers it, its parent not loaded.
+		record := store.records[len(store.records)-1]
+
+		require.Equal(t, subtreeprocessor.Admitted, ba.AddTxBatchBounded(
+			[]subtree.Node{*record.Tx.Node}, []*subtree.TxInpoints{record.Tx.TxInpoints}, false, nil))
+		require.Eventually(t, func() bool { return ba.subtreeProcessor.GetCurrentTxMap().Exists(child) }, 10*time.Second, 10*time.Millisecond)
+
+		candidate, subtrees, err := ba.GetMiningCandidate(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, candidate.NumTxs, "a candidate with the child and not its parent is not a valid block")
+		require.Empty(t, candidate.SubtreeHashes)
+		require.Empty(t, subtrees)
 
 		// The chain and the index hold the saved tip again.
 		onChain.Store(true)
@@ -925,8 +970,12 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 
 		require.True(t, ba.retryFailedUnminedReload(), "at the first tick")
 		require.Eventually(t, func() bool {
-			return !ba.unminedReloadPending.Load() && ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined)
+			return !ba.unminedReloadPending.Load() && !ba.unminedPoolOut() && ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined)
 		}, 30*time.Second, 50*time.Millisecond, "the reset onto the block assembly already stands on loads the unmined transactions")
+
+		_, subtrees, err = ba.GetMiningCandidate(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{unmined, child}, candidateTxHashes(subtrees), "the parent comes before its child")
 	})
 
 	t.Run("Start hands the load over", func(t *testing.T) {

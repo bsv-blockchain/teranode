@@ -2,10 +2,13 @@ package blockassembly
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -84,10 +87,70 @@ func mockGenesisChainForReset(items *baTestItems) {
 		Return([]*model.BlockHeader{genesisHeader}, []*model.BlockHeaderMeta{genesisMeta}, nil)
 	mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32{}, nil)
 	mockBC.On("SetState", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	// The next work of a mining candidate on genesis.
+	nextBits := model.NBit{0xff, 0xff, 0x7f, 0x20}
+	mockBC.On("GetNextWorkRequired", mock.Anything, mock.Anything, mock.Anything).Return(&nextBits, nil)
 
 	items.blockAssembler.blockchainClient = mockBC
 	items.blockAssembler.setBestBlockHeader(genesisHeader, 0)
 	items.blockAssembler.subtreeProcessor.InitCurrentBlockHeader(genesisHeader)
+}
+
+// seedChildOf creates a transaction spending the first output of parent as an unmined record in the
+// UTXO store, and returns it.
+func seedChildOf(ctx context.Context, t *testing.T, items *baTestItems, parent *bt.Tx) *bt.Tx {
+	t.Helper()
+
+	child := bt.NewTx()
+	require.NoError(t, child.FromUTXOs(&bt.UTXO{
+		TxIDHash:      parent.TxIDChainHash(),
+		Vout:          0,
+		LockingScript: parent.Outputs[0].LockingScript,
+		Satoshis:      parent.Outputs[0].Satoshis,
+	}))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	child.AddOutput(&bt.Output{Satoshis: parent.Outputs[0].Satoshis - 1, LockingScript: parent.Outputs[0].LockingScript})
+
+	_, _, err := items.utxoStore.SpendAndCreate(ctx, child, 1, utxoStore.WithCreateOnly())
+	require.NoError(t, err)
+
+	return child
+}
+
+// ackNewSubtrees answers every subtree the processor announces, as the subtree store does, until
+// the test ends, so a snapshot for a mining candidate is stored at once.
+func ackNewSubtrees(t *testing.T, items *baTestItems) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	go func() {
+		for {
+			select {
+			case request := <-items.newSubtreeChan:
+				if request.ErrChan != nil {
+					request.ErrChan <- nil
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// admitTx hands tx to block assembly's add path, as the propagation service does for a new
+// transaction, and waits until the subtree processor has taken it in.
+func admitTx(t *testing.T, ba *BlockAssembler, tx *bt.Tx) {
+	t.Helper()
+
+	inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+
+	require.Equal(t, subtreeprocessor.Admitted, ba.AddTxBatchBounded(
+		[]subtreepkg.Node{{Hash: *tx.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(tx.Size())}}, []*subtreepkg.TxInpoints{&inpoints}, false, nil)) //nolint:gosec // a test transaction size
+
+	require.Eventually(t, func() bool { return ba.subtreeProcessor.GetCurrentTxMap().Exists(*tx.TxIDChainHash()) },
+		10*time.Second, 10*time.Millisecond, "the subtree processor took the transaction in")
 }
 
 // TestReset_OneTransientParentReadKeepsTheMempoolInTheTemplate is icellan's blocking point on PR
@@ -122,7 +185,8 @@ func TestReset_OneTransientParentReadKeepsTheMempoolInTheTemplate(t *testing.T) 
 // fails the reload even after the retries. Every caller of reset only logs that, so the reset
 // leaves a retry behind, and the heartbeat tick queues a fresh reset once the interval has
 // passed. When that reset runs against a store that answers, the mempool is back in the
-// candidate.
+// candidate. Until then a transaction that spends an unloaded one arrives, and no candidate may
+// carry it without its parent.
 func TestReset_FailedReloadIsRetriedByTheHeartbeat(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -143,6 +207,18 @@ func TestReset_FailedReloadIsRetriedByTheHeartbeat(t *testing.T) {
 	require.False(t, containsHash(items.blockAssembler.subtreeProcessor.GetTransactionHashes(ctx), *child.TxIDChainHash()))
 	require.True(t, items.blockAssembler.unminedReloadPending.Load(), "the failed reload left a retry")
 
+	grandchild := seedChildOf(ctx, t, items, child)
+
+	ackNewSubtrees(t, items)
+	items.blockAssembler.setCurrentRunningState(StateRunning)
+	admitTx(t, items.blockAssembler, grandchild)
+
+	candidate, candidateSubtrees, err := items.blockAssembler.GetMiningCandidate(ctx)
+	require.NoError(t, err)
+	require.Zero(t, candidate.NumTxs, "a candidate with the new transaction and not its parent is not a valid block")
+	require.Empty(t, candidate.SubtreeHashes)
+	require.Empty(t, candidateSubtrees)
+
 	flaky.down.Store(false)
 	time.Sleep(5 * time.Millisecond)
 
@@ -155,12 +231,19 @@ func TestReset_FailedReloadIsRetriedByTheHeartbeat(t *testing.T) {
 	req := <-items.blockAssembler.resetCh
 	require.True(t, req.ValidateInputs, "the retry validates inputs, as the reset that failed did")
 
-	_, err := items.blockAssembler.resetWithResponse(ctx, req.ValidateInputs)
+	_, err = items.blockAssembler.resetWithResponse(ctx, req.ValidateInputs)
 	req.ErrCh <- err
 	require.NoError(t, err)
 
 	require.True(t, containsHash(items.blockAssembler.subtreeProcessor.GetTransactionHashes(ctx), *child.TxIDChainHash()),
 		"the unmined transaction is back in the candidate")
+
+	items.blockAssembler.setCurrentRunningState(StateRunning)
+
+	_, candidateSubtrees, err = items.blockAssembler.GetMiningCandidate(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*child.TxIDChainHash(), *grandchild.TxIDChainHash()}, candidateTxHashes(candidateSubtrees),
+		"the parent comes before its child")
 }
 
 // TestReset_ASuccessfulResetClearsTheRetry covers a reset that reloads the mempool before the
@@ -466,6 +549,14 @@ func TestReset_AnOrdinaryReloadEndsTheHoldAValidatingRetryLeft(t *testing.T) {
 	require.True(t, items.blockAssembler.unminedReloadPending.Load(), "the validating retry stays pending")
 	require.True(t, items.blockAssembler.unminedReloadValidate.Load())
 
+	// The pool is back, so candidates carry it although a validating retry is still owed.
+	ackNewSubtrees(t, items)
+	items.blockAssembler.setCurrentRunningState(StateRunning)
+
+	_, candidateSubtrees, candidateErr := items.blockAssembler.GetMiningCandidate(ctx)
+	require.NoError(t, candidateErr)
+	require.Equal(t, []chainhash.Hash{*child.TxIDChainHash()}, candidateTxHashes(candidateSubtrees))
+
 	time.Sleep(5 * time.Millisecond)
 
 	require.True(t, items.blockAssembler.retryFailedUnminedReload(), "and it still runs")
@@ -479,4 +570,105 @@ func TestReset_AnOrdinaryReloadEndsTheHoldAValidatingRetryLeft(t *testing.T) {
 
 	require.False(t, items.blockAssembler.unminedReloadPending.Load())
 	require.False(t, items.blockAssembler.HeldByUnminedLoad())
+}
+
+// A reset that rotated the tx map and then failed before its reload ran leaves the unmined
+// transactions out of the subtrees, which a reset that failed before the rotation does not.
+func TestReset_FailureAfterTheRotationLeavesThePoolOut(t *testing.T) {
+	for _, rotated := range []bool{true, false} {
+		t.Run(fmt.Sprintf("rotated %t", rotated), func(t *testing.T) {
+			initPrometheusMetrics()
+
+			items := setupBlockAssemblyTest(t)
+			ba := items.blockAssembler
+			genesis := genesisHeader(t, items)
+			ba.setBestBlockHeader(genesis, 0)
+
+			stp := &subtreeprocessor.MockSubtreeProcessor{}
+			stp.On("WaitForPendingBlocks", mock.Anything).Return(nil)
+			stp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(subtreeprocessor.ResetResponse{Err: errors.NewServiceError("the reset failed before its reload"), Rotated: rotated})
+			stp.On("GetCurrentBlockHeader").Return(genesis)
+			injectMockStp(t, items, stp)
+
+			_, err := ba.resetToBlockWithResponse(t.Context(), genesis, 0, true)
+			require.Error(t, err)
+
+			require.Equal(t, rotated, ba.unminedPoolOut())
+			require.Equal(t, rotated, ba.unminedReloadPending.Load())
+			require.Equal(t, rotated, ba.unminedReloadValidate.Load(), "the retry validates inputs as the reset did")
+		})
+	}
+}
+
+// readFailsReloadSubtreeProcessor counts the reads of the template data. It can fail the unmined
+// reload during a read, which can wait for the subtree processor, and then returns data that holds a
+// transaction.
+type readFailsReloadSubtreeProcessor struct {
+	subtreeprocessor.Interface
+
+	ba    *BlockAssembler
+	data  *subtreeprocessor.PrecomputedMiningData
+	fail  bool
+	reads atomic.Int32
+}
+
+func (s *readFailsReloadSubtreeProcessor) GetPrecomputedMiningData() *subtreeprocessor.PrecomputedMiningData {
+	s.reads.Add(1)
+
+	if s.fail {
+		s.ba.noteFailedUnminedReload(false)
+	}
+
+	return s.data
+}
+
+// A candidate is coinbase-only while the unmined transactions are not loaded: when that is known
+// before the template data is read, which is then not read, and when a reload fails during the read,
+// after which the data can hold a new child without its parent.
+func TestGetMiningCandidate_CoinbaseOnlyWhileThePoolIsOut(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		outBefore    bool
+		failInRead   bool
+		wantNumTxs   uint32
+		wantDataRead int32
+	}{
+		{name: "out before the read", outBefore: true, wantNumTxs: 0, wantDataRead: 0},
+		{name: "the reload fails during the read", failInRead: true, wantNumTxs: 0, wantDataRead: 1},
+		{name: "loaded", wantNumTxs: 1, wantDataRead: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initPrometheusMetrics()
+
+			items := setupBlockAssemblyTest(t)
+			ba := items.blockAssembler
+			genesis := genesisHeader(t, items)
+			ba.setBestBlockHeader(genesis, 0)
+
+			tree, err := subtreepkg.NewTreeByLeafCount(2)
+			require.NoError(t, err)
+			require.NoError(t, tree.AddCoinbaseNode())
+			require.NoError(t, tree.AddNode(chainhash.HashH([]byte("child")), 1, 100))
+
+			spy := &readFailsReloadSubtreeProcessor{
+				Interface: ba.subtreeProcessor,
+				ba:        ba,
+				data:      &subtreeprocessor.PrecomputedMiningData{PreviousHeader: genesis, Subtrees: []*subtreepkg.Subtree{tree}, UpdatedAt: time.Now()},
+				fail:      tc.failInRead,
+			}
+			ba.subtreeProcessor = spy
+			ba.setCurrentRunningState(StateRunning)
+
+			if tc.outBefore {
+				ba.noteFailedUnminedReload(false)
+			}
+
+			candidate, candidateSubtrees, err := ba.GetMiningCandidate(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantNumTxs, candidate.NumTxs)
+			require.Equal(t, tc.wantNumTxs == 0, len(candidateSubtrees) == 0)
+			require.Equal(t, tc.wantDataRead, spy.reads.Load())
+		})
+	}
 }

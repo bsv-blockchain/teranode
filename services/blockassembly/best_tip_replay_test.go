@@ -2417,11 +2417,11 @@ func TestFinishSkippedForkMarkAtStart_WaitsForBlockValidation(t *testing.T) {
 	require.NotZero(t, unminedSince(t, items, y), "Y is marked once block validation finished F")
 }
 
-// TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt: a pool reload that fails after the
-// reset rotated the tx map leaves no tip history pending, which would keep mining candidates
-// empty, and while a replay position makes the replay retry that reset the mark does not run a
-// second one beside it. A reset that finishes satisfies the reload the mark owes.
-func TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt(t *testing.T) {
+// TestMarkSkippedForkTxs_FailedReloadLeavesNoTipHistoryPending: a pool reload that fails after the
+// reset rotated the tx map leaves no tip history pending, and holds candidates empty only through
+// the missing pool. While a replay position makes the replay retry that reset the mark does not run
+// a second one beside it. A reset that finishes satisfies the reload the mark owes.
+func TestMarkSkippedForkTxs_FailedReloadLeavesNoTipHistoryPending(t *testing.T) {
 	items, client, _, _ := skippedForkSetup(t, true, true)
 	ba := items.blockAssembler
 	ctx := t.Context()
@@ -2434,6 +2434,7 @@ func TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt(t *testing.T) {
 	require.Error(t, ba.markSkippedForkTxs(ctx, false))
 	require.True(t, ba.bestTipResetIncomplete.Load(), "precondition: the reload failed after the rotation")
 	require.False(t, ba.bestTipResetReplayPending.Load(), "a failed reload leaves no history pending")
+	require.True(t, ba.unminedPoolOut(), "the pool is not loaded")
 	require.True(t, ba.skippedForkReloadPending)
 
 	client.headerIDsCalls = 0
@@ -2443,6 +2444,7 @@ func TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt(t *testing.T) {
 	client.fail = ""
 	require.NoError(t, ba.resetToBlockAndRecord(ctx, tip, height, true))
 	require.False(t, ba.skippedForkReloadPending, "the reset's reload is the one owed")
+	require.False(t, ba.unminedPoolOut(), "the reset that succeeds loads the pool")
 }
 
 // TestHandleResetRequests_SkippedForkMarkBeforeTheReset: without a replay position a reset runs
