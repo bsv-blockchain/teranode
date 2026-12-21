@@ -162,20 +162,21 @@ its transactions could be counted in the suffix. Run it again with the same --ma
 failure: it writes the manifest again, or checks a finished one against the frozen store and refuses
 one that the store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
-The scan builds its numbering index, and on Aerospike a run that numbers a manifest from it also builds
-the set of placed transactions, in a new directory under --work-dir (default: the directory of
---manifest, or the system temp directory for a --dry-run without one), and removes it at the end,
+The scan builds its numbering index, and on Aerospike a run that numbers a manifest from it also
+builds the set of placed transactions, in a new directory under --work-dir (default: the directory
+of --manifest, or the system temp directory for a --dry-run without one), and removes it at the end,
 saying so if it cannot. utxoset builds no such set: its index places each transaction once. The
-index takes disk in proportion to the records the scan reads (on utxoset, every row of every
-table), the set in proportion to the transactions numbered. A utxoset run that writes also
-builds, in the same directory, the position files its coin step reads: 40 bytes per transaction
-written (about 15 GB on mainnet, twice that while they are sorted). Memory holds one block's numbered txids at a time, and the whole suffix
-while it is sorted and written: up to five full copies of it (the list read, the sorted and the
-ordered copies, the record and its frame), so about 160 bytes a suffix txid before the garbage
-collector frees the earlier ones. On Aerospike, --seen-cache-mib sets the set's
+index takes disk in proportion to the records the scan reads (on utxoset, every row of every table),
+the set in proportion to the transactions numbered. A utxoset run that writes also builds, in the
+same directory, the position files its coin step reads: 40 bytes per transaction written (about 15
+GB on mainnet, twice that while they are sorted). Memory holds one block's numbered txids at a time,
+and the whole suffix while it is sorted and written: up to five full copies of it (the list read,
+the sorted and the ordered copies, the record and its frame), so about 160 bytes a suffix txid
+before the garbage collector frees the earlier ones. On Aerospike, --seen-cache-mib sets the set's
 block cache in MiB (default 64): a larger cache spends memory to read the disk less often for each
-transaction placed. It has no effect on utxoset. Each of the two also holds write buffers, 192 MiB
-at most while nothing reads it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
+transaction placed. It has no effect on utxoset. Each of the two also holds write buffers: the
+numbering index holds up to 768 MiB, and up to twice that while it is read for numbering; the set
+holds up to 192 MiB. A run that is killed leaves its directory, named convert-lane-history- and a
 random suffix, behind: remove it once no run is going.
 
 Stop every teranode process first. The command reads the best block at the start, after the scan

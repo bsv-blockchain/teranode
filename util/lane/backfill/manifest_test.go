@@ -851,26 +851,32 @@ func TestWriteManifestMatchesCreateManifestAndSyncsOnce(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
-// A failed write or sync, a number function that fails and one that does not finish the manifest
-// each leave no manifest and no temporary file.
+// A failed write or sync, a number function that fails, one that does not finish the manifest and a
+// header that is not valid each leave no manifest and no temporary file.
 func TestWriteManifestThatFailsLeavesNothing(t *testing.T) {
 	for name, tc := range map[string]struct {
 		faults faultyFile
+		header *Header
 		number func(*Manifest) (lane.ConversionSegment, error)
 	}{
-		"write fails": {faultyFile{failWrite: true}, sampleNumber},
-		"write fails mid-way": {faultyFile{}, func(m *Manifest) (lane.ConversionSegment, error) {
+		"write fails": {faults: faultyFile{failWrite: true}, number: sampleNumber},
+		"write fails mid-way": {number: func(m *Manifest) (lane.ConversionSegment, error) {
 			m.f.(*faultyFile).failWrite = true
 			return sampleNumber(m)
 		}},
-		"sync fails": {faultyFile{failSync: true}, sampleNumber},
-		"number fails": {faultyFile{}, func(m *Manifest) (lane.ConversionSegment, error) {
+		"sync fails": {faults: faultyFile{failSync: true}, number: sampleNumber},
+		"a header that is not valid": {header: &Header{Segment: 1, First: lane.BackfillSlotSentinel}, number: func(*Manifest) (lane.ConversionSegment, error) {
+			require.FailNow(t, "number was called for a header that is not valid")
+
+			return lane.ConversionSegment{}, nil
+		}},
+		"number fails": {number: func(m *Manifest) (lane.ConversionSegment, error) {
 			_, err := m.AppendBlock(700_000, 700_000, txids(1, 3))
 			require.NoError(t, err)
 
 			return lane.ConversionSegment{}, errInjected
 		}},
-		"number does not finish": {faultyFile{}, func(m *Manifest) (lane.ConversionSegment, error) {
+		"number does not finish": {number: func(m *Manifest) (lane.ConversionSegment, error) {
 			_, err := m.AppendBlock(700_000, 700_000, txids(1, 3))
 			require.NoError(t, err)
 
@@ -881,7 +887,12 @@ func TestWriteManifestThatFailsLeavesNothing(t *testing.T) {
 
 		path := filepath.Join(t.TempDir(), "m")
 
-		_, _, err := WriteManifest(path, testHeader(), tc.number)
+		header := testHeader()
+		if tc.header != nil {
+			header = *tc.header
+		}
+
+		_, _, err := WriteManifest(path, header, tc.number)
 		require.Error(t, err, name)
 
 		_, err = os.Lstat(path)

@@ -305,6 +305,14 @@ func TestPositionFilesRefuseADamagedFile(t *testing.T) {
 	_, err = files.Load(context.Background(), nil)
 	require.ErrorContains(t, err, "bad position")
 
+	// A record of another bucket, in order and in the count, is refused.
+	other := hashAt(0x82, 1)
+	foreign := append(append([]byte(nil), whole[:positionRecordSize]...), other[:]...)
+	foreign = append(foreign, whole[positionRecordSize+chainhash.HashSize:]...)
+	require.NoError(t, os.WriteFile(path, foreign, 0o600))
+	_, err = files.Load(context.Background(), nil)
+	require.ErrorContains(t, err, "belongs to another bucket")
+
 	require.NoError(t, os.Remove(path))
 	_, err = files.Load(context.Background(), nil)
 	require.ErrorContains(t, err, "could not open")
@@ -321,6 +329,18 @@ func TestPositionFilesRefuseADamagedFile(t *testing.T) {
 
 	_, err = WritePositionFiles(cancelled, filepath.Join(t.TempDir(), "again"), m, x)
 	require.ErrorIs(t, err, context.Canceled)
+
+	// A manifest that is not finished has no segment, so nothing is built, not even the directory.
+	unfinished, err := CreateManifest(filepath.Join(t.TempDir(), "unfinished"), testHeader())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unfinished.Close()) })
+
+	again := filepath.Join(t.TempDir(), "positions")
+	_, err = WritePositionFiles(context.Background(), again, unfinished, x)
+	require.ErrorContains(t, err, "is not finished")
+
+	_, err = os.Stat(again)
+	require.True(t, os.IsNotExist(err), "the directory was not created")
 }
 
 // A directory that cannot be created or written stops the build.

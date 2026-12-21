@@ -114,9 +114,9 @@ func (s *DiskSeen) Close() error {
 	return s.db.close()
 }
 
-// scratchFS is the file system of the scratch databases; nil is the operating system's. Tests set it
-// to inject disk errors.
-var scratchFS vfs.FS
+// scratchFS is the file system of the scratch databases, the operating system's unless a test sets it
+// to inject disk errors. The databases never sync it (unsyncedFS).
+var scratchFS vfs.FS = vfs.Default
 
 // scratchDB is a pebble database openScratchDB created. It keeps the first error of pebble's
 // background work, such as a flush or a compaction that fails on a full volume. Pebble retries a
@@ -204,10 +204,7 @@ func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64, shape sc
 
 	// Nothing in the directory has to survive a crash: it must not exist when opened, is removed on
 	// close, and no run reads another run's scratch data. A block that was lost still fails its checksum.
-	opts.FS = unsyncedFS{FS: vfs.Default}
-	if scratchFS != nil {
-		opts.FS = unsyncedFS{FS: scratchFS}
-	}
+	opts.FS = unsyncedFS{FS: scratchFS}
 
 	d := &scratchDB{dir: dir, faulted: make(chan struct{})}
 

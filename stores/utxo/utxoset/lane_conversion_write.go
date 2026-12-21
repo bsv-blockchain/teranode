@@ -924,7 +924,7 @@ type CoinSource func(ctx context.Context, leaf int16) (CoinPositions, error)
 type CoinWriteOptions struct {
 	// MinFree is the free disk below which the step stops, before a partition and every
 	// coinDiskCheckEvery while one is written; FreeDisk reads it (DatabaseFreeDisk unless a test
-	// stands in).
+	// stands in). FreeDisk and Out are both required: there is no default for either.
 	MinFree  uint64
 	FreeDisk func(ctx context.Context) (uint64, string, error)
 	Out      io.Writer
@@ -948,13 +948,16 @@ func defaultCoinTuning() coinTuning {
 
 // WriteLaneCoinPositions gives each unspent output of a transaction source names its position, a
 // partition at a time, writing only an output that holds none. It writes with up to 16 connections
-// beside its own, as bands of the rows each page has room for (see above). It lowers max_wal_size for
-// its own duration, recording the server's value first so a run killed while it was lowered puts it
-// back on the next run, and puts it back when it returns. Before each partition it prints the free
+// beside its own, as bands of the rows each page has room for (see above), and needs a pool of at
+// least two connections: its own, which is held for the whole run, and one for opts.FreeDisk. It
+// lowers max_wal_size for its own duration, recording the server's value first so a run killed while
+// it was lowered puts it back on the next run, and puts it back when it returns. Before each partition it prints the free
 // disk and stops with an error when that is below opts.MinFree; while a partition is written it
 // reads the free disk every coinDiskCheckEvery and stops the partition's writers the same way, when
 // the pool has a connection to spare for the read (a pool without one is checked only before the
-// partition). A read that fails stops it too. An output with no position that no source names is an
+// partition). A read that fails stops it too. A partition whose source names no transaction, or
+// which holds no page, is not read, so an output with no position there is left for the caller's
+// audit to refuse. In a partition it reads, an output with no position that no source names is an
 // error once the rest of its partition is written, and no later partition is written. It returns how
 // many outputs it wrote, also with an error.
 func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, opts CoinWriteOptions) (written int64, err error) {
@@ -962,6 +965,11 @@ func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 }
 
 func writeLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, opts CoinWriteOptions, tune coinTuning) (written int64, err error) {
+	// The step holds a connection for its whole run, and opts.FreeDisk (DatabaseFreeDisk) takes another.
+	if pool.Config().MaxConns < 2 {
+		return 0, errors.NewProcessingError("[utxoset] the coin step needs its own connection and one more for reading the free disk, and the pool has %d", pool.Config().MaxConns)
+	}
+
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] acquire the coin step's connection", err)
@@ -1032,8 +1040,10 @@ const (
 )
 
 // coinConnSettings are set on a writer's connection and reset before it goes back to the pool: the
-// planner must join the band's rows to a TID range scan of the pages, not look each row up.
+// planner must join the band's rows to a TID range scan of the pages, not look each row up, and read
+// a partition whose statistics count no row by that scan too, not cost it the same as a sequential one.
 var coinConnSettings = []struct{ name, value string }{
+	{"enable_seqscan", "off"},
 	{"enable_nestloop", "off"},
 	{"enable_mergejoin", "off"},
 	{"max_parallel_workers_per_gather", "0"},
@@ -1234,9 +1244,9 @@ func (p *coinProgress) finish(transactions int) {
 		p.leaf, transactions, p.written, p.unnumbered, time.Since(p.started).Round(time.Second))
 }
 
-// writeLeafCoins writes one partition's outputs with writers connections, the step's own conn among
-// them when the pool has no other. While the writers run, a goroutine reads the free disk every
-// coinDiskCheckEvery, when the pool has a connection beside the step's and the writers' for the
+// writeLeafCoins writes one partition's outputs with writers connections of the pool, beside the
+// step's own conn, which reads the partition's size. While the writers run, a goroutine reads the
+// free disk every coinDiskCheckEvery, when the pool has a connection beside the step's and the writers' for the
 // read, and stops the writers with the reason when the disk is low or cannot be read; that
 // goroutine has ended when this returns. It returns an error, after writing everything else of the
 // partition, when an output has no position and no source names one.
@@ -1262,11 +1272,17 @@ func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.C
 		return 0, errors.NewStorageError("[utxoset] read the size of partition %d", leaf, err)
 	}
 
+	// The source holds the positions of every transaction whose txid falls in the leaf, from every
+	// table, so it can be non-empty while the partition holds no page.
+	if pages == 0 {
+		_, _ = fmt.Fprintf(out, "coins: partition %d: the partition holds no page, so no output to write\n", leaf)
+		return 0, nil
+	}
+
 	ranges := (pages + tune.pageSpan - 1) / tune.pageSpan
 	groups := (ranges + int64(tune.rotation) - 1) / int64(tune.rotation)
 
 	writers := min(int64(tune.writers), int64(pool.Config().MaxConns)-1, groups)
-	writers = max(writers, 1)
 
 	// The disk read takes a connection from the pool: the step's own and each writer's are held, so
 	// it needs one more. With none to spare it would wait for a connection the writers hold.
@@ -1294,10 +1310,6 @@ func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.C
 				pool: pool, leaf: leaf, partition: partition, positions: positions, blockSize: int(blockSize), pages: pages,
 				progress: progress, tune: tune, written: &written,
 			}
-			if pool.Config().MaxConns <= 1 {
-				w.conn = stepConn
-			}
-
 			return w.run(gctx, &nextGroup, groups)
 		})
 	}
@@ -1373,7 +1385,7 @@ func watchCoinDisk(ctx context.Context, opts CoinWriteOptions, leaf int16, stop 
 // coinWriter is one connection's share of a partition.
 type coinWriter struct {
 	pool      *pgxpool.Pool
-	conn      *pgxpool.Conn // the step's own when the pool has no other
+	conn      *pgxpool.Conn // the writer's own, taken from the pool by run
 	leaf      int16
 	partition string
 	positions CoinPositions
@@ -1391,16 +1403,14 @@ type coinWriter struct {
 
 // run takes groups of ranges from nextGroup until none is left.
 func (w *coinWriter) run(ctx context.Context, nextGroup *atomic.Int64, groups int64) (err error) {
-	if w.conn == nil {
-		conn, aErr := w.pool.Acquire(ctx)
-		if aErr != nil {
-			return errors.NewStorageError("[utxoset] acquire a coin writer's connection", aErr)
-		}
-
-		defer conn.Release()
-
-		w.conn = conn
+	conn, aErr := w.pool.Acquire(ctx)
+	if aErr != nil {
+		return errors.NewStorageError("[utxoset] acquire a coin writer's connection", aErr)
 	}
+
+	defer conn.Release()
+
+	w.conn = conn
 
 	// Before the connection goes back to the pool, its statements are deallocated and its settings
 	// reset, and a connection where that fails is closed.
@@ -1456,7 +1466,7 @@ func (w *coinWriter) prepare(ctx context.Context) error {
 		}
 
 		if err := checkCoinPlan(plan, w.partition); err != nil {
-			return errors.NewProcessingError("[utxoset] the coin step's %s statement is not planned as a TID range scan of %s, so it would not free the pages it reads: %v", st.name, w.partition, err)
+			return errors.NewProcessingError("[utxoset] the coin step's %s statement is not planned as a TID range scan of %s, so it would not free the pages it reads", st.name, w.partition, err)
 		}
 	}
 

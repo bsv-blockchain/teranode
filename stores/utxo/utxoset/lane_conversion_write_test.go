@@ -908,15 +908,16 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 			conns = append(conns, conn)
 
-			var lockTimeout, nestLoop, mergeJoin, planCache, statementTimeout string
+			var lockTimeout, seqScan, nestLoop, mergeJoin, planCache, statementTimeout string
 
 			var parallelDefault bool
 
 			var prepared int
-			require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('enable_nestloop'), current_setting('enable_mergejoin'), current_setting('plan_cache_mode'),
+			require.NoError(t, conn.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('enable_seqscan'), current_setting('enable_nestloop'), current_setting('enable_mergejoin'), current_setting('plan_cache_mode'),
   current_setting('statement_timeout'), current_setting('max_parallel_workers_per_gather') = (SELECT boot_val FROM pg_settings WHERE name = 'max_parallel_workers_per_gather'),
-  (SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'lane_coin_%')`).Scan(&lockTimeout, &nestLoop, &mergeJoin, &planCache, &statementTimeout, &parallelDefault, &prepared))
+  (SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'lane_coin_%')`).Scan(&lockTimeout, &seqScan, &nestLoop, &mergeJoin, &planCache, &statementTimeout, &parallelDefault, &prepared))
 			require.Equal(t, "10s", lockTimeout)
+			require.Equal(t, "on", seqScan)
 			require.Equal(t, "on", nestLoop)
 			require.Equal(t, "on", mergeJoin)
 			require.Equal(t, "force_custom_plan", planCache)
@@ -1042,8 +1043,8 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "32GB", inFile)
 	walBack()
 
-	// A reload whose connection closes under it, as a cancel can close it, is undone on a fresh
-	// connection, also from a pool of one connection.
+	// A pool of one connection is refused before max_wal_size is touched: the step's own connection
+	// and the free disk read's would wait for each other.
 	dsn, ok := storeDSNs.Load(s)
 	require.True(t, ok)
 	oneCfg, err := pgxpool.ParseConfig(dsn.(string))
@@ -1053,7 +1054,20 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(onePool.Close)
 
-	for _, p := range []*pgxpool.Pool{pool, onePool} {
+	_, err = WriteLaneCoinPositions(ctx, onePool, none, opts)
+	require.ErrorContains(t, err, "needs its own connection and one more")
+	require.Equal(t, "32GB", walSize(), "max_wal_size was not touched")
+	walBack()
+
+	// A reload whose connection closes under it, as a cancel can close it, is undone on a fresh
+	// connection, also from a pool of two connections.
+	twoCfg := oneCfg.Copy()
+	twoCfg.MaxConns = 2
+	twoPool, err := pgxpool.NewWithConfig(ctx, twoCfg)
+	require.NoError(t, err)
+	t.Cleanup(twoPool.Close)
+
+	for _, p := range []*pgxpool.Pool{pool, twoPool} {
 		laneWalReloadSQL = "SELECT pg_sleep(30)"
 		killed := make(chan error, 1)
 		go func() {
@@ -1116,8 +1130,8 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	// Each output takes its transaction's position and a held one stays. An output no source names
 	// is the step's error once the rest of its partition is written, naming the count and a
 	// transaction, and a second run writes nothing and fails the same way. Once the source names
-	// every transaction the step finishes, and a second run writes nothing. A pool of one connection
-	// writes with the step's own.
+	// every transaction the step finishes, and a second run writes nothing. A pool of two connections
+	// writes the same.
 	t.Run("many ranges, bands and writers", func(t *testing.T) {
 		const txs, outputs = 300, 12
 
@@ -1180,9 +1194,9 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		_, wErr = pool.Exec(ctx, `UPDATE utxo_p0 SET lane_position = NULL WHERE satoshis % 7 <> 0`)
 		require.NoError(t, wErr)
 
-		n, wErr = writeLaneCoinPositions(ctx, onePool, all.source, bandOpts, tune)
+		n, wErr = writeLaneCoinPositions(ctx, twoPool, all.source, bandOpts, tune)
 		require.NoError(t, wErr)
-		require.Equal(t, expected+without, n, "a pool of one connection")
+		require.Equal(t, expected+without, n, "a pool of two connections")
 		checkCoinSeed(t, ctx, pool, all, txids, true)
 		walBack()
 	})
@@ -1224,6 +1238,63 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		require.NoError(t, wErr)
 		require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 5)}, positionsOf(t, ctx, s, "utxo", later))
 		walBack()
+	})
+
+	// A partition the source names transactions of but whose table holds no coin, as no page or as one
+	// emptied page, with statistics that count no row, is passed, and the later partitions are written.
+	t.Run("a partition with no coin is passed", func(t *testing.T) {
+		for i, tc := range []struct {
+			name      string
+			emptyPage bool
+		}{{"no page", false}, {"one empty page", true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := pool.Exec(ctx, `TRUNCATE utxo`)
+				require.NoError(t, err)
+
+				if tc.emptyPage {
+					seedCoinRows(t, ctx, pool, 1, 1)
+
+					_, err = pool.Exec(ctx, `DELETE FROM utxo_p0`)
+					require.NoError(t, err)
+				}
+
+				for _, q := range []string{`VACUUM (TRUNCATE false) utxo_p0`, `ANALYZE utxo_p0`} {
+					_, err = pool.Exec(ctx, q)
+					require.NoError(t, err)
+				}
+
+				var pages int64
+
+				var reltuples float32
+
+				require.NoError(t, pool.QueryRow(ctx, `SELECT pg_relation_size('utxo_p0') / 8192, reltuples FROM pg_class WHERE oid = 'utxo_p0'::regclass`).Scan(&pages, &reltuples))
+				require.Equal(t, map[bool]int64{false: 0, true: 1}[tc.emptyPage], pages)
+
+				require.Zero(t, reltuples, "the statistics count no row")
+
+				var later *bt.Tx
+
+				for sats := uint64(20_000 + 10_000*i); later == nil; sats++ {
+					if tx := mkTx(t, 1, sats); LeafFor(tx.TxIDChainHash()[:]) == 1 {
+						later = tx
+					}
+				}
+
+				_, err = s.Create(ctx, later, 100)
+				require.NoError(t, err)
+
+				positions := testCoinPositions{{}: lane.Pack(lane.BackfillLane, 9), *later.TxIDChainHash(): lane.Pack(lane.BackfillLane, 5)}
+				tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters}
+
+				out.Reset()
+				n, wErr := writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+				require.NoError(t, wErr, out.String())
+				require.Equal(t, int64(1), n)
+				require.Equal(t, !tc.emptyPage, strings.Contains(out.String(), "coins: partition 0: the partition holds no page"), "a partition of no page is passed with a line saying so")
+				require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 5)}, positionsOf(t, ctx, s, "utxo", later), "the later partition is written")
+				walBack()
+			})
+		}
 	})
 
 	// A run stopped part way has written whole bands only; the next run writes the rest, and
@@ -1350,8 +1421,9 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		}
 
 		// A pool with no connection to spare beside the step's and the writers' is read only before each
-		// partition: the reading during a partition would wait for a connection a writer holds.
-		for _, maxConns := range []int32{1, 2} {
+		// partition: the reading during a partition would wait for a connection a writer holds. The read
+		// before a partition takes a connection too, from the real free disk read, under a deadline.
+		for _, maxConns := range []int32{2, 3} {
 			t.Run(fmt.Sprintf("a pool of %d connections", maxConns), func(t *testing.T) {
 				cfg := oneCfg.Copy()
 				cfg.MaxConns = maxConns
@@ -1363,8 +1435,16 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 				var calls atomic.Int64
 
-				opts := CoinWriteOptions{MinFree: 20 << 30, Out: io.Discard, FreeDisk: func(context.Context) (uint64, string, error) {
+				// The test database may run in a container, whose directories this host does not have; the
+				// query that takes the connection has run by then.
+				onDisk := DatabaseFreeDisk(small)
+				opts := CoinWriteOptions{MinFree: 20 << 30, Out: io.Discard, FreeDisk: func(ctx context.Context) (uint64, string, error) {
 					calls.Add(1)
+
+					if _, _, dErr := onDisk(ctx); dErr != nil {
+						require.ErrorContains(t, dErr, "run the conversion on the database's host")
+					}
+
 					return 100 << 30, "/data", nil
 				}}
 
@@ -1374,7 +1454,10 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 					return nil
 				}}
 
-				_, wErr := writeLaneCoinPositions(ctx, small, positions.source, opts, tune)
+				deadline, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+
+				_, wErr := writeLaneCoinPositions(deadline, small, positions.source, opts, tune)
 				require.NoError(t, wErr)
 				require.Equal(t, int64(NumLeaves), calls.Load(), "the free disk was read once before each partition and never during one")
 				checkCoinSeed(t, ctx, pool, positions, txids, true)
@@ -1418,6 +1501,12 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		noTidPool, pErr := OpenLaneConversionPool(ctx, noTid)
 		require.NoError(t, pErr)
 		t.Cleanup(noTidPool.Close)
+
+		// With sequential scans off as the step sets them, the planner takes the TID range scan even with
+		// TID scans off, so the step's settings stand in without that one.
+		withSeqScan := coinConnSettings
+		coinConnSettings = slices.DeleteFunc(slices.Clone(withSeqScan), func(s struct{ name, value string }) bool { return s.name == "enable_seqscan" })
+		t.Cleanup(func() { coinConnSettings = withSeqScan })
 
 		var before, after int
 		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL`).Scan(&before))

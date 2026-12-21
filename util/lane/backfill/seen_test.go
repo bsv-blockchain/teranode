@@ -110,7 +110,7 @@ func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir 
 	})}
 
 	scratchFS = errorfs.Wrap(vfs.Default, full)
-	t.Cleanup(func() { scratchFS = nil })
+	t.Cleanup(func() { scratchFS = vfs.Default })
 
 	dir := filepath.Join(t.TempDir(), "scratch")
 	write, closeDB := open(t, dir)
@@ -163,7 +163,7 @@ func TestScratchDatabasesNeverSync(t *testing.T) {
 
 		return nil
 	}))
-	t.Cleanup(func() { scratchFS = nil })
+	t.Cleanup(func() { scratchFS = vfs.Default })
 
 	for _, tc := range []struct {
 		name string

@@ -458,8 +458,8 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 	}
 
 	// The position files are built when there is a numbering, a coinbase to number or a position to
-	// copy, in the work directory, before anything is written: a run killed while it builds them has
-	// changed nothing, and the next run starts from its scan.
+	// copy, in the work directory, before any lane row or position is written: a run killed while it
+	// builds them leaves at most the manifest and its recorded segment, which the next run resumes.
 	var coins *backfill.PositionFiles
 
 	anyFills, err := hasCopyFills(ctx, index)
