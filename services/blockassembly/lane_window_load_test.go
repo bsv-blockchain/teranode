@@ -822,6 +822,33 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 		require.Nil(t, store.window.Wants, "the window is not read")
 	})
 
+	// Each question has its own bound, shorter than the wait's, so one that never answers does not keep
+	// the reload from the index once it holds the target.
+	t.Run("a chain check that never answers while the index catches up", func(t *testing.T) {
+		ba, _ := setupLaneWindowReload(t, false, laneWindowIndex(t, 900, nil), 1005, laneWindowIDs(900, 1005))
+		held := laneReloadIndexView
+		laneRestartViewWait = 10 * time.Second
+
+		looks := 0
+		laneReloadIndexView = func(height uint32, ids map[uint32]bool) *lane.ChainView {
+			if looks++; looks == 1 {
+				return nil
+			}
+
+			return held(height, ids)
+		}
+
+		laneWindowChain(ba, func(ctx context.Context) (bool, error) {
+			<-ctx.Done()
+
+			return false, ctx.Err()
+		})
+
+		start := time.Now()
+		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+		require.Less(t, time.Since(start), 5*time.Second)
+	})
+
 	// An index that holds the target but lacks the rows of a cap block gives no complete view, so the
 	// question is asked: a target off the best chain ends the wait at once.
 	t.Run("a target off the best chain that the index holds without every row", func(t *testing.T) {

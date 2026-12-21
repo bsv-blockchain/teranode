@@ -75,8 +75,10 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context, header *model.BlockHe
 		return nil, nil
 	}
 
+	r := &reloadCap{acts: acts, height: height, hash: *header.Hash()}
+
 	if height <= retention {
-		return &reloadCap{acts: acts, height: height, hash: *header.Hash()}, nil
+		return r, nil
 	}
 
 	c, err := b.blockchainClient.LaneCap(ctx, header.Hash(), height-retention)
@@ -99,7 +101,7 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context, header *model.BlockHe
 		return nil, errors.NewProcessingError("[loadUnminedTransactions] the running cap for height %d has unknown lanes %v", height-retention, c.Unknown)
 	}
 
-	r := &reloadCap{acts: acts, height: height, hash: *header.Hash(), laneCap: c}
+	r.laneCap = c
 
 	for _, g := range c.Grants {
 		if g.First > lane.FirstPosition {
