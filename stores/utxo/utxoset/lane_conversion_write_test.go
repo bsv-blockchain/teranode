@@ -396,6 +396,382 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofUnnumbered))
 }
 
+// parentCopyKinds is how many record rows of each kind seedParentCopyScenario writes.
+const parentCopyKinds = 12
+
+// seedParentCopyScenario writes six kinds of child, parentCopyKinds of each, with their parents: a
+// numbered parent, a parent with no rows, one whose rows hold two positions, one with none, inpoints
+// that do not decode, and a mined child with a containment row. Every child has no copy.
+func seedParentCopyScenario(t *testing.T, ctx context.Context, s *Store) {
+	t.Helper()
+
+	var children, mined []*bt.Tx
+
+	create := func(tx *bt.Tx, opts ...utxo.CreateOption) {
+		_, err := s.Create(ctx, tx, 100, opts...)
+		require.NoError(t, err)
+	}
+
+	for i := 0; i < parentCopyKinds; i++ {
+		sats := uint64(100_000 + i*10)
+
+		numbered := mkTx(t, 1, sats+1)
+		create(numbered, utxo.WithLanePosition(lane.Pack(3, uint64(10+i))))
+
+		absent := mkTx(t, 1, sats+2)
+
+		split := mkTx(t, 1, sats+3)
+		create(split, utxo.WithLanePosition(lane.Pack(3, uint64(300+i))))
+		_, err := s.pool.Exec(ctx, `UPDATE utxo SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(3, uint64(600+i))), split.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		unnumbered := mkTx(t, 1, sats+4)
+		create(unnumbered)
+
+		faultyParent := mkTx(t, 1, sats+5)
+
+		minedParent := mkTx(t, 1, sats+6)
+		create(minedParent, utxo.WithLanePosition(lane.Pack(3, uint64(900+i))))
+
+		for _, parent := range []*bt.Tx{numbered, absent, split, unnumbered, faultyParent, minedParent} {
+			child := childOf(t, parent, 0)
+			create(child)
+
+			children = append(children, child)
+
+			if parent == faultyParent {
+				_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\x05'::bytea WHERE txid = $1`, child.TxIDChainHash()[:])
+				require.NoError(t, err)
+			}
+
+			if parent == minedParent {
+				mined = append(mined, child)
+			}
+		}
+	}
+
+	for _, child := range mined {
+		_, err := s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 101, OnLongestChain: true})
+		require.NoError(t, err)
+	}
+
+	ids := make([][]byte, len(children))
+	for i, child := range children {
+		ids[i] = child.TxIDChainHash()[:]
+	}
+
+	_, err := s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = NULL WHERE txid = ANY($1)`, ids)
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET parent_lane_positions = NULL`)
+	require.NoError(t, err)
+}
+
+// parentCopySnapshot lists every record row's parent copy, in key order.
+func parentCopySnapshot(t *testing.T, ctx context.Context, s *Store) string {
+	t.Helper()
+
+	var out strings.Builder
+
+	for _, q := range []struct{ table, order string }{{"tx_ident", "txid"}, {"tx_mined", "txid, block_id"}, {"preserved_parent", "txid"}} {
+		rows, err := s.pool.Query(ctx, `SELECT txid, parent_lane_positions FROM `+q.table+` ORDER BY `+q.order)
+		require.NoError(t, err)
+
+		for rows.Next() {
+			var txid, held []byte
+			require.NoError(t, rows.Scan(&txid, &held))
+			fmt.Fprintf(&out, "%s %x %x\n", q.table, txid, held)
+		}
+
+		require.NoError(t, rows.Err())
+		rows.Close()
+	}
+
+	return out.String()
+}
+
+// markerCopies counts the record rows whose copy holds lane 255 position 1.
+func markerCopies(ctx context.Context, s *Store) (int64, error) {
+	marker := lane.AppendPosition(nil, lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel))
+
+	var n int64
+
+	err := s.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM tx_ident WHERE position($1::bytea in parent_lane_positions) > 0)
+		+ (SELECT count(*) FROM tx_mined WHERE position($1::bytea in parent_lane_positions) > 0)
+		+ (SELECT count(*) FROM preserved_parent WHERE position($1::bytea in parent_lane_positions) > 0)`, marker).Scan(&n)
+
+	return n, err
+}
+
+// parentCopyWorkersFor sets the page size and worker count for the test and puts both back after.
+func parentCopyWorkersFor(t *testing.T, batch, workers int) {
+	t.Helper()
+
+	t.Cleanup(func() { LaneConversionBatch, parentCopyWorkers = 5_000, 8 })
+
+	LaneConversionBatch, parentCopyWorkers = batch, workers
+}
+
+// Many pages handled at once give the rows, copies and counts a run with one worker gives, and the
+// genesis row is written once, before any copy that holds the marker is written by any worker.
+func TestFillLaneParentCopiesPagesAtOnce(t *testing.T) {
+	// Sequential: it sets LaneConversionBatch and parentCopyWorkers, which parallel tests read.
+	type result struct {
+		fill     ParentCopyFill
+		snapshot string
+	}
+
+	run := func(t *testing.T, workers int) result {
+		s, ctx := newLaneCopyStore(t)
+		pool := laneConversionPool(t, ctx, s)
+
+		seedParentCopyScenario(t, ctx, s)
+		parentCopyWorkersFor(t, 3, workers)
+
+		var waiting int64
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_ident WHERE parent_lane_positions IS NULL AND tx_inpoints IS NOT NULL`).Scan(&waiting))
+		require.GreaterOrEqual(t, waiting/3, int64(20), "at least 20 pages")
+
+		var (
+			calls  atomic.Int32
+			before atomic.Int64
+			after  atomic.Int64
+		)
+
+		// The row is slow to write, so the workers that need it wait while it runs.
+		sentinel := func(ctx context.Context) error {
+			calls.Add(1)
+
+			n, err := markerCopies(ctx, s)
+			if err != nil {
+				return err
+			}
+
+			before.Add(n)
+			time.Sleep(200 * time.Millisecond)
+
+			n, err = markerCopies(ctx, s)
+			if err != nil {
+				return err
+			}
+
+			after.Add(n)
+
+			return nil
+		}
+
+		fill, err := FillLaneParentCopies(ctx, pool, sentinel)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), calls.Load(), "the genesis row is written once")
+		require.Zero(t, before.Load(), "no copy held the marker when the genesis row was written")
+		require.Zero(t, after.Load(), "and none was written while it was being written")
+
+		held, err := markerCopies(ctx, s)
+		require.NoError(t, err)
+		require.Equal(t, fill.Marked, held)
+
+		again, err := FillLaneParentCopies(ctx, pool, sentinel)
+		require.NoError(t, err)
+		require.Equal(t, ParentCopyFill{ParentsDiffer: parentCopyKinds, ParentNoPosition: parentCopyKinds, InpointsFaulty: parentCopyKinds}, again, "a second run writes nothing")
+
+		return result{fill: fill, snapshot: parentCopySnapshot(t, ctx, s)}
+	}
+
+	one, many := run(t, 1), run(t, 8)
+
+	require.Equal(t, parentCopyKinds, int(many.fill.ParentsDiffer))
+	require.Equal(t, parentCopyKinds, int(many.fill.ParentNoPosition))
+	require.Equal(t, parentCopyKinds, int(many.fill.InpointsFaulty))
+	require.Positive(t, many.fill.Marked)
+	require.Equal(t, one.fill, many.fill)
+	require.Equal(t, one.snapshot, many.snapshot)
+	require.Contains(t, many.snapshot, "tx_mined ")
+}
+
+// A genesis row that cannot be written stops the step with its own error, once, and no copy holds
+// the marker afterwards.
+func TestFillLaneParentCopiesStopsWhenTheGenesisRowFails(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+	pool := laneConversionPool(t, ctx, s)
+
+	seedParentCopyScenario(t, ctx, s)
+	parentCopyWorkersFor(t, 3, 8)
+
+	var calls atomic.Int32
+
+	fill, err := FillLaneParentCopies(ctx, pool, func(context.Context) error {
+		calls.Add(1)
+		time.Sleep(100 * time.Millisecond)
+
+		return errors.NewProcessingError("genesis row refused")
+	})
+	require.ErrorContains(t, err, "genesis row refused")
+	require.Equal(t, int32(1), calls.Load(), "a failed writer is not run again by another worker")
+	require.Zero(t, fill.Marked)
+
+	held, err := markerCopies(ctx, s)
+	require.NoError(t, err)
+	require.Zero(t, held, "no copy holds the marker")
+}
+
+// A pool of one connection finishes: no worker holds a connection while it asks for another.
+func TestFillLaneParentCopiesFinishesOnOneConnection(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	storeURL, err := url.Parse(dsn.(string))
+	require.NoError(t, err)
+
+	cfg, _, err := poolConfig(storeURL)
+	require.NoError(t, err)
+
+	cfg.MaxConns = 1
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	seedParentCopyScenario(t, ctx, s)
+	parentCopyWorkersFor(t, 3, 8)
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	fill, err := FillLaneParentCopies(runCtx, pool, func(context.Context) error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, int64(parentCopyKinds), fill.ParentsDiffer)
+	require.Positive(t, fill.Written)
+}
+
+// An error in one page stops the step and is returned, with the counts of what was written. A second
+// run finishes the rest, to what a clean run gives, and a third writes nothing.
+func TestFillLaneParentCopiesStopsOnAPageError(t *testing.T) {
+	// A request cancelled while its statement runs may still commit, so with several workers the
+	// counts are a lower bound; with one they are exact.
+	for _, workers := range []int{1, 8} {
+		t.Run(fmt.Sprintf("%d workers", workers), func(t *testing.T) {
+			// A store's tables are emptied when the next one opens, so the clean run's results are read first.
+			clean, cleanCtx := newLaneCopyStore(t)
+			seedParentCopyScenario(t, cleanCtx, clean)
+			parentCopyWorkersFor(t, 3, workers)
+
+			cleanFill, err := FillLaneParentCopies(cleanCtx, laneConversionPool(t, cleanCtx, clean), func(context.Context) error { return nil })
+			require.NoError(t, err)
+
+			cleanSnapshot := parentCopySnapshot(t, cleanCtx, clean)
+
+			// The write of one row that the clean run wrote is refused: one in the middle of the pages that
+			// also hold a row with inpoints that do not decode, so the page's own counts are at stake.
+			var (
+				refused    []byte
+				wantFaulty int64
+			)
+
+			require.NoError(t, clean.pool.QueryRow(cleanCtx, `WITH r AS (
+				SELECT txid, tx_inpoints = '\x05'::bytea AS faulty, parent_lane_positions IS NOT NULL AS written, (row_number() OVER (ORDER BY txid) - 1) / $1::int AS page
+				  FROM tx_ident WHERE tx_inpoints IS NOT NULL),
+			p AS (SELECT page FROM r GROUP BY page HAVING bool_or(faulty) AND bool_or(written)),
+			chosen AS (SELECT page FROM p ORDER BY page OFFSET (SELECT count(*) / 2 FROM p) LIMIT 1)
+			SELECT (SELECT txid FROM r WHERE written AND page = (SELECT page FROM chosen) LIMIT 1),
+			       (SELECT count(*) FROM r WHERE faulty AND page <= (SELECT page FROM chosen))`, LaneConversionBatch).Scan(&refused, &wantFaulty))
+
+			s, ctx := newLaneCopyStore(t)
+			pool := laneConversionPool(t, ctx, s)
+
+			seedParentCopyScenario(t, ctx, s)
+
+			for _, q := range []string{
+				`CREATE FUNCTION refuse_copy() RETURNS trigger AS 'BEGIN RAISE EXCEPTION ''copy refused''; END' LANGUAGE plpgsql`,
+				fmt.Sprintf(`CREATE TRIGGER refuse_copy BEFORE UPDATE ON tx_ident FOR EACH ROW WHEN (NEW.txid = '\x%x'::bytea) EXECUTE FUNCTION refuse_copy()`, refused),
+			} {
+				_, err = s.pool.Exec(ctx, q)
+				require.NoError(t, err)
+			}
+
+			held := func() int64 {
+				var n int64
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_ident WHERE parent_lane_positions IS NOT NULL`).Scan(&n))
+
+				return n
+			}
+
+			sentinel := func(context.Context) error { return nil }
+			heldBefore := held()
+
+			fill, err := FillLaneParentCopies(ctx, pool, sentinel)
+			require.ErrorContains(t, err, "copy refused")
+			require.NotContains(t, err.Error(), "context canceled", "the first error is returned, not the cancellation it caused")
+			require.Less(t, fill.Written, cleanFill.Written, "the step stopped")
+
+			if workers == 1 {
+				require.Equal(t, held()-heldBefore, fill.Written, "the counts are of what was written")
+				require.Equal(t, wantFaulty, fill.InpointsFaulty, "and of what was read, the failing page included")
+			} else {
+				require.LessOrEqual(t, fill.Written, held()-heldBefore)
+			}
+
+			_, err = s.pool.Exec(ctx, `DROP TRIGGER refuse_copy ON tx_ident`)
+			require.NoError(t, err)
+
+			rest, err := FillLaneParentCopies(ctx, pool, sentinel)
+			require.NoError(t, err)
+
+			if workers == 1 {
+				require.Equal(t, cleanFill.Written, fill.Written+rest.Written)
+			}
+
+			require.Equal(t, cleanSnapshot, parentCopySnapshot(t, ctx, s))
+
+			third, err := FillLaneParentCopies(ctx, pool, sentinel)
+			require.NoError(t, err)
+			require.Zero(t, third.Written)
+		})
+	}
+}
+
+// The genesis row's writer runs once and its result is kept. A caller waiting for a run in progress
+// stops when its context is cancelled, and the run goes on.
+func TestParentCopySentinelRunsOnceAndWaitersStopWhenCancelled(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+
+	var calls atomic.Int32
+
+	sentinel := newParentCopySentinel(func(context.Context) error {
+		calls.Add(1)
+		close(started)
+		<-release
+
+		return errors.NewProcessingError("refused")
+	})
+
+	first := make(chan error, 1)
+
+	go func() { first <- sentinel.ensure(context.Background()) }()
+
+	<-started
+
+	waiterCtx, cancel := context.WithCancel(context.Background())
+	waiter := make(chan error, 1)
+
+	go func() { waiter <- sentinel.ensure(waiterCtx) }()
+
+	cancel()
+
+	select {
+	case err := <-waiter:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiter did not stop when its context was cancelled")
+	}
+
+	close(release)
+	require.ErrorContains(t, <-first, "refused")
+	require.ErrorContains(t, sentinel.ensure(context.Background()), "refused", "a failed run is not run again")
+	require.Equal(t, int32(1), calls.Load())
+}
+
 // The coin step gives each unspent output of a source's transaction its position, never over one it
 // holds, and writes nothing run again. It stops before a partition when free disk is below its
 // limit, and puts max_wal_size back after every run, also one an earlier killed run left lowered.

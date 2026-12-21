@@ -480,45 +480,88 @@ const laneParentPositionsSQL = `SELECT k.txid, coalesce(array_agg(DISTINCT x.p) 
       WHERE ukey >= k.lo AND ukey <= k.hi AND txid = k.txid ORDER BY lane_position NULLS LAST LIMIT 1)) x
  GROUP BY k.txid`
 
+// parentCopyWorkers is how many pages FillLaneParentCopies handles at once, each over its own
+// connection while it reads parents and writes; the reader needs one more, and the pool
+// OpenLaneConversionPool opens has more. A variable so a test can lower it.
+var parentCopyWorkers = 8
+
 // FillLaneParentCopies writes the parent copy of every record row that has none, is not a coinbase
 // and stores its inpoints, when every distinct parent the inpoints name either has rows holding one
 // position or has no rows at all. The copy lists each distinct parent's position in inpoints parent
 // order, as a create writes it. A parent with no rows gets lane 255 position 1, as Aerospike's fill
 // gives a parent whose record is gone: pruning deleted it, so it was mined long before. sentinelRow
-// writes the genesis map row covering that position; it is called once, before the first copy that
-// holds it. A row without inpoints was written below the checkpoint and cannot get one. Run it after
-// the positions are written, so a parent numbered by the same conversion is found.
+// writes the genesis map row covering that position; it is called at most once, by the first worker
+// that has a copy holding it, and no worker writes such a copy before it has returned. A row without
+// inpoints was written below the checkpoint and cannot get one. Run it after the positions are
+// written, so a parent numbered by the same conversion is found. A table is finished before the next
+// starts; within one, up to parentCopyWorkers pages are handled at once.
 func FillLaneParentCopies(ctx context.Context, pool *pgxpool.Pool, sentinelRow func(context.Context) error) (ParentCopyFill, error) {
-	var (
-		fill    ParentCopyFill
-		written bool
-	)
+	var fill ParentCopyFill
 
-	sentinel := func(ctx context.Context) error {
-		if written {
-			return nil
-		}
-
-		if sentinelRow == nil {
-			return errors.NewProcessingError("[utxoset] a parent copy needs lane %d position %d, and the run has no writer for its genesis row", lane.BackfillLane, lane.BackfillSlotSentinel)
-		}
-
-		if err := sentinelRow(ctx); err != nil {
-			return err
-		}
-
-		written = true
-
-		return nil
-	}
+	sentinel := newParentCopySentinel(sentinelRow)
 
 	for _, t := range parentCopyTables {
-		if err := fillParentCopiesOf(ctx, pool, t.table, t.write, sentinel, &fill); err != nil {
+		if err := fillParentCopiesOf(ctx, pool, t.table, t.write, sentinel.ensure, &fill); err != nil {
 			return fill, err
 		}
 	}
 
 	return fill, nil
+}
+
+// add adds other's counts.
+func (f *ParentCopyFill) add(other ParentCopyFill) {
+	f.Written += other.Written
+	f.Marked += other.Marked
+	f.ParentNoPosition += other.ParentNoPosition
+	f.ParentsDiffer += other.ParentsDiffer
+	f.InpointsFaulty += other.InpointsFaulty
+}
+
+// parentCopySentinel runs the genesis row's writer once for all the workers of a fill. Its result,
+// an error included, is kept: a failed writer is not run again, and every worker that asks gets
+// the same error. A worker waiting for another's run stops when its context is cancelled.
+type parentCopySentinel struct {
+	write func(context.Context) error
+	turn  chan struct{} // holds one token: the worker that takes it may run write
+	ran   bool          // guarded by the token
+	err   error         // guarded by the token
+}
+
+func newParentCopySentinel(write func(context.Context) error) *parentCopySentinel {
+	s := &parentCopySentinel{write: write, turn: make(chan struct{}, 1)}
+	s.turn <- struct{}{}
+
+	return s
+}
+
+// ensure returns once the genesis row is written, writing it if no worker has.
+func (s *parentCopySentinel) ensure(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	select {
+	case <-s.turn:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	defer func() { s.turn <- struct{}{} }()
+
+	if s.ran {
+		return s.err
+	}
+
+	s.ran = true
+
+	if s.write == nil {
+		s.err = errors.NewProcessingError("[utxoset] a parent copy needs lane %d position %d, and the run has no writer for its genesis row", lane.BackfillLane, lane.BackfillSlotSentinel)
+	} else {
+		s.err = s.write(ctx)
+	}
+
+	return s.err
 }
 
 // parentCopyRow is a record row waiting for its parent copy.
@@ -527,35 +570,87 @@ type parentCopyRow struct {
 	inpoints []byte
 }
 
+// fillParentCopiesOf reads the table's rows without a copy a page at a time, from one connection,
+// and hands each page to one of parentCopyWorkers workers. The reader has at most one page read and
+// waiting, so the pages in hand are the workers' and one more.
+//
+// A page is read after the last txid of the page before it, whether or not that page is written yet:
+// the keyset moves past those rows, so a page never needs an earlier page's writes. The query
+// returns each txid with one or several inpoints values, in txid order, and the next page starts
+// above the page's last txid, so no two pages hold a txid, and the writes, keyed by txid, never
+// touch the same row. A txid with two different inpoints values at a page's end has its second
+// value left out of the page, but its write still sets the copy of every row of the txid that has
+// none. No worker holds a connection while it waits for another: each query, read and write takes
+// one and gives it back, so a pool with fewer connections than workers still finishes.
+//
+// The first error cancels the rest and is the one returned. The counts of the pages handled are in
+// fill, also when it returns an error.
 func fillParentCopiesOf(ctx context.Context, pool *pgxpool.Pool, table, write string, sentinel func(context.Context) error, fill *ParentCopyFill) error {
-	// A row that gets its copy leaves the selection, and one that cannot get one is passed by the
-	// keyset, so each page reads past the rows the last one left without a copy.
-	var after []byte
+	g, gctx := errgroup.WithContext(ctx)
+	pages := make(chan []parentCopyRow)
 
-	for {
-		rows, err := pool.Query(ctx, fmt.Sprintf(laneParentCopyRowsSQL, table), after, LaneConversionBatch)
-		if err != nil {
-			return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
+	var mu sync.Mutex
+
+	g.Go(func() error {
+		defer close(pages)
+
+		// A row that gets its copy leaves the selection, and one that cannot get one is passed by the
+		// keyset, so each page reads past the rows the last one left without a copy.
+		var after []byte
+
+		for {
+			rows, err := pool.Query(gctx, fmt.Sprintf(laneParentCopyRowsSQL, table), after, LaneConversionBatch)
+			if err != nil {
+				return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
+			}
+
+			page, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (parentCopyRow, error) {
+				var p parentCopyRow
+				return p, r.Scan(&p.txid, &p.inpoints)
+			})
+			if err != nil {
+				return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
+			}
+
+			if len(page) == 0 {
+				return nil
+			}
+
+			after = page[len(page)-1].txid
+
+			select {
+			case pages <- page:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
 		}
+	})
 
-		page, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (parentCopyRow, error) {
-			var p parentCopyRow
-			return p, r.Scan(&p.txid, &p.inpoints)
-		})
-		if err != nil {
-			return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
-		}
+	for range max(parentCopyWorkers, 1) {
+		g.Go(func() error {
+			for page := range pages {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
 
-		if len(page) == 0 {
+				var counts ParentCopyFill
+
+				err := fillParentCopyPage(gctx, pool, table, write, page, sentinel, &counts)
+
+				mu.Lock()
+				fill.add(counts)
+				mu.Unlock()
+
+				if err != nil {
+					return err
+				}
+			}
+
 			return nil
-		}
-
-		after = page[len(page)-1].txid
-
-		if err = fillParentCopyPage(ctx, pool, table, write, page, sentinel, fill); err != nil {
-			return err
-		}
+		})
 	}
+
+	return g.Wait()
 }
 
 func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write string, page []parentCopyRow, sentinel func(context.Context) error, fill *ParentCopyFill) error {
