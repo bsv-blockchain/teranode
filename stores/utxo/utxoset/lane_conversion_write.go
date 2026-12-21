@@ -769,7 +769,8 @@ const (
 	// coinProgressEvery is how often a partition's progress line is printed.
 	coinProgressEvery = time.Minute
 
-	// LaneCoinMinFree is the free disk below which the coin step stops before its next partition.
+	// LaneCoinMinFree is the free disk below which the coin step stops, before a partition and while
+	// one is written.
 	LaneCoinMinFree uint64 = 20 << 30
 
 	// laneCoinWalSize is the max_wal_size the coin step runs under, so the WAL its updates write is
@@ -785,6 +786,10 @@ const (
 	coinExternalSize  = 18
 )
 
+// coinDiskCheckEvery is how often the free disk is read while a partition is written. A variable so
+// a test can lower it.
+var coinDiskCheckEvery = 5 * time.Second
+
 // CoinPositions is the positions of the transactions one partition's unspent outputs take.
 type CoinPositions interface {
 	// Position is the position of txid, and false when it has none. It is called by several
@@ -799,8 +804,9 @@ type CoinSource func(ctx context.Context, leaf int16) (CoinPositions, error)
 
 // CoinWriteOptions are the coin step's limits and where it reports.
 type CoinWriteOptions struct {
-	// MinFree is the free disk below which the step stops before a partition; FreeDisk reads it
-	// (DatabaseFreeDisk unless a test stands in).
+	// MinFree is the free disk below which the step stops, before a partition and every
+	// coinDiskCheckEvery while one is written; FreeDisk reads it (DatabaseFreeDisk unless a test
+	// stands in).
 	MinFree  uint64
 	FreeDisk func(ctx context.Context) (uint64, string, error)
 	Out      io.Writer
@@ -827,7 +833,12 @@ func defaultCoinTuning() coinTuning {
 // beside its own, as bands of the rows each page has room for (see above). It lowers max_wal_size for
 // its own duration, recording the server's value first so a run killed while it was lowered puts it
 // back on the next run, and puts it back when it returns. Before each partition it prints the free
-// disk and stops with an error when that is below opts.MinFree. It returns how many outputs it wrote.
+// disk and stops with an error when that is below opts.MinFree; while a partition is written it
+// reads the free disk every coinDiskCheckEvery and stops the partition's writers the same way, when
+// the pool has a connection to spare for the read (a pool without one is checked only before the
+// partition). A read that fails stops it too. An output with no position that no source names is an
+// error once the rest of its partition is written, and no later partition is written. It returns how
+// many outputs it wrote, also with an error.
 func WriteLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, opts CoinWriteOptions) (written int64, err error) {
 	return writeLaneCoinPositions(ctx, pool, source, opts, defaultCoinTuning())
 }
@@ -873,7 +884,7 @@ func writeLaneCoinPositions(ctx context.Context, pool *pgxpool.Pool, source Coin
 				leaf, free>>30, where, opts.MinFree>>30)
 		}
 
-		n, lErr := writeLeafCoins(ctx, pool, conn, leaf, source, opts.Out, tune)
+		n, lErr := writeLeafCoins(ctx, pool, conn, leaf, source, opts, tune)
 		written += n
 
 		if lErr != nil {
@@ -961,46 +972,68 @@ func coinRowSize(scriptSize, overrideSize int, hasPosition bool) int {
 // coinBandRow is the size of a row to write as it is on its page and as its new version will be.
 type coinBandRow struct{ old, new int }
 
-// planCoinBands splits the rows to write on one page, in line pointer order, into bands that each
-// fit the room the page has: a band takes rows while their new versions, each with its line pointer,
-// fit free, and always at least one. The old versions stay until a later read of the page frees
-// them, so after a band free is what it was less what the band's rows grew and their new line
-// pointers. When not even the smallest row left fits, the rest are one last band: they will move to
-// another page whatever the order. It appends to ends the index after each band's last row.
-func planCoinBands(free int, rows []coinBandRow, ends []int) []int {
-	ends = ends[:0]
+// coinNoBand marks a row planCoinBands has not yet given a band.
+const coinNoBand = -1
 
-	for start := 0; start < len(rows); {
-		smallest := coinAlign8(rows[start].new) + linePointerSize
-		for _, r := range rows[start+1:] {
-			smallest = min(smallest, coinAlign8(r.new)+linePointerSize)
-		}
+// coinBandCost is the room a row's new version takes on its page, with its line pointer.
+func coinBandCost(r coinBandRow) int { return coinAlign8(r.new) + linePointerSize }
 
-		if smallest > free {
-			return append(ends, len(rows))
-		}
-
-		end, taken := start, 0
-
-		for end < len(rows) {
-			cost := coinAlign8(rows[end].new) + linePointerSize
-			if end > start && taken+cost > free {
-				break
-			}
-
-			taken += cost
-			end++
-		}
-
-		for _, r := range rows[start:end] {
-			free -= coinAlign8(r.new) - coinAlign8(r.old) + linePointerSize
-		}
-
-		ends = append(ends, end)
-		start = end
+// planCoinBands gives each row to write on one page, in line pointer order, the band it is written
+// in, and returns the band of each row in bands, reused when it has room. A band takes, in line
+// pointer order, each row left whose new version with its line pointer still fits what the band has
+// left of the page's room, and skips those that do not, so a row too large for what is left of a
+// band does not push the smaller rows behind it into a later one. Every band takes at least one row.
+// The old versions stay until a later read of the page frees them, so after a band free is what it
+// was less what the band's rows grew and their new line pointers; it only shrinks, so a row that
+// does not fit free on its own never will. When no row left fits free on its own, the rest are one
+// last band: they will move to another page whatever the order.
+func planCoinBands(free int, rows []coinBandRow, bands []int) []int {
+	if cap(bands) < len(rows) {
+		bands = make([]int, len(rows))
 	}
 
-	return ends
+	bands = bands[:len(rows)]
+	for i := range bands {
+		bands[i] = coinNoBand
+	}
+
+	for band, left := 0, len(rows); left > 0; band++ {
+		anyFits := false
+
+		for i, r := range rows {
+			if bands[i] == coinNoBand && coinBandCost(r) <= free {
+				anyFits = true
+				break
+			}
+		}
+
+		if !anyFits {
+			for i := range bands {
+				if bands[i] == coinNoBand {
+					bands[i] = band
+				}
+			}
+
+			return bands
+		}
+
+		room, grown := free, 0
+
+		for i, r := range rows {
+			if bands[i] != coinNoBand || coinBandCost(r) > room {
+				continue
+			}
+
+			room -= coinBandCost(r)
+			grown += coinAlign8(r.new) - coinAlign8(r.old) + linePointerSize
+			bands[i] = band
+			left--
+		}
+
+		free -= grown
+	}
+
+	return bands
 }
 
 // coinWrite is one row a band writes: its address, its txid and its position.
@@ -1038,6 +1071,8 @@ type coinProgress struct {
 	pages       int64
 	written     int64
 	unnumbered  int64
+	example     chainhash.Hash // one output without a position, once noPosition has run
+	hasExample  bool
 }
 
 func (p *coinProgress) add(pages, written, unnumbered int64) {
@@ -1054,6 +1089,25 @@ func (p *coinProgress) add(pages, written, unnumbered int64) {
 	}
 }
 
+// noPosition keeps txid as the example of an output that has no position, unless it holds one.
+func (p *coinProgress) noPosition(txid chainhash.Hash) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.hasExample {
+		p.example, p.hasExample = txid, true
+	}
+}
+
+// missing is how many outputs of the partition have no position and are in no source, and the
+// transaction of one of them.
+func (p *coinProgress) missing() (int64, chainhash.Hash) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.unnumbered, p.example
+}
+
 func (p *coinProgress) finish(transactions int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1063,13 +1117,21 @@ func (p *coinProgress) finish(transactions int) {
 }
 
 // writeLeafCoins writes one partition's outputs with writers connections, the step's own conn among
-// them when the pool has no other.
-func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.Conn, leaf int16, source CoinSource, out io.Writer, tune coinTuning) (int64, error) {
+// them when the pool has no other. While the writers run, a goroutine reads the free disk every
+// coinDiskCheckEvery, when the pool has a connection beside the step's and the writers' for the
+// read, and stops the writers with the reason when the disk is low or cannot be read; that
+// goroutine has ended when this returns. It returns an error, after writing everything else of the
+// partition, when an output has no position and no source names one.
+func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.Conn, leaf int16, source CoinSource, opts CoinWriteOptions, tune coinTuning) (int64, error) {
+	out := opts.Out
+
 	positions, err := source(ctx, leaf)
 	if err != nil {
 		return 0, err
 	}
 
+	// Safe to skip unread: the scan judged every row of the store and found nothing to write in this
+	// partition, and the run's second pass scans every row again.
 	if positions.Len() == 0 {
 		_, _ = fmt.Fprintf(out, "coins: partition %d: no transaction to write\n", leaf)
 		return 0, nil
@@ -1088,6 +1150,13 @@ func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.C
 	writers := min(int64(tune.writers), int64(pool.Config().MaxConns)-1, groups)
 	writers = max(writers, 1)
 
+	// The disk read takes a connection from the pool: the step's own and each writer's are held, so
+	// it needs one more. With none to spare it would wait for a connection the writers hold.
+	watch := int64(pool.Config().MaxConns)-1-writers >= 1
+	if !watch {
+		_, _ = fmt.Fprintf(out, "coins: partition %d: the pool has no connection to spare for reading the free disk while writing, so it is read only before the partition\n", leaf)
+	}
+
 	progress := &coinProgress{out: out, leaf: leaf, totalPages: pages, started: time.Now(), lastPrinted: time.Now()}
 
 	var (
@@ -1095,7 +1164,11 @@ func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.C
 		written   atomic.Int64
 	)
 
-	g, gctx := errgroup.WithContext(ctx)
+	// stop ends the writers, and the reader of the free disk, with the reason.
+	runCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+
+	g, gctx := errgroup.WithContext(runCtx)
 
 	for range writers {
 		g.Go(func() error {
@@ -1111,14 +1184,72 @@ func writeLeafCoins(ctx context.Context, pool *pgxpool.Pool, stepConn *pgxpool.C
 		})
 	}
 
+	watchCtx, endWatch := context.WithCancel(runCtx)
+	watched := make(chan struct{})
+
+	if watch {
+		go func() {
+			defer close(watched)
+
+			watchCoinDisk(watchCtx, opts, leaf, stop)
+		}()
+	} else {
+		close(watched)
+	}
+
 	err = g.Wait()
+
+	endWatch()
+	<-watched
+
 	if err != nil {
+		// A writer that was stopped for the disk reports its context's cancellation: the reason is the cause.
+		if cause := context.Cause(runCtx); cause != nil && ctx.Err() == nil {
+			err = cause
+		}
+
 		return written.Load(), err
 	}
 
 	progress.finish(positions.Len())
 
+	if missing, example := progress.missing(); missing > 0 {
+		return written.Load(), errors.NewProcessingError("[utxoset] %d unspent outputs of partition %d hold no position and are in no position file, one of them of transaction %s; everything else of the partition was written, no later partition is, and the conversion is not complete",
+			missing, leaf, example)
+	}
+
 	return written.Load(), nil
+}
+
+// watchCoinDisk reads the free disk every coinDiskCheckEvery until ctx ends, and when it is below
+// opts.MinFree, or cannot be read, calls stop with the reason and returns. A read that ctx
+// interrupts is dropped.
+func watchCoinDisk(ctx context.Context, opts CoinWriteOptions, leaf int16, stop context.CancelCauseFunc) {
+	ticker := time.NewTicker(coinDiskCheckEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		free, where, err := opts.FreeDisk(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+
+		switch {
+		case err != nil:
+			stop(errors.NewStorageError("[utxoset] the coin step stopped partway through partition %d because the free disk could not be read; what was written stays, so fix that and run again", leaf, err))
+			return
+		case free < opts.MinFree:
+			stop(errors.NewProcessingError("[utxoset] the coin step stopped partway through partition %d: free disk %d GiB at %s is below %d GiB; what was written stays, so free space and run again",
+				leaf, free>>30, where, opts.MinFree>>30))
+			return
+		}
+	}
 }
 
 // coinWriter is one connection's share of a partition.
@@ -1137,7 +1268,7 @@ type coinWriter struct {
 	prepared []string
 	page     []coinPageRow
 	sizes    []coinBandRow
-	ends     []int
+	bandOf   []int
 }
 
 // run takes groups of ranges from nextGroup until none is left.
@@ -1404,7 +1535,10 @@ func (w *coinWriter) readRange(ctx context.Context, r *coinRange) error {
 
 		pos, ok := w.positions.Position(id)
 		if !ok {
-			unnumbered++
+			if unnumbered++; unnumbered == 1 {
+				w.progress.noPosition(id)
+			}
+
 			continue
 		}
 
@@ -1431,7 +1565,8 @@ func (w *coinWriter) readRange(ctx context.Context, r *coinRange) error {
 	return nil
 }
 
-// planPage appends the rows of the page just read to the range, each with its band.
+// planPage appends the rows of the page just read to the range, each with its band, in the order
+// the page lists them.
 func (w *coinWriter) planPage(r *coinRange, free int) {
 	if len(w.page) == 0 {
 		return
@@ -1442,22 +1577,19 @@ func (w *coinWriter) planPage(r *coinRange, free int) {
 		w.sizes = append(w.sizes, row.size)
 	}
 
-	w.ends = planCoinBands(free, w.sizes, w.ends)
+	w.bandOf = planCoinBands(free, w.sizes, w.bandOf)
 
-	start := 0
+	for i, row := range w.page {
+		band := w.bandOf[i]
 
-	for band, end := range w.ends {
-		for _, row := range w.page[start:end] {
-			row.write.band = uint16(band) //nolint:gosec // a page holds fewer than 65,536 rows
-			r.rows = append(r.rows, row.write)
-		}
+		row.write.band = uint16(band) //nolint:gosec // a page holds fewer than 65,536 rows
+		r.rows = append(r.rows, row.write)
 
 		for len(r.bands) <= band {
 			r.bands = append(r.bands, 0)
 		}
 
-		r.bands[band] += end - start
-		start = end
+		r.bands[band]++
 	}
 }
 
@@ -1635,7 +1767,8 @@ func lowerWalSize(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, o
 		return nil, undo(err)
 	}
 
-	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step\n", setting, laneCoinWalSize)
+	_, _ = fmt.Fprintf(out, "coins: max_wal_size lowered from %s to %s for this step; a run killed outright leaves it lowered, and the next run of this command puts it back; to put it back by hand run %s, then SELECT pg_reload_conf()\n",
+		setting, laneCoinWalSize, walPutBackSQL(setting, fromAlter))
 
 	return putBack, nil
 }
@@ -1675,15 +1808,20 @@ func reloadConf(ctx context.Context, conn *pgxpool.Conn, q string) error {
 	return nil
 }
 
+// walPutBackSQL is the statement that puts max_wal_size back to setting, or resets it when the
+// setting did not come from ALTER SYSTEM.
+func walPutBackSQL(setting string, fromAlter bool) string {
+	if fromAlter {
+		return `ALTER SYSTEM SET max_wal_size = '` + strings.ReplaceAll(setting, "'", "''") + `'`
+	}
+
+	return `ALTER SYSTEM RESET max_wal_size`
+}
+
 // putBackWalSize sets max_wal_size back to setting, or resets it when the setting did not come from
 // ALTER SYSTEM, then forgets the record.
 func putBackWalSize(ctx context.Context, conn *pgxpool.Conn, setting string, fromAlter bool, out io.Writer) error {
-	q := `ALTER SYSTEM RESET max_wal_size`
-	if fromAlter {
-		q = `ALTER SYSTEM SET max_wal_size = '` + strings.ReplaceAll(setting, "'", "''") + `'`
-	}
-
-	if _, err := conn.Exec(ctx, q); err != nil {
+	if _, err := conn.Exec(ctx, walPutBackSQL(setting, fromAlter)); err != nil {
 		return errors.NewStorageError("[utxoset] put max_wal_size back to %s", setting, err)
 	}
 

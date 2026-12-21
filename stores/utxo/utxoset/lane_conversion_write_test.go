@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -485,6 +487,9 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, int64(4), n)
 	require.Contains(t, out.String(), "coins: partition 0: free disk 100 GiB at /data")
 	require.Contains(t, out.String(), "max_wal_size lowered from 32GB to 16GB")
+	require.Contains(t, out.String(), "a run killed outright leaves it lowered, and the next run of this command puts it back")
+	require.Contains(t, out.String(), "ALTER SYSTEM SET max_wal_size = '32GB', then SELECT pg_reload_conf()")
+	require.Equal(t, "ALTER SYSTEM RESET max_wal_size", walPutBackSQL("1GB", false), "a value that did not come from ALTER SYSTEM is reset")
 	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2), lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "utxo", numbered))
 	require.Equal(t, []uint64{lane.Pack(3, 5), lane.Pack(3, 5)}, positionsOf(t, ctx, s, "utxo", kept), "a held position stays")
 	walBack()
@@ -724,13 +729,16 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		return txids, coinSeedPositions(txids)
 	}
 
-	// Each output takes its transaction's position, a held one stays, one without a source position
-	// stays empty, the count is exact, and a second run writes nothing. A pool of one connection
+	// Each output takes its transaction's position and a held one stays. An output no source names
+	// is the step's error once the rest of its partition is written, naming the count and a
+	// transaction, and a second run writes nothing and fails the same way. Once the source names
+	// every transaction the step finishes, and a second run writes nothing. A pool of one connection
 	// writes with the step's own.
 	t.Run("many ranges, bands and writers", func(t *testing.T) {
 		const txs, outputs = 300, 12
 
-		txids, positions := seed(txs, outputs)
+		txids, all := seed(txs, outputs)
+		positions := withoutEveryFifth(all, txids)
 
 		var pages int64
 		require.NoError(t, pool.QueryRow(ctx, `SELECT pg_relation_size('utxo_p0') / 8192`).Scan(&pages))
@@ -753,23 +761,84 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 
 		out.Reset()
 		n, wErr := writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
-		require.NoError(t, wErr, out.String())
+		require.ErrorContains(t, wErr, fmt.Sprintf("%d unspent outputs of partition 0 hold no position and are in no position file", without), out.String())
+		require.ErrorContains(t, wErr, "everything else of the partition was written")
+		require.ErrorContains(t, wErr, "the conversion is not complete")
 		require.Equal(t, expected, n)
+
+		var example string
+
+		for i, txid := range txids {
+			if i%5 == 0 && i%7 != 0 && strings.Contains(wErr.Error(), txid.String()) {
+				example = txid.String()
+			}
+		}
+
+		require.NotEmpty(t, example, "the error names a transaction that has outputs without a position")
 		require.Greater(t, bands.Load(), 3*(pages/4), "each page took several bands")
 		require.Contains(t, out.String(), fmt.Sprintf("%d transactions, %d outputs written, %d outputs without a position", len(positions), expected, without))
 		require.Equal(t, without, int64(checkCoinSeed(t, ctx, pool, positions, txids, true)))
+		walBack()
 
 		n, wErr = writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+		require.ErrorContains(t, wErr, fmt.Sprintf("%d unspent outputs of partition 0 hold no position", without))
+		require.Zero(t, n, "a second run writes nothing")
+
+		n, wErr = writeLaneCoinPositions(ctx, pool, all.source, bandOpts, tune)
+		require.NoError(t, wErr)
+		require.Equal(t, without, n, "the outputs the source now names")
+		require.Zero(t, checkCoinSeed(t, ctx, pool, all, txids, true))
+
+		n, wErr = writeLaneCoinPositions(ctx, pool, all.source, bandOpts, tune)
 		require.NoError(t, wErr)
 		require.Zero(t, n, "a second run writes nothing")
 
 		_, wErr = pool.Exec(ctx, `UPDATE utxo_p0 SET lane_position = NULL WHERE satoshis % 7 <> 0`)
 		require.NoError(t, wErr)
 
-		n, wErr = writeLaneCoinPositions(ctx, onePool, positions.source, bandOpts, tune)
+		n, wErr = writeLaneCoinPositions(ctx, onePool, all.source, bandOpts, tune)
 		require.NoError(t, wErr)
-		require.Equal(t, expected, n, "a pool of one connection")
-		checkCoinSeed(t, ctx, pool, positions, txids, true)
+		require.Equal(t, expected+without, n, "a pool of one connection")
+		checkCoinSeed(t, ctx, pool, all, txids, true)
+		walBack()
+	})
+
+	// An output with no position stops the step: the partition's other outputs are written and no
+	// later partition is.
+	t.Run("a missing position leaves a later partition unwritten", func(t *testing.T) {
+		const outputs = 6
+
+		txids, positions := seed(60, outputs)
+
+		var later *bt.Tx
+
+		for sats := uint64(10_000); later == nil; sats++ {
+			if tx := mkTx(t, 1, sats); LeafFor(tx.TxIDChainHash()[:]) == 1 {
+				later = tx
+			}
+		}
+
+		_, err := s.Create(ctx, later, 100)
+		require.NoError(t, err)
+
+		positions[*later.TxIDChainHash()] = lane.Pack(lane.BackfillLane, 5)
+		delete(positions, txids[2])
+
+		tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters}
+
+		n, wErr := writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+		require.ErrorContains(t, wErr, fmt.Sprintf("%d unspent outputs of partition 0 hold no position", outputs))
+		require.ErrorContains(t, wErr, txids[2].String())
+		require.Positive(t, n)
+		require.Equal(t, outputs, checkCoinSeed(t, ctx, pool, positions, txids, true), "every other output of partition 0 was written")
+		require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "utxo", later), "the later partition is not written")
+		walBack()
+
+		positions[txids[2]] = lane.Pack(lane.BackfillLane, 6)
+
+		_, wErr = writeLaneCoinPositions(ctx, pool, positions.source, bandOpts, tune)
+		require.NoError(t, wErr)
+		require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 5)}, positionsOf(t, ctx, s, "utxo", later))
 		walBack()
 	})
 
@@ -779,7 +848,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		txids, positions := seed(300, 12)
 
 		var owed int64
-		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE satoshis % 5 <> 0 AND satoshis % 7 <> 0`).Scan(&owed))
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE satoshis % 7 <> 0`).Scan(&owed))
 
 		killed, kill := context.WithCancel(ctx)
 		defer kill()
@@ -799,7 +868,7 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		walBack()
 
 		var left int64
-		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL AND satoshis % 5 <> 0 AND satoshis % 7 <> 0`).Scan(&left))
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL AND satoshis % 7 <> 0`).Scan(&left))
 		require.Positive(t, left, "some outputs are still to write")
 		require.Less(t, left, owed, "and some were written")
 		checkCoinSeed(t, ctx, pool, positions, txids, false)
@@ -810,6 +879,124 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		require.Equal(t, left, n)
 		checkCoinSeed(t, ctx, pool, positions, txids, true)
 		walBack()
+	})
+
+	// The free disk is read every coinDiskCheckEvery while a partition is written. A low reading, or one
+	// that fails, stops the partition part way with its reason; max_wal_size is back, what was written
+	// stays, and a run with room finishes the rest.
+	t.Run("free disk read while a partition is written", func(t *testing.T) {
+		coinDiskCheckEvery = 5 * time.Millisecond
+		t.Cleanup(func() { coinDiskCheckEvery = 5 * time.Second })
+
+		for _, tc := range []struct {
+			name    string
+			trouble func() (uint64, string, error)
+			want    []string
+		}{
+			{"low", func() (uint64, string, error) { return 19 << 30, "/data", nil },
+				[]string{"stopped partway through partition 0", "free disk 19 GiB at /data is below 20 GiB", "what was written stays"}},
+			{"unreadable", func() (uint64, string, error) { return 0, "", errors.NewStorageError("disk unreadable") },
+				[]string{"stopped partway through partition 0", "could not be read", "disk unreadable"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				txids, positions := seed(300, 12)
+
+				var owed int64
+				require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE satoshis % 7 <> 0`).Scan(&owed))
+
+				var (
+					troubled atomic.Bool
+					calls    atomic.Int64
+					bands    atomic.Int64
+				)
+
+				opts := CoinWriteOptions{MinFree: 20 << 30, Out: io.Discard, FreeDisk: func(context.Context) (uint64, string, error) {
+					calls.Add(1)
+
+					if troubled.Load() {
+						return tc.trouble()
+					}
+
+					return 100 << 30, "/data", nil
+				}}
+
+				// After 20 bands every writer waits for the stop the free disk reading brings.
+				tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters, afterBand: func(ctx context.Context) error {
+					if bands.Add(1) < 20 {
+						return nil
+					}
+
+					troubled.Store(true)
+
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(10 * time.Second):
+						return errors.NewProcessingError("the free disk was not read while the partition was written")
+					}
+				}}
+
+				n, wErr := writeLaneCoinPositions(ctx, pool, positions.source, opts, tune)
+				require.Error(t, wErr)
+
+				for _, want := range tc.want {
+					require.ErrorContains(t, wErr, want)
+				}
+
+				require.NotContains(t, wErr.Error(), "context canceled")
+				require.Greater(t, calls.Load(), int64(1), "the free disk was read after the one before the partition")
+				walBack()
+
+				var left int64
+				require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM utxo_p0 WHERE lane_position IS NULL AND satoshis % 7 <> 0`).Scan(&left))
+				require.Positive(t, n)
+				require.Positive(t, left, "some outputs are still to write")
+				require.Less(t, left, owed, "and some were written")
+				require.LessOrEqual(t, n, owed-left, "a band whose reply a stop cut off was written and is not counted")
+
+				troubled.Store(false)
+				tune.afterBand = nil
+
+				n, wErr = writeLaneCoinPositions(ctx, pool, positions.source, opts, tune)
+				require.NoError(t, wErr)
+				require.Equal(t, left, n)
+				checkCoinSeed(t, ctx, pool, positions, txids, true)
+				walBack()
+			})
+		}
+
+		// A pool with no connection to spare beside the step's and the writers' is read only before each
+		// partition: the reading during a partition would wait for a connection a writer holds.
+		for _, maxConns := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("a pool of %d connections", maxConns), func(t *testing.T) {
+				cfg := oneCfg.Copy()
+				cfg.MaxConns = maxConns
+				small, pErr := pgxpool.NewWithConfig(ctx, cfg)
+				require.NoError(t, pErr)
+				t.Cleanup(small.Close)
+
+				txids, positions := seed(300, 12)
+
+				var calls atomic.Int64
+
+				opts := CoinWriteOptions{MinFree: 20 << 30, Out: io.Discard, FreeDisk: func(context.Context) (uint64, string, error) {
+					calls.Add(1)
+					return 100 << 30, "/data", nil
+				}}
+
+				// Each band takes a millisecond, so a reading every 5 would run many times during the partition.
+				tune := coinTuning{pageSpan: 4, rotation: 4, writers: coinWriters, afterBand: func(context.Context) error {
+					time.Sleep(time.Millisecond)
+					return nil
+				}}
+
+				_, wErr := writeLaneCoinPositions(ctx, small, positions.source, opts, tune)
+				require.NoError(t, wErr)
+				require.Equal(t, int64(NumLeaves), calls.Load(), "the free disk was read once before each partition and never during one")
+				checkCoinSeed(t, ctx, pool, positions, txids, true)
+				walBack()
+			})
+		}
 	})
 
 	// A row that changed between its read and its write stops the run with both counts; a connection
@@ -1059,8 +1246,8 @@ func TestLaneCoinRowSizeMatchesRealPages(t *testing.T) {
 	}
 }
 
-// A page's rows are split into bands that fit its free room, with the rest in one last band when not
-// even the smallest fits, and every band takes at least one row.
+// A page's rows are split into bands that fit its free room: a band takes, in order, each row left
+// that still fits, a row too large for the room waits in the last band, and every band takes one row.
 func TestLaneCoinBandsPlan(t *testing.T) {
 	// A row of 100 bytes grows to 108: it costs 116 in a band, 112 and its line pointer, and the
 	// page then has 12 less room, as the old version is freed.
@@ -1080,16 +1267,99 @@ func TestLaneCoinBandsPlan(t *testing.T) {
 		want []int
 	}{
 		{"no rows", 800, nil, nil},
-		{"all fit in one band", 1_000, rows(8), []int{8}},
-		{"bands of what fits, the room shrinking by the growth", 400, rows(10), []int{3, 6, 8, 10}},
-		{"the room runs out: the rest are one last band", 130, rows(4), []int{1, 2, 4}},
-		{"not even the smallest fits: all are one band", 50, rows(3), []int{3}},
-		{"a band always takes one row", 300, []coinBandRow{{400, 408}, {100, 108}, {100, 108}}, []int{1, 3}},
+		{"all fit in one band", 1_000, rows(8), []int{0, 0, 0, 0, 0, 0, 0, 0}},
+		{"bands of what fits, the room shrinking by the growth", 400, rows(10), []int{0, 0, 0, 1, 1, 1, 2, 2, 3, 3}},
+		{"the room runs out: the rest are one last band", 130, rows(4), []int{0, 1, 2, 2}},
+		{"not even the smallest fits: all are one band", 50, rows(3), []int{0, 0, 0}},
+		{"a row too large for the page waits in the last band, the others go first", 300, []coinBandRow{{400, 408}, {100, 108}, {100, 108}}, []int{1, 0, 0}},
+		{"a row of cost 300 is skipped for one of cost 148 with 200 free", 200, []coinBandRow{{296, 296}, {144, 144}}, []int{1, 0}},
+		{"a skipped row that fits the page goes in the next band", 400, []coinBandRow{{300, 300}, {300, 300}, {50, 50}}, []int{0, 1, 0}},
+		{"a row that never fits is last whatever the others do", 500, []coinBandRow{{100, 108}, {700, 708}, {100, 108}, {100, 108}, {100, 108}, {100, 108}}, []int{0, 2, 0, 0, 0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, planCoinBands(tc.free, tc.rows, nil))
 		})
 	}
+
+	t.Run("the band slice is reused", func(t *testing.T) {
+		reused := make([]int, 0, 16)
+		got := planCoinBands(400, rows(10), reused)
+		require.Equal(t, []int{0, 0, 0, 1, 1, 1, 2, 2, 3, 3}, got)
+		require.Same(t, &reused[:1][0], &got[0], "no new slice for a page that fits")
+	})
+
+	// Replays the greedy rule over random pages: a band's rows fit what the earlier bands left, a row
+	// a band skipped did not fit what that band had left at its turn, and the last band is either
+	// one that fits or holds only rows that do not fit the room left.
+	t.Run("every band fits the room the earlier bands left", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(7, 11))
+
+		for range 500 {
+			free := rng.IntN(1_500)
+			page := make([]coinBandRow, 1+rng.IntN(30))
+
+			for i := range page {
+				size := 60 + rng.IntN(500)
+				page[i] = coinBandRow{old: size, new: size + rng.IntN(17)}
+			}
+
+			bands := planCoinBands(free, page, nil)
+			require.Len(t, bands, len(page))
+
+			room, last := free, slices.Max(bands)
+
+			for band := 0; band <= last; band++ {
+				taken := 0
+
+				for i := range page {
+					require.GreaterOrEqual(t, bands[i], 0)
+
+					if bands[i] == band {
+						taken++
+					}
+				}
+
+				require.Positive(t, taken, "band %d is empty", band)
+
+				if band == last && anyRowExceeds(page, bands, band, room) {
+					for i, r := range page {
+						if bands[i] == band {
+							require.Greater(t, coinBandCost(r), room, "the last band holds only rows that do not fit")
+						}
+					}
+
+					break
+				}
+
+				left, grown := room, 0
+
+				for i, r := range page {
+					switch {
+					case bands[i] == band:
+						require.LessOrEqual(t, coinBandCost(r), left, "band %d takes a row that does not fit", band)
+
+						left -= coinBandCost(r)
+						grown += coinAlign8(r.new) - coinAlign8(r.old) + linePointerSize
+					case bands[i] > band:
+						require.Greater(t, coinBandCost(r), left, "band %d skipped a row that fits", band)
+					}
+				}
+
+				room -= grown
+			}
+		}
+	})
+}
+
+// anyRowExceeds reports whether a row of band does not fit room.
+func anyRowExceeds(page []coinBandRow, bands []int, band, room int) bool {
+	for i, r := range page {
+		if bands[i] == band && coinBandCost(r) > room {
+			return true
+		}
+	}
+
+	return false
 }
 
 // seedCoinRows inserts txs transactions of outputs outputs each into partition 0, with the
@@ -1132,18 +1402,33 @@ SELECT t.i, 1, 0, 0, (substr(encode(t.txid, 'hex'), 1, 24) || lpad(to_hex(v), 8,
 	return txids
 }
 
-// coinSeedPositions gives the transactions of seedCoinRows their positions: none for a multiple of
-// 5, a different one from the held one for a multiple of 7.
+// coinSeedPositions gives every transaction of seedCoinRows a position, a different one from the held
+// one for a multiple of 7.
 func coinSeedPositions(txids map[int64]chainhash.Hash) testCoinPositions {
 	positions := testCoinPositions{}
 
 	for i, txid := range txids {
-		if i%5 != 0 {
-			positions[txid] = lane.Pack(lane.BackfillLane, uint64(1_000_000+i)) //nolint:gosec // a small test value
-		}
+		positions[txid] = lane.Pack(lane.BackfillLane, uint64(1_000_000+i)) //nolint:gosec // a small test value
 	}
 
 	return positions
+}
+
+// withoutEveryFifth is positions less the transactions of seedCoinRows whose number is a multiple of 5.
+func withoutEveryFifth(positions testCoinPositions, txids map[int64]chainhash.Hash) testCoinPositions {
+	out := testCoinPositions{}
+
+	for txid, position := range positions {
+		out[txid] = position
+	}
+
+	for i, txid := range txids {
+		if i%5 == 0 {
+			delete(out, txid)
+		}
+	}
+
+	return out
 }
 
 // checkCoinSeed checks every row of seedCoinRows against positions: a held position stays, a
@@ -1258,4 +1543,97 @@ func TestWriteLaneCoinPositionsStayOnThePage(t *testing.T) {
 	share := float64(hot) / float64(updated)
 	t.Logf("%d of %d updates were HOT: %.1f%% (%d outputs written)", hot, updated, 100*share, n)
 	require.GreaterOrEqual(t, share, 0.8)
+
+	// A page holding a row too large to stay beside the rest: the others are updated in place and
+	// only that row moves to another page.
+	_, err = pool.Exec(ctx, `TRUNCATE utxo`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `ALTER TABLE utxo_p0 SET (fillfactor = 80)`)
+	require.NoError(t, err)
+
+	const insertRows = `INSERT INTO utxo (satoshis, created_height, spendable_from, leaf, ukey, txid, script)
+SELECT t.i, 1, 0, 0, (substr(encode(t.txid, 'hex'), 1, 24) || '00000000')::uuid, t.txid, %s
+  FROM (SELECT i, set_byte(decode(md5(i::text) || md5(i::text || 'x'), 'hex'), 0, 0) AS txid FROM generate_series(%d, %d) i) t`
+
+	const bigRow = 1_000_000
+
+	// The large row is first, so the page fills to its fillfactor around it and has room left for the others to grow, not for it.
+	_, err = pool.Exec(ctx, fmt.Sprintf(insertRows, `(SELECT decode(substr(string_agg(md5(g::text), ''), 1, 3700), 'hex') FROM generate_series(1, 120) g)`, bigRow, bigRow))
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, fmt.Sprintf(insertRows, `decode(repeat('ab', 40), 'hex')`, 1, 60))
+	require.NoError(t, err)
+
+	rowBlocks := func() map[int64]uint32 {
+		rows, qErr := pool.Query(ctx, `SELECT satoshis, ctid FROM utxo_p0`)
+		require.NoError(t, qErr)
+
+		defer rows.Close()
+
+		out := map[int64]uint32{}
+
+		for rows.Next() {
+			var (
+				satoshis int64
+				tid      pgtype.TID
+			)
+
+			require.NoError(t, rows.Scan(&satoshis, &tid))
+
+			out[satoshis] = tid.BlockNumber
+		}
+
+		require.NoError(t, rows.Err())
+
+		return out
+	}
+
+	before := rowBlocks()
+	require.Zero(t, before[bigRow], "the large row is on the first page")
+
+	var beside int
+
+	for satoshis, block := range before {
+		if satoshis != bigRow && block == 0 {
+			beside++
+		}
+	}
+
+	require.Greater(t, beside, 10, "the first page also holds many small rows")
+
+	pageRows, err := pool.Query(ctx, `SELECT satoshis, txid FROM utxo_p0`)
+	require.NoError(t, err)
+
+	defer pageRows.Close()
+
+	pagePositions := testCoinPositions{}
+
+	for pageRows.Next() {
+		var (
+			satoshis int64
+			txid     []byte
+		)
+
+		require.NoError(t, pageRows.Scan(&satoshis, &txid))
+
+		pagePositions[chainhash.Hash(txid)] = lane.Pack(lane.BackfillLane, uint64(satoshis)) //nolint:gosec // a small test value
+	}
+
+	require.NoError(t, pageRows.Err())
+	pageRows.Close()
+
+	n, err = writeLaneCoinPositions(ctx, pool, pagePositions.source, opts, coinTuning{pageSpan: 8, rotation: 8, writers: 1})
+	require.NoError(t, err)
+	require.Equal(t, int64(len(pagePositions)), n)
+
+	after := rowBlocks()
+	require.Len(t, after, len(before))
+
+	for satoshis, block := range before {
+		if satoshis == bigRow {
+			require.NotEqual(t, block, after[satoshis], "the large row had no room and moved to another page")
+			continue
+		}
+
+		require.Equal(t, block, after[satoshis], "row %d was updated in place", satoshis)
+	}
 }

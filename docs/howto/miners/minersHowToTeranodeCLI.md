@@ -508,10 +508,17 @@ block's lane 255 row and the lane 254 row of each coinbase it positions, in batc
 writes the positions the numbering and the coinbases give, and those copied between rows of one
 transaction, on the identity, containment, preserved and spend journal rows that hold none, so no
 record holds a position before every row lists it. The unspent
-outputs follow, then parent copies. The unspent outputs are written one partition at a time with up
+outputs follow, then parent copies. A transaction with a row and no position that no position file
+names stops the run before the unspent outputs: it is a fault and the conversion is not complete. The unspent outputs are written one partition at a time with up
 to 16 connections, each page in several bands of the few rows its free room holds, so the room of the old row versions is freed between two bands. Before each partition of
-unspent outputs it prints the free disk and stops below 20 GiB; it lowers
-`max_wal_size` to 16GB for that step only and puts it back after; after a kill, the next writing run
+unspent outputs it prints the free disk and stops below 20 GiB, and while it writes a partition it
+reads the free disk every 5 seconds and stops that partition, with the reason, below 20 GiB or when
+the read fails; what was written stays, so free space and run again. An unspent output with no
+position that no position file names is an error once the rest of its partition is written, and no
+later partition is written. The step lowers
+`max_wal_size` to 16GB for that step only and puts it back after; a run killed outright leaves it
+lowered, and its `coins: max_wal_size lowered` line gives the statement that puts it back by hand
+(then `SELECT pg_reload_conf()`); otherwise the next writing run
 puts it back first, once its stores are open. That needs a superuser, or a user
 granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
 `EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it

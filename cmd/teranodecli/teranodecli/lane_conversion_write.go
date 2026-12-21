@@ -500,6 +500,11 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 
 		_, _ = fmt.Fprintf(out, "write: positions on rows: %s; %d transactions with a row and no position are in no position file\n", formatCounts(counts), none)
 
+		// The scan judged every row, so each transaction without a position is in a position file.
+		if none > 0 {
+			return wrote, errors.NewProcessingError("%d transactions have a row with no position and are in no position file; everything else of the records was written, the unspent outputs were not, and the conversion is not complete", none)
+		}
+
 		written, cErr := w.WriteCoins(ctx, coinSource(coins), out)
 		wrote += written
 

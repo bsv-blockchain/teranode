@@ -78,15 +78,24 @@ with the same --manifest:
      of the rows without a position once, keeps up to 16,000,000, writes them 5,000 transactions
      to a statement with up to 8 statements at once, and goes on, so a store seeded without
      seeding=true, with hundreds of millions of rows without a position, is written in many
-     rounds, slowly.
+     rounds, slowly. A transaction with a row and no position that no position file names stops
+     the run before step 5: the scan judged every row, so it is a fault, and the conversion is not
+     complete.
   5. The unspent outputs, one partition at a time, with up to 16 connections, by updates that stay
      on their page: each page is written in several bands of the few rows its free room holds, with
      other page ranges written between two bands of one page, so the room of the old row versions
      is freed in between. Before each partition it prints the free disk (the least across the data
      directory, pg_wal and the tablespaces, read on this host, so run it on the database's host)
-     and stops if that is below 20 GiB, and about every minute it prints the pages done. It lowers
+     and stops if that is below 20 GiB. While it writes a partition it reads the free disk every
+     5 seconds and stops that partition's writers, with the reason, when it is below 20 GiB or
+     cannot be read: the write-ahead log can grow by tens of GiB within one partition. What was
+     written stays; free space and run again. About every minute it prints the pages done. An
+     unspent output with no position that no position file names is an error: the rest of its
+     partition is written, no later partition is, and the conversion is not complete. It lowers
      max_wal_size to 16GB for this step only, recording the server's
-     value first and putting it back when the step ends; after a kill, the next writing run puts it
+     value first and putting it back when the step ends; a run killed outright leaves it lowered,
+     and the line "coins: max_wal_size lowered" gives the statement that puts it back by hand
+     (then SELECT pg_reload_conf()); otherwise the next writing run puts it
      back first, once its stores are open (a dry run leaves it). That needs a superuser, or a
      user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON
      FUNCTION pg_reload_conf(). Without them it stops first.

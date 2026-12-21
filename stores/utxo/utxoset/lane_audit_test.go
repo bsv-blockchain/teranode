@@ -3,6 +3,7 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"io"
 	"math"
 	"net/url"
 	"path/filepath"
@@ -595,6 +596,79 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 	}
 
 	chain.Namespace = nil
+}
+
+// A coin the coin step was not given a position for is an error there, and the audit that follows
+// counts it as a coin without a position and its transaction as still to number, so the segment
+// cannot complete: the second defence for an ordinary transaction and for a coinbase.
+func TestAuditLaneCoverageCatchesACoinTheCoinStepLeftOut(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	for _, tc := range []struct {
+		name      string
+		coinbase  bool
+		outputs   int
+		numbering audit.Count
+	}{
+		{"an ordinary transaction", false, 3, audit.NumberInBlock},
+		{"a coinbase", true, 1, audit.NumberCoinbase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLaneCopyStore(t)
+			pool := laneConversionPool(t, ctx, s)
+
+			inBlock11 := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+
+			left := mkTx(t, tc.outputs, 5_100)
+			if tc.coinbase {
+				left = mkCoinbase(t, 12_000)
+			}
+
+			// The kept transaction is in the left-out one's partition: a partition whose source is empty is
+			// not read, so only the audit would see a coin there.
+			kept := mkTx(t, 2, 5_000)
+			for sats := uint64(5_001); LeafFor(kept.TxIDChainHash()[:]) != LeafFor(left.TxIDChainHash()[:]); sats++ {
+				kept = mkTx(t, 2, sats)
+			}
+
+			for _, tx := range []*bt.Tx{kept, left} {
+				_, err := s.Create(ctx, tx, 100, inBlock11)
+				require.NoError(t, err)
+			}
+
+			// The source names the kept transaction only: the other's rows and coins are all left out.
+			source := testCoinPositions{*kept.TxIDChainHash(): lane.Pack(lane.BackfillLane, 2)}
+
+			_, none, err := WriteLaneRecordPositions(ctx, pool, source.source, io.Discard)
+			require.NoError(t, err)
+			require.Positive(t, none, "the records step counts the transaction the source lacks")
+
+			opts := CoinWriteOptions{MinFree: 1, Out: io.Discard, FreeDisk: func(context.Context) (uint64, string, error) { return 100 << 30, "/data", nil }}
+
+			n, err := WriteLaneCoinPositions(ctx, pool, source.source, opts)
+			require.ErrorContains(t, err, left.TxIDChainHash().String())
+			require.ErrorContains(t, err, "the conversion is not complete")
+			require.Equal(t, int64(2), n, "the kept transaction's coins are written")
+			require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "tx_mined", left))
+			require.Equal(t, slices.Repeat([]uint64{lane.None}, tc.outputs), positionsOf(t, ctx, s, "utxo", left))
+
+			chain := audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, Hash: chainhash.Hash{11}}}, 0)
+
+			index, err := backfill.OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, index.Close()) }()
+
+			tally, err := AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, index, nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(tc.outputs), tally.Counts[audit.CoinWithoutPosition], "exactly the coins left out; counts %v", tally.Counts)
+			require.Equal(t, int64(1), tally.Counts[tc.numbering], "the transaction is still to number; counts %v", tally.Counts)
+
+			gaps, err := tally.EmptySegmentGaps()
+			require.NoError(t, err)
+			require.Contains(t, gaps, audit.Gap{What: audit.CoinWithoutPosition, N: int64(tc.outputs)}, "the segment cannot complete")
+		})
+	}
 }
 
 // The utxo table is read by many connections over halves of its leaf partitions: a leaf with rows in

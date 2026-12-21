@@ -66,6 +66,16 @@ type fakeConversionStore struct {
 	// failAfterCoins kills a run after its last coin write and before it puts max_wal_size back;
 	// walLowered is then left true until a run restores it.
 	failAfterCoins, walLowered bool
+
+	// hidden are transactions the writers' position source lacks, as when no position file names
+	// them; coinCalls counts WriteCoins calls.
+	hidden    map[chainhash.Hash]bool
+	coinCalls int
+
+	// leftCoin is a transaction whose coin the coin step leaves empty and reports success, as a
+	// writer that did not notice would: in every call, or only the first leaveCalls when that is set.
+	leftCoin   *chainhash.Hash
+	leaveCalls int
 }
 
 func newFakeConversionStore(c *laneConversionHarness) *fakeConversionStore {
@@ -117,6 +127,11 @@ func (f *fakeConversionStore) scan() laneAuditScan {
 
 			tally.Add(record)
 
+			// A coin without a position is counted as the store's audit counts it.
+			if !lane.Valid(tx.coinPos) {
+				tally.Inc(audit.CoinWithoutPosition, 1)
+			}
+
 			coin := c
 			coin.Identity, coin.Own = false, tx.coinPos
 
@@ -157,7 +172,7 @@ func (f *fakeConversionStore) WriteRecords(ctx context.Context, source utxoset.C
 				continue
 			}
 
-			if position, ok := loaded.Position(txid); ok {
+			if position, ok := loaded.Position(txid); ok && !f.hidden[txid] {
 				positions[txid] = position
 			}
 		}
@@ -238,6 +253,8 @@ func (f *fakeConversionStore) listed(blockID uint32, v uint64) (bool, error) {
 }
 
 func (f *fakeConversionStore) WriteCoins(ctx context.Context, source utxoset.CoinSource, _ io.Writer) (int64, error) {
+	f.coinCalls++
+
 	if f.failCoins {
 		return 0, errors.NewStorageError("killed while writing unspent outputs")
 	}
@@ -258,6 +275,10 @@ func (f *fakeConversionStore) WriteCoins(ctx context.Context, source utxoset.Coi
 			}
 
 			if ok && !lane.Valid(tx.coinPos) {
+				if f.leftCoin != nil && txid == *f.leftCoin && (f.leaveCalls == 0 || f.coinCalls <= f.leaveCalls) {
+					continue
+				}
+
 				tx.coinPos = position
 				n++
 			}
@@ -595,6 +616,63 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 			out, err = c.runWriting(c.chain, store, "m")
 			require.NoError(t, err, out)
 			require.Equal(t, writes, store.writeCalls)
+		})
+	}
+
+	// A transaction with a row and no position in any position file stops the run after the records
+	// are written and before the coin step; the recorded segment stays unfinished.
+	t.Run("a record in no position file stops the run before the coin step", func(t *testing.T) {
+		c := newLaneConversionHarness(t)
+		store := newFakeConversionStore(c)
+		store.add("a", c.first, false)
+		hidden := store.add("hidden", c.second, false)
+		store.hidden = map[chainhash.Hash]bool{hidden: true}
+
+		out, err := c.runWriting(c.chain, store, "m")
+		require.ErrorContains(t, err, "1 transactions have a row with no position and are in no position file", out)
+		require.ErrorContains(t, err, "the conversion is not complete")
+		require.Zero(t, store.coinCalls, "the coin step did not start")
+		require.False(t, c.finished())
+		require.Len(t, c.segments(), 1, "the segment stays recorded for the next run")
+		require.False(t, lane.Valid(store.txs[hidden].pos))
+		require.False(t, lane.Valid(store.txs[hidden].coinPos))
+
+		// With its position in the files the same store finishes.
+		store.hidden = nil
+		out, err = c.runWriting(c.chain, store, "m")
+		require.NoError(t, err, out)
+		require.True(t, c.finished(), out)
+		require.Equal(t, 1, store.coinCalls)
+	})
+
+	// A coin step that leaves a coin empty and reports success is found by the audit pass of the same
+	// run: it counts the coin, so the run fails and the segment is not complete, whether the next
+	// coin step leaves it again or writes it.
+	for _, tc := range []struct {
+		name       string
+		leaveCalls int
+		want       string
+	}{
+		{"left again by the second pass", 0, "the store needs 1 kinds of record numbered or filled that this run did not do"},
+		{"written by the second pass", 1, "did not converge"},
+	} {
+		t.Run("a coin the coin step left empty: "+tc.name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			store := newFakeConversionStore(c)
+			store.add("a", c.first, false)
+			left := store.add("left", c.second, false)
+			store.leftCoin, store.leaveCalls = &left, tc.leaveCalls
+
+			out, err := c.runWriting(c.chain, store, "m")
+			require.ErrorContains(t, err, tc.want, out)
+			require.False(t, c.finished(), out)
+
+			if tc.leaveCalls == 0 {
+				require.False(t, lane.Valid(store.txs[left].coinPos), "the coin is still empty")
+			}
+
+			require.Contains(t, out, "the audit of the written store starts")
+			require.GreaterOrEqual(t, store.scanCalls, 2)
 		})
 	}
 
@@ -1034,7 +1112,7 @@ func TestRunLaneConversionRepairsShortRows(t *testing.T) {
 
 		// The block's rows list its one transaction's position, so the audit finds no gap in it.
 		txid := store.add("held", third, false)
-		store.txs[txid].pos = lane.Pack(3, 1)
+		store.txs[txid].pos, store.txs[txid].coinPos = lane.Pack(3, 1), lane.Pack(3, 1)
 		rows, err := lane.BuildMapRows(3, roaring64.BitmapOf(1))
 		require.NoError(t, err)
 		require.NoError(t, c.chain.InsertLaneMapRows(c.ctx, third, rows))
