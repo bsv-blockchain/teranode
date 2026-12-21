@@ -1328,6 +1328,10 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 
 			pg.Go(func() error {
 				err := readUTXOFrames(pCtx, logger, s.footerSource(), s.reader, frameCh, name, send, positions)
+
+				// s.decoder.err is written by a read-ahead goroutine. A nil err means the
+				// reader saw the end of the stream, which reached it after that write,
+				// so reading it here is safe; it is not read when err is not nil.
 				if err == nil && s.decoder != nil && s.decoder.err != io.EOF {
 					err = errors.NewProcessingError("compressed UTXO set did not reach a clean decoder EOF", s.decoder.err)
 				}

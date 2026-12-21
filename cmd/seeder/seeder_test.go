@@ -222,13 +222,15 @@ func (s *passGateStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, _ uint32,
 // Each pass opens the pieces itself, so each must check its own bytes. One pass is held
 // while the other reads the set to its end; then the last piece changes in a way that
 // keeps every count, and the held pass must fail its checksum. Each pass is held once.
+// The set is larger than the read-ahead blocks hold, so the held pass cannot have opened
+// the last piece before it changes.
 func TestImportUTXOSet_EveryPassChecksItsOwnBytes(t *testing.T) {
 	for _, gateMulti := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held multi-record pass=%t", gateMulti), func(t *testing.T) {
 			// The pass that runs free must read the last piece, so the last record is its kind.
-			n := 301 // index 300 is a 200-output tx
+			n := 100_001 // index 100,000 is a 200-output tx
 			if gateMulti {
-				n = 300
+				n = 100_000
 			}
 
 			wrappers := withDistinctOutputs(benchWrappers("per-pass", n, 50))
@@ -242,15 +244,19 @@ func TestImportUTXOSet_EveryPassChecksItsOwnBytes(t *testing.T) {
 
 			defer func() { _ = enc.Close() }()
 
-			// 1000-byte pieces, then the last 500 bytes as the last piece.
+			// 64 KiB pieces, then the last 500 bytes as the last piece.
+			const pieceSize = 64 << 10
+
+			require.Greater(t, len(data), 2*readAheadBlocks*readAheadBlockSize+(2<<20), "the set must hold more than both stages' blocks")
+
 			dir := filepath.Join(t.TempDir(), compressedTestHash+".utxo-set.zst")
 			require.NoError(t, os.Mkdir(dir, 0o700))
 
 			tailAt := len(data) - 500
 			i := 0
 
-			for off := 0; off < tailAt; off, i = off+1000, i+1 {
-				require.NoError(t, os.WriteFile(piecePath(dir, i), enc.EncodeAll(data[off:min(off+1000, tailAt)], nil), 0o600))
+			for off := 0; off < tailAt; off, i = off+pieceSize, i+1 {
+				require.NoError(t, os.WriteFile(piecePath(dir, i), enc.EncodeAll(data[off:min(off+pieceSize, tailAt)], nil), 0o600))
 			}
 
 			last := piecePath(dir, i)
@@ -304,60 +310,207 @@ func TestImportUTXOSet_EveryPassChecksItsOwnBytes(t *testing.T) {
 	}
 }
 
-// With no sidecar, these damaged or incomplete piece directories still fail the import:
-// the zstd decoder or the footer counts catch each of them.
+// runImportWithin runs the import and fails the test when it has not returned in a minute,
+// so a hang names its case. during, when set, runs on the test goroutine while the import runs.
+func runImportWithin(t *testing.T, ctx context.Context, store utxo.Store, path string, opts importOptions, during func()) error {
+	t.Helper()
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- importUTXOSet(ctx, ulogger.TestLogger{}, store, path, opts)
+	}()
+
+	if during != nil {
+		during()
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(time.Minute):
+		t.Fatal("the import did not return")
+
+		return nil
+	}
+}
+
+// readAheadStages is how many read-ahead goroutines a hashed import runs: two for each pass.
+func readAheadStages(batch int) int {
+	if batch > 0 {
+		return 4
+	}
+
+	return 2
+}
+
+// With or without a sidecar, these damaged or incomplete piece directories of a set larger
+// than the read-ahead blocks still fail the import, and leave no goroutine behind: the zstd
+// decoder or the footer counts catch each of them.
 func TestImportUTXOSet_DamagedPieces(t *testing.T) {
-	plain := writeCompleteSnapshotFile(t, benchWrappers("damaged", 2000, 0))
+	set := buildLargeSet(t)
 
 	cases := []struct {
 		name    string
-		damage  func(t *testing.T, dir string)
+		damage  func(t *testing.T, dir string, pieces int)
 		wantErr string
 	}{
-		{"piece cut mid-frame", func(t *testing.T, dir string) {
-			b, err := os.ReadFile(piecePath(dir, 3))
+		{"piece cut mid-frame", func(t *testing.T, dir string, pieces int) {
+			b, err := os.ReadFile(piecePath(dir, pieces-3))
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(piecePath(dir, 3), b[:len(b)/2], 0o600))
-		}, ""},
-		{"truncated next-frame header", func(t *testing.T, dir string) {
-			entries, err := os.ReadDir(dir)
+			require.NoError(t, os.WriteFile(piecePath(dir, pieces-3), b[:len(b)/2], 0o600))
+		}, "corrupt stream, did not find end of stream"},
+		{"truncated next-frame header", func(t *testing.T, dir string, pieces int) {
+			require.NoError(t, os.WriteFile(piecePath(dir, pieces), []byte{0x28, 0xb5, 0x2f, 0xfd}, 0o600))
+		}, "compressed UTXO set did not reach a clean decoder EOF"},
+		{"last piece missing", func(t *testing.T, dir string, pieces int) {
+			require.NoError(t, os.Remove(piecePath(dir, pieces-1)))
+		}, "the records ended without a footer after"},
+		{"last piece truncated", func(t *testing.T, dir string, pieces int) {
+			b, err := os.ReadFile(piecePath(dir, pieces-1))
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(piecePath(dir, len(entries)), []byte{0x28, 0xb5, 0x2f, 0xfd}, 0o600))
-		}, "unexpected EOF"},
-		{"last piece missing", func(t *testing.T, dir string) {
-			entries, err := os.ReadDir(dir)
-			require.NoError(t, err)
-			require.NoError(t, os.Remove(piecePath(dir, len(entries)-1)))
-		}, "truncated"},
-		{"middle piece missing", func(t *testing.T, dir string) {
-			require.NoError(t, os.Remove(piecePath(dir, 3)))
-		}, ""},
-		{"piece corrupted", func(t *testing.T, dir string) {
-			b, err := os.ReadFile(piecePath(dir, 3))
+			require.NoError(t, os.WriteFile(piecePath(dir, pieces-1), b[:len(b)/2], 0o600))
+		}, "the records ended without a footer after"},
+		{"middle piece missing", func(t *testing.T, dir string, pieces int) {
+			require.NoError(t, os.Remove(piecePath(dir, pieces/2)))
+		}, "failed to read utxo script"},
+		{"byte flipped in a later piece", func(t *testing.T, dir string, pieces int) {
+			b, err := os.ReadFile(piecePath(dir, pieces-3))
 			require.NoError(t, err)
 			b[len(b)/2] ^= 0xff
-			require.NoError(t, os.WriteFile(piecePath(dir, 3), b, 0o600))
-		}, ""},
+			require.NoError(t, os.WriteFile(piecePath(dir, pieces-3), b, 0o600))
+		}, "bigger than current history"},
+		{"checksum of the last frame flipped", func(t *testing.T, dir string, pieces int) {
+			b, err := os.ReadFile(piecePath(dir, pieces-1))
+			require.NoError(t, err)
+			b[len(b)-1] ^= 0xff
+			require.NoError(t, os.WriteFile(piecePath(dir, pieces-1), b, 0o600))
+		}, "CRC check failed"},
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir, _ := compressedSnapshot(t, plain, 8192)
-			tc.damage(t, dir)
+		for _, run := range []struct {
+			name   string
+			batch  int
+			hashed bool
+		}{{"one pass with sidecar", 0, true}, {"two passes with sidecar", 128, true}, {"one pass without sidecar", 0, false}} {
+			t.Run(tc.name+"/"+run.name, func(t *testing.T) {
+				dir := set.write(t)
+				tc.damage(t, dir, len(set.pieces))
 
-			opts := testImportOptions()
-			opts.utxoBatchSize = 0
+				opts := testImportOptions()
+				opts.utxoBatchSize = run.batch
 
-			err := importUTXOSet(context.Background(), ulogger.TestLogger{}, noopCreateStore{}, dir, opts)
-			require.ErrorContains(t, err, "wipe the UTXO store")
+				if run.hashed {
+					opts.expectedSHA256 = set.sum
+				}
 
-			if tc.wantErr != "" {
+				err := runImportWithin(t, context.Background(), noopCreateStore{}, dir, opts, nil)
+				require.ErrorContains(t, err, "wipe the UTXO store")
 				require.ErrorContains(t, err, tc.wantErr)
-			}
 
-			// A compressed set has no file offset to seek a footer at.
-			require.NotContains(t, err.Error(), "seeking")
-		})
+				// A compressed set has no file offset to seek a footer at.
+				require.NotContains(t, err.Error(), "seeking")
+				requireNoReadAheadGoroutines(t)
+			})
+		}
+	}
+}
+
+// blockUntilCancelStore blocks every create until its context ends.
+type blockUntilCancelStore struct {
+	utxo.Store
+}
+
+func (blockUntilCancelStore) SpendAndCreate(ctx context.Context, _ *bt.Tx, _ uint32, _ ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	<-ctx.Done()
+
+	return nil, nil, ctx.Err()
+}
+
+// atCreateStore accepts every create, and on the n-th one calls act, whose error it returns.
+type atCreateStore struct {
+	utxo.Store
+	n     int64
+	act   func() error
+	calls atomic.Int64
+}
+
+func (s *atCreateStore) SpendAndCreate(_ context.Context, _ *bt.Tx, _ uint32, _ ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	if s.calls.Add(1) == s.n {
+		return nil, nil, s.act()
+	}
+
+	return nil, nil, nil
+}
+
+// Every way an import of a set larger than the read-ahead blocks can stop, in one pass and
+// in two: each stops with its own error and leaves no read-ahead goroutine, even when the
+// workers are blocked so that every block is full, or the reader is part-way through.
+func TestImportUTXOSet_StopsLeaveNoGoroutine(t *testing.T) {
+	set := buildLargeSet(t)
+
+	cases := []struct {
+		name     string
+		wrongSum bool
+		wantErr  string
+		wantIs   error
+	}{
+		{name: "wrong checksum in the sidecar", wrongSum: true, wantErr: "the uncompressed stream hashes to " + set.sum},
+		{name: "cancel while the workers are blocked and every block is full", wantErr: "error in worker", wantIs: context.Canceled},
+		{name: "cancel while reading", wantErr: "error in worker", wantIs: context.Canceled},
+		{name: "store error in a worker", wantErr: "simulated store failure"},
+	}
+
+	for _, tc := range cases {
+		for _, batch := range []int{0, 128} {
+			t.Run(fmt.Sprintf("%s/batch=%d", tc.name, batch), func(t *testing.T) {
+				requireNoReadAheadGoroutines(t)
+
+				dir := set.write(t)
+				ctx, cancel := context.WithCancel(context.Background())
+
+				defer cancel()
+
+				opts := testImportOptions()
+				opts.utxoBatchSize = batch
+				opts.expectedSHA256 = set.sum
+
+				if tc.wrongSum {
+					opts.expectedSHA256 = hex.EncodeToString(make([]byte, sha256.Size))
+				}
+
+				var (
+					store  utxo.Store = noopCreateStore{}
+					during func()
+				)
+
+				switch tc.name {
+				case "cancel while the workers are blocked and every block is full":
+					// One worker and one slot a pass: the reader stops at its third record to send.
+					opts.workerCount, opts.multiRecordWorkerCount, opts.channelSize = 1, 1, 1
+					store = blockUntilCancelStore{}
+					during = func() {
+						requireReadAheadsFull(t, readAheadStages(batch))
+						cancel()
+					}
+				case "cancel while reading":
+					store = &atCreateStore{n: 5000, act: func() error { cancel(); return nil }}
+				case "store error in a worker":
+					store = &atCreateStore{n: 50_000, act: func() error { return errors.NewStorageError("simulated store failure") }}
+				}
+
+				err := runImportWithin(t, ctx, store, dir, opts, during)
+				require.ErrorContains(t, err, "wipe the UTXO store")
+				require.ErrorContains(t, err, tc.wantErr)
+
+				if tc.wantIs != nil {
+					require.ErrorIs(t, err, tc.wantIs)
+				}
+
+				requireNoReadAheadGoroutines(t)
+			})
+		}
 	}
 }
 

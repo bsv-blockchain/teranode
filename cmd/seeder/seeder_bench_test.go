@@ -2,7 +2,9 @@ package seeder
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
@@ -28,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/klauspost/compress/zstd"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
@@ -220,6 +223,12 @@ func BenchmarkSeederUTXOImportNoopStore(b *testing.B) {
 // .utxo-set, or a .utxo-set.zst file or piece directory); without it the
 // benchmark skips. MB/s is of uncompressed bytes.
 //
+// For a compressed set, the stage/ sub-benchmarks also time each stage of the read on
+// the records at the start of the set, in us/tx: decompressing alone, the SHA-256
+// of bytes already in memory, cutting out the records and handing them on from
+// memory, and the whole pipeline. SEEDER_BENCH_STAGE_MIB sets how many MiB of
+// records that is (256 by default; it is held in memory).
+//
 //	SEEDER_BENCH_UTXOSET=<path> go test -bench=BenchmarkSeederUTXOSetRead -benchtime=3x -run '^$' ./cmd/seeder/
 func BenchmarkSeederUTXOSetRead(b *testing.B) {
 	path := os.Getenv("SEEDER_BENCH_UTXOSET")
@@ -241,6 +250,10 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 	}
 
 	size := readAll(b, false)
+
+	zstdDecoderConcurrency = 1
+
+	benchUTXOSetStages(b, path)
 
 	for _, decoders := range []int{1, 4} {
 		zstdDecoderConcurrency = decoders
@@ -267,6 +280,151 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 			}
 		})
 	}
+}
+
+// benchUTXOSetStages times each stage of reading the compressed set at path, on the
+// whole records at its start, and reports each in microseconds per transaction.
+func benchUTXOSetStages(b *testing.B, path string) {
+	if !isCompressedUTXOSet(path) {
+		return
+	}
+
+	mib := 256
+
+	if v := os.Getenv("SEEDER_BENCH_STAGE_MIB"); v != "" {
+		n, err := strconv.Atoi(v)
+		require.NoError(b, err)
+		require.Positive(b, n)
+
+		mib = n
+	}
+
+	// The records, trimmed to whole ones, and a footer that matches them, so that
+	// readUTXOFrames accepts the end of what it reads.
+	s, _, _, err := openUTXOSetFile(path, false)
+	require.NoError(b, err)
+
+	prefix := make([]byte, mib<<20)
+	n, err := io.ReadFull(s.reader, prefix)
+
+	if err != nil {
+		require.ErrorIs(b, err, io.ErrUnexpectedEOF, "reading the records")
+	}
+
+	require.NoError(b, s.Close())
+
+	var (
+		txs, utxos uint64
+		whole      int
+		frame      []byte
+	)
+
+	records := bytes.NewReader(prefix[:n])
+
+	for {
+		var readErr error
+
+		if frame, _, readErr = utxopersister.ReadUTXOWrapperFrame(records, frame); readErr != nil {
+			break
+		}
+
+		txs++
+		utxos += uint64(utxopersister.FrameUTXOCount(frame))
+		whole = n - records.Len()
+	}
+
+	require.NotZero(b, txs)
+
+	recs := prefix[:whole]
+	footer := make([]byte, utxopersister.FooterSize)
+	binary.LittleEndian.PutUint64(footer[0:8], txs)
+	binary.LittleEndian.PutUint64(footer[8:16], utxos)
+
+	headerLen := len(fileformat.NewHeader(fileformat.FileTypeUtxoSet).Bytes()) + 68 // block hash, height, previous block hash
+
+	report := func(b *testing.B) {
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/1e3/float64(b.N)/float64(txs), "us/tx")
+	}
+
+	// cutAndHandOn is what the import's reader does with a stream of records:
+	// cut them out, copy each and send it to 16,384 workers that decode it and drop it.
+	cutAndHandOn := func(b *testing.B, stream io.Reader) {
+		frameCh := make(chan seedFrame, 1000)
+
+		var workers sync.WaitGroup
+
+		for i := 0; i < 16384; i++ {
+			workers.Add(1)
+
+			go func() {
+				defer workers.Done()
+
+				for item := range frameCh {
+					if _, decodeErr := utxopersister.DecodeUTXOWrapperFrame(item.frame); decodeErr != nil {
+						b.Error(decodeErr)
+					}
+				}
+			}()
+		}
+
+		require.NoError(b, readUTXOFrames(context.Background(), ulogger.TestLogger{}, nil, bufio.NewReader(stream), frameCh, "bench", nil, nil))
+		workers.Wait()
+	}
+
+	b.Run("stage/decompress-only", func(b *testing.B) {
+		b.SetBytes(int64(headerLen + len(recs)))
+
+		for i := 0; i < b.N; i++ {
+			pieces, piecesErr := utxoSetPieces(path)
+			require.NoError(b, piecesErr)
+
+			pr := &pieceReader{pieces: pieces}
+			dec, decErr := zstd.NewReader(pr, zstd.WithDecoderConcurrency(zstdDecoderConcurrency))
+			require.NoError(b, decErr)
+
+			_, copyErr := io.CopyN(io.Discard, dec, int64(headerLen+len(recs)))
+			require.NoError(b, copyErr)
+
+			dec.Close()
+			require.NoError(b, pr.Close())
+		}
+
+		report(b)
+	})
+
+	b.Run("stage/checksum-only", func(b *testing.B) {
+		b.SetBytes(int64(len(recs)))
+
+		for i := 0; i < b.N; i++ {
+			sha256.Sum256(recs)
+		}
+
+		report(b)
+	})
+
+	b.Run("stage/cut-and-hand-on-only", func(b *testing.B) {
+		b.SetBytes(int64(len(recs)))
+
+		for i := 0; i < b.N; i++ {
+			cutAndHandOn(b, io.MultiReader(bytes.NewReader(recs), bytes.NewReader(footer)))
+		}
+
+		report(b)
+	})
+
+	b.Run("stage/whole-pipeline", func(b *testing.B) {
+		b.SetBytes(int64(headerLen + len(recs)))
+
+		for i := 0; i < b.N; i++ {
+			stream, _, _, openErr := openUTXOSetFile(path, true)
+			require.NoError(b, openErr)
+
+			cutAndHandOn(b, io.MultiReader(io.LimitReader(stream.reader, int64(len(recs))), bytes.NewReader(footer)))
+			require.NoError(b, stream.Close())
+		}
+
+		report(b)
+	})
 }
 
 // BenchmarkSeederHeadersAndRows times the header pass, the block ID read and the lane rows of a seed

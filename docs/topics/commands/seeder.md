@@ -262,7 +262,10 @@ A compressed UTXO set (`<hash>.utxo-set.zst`) is the exception. Its sidecar is
 still `<hash>.utxo-set.sha256` and covers the uncompressed bytes, but it is
 checked during the import rather than first, so the set is not decompressed an
 extra time before the import. Each import pass still decompresses it, which is
-twice at the default `utxostore_utxoBatchSize` of 128. A mismatch fails the seed before `lastProcessed.dat` is written. Records
+twice at the default `utxostore_utxoBatchSize` of 128. Within a pass, the
+decompression and the checksum each run on a goroutine of their own, ahead of the
+one that cuts out the records, and hold at most 8 MiB of decompressed bytes between
+them (16 MiB over two passes). A mismatch fails the seed before `lastProcessed.dat` is written. Records
 stored by then may be corrupt, and a re-run keeps a record that already exists,
 so the seeder records in the block store that the import started
 (`seederImportIncomplete.dat`) and clears it once every pass has read the whole

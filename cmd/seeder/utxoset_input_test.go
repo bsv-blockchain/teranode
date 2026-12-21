@@ -1,6 +1,7 @@
 package seeder
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,7 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/klauspost/compress/zstd"
@@ -58,24 +65,634 @@ func piecePath(dir string, i int) string {
 	return filepath.Join(dir, fmt.Sprintf("piece_%04d.zst", i))
 }
 
+// largeSet is a compressed UTXO set whose uncompressed bytes are more than a
+// read-ahead pipeline holds, so a reader that stops early leaves the stages
+// with work still to do. It is built once: the pieces are the compressed bytes
+// of each 1 MiB of the plain set.
+type largeSet struct {
+	pieces    [][]byte
+	plainSize int
+	sum       string
+}
+
+const largeSetTxs = 100_000
+
+var (
+	largeSetOnce  sync.Once
+	largeSetBuilt largeSet
+)
+
+func buildLargeSet(t *testing.T) *largeSet {
+	t.Helper()
+
+	largeSetOnce.Do(func() {
+		plain := writeCompleteSnapshotFile(t, withDistinctOutputs(benchWrappers("large", largeSetTxs, 2000)))
+
+		data, err := os.ReadFile(plain)
+		require.NoError(t, err)
+
+		enc, err := zstd.NewWriter(nil)
+		require.NoError(t, err)
+
+		defer func() { _ = enc.Close() }()
+
+		const pieceSize = 1 << 20
+
+		for off := 0; off < len(data); off += pieceSize {
+			largeSetBuilt.pieces = append(largeSetBuilt.pieces, enc.EncodeAll(data[off:min(off+pieceSize, len(data))], nil))
+		}
+
+		require.Greater(t, len(data), 2*readAheadBlocks*readAheadBlockSize+(2<<20), "the set must hold more than both stages' blocks")
+
+		sum := sha256.Sum256(data)
+		largeSetBuilt.plainSize, largeSetBuilt.sum = len(data), hex.EncodeToString(sum[:])
+	})
+
+	require.NotEmpty(t, largeSetBuilt.pieces, "the large set failed to build in an earlier test")
+
+	return &largeSetBuilt
+}
+
+// write puts the set's pieces in a new directory and returns its path.
+func (l *largeSet) write(t *testing.T) string {
+	t.Helper()
+
+	dir := filepath.Join(t.TempDir(), compressedTestHash+".utxo-set"+compressedUTXOSetExtension)
+	require.NoError(t, os.Mkdir(dir, 0o700))
+
+	for i, piece := range l.pieces {
+		require.NoError(t, os.WriteFile(piecePath(dir, i), piece, 0o600))
+	}
+
+	return dir
+}
+
+// readAheadGoroutines counts the goroutines running a readAhead's loop, and
+// how many of those wait on a channel instead of reading their source. It
+// reads the goroutine stacks, so it needs nothing from the code under test.
+func readAheadGoroutines() (total, waiting int) {
+	buf := make([]byte, 1<<20)
+
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+
+		buf = make([]byte, 2*len(buf))
+	}
+
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if !strings.Contains(stack, "(*readAhead).loop(") {
+			continue
+		}
+
+		total++
+
+		if !strings.Contains(stack, "(*readAhead).fill(") {
+			waiting++
+		}
+	}
+
+	return total, waiting
+}
+
+// requireNoReadAheadGoroutines fails when a readAhead goroutine is running.
+// Close waits for its goroutine, so none may be left once the stream is closed.
+func requireNoReadAheadGoroutines(t *testing.T) {
+	t.Helper()
+
+	total, _ := readAheadGoroutines()
+	require.Zero(t, total, "a read-ahead goroutine outlived the stream")
+}
+
+// requireReadAheadsFull waits until exactly want read-ahead goroutines run and
+// every one waits on a channel, with its blocks full and nobody to take them,
+// and sees that for several samples in a row.
+func requireReadAheadsFull(t *testing.T, want int) {
+	t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+
+	for steady := 0; steady < 5; {
+		if time.Now().After(deadline) {
+			total, waiting := readAheadGoroutines()
+			t.Fatalf("the read-ahead goroutines never all waited: %d running, %d waiting, want %d", total, waiting, want)
+		}
+
+		time.Sleep(20 * time.Millisecond)
+
+		if total, waiting := readAheadGoroutines(); total == want && waiting == want {
+			steady++
+		} else {
+			steady = 0
+		}
+	}
+}
+
 // Close must stop the stream: a decoder left open would go on opening and
-// decompressing the remaining pieces for whoever still holds the reader.
+// decompressing the remaining pieces for whoever still holds the reader, and a
+// read-ahead goroutine left running would go on reading the decoder. Each case
+// closes the stream at one point, hashed or not, and nothing may be left running.
+// The large set holds more than the blocks can, so closing part-way through it
+// finds every goroutine waiting with full blocks.
 func TestUTXOSetStream_CloseStopsReading(t *testing.T) {
 	plain := writeCompleteSnapshotFile(t, benchWrappers("close", 3000, 0))
 	zstFile, _ := compressedSnapshot(t, plain, 0)
 	pieceDir, _ := compressedSnapshot(t, plain, 16<<10)
+	largeDir := buildLargeSet(t).write(t)
 
-	for _, path := range []string{plain, zstFile, pieceDir} {
-		s, err := openUTXOSetStream(path, false)
-		require.NoError(t, err)
-
-		_, err = s.reader.Peek(1)
-		require.NoError(t, err)
-		require.NoError(t, s.Close())
-
-		_, err = io.Copy(io.Discard, s.reader)
-		require.Error(t, err, path)
+	type point struct {
+		name string
+		open func(path string, hashIt bool) (*utxoSetStream, error)
+		then func(s *utxoSetStream) error
 	}
+
+	points := []point{
+		{"after peeking", openUTXOSetStream, func(s *utxoSetStream) error {
+			_, err := s.reader.Peek(1)
+
+			return err
+		}},
+		{"part-way through", openUTXOSetStream, func(s *utxoSetStream) error {
+			// A set shorter than 3 MiB ends here.
+			if _, err := io.CopyN(io.Discard, s.reader, 3<<20); err != io.EOF {
+				return err
+			}
+
+			return nil
+		}},
+		{"right after openUTXOSetFile", func(path string, hashIt bool) (*utxoSetStream, error) {
+			s, _, _, err := openUTXOSetFile(path, hashIt)
+
+			return s, err
+		}, func(*utxoSetStream) error { return nil }},
+	}
+
+	inputs := []struct{ name, path string }{
+		{"plain file", plain},
+		{"zst file", zstFile},
+		{"small piece directory", pieceDir},
+		{"large piece directory", largeDir},
+	}
+
+	for _, in := range inputs {
+		path := in.path
+
+		for _, hashIt := range []bool{false, true} {
+			for _, pt := range points {
+				t.Run(fmt.Sprintf("%s/hashed=%t/%s", in.name, hashIt, pt.name), func(t *testing.T) {
+					requireNoReadAheadGoroutines(t)
+
+					s, err := pt.open(path, hashIt)
+					require.NoError(t, err)
+
+					require.NoError(t, within(t, "reading to the point", func() error { return pt.then(s) }))
+
+					wantStages := 0
+					if isCompressedUTXOSet(path) {
+						wantStages = 1
+						if hashIt {
+							wantStages = 2
+						}
+					}
+
+					require.Len(t, s.stages, wantStages)
+
+					if path == largeDir && pt.name == "part-way through" {
+						requireReadAheadsFull(t, wantStages)
+					}
+
+					require.NoError(t, within(t, "Close", s.Close))
+
+					for _, stage := range s.stages {
+						select {
+						case <-stage.done:
+						default:
+							t.Fatal("Close returned while a read-ahead goroutine still ran")
+						}
+					}
+
+					requireNoReadAheadGoroutines(t)
+
+					err = within(t, "Read after Close", func() error {
+						_, copyErr := io.Copy(io.Discard, s.reader)
+
+						return copyErr
+					})
+					require.Error(t, err, in.name)
+				})
+			}
+		}
+	}
+}
+
+// Every form of the set reads back to the same bytes, hashed or not, and verify
+// holds the stream to its checksum: not before the stream has ended, whatever
+// the bytes read so far, and not when the checksum is wrong.
+func TestUTXOSetStream_VerifyNeedsTheEnd(t *testing.T) {
+	plain := writeCompleteSnapshotFile(t, benchWrappers("verify", 3000, 50))
+	want, err := os.ReadFile(plain)
+	require.NoError(t, err)
+
+	zstFile, sum := compressedSnapshot(t, plain, 0)
+	pieceDir, _ := compressedSnapshot(t, plain, 16<<10)
+
+	for _, in := range []struct{ name, path string }{{"plain file", plain}, {"zst file", zstFile}, {"piece directory", pieceDir}} {
+		path := in.path
+
+		t.Run(in.name, func(t *testing.T) {
+			s, err := openUTXOSetStream(path, true)
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, s.Close()) }()
+
+			_, err = s.reader.Peek(1)
+			require.NoError(t, err)
+			require.ErrorContains(t, s.verify(sum, path), "has not been read to its end")
+
+			got := make([]byte, 1000)
+			_, err = io.ReadFull(s.reader, got)
+			require.NoError(t, err)
+			require.ErrorContains(t, s.verify(sum, path), "has not been read to its end", "part-way through")
+
+			rest, err := io.ReadAll(s.reader)
+			require.NoError(t, err)
+			require.Equal(t, want, append(got, rest...))
+
+			require.NoError(t, s.verify(sum, path))
+			require.ErrorContains(t, s.verify(hex.EncodeToString(make([]byte, sha256.Size)), path), "checksum mismatch")
+		})
+	}
+}
+
+// within runs fn and fails the test, naming what, when it has not returned in five seconds.
+func within[T any](t *testing.T, what string, fn func() T) T {
+	t.Helper()
+
+	ch := make(chan T, 1)
+
+	go func() { ch <- fn() }()
+
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not return", what)
+
+		var zero T
+
+		return zero
+	}
+}
+
+// requireEnded fails unless the readAhead's goroutine has ended.
+func requireEnded(t *testing.T, r *readAhead) {
+	t.Helper()
+
+	select {
+	case <-r.done:
+	default:
+		t.Fatal("the read-ahead goroutine is still running")
+	}
+}
+
+type readResult struct {
+	data []byte
+	err  error
+}
+
+// drain reads r until it returns an error, and returns the bytes and that error as Read gave it.
+func drain(t *testing.T, r io.Reader) ([]byte, error) {
+	t.Helper()
+
+	res := within(t, "reading to the end", func() readResult {
+		var (
+			data []byte
+			buf  = make([]byte, 64<<10)
+		)
+
+		for {
+			n, err := r.Read(buf)
+			data = append(data, buf[:n]...)
+
+			if err != nil {
+				return readResult{data, err}
+			}
+		}
+	})
+
+	return res.data, res.err
+}
+
+// requireEndsWith fails unless Read returns exactly want, with no bytes, now and twice more.
+func requireEndsWith(t *testing.T, r io.Reader, want error) {
+	t.Helper()
+
+	for i := 0; i < 3; i++ {
+		res := within(t, "Read", func() readResult {
+			buf := make([]byte, 10)
+			n, err := r.Read(buf)
+
+			return readResult{buf[:n], err}
+		})
+
+		require.Empty(t, res.data)
+		require.True(t, res.err == want, "Read %d returned %v, want %v itself", i, res.err, want)
+	}
+}
+
+func patternBytes(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*131 + i>>8)
+	}
+
+	return b
+}
+
+// readerOfAtMost returns at most n bytes from each Read.
+type readerOfAtMost struct {
+	io.Reader
+	n int
+}
+
+func (r readerOfAtMost) Read(p []byte) (int, error) {
+	return r.Reader.Read(p[:min(len(p), r.n)])
+}
+
+// endingWith reads data, then returns err, alone or together with the last bytes.
+type endingWith struct {
+	data     []byte
+	err      error
+	withLast bool
+}
+
+func (e *endingWith) Read(p []byte) (int, error) {
+	n := copy(p, e.data)
+	e.data = e.data[n:]
+
+	if len(e.data) == 0 && (e.withLast || n == 0) {
+		return n, e.err
+	}
+
+	return n, nil
+}
+
+// stutter returns no bytes and no error empties times, then its data, then tail for ever;
+// a nil tail makes it return no bytes and no error for ever.
+type stutter struct {
+	empties int
+	data    []byte
+	tail    error
+}
+
+func (s *stutter) Read(p []byte) (int, error) {
+	if s.empties > 0 {
+		s.empties--
+
+		return 0, nil
+	}
+
+	if len(s.data) > 0 {
+		n := copy(p, s.data)
+		s.data = s.data[n:]
+
+		return n, nil
+	}
+
+	return 0, s.tail
+}
+
+// endless fills every Read, and counts them.
+type endless struct {
+	calls atomic.Int64
+}
+
+func (e *endless) Read(p []byte) (int, error) {
+	e.calls.Add(1)
+
+	return len(p), nil
+}
+
+// gated blocks its first Read until release is closed, and closes entered when that Read starts.
+type gated struct {
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func newGated() *gated {
+	return &gated{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gated) Read([]byte) (int, error) {
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+
+	return 0, io.EOF
+}
+
+// The bytes arrive intact whatever the source's read sizes and the size of the
+// set, including none, a part-filled last block, and more than all the blocks hold.
+func TestReadAhead_DeliversEveryByte(t *testing.T) {
+	sizes := []int{0, 1, readAheadBlockSize - 1, readAheadBlockSize, readAheadBlockSize + 1, 2 * readAheadBlockSize, readAheadBlocks*readAheadBlockSize + 12345, 2*readAheadBlocks*readAheadBlockSize + 7}
+
+	wrappers := []struct {
+		name    string
+		wrap    func(io.Reader) io.Reader
+		maxSize int
+	}{
+		{"whole reads", func(r io.Reader) io.Reader { return r }, 1 << 30},
+		{"short reads", func(r io.Reader) io.Reader { return readerOfAtMost{r, 7} }, 1 << 30},
+		{"one byte at a time", iotest.OneByteReader, readAheadBlockSize + 1},
+		{"data with EOF", iotest.DataErrReader, 1 << 30},
+	}
+
+	for _, w := range wrappers {
+		for _, size := range sizes {
+			if size > w.maxSize {
+				continue
+			}
+
+			t.Run(fmt.Sprintf("%s/%d bytes", w.name, size), func(t *testing.T) {
+				want := patternBytes(size)
+				r := newReadAhead(w.wrap(bytes.NewReader(want)))
+
+				defer func() { _ = r.Close() }()
+
+				got, err := drain(t, r)
+				require.True(t, err == io.EOF, "ended with %v, want io.EOF itself", err)
+				require.True(t, bytes.Equal(want, got), "the bytes differ")
+
+				requireEndsWith(t, r, io.EOF)
+			})
+		}
+	}
+}
+
+// A source's error arrives as it was, after every byte read before it, and stays,
+// io.EOF and io.ErrUnexpectedEOF each apart from the other. Bytes that come with
+// the error arrive first.
+func TestReadAhead_ErrorComesAfterTheBytesAndStays(t *testing.T) {
+	for _, want := range []error{io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe} {
+		for _, size := range []int{0, 5, readAheadBlockSize, readAheadBlockSize + 3, readAheadBlocks*readAheadBlockSize + 9} {
+			for _, withLast := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%v/%d bytes/with the last bytes=%t", want, size, withLast), func(t *testing.T) {
+					data := patternBytes(size)
+					r := newReadAhead(&endingWith{data: bytes.Clone(data), err: want, withLast: withLast})
+
+					defer func() { _ = r.Close() }()
+
+					got, err := drain(t, r)
+					require.True(t, err == want, "ended with %v, want %v itself", err, want)
+					require.True(t, bytes.Equal(data, got), "the bytes differ")
+
+					requireEndsWith(t, r, want)
+				})
+			}
+		}
+	}
+}
+
+// A source that returns nothing and no error does not make the reader spin for ever.
+func TestReadAhead_NoProgress(t *testing.T) {
+	cases := []struct {
+		name string
+		src  *stutter
+		want error
+		data string
+	}{
+		{"for ever from the start", &stutter{}, io.ErrNoProgress, ""},
+		{"for ever after some bytes", &stutter{data: []byte("abc")}, io.ErrNoProgress, "abc"},
+		{"a few times, then the set", &stutter{empties: readAheadMaxEmptyReads - 1, data: []byte("abc"), tail: io.EOF}, io.EOF, "abc"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newReadAhead(tc.src)
+
+			defer func() { _ = r.Close() }()
+
+			got, err := drain(t, r)
+			require.True(t, err == tc.want, "ended with %v, want %v itself", err, tc.want)
+			require.Equal(t, tc.data, string(got))
+		})
+	}
+}
+
+// Close stops the goroutine and waits for it, wherever the goroutine and the consumer are.
+func TestReadAhead_Close(t *testing.T) {
+	closeAndCheck := func(t *testing.T, r *readAhead) {
+		t.Helper()
+
+		require.NoError(t, within(t, "Close", r.Close))
+		requireEnded(t, r)
+		require.NoError(t, within(t, "a second Close", r.Close))
+		requireNoReadAheadGoroutines(t)
+	}
+
+	t.Run("every block full and the consumer slow", func(t *testing.T) {
+		src := &endless{}
+		r := newReadAhead(src)
+
+		requireReadAheadsFull(t, 1)
+		require.Equal(t, int64(readAheadBlocks), src.calls.Load(), "the goroutine reads one block for each block it owns, then waits")
+
+		closeAndCheck(t, r)
+		require.Equal(t, int64(readAheadBlocks), src.calls.Load())
+	})
+
+	t.Run("source slow", func(t *testing.T) {
+		src := newGated()
+		r := newReadAhead(src)
+		<-src.entered
+
+		closed := make(chan struct{})
+
+		go func() {
+			_ = r.Close()
+
+			close(closed)
+		}()
+
+		select {
+		case <-closed:
+			t.Fatal("Close returned while the source's Read was still running")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(src.release)
+		within(t, "Close once the source returned", func() struct{} { <-closed; return struct{}{} })
+		closeAndCheck(t, r)
+	})
+
+	t.Run("before any Read", func(t *testing.T) {
+		closeAndCheck(t, newReadAhead(&endless{}))
+	})
+
+	t.Run("after the end", func(t *testing.T) {
+		r := newReadAhead(bytes.NewReader(patternBytes(100)))
+
+		_, err := drain(t, r)
+		require.True(t, err == io.EOF)
+		closeAndCheck(t, r)
+	})
+
+	t.Run("after an error", func(t *testing.T) {
+		r := newReadAhead(&endingWith{data: patternBytes(100), err: io.ErrClosedPipe})
+
+		_, err := drain(t, r)
+		require.True(t, err == io.ErrClosedPipe)
+		closeAndCheck(t, r)
+	})
+
+	t.Run("Read after Close", func(t *testing.T) {
+		r := newReadAhead(&endless{})
+		buf := make([]byte, 10)
+
+		res := within(t, "Read", func() readResult { n, err := r.Read(buf); return readResult{buf[:n], err} })
+		require.NoError(t, res.err)
+		require.Len(t, res.data, 10)
+
+		closeAndCheck(t, r)
+
+		res = within(t, "Read after Close", func() readResult { n, err := r.Read(buf); return readResult{buf[:n], err} })
+		require.Empty(t, res.data)
+		require.ErrorIs(t, res.err, os.ErrClosed)
+	})
+
+	t.Run("a Read is waiting for a block", func(t *testing.T) {
+		src := newGated()
+		r := newReadAhead(src)
+		readDone := make(chan error, 1)
+
+		go func() {
+			_, err := r.Read(make([]byte, 10))
+			readDone <- err
+		}()
+
+		<-src.entered
+
+		closed := make(chan struct{})
+
+		go func() {
+			_ = r.Close()
+
+			close(closed)
+		}()
+
+		select {
+		case err := <-readDone:
+			require.ErrorIs(t, err, os.ErrClosed)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the waiting Read did not return after Close")
+		}
+
+		close(src.release)
+		within(t, "Close once the source returned", func() struct{} { <-closed; return struct{}{} })
+		closeAndCheck(t, r)
+	})
 }
 
 func TestFindUTXOSet(t *testing.T) {

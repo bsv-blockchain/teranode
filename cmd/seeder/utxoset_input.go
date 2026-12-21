@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -217,8 +218,210 @@ func (p *pieceReader) Close() error {
 	return err
 }
 
+const (
+	// readAheadBlockSize is how many bytes one readAhead block holds.
+	readAheadBlockSize = 1 << 20
+
+	// readAheadBlocks is how many blocks one readAhead owns, in all states:
+	// filled and waiting, being filled, being read. A compressed set runs two
+	// readAheads, one for the decompressed bytes and one behind the checksum, and
+	// an import runs two passes at the default utxostore_utxoBatchSize, so the
+	// blocks hold up to 4 x 1 MiB x 2 x 2 = 16 MiB.
+	readAheadBlocks = 4
+
+	// readAheadMaxEmptyReads is how many reads in a row may return no bytes and
+	// no error before the source is reported as making no progress, as bufio does.
+	readAheadMaxEmptyReads = 100
+)
+
+// readAheadBlock is one filled block, and the error that ended the source after it.
+type readAheadBlock struct {
+	buf []byte
+	n   int
+	err error
+}
+
+// readAhead reads its source on a goroutine of its own, into blocks, so a
+// consumer that is busy elsewhere finds the next bytes ready. Blocks pass
+// between the goroutine and the consumer over two channels and are reused, so
+// the memory is fixed: see readAheadBlocks.
+//
+// The source's error, io.EOF included, reaches the consumer unchanged, after
+// every byte read before it, and again on every later Read. The goroutine
+// waits on nothing but the source's own Read, the two channels and stop.
+type readAhead struct {
+	src  io.Reader
+	free chan []byte // blocks the goroutine may fill
+	full chan readAheadBlock
+	stop chan struct{}
+	done chan struct{} // closed once the goroutine has ended
+
+	closeOnce sync.Once
+	made      int // blocks made so far; the goroutine only
+
+	// The consumer's side, used only by Read.
+	cur    []byte // the unread bytes of the current block
+	curBuf []byte // the current block, to give back once cur is empty
+	sticky error  // the source's error, once its block has been read
+}
+
+func newReadAhead(src io.Reader) *readAhead {
+	r := &readAhead{
+		src:  src,
+		free: make(chan []byte, readAheadBlocks),
+		full: make(chan readAheadBlock, readAheadBlocks),
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+
+	go func() {
+		r.loop()
+		close(r.done)
+	}()
+
+	return r
+}
+
+// nextBlock returns an empty block, making one while fewer than readAheadBlocks
+// exist, or false when Close has been called. Blocks are made on demand, so a
+// stream read for its first bytes only does not allocate them all.
+func (r *readAhead) nextBlock() ([]byte, bool) {
+	select {
+	case buf := <-r.free:
+		return buf, true
+	default:
+	}
+
+	if r.made < readAheadBlocks {
+		r.made++
+
+		return make([]byte, readAheadBlockSize), true
+	}
+
+	select {
+	case buf := <-r.free:
+		return buf, true
+	case <-r.stop:
+		return nil, false
+	}
+}
+
+// fill reads the source into buf until buf is full or the source fails, so
+// every block but the last is full. It returns the bytes read and the error
+// that ended the read, if any. io.ReadFull is not used: it turns the source's
+// io.EOF into io.ErrUnexpectedEOF, and the consumer tells those apart.
+func (r *readAhead) fill(buf []byte) (int, error) {
+	n, empty := 0, 0
+
+	for n < len(buf) {
+		select {
+		case <-r.stop:
+			return n, os.ErrClosed
+		default:
+		}
+
+		read, err := r.src.Read(buf[n:])
+		n += read
+
+		if err != nil {
+			return n, err
+		}
+
+		if read > 0 {
+			empty = 0
+			continue
+		}
+
+		if empty++; empty >= readAheadMaxEmptyReads {
+			return n, io.ErrNoProgress
+		}
+	}
+
+	return n, nil
+}
+
+func (r *readAhead) loop() {
+	for {
+		select {
+		case <-r.stop:
+			return
+		default:
+		}
+
+		buf, ok := r.nextBlock()
+		if !ok {
+			return
+		}
+
+		n, err := r.fill(buf)
+
+		select {
+		case r.full <- readAheadBlock{buf: buf, n: n, err: err}:
+		case <-r.stop:
+			return
+		}
+
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Read copies from the current block, taking the next one when it is empty. It
+// returns the source's error after the last byte before it, and again on every
+// later call. After Close it returns os.ErrClosed without blocking, and a Read
+// that is waiting for a block when Close is called returns it too.
+func (r *readAhead) Read(p []byte) (int, error) {
+	select {
+	case <-r.stop:
+		return 0, os.ErrClosed
+	default:
+	}
+
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	for len(r.cur) == 0 {
+		if r.curBuf != nil {
+			r.free <- r.curBuf // never blocks: only readAheadBlocks blocks exist
+			r.curBuf = nil
+		}
+
+		if r.sticky != nil {
+			return 0, r.sticky
+		}
+
+		select {
+		case blk := <-r.full:
+			r.cur, r.curBuf, r.sticky = blk.buf[:blk.n], blk.buf, blk.err
+		case <-r.stop:
+			return 0, os.ErrClosed
+		}
+	}
+
+	n := copy(p, r.cur)
+	r.cur = r.cur[n:]
+
+	return n, nil
+}
+
+// Close stops the goroutine and waits until it has ended, so nothing it reads
+// from is in use afterwards. It is safe to call at any moment and more than once.
+func (r *readAhead) Close() error {
+	r.closeOnce.Do(func() { close(r.stop) })
+
+	<-r.done
+
+	return nil
+}
+
 // utxoSetDecoder keeps the decoder's terminal error even when the record
-// reader treats io.ErrUnexpectedEOF as the snapshot footer boundary.
+// reader treats io.ErrUnexpectedEOF as the snapshot footer boundary. err is
+// written by whichever goroutine reads the decoder, which is a readAhead's
+// goroutine in a stream, so a reader may look at it only after it has seen the
+// end of the stream: the end reaches it over the readAhead's channel, after the
+// write.
 type utxoSetDecoder struct {
 	decoder *zstd.Decoder
 	err     error
@@ -235,16 +438,27 @@ func (d *utxoSetDecoder) Read(b []byte) (int, error) {
 
 // utxoSetStream reads the uncompressed bytes of a UTXO set, from a plain file
 // or through a zstd decoder, optionally hashing every byte it reads.
+//
+// A compressed set is decompressed on one goroutine and, when hashed, checksummed
+// on a second, each ahead of the goroutine that cuts the records out, so the
+// three run side by side. A plain file is read on the caller's goroutine, as it
+// can be a named pipe, whose blocked read cannot be stopped.
 type utxoSetStream struct {
 	reader  *bufio.Reader
 	file    *os.File // the plain file, so the footer can be read by seeking; nil when compressed
 	close   func() error
 	decoder *utxoSetDecoder // nil for a plain file
 	sum     hash.Hash       // nil unless the stream is being hashed
+	stages  []*readAhead    // innermost first; empty for a plain file
 }
 
 // openUTXOSetStream opens the UTXO set at path (see findUTXOSet). With hashIt,
-// every byte the reader consumes is also fed to a SHA-256 for verify.
+// every byte of the stream is also fed to a SHA-256 for verify. For a compressed
+// set the bytes flow
+//
+//	pieces -> zstd decoder -> readAhead -> (hashing) SHA-256 -> readAhead -> bufio
+//
+// where each readAhead's goroutine runs everything before its arrow.
 func openUTXOSetStream(path string, hashIt bool) (*utxoSetStream, error) {
 	s := &utxoSetStream{}
 
@@ -264,10 +478,23 @@ func openUTXOSetStream(path string, hashIt bool) (*utxoSetStream, error) {
 		}
 
 		s.decoder = &utxoSetDecoder{decoder: dec}
-		src = s.decoder
 		s.close = func() error {
 			dec.Close()
 			return pr.Close()
+		}
+
+		decompressed := newReadAhead(s.decoder)
+		s.stages = append(s.stages, decompressed)
+		src = decompressed
+
+		if hashIt {
+			// The outer goroutine hashes what the inner one decompressed. It writes
+			// s.sum up to the end of the stream, and verify reads it only once the
+			// reader has seen that end, which arrives after the last write.
+			s.sum = sha256.New()
+			checksummed := newReadAhead(io.TeeReader(decompressed, s.sum))
+			s.stages = append(s.stages, checksummed)
+			src = checksummed
 		}
 	} else {
 		f, err := os.Open(path)
@@ -276,11 +503,11 @@ func openUTXOSetStream(path string, hashIt bool) (*utxoSetStream, error) {
 		}
 
 		src, s.file, s.close = f, f, f.Close
-	}
 
-	if hashIt {
-		s.sum = sha256.New()
-		src = io.TeeReader(src, s.sum)
+		if hashIt {
+			s.sum = sha256.New()
+			src = io.TeeReader(src, s.sum)
+		}
 	}
 
 	s.reader = bufio.NewReader(src)
@@ -299,15 +526,36 @@ func (s *utxoSetStream) footerSource() io.Reader {
 	return s.file
 }
 
-// Close releases the file or the decoder and its open piece.
+// Close stops the read-ahead goroutines, outer one first, and waits for each,
+// then releases the file or the decoder and its open piece. The outer goroutine
+// may be waiting for the inner one, which still runs then, so it ends. The
+// decoder and the piece reader are closed only once nothing reads them: closing
+// the decoder under a goroutine that reads it is a data race.
 func (s *utxoSetStream) Close() error {
+	for i := len(s.stages) - 1; i >= 0; i-- {
+		_ = s.stages[i].Close()
+	}
+
 	return s.close()
 }
 
-// verify compares the SHA-256 of every byte read with expected. The caller
-// must have read the stream to its end: readUTXOFrames does when it finds the
-// footer, since the footer is the last 16 bytes of the stream.
+// verify compares the SHA-256 of every byte of the stream with expected. The
+// stream must have ended: readUTXOFrames has read it to its end when it finds the
+// footer, since the footer is the last 16 bytes of the stream. A stream that has
+// not ended is an error and is not hashed, because the hash would then cover a
+// prefix, and the goroutine that writes the hash may still be writing it. When the
+// reader has seen the end, that goroutine has written its last byte: the end
+// reached the reader over a channel, after the write.
 func (s *utxoSetStream) verify(expected, path string) error {
+	_, err := s.reader.Peek(1)
+	if err == nil {
+		return errors.NewProcessingError("the stream of %s has not been read to its end, so its checksum cannot be verified", path)
+	}
+
+	if err != io.EOF {
+		return errors.NewProcessingError("the stream of %s did not end cleanly, so its checksum cannot be verified", path, err)
+	}
+
 	actual := hex.EncodeToString(s.sum.Sum(nil))
 	if actual != expected {
 		return errors.NewProcessingError("checksum mismatch for %s: its sidecar says %s, the uncompressed stream hashes to %s", path, expected, actual)
