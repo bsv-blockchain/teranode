@@ -5,7 +5,9 @@ name: nightly-chain-integrity-stack
 # node's block header; every height is compared across all nodes. That is phase 1, which the
 # schedule runs. Phases 2 (the broadcaster end-to-end suite) and 3 (chaos-test's library) run on
 # the same stack when asked for: a dispatch's phases input, or the repository variable
-# NIGHTLY_PHASES. See compose/chaostest/nightly.sh and compose/MULTINODE.md.
+# NIGHTLY_PHASES. Phase 4, the block-assembly suite (suites/ba-nightly.txt, about two hours on its
+# own stack, the image built with the failpoints tag), runs only when asked for, best alone:
+# phases=4. See compose/chaostest/nightly.sh and compose/MULTINODE.md.
 on:
   schedule:
     - cron: '0 5 * * *'  # after nightly_tests (02:00) and fuzz (04:00), which share the runner pool
@@ -16,7 +18,7 @@ on:
         type: boolean
         default: false
       phases:
-        description: 'Phases to run (1 integrity, 2 broadcaster e2e, 3 chaos library)'
+        description: 'Phases to run (1 integrity, 2 broadcaster e2e, 3 chaos library, 4 block assembly; run 4 alone)'
         default: '1'
       chaos_test_repo:
         description: 'chaos-test repository (default: env.CHAOS_TEST_REPO)'
@@ -51,7 +53,7 @@ jobs:
     # own runner's label, e.g. chaos-stack (a JSON list such as ["self-hosted","chaos-stack"] also
     # works), which takes precedence over both.
     runs-on: ${{ vars.NIGHTLY_RUNNER && (startsWith(vars.NIGHTLY_RUNNER, '[') && fromJSON(vars.NIGHTLY_RUNNER) || vars.NIGHTLY_RUNNER) || (github.ref == 'refs/heads/main' && 'bsva-aws-x64-16-od' || 'bsva-aws-x64-16') }}
-    timeout-minutes: 180  # the phase time boxes (70 + 35 + 45 min) plus build and stack start
+    timeout-minutes: 360  # the phase time boxes (70 + 35 + 45 min, or 150 for phase 4) plus build and stack start
     env:
       CHAOS_TEST_DIR: ${{ github.workspace }}/chaos-test
       HAS_COINBASE_TOKEN: ${{ secrets.TERANODE_COINBASE_TOKEN != '' }}

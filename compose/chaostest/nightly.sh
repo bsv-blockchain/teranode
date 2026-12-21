@@ -7,6 +7,9 @@
 #            path checked on every node). Runs under blaster load when a blaster is available.
 #   phase 2  broadcaster end-to-end suite
 #   phase 3  chaos-test's scenario library
+#   phase 4  block assembly: suites/ba-nightly.txt on its own stack, nodes on BA_NODE_PROFILE;
+#            not in the default phases (about two hours, and the image is built with the
+#            failpoints tag, which phases 1-3 should not test)
 #
 # Writes everything to data/nightly/<run>/ (junit.xml, summary.md, run records, container
 # logs, diagnostics) and exits non-zero only for failures not listed in
@@ -22,7 +25,7 @@ SUITES="$SCRIPT_DIR/suites"
 usage() {
   cat <<'EOF'
 Usage: compose/chaostest/nightly.sh [options]
-  --phases 1,2,3    phases to run (default 1,2,3)
+  --phases 1,2,3    phases to run (default 1,2,3; 4 is the block-assembly suite)
   --quick           short phase 1 only (about 15 minutes): a smoke run of the whole pipeline
   --no-build        use the existing teranode:latest and orchestrator images
   --cover           build teranode:latest coverage-instrumented and report per-service Go
@@ -59,7 +62,10 @@ else
   integrity_params=(--param phaseSeconds=480 --param calmSeconds=240 --param faultSeconds=120)
 fi
 # Time boxes (seconds) per phase; a phase over its box is stopped and reported.
-box_1=4200 box_2=2100 box_3=2700
+box_1=4200 box_2=2100 box_3=2700 box_4=9000
+# Phase 4's node settings: node 1 on main's new block-assembly paths, node 2 on lanes at
+# shadow-strict, node 3 the default slow path (see compose/cmd/gennodes/nodeprofiles.go).
+ba_node_profile="${BA_NODE_PROFILE:-1=ba-newarch,2=ba-disk+ba-lanes-cap,3=ba-bounded}"
 $quick && box_1=1800
 blaster=false
 if [[ -n "${BLASTER_BIN:-}" || -d "$REPO_ROOT/../teranode-coinbase" ]]; then blaster=true; fi
@@ -72,6 +78,7 @@ if $dry; then
   has_phase 1 && note "phase 1: scenario run --suite chain-integrity-nightly --reset ${integrity_params[*]}$($blaster && echo ' --under-load default')  (box ${box_1}s)"
   has_phase 2 && note "phase 2: scenario run --suite broadcaster-e2e --reset  (box ${box_2}s)"
   has_phase 3 && note "phase 3: scenario run --suite chaos-library --reset; svnode-dust-policy after a 110-block pre-mine  (box ${box_3}s)"
+  has_phase 4 && note "phase 4: stack up a --node-profile $ba_node_profile; scenario run --suite ba-nightly --reset  (box ${box_4}s; image built with failpoints)"
   exit 0
 fi
 
@@ -183,9 +190,13 @@ if $build; then
   note "building teranode:latest and the orchestrator image"
   # A plain docker build, as the Makefile's chain-integrity targets do: 'multinode.sh build'
   # needs a stack that 'up' has generated, which a fresh runner does not have.
+  # Phase 4's scenarios arm failpoints, which only a failpoints build has.
+  tags=()
+  $cover && tags+=(coverflush)
+  has_phase 4 && tags+=(failpoints)
   cover_args=()
-  $cover && cover_args=(--build-arg "COVER_FLAGS=-cover -covermode=atomic -coverpkg=github.com/bsv-blockchain/teranode/..."
-    --build-arg EXTRA_BUILD_TAGS=coverflush)
+  $cover && cover_args=(--build-arg "COVER_FLAGS=-cover -covermode=atomic -coverpkg=github.com/bsv-blockchain/teranode/...")
+  ((${#tags[@]})) && cover_args+=(--build-arg "EXTRA_BUILD_TAGS=$(IFS=,; echo "${tags[*]}")")
   if ! { docker build -t teranode:latest ${cover_args[@]+"${cover_args[@]}"} "$REPO_ROOT" && "$MULTINODE" sim build; } >"$OUT/build.log" 2>&1; then
     echo "error: build failed; see $OUT/build.log" >&2
     python3 -I "$SCRIPT_DIR/nightly_report.py" "$OUT" "$SUITES/known-failures.txt" "$previous" --error "build failed" || true
@@ -207,7 +218,14 @@ fi
 
 note "bringing up Stack A on a new chain"
 $CTL stack down a >"$OUT/stack-up.log" 2>&1 || true
-if ! $CTL stack up a >>"$OUT/stack-up.log" 2>&1; then
+# With phase 4 alone, the first stack is already phase 4's.
+stack_args=()
+ba_restack=true
+if ! has_phase 1 && ! has_phase 2 && ! has_phase 3; then
+  stack_args=(--node-profile "$ba_node_profile")
+  ba_restack=false
+fi
+if ! $CTL stack up a ${stack_args[@]+"${stack_args[@]}"} >>"$OUT/stack-up.log" 2>&1; then
   echo "error: stack up failed; see $OUT/stack-up.log" >&2
   python3 -I "$SCRIPT_DIR/nightly_report.py" "$OUT" "$SUITES/known-failures.txt" "$previous" --error "stack up failed" || true
   exit 1
@@ -236,6 +254,12 @@ if has_phase 3; then
   phase 3 "$box_3" bash -c '"$1" scenario run --suite chaos-library --reset; a=$?
     "$1" stack reset && "$2" generate 1,110 && "$1" scenario run svnode-dust-policy; b=$?
     exit $((a || b))' _ "$CTL" "$MULTINODE"
+fi
+if has_phase 4; then
+  # Its own stack: the node profiles change settings, so the stack is generated again.
+  expect_suite 4 ba-nightly
+  phase 4 "$box_4" bash -c 'if $3; then "$1" stack down a; "$1" stack up a --node-profile "$2" || exit 1; fi
+    "$1" scenario run --suite ba-nightly --reset' _ "$CTL" "$ba_node_profile" "$ba_restack"
 fi
 
 # --- evidence ---------------------------------------------------------------------------------------
