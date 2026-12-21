@@ -277,6 +277,9 @@ func TestRunLaneReopen(t *testing.T) {
 // A store a build that wrote no coinbase rows completed gets them when the command runs again, and
 // stays complete throughout; a dry run adds none, and a block whose mined step has not run is left.
 func TestRunLaneConversionAddsCoinbaseRowsToACompleteStore(t *testing.T) {
+	conversionRowBatch = 1
+	t.Cleanup(func() { conversionRowBatch = 1_000 })
+
 	c := newLaneConversionHarness(t)
 	_, unfinished := c.storeBlock(false, true)
 	c.completeWithoutFill()
@@ -314,6 +317,9 @@ func TestRunLaneConversionAddsCoinbaseRowsToACompleteStore(t *testing.T) {
 // The run that completes a segment adds each block's coinbase row first, so a run killed in the fill
 // leaves the segment unfinished and the next run completes it; a dry run and --count-only add none.
 func TestRunLaneConversionFillsCoinbaseRowsBeforeCompleting(t *testing.T) {
+	conversionRowBatch = 1
+	t.Cleanup(func() { conversionRowBatch = 1_000 })
+
 	for _, writes := range []bool{false, true} {
 		name := "a store that writes nothing"
 		if writes {
@@ -330,6 +336,9 @@ func TestRunLaneConversionFillsCoinbaseRowsBeforeCompleting(t *testing.T) {
 					opts.manifest = filepath.Join(c.dir, "m")
 				}
 
+				// A run reads and writes through the store the command gives it.
+				src = laneConversionSource(src, &dryRunRows{laneConversionChain: src}, !opts.dryRun && !opts.countOnly)
+
 				if writes {
 					opts.writes, opts.writer = true, store
 					return c.runWith(src, store.scan(), opts)
@@ -338,22 +347,27 @@ func TestRunLaneConversionFillsCoinbaseRowsBeforeCompleting(t *testing.T) {
 				return c.runWith(src, c.scan(), opts)
 			}
 
+			var (
+				out string
+				err error
+			)
+
 			if writes {
-				// The run that writes stops before the segment is complete.
-				out, err := run(c.chain, laneConversionOptions{})
+				// A dry run says what a run would number, and writes nothing.
+				out, err = run(c.chain, laneConversionOptions{dryRun: true})
 				require.NoError(t, err, out)
-				require.Contains(t, out, "wrote ")
-				require.False(t, c.finished())
+				require.Contains(t, out, "dry run: a run would number 1 transactions")
 			} else {
-				out, err := run(c.chain, laneConversionOptions{countOnly: true, manifest: filepath.Join(c.dir, "count")})
+				out, err = run(c.chain, laneConversionOptions{countOnly: true, manifest: filepath.Join(c.dir, "count")})
 				require.NoError(t, err, out)
 				require.Contains(t, out, "count only")
+
+				out, err = run(c.chain, laneConversionOptions{dryRun: true})
+				require.NoError(t, err, out)
+				require.Contains(t, out, "would record conversion segment 1")
+				require.Contains(t, out, "2 would be added, 0 left for the mined step")
 			}
 
-			out, err := run(c.chain, laneConversionOptions{dryRun: true})
-			require.NoError(t, err, out)
-			require.Contains(t, out, "would record conversion segment 1")
-			require.Contains(t, out, "2 would be added, 0 left for the mined step")
 			require.False(t, c.finished())
 			require.Nil(t, c.coinbaseRow(c.first))
 			require.Nil(t, c.coinbaseRow(c.second))
@@ -1225,6 +1239,32 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, execute(nil), out.String())
 	require.Contains(t, out.String(), "dry run: a run would number 1 transactions")
 	require.Empty(t, w.segments())
+
+	// A run without --dry-run writes the coinbase rows through the blockchain store itself, and a dry
+	// run and a count read through the view that refuses a write.
+	pickLaneConversionScan = restoreConversionScan
+
+	e := newLaneConversionHarness(t)
+	openLaneConversionChain = func(ulogger.Logger, *settings.Settings) (laneConversionChain, error) {
+		return noCloseChain{e.chain}, nil
+	}
+	pickLaneAuditScan = func(context.Context, ulogger.Logger, *settings.Settings, *laneAuditFlags, func(string)) (laneAuditScan, func(), error) {
+		return e.scan(), func() {}, nil
+	}
+
+	out.Reset()
+
+	execute = laneConversionExecute(ulogger.TestLogger{}, &settings.Settings{}, f, &out)
+
+	require.NoError(t, fs.Parse([]string{"--dry-run", "--manifest", filepath.Join(e.dir, "m")}))
+	require.NoError(t, execute(nil), out.String())
+	require.Empty(t, e.segments())
+	require.Nil(t, e.coinbaseRow(e.first))
+
+	require.NoError(t, fs.Parse([]string{"--dry-run=false", "--manifest", filepath.Join(e.dir, "m")}))
+	require.NoError(t, execute(nil), out.String())
+	require.True(t, e.finished(), out.String())
+	e.requireCoinbaseRows()
 }
 
 // The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store

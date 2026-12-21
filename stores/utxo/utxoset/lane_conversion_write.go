@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,36 +138,209 @@ UPDATE spend_journal t SET lane_position = hit.val
 // lanePositionWrites are the position writes by table. The unspent outputs are the coin step's.
 // The identity rows' write, laneConvertIdentSQL, takes the leaf as a scalar and runs once per leaf
 // group, the shape every identity statement takes (setLockedIdentSQL), with no join: each row picks
-// its value by its place in the txid array, a linear search over one leaf group's few hundred txids.
+// its value by its place in the txid array, a linear search over one batch's txids.
 var lanePositionWrites = []struct{ table, sql string }{
 	{"tx_mined", laneConvertMinedSQL},
 	{"preserved_parent", laneConvertPreservedSQL},
 	{"spend_journal", laneConvertJournalSQL},
 }
 
-// WriteLanePositions writes each transaction's position on every row of it that holds none, in
-// batches of LaneConversionBatch transactions, each batch one database transaction over the four
-// record and journal tables, and returns how many rows it set by table. A position that is not
-// valid is refused before anything is written.
-func WriteLanePositions(ctx context.Context, pool *pgxpool.Pool, items []LanePosition) (LaneWriteCounts, error) {
-	for _, it := range items {
-		if err := lane.CheckPosition(it.Position); err != nil {
-			return nil, errors.NewProcessingError("[utxoset] position of %s", it.TxID, err)
+// laneRecordFlushLimit is how many txids WriteLaneRecordPositions keeps before it writes them. A
+// variable so a test can lower it.
+var laneRecordFlushLimit = 16_000_000
+
+// laneRecordWriters is how many batches WriteLaneRecordPositions writes at once.
+const laneRecordWriters = 8
+
+// laneRecordTables are the tables whose rows WriteLaneRecordPositions fills.
+var laneRecordTables = []string{"tx_ident", "tx_mined", "preserved_parent", "spend_journal"}
+
+// WriteLaneRecordPositions gives each row of tx_ident, tx_mined, preserved_parent and spend_journal
+// that holds no position the position source names for its transaction. It reads the txids of
+// those rows once, from one connection, and keeps them by leaf. Each time laneRecordFlushLimit are
+// kept, and at the end, it flushes: for each leaf in turn it sorts the txids, drops repeats, loads
+// the leaf's positions and writes LaneConversionBatch transactions per statement, up to
+// laneRecordWriters statements at once. A row read after an earlier flush wrote its transaction is
+// looked up again and nothing is written for it. The unspent outputs are left. It returns how many
+// rows it set by table and how many txids the source holds no position for, counted once per flush
+// that reads the txid, which the audit reports. A store seeded without seeding=true holds hundreds
+// of millions of rows without a position and is written in many flushes, slowly.
+func WriteLaneRecordPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, out io.Writer) (LaneWriteCounts, int64, error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, 0, errors.NewStorageError("[utxoset] acquire a connection to read the rows without a position", err)
+	}
+
+	defer conn.Release()
+
+	var (
+		kept    [NumLeaves][]chainhash.Hash
+		nKept   int
+		written = LaneWriteCounts{}
+		missing int64
+		flushes int
+	)
+
+	for _, table := range laneRecordTables {
+		written[table] = 0
+	}
+
+	flush := func() error {
+		for leaf := range kept {
+			if len(kept[leaf]) == 0 {
+				continue
+			}
+
+			counts, none, wErr := writeLeafRecordPositions(ctx, pool, int16(leaf), kept[leaf], source) //nolint:gosec // a leaf index fits
+
+			written.Add(counts)
+
+			missing += none
+			kept[leaf] = nil
+
+			if wErr != nil {
+				return wErr
+			}
+		}
+
+		nKept = 0
+		flushes++
+
+		_, _ = fmt.Fprintf(out, "write: record positions: flush %d done, rows set so far %s, txids without a position so far %d\n", flushes, formatLaneCounts(written), missing)
+
+		return nil
+	}
+
+	for _, table := range laneRecordTables {
+		if err = readRowsWithoutPosition(ctx, conn, table, func(txid chainhash.Hash) error {
+			leaf := LeafFor(txid[:])
+			kept[leaf] = append(kept[leaf], txid)
+
+			if nKept++; nKept < laneRecordFlushLimit {
+				return nil
+			}
+
+			return flush()
+		}); err != nil {
+			return written, missing, err
 		}
 	}
 
-	written := LaneWriteCounts{}
-
-	for start := 0; start < len(items); start += LaneConversionBatch {
-		counts, err := writeLanePositionBatch(ctx, pool, items[start:min(start+LaneConversionBatch, len(items))])
-		if err != nil {
-			return written, err
+	if nKept > 0 {
+		if err = flush(); err != nil {
+			return written, missing, err
 		}
-
-		written.Add(counts)
 	}
 
-	return written, nil
+	return written, missing, nil
+}
+
+// formatLaneCounts is c as "table n" pairs in table order.
+func formatLaneCounts(c LaneWriteCounts) string {
+	parts := make([]string, 0, len(laneRecordTables))
+
+	for _, table := range laneRecordTables {
+		parts = append(parts, fmt.Sprintf("%s %d", table, c[table]))
+	}
+
+	return strings.Join(parts, ", ")
+}
+
+// readRowsWithoutPosition calls each with the txid of every row of table that holds no position. The
+// rows are read from one snapshot; each may be called while an earlier call writes.
+func readRowsWithoutPosition(ctx context.Context, conn *pgxpool.Conn, table string, each func(chainhash.Hash) error) error {
+	rows, err := conn.Query(ctx, "SELECT txid FROM "+table+" WHERE lane_position IS NULL")
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read the %s rows without a position", table, err)
+	}
+
+	defer rows.Close()
+
+	for rows.Next() {
+		var txid []byte
+		if err = rows.Scan(&txid); err != nil {
+			return errors.NewStorageError("[utxoset] read a txid of %s", table, err)
+		}
+
+		hash, hErr := chainhash.NewHash(txid)
+		if hErr != nil {
+			return errors.NewProcessingError("[utxoset] %s holds a txid of %d bytes", table, len(txid), hErr)
+		}
+
+		if err = each(*hash); err != nil {
+			return err
+		}
+	}
+
+	if err = rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset] read the %s rows without a position", table, err)
+	}
+
+	return nil
+}
+
+// writeLeafRecordPositions writes the positions the source names for one leaf's txids, sorted and
+// without repeats, and returns the rows set and how many txids the source holds none for.
+func writeLeafRecordPositions(ctx context.Context, pool *pgxpool.Pool, leaf int16, txids []chainhash.Hash, source CoinSource) (LaneWriteCounts, int64, error) {
+	slices.SortFunc(txids, func(a, b chainhash.Hash) int { return bytes.Compare(a[:], b[:]) })
+	txids = slices.Compact(txids)
+
+	positions, err := source(ctx, leaf)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var (
+		mu      sync.Mutex
+		written = LaneWriteCounts{}
+		missing int64
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(laneRecordWriters)
+
+	for start := 0; start < len(txids) && gctx.Err() == nil; start += LaneConversionBatch {
+		items := make([]LanePosition, 0, min(LaneConversionBatch, len(txids)-start))
+
+		for _, txid := range txids[start:min(start+LaneConversionBatch, len(txids))] {
+			position, ok := positions.Position(txid)
+			if !ok {
+				missing++
+				continue
+			}
+
+			if cErr := lane.CheckPosition(position); cErr != nil {
+				_ = g.Wait()
+				return written, missing, errors.NewProcessingError("[utxoset] position of %s", txid, cErr)
+			}
+
+			items = append(items, LanePosition{TxID: txid, Position: position})
+		}
+
+		if len(items) == 0 {
+			continue
+		}
+
+		g.Go(func() error {
+			counts, wErr := writeLanePositionBatch(gctx, pool, items)
+			if wErr != nil {
+				return wErr
+			}
+
+			mu.Lock()
+			written.Add(counts)
+			mu.Unlock()
+
+			return nil
+		})
+	}
+
+	err = g.Wait()
+	if err == nil {
+		err = ctx.Err()
+	}
+
+	return written, missing, err
 }
 
 func writeLanePositionBatch(ctx context.Context, pool *pgxpool.Pool, items []LanePosition) (LaneWriteCounts, error) {

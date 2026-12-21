@@ -61,6 +61,21 @@ func (p testCoinPositions) source(_ context.Context, leaf int16) (CoinPositions,
 	return out, nil
 }
 
+// countingPositions counts the lookups made of each txid, as the source's callers may make them at once.
+type countingPositions struct {
+	CoinPositions
+	mu      *sync.Mutex
+	lookups map[chainhash.Hash]int
+}
+
+func (c countingPositions) Position(txid chainhash.Hash) (uint64, bool) {
+	c.mu.Lock()
+	c.lookups[txid]++
+	c.mu.Unlock()
+
+	return c.CoinPositions.Position(txid)
+}
+
 // positionsOf is every lane position a table holds for a transaction, NULL as lane.None.
 func positionsOf(t *testing.T, ctx context.Context, s *Store, table string, tx *bt.Tx) []uint64 {
 	t.Helper()
@@ -105,77 +120,136 @@ func copyOf(t *testing.T, ctx context.Context, s *Store, table string, tx *bt.Tx
 	return positions
 }
 
-// The conversion writes a position on each record and journal row of a transaction that holds none,
-// never over one a row holds, and leaves the unspent outputs; run again, it writes nothing.
-func TestWriteLanePositionsUtxoset(t *testing.T) {
-	// Sequential: it sets LaneConversionBatch, which parallel tests read.
+// The conversion gives each record and journal row without a position the source's for its
+// transaction, never over a held one, leaves the unspent outputs and counts a txid the source lacks.
+// A run again writes nothing, and a flush of one or two txids gives the same result.
+func TestWriteLaneRecordPositionsUtxoset(t *testing.T) {
+	// Sequential: it sets LaneConversionBatch and the flush limit, which parallel tests read.
+	t.Cleanup(func() { LaneConversionBatch, laneRecordFlushLimit = 5_000, 16_000_000 })
+
+	for _, limit := range []int{16_000_000, 1, 2} {
+		t.Run(fmt.Sprintf("flush limit %d", limit), func(t *testing.T) {
+			LaneConversionBatch, laneRecordFlushLimit = 2, limit
+
+			s, ctx := newLaneCopyStore(t)
+			pool := laneConversionPool(t, ctx, s)
+
+			mined := utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}
+			parent, minedTx, kept := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
+
+			_, err := s.Create(ctx, parent, 100)
+			require.NoError(t, err)
+			_, err = s.Create(ctx, minedTx, 100, utxo.WithMinedBlockInfo(mined))
+			require.NoError(t, err)
+			_, err = s.Create(ctx, kept, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
+			require.NoError(t, err)
+
+			// Spending the parent's first output moves it to the spend journal; the child is no source's.
+			child := childOf(t, parent, 0)
+			_, _, err = s.SpendAndCreate(ctx, child, 101)
+			require.NoError(t, err)
+
+			// A transaction whose identity row has none but whose journal row holds one keeps that one.
+			split := mkTx(t, 2, 8_000)
+			_, err = s.Create(ctx, split, 100)
+			require.NoError(t, err)
+			_, _, err = s.SpendAndCreate(ctx, childOf(t, split, 0), 101)
+			require.NoError(t, err)
+
+			tag, err := s.pool.Exec(ctx, `UPDATE spend_journal SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(3, 8)), split.TxIDChainHash()[:])
+			require.NoError(t, err)
+			require.Equal(t, int64(1), tag.RowsAffected())
+
+			// And one whose identity row holds a position but whose journal row holds none: the journal row
+			// is read, and the identity row keeps its own.
+			held := mkTx(t, 2, 9_000)
+			_, err = s.Create(ctx, held, 100, utxo.WithLanePosition(lane.Pack(3, 6)))
+			require.NoError(t, err)
+			_, _, err = s.SpendAndCreate(ctx, childOf(t, held, 0), 101)
+			require.NoError(t, err)
+
+			tag, err = s.pool.Exec(ctx, `UPDATE spend_journal SET lane_position = NULL WHERE txid = $1`, held.TxIDChainHash()[:])
+			require.NoError(t, err)
+			require.Equal(t, int64(1), tag.RowsAffected())
+
+			source := testCoinPositions{
+				*parent.TxIDChainHash():  lane.Pack(lane.BackfillLane, 2),
+				*minedTx.TxIDChainHash(): lane.Pack(lane.BackfillLane, 3),
+				*split.TxIDChainHash():   lane.Pack(lane.BackfillLane, 20),
+				*held.TxIDChainHash():    lane.Pack(lane.BackfillLane, 30),
+			}
+
+			var (
+				mu      sync.Mutex
+				lookups = map[chainhash.Hash]int{}
+			)
+
+			counted := func(ctx context.Context, leaf int16) (CoinPositions, error) {
+				positions, sErr := source.source(ctx, leaf)
+				return countingPositions{CoinPositions: positions, mu: &mu, lookups: lookups}, sErr
+			}
+
+			counts, missing, err := WriteLaneRecordPositions(ctx, pool, counted, io.Discard)
+			require.NoError(t, err)
+			require.Equal(t, LaneWriteCounts{"tx_ident": 2, "tx_mined": 1, "preserved_parent": 0, "spend_journal": 2}, counts)
+
+			if limit > 2 {
+				// The parent's identity and journal rows are read in one flush, which asks for it once.
+				require.Equal(t, 1, lookups[*parent.TxIDChainHash()], "a txid read twice is looked up once")
+			}
+			require.Equal(t, int64(3), missing, "the children's identity rows have no position in the source, and a row holding one is not read")
+			require.Equal(t, []uint64{lane.Pack(3, 6)}, positionsOf(t, ctx, s, "tx_ident", held), "a held position stays")
+			require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 30)}, positionsOf(t, ctx, s, "spend_journal", held))
+			require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 20)}, positionsOf(t, ctx, s, "tx_ident", split))
+			require.Equal(t, []uint64{lane.Pack(3, 8)}, positionsOf(t, ctx, s, "spend_journal", split), "a held position stays")
+
+			require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "tx_ident", parent))
+			require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "spend_journal", parent))
+			require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "utxo", parent), "the unspent outputs are left")
+			require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 3)}, positionsOf(t, ctx, s, "tx_mined", minedTx))
+			require.Equal(t, []uint64{lane.Pack(3, 5)}, positionsOf(t, ctx, s, "tx_ident", kept), "a held position stays")
+			require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "tx_ident", child), "a transaction the source lacks is left")
+
+			counts, missing, err = WriteLaneRecordPositions(ctx, pool, source.source, io.Discard)
+			require.NoError(t, err)
+			require.Equal(t, LaneWriteCounts{"tx_ident": 0, "tx_mined": 0, "preserved_parent": 0, "spend_journal": 0}, counts, "a second run writes nothing")
+			require.Equal(t, int64(3), missing)
+
+			// Sixteen transactions over eight leaves: each takes its own position, not its leaf group's first.
+			byTx := map[*bt.Tx]uint64{}
+
+			for i := 0; i < 16; i++ {
+				tx := mkTx(t, 1, uint64(10_000+i))
+				_, err = s.Create(ctx, tx, 100)
+				require.NoError(t, err)
+
+				byTx[tx] = lane.Pack(lane.BackfillLane, uint64(10+i))
+				source[*tx.TxIDChainHash()] = byTx[tx]
+			}
+
+			counts, _, err = WriteLaneRecordPositions(ctx, pool, source.source, io.Discard)
+			require.NoError(t, err)
+			require.Equal(t, int64(16), counts["tx_ident"])
+
+			for tx, pos := range byTx {
+				require.Equal(t, []uint64{pos}, positionsOf(t, ctx, s, "tx_ident", tx))
+			}
+		})
+	}
+}
+
+// A position that is not valid is refused, and the rows it names keep none.
+func TestWriteLaneRecordPositionsRefusesAnInvalidPosition(t *testing.T) {
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
 
-	mined := utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}
-	parent, minedTx, kept := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
-
-	_, err := s.Create(ctx, parent, 100)
-	require.NoError(t, err)
-	_, err = s.Create(ctx, minedTx, 100, utxo.WithMinedBlockInfo(mined))
-	require.NoError(t, err)
-	_, err = s.Create(ctx, kept, 100, utxo.WithLanePosition(lane.Pack(3, 5)))
+	tx := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, tx, 100)
 	require.NoError(t, err)
 
-	// Spending the parent's first output moves it to the spend journal.
-	_, _, err = s.SpendAndCreate(ctx, childOf(t, parent, 0), 101)
-	require.NoError(t, err)
-
-	items := []LanePosition{
-		{TxID: *parent.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 2)},
-		{TxID: *minedTx.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 3)},
-		{TxID: *kept.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 4)},
-	}
-
-	_, err = WriteLanePositions(ctx, pool, append(append([]LanePosition(nil), items...), LanePosition{TxID: chainhash.Hash{1}, Position: lane.Pack(3, 0)}))
+	_, _, err = WriteLaneRecordPositions(ctx, pool, testCoinPositions{*tx.TxIDChainHash(): lane.Pack(3, 0)}.source, io.Discard)
 	require.Error(t, err, "a value that is not a position is refused")
-	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "tx_ident", parent), "and nothing was written")
-
-	LaneConversionBatch = 2
-	t.Cleanup(func() { LaneConversionBatch = 5_000 })
-
-	counts, err := WriteLanePositions(ctx, pool, items)
-	require.NoError(t, err)
-	require.Equal(t, LaneWriteCounts{"tx_ident": 1, "tx_mined": 1, "preserved_parent": 0, "spend_journal": 1}, counts)
-
-	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "tx_ident", parent))
-	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 2)}, positionsOf(t, ctx, s, "spend_journal", parent))
-	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "utxo", parent), "the unspent outputs are left")
-	require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, 3)}, positionsOf(t, ctx, s, "tx_mined", minedTx))
-	require.Equal(t, []uint64{lane.Pack(3, 5)}, positionsOf(t, ctx, s, "tx_ident", kept), "a held position stays")
-
-	counts, err = WriteLanePositions(ctx, pool, items)
-	require.NoError(t, err)
-	require.Equal(t, LaneWriteCounts{"tx_ident": 0, "tx_mined": 0, "preserved_parent": 0, "spend_journal": 0}, counts, "a second run writes nothing")
-
-	// Sixteen transactions over eight leaves: each takes its own position, not its leaf group's first.
-	var many []LanePosition
-
-	byTx := map[*bt.Tx]uint64{}
-
-	for i := 0; i < 16; i++ {
-		tx := mkTx(t, 1, uint64(10_000+i))
-		_, err = s.Create(ctx, tx, 100)
-		require.NoError(t, err)
-
-		byTx[tx] = lane.Pack(lane.BackfillLane, uint64(10+i))
-		many = append(many, LanePosition{TxID: *tx.TxIDChainHash(), Position: byTx[tx]})
-	}
-
-	LaneConversionBatch = 5_000
-
-	counts, err = WriteLanePositions(ctx, pool, many)
-	require.NoError(t, err)
-	require.Equal(t, int64(16), counts["tx_ident"])
-
-	for tx, pos := range byTx {
-		require.Equal(t, []uint64{pos}, positionsOf(t, ctx, s, "tx_ident", tx))
-	}
+	require.Equal(t, []uint64{lane.None}, positionsOf(t, ctx, s, "tx_ident", tx), "and nothing was written")
 }
 
 // The conversion writes a record's parent copy from its inpoints when every parent has rows holding
@@ -857,7 +931,7 @@ func TestLaneConversionWritesFailWithoutWriting(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 
-	_, err = WriteLanePositions(cancelled, pool, []LanePosition{{TxID: *tx.TxIDChainHash(), Position: lane.Pack(lane.BackfillLane, 2)}})
+	_, _, err = WriteLaneRecordPositions(cancelled, pool, testCoinPositions{*tx.TxIDChainHash(): lane.Pack(lane.BackfillLane, 2)}.source, io.Discard)
 	require.Error(t, err)
 	_, err = FillLaneParentCopies(cancelled, pool, nil)
 	require.Error(t, err)

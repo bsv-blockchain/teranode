@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
@@ -46,9 +49,16 @@ type fakeConversionStore struct {
 	repairs []audit.Record
 	counts  map[audit.Count]int64
 
+	// writeCalls counts WriteRecords calls and failWrite is the one that fails at its start;
+	// failMidRecords kills a call after it wrote one record.
 	writeCalls, failWrite int
-	maxWriteItems         int
+	failMidRecords        bool
 	failFill, failCoins   bool
+
+	// fillWrites is what each parent copy step reports it wrote; scanCalls counts scans and failScan
+	// is the one that fails, as a run killed between its two passes.
+	fillWrites          int64
+	scanCalls, failScan int
 
 	// markGone has the fill write the genesis row, as for a parent with no rows, before failFill.
 	markGone bool
@@ -71,6 +81,10 @@ func (f *fakeConversionStore) add(name string, blockID uint32, coinbase bool) ch
 
 func (f *fakeConversionStore) scan() laneAuditScan {
 	return func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		if f.scanCalls++; f.scanCalls == f.failScan {
+			return nil, errors.NewStorageError("killed before the audit")
+		}
+
 		tally, err := f.c.scan(f.extra...)(ctx, chain, numbering)
 		if err != nil {
 			return nil, err
@@ -121,38 +135,79 @@ func (f *fakeConversionStore) scan() laneAuditScan {
 	}
 }
 
-func (f *fakeConversionStore) WritePositions(_ context.Context, items []utxoset.LanePosition) (utxoset.LaneWriteCounts, error) {
+// WriteRecords gives each transaction without a position the source's, as the utxoset store does.
+// It refuses to write any while a position the source holds for a mined transaction is not listed
+// by its block's rows: every row is written before the first record position.
+func (f *fakeConversionStore) WriteRecords(ctx context.Context, source utxoset.CoinSource, _ io.Writer) (utxoset.LaneWriteCounts, int64, error) {
 	f.writeCalls++
-	f.maxWriteItems = max(f.maxWriteItems, len(items))
 	if f.writeCalls == f.failWrite {
-		return nil, errors.NewStorageError("killed while writing positions")
+		return nil, 0, errors.NewStorageError("killed before writing positions")
 	}
 
-	var n int64
+	positions := map[chainhash.Hash]uint64{}
 
-	for _, it := range items {
-		tx, ok := f.txs[it.TxID]
-		if !ok || lane.Valid(tx.pos) {
+	for leaf := int16(0); leaf < utxoset.NumLeaves; leaf++ {
+		loaded, err := source(ctx, leaf)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		for txid := range f.txs {
+			if utxoset.LeafFor(txid[:]) != leaf {
+				continue
+			}
+
+			if position, ok := loaded.Position(txid); ok {
+				positions[txid] = position
+			}
+		}
+	}
+
+	txids := make([]chainhash.Hash, 0, len(f.txs))
+	for txid := range f.txs {
+		txids = append(txids, txid)
+	}
+
+	sort.Slice(txids, func(i, j int) bool { return bytes.Compare(txids[i][:], txids[j][:]) < 0 })
+
+	for _, txid := range txids {
+		tx, position := f.txs[txid], positions[txid]
+
+		if _, ok := positions[txid]; !ok || lane.Valid(tx.pos) || tx.blockID == 0 {
 			continue
 		}
 
-		// A kill after this write must leave a position its block's rows already list.
-		if tx.blockID != 0 {
-			listed, err := f.listed(tx.blockID, it.Position)
-			if err != nil {
-				return nil, err
-			}
-
-			if !listed {
-				return nil, errors.NewProcessingError("position %d of %s written before block %d's rows list it", it.Position, it.TxID, tx.blockID)
-			}
+		listed, err := f.listed(tx.blockID, position)
+		if err != nil {
+			return nil, 0, err
 		}
 
-		tx.pos = it.Position
-		n++
+		if !listed {
+			return nil, 0, errors.NewProcessingError("position %d of %s written while block %d's rows do not list it: a row write is still to come", position, txid, tx.blockID)
+		}
 	}
 
-	return utxoset.LaneWriteCounts{"test": n}, nil
+	var n, none int64
+
+	for _, txid := range txids {
+		tx := f.txs[txid]
+		position, ok := positions[txid]
+
+		switch {
+		case lane.Valid(tx.pos):
+		case !ok:
+			none++
+		default:
+			if f.failMidRecords && n == 1 {
+				return utxoset.LaneWriteCounts{"test": n}, none, errors.NewStorageError("killed while writing positions")
+			}
+
+			tx.pos = position
+			n++
+		}
+	}
+
+	return utxoset.LaneWriteCounts{"test": n}, none, nil
 }
 
 // listed reports whether block blockID's lane map rows list position v.
@@ -233,21 +288,36 @@ func (f *fakeConversionStore) FillParentCopies(ctx context.Context, sentinelRow 
 		return utxoset.ParentCopyFill{}, errors.NewStorageError("killed while writing parent copies")
 	}
 
-	return utxoset.ParentCopyFill{}, nil
+	return utxoset.ParentCopyFill{Written: f.fillWrites}, nil
+}
+
+// laneRow names a block's row of one lane.
+type laneRow struct {
+	lane  uint8
+	block uint32
 }
 
 // killChain fails a conversion write on the blockchain store, as a run killed there leaves it.
 type killChain struct {
 	*blockchainsql.SQL
 	failBlocks bool
-	adds       atomic.Int64 // counted across the fill's concurrent additions
-	failAdd    int
-	waitAdd    int // the addition that waits, as on a lock another session holds, until its deadline
 
-	// failCoinbaseAdd is the lane 254 addition that fails, counting from 1: a run killed in the
-	// coinbase row fill, whose additions are the only ones in that lane of a store with no coinbase.
+	// failRow fails the batch call that writes the row it names, once the row after has been written
+	// (when set): a run killed there leaves that row and the earlier ones. waitRow makes the call that
+	// writes its row wait, as on a lock another session holds, until its deadline.
+	failRow, after, waitRow laneRow
+
+	// failCoinbaseAdd is the lane 254 row that fails, counting rows in the order the batch calls
+	// arrive from 1, and its whole call with it: a run killed in the coinbase row fill, whose rows
+	// are the only ones in that lane of a store with no coinbase.
 	failCoinbaseAdd int
 	coinbaseAdds    atomic.Int64
+
+	mu       sync.Mutex
+	written  map[laneRow]chan struct{}
+	calls    [][]laneRow // each batch call's rows, in the order the calls arrived
+	inFlight atomic.Int64
+	maxCalls atomic.Int64
 
 	badRows uint32 // a block whose rows fail their check
 	// undecodable is a block whose rows are read but do not decode.
@@ -274,22 +344,93 @@ func (k *killChain) InsertLaneConversionBlocks(ctx context.Context, segment uint
 	return k.SQL.InsertLaneConversionBlocks(ctx, segment, blocks)
 }
 
-func (k *killChain) AddLaneMapPositions(ctx context.Context, blockID uint32, l uint8, positions *roaring64.Bitmap) (uint64, uint64, error) {
-	if l == lane.CoinbaseLane && k.failCoinbaseAdd > 0 && int(k.coinbaseAdds.Add(1)) == k.failCoinbaseAdd {
-		return 0, 0, errors.NewStorageError("killed while adding coinbase rows")
+// rowDone is the channel closed once row has been written.
+func (k *killChain) rowDone(row laneRow) chan struct{} {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if k.written == nil {
+		k.written = map[laneRow]chan struct{}{}
 	}
 
-	adds := int(k.adds.Add(1))
-	if adds == k.failAdd {
-		return 0, 0, errors.NewStorageError("killed while adding rows")
+	if k.written[row] == nil {
+		k.written[row] = make(chan struct{})
 	}
 
-	if adds == k.waitAdd {
+	return k.written[row]
+}
+
+func (k *killChain) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error) {
+	var rows []laneRow
+
+	for _, b := range blocks {
+		for _, l := range lanesOfRows(b.Rows) {
+			rows = append(rows, laneRow{lane: l, block: b.BlockID})
+		}
+	}
+
+	k.mu.Lock()
+	k.calls = append(k.calls, rows)
+	k.mu.Unlock()
+
+	if n := k.inFlight.Add(1); n > k.maxCalls.Load() {
+		k.maxCalls.Store(n)
+	}
+
+	defer k.inFlight.Add(-1)
+
+	if k.failRow.block != 0 && slices.Contains(rows, k.failRow) {
+		if k.after.block != 0 {
+			select {
+			case <-k.rowDone(k.after):
+			case <-time.After(10 * time.Second):
+				return 0, errors.NewStorageError("the row to be written first never was")
+			}
+		}
+
+		return 0, errors.NewStorageError("killed while writing rows")
+	}
+
+	if k.waitRow.block != 0 && slices.Contains(rows, k.waitRow) {
 		<-ctx.Done()
-		return 0, 0, errors.NewStorageError("killed waiting on a lock", ctx.Err())
+		return 0, errors.NewStorageError("killed waiting on a lock", ctx.Err())
 	}
 
-	return k.SQL.AddLaneMapPositions(ctx, blockID, l, positions)
+	for _, r := range rows {
+		if r.lane == lane.CoinbaseLane && k.failCoinbaseAdd > 0 && int(k.coinbaseAdds.Add(1)) == k.failCoinbaseAdd {
+			return 0, errors.NewStorageError("killed while adding coinbase rows")
+		}
+	}
+
+	changed, err := k.SQL.WriteLaneMapBatch(ctx, mode, blocks)
+	if err != nil {
+		return changed, err
+	}
+
+	for _, r := range rows {
+		ch := k.rowDone(r)
+
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+
+	return changed, nil
+}
+
+// lanesOfRows is the lanes rows list, in order.
+func lanesOfRows(rows []lane.MapRow) []uint8 {
+	var out []uint8
+
+	for _, r := range rows {
+		if !slices.Contains(out, r.Lane) {
+			out = append(out, r.Lane)
+		}
+	}
+
+	return out
 }
 
 // unreadableTipChain fails every read of the best block.
@@ -302,32 +443,40 @@ func (unreadableTipChain) GetBestBlockHeaderUncached(context.Context) (*model.Bl
 }
 
 func (c *laneConversionHarness) runWriting(src laneConversionChain, store *fakeConversionStore, manifest string) (string, error) {
-	return c.runWith(src, store.scan(), laneConversionOptions{manifest: c.dir + "/" + manifest, writes: true, writer: store})
+	// A writing run reads and writes through the blockchain store itself, as the command gives it.
+	view := &dryRunRows{laneConversionChain: src}
+
+	return c.runWith(laneConversionSource(src, view, true), store.scan(), laneConversionOptions{manifest: c.dir + "/" + manifest, writes: true, writer: store})
 }
 
-// A run killed at any point of its writes is finished by the runs after it with the same manifest:
-// none counts a fault, the one segment completes, and every transaction holds one position.
+// A run killed at any point of its writes is finished by the next run with the same manifest: that
+// run counts no fault, the one segment completes, and every transaction holds one position. The
+// run that writes completes in the same invocation.
 func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
-	conversionWriteBlocks, conversionFillBatch, laneMapAddTimeout = 1, 1, 100*time.Millisecond
-	t.Cleanup(func() { conversionWriteBlocks, conversionFillBatch, laneMapAddTimeout = 10_000, 100_000, 2*time.Minute })
+	conversionWriteBlocks, conversionRowBatch, laneMapAddTimeout = 1, 1, 100*time.Millisecond
+	t.Cleanup(func() { conversionWriteBlocks, conversionRowBatch, laneMapAddTimeout = 10_000, 1_000, 2*time.Minute })
 
 	for _, tc := range []struct {
 		name  string
-		chain func(*killChain)
+		chain func(c *laneConversionHarness, k *killChain)
 		store func(*fakeConversionStore)
 	}{
 		{name: "no kill"},
-		{name: "after the segment, before its blocks", chain: func(k *killChain) { k.failBlocks = true }},
-		{name: "mid lane 255 rows", chain: func(k *killChain) { k.failAdd = 2 }},
-		{name: "a lane map write waiting on a lock", chain: func(k *killChain) { k.waitAdd = 2 }},
-		{name: "after the first block's rows, before its positions", store: func(f *fakeConversionStore) { f.failWrite = 1 }},
-		{name: "between blocks", store: func(f *fakeConversionStore) { f.failWrite = 2 }},
-		{name: "before the suffix's positions", store: func(f *fakeConversionStore) { f.failWrite = 3 }},
-		{name: "after the coinbase's lane 254 row, before its position", store: func(f *fakeConversionStore) { f.failWrite = 4 }},
+		{name: "after the segment, before its blocks", chain: func(_ *laneConversionHarness, k *killChain) { k.failBlocks = true }},
+		{name: "mid lane 255 rows", chain: func(c *laneConversionHarness, k *killChain) {
+			k.failRow, k.after = laneRow{lane.BackfillLane, c.second}, laneRow{lane.BackfillLane, c.first}
+		}},
+		{name: "a lane map write waiting on a lock", chain: func(c *laneConversionHarness, k *killChain) { k.waitRow = laneRow{lane.BackfillLane, c.second} }},
+		{name: "after the lane 255 rows, before the lane 254 rows", chain: func(c *laneConversionHarness, k *killChain) {
+			k.failRow, k.after = laneRow{lane.CoinbaseLane, c.second}, laneRow{lane.BackfillLane, c.second}
+		}},
+		{name: "after all rows, before any record position", store: func(f *fakeConversionStore) { f.failWrite = 1 }},
+		{name: "mid record positions", store: func(f *fakeConversionStore) { f.failMidRecords = true }},
 		{name: "mid unspent outputs", store: func(f *fakeConversionStore) { f.failCoins = true }},
 		{name: "after the unspent outputs, before max_wal_size is put back", store: func(f *fakeConversionStore) { f.failAfterCoins = true }},
 		{name: "mid parent copies", store: func(f *fakeConversionStore) { f.failFill = true }},
 		{name: "after the genesis row, before the parent copies", store: func(f *fakeConversionStore) { f.markGone, f.failFill = true, true }},
+		{name: "between the two passes, after the writes and before the audit", store: func(f *fakeConversionStore) { f.failScan = 2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newLaneConversionHarness(t)
@@ -340,7 +489,7 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 
 			kill := &killChain{SQL: c.chain}
 			if tc.chain != nil {
-				tc.chain(kill)
+				tc.chain(c, kill)
 			}
 
 			if tc.store != nil {
@@ -353,7 +502,14 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 				require.ErrorContains(t, err, "killed", out)
 				require.False(t, c.finished())
 
-				store.failWrite, store.failFill, store.failCoins, store.failAfterCoins, store.writeCalls = 0, false, false, false, 0
+				if tc.chain != nil {
+					for txid, tx := range store.txs {
+						require.False(t, lane.Valid(tx.pos), "no record holds a position while a row write is still to come: %s", txid)
+					}
+				}
+
+				store.failWrite, store.failFill, store.failCoins, store.failAfterCoins, store.failMidRecords, store.failScan = 0, false, false, false, false, 0
+				store.writeCalls, store.scanCalls = 0, 0
 
 				// A writing run that stops at its first read of the chain still puts max_wal_size back first.
 				out, err = c.runWriting(unreadableTipChain{laneConversionChain: c.chain}, store, "m")
@@ -372,22 +528,19 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 				store.counts = nil
 
 				// A dry run names the recorded segment the next run finishes, never a fresh numbering.
-				out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
+				out, err = c.runWith(&dryRunRows{laneConversionChain: c.chain}, store.scan(), laneConversionOptions{dryRun: true, writes: true})
 				require.NoError(t, err, out)
 				require.Contains(t, out, "conversion segment 1")
 				require.NotContains(t, out, "would number")
 			} else {
 				require.NoError(t, err, out)
 				require.Contains(t, out, "wrote ")
-
-				// Every write is in place, so a dry run says the next run completes the recorded segment.
-				out, err = c.runWith(c.chain, store.scan(), laneConversionOptions{dryRun: true, writes: true})
-				require.NoError(t, err, out)
-				require.Contains(t, out, "dry run: would record conversion segment 1 complete: positions 2 to 5")
+				require.Contains(t, out, "the audit of the written store starts")
+				require.Equal(t, 2, store.scanCalls, "one pass writes, the second audits what it wrote")
 			}
 
-			// The runs after it write what is left, then one completes the segment.
-			for i := 0; i < 3 && !c.finished(); i++ {
+			// One run writes what is left, audits it and completes the segment.
+			if !c.finished() {
 				out, err = c.runWriting(c.chain, store, "m")
 				require.NoError(t, err, out)
 				require.Contains(t, out, "faults: 0")
@@ -445,26 +598,47 @@ func TestRunLaneConversionWritesAndResumesAfterAKill(t *testing.T) {
 		})
 	}
 
-	t.Run("bounded positions across blocks", func(t *testing.T) {
-		blocks, batch := conversionWriteBlocks, utxoset.LaneConversionBatch
-		conversionWriteBlocks = 2
-		utxoset.LaneConversionBatch = 2
-		t.Cleanup(func() { conversionWriteBlocks, utxoset.LaneConversionBatch = blocks, batch })
+	t.Run("rows in batches of two blocks, four calls at most at once", func(t *testing.T) {
+		conversionRowBatch = 2
 
 		c := newLaneConversionHarness(t)
 		store := newFakeConversionStore(c)
-		txids := []chainhash.Hash{
-			store.add("a", c.first, false),
-			store.add("b", c.first, false),
-			store.add("c", c.first, false),
-			store.add("d", c.second, false),
+
+		blocks := make([]uint32, 0, 6)
+
+		for i := range 6 {
+			_, id := c.storeBlock(true, true)
+			blocks = append(blocks, id)
+			store.add(fmt.Sprintf("tx %d", i), id, false)
+			store.add(fmt.Sprintf("coinbase %d", i), id, true)
 		}
 
-		out, err := c.runWriting(c.chain, store, "m")
+		kill := &killChain{SQL: c.chain}
+
+		out, err := c.runWriting(kill, store, "m")
 		require.NoError(t, err, out)
-		require.LessOrEqual(t, store.maxWriteItems, 2, "positions are written before a run retains another batch")
-		for _, txid := range txids {
-			require.True(t, lane.Valid(store.txs[txid].pos), "transaction %s has a position", txid)
+		require.True(t, c.finished(), out)
+		require.LessOrEqual(t, kill.maxCalls.Load(), int64(conversionRowCalls))
+
+		perLane := map[uint8][]int{}
+
+		for _, call := range kill.calls {
+			size := map[uint8]int{}
+			for _, r := range call {
+				size[r.lane]++
+			}
+
+			for l, n := range size {
+				require.LessOrEqual(t, n, conversionRowBatch, "a call writes at most conversionRowBatch blocks")
+				perLane[l] = append(perLane[l], n)
+			}
+		}
+
+		require.Len(t, perLane[lane.BackfillLane], 3, "the manifest's 6 blocks go in 3 calls")
+		require.Len(t, perLane[lane.CoinbaseLane], 4, "the 6 coinbase blocks go in 3 calls, and the completion's fill of the 2 older ones in a fourth")
+
+		for _, id := range blocks {
+			require.Equal(t, []uint64{uint64(id)}, c.coinbaseRow(id))
 		}
 	})
 }
@@ -1067,4 +1241,178 @@ func holedOrWhole(t *testing.T, l uint8, positions ...uint64) []lane.MapRow {
 	require.NoError(t, err)
 
 	return rows
+}
+
+// A block listing a lane 254 position is left alone, a block whose mined step has not run is left, and
+// block ID 0 is skipped; the other blocks get their row, in batches of conversionRowBatch, and a
+// count writes nothing.
+func TestFillCoinbaseRowsWritesInBatches(t *testing.T) {
+	conversionRowBatch = 2
+	t.Cleanup(func() { conversionRowBatch = 1_000 })
+
+	c := newLaneConversionHarness(t)
+
+	// The first block lists another lane 254 position, as a block holding a coinbase of its own would.
+	_, _, err := c.chain.AddLaneMapPositions(c.ctx, c.first, lane.CoinbaseLane, roaring64.BitmapOf(7))
+	require.NoError(t, err)
+
+	added := make([]uint32, 1, 6)
+	added[0] = c.second
+
+	for range 5 {
+		_, id := c.storeBlock(true, true)
+		added = append(added, id)
+	}
+
+	_, unfinished := c.storeBlock(false, true)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	kill := &killChain{SQL: c.chain}
+
+	var out bytes.Buffer
+
+	fill, err := fillCoinbaseRows(c.ctx, kill, walked.Blocks, false, &out)
+	require.NoError(t, err)
+	require.Equal(t, coinbaseFill{present: 1, added: int64(len(added)), left: 1}, fill, "a count")
+	require.Empty(t, kill.calls, "a count writes nothing")
+
+	fill, err = fillCoinbaseRows(c.ctx, kill, walked.Blocks, true, &out)
+	require.NoError(t, err)
+	require.Equal(t, coinbaseFill{present: 1, added: int64(len(added)), left: 1}, fill)
+	require.Len(t, kill.calls, 3, "six blocks go in three calls of two")
+	require.Equal(t, []uint64{7}, c.coinbaseRow(c.first), "a block listing a lane 254 position is left alone")
+	require.Nil(t, c.coinbaseRow(unfinished), "a block whose mined step has not run is left")
+	require.Nil(t, c.coinbaseRow(0), "block ID 0 is skipped")
+
+	for _, id := range added {
+		require.Equal(t, []uint64{uint64(id)}, c.coinbaseRow(id))
+	}
+
+	fill, err = fillCoinbaseRows(c.ctx, kill, walked.Blocks, true, &out)
+	require.NoError(t, err)
+	require.Equal(t, coinbaseFill{present: int64(len(added)) + 1, left: 1}, fill, "a second fill adds nothing")
+	require.Len(t, kill.calls, 3)
+}
+
+// Two coinbases that name one block give it one lane 254 row, written once.
+func TestRunLaneConversionTwoCoinbasesOfOneBlock(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	store := newFakeConversionStore(c)
+	first := store.add("coinbase 1", c.second, true)
+	second := store.add("coinbase 2", c.second, true)
+
+	kill := &killChain{SQL: c.chain}
+
+	out, err := c.runWriting(kill, store, "m")
+	require.NoError(t, err, out)
+	require.True(t, c.finished(), out)
+	require.Equal(t, lane.CoinbasePosition(c.second), store.txs[first].pos)
+	require.Equal(t, lane.CoinbasePosition(c.second), store.txs[second].pos)
+	require.Equal(t, []uint64{uint64(c.second)}, c.coinbaseRow(c.second))
+
+	var listed int
+
+	for _, call := range kill.calls {
+		listed += strings.Count(fmt.Sprint(call), fmt.Sprintf("{%d %d}", lane.CoinbaseLane, c.second))
+	}
+
+	require.Equal(t, 1, listed, "the block's lane 254 row is written in one call")
+}
+
+// A second pass that writes again means the store changed under the run or the writes do not
+// converge: the run stops without completing, and a run again finishes.
+func TestRunLaneConversionStopsWhenTheAuditPassWritesAgain(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	store := newFakeConversionStore(c)
+	store.add("a", c.first, false)
+	store.fillWrites = 1
+
+	out, err := c.runWriting(c.chain, store, "m")
+	require.ErrorContains(t, err, "did not converge", out)
+	require.ErrorContains(t, err, "again with the same --manifest")
+	require.Contains(t, out, "the audit of the written store starts")
+	require.Equal(t, 2, store.scanCalls, "no third pass")
+	require.False(t, c.finished())
+
+	store.fillWrites = 0
+
+	out, err = c.runWriting(c.chain, store, "m")
+	require.NoError(t, err, out)
+	require.True(t, c.finished(), out)
+}
+
+// The store a dry run or a count reads through refuses a batch write, so neither can write rows, and
+// the run that writes reads and writes through the blockchain store itself.
+func TestDryRunRowsRefusesBatchWrites(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	view := &dryRunRows{laneConversionChain: c.chain}
+
+	rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(c.first)))
+	require.NoError(t, err)
+
+	changed, err := view.WriteLaneMapBatch(c.ctx, lane.RowsUnion, []lane.BlockRowSet{{BlockID: c.first, Rows: rows}})
+	require.ErrorContains(t, err, "writes no lane map rows")
+	require.Zero(t, changed)
+	require.Nil(t, c.coinbaseRow(c.first))
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	_, err = fillCoinbaseRows(c.ctx, view, walked.Blocks, true, io.Discard)
+	require.ErrorContains(t, err, "writes no lane map rows")
+	require.Nil(t, c.coinbaseRow(c.first))
+	require.Nil(t, c.coinbaseRow(c.second))
+
+	require.Same(t, c.chain, laneConversionSource(c.chain, view, true).(*blockchainsql.SQL), "a run that writes goes to the store")
+	require.Same(t, view, laneConversionSource(c.chain, view, false), "a dry run or a count reads through the view")
+}
+
+// syncBuffer is a buffer the progress writer and the run both write to.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.buf.String()
+}
+
+// The scan of the second pass prints its progress too, through the command's own progress writer,
+// which the first scan's end stopped.
+func TestRunLaneConversionPrintsProgressOfBothScans(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	store := newFakeConversionStore(c)
+	store.add("a", c.first, false)
+
+	out := &syncBuffer{}
+	say, stop := laneAuditProgress(out)
+	inner := store.scan()
+	scan := func(ctx context.Context, chain *audit.Chain, _ laneMapRowInserter, numbering *backfill.SourceIndex) (*audit.Tally, *aerospike.LaneFillReport, error) {
+		say("scan progress\n")
+
+		tally, err := inner(ctx, chain, numbering)
+
+		return tally, nil, err
+	}
+
+	view := &dryRunRows{laneConversionChain: c.chain}
+	opts := laneConversionOptions{manifest: c.dir + "/m", writes: true, writer: store, samples: 5, seenCacheMiB: backfill.ScratchCacheMiB, workDir: c.dir}
+
+	require.NoError(t, runLaneConversion(c.ctx, laneConversionSource(c.chain, view, true), conversionScanThen(scan, c.chain, view, stop, out), opts, out))
+	stop()
+
+	require.True(t, c.finished(), out.String())
+	require.Equal(t, 2, strings.Count(out.String(), "scan progress\n"), out.String())
 }

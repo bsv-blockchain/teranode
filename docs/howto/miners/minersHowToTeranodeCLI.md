@@ -503,11 +503,13 @@ still makes their normal startup writes (see `--help`). Stop every teranode proc
 from what it recorded when run again.
 
 On utxoset a run writes the numbering. It first repairs blocks whose lane rows miss positions the
-store says they took (one `repair:` line per block and lane), records the segment, then writes lane
-255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
-rows of one transaction, the unspent outputs one partition at a time, and parent copies. The unspent
-outputs are written with up to 16 connections, each page in several bands of the few rows its free
-room holds, so the room of the old row versions is freed between two bands. Before each partition of
+store says they took (one `repair:` line per block and lane), records the segment, then writes every
+block's lane 255 row and the lane 254 row of each coinbase it positions, in batches of blocks. Then it
+writes the positions the numbering and the coinbases give, and those copied between rows of one
+transaction, on the identity, containment, preserved and spend journal rows that hold none, so no
+record holds a position before every row lists it. The unspent
+outputs follow, then parent copies. The unspent outputs are written one partition at a time with up
+to 16 connections, each page in several bands of the few rows its free room holds, so the room of the old row versions is freed between two bands. Before each partition of
 unspent outputs it prints the free disk and stops below 20 GiB; it lowers
 `max_wal_size` to 16GB for that step only and puts it back after; after a kill, the next writing run
 puts it back first, once its stores are open. That needs a superuser, or a user
@@ -515,8 +517,10 @@ granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
 `EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
 on the database's host. Every write is made
 only where a row holds nothing, so a killed run is resumed by running it again with the same
-`--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
-and records the segment complete.
+`--manifest`. A run that wrote anything then audits the written store in the same run, reading both
+databases afresh as a second run would, and records the segment complete. If that second pass
+writes again, the store changed under the run or the writes did not converge: the run stops, and
+running it again with the same `--manifest` continues.
 
 Every main-chain block except genesis whose lane map rows list no lane 254 position gets one before the segment is recorded complete, the position of its coinbase, which is its block ID, on both stores. A block whose mined step has not run is left, since that step writes its rows. Running the command again on a store already recorded complete adds the same rows and leaves the segment complete. Stop every teranode process first; `--dry-run` and `--count-only` add none.
 
