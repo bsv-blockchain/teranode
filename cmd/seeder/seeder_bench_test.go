@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -271,7 +272,8 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 // BenchmarkSeederHeadersAndRows times the header pass, the block ID read and the lane rows of a seed
 // (processHeaders, readSeededBlockIDs, writeSeededRows) on a real mainnet utxo-headers file, against
 // a fresh database on a PostgreSQL server you started. SEEDER_BENCH_MAX_HEADERS keeps only the first
-// n headers, and SEEDER_BENCH_ROWS_BATCH sets how many blocks one row write takes (seededRowsBatch).
+// n headers, and SEEDER_BENCH_ROWS_BATCH sets how many blocks one row write takes (seededRowsBatch), or
+// a comma-separated list of sizes, each timed on empty lane tables; the metrics are the last one's.
 //
 //	SEEDER_BENCH_HEADERS=<file> SEEDER_BENCH_PG=postgres://user:pass@host:port/postgres go test -bench=BenchmarkSeederHeadersAndRows -benchtime=1x -run '^$' -timeout=60m ./cmd/seeder/
 func BenchmarkSeederHeadersAndRows(b *testing.B) {
@@ -295,14 +297,21 @@ func BenchmarkSeederHeadersAndRows(b *testing.B) {
 		maxHeaders = n
 	}
 
+	rowsBatches := []int{seededRowsBatch}
+
 	if v := os.Getenv("SEEDER_BENCH_ROWS_BATCH"); v != "" {
-		n, err := strconv.Atoi(v)
-		require.NoError(b, err)
-		require.Positive(b, n)
+		sizes := strings.Split(v, ",")
+		rowsBatches = make([]int, len(sizes))
+
+		for i, size := range sizes {
+			n, err := strconv.Atoi(size)
+			require.NoError(b, err)
+			require.Positive(b, n)
+
+			rowsBatches[i] = n
+		}
 
 		defer func(old int) { seededRowsBatch = old }(seededRowsBatch)
-
-		seededRowsBatch = n
 	}
 
 	headersPath, tip := benchHeadersFile(b, headersPath, maxHeaders)
@@ -357,13 +366,19 @@ func BenchmarkSeederHeadersAndRows(b *testing.B) {
 			blockIDs: blockIDs,
 		}
 
-		start = time.Now()
-		require.NoError(b, writeSeededRows(ctx, benchLogger{b: b}, store, lanes, &tip, 288))
+		for _, size := range rowsBatches {
+			_, err = store.GetDB().ExecContext(ctx, `TRUNCATE lane_map, lane_floor`)
+			require.NoError(b, err)
 
-		rowsSeconds := time.Since(start).Seconds()
-		b.ReportMetric(rowsSeconds, "rows-s")
-		b.ReportMetric(float64(len(blockIDs))/rowsSeconds, "rowblocks/s")
-		b.Logf("writeSeededRows: %d blocks in %.2fs (floors included)", len(blockIDs), rowsSeconds)
+			seededRowsBatch = size
+			start = time.Now()
+			require.NoError(b, writeSeededRows(ctx, benchLogger{b: b}, store, lanes, &tip, 288))
+
+			rowsSeconds := time.Since(start).Seconds()
+			b.ReportMetric(rowsSeconds, "rows-s")
+			b.ReportMetric(float64(len(blockIDs))/rowsSeconds, "rowblocks/s")
+			b.Logf("writeSeededRows: %d blocks in %.2fs, %d to a batch (floors included)", len(blockIDs), rowsSeconds, size)
+		}
 
 		b.StopTimer()
 
