@@ -735,7 +735,7 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
-// A reload target the lane index can never judge fails at once, so the start leaves the load to a
+// A reload target not worth waiting for fails at once, so the start leaves the load to a
 // reset onto the current tip: it is at or below the floor anchor, or it is off the best chain and the
 // index has no complete view of its chain.
 func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {

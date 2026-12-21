@@ -2262,7 +2262,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 }
 
 // loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
-// lanes, a saved tip that can never be judged leaves the load to a reset onto the current tip. That
+// lanes, a saved tip not worth waiting for leaves the load to a reset onto the current tip. That
 // is a saved tip at or below the lane index's floor anchor (block assembly was down while the chain
 // moved past the lane depth), or one the index does not hold that is no longer on the best chain (the
 // node stopped after a new tip was stored, or its own tip refused, before block assembly saved its
@@ -2280,7 +2280,7 @@ func (b *BlockAssembler) loadUnminedAtStart(ctx context.Context) error {
 	case err == nil:
 		return nil
 	case laneReloadNeedsNewTarget(err):
-		b.logger.Warnf("[BlockAssembler] block assembly's saved tip can never be judged against the lane index, so the unmined transactions are loaded by a reset onto the current tip: %v", err)
+		b.logger.Warnf("[BlockAssembler] the lane index cannot judge block assembly's saved tip, so the unmined transactions are loaded by a reset onto the current tip: %v", err)
 		b.noteFailedUnminedReload(false)
 		b.unminedReloadFailedAt.Store(0)
 
