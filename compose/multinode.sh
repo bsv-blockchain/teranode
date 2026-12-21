@@ -34,6 +34,7 @@ Usage: compose/multinode.sh <command> [args]
 Commands:
   up <N> [--build] [-allinone=0|1] [--skip N:svc ...]
          [--limits svc=cpus[:mem],...] [--retention production|aggressive|prod-scaling]
+         [--node-profile N=profile,...]
          [--chaostest [--svnodes 0-2]]
                            Generate and start an N-node network (3-10).
                            --chaostest: lay it out like chaos-test's fleet
@@ -350,6 +351,7 @@ cmd_up() {
   local allinone=1
   local limits=""
   local retention="production"
+  local node_profile=""
   local chaostest=false
   local svnodes=2
   local -a skip_specs=()
@@ -371,6 +373,13 @@ cmd_up() {
           exit 2
         fi
         limits="$2"; shift 2 ;;
+      --node-profile=*|-node-profile=*) node_profile="${1#*=}"; shift ;;
+      --node-profile|-node-profile)
+        if [[ $# -lt 2 ]]; then
+          echo "error: --node-profile requires an argument (e.g. --node-profile 2=ba-disk,3=ba-bounded)" >&2
+          exit 2
+        fi
+        node_profile="$2"; shift 2 ;;
       --retention=*|-retention=*) retention="${1#*=}"; shift ;;
       --retention|-retention)
         if [[ $# -lt 2 ]]; then
@@ -471,7 +480,7 @@ cmd_up() {
   $chaostest && topology="$topology, chaos-test layout"
   echo "generating $n-node stack (topology: $topology, retention: $retention${limits:+, limits: $limits})..."
   (cd "$REPO_ROOT" && go run ./compose/cmd/gennodes \
-    -n "$n" -allinone="$allinone" -retention "$retention" -limits "$limits" "${chaos_args[@]}" -o compose/generated)
+    -n "$n" -allinone="$allinone" -retention "$retention" -limits "$limits" -node-profile "$node_profile" "${chaos_args[@]}" -o compose/generated)
   if [[ "$do_build" == true ]]; then
     cmd_build
   fi

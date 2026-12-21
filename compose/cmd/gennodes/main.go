@@ -118,6 +118,10 @@ type node struct {
 	AlertPeerID      string
 	AlertPrivateKey  string
 	StaticPeersChaos string // StaticPeers on chaosnet IPs
+
+	// Set by -node-profile only: extra settings for this node alone.
+	ProfileName string
+	Settings    []nodeSetting
 }
 
 type spec struct {
@@ -545,6 +549,7 @@ func main() {
 	chaosTest := flag.Bool("chaostest", false, "lay the stack out like chaos-test's bsv-regtest fleet: a p2p network chaos-test can partition, an alert network and the alert hub (all-in-one only)")
 	svNodes := flag.Int("svnodes", 2, "with -chaostest: Bitcoin SV nodes following the teranodes over the legacy protocol (0-2)")
 	alertGenesis := flag.String("alert-genesis-keys", "", "with -chaostest: comma-separated alert genesis public keys (hex), matching the keys chaos-test signs alerts with")
+	nodeProfile := flag.String("node-profile", "", "per-node settings bundles, 'N=profile[,...]' (e.g. '2=ba-disk,3=ba-bounded'); see nodeprofiles.go")
 	retention := flag.String("retention", "production", "pruner/retention profile: production (inherit settings.conf), aggressive (prune within tens of blocks), or prod-scaling (mirror a production scaling deployment)")
 	flag.Parse()
 
@@ -579,6 +584,18 @@ func main() {
 	s := buildSpec(keys)
 	s.AllInOne = *allInOne == 1
 	s.Retention = profile
+
+	profiles, err := parseNodeProfiles(*nodeProfile, *n)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
+	}
+	for _, part := range strings.Split(*nodeProfile, ",") {
+		if idx, name, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
+			i, _ := strconv.Atoi(idx)
+			s.Nodes[i-1].ProfileName, s.Nodes[i-1].Settings = name, profiles[i]
+		}
+	}
 
 	if *chaosTest {
 		var genesis []string

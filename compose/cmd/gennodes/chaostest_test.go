@@ -93,6 +93,9 @@ func TestChaosPlanes_Inventory(t *testing.T) {
 	require.Equal(t, "/ip4/192.0.0.142/tcp/9908/p2p/"+n2.AlertPeerID, n2.AlertAddr)
 	// Control plane stays on teranode-network.
 	require.Equal(t, "http://teranode2:9292", n2.RPCURL)
+	// Each node's Aerospike and the shared Kafka can be paused by name.
+	require.Equal(t, "aerospike-2-multinode", inv.Services["aerospike-2"].Container)
+	require.Equal(t, "kafka-shared-multinode", inv.Services["kafka"].Container)
 }
 
 func TestChaosPlanes_Rejected(t *testing.T) {

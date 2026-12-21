@@ -189,7 +189,15 @@ func buildChaosTestInventory(s spec, testID string) ctInventory {
 			Container:          container,
 			LegacyAddr:         legacyAddr,
 		})
+		// Each node's own UTXO store, so a scenario can pause it under that node alone
+		// (chaos: { node: aerospike-2, action: pause }).
+		inv.Services[fmt.Sprintf("aerospike-%d", nd.Index)] = ctService{
+			URL:       fmt.Sprintf("aerospike-%d:%d", nd.Index, nd.AerospikeServicePort),
+			Container: fmt.Sprintf("aerospike-%d-multinode", nd.Index),
+		}
 	}
+	// The Kafka every node shares, so a scenario can pause the bus under the whole fleet.
+	inv.Services["kafka"] = ctService{URL: "kafka-shared:9092", Container: "kafka-shared-multinode"}
 
 	if s.Chaos != nil {
 		for _, sv := range s.Chaos.SVNodes {

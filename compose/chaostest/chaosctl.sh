@@ -17,7 +17,15 @@ CT="${CHAOS_TEST_DIR:-$REPO_ROOT/../chaos-test}"
 PRESETS="$SCRIPT_DIR/blast-presets"
 STATE="$REPO_ROOT/data/chaosctl"
 API="http://localhost:${SIM_HOST_PORT:-8600}/api"
-TERANODE_IMAGE="${TERANODE_IMAGE:-teranode:latest}"
+export TERANODE_IMAGE="${TERANODE_IMAGE:-teranode:latest}"
+# Coverage (compose/chaostest/coverage.sh): with TERANODE_COVER_DIR set, Stack A's
+# nodes write Go coverage counters to $TERANODE_COVER_DIR/teranodeN. Only a
+# coverage-instrumented image (COVER_FLAGS) writes any.
+if [[ -n "${TERANODE_COVER_DIR:-}" ]]; then
+  mkdir -p "$TERANODE_COVER_DIR"
+  TERANODE_COVER_DIR="$(cd "$TERANODE_COVER_DIR" && pwd)"
+  export TERANODE_COVER_DIR
+fi
 
 mkdir -p "$STATE/runs"
 
@@ -56,7 +64,9 @@ Scenarios (chaos-test, on the active stack):
   scenario last <id>                The last recorded result for a scenario on this stack
 
 Environment: CHAOS_TEST_DIR (default ../chaos-test), TERANODE_IMAGE (default
-teranode:latest, used for Stack B), SIM_HOST_PORT (default 8600).
+teranode:latest, the teranode image for both stacks), SIM_HOST_PORT (default 8600),
+TERANODE_COVER_DIR (Stack A: collect Go coverage from a coverage-instrumented
+image there; see compose/chaostest/coverage.sh).
 EOF
   exit 2
 }
@@ -203,11 +213,18 @@ stack_up() {
   if [[ "$which" == a ]]; then
     # The chaos-test layout (p2p network to partition, alert hub) is what
     # lets galt's scenarios run here; it needs all-in-one. --plain skips it.
-    local plain=false count=false a
+    local plain=false count=false value=false a
     local -a args=()
     for a in ${rest[@]+"${rest[@]}"}; do
+      # The value of a flag (--node-profile 2=ba-disk) is not a node count.
+      if $value; then
+        value=false
+        args+=("$a")
+        continue
+      fi
       case "$a" in
         --plain) plain=true ;;
+        --node-profile) value=true; args+=("$a") ;;
         -allinone=0|--allinone=0) plain=true; args+=("$a") ;;
         [0-9]*) count=true; args+=("$a") ;;
         *) args+=("$a") ;;
@@ -215,6 +232,9 @@ stack_up() {
     done
     $count || args=(3 ${args[@]+"${args[@]}"})
     $plain || args+=(--chaostest)
+    cover_prepare
+    # Kept for 'stack reset', so it brings back the same stack (--node-profile included).
+    printf '%s\n' "${args[@]}" >"$STATE/stack-a.args"
     "$MULTINODE" up "${args[@]}" || die "multinode.sh up failed"
     "$MULTINODE" sim up || die "multinode.sh sim up failed"
   else
@@ -246,7 +266,62 @@ stack_up() {
   fi
   wait_orchestrator 60 || die "orchestrator API not answering on $API"
   wait_converged 180 || true
+  if [[ "$which" == a ]]; then lane_convert; fi
   stack_status
+}
+
+# lane_convert runs teranode-cli convert-lane-history once on each Stack A node whose
+# --node-profile includes ba-lanes-cap, so its shadow store turns strict and the lanes running
+# cap locks and drops. The CLI needs every process on the store stopped, so the node is stopped
+# for the run, the CLI runs in a one-off container of the node's own service (its volumes,
+# settings and network), and the node starts again.
+lane_convert() {
+  local args_file="$STATE/stack-a.args" line spec="" take=false part idx svc
+  [[ -f "$args_file" ]] || return 0
+  while IFS= read -r line; do
+    if $take; then spec="$line"; take=false; fi
+    [[ "$line" == --node-profile ]] && take=true
+  done <"$args_file"
+  [[ -n "$spec" ]] || return 0
+  local -a dc=(docker compose -f "$REPO_ROOT/compose/generated/docker-compose-multinode.yml")
+  for part in ${spec//,/ }; do
+    [[ "${part#*=}" == *ba-lanes-cap* ]] || continue
+    idx="${part%%=*}"
+    svc="teranode$idx"
+    note "converting $svc's lane history (ba-lanes-cap), so its shadow store is strict..."
+    "${dc[@]}" stop "$svc" >"$STATE/lane-convert-$idx.log" 2>&1 || die "could not stop $svc; see $STATE/lane-convert-$idx.log"
+    "${dc[@]}" run --rm --no-deps --entrypoint /app/teranode-cli "$svc" \
+      convert-lane-history --manifest /app/data/external/lane-manifest >>"$STATE/lane-convert-$idx.log" 2>&1 ||
+      die "convert-lane-history failed on $svc; see $STATE/lane-convert-$idx.log"
+    "${dc[@]}" start "$svc" >>"$STATE/lane-convert-$idx.log" 2>&1 || die "could not start $svc; see $STATE/lane-convert-$idx.log"
+    note "$svc converted: $(grep -iE 'segment|complete' "$STATE/lane-convert-$idx.log" | tail -1)"
+  done
+  wait_converged 180 || true
+}
+
+# cover_prepare creates the per-node coverage directories the nodes write to;
+# GOCOVERDIR must exist before a node starts.
+cover_prepare() {
+  [[ -n "${TERANODE_COVER_DIR:-}" ]] || return 0
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do mkdir -p "$TERANODE_COVER_DIR/teranode$i"; done
+}
+
+# cover_flush asks each running Stack A teranode to write its coverage counters
+# now (SIGUSR2) rather than relying on a clean exit within docker's stop grace
+# period. Only containers whose image carries the coverflush build tag (image
+# label set by the Dockerfile) are signalled; no other build acts on it.
+cover_flush() {
+  [[ -n "${TERANODE_COVER_DIR:-}" ]] || return 0
+  local c tags sent=0
+  for c in $(docker ps --format '{{.Names}}' | grep -E '^teranode[0-9]+-multinode$'); do
+    tags=$(docker inspect -f '{{index .Config.Labels "org.bsv.teranode.build-tags"}}' "$c" 2>/dev/null)
+    [[ ",$tags," == *,coverflush,* ]] || continue
+    docker kill -s USR2 "$c" >/dev/null 2>&1 && sent=$((sent + 1))
+  done
+  [[ $sent -gt 0 ]] || return 0
+  sleep 3
+  note "flushed coverage counters from $sent node(s) into $TERANODE_COVER_DIR"
 }
 
 stack_down() {
@@ -254,6 +329,7 @@ stack_down() {
   [[ "$which" == a || "$which" == b ]] || die "usage: stack down a|b"
   blast_running && blast_stop
   if [[ "$which" == a ]]; then
+    cover_flush
     [[ -f "$REPO_ROOT/compose/generated/docker-compose-multinode.yml" ]] && "$MULTINODE" down
   else
     check_ct
@@ -274,6 +350,11 @@ stack_reset() {
     make -C "$CT" RUNTIME=docker reset >"$STATE/reset.log" 2>&1 || die "make reset failed; see $STATE/reset.log"
   else
     local n layout
+    local -a saved=()
+    local line
+    if [[ -f "$STATE/stack-a.args" ]]; then
+      while IFS= read -r line; do saved+=("$line"); done <"$STATE/stack-a.args"
+    fi
     # Same node count and layout as before the reset.
     read -r n layout < <(python3 -I -c '
 import json, sys
@@ -281,12 +362,17 @@ inv = json.load(open(sys.argv[1]))
 print(sum(1 for n in inv["nodes"] if n["kind"] == "teranode"), "--chaostest" if inv.get("hub") else "")
 ' "$REPO_ROOT/compose/generated/chaostest/inventory.json" 2>/dev/null || echo 3)
     note "resetting the multinode stack ($n nodes${layout:+, chaos-test layout})..."
+    cover_flush
+    cover_prepare
+    # The args 'stack up a' used, else the count and layout read back from the inventory.
     # shellcheck disable=SC2086 # layout is empty or one flag
-    "$MULTINODE" down >/dev/null && "$MULTINODE" up "$n" $layout >"$STATE/reset.log" 2>&1 && "$MULTINODE" sim up >>"$STATE/reset.log" 2>&1 ||
+    [[ ${#saved[@]} -gt 0 ]] || saved=("$n" $layout)
+    "$MULTINODE" down >/dev/null && "$MULTINODE" up "${saved[@]}" >"$STATE/reset.log" 2>&1 && "$MULTINODE" sim up >>"$STATE/reset.log" 2>&1 ||
       die "reset failed; see $STATE/reset.log"
   fi
   wait_orchestrator 120 || die "orchestrator API not answering after reset"
   wait_converged 180 || true
+  if [[ "$s" == a ]]; then lane_convert; fi
 }
 
 # ---- blaster ------------------------------------------------------------------

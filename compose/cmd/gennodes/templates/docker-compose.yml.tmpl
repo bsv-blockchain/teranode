@@ -42,6 +42,7 @@ services:
         BASE_IMG: ghcr.io/bsv-blockchain/teranode-base:build-latest
         RUN_IMG: ghcr.io/bsv-blockchain/teranode-base:run-latest
         EXTRA_BUILD_TAGS: ${TERANODE_EXTRA_BUILD_TAGS:-}
+        COVER_FLAGS: ${TERANODE_COVER_FLAGS:-}
     entrypoint: ["true"]
 
   postgres:
@@ -208,7 +209,7 @@ services:
 
   teranode{{ .Index }}:
     container_name: teranode{{ .Index }}-multinode
-    image: teranode:latest
+    image: ${TERANODE_IMAGE:-teranode:latest}
     cap_add:
       - NET_ADMIN
     networks:
@@ -246,6 +247,11 @@ services:
       grpc_admin_api_key: docker-e2e-test-admin-key
       # names of util/failpoint seams to arm (failpoints builds only); empty disarms
       TERANODE_FAILPOINTS: ${TERANODE{{ .Index }}_FAILPOINTS:-}
+      # a file named for a seam ("/" as "_") in this directory arms it once (failpoints builds only)
+      TERANODE_FAILPOINTS_DIR: /tmp/teranode-failpoints
+      # coverage-instrumented images only (COVER_FLAGS, compose/chaostest/coverage.sh):
+      # counters land in $TERANODE_COVER_DIR/teranodeN on exit or SIGUSR2; unset disables
+      GOCOVERDIR: ${TERANODE_COVER_DIR:+/cover/teranode{{ .Index }}}
       JAEGER_SERVICE_NAME: teranode{{ .Index }}
       JAEGER_AGENT_HOST: jaeger
       JAEGER_AGENT_PORT: 6831
@@ -268,6 +274,12 @@ services:
       - ../../data/multinode/teranode{{ .Index }}/subtree_quorum:/app/data/subtree_quorum
       - ../../data/multinode/teranode{{ .Index }}/external:/app/data/external
       - ../wait.sh:/app/wait.sh
+      # outside data/multinode, which 'down' wipes
+      - ${TERANODE_COVER_DIR:-../../data/cover}:/cover
+    tmpfs:
+      # the ba-disk profile's on-disk tx map: a small file system of its own, so a scenario can
+      # fill it (a full disk under block assembly) without filling the host's disk
+      - /app/data/ba-txmap:size=512m
     ports:
 {{- range .HostPorts }}
       - "{{ .Host }}:{{ .Container }}"

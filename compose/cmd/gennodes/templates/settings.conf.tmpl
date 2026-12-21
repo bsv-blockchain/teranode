@@ -90,6 +90,13 @@ p2p_static_peers.docker.teranode{{ .Index }}                   = {{ .StaticPeers
 p2p_static_peers.docker.teranode{{ .Index }}                   = {{ .StaticPeersSplit }}
 {{- end }}
 p2p_bootstrap_peers.docker.teranode{{ .Index }}.test           =
+{{- if .Settings }}
+{{- $idx := .Index }}
+# --- node profile: {{ .ProfileName }} (-node-profile, compose/cmd/gennodes/nodeprofiles.go) ---
+{{- range .Settings }}
+{{ .Key }}.docker.teranode{{ $idx }} = {{ .Value }}
+{{- end }}
+{{- end }}
 {{- if $.Retention.Emit }}
 # --- retention / pruner profile: {{ $.Retention.Name }} ---
 # ONE PLACE TO CHANGE: compose/cmd/gennodes/main.go, var retentionProfiles.
