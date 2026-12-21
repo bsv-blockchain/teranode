@@ -1217,8 +1217,8 @@ func TestSeedWorkerCounts(t *testing.T) {
 	require.Equal(t, []int{7, 9}, []int{workers, multi})
 }
 
-// runBounded reports a call the time limit ended, and no other: not one that finished, failed
-// on its own, or was cancelled by its caller.
+// runBounded reports timedOut for a call that failed after its deadline, and for no other: not
+// one that finished, failed before the deadline, or was cancelled by its caller.
 func TestRunBounded(t *testing.T) {
 	saved := seederDBTimeout
 	seederDBTimeout = 50 * time.Millisecond
