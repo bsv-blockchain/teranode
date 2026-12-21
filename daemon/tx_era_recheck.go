@@ -112,7 +112,7 @@ func (r *eraRechecker) recheck(ctx context.Context, txs []blockassembly.TxToRech
 	}
 
 	// a transaction whose parent's size could not be read is not read
-	todo := make([]int, 0, len(txs))
+	toRead := make([]int, 0, len(txs))
 
 	for i := range bounds {
 		if bounds[i].fault != nil {
@@ -120,12 +120,12 @@ func (r *eraRechecker) recheck(ctx context.Context, txs []blockassembly.TxToRech
 			continue
 		}
 
-		todo = append(todo, i)
+		toRead = append(toRead, i)
 	}
 
 	coins := &coinTimeReader{r: r, at: at}
 
-	for start := 0; start < len(todo); {
+	for start := 0; start < len(toRead); {
 		if beat != nil {
 			beat()
 		}
@@ -134,13 +134,13 @@ func (r *eraRechecker) recheck(ctx context.Context, txs []blockassembly.TxToRech
 			return nil, err
 		}
 
-		end := recheckGroupEnd(bounds, todo[start:], r.readBytes) + start
+		end := recheckGroupEnd(bounds, toRead[start:], r.readBytes) + start
 
 		hashes := make([]chainhash.Hash, end-start)
 		groupVerdicts := make([]error, end-start)
 
 		for j := range hashes {
-			hashes[j] = txs[todo[start+j]].Hash
+			hashes[j] = txs[toRead[start+j]].Hash
 		}
 
 		if err = r.recheckGroup(ctx, hashes, groupVerdicts, at, coins); err != nil {
@@ -148,7 +148,7 @@ func (r *eraRechecker) recheck(ctx context.Context, txs []blockassembly.TxToRech
 		}
 
 		for j, verdict := range groupVerdicts {
-			verdicts[todo[start+j]] = verdict
+			verdicts[toRead[start+j]] = verdict
 		}
 
 		start = end
@@ -330,16 +330,16 @@ func mulBound(a, b uint64) uint64 {
 	return a * b
 }
 
-// recheckGroupEnd returns how many of the transactions todo (indexes in bounds) the next group
+// recheckGroupEnd returns how many of the transactions toRead (indexes in bounds) the next group
 // holds: as many as fit budget together, at most txEraRecheckMaxGroup, and at least one. One that
 // cannot be bounded goes alone.
-func recheckGroupEnd(bounds []txReadBound, todo []int, budget uint64) int {
+func recheckGroupEnd(bounds []txReadBound, toRead []int, budget uint64) int {
 	var g readGroup
 
 	n := 0
 
-	for n < len(todo) && n < txEraRecheckMaxGroup {
-		b := &bounds[todo[n]]
+	for n < len(toRead) && n < txEraRecheckMaxGroup {
+		b := &bounds[toRead[n]]
 
 		if b.unbounded {
 			if n == 0 {

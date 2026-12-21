@@ -348,18 +348,18 @@ func TestRecheckGroupEnd(t *testing.T) {
 		return txReadBound{own: 1, parents: []parentSpend{{hash: p, size: 20, vouts: []uint32{vout}}}}
 	}
 	all := func(n int) []int {
-		todo := make([]int, n)
-		for i := range todo {
-			todo[i] = i
+		toRead := make([]int, n)
+		for i := range toRead {
+			toRead[i] = i
 		}
 
-		return todo
+		return toRead
 	}
 
 	tests := []struct {
 		name   string
 		bounds []txReadBound
-		todo   []int
+		toRead []int
 		budget uint64
 		want   int
 	}{
@@ -375,12 +375,12 @@ func TestRecheckGroupEnd(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			todo := tt.todo
-			if todo == nil {
-				todo = all(len(tt.bounds))
+			toRead := tt.toRead
+			if toRead == nil {
+				toRead = all(len(tt.bounds))
 			}
 
-			require.Equal(t, tt.want, recheckGroupEnd(tt.bounds, todo, tt.budget))
+			require.Equal(t, tt.want, recheckGroupEnd(tt.bounds, toRead, tt.budget))
 		})
 	}
 
