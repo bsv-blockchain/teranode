@@ -838,7 +838,15 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 			return held(height, ids)
 		}
 
+		laneReloadChainCheckWait = 200 * time.Millisecond
+		asked := 0
+
 		laneWindowChain(ba, func(ctx context.Context) (bool, error) {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok, "the question has its own deadline")
+			require.LessOrEqual(t, time.Until(deadline), laneReloadChainCheckWait)
+
+			asked++
 			<-ctx.Done()
 
 			return false, ctx.Err()
@@ -846,7 +854,8 @@ func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
 
 		start := time.Now()
 		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
-		require.Less(t, time.Since(start), 5*time.Second)
+		require.Positive(t, asked)
+		require.Less(t, time.Since(start), 5*time.Second, "a guard against a hang")
 	})
 
 	// An index that holds the target but lacks the rows of a cap block gives no complete view, so the
@@ -1026,6 +1035,8 @@ func TestLaneWindowReloadFails(t *testing.T) {
 		add    func(t *testing.T, s *laneWindowStore)
 		noView bool
 		noRead bool
+		// checkWait, when set, is laneReloadChainCheckWait, and the load must end well inside it.
+		checkWait time.Duration
 		// onBestChain answers the chain check, for the target the index does not hold; nil is on the best chain.
 		onBestChain func(ctx context.Context) (bool, error)
 		// capErr fails the cap read at lanes, where the cap only counts.
@@ -1135,7 +1146,9 @@ func TestLaneWindowReloadFails(t *testing.T) {
 
 				return false, ctx.Err()
 			},
-			want: "did not reach the reload target",
+			// Each question is cut off by the wait's end, not by its own bound.
+			checkWait: time.Minute,
+			want:      "did not reach the reload target",
 		},
 	} {
 		for _, diskSort := range []bool{false, true} {
@@ -1175,8 +1188,17 @@ func TestLaneWindowReloadFails(t *testing.T) {
 					tc.edit(ba)
 				}
 
+				if tc.checkWait != 0 {
+					laneReloadChainCheckWait = tc.checkWait
+				}
+
+				start := time.Now()
 				err := ba.loadUnminedTransactions(t.Context(), false)
 				require.ErrorContains(t, err, tc.want)
+
+				if tc.checkWait != 0 {
+					require.Less(t, time.Since(start), 10*time.Second, "the wait's end cuts the question off")
+				}
 
 				if tc.noRead {
 					require.Nil(t, store.window.Wants, "the window is not read")

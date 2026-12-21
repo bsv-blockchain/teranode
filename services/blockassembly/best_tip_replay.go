@@ -1537,7 +1537,8 @@ func (b *BlockAssembler) replayBestTipChanges(ctx context.Context) (int, error) 
 }
 
 // retryIncompleteReset runs again a reset that rotated the tx map and then failed, on block
-// assembly's current tip, or to the best tip when that tip is invalid now.
+// assembly's current tip, or to the best tip when that tip is invalid now or not worth waiting for
+// (laneReloadNeedsNewTarget).
 func (b *BlockAssembler) retryIncompleteReset(ctx context.Context) error {
 	tip, height := b.CurrentBlock()
 	if tip == nil {
@@ -1553,7 +1554,14 @@ func (b *BlockAssembler) retryIncompleteReset(ctx context.Context) error {
 		return b.resetAndRecord(ctx, true)
 	}
 
-	return b.resetToBlockAndRecord(ctx, tip, height, true)
+	err = b.resetToBlockAndRecord(ctx, tip, height, true)
+	if laneReloadNeedsNewTarget(err) {
+		b.logger.Warnf("[BlockAssembler] the lane index cannot judge block assembly's tip %s, so the reset is retried on the best tip: %v", tip.Hash(), err)
+
+		return b.resetAndRecord(ctx, true)
+	}
+
+	return err
 }
 
 // applyBestTipChange moves block assembly to one block the replay read. last says the block is
