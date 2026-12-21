@@ -25,6 +25,9 @@ Usage: compose/chaostest/nightly.sh [options]
   --phases 1,2,3    phases to run (default 1,2,3)
   --quick           short phase 1 only (about 15 minutes): a smoke run of the whole pipeline
   --no-build        use the existing teranode:latest and orchestrator images
+  --cover           build teranode:latest coverage-instrumented and report per-service Go
+                    coverage of the run (coverage/coverage.md); COVER_UNIT_PROFILE=<file>
+                    adds unit-test columns (a profile from the same commit)
   --keep            leave the stack up at the end
   --previous DIR    an earlier run's output directory, to report what changed
   --out DIR         output root (default data/nightly)
@@ -32,12 +35,13 @@ Usage: compose/chaostest/nightly.sh [options]
 EOF
 }
 
-phases="1,2,3" quick=false build=true keep=false dry=false previous="" out_root="$REPO_ROOT/data/nightly"
+phases="1,2,3" quick=false build=true cover=false keep=false dry=false previous="" out_root="$REPO_ROOT/data/nightly"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --phases) phases="${2:?}"; shift ;;
     --quick) quick=true; phases=1 ;;
     --no-build) build=false ;;
+    --cover) cover=true ;;
     --keep) keep=true ;;
     --previous) previous="${2:?}"; shift ;;
     --out) out_root="${2:?}"; shift ;;
@@ -64,7 +68,7 @@ note() { echo "-- $*"; }
 has_phase() { [[ ",$phases," == *",$1,"* ]]; }
 
 if $dry; then
-  note "phases: $phases (quick=$quick, build=$build, keep=$keep, blaster=$blaster)"
+  note "phases: $phases (quick=$quick, build=$build, cover=$cover, keep=$keep, blaster=$blaster)"
   has_phase 1 && note "phase 1: scenario run --suite chain-integrity-nightly --reset ${integrity_params[*]}$($blaster && echo ' --under-load default')  (box ${box_1}s)"
   has_phase 2 && note "phase 2: scenario run --suite broadcaster-e2e --reset  (box ${box_2}s)"
   has_phase 3 && note "phase 3: scenario run --suite chaos-library --reset; svnode-dust-policy after a 110-block pre-mine  (box ${box_3}s)"
@@ -83,6 +87,11 @@ mkdir -p "$OUT/runs" "$OUT/orchestrator-runs" "$OUT/logs"
 start_marker="$OUT/.start"
 # chaosctl saves each scenario's container logs here before the next reset.
 export CHAOSCTL_LOG_DIR="$OUT/logs/scenarios"
+# With --cover, chaosctl points every node's GOCOVERDIR here and flushes it before each reset.
+if $cover; then
+  export TERANODE_COVER_DIR="$OUT/cover"
+  mkdir -p "$TERANODE_COVER_DIR"
+fi
 touch "$start_marker"
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -166,7 +175,7 @@ phase() {
   echo "  \"teranodeSubject\": $(git -C "$REPO_ROOT" log -1 --format=%s 2>/dev/null | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))'),"
   echo "  \"host\": \"$(uname -s) $(uname -m), $(getconf _NPROCESSORS_ONLN) CPUs, $(( $(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal/{print $2 * 1024}' /proc/meminfo) / 1073741824 )) GB\","
   echo "  \"chaosTest\": \"$(git -C "${CHAOS_TEST_DIR:-$REPO_ROOT/../chaos-test}" rev-parse HEAD 2>/dev/null)\","
-  echo "  \"blaster\": $blaster"
+  echo "  \"blaster\": $blaster, \"cover\": $cover"
   echo "}"
 } >"$OUT/meta.json"
 
@@ -174,11 +183,18 @@ if $build; then
   note "building teranode:latest and the orchestrator image"
   # A plain docker build, as the Makefile's chain-integrity targets do: 'multinode.sh build'
   # needs a stack that 'up' has generated, which a fresh runner does not have.
-  if ! { docker build -t teranode:latest "$REPO_ROOT" && "$MULTINODE" sim build; } >"$OUT/build.log" 2>&1; then
+  cover_args=()
+  $cover && cover_args=(--build-arg "COVER_FLAGS=-cover -covermode=atomic -coverpkg=github.com/bsv-blockchain/teranode/..."
+    --build-arg EXTRA_BUILD_TAGS=coverflush)
+  if ! { docker build -t teranode:latest ${cover_args[@]+"${cover_args[@]}"} "$REPO_ROOT" && "$MULTINODE" sim build; } >"$OUT/build.log" 2>&1; then
     echo "error: build failed; see $OUT/build.log" >&2
     python3 -I "$SCRIPT_DIR/nightly_report.py" "$OUT" "$SUITES/known-failures.txt" "$previous" --error "build failed" || true
     exit 1
   fi
+fi
+
+if $cover && [[ "$(docker image inspect -f '{{index .Config.Labels "org.bsv.teranode.cover-flags"}}' teranode:latest 2>/dev/null)" != *-cover* ]]; then
+  echo "warning: --cover but teranode:latest is not coverage-instrumented (built with --no-build?); no coverage will be collected" >&2
 fi
 
 # The broadcaster runs from a floating tag; without a pull a runner keeps whatever it cached
@@ -235,6 +251,14 @@ for g in block subtree subtree-worker callback; do
   docker exec kafka-shared-multinode rpk group describe "merkle-service-$g" 2>&1
 done >"$OUT/merkle-groups.txt" 2>&1 || true
 printf '%s\n' "${phase_status[@]}" >"$OUT/phases.txt"
+if $cover; then
+  note "coverage: flushing counters and writing $OUT/coverage"
+  unit_args=()
+  [[ -n "${COVER_UNIT_PROFILE:-}" ]] && unit_args=(--unit "$COVER_UNIT_PROFILE")
+  { "$SCRIPT_DIR/coverage.sh" flush &&
+    "$SCRIPT_DIR/coverage.sh" report --dir "$OUT/cover" --out "$OUT/coverage" ${unit_args[@]+"${unit_args[@]}"}; } >"$OUT/coverage.log" 2>&1 ||
+    echo "warning: coverage report failed; see $OUT/coverage.log" >&2
+fi
 
 python3 -I "$SCRIPT_DIR/nightly_report.py" "$OUT" "$SUITES/known-failures.txt" "$previous"
 st=$?
