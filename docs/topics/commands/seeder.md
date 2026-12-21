@@ -100,8 +100,8 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    each record gets the same position again. A grant record from an older
    build (version 1) is refused on every route, a plain re-run, `-force` and
    `-recover-checkpoint` included, because that build numbered coinbases
-   inside the grant: wipe the UTXO store and the blockchain database, then seed
-   again. The grant is handed out at height 0 under the holder
+   inside the grant: wipe the UTXO store and the blockchain database, then re-run
+   with `-force`, which the block store's record of the old import needs. The grant is handed out at height 0 under the holder
    `seeder@<host>`, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
    grants. A lane whose only grant is the seed's caps nothing, so the restart

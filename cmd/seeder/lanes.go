@@ -743,7 +743,7 @@ func readSeederGrant(ctx context.Context, store blockchain.Store, tip chainhash.
 	}
 
 	if b[0] == 1 {
-		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record of the seed of %s is version 1, from a build that gave coinbase records other positions than this build does: wipe the UTXO store AND the blockchain database, then seed again", tip.String())
+		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record of the seed of %s is version 1, from a build that gave coinbase records other positions than this build does: wipe the UTXO store AND the blockchain database, then re-run with -force", tip.String())
 	}
 
 	if len(b) != seederGrantRecordBytes || b[0] != seederGrantVersion {
