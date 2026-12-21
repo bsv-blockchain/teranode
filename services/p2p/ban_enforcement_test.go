@@ -851,9 +851,9 @@ func TestHandleBanEvent_RealClient_ClosesOnlyTheBannedPeer(t *testing.T) {
 	}, busTestWait, 100*time.Millisecond, "C's messages must still reach A after B was banned")
 }
 
-// A banned peer that redials is not cut by the redial itself, only by the
-// periodic sweep, once per sweep, never in a loop. The sweep ticks once per
-// banSweepInterval in production; each call here is one tick.
+// A banned peer whose address is on the IP ban list is cut, after a redial,
+// once per sweep, never by the redial itself. Each disconnectPeersOnBanList
+// call here is one tick of the banSweepInterval sweep.
 func TestDisconnectPeersOnBanList_RealClient_RedialIsCutOncePerSweep(t *testing.T) {
 	f := newBanFixture(t)
 	ctx := context.Background()
