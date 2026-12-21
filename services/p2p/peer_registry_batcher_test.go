@@ -1116,6 +1116,51 @@ func TestSubscribeToTopic_PanicInHandlerDoesNotCrash(t *testing.T) {
 	}
 }
 
+// Start subscribes to a topic and then publishes on it straight away
+// (publishNodeStatus), so Subscribe and Publish race to join a new topic. A
+// real client must let both succeed: Publish returns nil and the subscription
+// stays open. Each iteration uses a fresh client and topic.
+func TestSubscribeToTopic_PublishOnNewTopicRightAfterSubscribe(t *testing.T) {
+	const (
+		iterations   = 20
+		closedWindow = 300 * time.Millisecond
+	)
+
+	logger := &captureLogger{}
+	ctx := context.Background()
+
+	var publishErrs []string
+
+	for i := 0; i < iterations; i++ {
+		client, _ := newBusClient(t, fmt.Sprintf("race-%d", i))
+		topic := fmt.Sprintf("race-topic-%d", i)
+		s := &Server{P2PClient: client, logger: logger}
+
+		s.subscribeToTopic(ctx, topic, func(context.Context, []byte, string) {})
+
+		if err := s.P2PClient.Publish(ctx, topic, []byte("node_status")); err != nil {
+			publishErrs = append(publishErrs, fmt.Sprintf("%s: %v", topic, err))
+		}
+	}
+
+	require.Empty(t, publishErrs, "Publish on a topic being subscribed must not fail")
+
+	// subscribeToTopic logs this when its channel closes, which a losing
+	// Subscribe does within milliseconds.
+	require.Never(t, func() bool {
+		logger.mu.Lock()
+		defer logger.mu.Unlock()
+
+		for _, warn := range logger.warns {
+			if strings.HasSuffix(warn, "topic channel closed") {
+				return true
+			}
+		}
+
+		return false
+	}, closedWindow, 20*time.Millisecond, "a subscription must not end while its client is open")
+}
+
 // erroringBanClient fails every IsPeerBanned lookup, simulating a degraded
 // registry.
 type erroringBanClient struct {

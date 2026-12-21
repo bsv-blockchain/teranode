@@ -1372,8 +1372,9 @@ type ipBanCacheEntry struct {
 
 // isPeerIPBanned reports whether any of the peer's connected addresses match
 // an entry in the IP/subnet ban list. This is what keeps operator IP bans
-// effective for gossip: the current P2P client cannot sever the libp2p
-// connection, so a banned peer stays connected and must be filtered here.
+// effective for gossip: no connection gater refuses a banned peer's redial,
+// and the sweep that closes it runs once per banSweepInterval, so a banned
+// peer can be connected between sweeps and must be filtered here.
 // Results are cached briefly to avoid a GetPeers scan per gossip message.
 func (s *Server) isPeerIPBanned(peerID string) bool {
 	if s.banList == nil || s.P2PClient == nil {
@@ -1556,14 +1557,14 @@ const reconcileTimeout = 30 * time.Second
 
 // snapshotLiveConnIDs returns the set of peer IDs that currently have an
 // open libp2p connection. Liveness comes from P2PClient.GetPeers(): verified
-// against go-p2p-message-bus v0.3.2 (client.go GetPeers), Addrs is built
-// from host.Network().ConnsToPeer — open connections only, not the peerstore
-// — while the peer list itself is every peer that authored a message on a
-// subscribed topic (gossip-only publishers included). Connected authors are
-// never evicted; a disconnected one is dropped after an hour of silence or
-// when the 10k tracker cap forces it out. So the
-// Addrs filter is what separates live neighbours from gossip-only authors;
-// it is not redundant with the listing. This differs from the p2p service's
+// against go-p2p-message-bus v0.3.8-0.20261221191139-b00977403ef0 (client.go
+// GetPeers), Addrs is built from host.Network().ConnsToPeer — open
+// connections only, not the peerstore — while the peer list itself is every
+// peer that authored a message on a subscribed topic (gossip-only publishers
+// included). Connected authors are never evicted; a disconnected one is
+// dropped after an hour of silence or when the 10k tracker cap forces it out.
+// So the Addrs filter is what separates live neighbours from gossip-only
+// authors; it is not redundant with the listing. This differs from the p2p service's
 // own GetPeers RPC, which is filtered to IsConnected registry entries.
 func (s *Server) snapshotLiveConnIDs() map[string]struct{} {
 	live := make(map[string]struct{})
@@ -1628,9 +1629,9 @@ func (s *Server) hasLiveConnection(peerID string) bool {
 // entries with no live connection and sets it on live peers the hot path
 // missed (their messages arrived before the liveness snapshot included them).
 // Nothing else ever clears the flag: go-p2p-message-bus exposes no disconnect
-// callback (see networkDisconnector) and the only other clearing site is the
-// ban path (removePeer), so without this sweep every flagged peer would stay
-// cleanup-exempt in the registry for the life of the process.
+// callback and the only other clearing site is the ban path (removePeer), so
+// without this sweep every flagged peer would stay cleanup-exempt in the
+// registry for the life of the process.
 func (s *Server) reconcileConnectionStates(ctx context.Context) {
 	if s.P2PClient == nil || s.peerRegistry == nil {
 		return
@@ -1883,10 +1884,9 @@ func (s *Server) disconnectPeersOnBanList(ctx context.Context, reason string) {
 }
 
 // networkDisconnector is implemented by P2P clients that can sever the
-// underlying libp2p connection. go-p2p-message-bus does not implement it as of
-// v0.1.17 (nothing up to v0.1.23 exposes the host, a gater, or a disconnect);
-// once the library gains this capability, network-layer ban enforcement starts
-// working here without further changes.
+// underlying libp2p connection. The client p2pMessageBus.NewClient returns
+// implements it (PeerDisconnector); a client without it, such as
+// MockServerP2PClient, leaves a ban at the registry layer only.
 type networkDisconnector interface {
 	DisconnectPeer(ctx context.Context, peerID peer.ID) error
 }

@@ -14,6 +14,8 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/p2p/p2p_api"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/libp2p/go-libp2p/core/control"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -48,8 +50,8 @@ func (r *recordingBanList) addedEntries() []string {
 	return append([]string(nil), r.added...)
 }
 
-// disconnectCapableClient simulates a future go-p2p-message-bus client that
-// implements the networkDisconnector capability.
+// disconnectCapableClient stands in for the p2pMessageBus client's
+// DisconnectPeer, which satisfies networkDisconnector.
 type disconnectCapableClient struct {
 	MockServerP2PClient
 	mu           sync.Mutex
@@ -585,4 +587,304 @@ func TestHandleNodeStatusTopic_BannedPeerDropped(t *testing.T) {
 	if got, found := reg.Get(banned.String()); found {
 		require.Zero(t, got.Height, "banned peer's height must not be updated")
 	}
+}
+
+const (
+	busTestWait  = 10 * time.Second
+	busTestTick  = 20 * time.Millisecond
+	banTestTopic = "ban-enforcement-test"
+	// busQuietWindow bounds how long a test watches for something that must
+	// not happen.
+	busQuietWindow = 2 * time.Second
+)
+
+// listenAddrLogger records the addresses the bus logs once libp2p has bound
+// them: Port 0 picks them at random and the Client interface has no accessor.
+type listenAddrLogger struct {
+	ulogger.TestLogger
+	mu    sync.Mutex
+	addrs []ma.Multiaddr
+}
+
+func (l *listenAddrLogger) Infof(format string, args ...any) {
+	if format != "Listening on: %v" || len(args) != 1 {
+		return
+	}
+
+	if addrs, ok := args[0].([]ma.Multiaddr); ok {
+		l.mu.Lock()
+		l.addrs = addrs
+		l.mu.Unlock()
+	}
+}
+
+// newBusClient starts a real go-p2p-message-bus client on random ports with
+// private IPs allowed, no DHT and no bootstrap peers, and returns it with the
+// addresses it bound.
+func newBusClient(t *testing.T, name string, opts ...func(*p2pMessageBus.Config)) (p2pMessageBus.Client, []ma.Multiaddr) {
+	t.Helper()
+
+	privKey, err := p2pMessageBus.GeneratePrivateKey()
+	require.NoError(t, err)
+
+	logger := &listenAddrLogger{}
+	conf := p2pMessageBus.Config{
+		Name:                         name,
+		Logger:                       logger,
+		PrivateKey:                   privKey,
+		Port:                         0,
+		AllowPrivateIPs:              true,
+		DHTMode:                      "off",
+		DisableDefaultBootstrapPeers: true,
+	}
+	for _, opt := range opts {
+		opt(&conf)
+	}
+
+	client, err := p2pMessageBus.NewClient(conf)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	require.NotEmpty(t, logger.addrs, "the bus did not log its listen addresses")
+
+	return client, logger.addrs
+}
+
+// ipv6LoopbackDialGater lets a client dial IPv6 loopback addresses only. Once B
+// has met A, its peerstore holds all of A's addresses and a plain redial may
+// pick any of them; this pins B's redials to "::1", the address the ban list
+// in these tests matches.
+type ipv6LoopbackDialGater struct{}
+
+func (ipv6LoopbackDialGater) InterceptPeerDial(peer.ID) bool { return true }
+
+func (ipv6LoopbackDialGater) InterceptAddrDial(_ peer.ID, addr ma.Multiaddr) bool {
+	return strings.HasPrefix(addr.String(), "/ip6/::1/")
+}
+
+func (ipv6LoopbackDialGater) InterceptAccept(network.ConnMultiaddrs) bool { return true }
+
+func (ipv6LoopbackDialGater) InterceptSecured(network.Direction, peer.ID, network.ConnMultiaddrs) bool {
+	return true
+}
+
+func (ipv6LoopbackDialGater) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) {
+	return true, 0
+}
+
+// dialAddr returns the multiaddr of client's listener whose IP component is
+// ipPrefix ("/ip4/127.0.0.1/" or "/ip6/::1/"), with its peer ID appended.
+func dialAddr(t *testing.T, client p2pMessageBus.Client, addrs []ma.Multiaddr, ipPrefix string) string {
+	t.Helper()
+
+	for _, addr := range addrs {
+		if strings.HasPrefix(addr.String(), ipPrefix) {
+			return fmt.Sprintf("%s/p2p/%s", addr, client.GetID())
+		}
+	}
+
+	require.FailNow(t, "no listen address with prefix "+ipPrefix, "bound: %v", addrs)
+
+	return ""
+}
+
+// disconnectCountingClient embeds a real client and records every
+// DisconnectPeer call before forwarding it, so tests count network disconnects.
+type disconnectCountingClient struct {
+	p2pMessageBus.Client
+	mu    sync.Mutex
+	calls []peer.ID
+}
+
+func (d *disconnectCountingClient) DisconnectPeer(ctx context.Context, pid peer.ID) error {
+	d.mu.Lock()
+	d.calls = append(d.calls, pid)
+	d.mu.Unlock()
+
+	return d.Client.(p2pMessageBus.PeerDisconnector).DisconnectPeer(ctx, pid)
+}
+
+func (d *disconnectCountingClient) disconnects() []peer.ID {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return append([]peer.ID(nil), d.calls...)
+}
+
+// receivedMessages records the gossip a Server's topic handler was given.
+type receivedMessages struct {
+	mu    sync.Mutex
+	items []string
+}
+
+func (r *receivedMessages) add(from, data string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.items = append(r.items, from+"/"+data)
+}
+
+func (r *receivedMessages) has(from peer.ID, data string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, item := range r.items {
+		if item == from.String()+"/"+data {
+			return true
+		}
+	}
+
+	return false
+}
+
+// banFixture is node A, a Server over a real client, with peers B and C
+// connected to it: B over IPv6 loopback and C over IPv4 loopback, so an IP ban
+// on "::1" matches B and not C. Both have authored a message on a topic A
+// subscribed to, which is what makes A's GetPeers list them.
+type banFixture struct {
+	s                *Server
+	a                *disconnectCountingClient
+	b, c             p2pMessageBus.Client
+	bID, cID         peer.ID
+	aAddrV4, aAddrV6 string
+	received         *receivedMessages
+}
+
+func newBanFixture(t *testing.T) *banFixture {
+	t.Helper()
+
+	ctx := context.Background()
+
+	realA, aAddrs := newBusClient(t, "node-a")
+	_, canSever := realA.(networkDisconnector)
+	require.True(t, canSever, "the real client must satisfy networkDisconnector, or a ban never closes a connection")
+
+	b, _ := newBusClient(t, "node-b", func(conf *p2pMessageBus.Config) { conf.ConnectionGater = ipv6LoopbackDialGater{} })
+	c, _ := newBusClient(t, "node-c")
+
+	f := &banFixture{
+		a:        &disconnectCountingClient{Client: realA},
+		b:        b,
+		c:        c,
+		bID:      mustDecodePeerID(t, b.GetID()),
+		cID:      mustDecodePeerID(t, c.GetID()),
+		aAddrV4:  dialAddr(t, realA, aAddrs, "/ip4/127.0.0.1/"),
+		aAddrV6:  dialAddr(t, realA, aAddrs, "/ip6/::1/"),
+		received: &receivedMessages{},
+	}
+
+	f.s, _ = newServerWithLocalRegistry(t)
+	f.s.P2PClient = f.a
+	f.s.banList = &recordingBanList{banned: map[string]bool{"::1": true}}
+	f.s.subscribeToTopic(ctx, banTestTopic, func(_ context.Context, data []byte, fromID string) {
+		f.received.add(fromID, string(data))
+	})
+
+	require.NoError(t, b.Connect(ctx, f.aAddrV6))
+	require.NoError(t, c.Connect(ctx, f.aAddrV4))
+
+	require.Eventually(t, func() bool {
+		_ = b.Publish(ctx, banTestTopic, []byte("hello"))
+		_ = c.Publish(ctx, banTestTopic, []byte("hello"))
+
+		return f.hasAddrs(f.bID) && f.hasAddrs(f.cID)
+	}, busTestWait, 100*time.Millisecond, "A never listed both peers with addresses")
+
+	return f
+}
+
+func mustDecodePeerID(t *testing.T, id string) peer.ID {
+	t.Helper()
+
+	pid, err := peer.Decode(id)
+	require.NoError(t, err)
+
+	return pid
+}
+
+// hasAddrs reports whether A's GetPeers lists the peer with an open connection.
+func (f *banFixture) hasAddrs(pid peer.ID) bool {
+	for _, p := range f.a.GetPeers() {
+		if p.ID == pid.String() {
+			return len(p.Addrs) > 0
+		}
+	}
+
+	return false
+}
+
+func (f *banFixture) connected(pid peer.ID) bool {
+	return len(f.a.PeerAddrs(pid.String())) > 0
+}
+
+// redial has B dial A over IPv6 loopback again and waits until A sees it.
+func (f *banFixture) redial(t *testing.T) {
+	t.Helper()
+
+	require.NoError(t, f.b.Connect(context.Background(), f.aAddrV6))
+	require.Eventually(t, func() bool { return f.connected(f.bID) }, busTestWait, busTestTick)
+
+	for _, addr := range f.a.PeerAddrs(f.bID.String()) {
+		require.True(t, strings.HasPrefix(addr, "/ip6/::1/"), "B must be seen on the address the IP ban matches, got %s", addr)
+	}
+}
+
+// A ban event for B's peer ID closes A's libp2p connection to B and leaves C
+// connected and delivering messages, through a real client and the Server's
+// own ban path.
+func TestHandleBanEvent_RealClient_ClosesOnlyTheBannedPeer(t *testing.T) {
+	f := newBanFixture(t)
+	ctx := context.Background()
+
+	f.s.handleBanEvent(ctx, BanEvent{Action: banActionAdd, PeerID: f.bID.String(), Reason: "test"})
+
+	require.Equal(t, []peer.ID{f.bID}, f.a.disconnects())
+	require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick,
+		"the ban must close A's connection to B")
+	require.True(t, f.connected(f.cID), "the ban of B must leave C connected")
+
+	require.Eventually(t, func() bool {
+		_ = f.c.Publish(ctx, banTestTopic, []byte("after-ban"))
+
+		return f.received.has(f.cID, "after-ban")
+	}, busTestWait, 100*time.Millisecond, "C's messages must still reach A after B was banned")
+}
+
+// A banned peer that redials is not cut by the redial itself, only by the
+// periodic sweep, once per sweep, never in a loop. The sweep ticks once per
+// banSweepInterval in production; each call here is one tick.
+func TestDisconnectPeersOnBanList_RealClient_RedialIsCutOncePerSweep(t *testing.T) {
+	f := newBanFixture(t)
+	ctx := context.Background()
+
+	f.s.handleBanEvent(ctx, BanEvent{Action: banActionAdd, PeerID: f.bID.String(), Reason: "test"})
+	require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick)
+
+	// Nothing blocks the redial, and it alone triggers no disconnect.
+	f.redial(t)
+	require.Never(t, func() bool {
+		return len(f.a.disconnects()) != 1 || !f.connected(f.bID)
+	}, busQuietWindow, 100*time.Millisecond, "a redial alone must not cause another disconnect")
+
+	for sweep := 1; sweep <= 2; sweep++ {
+		f.s.disconnectPeersOnBanList(ctx, "sweep")
+
+		require.Len(t, f.a.disconnects(), 1+sweep, "sweep %d must disconnect B exactly once", sweep)
+		require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick)
+
+		if sweep == 1 {
+			f.redial(t)
+		}
+	}
+
+	// B stays away until it redials: a sweep with nothing connected is a no-op.
+	f.s.disconnectPeersOnBanList(ctx, "sweep")
+	require.Len(t, f.a.disconnects(), 3)
+
+	for _, pid := range f.a.disconnects() {
+		require.Equal(t, f.bID, pid, "only B matches the ban list; C must never be disconnected")
+	}
+
+	require.True(t, f.connected(f.cID), "C must stay connected throughout")
 }
