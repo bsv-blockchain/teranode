@@ -4240,6 +4240,32 @@ type laneProof struct {
 	rows map[chainhash.Hash]lane.BlockRows
 }
 
+// blockReadCounter counts the reads of each block from its blockchain client.
+type blockReadCounter struct {
+	blockchain.ClientI
+	mu    sync.Mutex
+	reads map[chainhash.Hash]int
+}
+
+func (client *blockReadCounter) GetBlock(ctx context.Context, hash *chainhash.Hash) (*model.Block, error) {
+	client.mu.Lock()
+	if client.reads == nil {
+		client.reads = map[chainhash.Hash]int{}
+	}
+
+	client.reads[*hash]++
+	client.mu.Unlock()
+
+	return client.ClientI.GetBlock(ctx, hash)
+}
+
+func (client *blockReadCounter) readsOf(header *model.BlockHeader) int {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+
+	return client.reads[*header.Hash()]
+}
+
 // laneBlobStore is the subtree processor's subtree store. With failFirstDel set, the first delete
 // of a saved reorg-deleted-txs file fails once.
 type laneBlobStore struct {
@@ -4577,7 +4603,7 @@ type laneSkippedFork struct {
 	genesis, a1, f, c2, c3 *model.BlockHeader
 	y                      *bt.Tx
 	// shared is a tx both F and C2 took, and stamped a creating record F took, when the shape asks.
-	shared, stamped *bt.Tx
+	shared, stamped, late *bt.Tx
 }
 
 // laneForkShape varies the chain skippedForkAtLanesShaped builds.
@@ -4591,8 +4617,11 @@ type laneForkShape struct {
 	neverBest bool
 	// otherLane puts Y in lane 2 instead of lane 1.
 	otherLane bool
-	// stamped adds a creating record that F took, stamped markOwed; stampedOnBest has C2 take it too.
-	stamped, stampedOnBest bool
+	// stamped adds a creating record that F took, stamped markOwed; stampedOnBest has C2 take it too;
+	// unstamped leaves it without the stamp.
+	stamped, stampedOnBest, unstamped bool
+	// lateTx adds a tx only F took, which a block that joins the best chain later can take.
+	lateTx bool
 }
 
 // skippedForkAtLanes builds that chain with Y's only mined state a lane row of F. Y spends the
@@ -4636,12 +4665,19 @@ func skippedForkAtLanesShaped(t *testing.T, aero *laneAerospike, shape laneForkS
 		parent := laneTestTx(t, 7002)
 		proof.create(t, parent, 1, lane.Pack(1, 6), false)
 
-		fork.stamped = proof.createStamped(t, parent, lane.Pack(1, 10))
+		fork.stamped = proof.createCreating(t, parent, lane.Pack(1, 10), !shape.unstamped)
 		a1Txs, forkTxs = append(a1Txs, parent), append(forkTxs, fork.stamped)
 
 		if shape.stampedOnBest {
 			rivalTxs = append(rivalTxs, fork.stamped)
 		}
+	}
+
+	if shape.lateTx {
+		fork.late = laneTestTx(t, 7004)
+		proof.create(t, fork.late, 1, lane.Pack(1, 12), false)
+
+		forkTxs = append(forkTxs, fork.late)
 	}
 
 	fork.a1 = proof.storeBlock(t, genesis, 100000, a1Txs...)
@@ -4698,9 +4734,25 @@ func (fork *laneSkippedFork) landRows(t *testing.T) {
 	fork.requireLaneNotTaken(t, fork.y, fork.c3)
 }
 
-// createStamped stores a creating record that spends parent's first output, and stamps it markOwed
-// the way a mark on does for one whose only input a rival took.
-func (proof *laneProof) createStamped(t *testing.T, parent *bt.Tx, pos uint64) *bt.Tx {
+// followFromGenesis makes the process's lane index one that follows the chain from genesis, and
+// waits for it to hold tip.
+func (fork *laneSkippedFork) followFromGenesis(t *testing.T, tip *model.BlockHeader) {
+	t.Helper()
+
+	_, meta, err := fork.items.blockchainClient.GetBlockHeader(t.Context(), tip.Hash())
+	require.NoError(t, err)
+
+	lanereader.Start(t.Context(), ulogger.TestLogger{}, fork.items.blockAssembler.settings, fork.items.blockchainClient)
+	require.Eventually(t, func() bool {
+		snap := lanereader.Current().Snapshot()
+
+		return snap != nil && snap.TipID() == meta.ID && snap.MainBlocksWithoutRows() == 0
+	}, 30*time.Second, 25*time.Millisecond, "the lane index follows the chain to %s", tip.Hash())
+}
+
+// createCreating stores a creating record that spends parent's first output. With stamp set, it
+// stamps it markOwed the way a mark on does for one whose only input a rival took.
+func (proof *laneProof) createCreating(t *testing.T, parent *bt.Tx, pos uint64, stamp bool) *bt.Tx {
 	t.Helper()
 	ctx := t.Context()
 
@@ -4710,14 +4762,17 @@ func (proof *laneProof) createStamped(t *testing.T, parent *bt.Tx, pos uint64) *
 	created, err := proof.store.Create(ctx, stuck, 1, utxo.WithCreating(true), utxo.WithLanePosition(pos))
 	require.NoError(t, err)
 
-	rival := laneTestChild(t, parent)
-	rival.Outputs[0].Satoshis = 400
+	if stamp {
+		rival := laneTestChild(t, parent)
+		rival.Outputs[0].Satoshis = 400
 
-	_, err = proof.store.Spend(ctx, rival, 2, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
-	require.NoError(t, err)
-	require.NoError(t, proof.store.ReleaseSpendLease(ctx, stuck.TxIDChainHash(), created.Attempt, created.Attempt))
-	require.Error(t, proof.store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*stuck.TxIDChainHash()}, true))
-	require.True(t, proof.stampOf(t, stuck).MarkOwed, "precondition: the creating record is stamped")
+		_, err = proof.store.Spend(ctx, rival, 2, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+		require.NoError(t, err)
+		require.NoError(t, proof.store.ReleaseSpendLease(ctx, stuck.TxIDChainHash(), created.Attempt, created.Attempt))
+		require.Error(t, proof.store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*stuck.TxIDChainHash()}, true))
+	}
+
+	require.Equal(t, stamp, proof.stampOf(t, stuck).MarkOwed, "precondition: the creating record is stamped as asked")
 
 	return stuck
 }
@@ -4739,7 +4794,8 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 	aero := newLaneAerospike(t)
 
 	for _, tc := range []struct {
-		name string
+		name  string
+		shape laneForkShape
 		// orderServed leaves the blockchain client serving the best-tip order, with the replay
 		// position on A1, so the replay moves onto F and back.
 		orderServed bool
@@ -4752,12 +4808,14 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 		{name: "reset after the pass", then: "reset"},
 		{name: "full reset after the pass", then: "full reset"},
 		{name: "restart after the pass", then: "restart"},
+		{name: "fork block that never was the best tip", shape: laneForkShape{neverBest: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fork := skippedForkAtLanes(t, aero)
+			fork := skippedForkAtLanesShaped(t, aero, tc.shape)
 			items := fork.items
 			ba := items.blockAssembler
 			ctx := t.Context()
+			loadsBefore := fork.log.count("reading the lane window")
 
 			if tc.orderServed {
 				startReplayAt(t, items, fork.a1, 1)
@@ -4779,6 +4837,13 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 
 			if tc.then == "" {
 				require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
+
+				// A fork block that never was the best tip is read as one that was, at the cost of a reload.
+				if tc.shape.neverBest {
+					require.Equal(t, 1, fork.log.count("reading the lane window")-loadsBefore, "the pass reloaded the pool once")
+					require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is recorded")
+				}
+
 				return
 			}
 
@@ -4806,42 +4871,53 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 }
 
 // While the lane index lacks C3's rows the pass cannot judge F's tx: it keeps F for a later run and
-// leaves the mark pending, and a run after the rows land pools Y.
+// leaves the mark pending. Once the rows land, a run pools Y, and so does a restart, which loses the
+// in-memory list of what waits.
 func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *testing.T) {
 	aero := newLaneAerospike(t)
-	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
-	items := fork.items
-	ba := items.blockAssembler
-	ctx := t.Context()
 
-	ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
-	ba.processNewBlockAnnouncement(ctx)
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
+			items := fork.items
+			ba := items.blockAssembler
+			ctx := t.Context()
 
-	requireBlockAssemblyTip(t, items, fork.c3)
+			ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
+			ba.processNewBlockAnnouncement(ctx)
 
-	_, marked := ba.skippedForkBlocksMarked[*fork.f.Hash()]
-	require.False(t, marked, "F is not recorded, so a later run reads it again")
-	require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
-	require.Contains(t, ba.skippedForkRecheck, *fork.y.TxIDChainHash(), "the index could not judge Y")
-	require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y, the tx that waits for the index")
-	require.False(t, fork.inPool(fork.y), "Y waits for the index")
+			requireBlockAssemblyTip(t, items, fork.c3)
 
-	fork.landRows(t)
-	ba.skippedForkMarkRetryAt = time.Time{}
-	ba.processNewBlockAnnouncement(ctx)
+			_, marked := ba.skippedForkBlocksMarked[*fork.f.Hash()]
+			require.False(t, marked, "F is not recorded, so a later run reads it again")
+			require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
+			require.Contains(t, ba.skippedForkRecheck, *fork.y.TxIDChainHash(), "the index could not judge Y")
+			require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y, the tx that waits for the index")
+			require.False(t, fork.inPool(fork.y), "Y waits for the index")
 
-	_, marked = ba.skippedForkBlocksMarked[*fork.f.Hash()]
-	require.True(t, marked, "F is recorded once the index judged its txs")
-	require.False(t, ba.skippedForkMarkPending, "nothing is owed")
-	require.False(t, ba.skippedForkReloadPending, "no pool reload is owed")
-	require.Empty(t, ba.skippedForkRecheck, "the index judged every tx")
-	require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
-	require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
+			fork.landRows(t)
+
+			if restart {
+				ba, _ = fork.restart(t)
+			} else {
+				ba.skippedForkMarkRetryAt = time.Time{}
+				ba.processNewBlockAnnouncement(ctx)
+			}
+
+			_, marked = ba.skippedForkBlocksMarked[*fork.f.Hash()]
+			require.True(t, marked, "F is recorded once the index judged its txs")
+			require.False(t, ba.skippedForkMarkPending, "nothing is owed")
+			require.False(t, ba.skippedForkReloadPending, "no pool reload is owed")
+			require.Empty(t, ba.skippedForkRecheck, "the index judged every tx")
+			require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
+			require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(*fork.y.TxIDChainHash()), "the pool holds Y, which only F took")
+		})
+	}
 }
 
-// While the lane index cannot judge one position of F, each pass looks up only that tx, so the pool
-// is reloaded once in total, for the tx the index judged, and not once per pass.
-func TestFollowBestHeader_AtLanesPartlyJudgedForkBlockReloadsThePoolOnce(t *testing.T) {
+// While the lane index cannot judge one position of F, a later pass looks up only that tx and does
+// not read F's subtrees again. Z, which it judges, is creating and never pooled.
+func TestFollowBestHeader_AtLanesPartlyJudgedForkBlockIsLookedUpWithoutReadingItsSubtreesAgain(t *testing.T) {
 	aero := newLaneAerospike(t)
 	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{stamped: true, otherLane: true})
 	items := fork.items
@@ -4855,16 +4931,23 @@ func TestFollowBestHeader_AtLanesPartlyJudgedForkBlockReloadsThePoolOnce(t *test
 	fork.requireJudgement(t, fork.stamped, fork.c3, true)
 	fork.requireJudgement(t, fork.y, fork.c3, false)
 
-	ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
+	reads := &blockReadCounter{ClientI: items.blockchainClient}
+	ba.blockchainClient = &noBestTipOrderClient{ClientI: reads}
 	loadsBefore := fork.log.count(reload)
 
-	for range 3 {
+	ba.processNewBlockAnnouncement(ctx)
+
+	for range 2 {
+		readsBefore := reads.readsOf(fork.f)
 		ba.skippedForkMarkRetryAt = time.Time{}
 		ba.processNewBlockAnnouncement(ctx)
+
+		// One read checks that F's subtree files are there; listing F's txs would take a second.
+		require.Equal(t, readsBefore+1, reads.readsOf(fork.f), "a later pass did not read F's txs again")
 	}
 
 	requireBlockAssemblyTip(t, items, fork.c3)
-	require.Equal(t, 1, fork.log.count(reload)-loadsBefore, "the passes reloaded the pool once, for Z")
+	require.Zero(t, fork.log.count(reload)-loadsBefore, "nothing is poolable: Z is creating and Y is unjudged")
 	require.NotContains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is not recorded")
 	require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
 	require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y")
@@ -4885,8 +4968,8 @@ func TestFollowBestHeader_AtLanesPartlyJudgedForkBlockReloadsThePoolOnce(t *test
 	require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is recorded once Y is judged")
 	require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
 	require.False(t, ba.skippedForkMarkPending, "nothing is owed")
-	require.True(t, fork.inPool(fork.y), "the pool holds Y, which the reload kept")
-	require.Equal(t, 1, fork.log.count(reload)-loadsBefore, "Y was in the pool already, so the pool was not reloaded again")
+	require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
+	require.Equal(t, 1, fork.log.count(reload)-loadsBefore, "the pool was reloaded once, for Y")
 }
 
 // A tx both F and the best chain took is not pooled by the pass, and the pass reloads the pool once
@@ -4919,60 +5002,55 @@ func TestFollowBestHeader_AtLanesPassPoolsOnlyWhatTheBestChainLacksAndReloadsOnc
 	require.False(t, fork.inPool(fork.shared), "the pool still lacks the shared tx")
 }
 
-// A fork block that never was the best tip is read as one that was: its tx the pool lacks is pooled,
-// at the cost of a reload. Below lanes its unmined_since says it was never marked mined, so it is left.
-func TestFollowBestHeader_AtLanesPoolsTheTxOfAForkBlockThatNeverWasTheBestTip(t *testing.T) {
-	aero := newLaneAerospike(t)
-	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{neverBest: true})
-	items := fork.items
-	ba := items.blockAssembler
-	ctx := t.Context()
-
-	ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
-	loadsBefore := fork.log.count("reading the lane window")
-
-	ba.processNewBlockAnnouncement(ctx)
-
-	requireBlockAssemblyTip(t, items, fork.c3)
-	require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
-	require.Equal(t, 1, fork.log.count("reading the lane window")-loadsBefore, "the pass reloaded the pool once")
-	require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is recorded")
-}
-
-// A creating record stamped markOwed that F took keeps its stamp while a row of the best chain takes
-// it or the lane index cannot judge it, and loses it, without being pooled, when no row takes it.
-func TestFollowBestHeader_AtLanesPassKeepsTheStampOfACreatingRecordTheBestChainMayTake(t *testing.T) {
+// A creating record F took is left alone by the pass, stamped or not: its stamp is the creating
+// sweep's, and the pool never holds it. With Y unjudged, only a creating record could owe a reload.
+func TestFollowBestHeader_AtLanesPassLeavesACreatingRecordAndItsStampAlone(t *testing.T) {
 	aero := newLaneAerospike(t)
 
 	for _, tc := range []struct {
 		name  string
 		shape laneForkShape
-		// rowsLand stores C3's rows after the first pass, and runs a second.
-		rowsLand bool
-		// stampAfterFirst is whether the stamp is still there after the first pass.
-		stampAfterFirst bool
-		// stampAfterLast is whether the stamp is still there after the last pass.
-		stampAfterLast bool
+		// yUnjudged leaves Y, in lane 2, to an index that cannot judge it.
+		yUnjudged bool
+		// rowsLand stores C3's rows after the first pass, and runs a second. The recheck of a record
+		// the index could not judge then finishes its mark off, which removes the stamp (stampGone).
+		rowsLand, stampGone bool
 	}{
-		{name: "a row of the best chain also takes it", shape: laneForkShape{stamped: true, stampedOnBest: true}, stampAfterFirst: true, stampAfterLast: true},
-		{name: "the index cannot judge it", shape: laneForkShape{stamped: true, indexBehind: true}, rowsLand: true, stampAfterFirst: true, stampAfterLast: false},
-		{name: "no row of the best chain takes it", shape: laneForkShape{stamped: true}, stampAfterFirst: false, stampAfterLast: false},
+		{name: "a row of the best chain also takes it", shape: laneForkShape{stamped: true, stampedOnBest: true}},
+		{name: "the index cannot judge it", shape: laneForkShape{stamped: true, indexBehind: true}, rowsLand: true, stampGone: true},
+		{name: "no row of the best chain takes it", shape: laneForkShape{stamped: true}},
+		{name: "it carries no stamp", shape: laneForkShape{stamped: true, unstamped: true, otherLane: true}, yUnjudged: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fork := skippedForkAtLanesShaped(t, aero, tc.shape)
 			items := fork.items
 			ba := items.blockAssembler
 			ctx := t.Context()
+			wantStamp := !tc.shape.unstamped
+
+			if tc.yUnjudged {
+				fork.installBlockByBlockIndex(t, fork.genesis, fork.a1, fork.c2, fork.c3)
+				fork.requireJudgement(t, fork.stamped, fork.c3, true)
+				fork.requireJudgement(t, fork.y, fork.c3, false)
+			}
 
 			ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
+			loadsBefore := fork.log.count("reading the lane window")
+
 			ba.processNewBlockAnnouncement(ctx)
 
 			requireBlockAssemblyTip(t, items, fork.c3)
 
 			after := fork.stampOf(t, fork.stamped)
-			require.Equal(t, tc.stampAfterFirst, after.MarkOwed, "the stamp after the pass")
+			require.Equal(t, wantStamp, after.MarkOwed, "the stamp after the pass")
 			require.True(t, after.Creating, "the record is still creating")
 			require.False(t, fork.inPool(fork.stamped), "the pool does not hold a creating record")
+
+			// Y is judged in the other rows and owes the pool its one reload there.
+			if tc.yUnjudged {
+				require.Zero(t, fork.log.count("reading the lane window")-loadsBefore, "no reload for a creating record")
+				require.False(t, ba.skippedForkReloadPending, "no pool reload is owed for it")
+			}
 
 			if tc.rowsLand {
 				fork.landRows(t)
@@ -4980,12 +5058,105 @@ func TestFollowBestHeader_AtLanesPassKeepsTheStampOfACreatingRecordTheBestChainM
 				ba.processNewBlockAnnouncement(ctx)
 
 				after = fork.stampOf(t, fork.stamped)
-				require.Equal(t, tc.stampAfterLast, after.MarkOwed, "the stamp after the pass that follows the rows")
+				require.Equal(t, wantStamp && !tc.stampGone, after.MarkOwed, "the stamp after the pass that follows the rows")
 				require.True(t, after.Creating, "the record is still creating")
 				require.False(t, fork.inPool(fork.stamped), "the pool does not hold a creating record")
 			}
 		})
 	}
+}
+
+// A fork block that joins the best chain during the mark and also holds a tx the lane index cannot
+// judge stays owed: once the index judges the tx, the next run pools it.
+func TestFollowBestHeader_AtLanesForkBlockJoiningTheBestChainStillOwesItsUnjudgedTx(t *testing.T) {
+	aero := newLaneAerospike(t)
+	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{lateTx: true, otherLane: true})
+	items := fork.items
+	ba := items.blockAssembler
+	ctx := t.Context()
+
+	// The late tx is in lane 1, which the index holds, and Y in lane 2, which it holds nothing of.
+	fork.installBlockByBlockIndex(t, fork.genesis, fork.a1, fork.c2, fork.c3)
+	fork.requireJudgement(t, fork.late, fork.c3, true)
+	fork.requireJudgement(t, fork.y, fork.c3, false)
+
+	// The mark's check against the best chain after its write finds a block on C3 that took the late tx.
+	client := &noBestTipOrderClient{ClientI: items.blockchainClient}
+	ba.blockchainClient = client
+
+	var top *model.BlockHeader
+
+	client.onBestCall = func(int) {
+		if top == nil && calledFrom("remarkOnBestChain") {
+			top = fork.storeBlock(t, fork.c3, 103000, fork.late)
+			fork.installBlockByBlockIndex(t, fork.genesis, fork.a1, fork.c2, fork.c3, top)
+		}
+	}
+
+	ba.processNewBlockAnnouncement(ctx)
+
+	require.NotNil(t, top, "a block that took the late tx joined the best chain during the mark")
+	require.NotContains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is not recorded")
+	require.True(t, ba.skippedForkMarkPending, "the mark is still owed, for Y")
+	require.False(t, fork.inPool(fork.y), "Y waits for the index")
+
+	// A lane index that follows the chain from genesis judges Y.
+	client.onBestCall = nil
+	fork.followFromGenesis(t, top)
+
+	ba.skippedForkMarkRetryAt = time.Time{}
+	ba.processNewBlockAnnouncement(ctx)
+
+	requireBlockAssemblyTip(t, items, top)
+	require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is recorded once Y is judged")
+	require.False(t, ba.skippedForkMarkPending, "nothing is owed")
+	require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
+	require.False(t, fork.inPool(fork.late), "the block that took the late tx keeps it out of the pool")
+}
+
+// A reload owed for a tx the index cannot judge yet survives a reset that fails before it rotates the
+// pool, and the pass that follows, once the rows landed, puts the tx in the pool.
+func TestFollowBestHeader_AtLanesIndexBehindReloadOnlyIdleRetryAfterFailedReset(t *testing.T) {
+	aero := newLaneAerospike(t)
+	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
+	items := fork.items
+	ba := items.blockAssembler
+	ba.settings.BlockAssembly.ReconcileInterval = 0
+	ctx := t.Context()
+
+	client := &noBestTipOrderClient{ClientI: items.blockchainClient}
+	ba.blockchainClient = client
+	ba.processNewBlockAnnouncement(ctx)
+
+	requireBlockAssemblyTip(t, items, fork.c3)
+	require.True(t, ba.skippedForkMarkPending, "precondition: the mark waits for the index")
+	require.False(t, fork.inPool(fork.y), "precondition: Y waits for the index")
+
+	// The reset's own read of the best header fails, before it rotates the pool.
+	failed := false
+	client.onBestCall = func(n int) {
+		if !failed && calledFrom("resetWithResponse") {
+			failed = true
+			client.failBestCall = n
+		}
+	}
+
+	answer := make(chan error, 1)
+	ba.handleResetRequests(ctx, resetRequest{ErrCh: answer})
+	require.ErrorContains(t, <-answer, "error getting best block header", "the reset fails reading the best header")
+	require.True(t, failed)
+	require.False(t, fork.inPool(fork.y), "Y is not in the pool")
+	require.True(t, ba.skippedForkReloadPending, "the reload is owed")
+
+	client.onBestCall, client.failBestCall = nil, 0
+
+	fork.landRows(t)
+
+	ba.skippedForkMarkRetryAt = time.Now().Add(-time.Millisecond)
+	ba.processNewBlockAnnouncement(ctx)
+
+	require.True(t, fork.inPool(fork.y), "the reload put Y in the pool")
+	require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 }
 
 // At lanes a tx block assembly holds, which only a fork block whose subtree file is gone took, is
@@ -5008,7 +5179,7 @@ func TestFollowBestHeader_AtLanesHeldTxOfAGoneForkBlockSurvivesARestart(t *testi
 	// stamped is a creating record the best chain's block C2 took.
 	parent := laneTestTx(t, 7002)
 	proof.create(t, parent, 1, lane.Pack(1, 6), false)
-	stamped := proof.createStamped(t, parent, lane.Pack(1, 10))
+	stamped := proof.createCreating(t, parent, lane.Pack(1, 10), true)
 
 	a1 := proof.storeBlock(t, genesis, 130000, funding, parent)
 	proof.waitForIndexTip(t, a1)
