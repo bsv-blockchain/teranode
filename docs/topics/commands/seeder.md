@@ -89,7 +89,17 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
 2. Reads the UTXO file once more to count its records by block height. A
    snapshot is sorted by transaction ID, so this lets each block's records
    take one run of positions. A second coinbase record at one height is
-   refused.
+   refused. A compressed set in a directory of two or more pieces is counted
+   piece by piece, up to 8 pieces (or `GOMAXPROCS`, if lower) at once. A record
+   can run from one piece into the next, so a worker finds the first place in
+   its piece where 16 whole records in a row parse, keeps the bytes before it
+   and the bytes of the last record the piece cuts short, and the seeder checks
+   that each piece's end and the next piece's start make whole records, and
+   that the footer matches the totals. When any of that fails, or a piece
+   cannot be read, the seeder logs a warning with the reason and counts the
+   whole set in one pass, which gives the answer or the error. A plain file or
+   one compressed file is counted in one pass. The import and its checksum are
+   unchanged: the import still hashes every byte it reads, in its own passes.
 3. Creates the blocks height index (`idx_height`) if the blockchain store is
    Postgres opened in seeder mode, which skips the indexes, then reads the ID
    of the main chain's block at each height. It refuses a main chain that does

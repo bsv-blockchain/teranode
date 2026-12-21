@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"hash"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -627,4 +629,128 @@ func readAndVerifyUTXOSetFile(ctx context.Context, path, expected string) (*utxo
 	}
 
 	return &utxoSetTip{hash: hash, height: height}, nil
+}
+
+const (
+	// countHeadStart is the first size of the buffer a piece's first record start is looked for
+	// in; the buffer doubles up to countHeadMax. countHeadMax is also the most bytes a record may
+	// hold for the side-by-side count, and the most that count keeps of a piece's head or tail.
+	countHeadStart = 1 << 20
+	countHeadMax   = 64 << 20
+
+	// countStartRecords is how many whole records in a row must parse and look right, from an
+	// offset, for the side-by-side count to take it as a record start.
+	countStartRecords = 16
+
+	// recordHeaderBytes is a record's txid (32), encoded height and coinbase flag (4) and number
+	// of outputs (4); recordOutputBytes is an output's index (4), value (8) and script length (4).
+	recordHeaderBytes = 32 + 4 + 4
+	recordOutputBytes = 4 + 8 + 4
+)
+
+// scanRecord measures the record at the start of b, reading nothing but the lengths it holds, and
+// returns its size, or false when it is cut short or, with strict, does not look like a record of a
+// set with the given tip: a height above the tip, no output, or an output index above
+// utxopersister.MaxOutputIndex. A length is checked against the bytes in b before it is followed, so
+// a record claiming more than b holds costs no allocation and no more than len(b) / 16 steps.
+func scanRecord(b []byte, tipHeight uint32, strict bool) (int, bool) {
+	if len(b) < recordHeaderBytes {
+		return 0, false
+	}
+
+	if strict && binary.LittleEndian.Uint32(b[32:36])>>1 > tipHeight {
+		return 0, false
+	}
+
+	outputs := uint64(binary.LittleEndian.Uint32(b[36:40]))
+
+	if strict && outputs == 0 {
+		return 0, false
+	}
+
+	if outputs*recordOutputBytes > uint64(len(b)-recordHeaderBytes) {
+		return 0, false
+	}
+
+	off := recordHeaderBytes
+
+	for range outputs {
+		if len(b)-off < recordOutputBytes {
+			return 0, false
+		}
+
+		if strict && binary.LittleEndian.Uint32(b[off:off+4]) > utxopersister.MaxOutputIndex {
+			return 0, false
+		}
+
+		script := uint64(binary.LittleEndian.Uint32(b[off+12 : off+16]))
+		off += recordOutputBytes
+
+		if script > uint64(len(b)-off) {
+			return 0, false
+		}
+
+		off += int(script)
+	}
+
+	return off, true
+}
+
+// findRecordStart returns the first offset in b from which countStartRecords whole records in a
+// row, each inside b, look right (see scanRecord), or false when there is none. It reads b in
+// place and allocates nothing.
+func findRecordStart(b []byte, tipHeight uint32) (int, bool) {
+	for start := range b {
+		off := start
+
+		for range countStartRecords {
+			n, ok := scanRecord(b[off:], tipHeight, true)
+			if !ok {
+				off = -1
+
+				break
+			}
+
+			off += n
+		}
+
+		if off >= 0 {
+			return start, true
+		}
+	}
+
+	return 0, false
+}
+
+// errRecordTooLong is what a recordTracker returns when the bytes since its last mark pass its limit.
+var errRecordTooLong = errors.NewProcessingError("a record holds more than %d bytes", countHeadMax)
+
+// recordTracker passes reads through and keeps the bytes read since mark, which a record reader
+// that gives up on a record cut short does not return, up to limit: a read that would pass it
+// fails instead, so a wrong record start or a bogus length cannot make one record hold a whole
+// piece.
+type recordTracker struct {
+	r       io.Reader
+	kept    []byte
+	limit   int
+	tooLong bool // a read passed limit
+}
+
+func (t *recordTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+
+	if len(t.kept)+n > t.limit {
+		t.tooLong = true
+
+		return 0, errRecordTooLong
+	}
+
+	t.kept = append(t.kept, p[:n]...)
+
+	return n, err
+}
+
+// mark forgets the bytes read so far: the record they hold was read whole.
+func (t *recordTracker) mark() {
+	t.kept = t.kept[:0]
 }

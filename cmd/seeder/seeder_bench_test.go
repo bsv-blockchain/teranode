@@ -253,6 +253,13 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 
 	zstdDecoderConcurrency = 1
 
+	for _, workers := range []int{1, 8} {
+		b.Run(fmt.Sprintf("count/workers=%d", workers), func(b *testing.B) {
+			b.SetBytes(size)
+			benchSeedCount(b, path, workers)
+		})
+	}
+
 	benchUTXOSetStages(b, path)
 
 	for _, decoders := range []int{1, 4} {
@@ -279,6 +286,41 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 				}))
 			}
 		})
+	}
+}
+
+// benchSeedCount times counting the records of the set at path by height: with one worker in one pass
+// (countSeedLayoutSerial), with more side by side over the set's pieces (countSeedPieces). A slice cut
+// from the middle of a set has no footer, so both accept the records ending without one, which
+// countSeedLayout does not.
+func benchSeedCount(b *testing.B, path string, workers int) {
+	ctx := context.Background()
+
+	if workers == 1 {
+		for i := 0; i < b.N; i++ {
+			if _, err := countSeedLayoutSerial(ctx, path); err != nil {
+				require.ErrorContains(b, err, "the records ended without a footer")
+			}
+		}
+
+		return
+	}
+
+	defer func(c int) { countWorkers = c }(countWorkers)
+
+	countWorkers = workers
+
+	pieces := piecesForParallelCount(path)
+	if pieces == nil {
+		b.Skip("counting side by side needs a directory of two or more pieces")
+	}
+
+	tipHeight, err := readPieceTip(pieces[0])
+	require.NoError(b, err)
+
+	for i := 0; i < b.N; i++ {
+		_, _, err = countSeedPieces(ctx, pieces, tipHeight, min(workers, len(pieces)))
+		require.NoError(b, err)
 	}
 }
 

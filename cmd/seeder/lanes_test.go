@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -66,7 +68,7 @@ func TestSeedLayoutHandsOutPositionsByHeight(t *testing.T) {
 
 	path := writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("A", 7, false), w("B", 9, false), w("C", 7, false), w("D", 7, true), w("E", 8, false)})
 
-	layout, err := countSeedLayout(context.Background(), path)
+	layout, err := countSeedLayout(context.Background(), ulogger.TestLogger{}, path)
 	require.NoError(t, err)
 	require.Equal(t, uint64(5), layout.total())
 	require.Equal(t, uint64(4), layout.grantRecords(), "the coinbase takes no position from the grant")
@@ -79,13 +81,13 @@ func TestSeedLayoutHandsOutPositionsByHeight(t *testing.T) {
 	require.Equal(t, got, positionsInFileOrder(t, path, lanes))
 
 	// A file of only coinbases still takes one position.
-	only, err := countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("F", 7, true), w("G", 8, true)}))
+	only, err := countSeedLayout(context.Background(), ulogger.TestLogger{}, writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("F", 7, true), w("G", 8, true)}))
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), only.total())
 	require.Equal(t, uint64(1), only.grantRecords())
 
 	// Two coinbases at one height would take one position.
-	_, err = countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("D", 7, true), w("H", 7, true)}))
+	_, err = countSeedLayout(context.Background(), ulogger.TestLogger{}, writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("D", 7, true), w("H", 7, true)}))
 	require.ErrorContains(t, err, "second coinbase at height 7")
 
 	// A coinbase of a block with ID 0 has no coinbase lane position.
@@ -145,7 +147,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	}
 
 	// writeCompleteSnapshotFile's tip is height 200.
-	_, err := countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, one(201)))
+	_, err := countSeedLayout(context.Background(), ulogger.TestLogger{}, writeCompleteSnapshotFile(t, one(201)))
 	require.ErrorContains(t, err, "above the file's tip")
 
 	path := writeCompleteSnapshotFile(t, one(5))
@@ -153,7 +155,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	require.NoError(t, err)
 	binary.LittleEndian.PutUint64(data[len(data)-16:], 2) // the footer claims two records
 	require.NoError(t, os.WriteFile(path, data, 0o600))
-	_, err = countSeedLayout(context.Background(), path)
+	_, err = countSeedLayout(context.Background(), ulogger.TestLogger{}, path)
 	require.ErrorContains(t, err, "the footer says 2 transactions")
 
 	// A tip height above the cap is refused before anything is sized from it.
@@ -162,7 +164,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	require.NoError(t, err)
 	binary.LittleEndian.PutUint32(data[len(fileformat.NewHeader(fileformat.FileTypeUtxoSet).Bytes())+32:], maxSeedTipHeight+1)
 	require.NoError(t, os.WriteFile(path, data, 0o600))
-	_, err = countSeedLayout(context.Background(), path)
+	_, err = countSeedLayout(context.Background(), ulogger.TestLogger{}, path)
 	require.ErrorContains(t, err, "above the")
 
 	// A footer whose UTXO count disagrees is refused too.
@@ -171,13 +173,13 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	require.NoError(t, err)
 	binary.LittleEndian.PutUint64(data[len(data)-8:], 9)
 	require.NoError(t, os.WriteFile(path, data, 0o600))
-	_, err = countSeedLayout(context.Background(), path)
+	_, err = countSeedLayout(context.Background(), ulogger.TestLogger{}, path)
 	require.ErrorContains(t, err, "9 UTXOs")
 
 	// A count that is cancelled stops.
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = countSeedLayout(cancelled, writeCompleteSnapshotFile(t, one(5)))
+	_, err = countSeedLayout(cancelled, ulogger.TestLogger{}, writeCompleteSnapshotFile(t, one(5)))
 	require.ErrorIs(t, err, context.Canceled)
 
 	// The check for stale records refuses a file that no longer matches its count.
@@ -189,7 +191,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	// before its first read.
 	fifo := filepath.Join(t.TempDir(), "snapshot.utxo-set")
 	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
-	_, err = countSeedLayout(context.Background(), fifo)
+	_, err = countSeedLayout(context.Background(), ulogger.TestLogger{}, fifo)
 	require.ErrorContains(t, err, "named pipe")
 
 	f := newSeedFixture(t, settings.LaneMigrationShadow, 2, []uint32{1})
@@ -197,7 +199,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	require.NoError(t, syscall.Mkfifo(f.utxoFile(), 0o600))
 	require.ErrorContains(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, true, false, false, false, false), "named pipe")
 
-	layout, err := countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, one(5)))
+	layout, err := countSeedLayout(context.Background(), ulogger.TestLogger{}, writeCompleteSnapshotFile(t, one(5)))
 	require.NoError(t, err)
 
 	p := (&seededLanes{layout: layout, grant: lane.Grant{Lane: 1, First: 1, Last: 1}}).positioner()
@@ -215,7 +217,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	// The count saw coinbases at heights 7 and 8, and the pass reads two at height 7.
 	first, second := one(7)[0], one(8)[0]
 	first.Coinbase, second.Coinbase = true, true
-	layout, err = countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{first, second}))
+	layout, err = countSeedLayout(context.Background(), ulogger.TestLogger{}, writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{first, second}))
 	require.NoError(t, err)
 
 	p = (&seededLanes{layout: layout, blockIDs: slices.Repeat([]uint32{9}, len(layout.counts))}).positioner()
@@ -554,22 +556,50 @@ func (f *seedFixture) recordedGrant() lane.Grant {
 // fixtureHeights spreads records over a short chain: several at some heights, none at others.
 var fixtureHeights = []uint32{3, 1, 3, 5, 2, 5, 5, 1, 4, 3, 6, 2, 6, 1, 3, 5, 2, 4}
 
+// manyFixtureHeights spreads 300 records over heights 1 to 100. newSeedFixture makes every seventh
+// record a coinbase, and each of those takes a height of its own, as a block has one coinbase.
+func manyFixtureHeights() []uint32 {
+	rng := rand.New(rand.NewSource(11)) //nolint:gosec // a fixed test sequence
+
+	heights := make([]uint32, 300)
+
+	for i := range heights {
+		if i%7 == 6 {
+			heights[i] = uint32(1 + i/7) //nolint:gosec // a test height
+
+			continue
+		}
+
+		heights[i] = uint32(1 + rng.Intn(100)) //nolint:gosec // a test height
+	}
+
+	return heights
+}
+
 // A seed at shadow gives every record a position by height from one grant recorded at height 0,
 // writes one seeded row per block, and a second run over the same stores takes no new grant.
 func TestSeederStampsLanePositionsAndRows(t *testing.T) {
 	// The second snapshot holds fewer records than the check for stale records reads. Postgres is
 	// the blockchain store mainnet runs.
 	cases := []struct {
-		name       string
-		heights    []uint32
-		postgres   bool
-		compressed bool
+		name     string
+		heights  []uint32
+		tip      uint32
+		postgres bool
+		// pieceSize cuts the set into zstd pieces of that many bytes; 0 leaves it plain.
+		pieceSize int
+		// sideBySide asserts the count read the pieces side by side, so the pieces hold enough records.
+		sideBySide bool
 	}{
-		{"sqlite", fixtureHeights, false, false},
-		{"sqlite short snapshot", fixtureHeights[:3], false, false},
-		{"postgres", fixtureHeights, true, false},
-		// Every read the seed makes goes through the decoder, across piece boundaries.
-		{"sqlite compressed in pieces", fixtureHeights, false, true},
+		{"sqlite", fixtureHeights, 8, false, 0, false},
+		{"sqlite short snapshot", fixtureHeights[:3], 8, false, 0, false},
+		{"postgres", fixtureHeights, 8, true, 0, false},
+		// Every read the seed makes goes through the decoder, across piece boundaries. Each piece
+		// holds a record or two, so the count in pieces gives way to the count in one pass.
+		{"sqlite compressed in pieces", fixtureHeights, 8, false, 97, false},
+		// Pieces of dozens of records, counted side by side; each record takes the position the
+		// layout of the count in one pass gives it.
+		{"sqlite compressed in pieces counted side by side", manyFixtureHeights(), 100, false, 4001, true},
 	}
 
 	for _, c := range cases {
@@ -578,7 +608,7 @@ func TestSeederStampsLanePositionsAndRows(t *testing.T) {
 			hang := time.AfterFunc(5*time.Minute, func() { panic(t.Name() + " did not finish in 5 minutes") })
 			t.Cleanup(func() { hang.Stop() })
 
-			seedStampsPositionsAndRows(t, c.heights, c.postgres, c.compressed)
+			seedStampsPositionsAndRows(t, c.heights, c.tip, c.postgres, c.pieceSize, c.sideBySide)
 		})
 	}
 }
@@ -614,11 +644,23 @@ func requireCleanClose(t *testing.T, store blockchain_store.Store, grant lane.Gr
 	require.Equal(t, grant.Last, lane.FromSigned(last), "the close counts the whole grant used")
 }
 
-func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compressed bool) {
-	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, heights)
+func seedStampsPositionsAndRows(t *testing.T, heights []uint32, tip uint32, postgres bool, pieceSize int, sideBySide bool) {
+	f := newSeedFixture(t, settings.LaneMigrationShadow, tip, heights)
 
-	if compressed {
-		f.compress(97)
+	if pieceSize > 0 {
+		f.compress(pieceSize)
+	}
+
+	if sideBySide {
+		withCountWorkers(t, 3)
+
+		serial, err := countSeedLayoutSerial(context.Background(), f.utxoFile())
+		require.NoError(t, err)
+
+		layout, taken, err := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, f.utxoFile())
+		require.NoError(t, err)
+		require.True(t, taken, "the pieces hold enough records to be counted side by side")
+		require.Equal(t, serial, layout)
 	}
 
 	if postgres {
@@ -1533,7 +1575,7 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 			var err error
 
 			if c.rows {
-				layout, countErr := countSeedLayout(ctx, f.utxoFile())
+				layout, countErr := countSeedLayout(ctx, ulogger.TestLogger{}, f.utxoFile())
 				require.NoError(t, countErr)
 
 				ids, idsErr := readSeededBlockIDs(ctx, bc, f.tip, f.tipH)
@@ -2678,4 +2720,496 @@ func laneAnswers(t *testing.T) map[string]float64 {
 	}
 
 	return out
+}
+
+// withCountWorkers sets how many pieces the side-by-side count reads at once, for the test.
+func withCountWorkers(t *testing.T, workers int) {
+	t.Helper()
+
+	saved := countWorkers
+	countWorkers = workers
+
+	t.Cleanup(func() { countWorkers = saved })
+}
+
+// recordingLogger keeps what a count logs at the levels the side-by-side count uses.
+type recordingLogger struct {
+	ulogger.TestLogger
+
+	mu    sync.Mutex
+	infos []string
+	warns []string
+}
+
+func (l *recordingLogger) Infof(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.infos = append(l.infos, fmt.Sprintf(format, args...))
+}
+
+func (l *recordingLogger) Warnf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.warns = append(l.warns, fmt.Sprintf(format, args...))
+}
+
+// pieceSnapshot is a snapshot whose records vary in size, for cutting into pieces: starts[k] is
+// where record k starts in data, and starts[len(records)] where the footer starts.
+type pieceSnapshot struct {
+	records []*utxopersister.UTXOWrapper
+	data    []byte
+	starts  []int
+}
+
+// pieceSnapshotRecords makes n records the count has to tell apart: a coinbase at a height of its own
+// for every eleventh, many outputs for every 37th, a 2,000 byte script for every 53rd, no output at
+// all for records 1, 151, 301 and 451 (counting from 0), and the rest with one to three outputs. Every first output
+// has a script of five bytes or more. Heights go up to 200, the tip writeCompleteSnapshotFile gives.
+func pieceSnapshotRecords(n int) []*utxopersister.UTXOWrapper {
+	rng := rand.New(rand.NewSource(7)) //nolint:gosec // a fixed test sequence
+
+	script := func(size int) []byte {
+		b := make([]byte, size)
+		_, _ = rng.Read(b)
+
+		return b
+	}
+
+	records := make([]*utxopersister.UTXOWrapper, n)
+
+	for i := range records {
+		w := &utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte(fmt.Sprintf("piece snapshot %d", i)))}
+
+		if i%11 == 10 {
+			w.Coinbase, w.Height = true, uint32(1+i/11) //nolint:gosec // a test height
+		} else {
+			w.Height = uint32(rng.Intn(201)) //nolint:gosec // a test height
+		}
+
+		outputs := 1 + rng.Intn(3)
+
+		switch {
+		case i%150 == 1:
+			outputs = 0
+		case i%37 == 36:
+			outputs = 60
+		}
+
+		for j := range outputs {
+			size := 5 + rng.Intn(76)
+			if i%53 == 52 && j == 0 {
+				size = 2000
+			}
+
+			w.UTXOs = append(w.UTXOs, &utxopersister.UTXO{Index: uint32(j), Value: rng.Uint64() >> 8, Script: script(size)}) //nolint:gosec // a test index
+		}
+
+		records[i] = w
+	}
+
+	return records
+}
+
+func newPieceSnapshot(t testing.TB, records []*utxopersister.UTXOWrapper) *pieceSnapshot {
+	t.Helper()
+
+	data, err := os.ReadFile(writeCompleteSnapshotFile(t, records))
+	require.NoError(t, err)
+
+	s := &pieceSnapshot{records: records, data: data}
+
+	// The header, then the tip hash, height and previous block hash.
+	offset := len(fileformat.NewHeader(fileformat.FileTypeUtxoSet).Bytes()) + 68
+
+	for _, w := range records {
+		s.starts = append(s.starts, offset)
+		offset += len(w.Bytes())
+	}
+
+	s.starts = append(s.starts, offset)
+	require.Equal(t, len(data)-utxopersister.FooterSize, offset)
+
+	return s
+}
+
+// writeSnapshotPieces writes data cut at the offsets cuts, each piece compressed on its own, into a
+// directory of pieces, and returns its path.
+func writeSnapshotPieces(t testing.TB, data []byte, cuts ...int) string {
+	t.Helper()
+
+	dir := filepath.Join(t.TempDir(), "snapshot.utxo-set"+compressedUTXOSetExtension)
+	require.NoError(t, os.Mkdir(dir, 0o700))
+
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+
+	defer func() { _ = enc.Close() }()
+
+	bounds := append(append([]int{0}, cuts...), len(data))
+
+	for i := 0; i+1 < len(bounds); i++ {
+		require.LessOrEqual(t, bounds[i], bounds[i+1])
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("piece_%04d.zst", i)), enc.EncodeAll(data[bounds[i]:bounds[i+1]], nil), 0o600))
+	}
+
+	return dir
+}
+
+// requireSideBySideLayout counts the pieces at path side by side and in one pass, and requires that the
+// first took the count, and that the layouts match field for field, as does the layout countSeedLayout gives.
+func requireSideBySideLayout(t *testing.T, path string, records int) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	serial, err := countSeedLayoutSerial(ctx, path)
+	require.NoError(t, err)
+	require.Equal(t, uint64(records), serial.total())
+
+	logger := &recordingLogger{}
+
+	layout, taken, err := countSeedLayoutParallel(ctx, logger, path)
+	require.NoError(t, err, "the count side by side must not give way")
+	require.True(t, taken)
+	require.Equal(t, serial, layout)
+
+	got, err := countSeedLayout(ctx, logger, path)
+	require.NoError(t, err)
+	require.Equal(t, serial, got)
+	require.Empty(t, logger.warns)
+	require.Len(t, logger.infos, 2)
+}
+
+// Pieces counted side by side give the layout the count in one pass gives, wherever the pieces are cut
+// in a record, and the count side by side is the one that gives it.
+func TestCountSeedLayoutParallelMatchesSerial(t *testing.T) {
+	withCountWorkers(t, 3)
+
+	s := newPieceSnapshot(t, pieceSnapshotRecords(600))
+	require.Greater(t, len(s.data), 100_000)
+
+	// Record k starts at s.starts[k]: its txid takes 32 bytes, its height 4, its output count 4, and
+	// its first output's index, value and script length 16 more, then the script of 5 bytes or more.
+	cases := []struct {
+		name  string
+		first int
+		delta int
+	}{
+		{"at record boundaries", 150, 0},
+		{"one byte before a boundary", 150, -1},
+		{"one byte after a boundary", 150, 1},
+		{"inside a txid", 150, 17},
+		{"inside a height", 150, 34},
+		{"inside an output count", 150, 38},
+		{"inside a script", 150, 60},
+		{"a leftover of exactly 16 bytes", 150, 16},
+		{"a head of exactly 16 bytes", 150, -16},
+		{"a record with no output at the start of a piece", 151, 0},
+		{"a record with no output cut inside", 151, 20},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeSnapshotPieces(t, s.data, s.starts[c.first]+c.delta, s.starts[c.first+150]+c.delta, s.starts[c.first+300]+c.delta)
+
+			requireSideBySideLayout(t, path, len(s.records))
+		})
+	}
+
+	t.Run("random cut points", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(20261221)) //nolint:gosec // a fixed test sequence
+
+		for trial := range 120 {
+			cuts := 1 + rng.Intn(6)
+			spread := (len(s.records) - 45) / cuts
+
+			at := make([]int, 0, cuts)
+
+			for j := range cuts {
+				record := 20 + j*spread + rng.Intn(spread-30)
+				at = append(at, s.starts[record]+rng.Intn(s.starts[record+1]-s.starts[record]+1))
+			}
+
+			t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
+				requireSideBySideLayout(t, writeSnapshotPieces(t, s.data, at...), len(s.records))
+			})
+		}
+	})
+
+	// A record whose script holds more than the first megabyte a piece's start is looked for in has
+	// its start found only once the buffer has doubled.
+	t.Run("a start after the first megabyte", func(t *testing.T) {
+		records := pieceSnapshotRecords(200)
+		records[100].UTXOs[0].Script = bytes.Repeat([]byte{0xAB}, 3<<20)
+		big := newPieceSnapshot(t, records)
+
+		requireSideBySideLayout(t, writeSnapshotPieces(t, big.data, big.starts[100]+100), len(records))
+	})
+}
+
+// A count that cannot be made side by side gives way to the count in one pass, which gives the answer,
+// and the reason is logged once.
+func TestCountSeedLayoutParallelGivesWay(t *testing.T) {
+	withCountWorkers(t, 3)
+
+	s := newPieceSnapshot(t, pieceSnapshotRecords(600))
+	footer := s.starts[len(s.records)]
+
+	// A carrier record whose script holds 20 records that parse and look right, and ends where the
+	// carrier does. A piece cut at the start of its script has a first start that is wrong.
+	fake := make([]byte, 0, 2000)
+
+	for i := range 20 {
+		fake = append(fake, (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte{byte(i)}), Height: 9,
+			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1, Script: []byte{0x51}}}}).Bytes()...)
+	}
+
+	records := pieceSnapshotRecords(600)
+	records[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: fake}}
+	carrier := newPieceSnapshot(t, records)
+
+	cases := []struct {
+		name   string
+		path   string
+		reason string
+	}{
+		{"a piece smaller than one record", writeSnapshotPieces(t, s.data, s.starts[200]+10, s.starts[200]+20), "no record start found"},
+		{"a piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[200], s.starts[210]), "no record start found"},
+		{"a last piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[300], s.starts[590]), "no record start found"},
+		{"a last piece of the footer alone", writeSnapshotPieces(t, s.data, s.starts[300], footer), "no record start found"},
+		{"a cut inside the footer", writeSnapshotPieces(t, s.data, s.starts[300], footer+8), "no record start found"},
+		// The first start found in the second piece is the one inside the carrier's script.
+		{"scripts that look like records at the start of a piece", writeSnapshotPieces(t, carrier.data, carrier.starts[200]+56), "do not make whole records"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			serial, err := countSeedLayoutSerial(ctx, c.path)
+			require.NoError(t, err)
+
+			_, taken, parErr := countSeedLayoutParallel(ctx, ulogger.TestLogger{}, c.path)
+			require.False(t, taken)
+			require.ErrorContains(t, parErr, c.reason)
+
+			logger := &recordingLogger{}
+			got, err := countSeedLayout(ctx, logger, c.path)
+			require.NoError(t, err)
+			require.Equal(t, serial, got)
+			require.Len(t, logger.warns, 1)
+			require.Contains(t, logger.warns[0], c.reason)
+			require.Empty(t, logger.infos)
+		})
+	}
+}
+
+// A set the count side by side does not apply to is counted in one pass without a warning.
+func TestCountSeedLayoutParallelAppliesToPiecesOnly(t *testing.T) {
+	withCountWorkers(t, 3)
+
+	s := newPieceSnapshot(t, pieceSnapshotRecords(100))
+
+	onePiece := writeSnapshotPieces(t, s.data)
+	oneFile := filepath.Join(t.TempDir(), "snapshot.utxo-set"+compressedUTXOSetExtension)
+	compressed, err := os.ReadFile(filepath.Join(onePiece, "piece_0000.zst"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(oneFile, compressed, 0o600))
+
+	plain := filepath.Join(t.TempDir(), "snapshot.utxo-set")
+	require.NoError(t, os.WriteFile(plain, s.data, 0o600))
+
+	for name, path := range map[string]string{"a plain file": plain, "one compressed file": oneFile, "a directory of one piece": onePiece} {
+		t.Run(name, func(t *testing.T) {
+			logger := &recordingLogger{}
+
+			layout, taken, err := countSeedLayoutParallel(context.Background(), logger, path)
+			require.NoError(t, err)
+			require.False(t, taken)
+			require.Nil(t, layout)
+
+			got, err := countSeedLayout(context.Background(), logger, path)
+			require.NoError(t, err)
+			require.Equal(t, uint64(100), got.total())
+			require.Empty(t, logger.warns)
+			require.Empty(t, logger.infos)
+		})
+	}
+
+	// With one worker there is nothing to read side by side.
+	pieces := writeSnapshotPieces(t, s.data, s.starts[50])
+	countWorkers = 1
+	_, taken, err := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, pieces)
+	require.NoError(t, err)
+	require.False(t, taken)
+}
+
+// What the count in one pass refuses, the count in pieces refuses with the same error: the side-by-side
+// count gives way, for the reason its own error gives, and the one pass finds the fault.
+func TestCountSeedLayoutParallelRefusesWhatSerialRefuses(t *testing.T) {
+	withCountWorkers(t, 3)
+
+	s := newPieceSnapshot(t, pieceSnapshotRecords(600))
+	cuts := func(s *pieceSnapshot) []int {
+		return []int{s.starts[150] + 17, s.starts[300] + 17, s.starts[450] + 17}
+	}
+
+	withRecords := func(change func(records []*utxopersister.UTXOWrapper)) string {
+		records := pieceSnapshotRecords(600)
+		change(records)
+		snapshot := newPieceSnapshot(t, records)
+
+		return writeSnapshotPieces(t, snapshot.data, cuts(snapshot)...)
+	}
+
+	piece := func(dir string, i int) string { return filepath.Join(dir, fmt.Sprintf("piece_%04d.zst", i)) }
+
+	// A second coinbase at height 190, where the other of the pair is a record the cut runs through.
+	coinbaseAt := func(record int) func(records []*utxopersister.UTXOWrapper) {
+		return func(records []*utxopersister.UTXOWrapper) {
+			records[record].Coinbase, records[record].Height = true, 190
+		}
+	}
+
+	cases := []struct {
+		name   string
+		build  func() string
+		reason string
+	}{
+		{"a damaged piece", func() string {
+			dir := writeSnapshotPieces(t, s.data, cuts(s)...)
+			damaged, err := os.ReadFile(piece(dir, 2))
+			require.NoError(t, err)
+
+			for i := len(damaged) / 2; i < len(damaged)/2+16; i++ {
+				damaged[i] ^= 0xFF
+			}
+
+			require.NoError(t, os.WriteFile(piece(dir, 2), damaged, 0o600))
+
+			return dir
+		}, "reading the"},
+		{"a missing middle piece", func() string {
+			dir := writeSnapshotPieces(t, s.data, cuts(s)...)
+			require.NoError(t, os.Remove(piece(dir, 1)))
+
+			return dir
+		}, "the footer says"},
+		{"a truncated last piece", func() string {
+			dir := writeSnapshotPieces(t, s.data, cuts(s)...)
+			last, err := os.ReadFile(piece(dir, 3))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(piece(dir, 3), last[:len(last)/2], 0o600))
+
+			return dir
+		}, "reading the"},
+		{"a wrong footer", func() string {
+			data := bytes.Clone(s.data)
+			binary.LittleEndian.PutUint64(data[len(data)-16:], uint64(len(s.records))+1)
+
+			return writeSnapshotPieces(t, data, cuts(s)...)
+		}, "the footer says"},
+		{"a height above the tip", func() string {
+			return withRecords(func(records []*utxopersister.UTXOWrapper) { records[400].Height = 250 })
+		}, "above the tip"},
+		{"two coinbases at one height in different pieces", func() string {
+			return withRecords(func(records []*utxopersister.UTXOWrapper) { coinbaseAt(100)(records); coinbaseAt(400)(records) })
+		}, "a second coinbase at height 190"},
+		{"two coinbases at one height, one of them cut through", func() string {
+			return withRecords(func(records []*utxopersister.UTXOWrapper) { coinbaseAt(150)(records); coinbaseAt(400)(records) })
+		}, "a second coinbase at height 190, in another piece"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := c.build()
+			ctx := context.Background()
+
+			_, wantErr := countSeedLayoutSerial(ctx, path)
+			require.Error(t, wantErr)
+
+			_, taken, parErr := countSeedLayoutParallel(ctx, ulogger.TestLogger{}, path)
+			require.False(t, taken)
+			require.ErrorContains(t, parErr, c.reason)
+			require.NotEqual(t, wantErr.Error(), parErr.Error(), "the side-by-side count words its own reasons")
+
+			logger := &recordingLogger{}
+			_, gotErr := countSeedLayout(ctx, logger, path)
+			require.Error(t, gotErr)
+			require.Equal(t, wantErr.Error(), gotErr.Error())
+			require.Len(t, logger.warns, 1)
+		})
+	}
+}
+
+// A cancelled count returns the context's error and leaves no goroutine, and so does one a piece
+// stops, which the other workers must stop for.
+func TestCountSeedLayoutParallelStops(t *testing.T) {
+	withCountWorkers(t, 4)
+
+	s := newPieceSnapshot(t, pieceSnapshotRecords(600))
+	path := writeSnapshotPieces(t, s.data, s.starts[100]+17, s.starts[200]+17, s.starts[300]+17, s.starts[400]+17, s.starts[500]+17)
+
+	damaged := writeSnapshotPieces(t, s.data, s.starts[100]+17, s.starts[200]+17, s.starts[300]+17, s.starts[400]+17, s.starts[500]+17)
+	piece, err := os.ReadFile(filepath.Join(damaged, "piece_0002.zst"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(damaged, "piece_0002.zst"), piece[:len(piece)/2], 0o600))
+
+	goroutines := runtime.NumGoroutine()
+	requireNoneLeft := func() {
+		t.Helper()
+
+		// Polled here, not through require.Eventually, which runs its condition on goroutines of its own.
+		for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > goroutines; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				buf := make([]byte, 1<<20)
+				require.Failf(t, "a goroutine outlived the count", "%d goroutines, %d before:\n%s", runtime.NumGoroutine(), goroutines, buf[:runtime.Stack(buf, true)])
+			}
+		}
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, taken, err := countSeedLayoutParallel(cancelled, ulogger.TestLogger{}, path)
+	require.False(t, taken)
+	require.ErrorIs(t, err, context.Canceled)
+
+	logger := &recordingLogger{}
+	_, err = countSeedLayout(cancelled, logger, path)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, logger.warns, "a cancelled count does not fall back")
+	requireNoneLeft()
+
+	// A count cancelled while the workers run.
+	for range 20 {
+		running, stop := context.WithCancel(context.Background())
+		timer := time.AfterFunc(time.Millisecond, stop)
+		_, _, err = countSeedPieces(running, mustPieces(t, path), 200, 4)
+
+		if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+
+		timer.Stop()
+		stop()
+	}
+
+	requireNoneLeft()
+
+	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, damaged)
+	require.False(t, taken)
+	require.Error(t, err)
+	requireNoneLeft()
+}
+
+func mustPieces(t *testing.T, path string) []string {
+	t.Helper()
+
+	pieces, err := utxoSetPieces(path)
+	require.NoError(t, err)
+
+	return pieces
 }

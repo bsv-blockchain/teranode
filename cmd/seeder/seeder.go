@@ -925,7 +925,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 
 		// The earlier run imported with these positions but stopped before its rows, which go
 		// with the checkpoint, so they are written now.
-		if tip.lanes, err = recordedSeedLanes(ctx, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
+		if tip.lanes, err = recordedSeedLanes(ctx, logger, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
 			return nil, err
 		}
 
@@ -1547,27 +1547,37 @@ func openUTXOSetFile(utxoFile string, hashIt bool) (*utxoSetStream, chainhash.Ha
 		return nil, hash, 0, err
 	}
 
-	reader := s.reader
+	hash, height, err = readUTXOSetHeader(s.reader)
+	if err != nil {
+		return fail(err)
+	}
+
+	return s, hash, height, nil
+}
+
+// readUTXOSetHeader reads the file header, tip hash, tip height and previous block hash from the
+// start of a UTXO set, and returns the tip's hash and height, leaving reader at the first record.
+func readUTXOSetHeader(reader io.Reader) (chainhash.Hash, uint32, error) {
+	var hash chainhash.Hash
 
 	header, err := fileformat.ReadHeader(reader)
 	if err != nil {
-		return fail(errors.NewProcessingError(errMsgFailedToReadUTXO, err))
+		return hash, 0, errors.NewProcessingError(errMsgFailedToReadUTXO, err)
 	}
 
 	if header.FileType() != fileformat.FileTypeUtxoSet {
-		return fail(errors.NewProcessingError("invalid file type: %s", header.FileType()))
+		return hash, 0, errors.NewProcessingError("invalid file type: %s", header.FileType())
 	}
 
 	// block hash (32) + height (4) + previous block hash (32)
 	var preamble [68]byte
 	if _, err = io.ReadFull(reader, preamble[:]); err != nil {
-		return fail(errors.NewProcessingError(errMsgFailedToReadUTXO, err))
+		return hash, 0, errors.NewProcessingError(errMsgFailedToReadUTXO, err)
 	}
 
 	copy(hash[:], preamble[:32])
-	height = binary.LittleEndian.Uint32(preamble[32:36])
 
-	return s, hash, height, nil
+	return hash, binary.LittleEndian.Uint32(preamble[32:36]), nil
 }
 
 // syncExternalStore is syncFilesystem, held in a variable so a test can make the
