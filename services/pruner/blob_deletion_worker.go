@@ -296,8 +296,12 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	}
 
 	// Notify observer if registered (for testing)
-	if s.blobDeletionObserver != nil {
-		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted, totalFail)
+	s.blobDeletionObserverMu.Lock()
+	observer := s.blobDeletionObserver
+	s.blobDeletionObserverMu.Unlock()
+
+	if observer != nil {
+		observer.OnBlobDeletionComplete(blockHeight, totalDeleted, totalFail)
 	}
 }
 

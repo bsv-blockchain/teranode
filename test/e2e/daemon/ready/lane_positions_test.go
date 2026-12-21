@@ -1,22 +1,40 @@
 package smoke
 
 import (
+	"bytes"
+	"encoding/binary"
+	"math"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/teranode/cmd/seeder"
 	"github.com/bsv-blockchain/teranode/daemon"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
+	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/test"
+	"github.com/bsv-blockchain/teranode/test/utils/containers"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/prometheus/client_golang/prometheus"
@@ -278,4 +296,469 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	}
 
 	t.Logf("tx1 after restart %s: lane %d position %d", tx1.TxIDChainHash(), afterLane, afterPos)
+}
+
+// The seed of TestSeededStoreAtLanesAcceptsBlocks: a chain of mined regtest headers and a UTXO set
+// in the two files the seeder reads.
+const (
+	seededTipHeight = uint32(16)
+	seededMaturity  = 2
+	seededRetention = 3
+	seededSatoshis  = uint64(50_000_000)
+)
+
+// seededOrdinaryHeights is the height of each ordinary seeded output, one record each.
+var seededOrdinaryHeights = []uint32{2, 2, 3, 7, 8, 10, 11, 12, 12}
+
+// seededCoinbaseOnlyHeight is a block of its coinbase alone; every other block of the chain
+// claims three transactions.
+const seededCoinbaseOnlyHeight = uint32(6)
+
+type seededSnapshot struct {
+	dir, name string
+	tip       chainhash.Hash
+	ordinary  []*bt.Tx
+	coinbases map[uint32]*bt.Tx
+}
+
+func writeSeededSnapshot(t *testing.T, dir string, key *bec.PrivateKey) *seededSnapshot {
+	t.Helper()
+
+	script, err := bscript.NewP2PKHFromPubKeyBytes(key.PubKey().Compressed())
+	require.NoError(t, err)
+
+	address, err := bscript.NewAddressFromPublicKey(key.PubKey(), true)
+	require.NoError(t, err)
+
+	genesisStore, err := blockchainstore.NewStore(ulogger.TestLogger{}, mustSeededURL(t, "sqlitememory:///"), settings.NewSettings())
+	require.NoError(t, err)
+
+	genesis, err := genesisStore.GetBlockByID(t.Context(), 0)
+	require.NoError(t, err)
+
+	snapshot := &seededSnapshot{dir: dir, coinbases: map[uint32]*bt.Tx{}}
+	records := []*utxopersister.UTXOWrapper{}
+
+	for i, height := range seededOrdinaryHeights {
+		funding := bt.NewTx()
+		require.NoError(t, funding.FromUTXOs(&bt.UTXO{
+			TxIDHash:      &chainhash.Hash{0x5e, byte(i)},
+			Vout:          0,
+			LockingScript: script,
+			Satoshis:      seededSatoshis + uint64(i) + 1, //nolint:gosec // small index
+		}))
+		funding.AddOutput(&bt.Output{Satoshis: seededSatoshis + uint64(i), LockingScript: script}) //nolint:gosec // small index
+
+		snapshot.ordinary = append(snapshot.ordinary, funding)
+		records = append(records, &utxopersister.UTXOWrapper{
+			TxID: *funding.TxIDChainHash(), Height: height,
+			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: funding.Outputs[0].Satoshis, Script: *funding.Outputs[0].LockingScript}},
+		})
+	}
+
+	headers := []byte{}
+	record := func(block *model.Block) {
+		index := &utxopersister.BlockIndex{
+			Hash: block.Header.Hash(), Height: block.Height, TxCount: block.TransactionCount,
+			BlockHeader: block.Header, CoinbaseTx: block.CoinbaseTx,
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, index.Serialise(&buf))
+
+		headers = append(headers, buf.Bytes()...)
+	}
+
+	record(genesis)
+
+	prev := genesis.Header.Hash()
+	base := uint32(time.Now().Unix()) - 86400 //nolint:gosec // seconds since the epoch fit
+
+	for height := uint32(1); height <= seededTipHeight; height++ {
+		coinbase, cbErr := model.CreateCoinbase(height, 50e8, "seed", []string{address.AddressString})
+		require.NoError(t, cbErr)
+
+		count := uint64(3)
+		if height == seededCoinbaseOnlyHeight {
+			count = 1
+		}
+
+		block := &model.Block{
+			Header: &model.BlockHeader{Version: 536870912, Timestamp: base + 60*height, HashPrevBlock: prev,
+				HashMerkleRoot: coinbase.TxIDChainHash(), Bits: genesis.Header.Bits},
+			CoinbaseTx: coinbase, TransactionCount: count, Height: height,
+		}
+
+		for {
+			if met, _, _ := block.Header.HasMetTargetDifficulty(); met {
+				break
+			}
+
+			block.Header.Nonce++
+		}
+
+		record(block)
+
+		prev = block.Header.Hash()
+
+		// The set holds every coinbase output unspent.
+		snapshot.coinbases[height] = coinbase
+
+		wrapper := &utxopersister.UTXOWrapper{TxID: *coinbase.TxIDChainHash(), Height: height, Coinbase: true}
+		for index, output := range coinbase.Outputs {
+			wrapper.UTXOs = append(wrapper.UTXOs, &utxopersister.UTXO{Index: uint32(index), Value: output.Satoshis, Script: *output.LockingScript}) //nolint:gosec // few outputs
+		}
+
+		records = append(records, wrapper)
+	}
+
+	snapshot.tip = *prev
+	snapshot.name = prev.String()
+
+	sort.Slice(records, func(i, j int) bool { return bytes.Compare(records[i].TxID[:], records[j].TxID[:]) < 0 })
+
+	headerFile := fileformat.NewHeader(fileformat.FileTypeUtxoHeaders).Bytes()
+	headerFile = append(headerFile, snapshot.tip[:]...)
+	headerFile = binary.LittleEndian.AppendUint32(headerFile, seededTipHeight)
+	headerFile = append(headerFile, headers...)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshot.name+".utxo-headers"), headerFile, 0o600))
+
+	setFile := fileformat.NewHeader(fileformat.FileTypeUtxoSet).Bytes()
+	setFile = append(setFile, snapshot.tip[:]...)
+	setFile = binary.LittleEndian.AppendUint32(setFile, seededTipHeight)
+	setFile = append(setFile, make([]byte, 32)...)
+
+	var utxos uint64
+
+	for _, w := range records {
+		setFile = append(setFile, w.Bytes()...)
+		utxos += uint64(len(w.UTXOs))
+	}
+
+	setFile = binary.LittleEndian.AppendUint64(setFile, uint64(len(records)))
+	setFile = binary.LittleEndian.AppendUint64(setFile, utxos)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshot.name+".utxo-set"), setFile, 0o600))
+
+	return snapshot
+}
+
+func mustSeededURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+
+	parsed, err := url.Parse(raw)
+	require.NoError(t, err)
+
+	return parsed
+}
+
+// laneRowsOf returns the lane rows of the main-chain blocks at heights 1 to the seed tip.
+func laneRowsOf(t *testing.T, store blockchainstore.Store, tip uint32) (ids map[uint32]uint32, rows map[uint32][]lane.MapRow) {
+	t.Helper()
+
+	ids, rows = map[uint32]uint32{}, map[uint32][]lane.MapRow{}
+
+	_, metas, err := store.GetBlockHeadersByHeight(t.Context(), 1, tip)
+	require.NoError(t, err)
+	require.Len(t, metas, int(tip))
+
+	for _, meta := range metas {
+		ids[meta.Height] = meta.ID
+
+		blockRows, rowsErr := store.LaneMapRows(t.Context(), meta.ID)
+		require.NoError(t, rowsErr)
+
+		rows[meta.Height] = blockRows
+	}
+
+	return ids, rows
+}
+
+// TestSeededStoreAtLanesAcceptsBlocks seeds an Aerospike store at shadow from mined regtest headers
+// and a UTXO set with blocks that hold no surviving record, then runs the node at lanes: it accepts
+// blocks that spend seeded outputs and coinbases, across restarts and its first stored floors.
+func TestSeededStoreAtLanesAcceptsBlocks(t *testing.T) {
+	ctx := t.Context()
+
+	dataDir := filepath.Join("data", "test_"+t.Name())
+	require.NoError(t, os.RemoveAll(dataDir))
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+
+	absDataDir, err := filepath.Abs(dataDir)
+	require.NoError(t, err)
+
+	containerManager, err := containers.NewContainerManager(containers.UTXOStoreAerospike)
+	require.NoError(t, err)
+	containerManager.SetExternalStorePath(filepath.Join(absDataDir, "externalStore"))
+
+	utxoURL, err := containerManager.Initialize(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = containerManager.Cleanup() })
+
+	settingsAt := func(step settings.LaneMigration) func(*settings.Settings) {
+		return test.ComposeSettings(test.SystemTestSettings(), func(s *settings.Settings) {
+			s.ChainCfgParams.CoinbaseMaturity = seededMaturity
+			s.GlobalBlockHeightRetention = seededRetention
+			s.UtxoStore.UnminedTxRetention = 1
+			s.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockMined
+			s.UtxoStore.LaneMigration = step
+			s.BlockChain.LaneGrantMin = 1000
+		})
+	}
+
+	// The seed is made with the settings the node runs on, but for the migration step.
+	seedSettings := settings.NewSettings()
+	seedSettings.DataFolder = dataDir
+	seedSettings.GRPCAdminAPIKey = "teranode-testdaemon-admin-key"
+	seedSettings.ProfilerAddr = ""
+	chainParams := chaincfg.RegressionNetParams
+	seedSettings.ChainCfgParams = &chainParams
+	settingsAt(settings.LaneMigrationShadow)(seedSettings)
+	seedSettings.UtxoStore.UtxoStore = utxoURL
+	require.Equal(t, uint32(3), seedSettings.LaneDepth())
+
+	snapshotKey, err := bec.PrivateKeyFromWif(seedSettings.BlockAssembly.MinerWalletPrivateKeys[0])
+	require.NoError(t, err)
+
+	inputDir := t.TempDir()
+	snapshot := writeSeededSnapshot(t, inputDir, snapshotKey)
+
+	require.NoError(t, seeder.Seeder(ulogger.TestLogger{}, seedSettings, inputDir, snapshot.name, false, false, false, false, true))
+
+	// The conversion is recorded complete at the seed tip, empty, as for a store made at shadow.
+	seedStore, err := blockchainstore.NewStore(ulogger.TestLogger{}, seedSettings.BlockChain.StoreURL, seedSettings)
+	require.NoError(t, err)
+
+	tipHeaders, tipMetas, err := seedStore.GetBlockHeadersByHeight(ctx, seededTipHeight, seededTipHeight)
+	require.NoError(t, err)
+	require.Len(t, tipHeaders, 1)
+	require.Equal(t, snapshot.tip, *tipHeaders[0].Hash(), "the blockchain store holds the seed's tip")
+
+	segment := lane.ConversionSegment{
+		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
+		SourceTipBlockID: tipMetas[0].ID, SourceTipHash: snapshot.tip, ManifestDigest: chainhash.HashH([]byte("seeded store test manifest")),
+	}
+	// A store opened on a seeded database rebuilds on_main_chain in the background, and a write that
+	// lands inside that rebuild is refused with SQLITE_BUSY. Retry only that refusal, so any other error fails.
+	requireWrittenOnceIdle := func(write func() error) {
+		var last error
+
+		require.Eventually(t, func() bool {
+			last = write()
+
+			return last == nil || !strings.Contains(last.Error(), "SQLITE_BUSY")
+		}, 30*time.Second, 100*time.Millisecond)
+		require.NoError(t, last)
+	}
+
+	requireWrittenOnceIdle(func() error { return seedStore.InsertLaneConversionSegment(ctx, segment) })
+	requireWrittenOnceIdle(func() error {
+		return seedStore.CompleteLaneConversionSegment(ctx, segment.ID, chainhash.HashH([]byte("seeded store test audit")))
+	})
+
+	seededIDs, seededRows := laneRowsOf(t, seedStore, seededTipHeight)
+	require.NoError(t, seedStore.Close(ctx))
+
+	for height := uint32(1); height <= seededTipHeight; height++ {
+		id := uint64(seededIDs[height])
+		require.Contains(t, seededRows[height], lane.MapRow{Lane: lane.CoinbaseLane, First: id, Last: id, Tag: lane.RowTagSeededRange}, "the coinbase row of the block at height %d", height)
+	}
+
+	startNode := func() *daemon.TestDaemon {
+		return daemon.NewTestDaemon(t, daemon.TestOptions{
+			ContainerManager:     containerManager,
+			DataDir:              dataDir,
+			SkipRemoveDataDir:    true,
+			SkipContainerCleanup: true,
+			EnablePruner:         true,
+			EnableValidator:      true,
+			UseUnifiedLogger:     true,
+			SettingsOverrideFunc: settingsAt(settings.LaneMigrationLanes),
+		})
+	}
+
+	td := startNode()
+	defer func() { td.Stop(t) }()
+
+	require.NoError(t, td.BlockchainClient.Run(td.Ctx, "test"))
+
+	restart := func() {
+		td.Stop(t)
+		td.ResetServiceManagerContext(t)
+		td = startNode()
+	}
+
+	bestAt := func(height uint32) *model.Block {
+		t.Helper()
+
+		best, err := td.BlockchainClient.GetBlockByHeight(td.Ctx, height)
+		require.NoError(t, err)
+
+		return best
+	}
+
+	tipHeader, tipMeta, err := td.BlockchainClient.GetBestBlockHeader(td.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, seededTipHeight, tipMeta.Height)
+	require.Equal(t, snapshot.tip, *tipHeader.Hash(), "the node starts on the seed's tip")
+
+	for height, coinbase := range snapshot.coinbases {
+		data, getErr := td.UtxoStore.Get(td.Ctx, coinbase.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, getErr)
+
+		require.Equal(t, lane.CoinbasePosition(seededIDs[height]), data.LanePosition, "the coinbase record of the block at height %d", height)
+	}
+
+	// requireAccepted checks a block the node took: best block, mined, valid, its lane rows stored,
+	// each spend recorded on its parent, and the seeded blocks' rows as the seed left them.
+	requireAccepted := func(block *model.Block, txs ...*bt.Tx) {
+		t.Helper()
+
+		hash := block.Header.Hash()
+
+		require.Eventually(t, func() bool {
+			header, meta, headerErr := td.BlockchainClient.GetBlockHeader(td.Ctx, hash)
+			if headerErr != nil || header == nil {
+				return false
+			}
+
+			_, bestMeta, bestErr := td.BlockchainClient.GetBestBlockHeader(td.Ctx)
+
+			return bestErr == nil && bestMeta.Height == block.Height && meta.MinedSet && !meta.Invalid
+		}, 30*time.Second, 100*time.Millisecond, "block %d is the best block, mined_set and not invalid", block.Height)
+
+		bestHeader, _, err := td.BlockchainClient.GetBestBlockHeader(td.Ctx)
+		require.NoError(t, err)
+		require.Equal(t, *hash, *bestHeader.Hash())
+
+		_, meta, err := td.BlockchainClient.GetBlockHeader(td.Ctx, hash)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			rows, rowsErr := td.BlockchainStore.LaneMapRows(td.Ctx, meta.ID)
+			if rowsErr != nil {
+				return false
+			}
+
+			own, coinbase := false, false
+
+			for _, row := range rows {
+				own = own || row.Lane < lane.CoinbaseLane
+				coinbase = coinbase || row.Lane == lane.CoinbaseLane
+			}
+
+			return own && coinbase
+		}, 30*time.Second, 100*time.Millisecond, "block %d has rows in its own lane and in lane 254", block.Height)
+
+		for _, tx := range txs {
+			for _, input := range tx.Inputs {
+				parent := input.PreviousTxIDChainHash()
+
+				utxoHash, hashErr := util.UTXOHashFromOutput(parent, &bt.Output{Satoshis: input.PreviousTxSatoshis, LockingScript: input.PreviousTxScript}, input.PreviousTxOutIndex)
+				require.NoError(t, hashErr)
+
+				status, spendErr := td.UtxoStore.GetSpend(td.Ctx, &utxo.Spend{TxID: parent, Vout: input.PreviousTxOutIndex, UTXOHash: utxoHash})
+				require.NoError(t, spendErr)
+				require.Equal(t, int(utxo.Status_SPENT), status.Status, "the parent %s output %d is spent", parent, input.PreviousTxOutIndex)
+				require.NotNil(t, status.SpendingData)
+				require.Equal(t, *tx.TxIDChainHash(), *status.SpendingData.TxID)
+			}
+		}
+
+		for height := uint32(1); height <= seededTipHeight; height++ {
+			rows, rowsErr := td.BlockchainStore.LaneMapRows(td.Ctx, seededIDs[height])
+			require.NoError(t, rowsErr)
+			require.Equal(t, seededRows[height], rows, "the seed's rows of block %d are unchanged", height)
+		}
+	}
+
+	nonce := uint32(1)
+
+	// submit builds a block on previous holding txs and gives it to block validation.
+	submit := func(previous *model.Block, txs ...*bt.Tx) (*model.Block, error) {
+		t.Helper()
+
+		nonce++
+
+		_, block := td.CreateTestBlock(t, previous, nonce, txs...)
+
+		return block, td.BlockValidationClient.ProcessBlock(td.Ctx, block, block.Height, "", "legacy", 0, false)
+	}
+
+	// requireRefused checks a block that repeats a transaction mined on its chain ends up invalid
+	// and leaves the best block where it was. The duplicate check runs in the mined step, after
+	// ProcessBlock has returned.
+	requireRefused := func(previous *model.Block, repeated *bt.Tx) {
+		t.Helper()
+
+		block, submitErr := submit(previous, repeated)
+		t.Logf("the block repeating %s was given to block validation, which returned: %v", repeated.TxIDChainHash(), submitErr)
+
+		require.Eventually(t, func() bool {
+			header, meta, headerErr := td.BlockchainClient.GetBlockHeader(td.Ctx, block.Header.Hash())
+
+			return headerErr == nil && header != nil && meta.Invalid
+		}, 30*time.Second, 100*time.Millisecond, "the block that repeats a mined transaction becomes invalid")
+
+		require.Eventually(t, func() bool {
+			bestHeader, bestMeta, bestErr := td.BlockchainClient.GetBestBlockHeader(td.Ctx)
+
+			return bestErr == nil && bestMeta.Height == previous.Height && *bestHeader.Hash() == *previous.Header.Hash()
+		}, 30*time.Second, 100*time.Millisecond, "the best block is the one before the refused block")
+	}
+
+	// Block A spends an ordinary seeded output and a seeded coinbase.
+	txA1 := td.CreateTransactionWithOptions(t, transactions.WithInput(snapshot.ordinary[0], 0), transactions.WithP2PKHOutputs(2, 100_000))
+	txA2 := td.CreateTransactionWithOptions(t, transactions.WithInput(snapshot.coinbases[3], 0), transactions.WithP2PKHOutputs(1, 100_000))
+
+	blockA, err := submit(bestAt(seededTipHeight), txA1, txA2)
+	require.NoError(t, err, "block A, the first block after the seed, is accepted")
+	requireAccepted(blockA, txA1, txA2)
+
+	// Block B spends an output of a transaction mined in block A.
+	txB := td.CreateTransactionWithOptions(t, transactions.WithInput(txA1, 0), transactions.WithP2PKHOutputs(1, 90_000))
+
+	blockB, err := submit(blockA, txB)
+	require.NoError(t, err, "block B is accepted")
+	requireAccepted(blockB, txB)
+
+	// The node stops and starts on the same stores.
+	restart()
+
+	txC := td.CreateTransactionWithOptions(t, transactions.WithInput(snapshot.ordinary[1], 0), transactions.WithP2PKHOutputs(1, 100_000))
+
+	blockC, err := submit(bestAt(blockB.Height), txC)
+	require.NoError(t, err, "block C is accepted after the restart")
+	requireAccepted(blockC, txC)
+
+	// The pruner stores its first floors.
+	var floors []lane.StoredFloor
+
+	require.Eventually(t, func() bool {
+		var floorsErr error
+
+		floors, floorsErr = td.BlockchainStore.NewestLaneFloors(td.Ctx, math.MaxUint32)
+
+		return floorsErr == nil && len(floors) > 0
+	}, 60*time.Second, 200*time.Millisecond, "the pruner stores its first lane floors")
+
+	for _, floor := range floors {
+		t.Logf("lane %d floor: position %d, listed %d bytes, anchor block %d at height %d", floor.Lane, floor.Position, len(floor.Listed), floor.AnchorBlockID, floor.AnchorHeight)
+	}
+
+	txD := td.CreateTransactionWithOptions(t, transactions.WithInput(snapshot.ordinary[2], 0), transactions.WithP2PKHOutputs(1, 100_000))
+
+	blockD, err := submit(bestAt(blockC.Height), txD)
+	require.NoError(t, err, "block D is accepted after the first floors")
+	requireAccepted(blockD, txD)
+
+	// The index starts from stored floors.
+	restart()
+
+	txE := td.CreateTransactionWithOptions(t, transactions.WithInput(snapshot.coinbases[5], 0), transactions.WithP2PKHOutputs(1, 100_000))
+
+	blockE, err := submit(bestAt(blockD.Height), txE)
+	require.NoError(t, err, "block E is accepted from stored floors")
+	requireAccepted(blockE, txE)
+
+	requireRefused(blockE, txA1)
 }
