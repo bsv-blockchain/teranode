@@ -1116,10 +1116,9 @@ func TestSubscribeToTopic_PanicInHandlerDoesNotCrash(t *testing.T) {
 	}
 }
 
-// Start subscribes to a topic and then publishes on it straight away
-// (publishNodeStatus), so Subscribe and Publish race to join a new topic. A
-// real client must let both succeed: Publish returns nil and the subscription
-// stays open. Each iteration uses a fresh client and topic.
+// Start subscribes to a topic and publishes on it straight away, so Subscribe
+// and Publish race to join it. Publish must succeed and the subscription must
+// stay open and still deliver a peer's message.
 func TestSubscribeToTopic_PublishOnNewTopicRightAfterSubscribe(t *testing.T) {
 	const (
 		iterations   = 20
@@ -1129,18 +1128,29 @@ func TestSubscribeToTopic_PublishOnNewTopicRightAfterSubscribe(t *testing.T) {
 	logger := &captureLogger{}
 	ctx := context.Background()
 
+	sender, _ := newBusClient(t, "race-sender")
+	senderID := mustDecodePeerID(t, sender.GetID())
+
 	var publishErrs []string
 
+	topics := make([]string, iterations)
+	received := make([]*receivedMessages, iterations)
+
 	for i := 0; i < iterations; i++ {
-		client, _ := newBusClient(t, fmt.Sprintf("race-%d", i))
-		topic := fmt.Sprintf("race-topic-%d", i)
+		client, addrs := newBusClient(t, fmt.Sprintf("race-%d", i))
+		topics[i] = fmt.Sprintf("race-topic-%d", i)
+		received[i] = &receivedMessages{}
 		s := &Server{P2PClient: client, logger: logger}
 
-		s.subscribeToTopic(ctx, topic, func(context.Context, []byte, string) {})
+		s.subscribeToTopic(ctx, topics[i], func(_ context.Context, data []byte, fromID string) {
+			received[i].add(fromID, string(data))
+		})
 
-		if err := s.P2PClient.Publish(ctx, topic, []byte("node_status")); err != nil {
-			publishErrs = append(publishErrs, fmt.Sprintf("%s: %v", topic, err))
+		if err := s.P2PClient.Publish(ctx, topics[i], []byte("node_status")); err != nil {
+			publishErrs = append(publishErrs, fmt.Sprintf("%s: %v", topics[i], err))
 		}
+
+		require.NoError(t, sender.Connect(ctx, dialAddr(t, client, addrs, "/ip4/127.0.0.1/")))
 	}
 
 	require.Empty(t, publishErrs, "Publish on a topic being subscribed must not fail")
@@ -1159,6 +1169,16 @@ func TestSubscribeToTopic_PublishOnNewTopicRightAfterSubscribe(t *testing.T) {
 
 		return false
 	}, closedWindow, 20*time.Millisecond, "a subscription must not end while its client is open")
+
+	// Every subscription must also deliver. The meshes form in parallel, so
+	// each topic waits for its own message from the sender.
+	for i, topic := range topics {
+		require.Eventually(t, func() bool {
+			_ = sender.Publish(ctx, topic, []byte("ping"))
+
+			return received[i].has(senderID, "ping")
+		}, busTestWait, 100*time.Millisecond, "the subscription on %s never delivered the sender's message", topic)
+	}
 }
 
 // erroringBanClient fails every IsPeerBanned lookup, simulating a degraded
