@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"testing"
 	"time"
 
@@ -13,14 +14,19 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1041,4 +1047,286 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "carries 0 lane positions for its 1 parents")
 		})
 	}
+}
+
+// openLaneAerospikeStores opens one Aerospike container twice: at shadow, for the writes made
+// before the switch, and at lanes.
+func openLaneAerospikeStores(t *testing.T) (shadow, lanes *utxoaerospike.Store) {
+	t.Helper()
+
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	open := func(step settings.LaneMigration) *utxoaerospike.Store {
+		storeURL, err := url.Parse(aerospikeURL)
+		require.NoError(t, err)
+
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = step
+
+		store, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+		require.NoError(t, err)
+		require.NoError(t, store.SetBlockHeight(1005))
+
+		return store
+	}
+
+	return open(settings.LaneMigrationShadow), open(settings.LaneMigrationLanes)
+}
+
+// forkBlockClient also gives the height of block id, which is off the chain.
+type forkBlockClient struct {
+	laneWindowClient
+	id, height uint32
+}
+
+func (client forkBlockClient) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
+	if id == uint64(client.id) {
+		return &model.Block{Height: client.height}, nil
+	}
+
+	return client.laneWindowClient.GetBlockByID(ctx, id)
+}
+
+// A restart at lanes loads a record mined before the switch and then reorged off, as it loads one
+// never mined. It leaves out what its chain took, and unlocks such a record that reads locked.
+func TestLaneWindowReloadAtLanesAfterTheSwitch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs an Aerospike container")
+	}
+
+	for _, tc := range []struct {
+		name                   string
+		diskSort, checkParents bool
+	}{{name: "in memory, checking parents", checkParents: true}, {name: "disk sort", diskSort: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			capTime := time.Now().Add(-time.Minute)
+			shadow, lanes := openLaneAerospikeStores(t)
+
+			// Block 2004 is a child of block 1003 that a reorg left.
+			forkID := uint32(2004)
+			parentPos := lane.Pack(1, 16)
+			minedAtLanesPos, minedBeforePos := lane.Pack(1, 20), lane.Pack(1, 30)
+			reorgedPos, unminedPos, lockedPos := lane.Pack(1, 40), lane.Pack(1, 50), lane.Pack(1, 60)
+
+			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{
+				1002: {1: {16}}, 1003: {1: {20, 30}}, 1004: {1: {60}}, forkID: {1: {40}},
+			}, lane.IndexBlock{ID: forkID, Height: 1004, Hash: laneTestHash(forkID), Parent: laneTestHash(1003)})
+
+			// Each record's parent is not stored: a row takes its position.
+			create := func(store *utxoaerospike.Store, seed uint32, pos uint64) chainhash.Hash {
+				tx := laneTestTx(t, seed)
+				_, _, err := store.SpendAndCreate(ctx, tx, 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(pos),
+					utxo.WithParentLanePositions([]uint64{parentPos}))
+				require.NoError(t, err)
+
+				return *tx.TxIDChainHash()
+			}
+			mine := func(hash chainhash.Hash, blockID, height uint32) {
+				_, err := shadow.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: height, OnLongestChain: true})
+				require.NoError(t, err)
+			}
+
+			minedBefore := create(shadow, 2, minedBeforePos)
+			mine(minedBefore, laneWindowBlockID(1003), 1003)
+
+			reorged := create(shadow, 3, reorgedPos)
+			mine(reorged, forkID, 1004)
+			require.NoError(t, lanes.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{reorged}, false))
+
+			minedAtLanes := create(lanes, 1, minedAtLanesPos)
+			unmined := create(lanes, 4, unminedPos)
+
+			// The store's cap lock, on a record a block of the chain has taken.
+			lockedAsMined := create(lanes, 5, lockedPos)
+			locked, _, err := lanes.LockUnmined(ctx, []chainhash.Hash{lockedAsMined})
+			require.NoError(t, err)
+			require.Equal(t, []chainhash.Hash{lockedAsMined}, locked)
+
+			onChain := map[uint32]bool{}
+			for _, id := range laneWindowIDs(900, 1005) {
+				onChain[id] = true
+			}
+
+			view := idx.Snapshot().ViewOfIDs(onChain)
+
+			forkChain := map[uint32]bool{forkID: true}
+			for _, id := range laneWindowIDs(900, 1003) {
+				forkChain[id] = true
+			}
+
+			require.True(t, idx.Snapshot().ViewOfIDs(forkChain).Lookup(reorgedPos).Mined, "the fork's row takes the reorged record")
+
+			for _, record := range []struct {
+				name        string
+				hash        chainhash.Hash
+				pos         uint64
+				blockIDs    []uint32
+				unminedMark bool
+				locked      bool
+				rowTakes    bool
+			}{
+				{name: "mined at lanes", hash: minedAtLanes, pos: minedAtLanesPos, unminedMark: true, rowTakes: true},
+				{name: "mined before the switch", hash: minedBefore, pos: minedBeforePos, blockIDs: []uint32{laneWindowBlockID(1003)}, rowTakes: true},
+				{name: "reorged off", hash: reorged, pos: reorgedPos, blockIDs: []uint32{forkID}},
+				{name: "never mined", hash: unmined, pos: unminedPos, unminedMark: true},
+				{name: "locked as mined", hash: lockedAsMined, pos: lockedPos, unminedMark: true, locked: true, rowTakes: true},
+			} {
+				meta, err := lanes.Get(ctx, &record.hash, fields.BlockIDs, fields.UnminedSince, fields.Locked, fields.LanePosition)
+				require.NoError(t, err)
+				require.ElementsMatch(t, record.blockIDs, meta.BlockIDs, record.name)
+				require.Equal(t, record.unminedMark, meta.UnminedSince != 0, record.name)
+				require.Equal(t, record.locked, meta.Locked, record.name)
+				require.Equal(t, record.pos, meta.LanePosition, record.name)
+				require.Equal(t, record.rowTakes, view.Lookup(record.pos).Mined, record.name)
+			}
+
+			ba, _ := setupLaneWindowReload(t, tc.diskSort, idx, 1005, laneWindowIDs(900, 1005))
+			ba.utxoStore = lanes
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			ba.settings.BlockAssembly.OnRestartValidateParentChain = tc.checkParents
+			ba.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = tc.checkParents
+			client := ba.blockchainClient.(laneWindowClient)
+			client.cap.Time = capTime
+			// The reload's era filter dates the reorged record by the block that mined it.
+			ba.blockchainClient = forkBlockClient{laneWindowClient: client, id: forkID, height: 1004}
+
+			require.NoError(t, ba.loadUnminedAtStart(ctx))
+			require.False(t, ba.unminedReloadPending.Load(), "the start loaded the pool itself")
+
+			pool := ba.subtreeProcessor.GetCurrentTxMap()
+			require.False(t, pool.Exists(minedAtLanes), "mined at lanes")
+			require.False(t, pool.Exists(minedBefore), "mined before the switch")
+			require.False(t, pool.Exists(lockedAsMined), "locked as mined")
+			require.False(t, laneWindowLocked(t, lanes, lockedAsMined), "the load unlocks it")
+			require.True(t, pool.Exists(unmined), "never mined")
+			require.True(t, pool.Exists(reorged), "reorged off")
+			require.Equal(t, 2, pool.Length())
+		})
+	}
+}
+
+// blockLandsAtLockStore runs land before its first LockUnmined.
+type blockLandsAtLockStore struct {
+	*utxoaerospike.Store
+	land   func()
+	locked []chainhash.Hash
+}
+
+func (store *blockLandsAtLockStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if store.land != nil {
+		store.land()
+		store.land = nil
+	}
+
+	locked, forkMined, err := store.Store.LockUnmined(ctx, hashes)
+	store.locked = append(store.locked, locked...)
+
+	return locked, forkMined, err
+}
+
+// The reload's cap lock lands after the rows of the block that mines the record. Block assembly's
+// move onto that block unlocks it, and leaves locked a capped record the block does not mine.
+func TestLaneWindowReloadAtLanesTheMoveUnlocksACappedRecordItsBlockMined(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs an Aerospike container")
+	}
+
+	ctx := t.Context()
+	_, lanes := openLaneAerospikeStores(t)
+
+	parentPos := lane.Pack(1, 16)
+	minedPos, cappedPos := lane.Pack(2, 500), lane.Pack(2, 600)
+
+	create := func(seed uint32, pos uint64) chainhash.Hash {
+		tx := laneTestTx(t, seed)
+		_, _, err := lanes.SpendAndCreate(ctx, tx, 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(pos),
+			utxo.WithParentLanePositions([]uint64{parentPos}))
+		require.NoError(t, err)
+
+		return *tx.TxIDChainHash()
+	}
+
+	mined := create(1, minedPos)
+	capped := create(2, cappedPos)
+
+	idx := lane.NewIndex(lanetest.Depth)
+	realView := laneReloadIndexView
+	store := &blockLandsAtLockStore{Store: lanes}
+
+	ba, _ := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+	installLaneWindowIndex(t, idx, realView)
+	ba.utxoStore = store
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	// The index's block 1005 is block assembly's current block, which the next block builds on.
+	header, _ := ba.CurrentBlock()
+	takes := map[uint32]map[uint8][]uint64{1002: {1: {16}}, 1006: {2: {500}}}
+
+	for height := uint32(900); height <= 1005; height++ {
+		hash := laneTestHash(height)
+		if height == 1005 {
+			hash = *header.Hash()
+		}
+
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(height), Height: height, Hash: hash, Parent: laneTestHash(height - 1)},
+			laneWindowRows(t, height, takes)))
+	}
+
+	require.NoError(t, idx.SetTip(*header.Hash()))
+
+	nextHeader := &model.BlockHeader{Version: 1, HashPrevBlock: header.Hash(), HashMerkleRoot: &chainhash.Hash{}, Nonce: 1006}
+	store.land = func() {
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(1006), Height: 1006, Hash: *nextHeader.Hash(), Parent: *header.Hash()},
+			laneWindowRows(t, 1006, takes)))
+		require.NoError(t, idx.SetTip(*nextHeader.Hash()))
+	}
+
+	blobStore := memory.New()
+	newSubtrees := make(chan subtreeprocessor.NewSubtreeRequest, 100)
+
+	go func() {
+		for request := range newSubtrees {
+			if request.ErrChan != nil {
+				request.ErrChan <- nil
+			}
+		}
+	}()
+
+	processor, err := subtreeprocessor.NewSubtreeProcessor(context.Background(), ulogger.TestLogger{}, ba.settings, blobStore, ba.blockchainClient, store, newSubtrees)
+	require.NoError(t, err)
+	processor.InitCurrentBlockHeader(header)
+	processor.Start(context.Background())
+	t.Cleanup(func() {
+		processor.Stop(context.Background())
+		close(newSubtrees)
+	})
+
+	ba.subtreeProcessor.Stop(ctx)
+	ba.subtreeProcessor = processor
+
+	require.NoError(t, ba.loadUnminedAtStart(ctx))
+
+	require.Nil(t, store.land, "the block landed at the reload's lock")
+	require.ElementsMatch(t, []chainhash.Hash{mined, capped}, store.locked)
+	require.True(t, laneWindowLocked(t, lanes, mined))
+	require.True(t, laneWindowLocked(t, lanes, capped))
+	require.False(t, processor.GetCurrentTxMap().Exists(mined))
+
+	require.NoError(t, processor.MoveForwardBlock(&model.Block{
+		Height:     1006,
+		ID:         laneWindowBlockID(1006),
+		Header:     nextHeader,
+		CoinbaseTx: coinbaseTxForHeader(t, nextHeader),
+		Subtrees:   []*chainhash.Hash{seedSubtree(t, &baTestItems{blobStore: blobStore}, mined)},
+	}))
+
+	// The unlock runs on the processor's goroutine after the move returns.
+	require.Eventually(t, func() bool { return !laneWindowLocked(t, lanes, mined) }, 10*time.Second, 50*time.Millisecond,
+		"the move onto the block that mined it unlocks it")
+	require.False(t, processor.GetCurrentTxMap().Exists(mined))
+	require.True(t, laneWindowLocked(t, lanes, capped), "the block does not mine it")
 }
