@@ -948,8 +948,8 @@ func wipeSeedStores(t *testing.T, f *seedFixture, blockStore bool) {
 	}
 }
 
-// A plain run over a store that shows an earlier import is refused before the header pass starts,
-// at off and at shadow, so the operator does not wait for the headers first.
+// A plain run over a store that shows an earlier import, or with a block store setting it cannot
+// read, is refused before the header pass starts, so the operator does not wait for the headers.
 func TestSeederRefusesAnEarlierImportBeforeTheHeaderPass(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -980,6 +980,13 @@ func TestSeederRefusesAnEarlierImportBeforeTheHeaderPass(t *testing.T) {
 				require.NoError(t, bc.SetState(context.Background(), blockassembly.StateKey, blockassembly.EncodeState(genesis.Header, 0)))
 			},
 			want: "BlockAssembler state already exists",
+		},
+		{
+			name: "hashPrefix that is not a number",
+			setup: func(t *testing.T, f *seedFixture) {
+				f.settings.Block.BlockStore = mustURL(t, f.settings.Block.BlockStore.String()+"?hashPrefix=abc")
+			},
+			want: "hashPrefix is not a number",
 		},
 	}
 

@@ -236,6 +236,17 @@ If the snapshot files are kept in the block store, move them out before the wipe
 After a full wipe a plain run is the right one, and it is better than `-force`, because `-force` skips the check for an import that stopped partway.
 Use `-force` when the UTXO store was wiped and the block store was kept.
 
+### Finishing a seed that was killed
+
+On a first seed at `shadow` or `lanes`, a plain re-run refuses in both of these cases, and its error names the flag to use.
+
+| Killed during | What to do |
+|---|---|
+| The import of a compressed UTXO set | Wipe the UTXO store, keep the blockchain database and the block store, and re-run with `-force`. |
+| The lane rows, after the import finished | Re-run with `-recover-checkpoint`. It writes the missing rows and the checkpoint without importing again. |
+
+Use `-recover-checkpoint` only if the UTXO store has not been wiped or changed since the seeder was killed. Otherwise wipe it and re-run with `-force`.
+
 ### Checksum verification
 
 Before reading the headers file and/or the UTXO-set file, the seeder checks
