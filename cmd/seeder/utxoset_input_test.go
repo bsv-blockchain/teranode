@@ -18,7 +18,9 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
@@ -327,6 +329,73 @@ func TestUTXOSetStream_VerifyNeedsTheEnd(t *testing.T) {
 	// A read error is no end: the checksum of what was read is not looked at, even when it matches.
 	failed := &utxoSetStream{reader: bufio.NewReader(iotest.ErrReader(errors.NewProcessingError("the read failed"))), sum: sha256.New()}
 	require.ErrorContains(t, failed.verify(hex.EncodeToString(failed.sum.Sum(nil)), "a failing file"), "did not end cleanly")
+}
+
+// scanRecord measures a record whole, and with strict refuses what no record of the set looks like.
+func TestScanRecord(t *testing.T) {
+	const tip = 100
+
+	record := func(height uint32, utxos ...*utxopersister.UTXO) []byte {
+		return (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte("scan")), Height: height, UTXOs: utxos}).Bytes()
+	}
+
+	output := func(index uint32) *utxopersister.UTXO {
+		return &utxopersister.UTXO{Index: index, Value: 1, Script: []byte{0x51, 0x52}}
+	}
+
+	whole := record(5, output(0), output(1))
+
+	cases := []struct {
+		name       string
+		b          []byte
+		size       int
+		strictSize int // 0 when strict refuses it
+	}{
+		{"a record", whole, len(whole), len(whole)},
+		{"a record and the bytes after it", append(bytes.Clone(whole), 1, 2, 3), len(whole), len(whole)},
+		{"no outputs", record(5), recordHeaderBytes, 0},
+		{"a height above the tip", record(tip+1, output(0)), len(record(tip+1, output(0))), 0},
+		{"an output index above the most", record(5, output(utxopersister.MaxOutputIndex+1)), len(record(5, output(0))), 0},
+		{"the highest output index", record(5, output(utxopersister.MaxOutputIndex)), len(record(5, output(0))), len(record(5, output(0)))},
+		{"cut inside the header", whole[:recordHeaderBytes-1], 0, 0},
+		{"cut inside an output", whole[:len(whole)-3], 0, 0},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			size, ok := scanRecord(c.b, tip, false)
+			require.Equal(t, c.size > 0, ok)
+			require.Equal(t, c.size, size)
+
+			size, ok = scanRecord(c.b, tip, true)
+			require.Equal(t, c.strictSize > 0, ok)
+			require.Equal(t, c.strictSize, size)
+		})
+	}
+}
+
+// A recordTracker keeps what is read since mark up to its limit, and fails the read that passes it.
+func TestRecordTracker(t *testing.T) {
+	tracker := &recordTracker{r: bytes.NewReader(make([]byte, 30)), limit: 10}
+
+	n, err := tracker.Read(make([]byte, 10))
+	require.NoError(t, err)
+	require.Equal(t, 10, n)
+	require.Len(t, tracker.kept, 10)
+	require.False(t, tracker.tooLong)
+
+	n, err = tracker.Read(make([]byte, 1))
+	require.ErrorIs(t, err, errRecordTooLong)
+	require.Zero(t, n)
+	require.True(t, tracker.tooLong)
+	require.Len(t, tracker.kept, 10, "what was kept does not grow")
+
+	tracker.mark()
+
+	n, err = tracker.Read(make([]byte, 10))
+	require.NoError(t, err)
+	require.Equal(t, 10, n)
+	require.Len(t, tracker.kept, 10)
 }
 
 // within runs fn and fails the test, naming what, when it has not returned in five seconds.

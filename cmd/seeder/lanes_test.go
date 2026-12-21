@@ -2755,6 +2755,18 @@ func (l *recordingLogger) Warnf(format string, args ...any) {
 	l.warns = append(l.warns, fmt.Sprintf(format, args...))
 }
 
+// removingLogger removes dir once the side-by-side count logs its line: after the workers have ended.
+type removingLogger struct {
+	recordingLogger
+
+	dir string
+}
+
+func (l *removingLogger) Infof(format string, args ...any) {
+	l.recordingLogger.Infof(format, args...)
+	_ = os.RemoveAll(l.dir)
+}
+
 // pieceSnapshot is a snapshot whose records vary in size, for cutting into pieces: starts[k] is
 // where record k starts in data, and starts[len(records)] where the footer starts.
 type pieceSnapshot struct {
@@ -2936,6 +2948,21 @@ func TestCountSeedLayoutParallelMatchesSerial(t *testing.T) {
 				requireSideBySideLayout(t, writeSnapshotPieces(t, s.data, at...), len(s.records))
 			})
 		}
+	})
+
+	// countSeedLayout returns the answer of the count side by side: the set is not read again.
+	t.Run("the answer is kept", func(t *testing.T) {
+		path := writeSnapshotPieces(t, s.data, s.starts[150]+17, s.starts[300]+17)
+
+		serial, err := countSeedLayoutSerial(context.Background(), path)
+		require.NoError(t, err)
+
+		logger := &removingLogger{dir: path}
+		got, err := countSeedLayout(context.Background(), logger, path)
+		require.NoError(t, err)
+		require.Equal(t, serial, got)
+		require.Len(t, logger.infos, 1)
+		require.NoDirExists(t, path)
 	})
 
 	// A record whose script holds more than the first megabyte a piece's start is looked for in has
@@ -3140,6 +3167,69 @@ func TestCountSeedLayoutParallelRefusesWhatSerialRefuses(t *testing.T) {
 			require.Error(t, gotErr)
 			require.Equal(t, wantErr.Error(), gotErr.Error())
 			require.Len(t, logger.warns, 1)
+		})
+	}
+}
+
+// A piece whose zstd frame is cut short or damaged is no end of the piece: countPiece returns an error,
+// not the bytes it left out. The later checks of the count would catch it, so the call is tested itself.
+func TestCountPieceRefusesAPieceItCannotReadToItsEnd(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261221)) //nolint:gosec // a fixed test sequence
+	records := pieceSnapshotRecords(300)
+
+	// A script of random bytes, so that the piece holds many blocks and a cut or a flip falls in one.
+	script := make([]byte, 600<<10)
+	_, err := rng.Read(script)
+	require.NoError(t, err)
+
+	records[50].UTXOs[0].Script = script
+	s := newPieceSnapshot(t, records)
+	dir := writeSnapshotPieces(t, s.data, s.starts[150]+17)
+	first := filepath.Join(dir, "piece_0000.zst")
+
+	compressed, err := os.ReadFile(first)
+	require.NoError(t, err)
+
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	require.NoError(t, err)
+
+	defer dec.Close()
+
+	flipped := bytes.Clone(compressed)
+	for i := len(flipped) / 2; i < len(flipped)/2+16; i++ {
+		flipped[i] ^= 0xFF
+	}
+
+	tip, err := readPieceTip(first)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		data []byte
+		err  string
+	}{
+		{"a piece that ends cleanly", compressed, ""},
+		{"a truncated frame", compressed[:len(compressed)/2], "reading the records"},
+		{"a damaged frame", flipped, "reading the records"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "piece_0000.zst")
+			require.NoError(t, os.WriteFile(path, c.data, 0o600))
+
+			worker := &countWorker{dec: dec, counter: newSeedCounter(tip)}
+			edges, err := worker.countPiece(context.Background(), 0, path)
+
+			if c.err == "" {
+				require.NoError(t, err)
+				require.Len(t, edges.tail, 17, "the record the piece cuts short")
+
+				return
+			}
+
+			require.ErrorContains(t, err, c.err)
+			require.Empty(t, edges.tail)
 		})
 	}
 }
