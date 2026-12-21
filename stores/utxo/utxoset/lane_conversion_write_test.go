@@ -569,6 +569,13 @@ func TestFillLaneParentCopiesPagesAtOnce(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, fill.Marked, held)
 
+		// Every leaf has rows that took a copy, and the rows left without one are those that cannot get one.
+		var leaves, unfilled int64
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(DISTINCT leaf) FILTER (WHERE parent_lane_positions IS NOT NULL),
+			count(*) FILTER (WHERE parent_lane_positions IS NULL) FROM tx_ident`).Scan(&leaves, &unfilled))
+		require.Equal(t, int64(NumLeaves), leaves)
+		require.Equal(t, int64(3*parentCopyKinds), unfilled)
+
 		again, err := FillLaneParentCopies(ctx, pool, sentinel)
 		require.NoError(t, err)
 		require.Equal(t, ParentCopyFill{ParentsDiffer: parentCopyKinds, ParentNoPosition: parentCopyKinds, InpointsFaulty: parentCopyKinds}, again, "a second run writes nothing")
@@ -661,7 +668,7 @@ func TestFillLaneParentCopiesStopsOnAPageError(t *testing.T) {
 
 			cleanSnapshot := parentCopySnapshot(t, cleanCtx, clean)
 
-			// The write of one row that the clean run wrote is refused: one in the middle of the pages that
+			// The write of one row that the clean run wrote is refused: one in the middle of the pages (read leaf by leaf) that
 			// also hold a row with inpoints that do not decode, so the page's own counts are at stake.
 			var (
 				refused    []byte
@@ -669,12 +676,13 @@ func TestFillLaneParentCopiesStopsOnAPageError(t *testing.T) {
 			)
 
 			require.NoError(t, clean.pool.QueryRow(cleanCtx, `WITH r AS (
-				SELECT txid, tx_inpoints = '\x05'::bytea AS faulty, parent_lane_positions IS NOT NULL AS written, (row_number() OVER (ORDER BY txid) - 1) / $1::int AS page
+				SELECT leaf, txid, tx_inpoints = '\x05'::bytea AS faulty, parent_lane_positions IS NOT NULL AS written,
+				       (row_number() OVER (PARTITION BY leaf ORDER BY txid) - 1) / $1::int AS page
 				  FROM tx_ident WHERE tx_inpoints IS NOT NULL),
-			p AS (SELECT page FROM r GROUP BY page HAVING bool_or(faulty) AND bool_or(written)),
-			chosen AS (SELECT page FROM p ORDER BY page OFFSET (SELECT count(*) / 2 FROM p) LIMIT 1)
-			SELECT (SELECT txid FROM r WHERE written AND page = (SELECT page FROM chosen) LIMIT 1),
-			       (SELECT count(*) FROM r WHERE faulty AND page <= (SELECT page FROM chosen))`, LaneConversionBatch).Scan(&refused, &wantFaulty))
+			p AS (SELECT leaf, page FROM r GROUP BY leaf, page HAVING bool_or(faulty) AND bool_or(written)),
+			chosen AS (SELECT leaf, page FROM p ORDER BY leaf, page OFFSET (SELECT count(*) / 2 FROM p) LIMIT 1)
+			SELECT (SELECT txid FROM r WHERE written AND (leaf, page) = (SELECT leaf, page FROM chosen) LIMIT 1),
+			       (SELECT count(*) FROM r WHERE faulty AND (leaf, page) <= (SELECT leaf, page FROM chosen))`, LaneConversionBatch).Scan(&refused, &wantFaulty))
 
 			s, ctx := newLaneCopyStore(t)
 			pool := laneConversionPool(t, ctx, s)

@@ -499,13 +499,16 @@ func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain,
 	return fold.rows, err
 }
 
+// laneAuditUtxoPartitionsSQL lists each leaf partition of utxo with its size in pages, from the catalog.
+const laneAuditUtxoPartitionsSQL = `SELECT relid::regclass::text, pg_relation_size(relid) / current_setting('block_size')::bigint
+	FROM pg_partition_tree('utxo') WHERE isleaf ORDER BY 1`
+
 // laneAuditUtxoRanges lists what to read of table utxo, one entry per reader, each the text after
 // FROM: a leaf partition by its own name, split at half its pages by a ctid bound into two Tid Range
 // Scans. The second has no upper bound, so a row past the page count is still read. A partition
 // of fewer than two pages is one entry, read whole.
 func laneAuditUtxoRanges(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
-	rows, err := pool.Query(ctx, `SELECT relid::regclass::text, pg_relation_size(relid) / current_setting('block_size')::bigint
-		FROM pg_partition_tree('utxo') WHERE isleaf ORDER BY 1`)
+	rows, err := pool.Query(ctx, laneAuditUtxoPartitionsSQL)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset] list the partitions of utxo", err)
 	}

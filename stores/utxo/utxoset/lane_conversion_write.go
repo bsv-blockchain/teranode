@@ -404,13 +404,31 @@ type ParentCopyFill struct {
 	InpointsFaulty   int64 // the inpoints do not decode, so no copy; the next audit counts the record as missing one
 }
 
-// laneParentCopyRowsSQL reads, in txid order after $1 (NULL for the start), up to $2 distinct record
-// rows of one table, named by %s, that have no parent copy, are not a coinbase (8 is FlagCoinbase,
-// tested as (flags & 8) < 1 so the planner does not estimate the bit test as one row) and store
-// inpoints: a sweep of the whole table, run on a stopped node.
+// laneParentCopyRowsSQL reads, in txid order after $1 (empty for the start, which sorts before every
+// txid), up to $2 distinct record rows of one table, named by the first %s, that have no parent copy,
+// are not a coinbase (8 is FlagCoinbase, tested as (flags & 8) < 1 so the planner does not estimate
+// the bit test as one row) and store inpoints. The second %s is empty, or names one leaf of tx_ident
+// (parentCopyScans), whose primary key is (leaf, txid): without the leaf the read sorts the whole
+// table for every page.
 const laneParentCopyRowsSQL = `SELECT DISTINCT txid, tx_inpoints FROM %s
- WHERE parent_lane_positions IS NULL AND tx_inpoints IS NOT NULL AND (flags & 8) < 1 AND ($1::bytea IS NULL OR txid > $1)
+ WHERE %sparent_lane_positions IS NULL AND tx_inpoints IS NOT NULL AND (flags & 8) < 1 AND txid > $1
  ORDER BY txid LIMIT $2`
+
+// parentCopyScans are the reads that together cover a table's rows without a copy, each walked in
+// turn from the start: one read of the table by its primary key, or for tx_ident one of each leaf,
+// the leaf written as a literal so the read touches one partition and its index.
+func parentCopyScans(table string) []string {
+	if table != "tx_ident" {
+		return []string{fmt.Sprintf(laneParentCopyRowsSQL, table, "")}
+	}
+
+	scans := make([]string, NumLeaves)
+	for leaf := range scans {
+		scans[leaf] = fmt.Sprintf(laneParentCopyRowsSQL, table, fmt.Sprintf("leaf = %d AND ", leaf))
+	}
+
+	return scans
+}
 
 // The parent copy writes set the copy on each row of a transaction that still has none, is not a
 // coinbase and stores inpoints, as laneParentCopyRowsSQL selected it, in the position writes' shape.
@@ -595,35 +613,40 @@ func fillParentCopiesOf(ctx context.Context, pool *pgxpool.Pool, table, write st
 		defer close(pages)
 
 		// A row that gets its copy leaves the selection, and one that cannot get one is passed by the
-		// keyset, so each page reads past the rows the last one left without a copy.
-		var after []byte
+		// keyset, so each page reads past the rows the last one left without a copy. Each scan starts
+		// again from the start; the workers go on with the next scan's pages without waiting.
+		for _, scan := range parentCopyScans(table) {
+			after := []byte{}
 
-		for {
-			rows, err := pool.Query(gctx, fmt.Sprintf(laneParentCopyRowsSQL, table), after, LaneConversionBatch)
-			if err != nil {
-				return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
-			}
+			for {
+				rows, err := pool.Query(gctx, scan, after, LaneConversionBatch)
+				if err != nil {
+					return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
+				}
 
-			page, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (parentCopyRow, error) {
-				var p parentCopyRow
-				return p, r.Scan(&p.txid, &p.inpoints)
-			})
-			if err != nil {
-				return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
-			}
+				page, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (parentCopyRow, error) {
+					var p parentCopyRow
+					return p, r.Scan(&p.txid, &p.inpoints)
+				})
+				if err != nil {
+					return errors.NewStorageError("[utxoset] read %s rows without a parent copy", table, err)
+				}
 
-			if len(page) == 0 {
-				return nil
-			}
+				if len(page) == 0 {
+					break
+				}
 
-			after = page[len(page)-1].txid
+				after = page[len(page)-1].txid
 
-			select {
-			case pages <- page:
-			case <-gctx.Done():
-				return gctx.Err()
+				select {
+				case pages <- page:
+				case <-gctx.Done():
+					return gctx.Err()
+				}
 			}
 		}
+
+		return nil
 	})
 
 	for range max(parentCopyWorkers, 1) {
