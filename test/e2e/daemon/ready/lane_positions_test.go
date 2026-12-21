@@ -2,7 +2,9 @@ package smoke
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"net/url"
 	"os"
@@ -37,6 +39,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -321,7 +324,12 @@ type seededSnapshot struct {
 	coinbases map[uint32]*bt.Tx
 }
 
-func writeSeededSnapshot(t *testing.T, dir string, key *bec.PrivateKey) *seededSnapshot {
+// seededSnapshotPieces is how many zstd pieces a compressed seeded snapshot is split into.
+const seededSnapshotPieces = 3
+
+// writeSeededSnapshot writes the seed's two files into dir. The UTXO set is the plain
+// <hash>.utxo-set file, or with compressed a <hash>.utxo-set.zst directory of zstd pieces and no plain file.
+func writeSeededSnapshot(t *testing.T, dir string, key *bec.PrivateKey, compressed bool) *seededSnapshot {
 	t.Helper()
 
 	script, err := bscript.NewP2PKHFromPubKeyBytes(key.PubKey().Compressed())
@@ -437,9 +445,36 @@ func writeSeededSnapshot(t *testing.T, dir string, key *bec.PrivateKey) *seededS
 
 	setFile = binary.LittleEndian.AppendUint64(setFile, uint64(len(records)))
 	setFile = binary.LittleEndian.AppendUint64(setFile, utxos)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshot.name+".utxo-set"), setFile, 0o600))
+
+	setPath := filepath.Join(dir, snapshot.name+".utxo-set")
+
+	if compressed {
+		writeSeededPieces(t, setPath+".zst", setFile)
+	} else {
+		require.NoError(t, os.WriteFile(setPath, setFile, 0o600))
+	}
 
 	return snapshot
+}
+
+// writeSeededPieces splits data into seededSnapshotPieces byte ranges, each one a zstd frame in its
+// own file of dir, named so that name order is stream order.
+func writeSeededPieces(t *testing.T, dir string, data []byte) {
+	t.Helper()
+
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+
+	defer func() { _ = enc.Close() }()
+
+	require.NoError(t, os.Mkdir(dir, 0o700))
+
+	size := (len(data) + seededSnapshotPieces - 1) / seededSnapshotPieces
+
+	for i := range seededSnapshotPieces {
+		piece := enc.EncodeAll(data[min(i*size, len(data)):min((i+1)*size, len(data))], nil)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%03d.zst", i)), piece, 0o600))
+	}
 }
 
 func mustSeededURL(t *testing.T, raw string) *url.URL {
@@ -449,6 +484,28 @@ func mustSeededURL(t *testing.T, raw string) *url.URL {
 	require.NoError(t, err)
 
 	return parsed
+}
+
+// requireSeededIndexes checks the PostgreSQL blocks table right after a seed: idx_height exists and an
+// index made only outside seeder mode does not, so no ordinary open of the store has run yet.
+func requireSeededIndexes(t *testing.T, dsn string) {
+	t.Helper()
+
+	db, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+
+	defer func() { _ = db.Close() }()
+
+	indexExists := func(name string) bool {
+		var exists bool
+
+		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = 'blocks' AND indexname = $1)`, name).Scan(&exists))
+
+		return exists
+	}
+
+	require.True(t, indexExists("idx_height"), "the seeder created idx_height on blocks")
+	require.False(t, indexExists("idx_parent_id"), "idx_parent_id, made outside seeder mode, does not exist yet")
 }
 
 // laneRowsOf returns the lane rows of the main-chain blocks at heights 1 to the seed tip.
@@ -473,13 +530,26 @@ func laneRowsOf(t *testing.T, store blockchainstore.Store, tip uint32) (ids map[
 	return ids, rows
 }
 
-// TestSeededStoreAtLanesAcceptsBlocks seeds an Aerospike store at shadow from mined regtest headers
-// and a UTXO set with blocks that hold no surviving record, then runs the node at lanes: it accepts
-// blocks that spend seeded outputs and coinbases, across restarts and its first stored floors.
+// TestSeededStoreAtLanesAcceptsBlocks seeds a chain some of whose blocks have no surviving record, then
+// runs the node at lanes: it accepts blocks spending seeded outputs and coinbases, across restarts.
+// SQLite reads a plain snapshot, PostgreSQL one in compressed pieces.
 func TestSeededStoreAtLanesAcceptsBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		postgres bool
+	}{{"sqlite", false}, {"postgres", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSeededStoreAtLanes(t, tc.postgres)
+		})
+	}
+}
+
+// testSeededStoreAtLanes is the body of TestSeededStoreAtLanesAcceptsBlocks for one blockchain
+// database: with postgres the database is PostgreSQL and the snapshot is a directory of zstd pieces.
+func testSeededStoreAtLanes(t *testing.T, postgres bool) {
 	ctx := t.Context()
 
-	dataDir := filepath.Join("data", "test_"+t.Name())
+	dataDir := filepath.Join("data", "test_"+strings.ReplaceAll(t.Name(), "/", "_"))
 	require.NoError(t, os.RemoveAll(dataDir))
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
 
@@ -494,6 +564,18 @@ func TestSeededStoreAtLanesAcceptsBlocks(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = containerManager.Cleanup() })
 
+	var postgresDSN string
+
+	if postgres {
+		dsn, cleanup, pgErr := tpostgres.SetupTestPostgresContainer()
+		require.NoError(t, pgErr)
+
+		postgresDSN = dsn
+
+		// The cleanup is registered here, so it runs after the deferred node stop in this body.
+		t.Cleanup(func() { _ = cleanup() })
+	}
+
 	settingsAt := func(step settings.LaneMigration) func(*settings.Settings) {
 		return test.ComposeSettings(test.SystemTestSettings(), func(s *settings.Settings) {
 			s.ChainCfgParams.CoinbaseMaturity = seededMaturity
@@ -502,6 +584,11 @@ func TestSeededStoreAtLanesAcceptsBlocks(t *testing.T) {
 			s.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockMined
 			s.UtxoStore.LaneMigration = step
 			s.BlockChain.LaneGrantMin = 1000
+
+			// Each use parses its own copy, since the seeder adds a query parameter to the URL it gets.
+			if postgres {
+				s.BlockChain.StoreURL = mustSeededURL(t, postgresDSN)
+			}
 		})
 	}
 
@@ -520,13 +607,39 @@ func TestSeededStoreAtLanesAcceptsBlocks(t *testing.T) {
 	require.NoError(t, err)
 
 	inputDir := t.TempDir()
-	snapshot := writeSeededSnapshot(t, inputDir, snapshotKey)
+	snapshot := writeSeededSnapshot(t, inputDir, snapshotKey, postgres)
 
-	require.NoError(t, seeder.Seeder(ulogger.TestLogger{}, seedSettings, inputDir, snapshot.name, false, false, false, false, true))
+	if postgres {
+		_, statErr := os.Stat(filepath.Join(inputDir, snapshot.name+".utxo-set"))
+		require.ErrorIs(t, statErr, os.ErrNotExist, "the snapshot is read from its compressed pieces")
+	}
+
+	// The seeder takes no context, so a hang is turned into a failure by name here.
+	seedDone := make(chan error, 1)
+
+	go func() {
+		seedDone <- seeder.Seeder(ulogger.TestLogger{}, seedSettings, inputDir, snapshot.name, false, false, false, false, true)
+	}()
+
+	select {
+	case seedErr := <-seedDone:
+		require.NoError(t, seedErr)
+	case <-time.After(2 * time.Minute):
+		require.FailNow(t, "the seeder did not finish within 2 minutes")
+	}
+
+	if postgres {
+		requireSeededIndexes(t, postgresDSN)
+	}
 
 	// The conversion is recorded complete at the seed tip, empty, as for a store made at shadow.
 	seedStore, err := blockchainstore.NewStore(ulogger.TestLogger{}, seedSettings.BlockChain.StoreURL, seedSettings)
 	require.NoError(t, err)
+
+	// No node has run yet, so the floors are the ones the seeder stored.
+	seededFloors, err := seedStore.NewestLaneFloors(ctx, math.MaxUint32)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(seededFloors, func(floor lane.StoredFloor) bool { return floor.Lane == lane.CoinbaseLane }), "the seeder stored a floor for the coinbase lane")
 
 	tipHeaders, tipMetas, err := seedStore.GetBlockHeadersByHeight(ctx, seededTipHeight, seededTipHeight)
 	require.NoError(t, err)
