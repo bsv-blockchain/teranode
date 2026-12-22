@@ -475,9 +475,10 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 	// every waiting and recently mined transaction with its inputs. Reading once is safe. A
 	// spend made after the read is journaled at its own height, above every retiring leaf.
 	// At utxostore_laneMigration lanes the identity rows are too many to hold, so
-	// carryIdentitySpends walks them once in pages, moving each page out of every retiring leaf,
-	// and carry holds the recently mined spends alone. A row inserted behind the walk is no worse
-	// off than one inserted after a single read.
+	// carryIdentitySpends walks them in pages for each retiring leaf, and carry holds the recently
+	// mined spends alone. One walk for all the leaves would keep an older leaf from dropping while
+	// a newer one's move fails. A row inserted behind a walk is no worse off than one inserted after
+	// a single read.
 	var carry *copyForwardSet
 
 	// At utxostore_laneMigration shadow the lane rule judges every row of each retiring leaf beside
@@ -497,12 +498,6 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 			keepFrom := cutoff * s.widths.SpendJournal
 
 			if carry == nil {
-				if s.laneRuleDecides() {
-					if err := s.carryIdentitySpends(ctx, retiringJournalNumbers(leaves, cutoff), keepFrom); err != nil {
-						return dropped, err
-					}
-				}
-
 				c, err := s.collectCopyForward(ctx, keepFrom)
 				if err != nil {
 					return dropped, err
@@ -514,6 +509,12 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 
 			// Before the copy-forward moves the kept rows out of the leaf.
 			lanes.judgeLeaf(ctx, l.leaf)
+
+			if s.laneRuleDecides() {
+				if err := s.carryIdentitySpends(ctx, l.leaf, keepFrom); err != nil {
+					return dropped, err
+				}
+			}
 
 			if _, err := s.copyForwardFrom(ctx, l.leaf, keepFrom, carry); err != nil {
 				return dropped, err
@@ -603,19 +604,6 @@ func (s *Store) loadOldestUndoLeaf(ctx context.Context) error {
 	s.oldestUndoLeaf.Store(oldest)
 
 	return nil
-}
-
-// retiringJournalNumbers lists the journal leaves below cutoff, in the order of leaves.
-func retiringJournalNumbers(leaves []leafState, cutoff uint32) []uint32 {
-	var out []uint32
-
-	for _, l := range leaves {
-		if l.parent == "spend_journal" && l.leaf < cutoff {
-			out = append(out, l.leaf)
-		}
-	}
-
-	return out
 }
 
 // unminedInpointsSQL reads every transaction still waiting to be mined, with its inputs. The
@@ -942,19 +930,13 @@ func (s *Store) readIdentitySpenders(ctx context.Context, fn func(*copyForwardSe
 }
 
 // carryIdentitySpends moves, at utxostore_laneMigration lanes, the spends of every identity row but
-// a coinbase's out of each of the retiring journal partitions, one page of the identity table at a
-// time. Each statement commits on its own, and no partition is dropped until the walk has finished,
-// so after a failure the next pass moves what is left.
-func (s *Store) carryIdentitySpends(ctx context.Context, retiring []uint32, keepFrom uint32) error {
-	carries := make([]journalCarry, 0, len(retiring))
-
-	for _, leaf := range retiring {
-		jc, err := s.prepareCopyForward(ctx, leaf, keepFrom)
-		if err != nil {
-			return err
-		}
-
-		carries = append(carries, jc)
+// a coinbase's out of the retiring journal partition for leaf, one page of the identity table at a
+// time. Each statement commits on its own, and the partition is dropped only after the walk has
+// finished, so after a failure the next pass moves what is left.
+func (s *Store) carryIdentitySpends(ctx context.Context, leaf, keepFrom uint32) error {
+	jc, err := s.prepareCopyForward(ctx, leaf, keepFrom)
+	if err != nil {
+		return err
 	}
 
 	noInpoints, err := s.readIdentitySpenders(ctx, func(c *copyForwardSet) error {
@@ -962,23 +944,14 @@ func (s *Store) carryIdentitySpends(ctx context.Context, retiring []uint32, keep
 			copyForwardHeld(c)
 		}
 
-		for i := range carries {
-			if err := s.moveSpends(ctx, &carries[i], keepFrom, c); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return s.moveSpends(ctx, &jc, keepFrom, c)
 	})
 	if err != nil {
 		return err
 	}
 
 	s.warnNoInpoints(noInpoints, "identity row")
-
-	for _, jc := range carries {
-		s.logCarry(jc)
-	}
+	s.logCarry(jc)
 
 	return nil
 }

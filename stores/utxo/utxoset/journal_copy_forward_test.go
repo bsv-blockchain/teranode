@@ -376,7 +376,8 @@ func TestConflictReversalBetweenCopyForwardAndDrop(t *testing.T) {
 }
 
 // A pass that retires several journal partitions reads its spenders once, not once for each
-// partition, and still carries the spends in both. At lanes the identity rows are walked once too.
+// partition, and still carries the spends in both. At lanes it walks the identity rows, too many to
+// hold, once for each partition.
 func TestJournalCopyForwardReadsItsSpendersOncePerPass(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -422,8 +423,8 @@ func TestJournalCopyForwardReadsItsSpendersOncePerPass(t *testing.T) {
 			require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 1), "the spend in partition 4 was carried")
 
 			if tc.lanes {
-				require.Equal(t, 1, handed[string(hashBytes(first))], "the walk read the first spender once")
-				require.Equal(t, 1, handed[string(hashBytes(second))], "the walk read the second spender once")
+				require.Equal(t, 2, handed[string(hashBytes(first))], "one walk for each partition")
+				require.Equal(t, 2, handed[string(hashBytes(second))], "one walk for each partition")
 			}
 		})
 	}
@@ -529,7 +530,7 @@ func TestLanesJournalCarryReadsIdentityRowsInPages(t *testing.T) {
 
 			parent, spenders := pagedSpenders(t, s, ctx, repeatInputs(spenderCount, tc.inputs...))
 
-			// Two identity rows with no inputs, to be counted in one warning.
+			// Two identity rows with no inputs, to be counted in one warning for each walk.
 			for _, sats := range []uint64{6_000, 7_000} {
 				bare := mkTx(t, 1, sats)
 				_, err := s.Create(ctx, bare, 140)
@@ -590,7 +591,7 @@ func TestLanesJournalCarryReadsIdentityRowsInPages(t *testing.T) {
 			for _, spender := range spenders {
 				for _, in := range spender.Inputs {
 					k := Pack(in.PreviousTxIDChainHash()[:], in.PreviousTxOutIndex)
-					require.Equal(t, 1, handed[string(hashBytes(spender))+string(k[:])], "each input is read once")
+					require.Equal(t, 2, handed[string(hashBytes(spender))+string(k[:])], "each input is read once for each of the two partitions")
 				}
 			}
 
@@ -604,15 +605,15 @@ func TestLanesJournalCarryReadsIdentityRowsInPages(t *testing.T) {
 				}
 			}
 
-			require.Len(t, noInputs, 1, "one warning for the pass")
+			require.Len(t, noInputs, 2, "one warning for each partition's walk")
 			require.Contains(t, noInputs[0], "2 identity row transactions")
 		})
 	}
 }
 
-// A carry that fails part way through the walk drops no journal partition, and the next pass carries
-// what is left.
-func TestLanesJournalCarryThatFailsPartWayKeepsThePartitions(t *testing.T) {
+// A carry that fails part way through a journal partition's walk keeps that partition, and the next
+// pass carries what is left. An older partition whose walk finished has already dropped.
+func TestLanesJournalCarryThatFailsPartWayKeepsThePartition(t *testing.T) {
 	s, ctx := newUncheckpointedLaneCopyStore(t)
 
 	parent, spenders := pagedSpenders(t, s, ctx, repeatInputs(12, 1))
@@ -623,12 +624,12 @@ func TestLanesJournalCarryThatFailsPartWayKeepsThePartitions(t *testing.T) {
 
 	t.Cleanup(func() { identitySpenderRows = rows })
 
-	// Refuse the carried row of the spender the walk reaches last.
+	// Refuse the carried row of the spender the walk of partition 1 reaches last.
 	var last []byte
 
 	txids := make([][]byte, 0, len(spenders))
-	for _, spender := range spenders {
-		txids = append(txids, hashBytes(spender))
+	for i := 1; i < len(spenders); i += 2 {
+		txids = append(txids, hashBytes(spenders[i]))
 	}
 
 	require.NoError(t, s.pool.QueryRow(ctx,
@@ -652,13 +653,13 @@ CREATE TRIGGER refuse_carry BEFORE INSERT ON spend_journal FOR EACH ROW EXECUTE 
 	for range 2 {
 		_, err = svc.Prune(ctx, 1_728, "test")
 		require.ErrorContains(t, err, "copy forward spends from journal leaf")
-		require.True(t, tableExists(t, s, ctx, "spend_journal_0"))
+		require.False(t, tableExists(t, s, ctx, "spend_journal_0"), "the older partition drops")
 		require.True(t, tableExists(t, s, ctx, "spend_journal_1"))
 	}
 
-	var moved int
-	require.NoError(t, s.pool.QueryRow(ctx, "SELECT count(*) FROM spend_journal WHERE spent_height >= 1440").Scan(&moved))
-	require.Positive(t, moved, "the pages before the failure are committed")
+	var left int
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT count(*) FROM spend_journal_1").Scan(&left))
+	require.Equal(t, 1, left, "the pages before the failure are committed")
 
 	_, err = s.pool.Exec(ctx, "DROP TRIGGER refuse_carry ON spend_journal; DROP FUNCTION refuse_carry()")
 	require.NoError(t, err)
