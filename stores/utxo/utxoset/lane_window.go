@@ -90,6 +90,10 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 		return st, errors.NewProcessingError("[utxoset] the restart window needs lane_position on tx_ident, which this database does not have")
 	}
 
+	if len(w.Only) > 0 {
+		return s.readLaneWindowOnly(ctx, w, fn, start)
+	}
+
 	from := int64(w.FromHeight)
 
 	var (
@@ -176,6 +180,30 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 
 		if len(page) < laneWindowPage {
 			break
+		}
+	}
+
+	st.Duration = time.Since(start)
+
+	return st, nil
+}
+
+// readLaneWindowOnly reads w.Only the way a window's rows are read, in pages of laneWindowPage: a
+// hash with no identity row is Missing.
+func (s *Store) readLaneWindowOnly(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error, start time.Time) (utxo.LaneWindowStats, error) {
+	var st utxo.LaneWindowStats
+
+	page := make([]laneWindowRow, 0, min(len(w.Only), laneWindowPage))
+
+	for from := 0; from < len(w.Only); from += laneWindowPage {
+		page = page[:0]
+
+		for _, hash := range w.Only[from:min(from+laneWindowPage, len(w.Only))] {
+			page = append(page, laneWindowRow{txid: hash})
+		}
+
+		if err := s.laneWindowJudge(ctx, page, w, &st, fn); err != nil {
+			return st, err
 		}
 	}
 

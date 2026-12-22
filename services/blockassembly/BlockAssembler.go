@@ -337,16 +337,26 @@ type BlockAssembler struct {
 	// are owned by the block-processing loop, and by Start before it. skippedForkUnjudged holds, of
 	// a fork block kept for the lane index after its other transactions were marked, the ones the
 	// index could not judge, so a later run looks up only those; it is in memory only.
-	skippedForkBlocksMarked  map[chainhash.Hash]uint32
-	skippedForkUnjudged      map[chainhash.Hash][]chainhash.Hash
-	skippedForkHeldRepair    []chainhash.Hash
-	skippedForkAtStart       bool
-	skippedForkMarkPending   bool
-	skippedForkReloadPending bool
-	skippedForkMarkWait      time.Duration
-	skippedForkMarkRetryAt   time.Time
-	skippedForkMarkRan       bool
-	skippedForkRecheck       map[chainhash.Hash]struct{}
+	// skippedForkPoolable holds, at lanes, the transactions a run marked off the longest chain that
+	// the pool lacked, until a successful pool reload has read them (skippedForkPoolableLoaded): the
+	// lane window does not return every record, so the reload reads these by hash as well. It is in
+	// memory only; while it holds any, the mark's record stays pending, so a start marks the fork
+	// blocks again and rebuilds it.
+	skippedForkBlocksMarked map[chainhash.Hash]uint32
+	skippedForkUnjudged     map[chainhash.Hash][]chainhash.Hash
+	skippedForkPoolable     map[chainhash.Hash]struct{}
+	// skippedForkPoolableLoaded is the set of skippedForkPoolable the last lane window load took when
+	// it opened, set when that load has read to its end and nil while one is open. The load runs
+	// while the block-processing loop waits for it, and clearSkippedForkReload drops it.
+	skippedForkPoolableLoaded atomic.Pointer[map[chainhash.Hash]struct{}]
+	skippedForkHeldRepair     []chainhash.Hash
+	skippedForkAtStart        bool
+	skippedForkMarkPending    bool
+	skippedForkReloadPending  bool
+	skippedForkMarkWait       time.Duration
+	skippedForkMarkRetryAt    time.Time
+	skippedForkMarkRan        bool
+	skippedForkRecheck        map[chainhash.Hash]struct{}
 	// skippedForkRechecking holds the hashes a recheck is checking, which saveLaneRecheck keeps in
 	// the record until the check has finished.
 	skippedForkRechecking []chainhash.Hash
@@ -2201,7 +2211,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	}
 
 	// That load is the pool reload a mark of skipped fork transactions at start-up may owe.
-	b.skippedForkReloadPending = false
+	b.clearSkippedForkReload()
 
 	recoveredIDs, recoveryErr := b.prepareRecoveredConflictUpdates(ctx)
 	if recoveryErr != nil {
@@ -3268,7 +3278,7 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 	// A reset that finished reloaded every unmined transaction, which is the pool reload a
 	// mark of skipped fork transactions may still owe.
 	if resetErr == nil {
-		b.skippedForkReloadPending = false
+		b.clearSkippedForkReload()
 	}
 
 	switch {

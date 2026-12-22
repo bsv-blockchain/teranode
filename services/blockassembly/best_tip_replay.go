@@ -304,7 +304,9 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 		// A record left saying pending would only repeat a finished run at the next start, but
 		// the run stays pending until the record is right.
-		if saveErr := b.saveSkippedForkMark(ctx, b.skippedForkMarkPending); saveErr != nil && err == nil {
+		// While a load still has to read transactions by hash (skippedForkPoolable) the record stays
+		// pending too, so a restart marks the fork blocks again and its load reads them.
+		if saveErr := b.saveSkippedForkMark(ctx, b.skippedForkMarkPending || len(b.skippedForkPoolable) > 0); saveErr != nil && err == nil {
 			b.skippedForkMarkPending = true
 			err = saveErr
 		}
@@ -485,6 +487,18 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 				b.skippedForkReloadPending = true
 			}
 
+			// At lanes the pool reload reads them by hash too, as the lane window may not hold their
+			// records (a mark off writes nothing on utxoset).
+			if atLanes && len(poolable) > 0 {
+				if b.skippedForkPoolable == nil {
+					b.skippedForkPoolable = make(map[chainhash.Hash]struct{}, len(poolable))
+				}
+
+				for txHash := range poolable {
+					b.skippedForkPoolable[txHash] = struct{}{}
+				}
+			}
+
 			b.heartbeat.BeatIfStarted()
 
 			var markErr error
@@ -512,7 +526,15 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			for _, txHash := range unjudgedHashes {
 				if !txMap.Exists(txHash) {
 					b.skippedForkReloadPending = true
-					break
+
+					// The load reads it by hash too (skippedForkPoolable), and judges it by the rows.
+					if atLanes {
+						if b.skippedForkPoolable == nil {
+							b.skippedForkPoolable = make(map[chainhash.Hash]struct{})
+						}
+
+						b.skippedForkPoolable[txHash] = struct{}{}
+					}
 				}
 			}
 		}
@@ -582,6 +604,19 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	}
 
 	return nil
+}
+
+// clearSkippedForkReload ends the pool reload a mark of skipped fork transactions owes, once a load
+// has succeeded. The transactions that load's lane window read by hash leave skippedForkPoolable;
+// those added since stay, and a failed load keeps them all.
+func (b *BlockAssembler) clearSkippedForkReload() {
+	b.skippedForkReloadPending = false
+
+	if loaded := b.skippedForkPoolableLoaded.Swap(nil); loaded != nil {
+		for hash := range *loaded {
+			delete(b.skippedForkPoolable, hash)
+		}
+	}
 }
 
 // endSkippedForkRun ends fork block hash's run of the mark. Its list of transactions waiting for the

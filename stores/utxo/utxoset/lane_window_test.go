@@ -102,6 +102,35 @@ func TestReadLaneWindowReadsTheRowsCreatedInsideIt(t *testing.T) {
 	require.True(t, got[*coinbase.TxIDChainHash()].Coinbase)
 	require.False(t, got[*inside.TxIDChainHash()].Coinbase)
 	require.Positive(t, st.Bytes)
+
+	// Only reads the named rows by hash, in pages, whatever height they were created at and whether
+	// or not they are carried: old and below are outside the window. A hash with no identity row is Missing.
+	defer func(n int) { laneWindowPage = n }(laneWindowPage)
+
+	laneWindowPage = 2
+
+	unknown := *mkTx(t, 2, 1_010).TxIDChainHash()
+	byHash := map[chainhash.Hash]utxo.LaneWindowRecord{}
+
+	st, err = s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: 200, Only: []chainhash.Hash{*old.TxIDChainHash(), unknown, *below.TxIDChainHash(), *inside.TxIDChainHash(), *gone.TxIDChainHash()}},
+		func(batch []utxo.LaneWindowRecord) error {
+			for _, r := range batch {
+				byHash[r.Hash] = r
+			}
+
+			return nil
+		})
+	require.NoError(t, err)
+	require.Len(t, byHash, 5)
+	require.Equal(t, uint64(5), st.Records)
+
+	require.False(t, byHash[*old.TxIDChainHash()].Missing)
+	require.Equal(t, lane.Pack(3, 1), byHash[*old.TxIDChainHash()].LanePosition)
+	require.NotNil(t, byHash[*old.TxIDChainHash()].Tx)
+	require.Equal(t, lane.Pack(3, 2), byHash[*below.TxIDChainHash()].LanePosition)
+	require.Equal(t, lane.Pack(3, 3), byHash[*inside.TxIDChainHash()].LanePosition)
+	require.True(t, byHash[unknown].Missing)
+	require.True(t, byHash[*gone.TxIDChainHash()].Missing)
 }
 
 // A window bigger than one page is read in pages, each row once.
