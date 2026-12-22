@@ -152,6 +152,8 @@ type floorClient struct {
 	runs     atomic.Int32
 	probes   atomic.Int32
 	lateRows func(ctx context.Context) (uint64, error)
+	// failAnchors, when it returns an error, fails LaneFloorAnchors with it.
+	failAnchors func(minAnchorHeight uint32) error
 	// moreRows adds rows to what LaneMapRows reads for a block.
 	moreRows func(blockID uint32) []lane.MapRow
 	insert   func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
@@ -165,6 +167,16 @@ func (f *floorClient) LaneLateRows(ctx context.Context) (uint64, error) {
 	}
 
 	return f.ClientI.LaneLateRows(ctx)
+}
+
+func (f *floorClient) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	if f.failAnchors != nil {
+		if err := f.failAnchors(minAnchorHeight); err != nil {
+			return nil, err
+		}
+	}
+
+	return f.ClientI.LaneFloorAnchors(ctx, minAnchorHeight)
 }
 
 func (f *floorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
@@ -850,6 +862,60 @@ func TestLaneFloorWriterStoresTheEraFloors(t *testing.T) {
 	require.Equal(t, uint64(4), c.eraFloor(t, 9, chronicleEra).Position)
 }
 
+// An era check that does not confirm the floors forgets it found them, so it runs again at an anchor
+// the writer has already written.
+func TestLaneFloorWriterChecksAnUnconfirmedEraAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// written is the height of the signal the writer had before the era floor went.
+		written uint32
+		check   func(t *testing.T, c *floorChain, client *floorClient, s *Server)
+	}{
+		{"floors found missing", 270, func(t *testing.T, _ *floorChain, _ *floorClient, s *Server) {
+			s.checkEraFloors(t.Context())
+		}},
+		{"a failed check", 270, func(t *testing.T, c *floorChain, client *floorClient, s *Server) {
+			// Only the read of the era height's floors fails.
+			client.failAnchors = func(minAnchorHeight uint32) error {
+				if minAnchorHeight == genesisEra {
+					return errors.NewServiceError("anchors refused")
+				}
+
+				return nil
+			}
+			s.checkEraFloors(t.Context())
+
+			client.failAnchors = nil
+			s.writeLaneFloors(t.Context(), c.sig(270))
+		}},
+		{"a signal off the main chain", 260, func(t *testing.T, c *floorChain, _ *floorClient, s *Server) {
+			fork := c.blocks[89]
+			for h := uint32(90); h <= 265; h++ {
+				fork = c.extend(t, fork, h)
+			}
+
+			s.writeLaneFloors(t.Context(), pruneSignal{blockHeight: 265, blockHash: fork})
+			s.writeLaneFloors(t.Context(), c.sig(265))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFloorChain(t, 270)
+			client := &floorClient{ClientI: c.client}
+			s := newFloorServer(client, settings.LaneMigrationShadow)
+
+			s.writeLaneFloors(t.Context(), c.sig(tc.written))
+			require.True(t, c.laneFloorAt(t, 9, genesisEra))
+
+			// A late row for lane 9 below the era height takes its floor there and moves the count.
+			require.NoError(t, c.store.InsertLaneMapRows(t.Context(), c.forkBlock(t, 60), takesLane(t, 9, 4)))
+			require.False(t, c.laneFloorAt(t, 9, genesisEra))
+
+			tc.check(t, c, client, s)
+			require.Equal(t, uint64(4), c.eraFloor(t, 9, genesisEra).Position)
+		})
+	}
+}
+
 // A node first started past the era heights writes its normal floors before the genesis-long walk
 // for the era floors, and an era failure never stops the normal floors: the next signal retries.
 func TestLaneFloorWriterBuildsPassedErasAfterTheNormalFloors(t *testing.T) {
@@ -936,6 +1002,8 @@ func TestLaneFloorWorkerWritesEraFloorsWithoutASignal(t *testing.T) {
 	for _, fail := range []string{"", "the start check", "the start write"} {
 		t.Run(fail, func(t *testing.T) {
 			c := newFloorChain(t, 260)
+			// A floor on a fork below the era height is not one stored below it on the chain.
+			require.NoError(t, c.store.InsertLaneFloors(t.Context(), c.forkBlock(t, 30), 0, []lane.Floor{{Lane: 7, Position: 5}}))
 
 			var (
 				failed atomic.Bool

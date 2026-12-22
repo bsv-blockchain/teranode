@@ -72,6 +72,9 @@ const (
 	// loadConcurrency bounds the row reads of one load.
 	loadConcurrency = 8
 
+	// eraReadConcurrency bounds the floor reads of one era read (readEra).
+	eraReadConcurrency = 16
+
 	// retryAfter is how long the follower waits after a failed step.
 	retryAfter = 5 * time.Second
 
@@ -87,7 +90,8 @@ const (
 )
 
 // readTimeout bounds each read of headers or rows, so a hung call cannot keep the load token,
-// which block validation's loads wait for, taken for ever. A variable so a test can shorten it.
+// which block validation's loads wait for, taken for ever. An era read (readEra) has one for all its
+// reads together. A variable so a test can shorten it.
 var readTimeout = 30 * time.Second
 
 // Source is what the Reader reads: the blockchain client. It reads what the floor calculator reads,
@@ -1051,13 +1055,6 @@ func (s timedFloors) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint3
 	return s.Source.LaneFloorAnchors(readCtx, minAnchorHeight)
 }
 
-func (s timedFloors) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
-	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
-	defer cancel()
-
-	return s.Source.CheckBlockIsAncestorOfBlock(readCtx, blockIDs, blockHash)
-}
-
 func (s timedFloors) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -1618,11 +1615,14 @@ func (r *Reader) eraFailed(ctx context.Context, era uint32, err error) {
 // readEra reads every lane's stored floor at the block at height era on tip's chain, and the lanes
 // with none there. The pruner stores one for every lane but one it refused, an empty floor for a
 // lane with no row, so a lane without one is missing. ok is false when no floor is stored at that
-// block: the pruner has not written the era's floors. It computes no floor.
+// block: the pruner has not written the era's floors. It computes no floor. It reads the floors
+// eraReadConcurrency at a time, all its reads share one readTimeout, and the first that fails cancels
+// the rest.
 func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (floors []lane.Floor, missing []uint8, ok bool, err error) {
-	src := timedFloors{r.source}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
 
-	anchors, err := src.LaneFloorAnchors(ctx, era)
+	anchors, err := r.source.LaneFloorAnchors(ctx, era)
 	if err != nil {
 		return nil, nil, false, errors.NewServiceError("listing the lane floor anchors from height %d", era, err)
 	}
@@ -1641,7 +1641,7 @@ func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (f
 
 		on, asked := onChain[a.AnchorBlockID]
 		if !asked {
-			if on, err = src.CheckBlockIsAncestorOfBlock(ctx, []uint32{a.AnchorBlockID}, &tip); err != nil {
+			if on, err = r.source.CheckBlockIsAncestorOfBlock(ctx, []uint32{a.AnchorBlockID}, &tip); err != nil {
 				return nil, nil, false, errors.NewServiceError("checking whether block %d is an ancestor of %s", a.AnchorBlockID, tip.String(), err)
 			}
 
@@ -1657,23 +1657,42 @@ func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (f
 		return nil, nil, false, nil
 	}
 
+	var read [lane.MaxLane + 1]*lane.StoredFloor
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(eraReadConcurrency)
+
 	for l := 0; l <= lane.MaxLane; l++ {
-		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
-
-		if stored[laneNum] {
-			f, err := src.LaneFloor(ctx, laneNum, blockID)
-			if err != nil {
-				return nil, nil, false, errors.NewServiceError("reading lane %d's floor at anchor block %d", laneNum, blockID, err)
-			}
-
-			if f != nil {
-				floors = append(floors, f.Floor)
-
-				continue
-			}
+		if !stored[l] {
+			continue
 		}
 
-		missing = append(missing, laneNum)
+		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
+
+		g.Go(func() error {
+			f, err := r.source.LaneFloor(gCtx, laneNum, blockID)
+			if err != nil {
+				return errors.NewServiceError("reading lane %d's floor at anchor block %d", laneNum, blockID, err)
+			}
+
+			read[laneNum] = f
+
+			return nil
+		})
+	}
+
+	if err = g.Wait(); err != nil {
+		return nil, nil, false, err
+	}
+
+	for l, f := range read {
+		if f == nil {
+			missing = append(missing, uint8(l)) //nolint:gosec // l is at most MaxLane
+
+			continue
+		}
+
+		floors = append(floors, f.Floor)
 	}
 
 	return floors, missing, true, nil

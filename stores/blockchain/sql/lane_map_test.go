@@ -1641,7 +1641,7 @@ func TestLaneFloorsAtEraHeightsAreKept(t *testing.T) {
 		chain, id := floorTestChain(t, s)
 
 		params := *s.chainParams
-		params.GenesisActivationHeight, params.ChronicleActivationHeight = 11, 104
+		params.GenesisActivationHeight, params.ChronicleActivationHeight = 11, 13
 		s.chainParams = &params
 		s.lateRowDepth, s.laneFloorKeep = 100, 50
 
@@ -1663,13 +1663,15 @@ func TestLaneFloorsAtEraHeightsAreKept(t *testing.T) {
 			require.NoError(t, s.InsertLaneFloors(ctx, id(height), 0, []lane.Floor{{Lane: 7, Position: 100}}))
 		}
 
-		for _, h := range []int{9, 10, 11, 100} {
+		for _, h := range []int{9, 10, 11, 12, 100} {
 			insert(h)
 		}
 
-		require.Equal(t, []uint32{100, 10}, anchors(), "9 and 11 go with age, the era floor at 10 stays")
+		require.Equal(t, []uint32{100, 12, 10}, anchors(), "9 and 11 go with age, the era floors at 10 and 12 stay")
 
-		// Height 103 is an era height too, but its block goes, and its floor with it.
+		// With the Chronicle era at 103 instead, the floor at 12 goes with age. Height 103's block goes,
+		// and its floor with it, era height or not.
+		params.ChronicleActivationHeight = 104
 		insert(103)
 		require.NoError(t, s.DeleteBlock(ctx, chain[103].Hash()))
 		insert(102)
@@ -1852,6 +1854,31 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		newest, err = s.NewestLaneFloors(ctx, 1)
 		require.NoError(t, err)
 		require.Empty(t, newest)
+
+		// An empty floor is no floor. Lanes 30 and 31 have one above their floor at block 1, 31's on
+		// block 2's sibling with the higher ID; lanes 0 and 32 have only empty floors. Lanes 33 and 34
+		// list nothing at position 2, so they are floors.
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor1, 0, []lane.Floor{{Lane: 30, Position: 5}, {Lane: 31, Position: 6}, {Lane: 33, Position: 2}}))
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor2, 0, []lane.Floor{lane.EmptyFloor(0), lane.EmptyFloor(30), lane.EmptyFloor(32), {Lane: 34, Position: 2}}))
+		require.NoError(t, s.InsertLaneFloors(ctx, uint32(idAlt), 0, []lane.Floor{lane.EmptyFloor(31)})) //nolint:gosec // a test block ID
+
+		newest, err = s.NewestLaneFloors(ctx, 3)
+		require.NoError(t, err)
+		require.Equal(t, []lane.StoredFloor{
+			{Floor: forkFloor, AnchorBlockID: uint32(idAlt), AnchorHeight: 2, AnchorHash: *blockAlternative2.Hash()}, //nolint:gosec // a test block ID
+			at1(lane.Floor{Lane: 9, Position: 10}),
+			{Floor: lane11, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			at1(lane.Floor{Lane: 30, Position: 5}),
+			at1(lane.Floor{Lane: 31, Position: 6}),
+			at1(lane.Floor{Lane: 33, Position: 2}),
+			{Floor: lane.Floor{Lane: 34, Position: 2}, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			at1(lane200),
+		}, newest)
+
+		// Lanes with only empty floors are not listed, so they are not read one by one.
+		lanes, err := storedFloorLanes(ctx, s.db)
+		require.NoError(t, err)
+		require.Equal(t, []uint8{7, 9, 11, 30, 31, 33, 34, 200}, lanes)
 
 		require.NoError(t, s.DeleteBlock(ctx, blockAlternative2.Hash()))
 

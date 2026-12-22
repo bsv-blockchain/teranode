@@ -2995,6 +2995,11 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 				laneUnjudged = err
 			}
 
+			// The index may have read the era floors by the next validation, which this judge never sees.
+			if err != nil && judge != nil && judge.RulesUnknown() {
+				v.dropLaneJudge(*candidate, judge)
+			}
+
 			utxoHeights[inputIdx] = height
 		}
 
@@ -3101,8 +3106,9 @@ func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer 
 	return LaneParentHeight(v.settings, txID, parent, answer, judge)
 }
 
-// dropLaneJudge forgets judge, whose load failed, so the next validation against candidate builds a
-// new one and tries the load again rather than repeat the failure while the snapshot holds.
+// dropLaneJudge forgets judge, whose load failed or whose view could not give the script rules, so
+// the next validation against candidate builds a new one and asks again rather than repeat the answer
+// while the snapshot holds.
 func (v *Validator) dropLaneJudge(candidate chainhash.Hash, judge *lanereader.ParentJudge) {
 	v.laneJudgesMu.Lock()
 	defer v.laneJudgesMu.Unlock()
@@ -3118,7 +3124,7 @@ const maxLaneJudges = 16
 // laneJudge is the lane judge of the chain ending at candidate, shared by every validation against
 // that candidate while the lane index snapshot stays the same: loading a chain's view walks every
 // block the index holds, too costly once per transaction. A new snapshot starts the set again, and a
-// judge whose load failed is dropped (dropLaneJudge).
+// judge whose load failed, or that could not give the script rules, is dropped (dropLaneJudge).
 func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *lanereader.ParentJudge {
 	r := lanereader.Current()
 	snap := r.Snapshot()

@@ -404,6 +404,8 @@ func (s *Server) writeEraFloors(ctx context.Context, client boundedFloorClient, 
 
 // ensureEraFloors is writeEraFloors without its failure handling. It records in laneErasDone where
 // it found or stored the floors, and asks nothing while the era block and lateRows stay the same.
+// A check that does not confirm the floors drops the entry, here or in writeEraFloors, because
+// writeLaneFloors skips an era that has one at an anchor already written.
 func (s *Server) ensureEraFloors(ctx context.Context, client boundedFloorClient, sig pruneSignal, era uint32, lateRows uint64, onlyAboveStored bool) (bool, error) {
 	headers, metas, err := client.GetBlockHeadersByHeight(ctx, era, era)
 	if err != nil {

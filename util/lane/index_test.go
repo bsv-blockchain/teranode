@@ -711,14 +711,21 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 // started from a base does not take the one at the base's anchor, whose block it reads again.
 func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
 	eras := []uint32{1, 3}
-	pending := IndexBlock{ID: 3, Height: 3, Hash: blockHash(3), Parent: blockHash(2), TxCount: 2, RowsPending: true}
+	// The block IDs are far from the heights, so neither passes for the other.
+	id := func(height uint32) uint32 { return 1_000 + height }
+	pending := IndexBlock{ID: id(3), Height: 3, Hash: blockHash(id(3)), Parent: blockHash(id(2)), TxCount: 2, RowsPending: true}
+	line := func(c *testChain, from, to uint32) {
+		for h := from; h <= to; h++ {
+			c.add(id(h), id(h-1), h)
+		}
+	}
 
 	c := newTestChain(t, 2)
 	c.idx.SetEraHeights(eras)
-	c.line(1, 2)
+	line(c, 1, 2)
 	require.NoError(t, c.idx.AddBlock(pending, nil))
-	c.line(4, 5)
-	c.tip(5) // blocks 1 to 3 fold
+	line(c, 4, 5)
+	c.tip(id(5)) // blocks 1 to 3 fold
 
 	for _, height := range eras {
 		require.NoError(t, c.idx.SetEraFloors(height, nil, nil))
@@ -732,14 +739,14 @@ func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
 	next.idx.SetEraHeights(eras)
 	next.idx.StartFrom(c.idx)
 	require.NoError(t, next.idx.FoldSettled([]IndexBlock{pending}, [][]MapRow{rowsOf(t, 4, 1)}, 0))
-	next.line(4, 5)
-	next.tip(5)
+	line(next, 4, 5)
+	next.tip(id(5))
 
 	_, known := next.idx.Snapshot().RulesHeight(Pack(4, 1))
 	require.False(t, known, "the era at the anchor is read again")
 	require.Equal(t, []uint32{3}, next.idx.Snapshot().ErasDue())
 
-	got, err := c.idx.FillRows(3, rowsOf(t, 4, 1))
+	got, err := c.idx.FillRows(id(3), rowsOf(t, 4, 1))
 	require.NoError(t, err)
 	require.True(t, got)
 

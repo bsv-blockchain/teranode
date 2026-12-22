@@ -2831,6 +2831,26 @@ func TestReaderLoadsAnEraTheAnchorPasses(t *testing.T) {
 
 		r.loadMainEras(ctx, tip.hash)
 		requireRules(t, r, r.MainView(), lane.Pack(7, 5), chronicleEra)
+
+		// A rebuild reads the eras again at once, however long eraRetry is.
+		const era, laterEra uint32 = 4, 6
+
+		r = newReader(ulogger.TestLogger{}, store, 2)
+		r.eraHeights, r.eraRetry = []uint32{era, laterEra}, time.Hour
+		follow(t, r)
+		r.loadMainEras(ctx, tip.hash)
+		writeEraSet(t, store, blocks[era])
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), 0)
+
+		r.maxWalk, r.walkBatch = 1, 1
+		gaps := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap"))
+		tip = c.minedLine(tip, 4)
+		follow(t, r)
+		require.InDelta(t, gaps+1, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap")), 0)
+
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), era)
 	})
 }
 
@@ -3048,6 +3068,68 @@ func TestReaderStartTakesTheEraHeightsFromTheParams(t *testing.T) {
 	require.Eventually(t, func() bool { return r.PlaceOnMain(lane.Pack(7, 2)).RulesHeight == 3 }, 15*time.Second, 10*time.Millisecond)
 }
 
+// pairedFloors holds each floor read until two are in flight at once.
+type pairedFloors struct {
+	blockchainstore.Store
+	inFlight atomic.Int32
+	paired   chan struct{}
+	once     sync.Once
+}
+
+func (s *pairedFloors) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	if s.inFlight.Add(1) >= 2 {
+		s.once.Do(func() { close(s.paired) })
+	}
+	defer s.inFlight.Add(-1)
+
+	select {
+	case <-s.paired:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	return s.Store.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+// An era's floors are read several at a time, and come back in lane order.
+func TestReaderReadsAnErasFloorsTogether(t *testing.T) {
+	saved := readTimeout
+	readTimeout = 5 * time.Second
+
+	t.Cleanup(func() { readTimeout = saved })
+
+	store := newStore(t, "sqlite")
+	c := newChain(t, store)
+	anchor := c.mined(nil, takes(t, 7, 1))
+	tip := c.minedLine(anchor, 2)
+	writeEraSet(t, store, anchor)
+
+	source := &pairedFloors{Store: store, paired: make(chan struct{})}
+	r := newReader(ulogger.TestLogger{}, source, 2)
+
+	floors, missing, ok, err := r.readEra(t.Context(), anchor.height, tip.hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, missing)
+	require.Len(t, floors, lane.MaxLane+1)
+
+	for l, f := range floors {
+		require.Equal(t, l, int(f.Lane))
+	}
+}
+
+// slowAnchors takes delay to list the floor anchors.
+type slowAnchors struct {
+	blockchainstore.Store
+	delay time.Duration
+}
+
+func (s slowAnchors) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	time.Sleep(s.delay)
+
+	return s.Store.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
 // A lane whose newest floor is empty is not floored, so a build does not walk down to it.
 func TestReaderBuildPassesOverEmptyFloors(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
@@ -3260,12 +3342,12 @@ func TestBlockParentsGivesUpOnItsOwnDeadline(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-// hangingSource holds the named read until its context ends, and records how long its context had
-// left when the read began.
+// hangingSource holds the named read until its context ends, and records how long the first held
+// read's context had left when it began.
 type hangingSource struct {
 	Source
 	hang atomic.Value // the method name to hold, or ""
-	left atomic.Int64 // the held read's time left, in nanoseconds; -1 for no deadline
+	left atomic.Int64 // the first held read's time left, in nanoseconds; -1 for no deadline
 }
 
 func (h *hangingSource) hold(ctx context.Context, method string) error {
@@ -3273,11 +3355,12 @@ func (h *hangingSource) hold(ctx context.Context, method string) error {
 		return nil
 	}
 
-	h.left.Store(-1)
-
+	left := int64(-1)
 	if deadline, ok := ctx.Deadline(); ok {
-		h.left.Store(int64(time.Until(deadline)))
+		left = int64(time.Until(deadline))
 	}
+
+	h.left.CompareAndSwap(0, left)
 
 	<-ctx.Done()
 
@@ -3398,6 +3481,33 @@ func TestReaderGivesUpAHungRead(t *testing.T) {
 			follow(t, r)
 		})
 	}
+
+	// An era read has one deadline for all its reads: the floor reads get what the listing left.
+	t.Run("era floors", func(t *testing.T) {
+		short := readTimeout
+		readTimeout = time.Second
+
+		defer func() { readTimeout = short }()
+
+		store := newStore(t, "sqlite")
+		c := newChain(t, store)
+		anchor := c.mined(nil, takes(t, 2, 7))
+		tip := c.minedLine(anchor, 2)
+		writeEraSet(t, store, anchor)
+
+		source := &hangingSource{Source: slowAnchors{Store: store, delay: readTimeout / 2}}
+		source.hang.Store("floor")
+		r := newReader(ulogger.TestLogger{}, source, 2)
+
+		within(t, func() {
+			_, _, _, err := r.readEra(context.Background(), anchor.height, tip.hash)
+			require.Error(t, err)
+		})
+
+		left := time.Duration(source.left.Load())
+		require.Positive(t, left, "the held reads had a deadline")
+		require.LessOrEqual(t, left, readTimeout/2, "the era read's, half spent by the listing")
+	})
 
 	t.Run("ancestry walk", func(t *testing.T) {
 		store := newStore(t, "sqlite")

@@ -200,7 +200,8 @@ type floorCalc struct {
 // chain. Only for a lane whose newest floor is off the chain (a fork's) does it list that lane's
 // anchors and read the one it picks. A picked floor gone by the time it is read (its anchor block
 // deleted) leaves the lane with no valid floor: it starts from position 1 and the walk goes to
-// genesis. A floor that settles nothing is passed over, here and in choosePrevOffChain.
+// genesis. NewestLaneFloors returns no floor that settles nothing; choosePrevOffChain, which picks
+// from every stored anchor, passes one over.
 func (c *floorCalc) choosePrev(ctx context.Context) error {
 	newest, err := c.src.NewestLaneFloors(ctx, c.anchorHeight)
 	if err != nil {
@@ -211,9 +212,6 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 
 	for i := range newest {
 		f := &newest[i]
-		if f.SettlesNothing() {
-			continue
-		}
 
 		ok, err := c.isAncestor(ctx, f.AnchorBlockID)
 		if err != nil {

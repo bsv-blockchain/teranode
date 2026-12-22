@@ -37,6 +37,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-batcher/v2"
 	bt "github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -4923,6 +4924,91 @@ func TestLaneJudgeBeforeTheFirstSnapshot(t *testing.T) {
 		require.ErrorIs(t, err, errors.ErrProcessing)
 		require.ErrorContains(t, err, lanereader.KindNotReady)
 	}
+}
+
+// A judge of a side-index candidate that refused a parent for want of the script rules is not kept,
+// so the next validation asks the side index again under the same main index snapshot.
+func TestLaneJudgeWithoutEraFloorsIsNotKept(t *testing.T) {
+	const genesisEra, chronicleEra uint32 = 3, 8
+
+	ctx := t.Context()
+	tSettings := lanetest.DepthCase{Retention: 8, Lowered: true}.Apply(test.CreateBaseTestSettings(t))
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	params := *tSettings.ChainCfgParams
+	params.GenesisActivationHeight, params.ChronicleActivationHeight = genesisEra+1, chronicleEra+1
+	tSettings.ChainCfgParams = &params
+
+	// The fork leaves the main chain at height 1, below the main index's anchor, so it is judged on a
+	// side index, and its block at the Genesis era height is its own.
+	mainChain := reorgTestBlocks(t, params.GenesisHash, 1, 20, 0)
+	fork := reorgTestBlocks(t, mainChain[0].Hash(), 2, 12, 7_200)
+	v, _, _, store := newSQLChainValidator(t, tSettings, append(slices.Clone(mainChain), fork...))
+
+	blockID := func(b *model.Block) uint32 {
+		_, meta, err := store.GetBlockHeader(ctx, b.Hash())
+		require.NoError(t, err)
+
+		return meta.ID
+	}
+
+	for _, b := range append(slices.Clone(mainChain), fork...) {
+		require.NoError(t, store.SetBlockMinedSet(ctx, b.Hash(), nil))
+	}
+
+	rows, err := lane.BuildMapRows(7, roaring64.BitmapOf(1))
+	require.NoError(t, err)
+	require.NoError(t, store.InsertLaneMapRows(ctx, blockID(mainChain[0]), rows))
+
+	readerCtx, cancel := context.WithCancel(ctx)
+	r := lanereader.Start(readerCtx, ulogger.TestLogger{}, tSettings, store)
+
+	t.Cleanup(func() {
+		cancel()
+		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	})
+
+	require.Eventually(t, func() bool { return r.Snapshot() != nil && r.Snapshot().TipHeight() == 20 }, 10*time.Second, 10*time.Millisecond)
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	child := txs[1]
+	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
+	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
+		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
+			Status: utxostore.ParentOutputNotMined, LanePosition: lane.Pack(7, 1), Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+		},
+	}
+	candidate := *fork[len(fork)-1].Hash()
+
+	resolve := func() ([]uint32, error) {
+		heights, _, err := v.resolveParentOutputs(ctx, child, "tx", prefetched, nil, nil, &candidate, nil)
+
+		return heights, err
+	}
+
+	// The first call loads the fork into the main index, which publishes a new snapshot; the second
+	// makes its judge under the snapshot that then stays.
+	for range 2 {
+		_, err = resolve()
+		require.ErrorContains(t, err, "cannot say which script rules")
+	}
+
+	snapshot := r.Snapshot()
+
+	next := v.laneJudge(ctx, candidate)
+	require.False(t, next.RulesUnknown(), "the judge that refused is gone")
+
+	// A recorded height answers without the era floors, so its judge is kept.
+	for outpoint, answer := range prefetched {
+		answer.Status, answer.Height = utxostore.ParentOutputMined, 1
+		prefetched[outpoint] = answer
+	}
+
+	heights, err := resolve()
+	require.NoError(t, err)
+	require.Equal(t, []uint32{1}, heights)
+	require.True(t, next.RulesUnknown())
+	require.Same(t, next, v.laneJudge(ctx, candidate))
+	require.Same(t, snapshot, r.Snapshot())
 }
 
 // A coin with no stored height is judged at lanes by the rules of the era its floor puts it in: a
