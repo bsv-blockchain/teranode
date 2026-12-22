@@ -41,8 +41,9 @@ import (
 // rules of a coin whose record holds no height. A run whose anchor is past an era height stores the
 // floors at exactly it: before the normal floors when a floor other than an era floor is stored below
 // the era height, so their insert cannot delete it first, and after them otherwise, so a walk to
-// genesis never delays them. The worker also does this at its start, on the best block, and every laneEraRetryDelay with no signal: after a
-// failure until it succeeds, and otherwise when the late-rows count has moved.
+// genesis never delays them. The worker also does this at its start, on the best block, and every
+// laneEraRetryDelay with no signal: until every era height's floors are stored, and after that when
+// the late-rows count has moved.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
 // insert at least the late-row depth (settings.LaneLateRowDepth) deep, or under a stored floor's
@@ -99,8 +100,8 @@ func (s *Server) startLaneFloorWorker(ctx context.Context) {
 
 // laneFloorWorker is the lane floor worker's goroutine. One wake is one floor run. A signal that
 // arrives during a run waits in the one-slot channel, replacing any older one, and starts the next.
-// It checks the era floors at its start, and again after laneEraRetryDelay with no signal while a
-// check waits to be retried or an era height's floors are held.
+// It checks the era floors at its start, and again after laneEraRetryDelay with no signal: a pruner
+// that skips catchup gets none, while the chain may pass an era height and need its floors.
 func (s *Server) laneFloorWorker(ctx context.Context) {
 	s.checkEraFloors(ctx)
 
@@ -110,7 +111,7 @@ func (s *Server) laneFloorWorker(ctx context.Context) {
 			retry <-chan time.Time
 		)
 
-		if s.laneEraRetry || len(s.laneErasDone) > 0 {
+		if len(lane.EraHeights(s.settings.ChainCfgParams)) > 0 {
 			timer = time.NewTimer(laneEraRetryDelay)
 			retry = timer.C
 		}
@@ -312,10 +313,11 @@ func (s *Server) laneEras(anchorHeight uint32) []uint32 {
 }
 
 // checkEraFloors is the era check with no signal, on the best block: at the worker's start and on
-// its retry timer. Once era floors have been found stored, and with no check waiting to be retried,
-// it goes on only if the late-rows count has moved since.
+// its retry timer. Once every era height's floors have been found stored, and with no check waiting to
+// be retried, it goes on only if the late-rows count has moved since.
 func (s *Server) checkEraFloors(ctx context.Context) {
-	if !s.laneFloorsOn() || len(lane.EraHeights(s.settings.ChainCfgParams)) == 0 {
+	all := len(lane.EraHeights(s.settings.ChainCfgParams))
+	if !s.laneFloorsOn() || all == 0 {
 		return
 	}
 
@@ -332,7 +334,7 @@ func (s *Server) checkEraFloors(ctx context.Context) {
 		prunerErrors.WithLabelValues("lane_floors").Inc()
 	}
 
-	if !s.laneEraRetry && len(s.laneErasDone) > 0 {
+	if !s.laneEraRetry && len(s.laneErasDone) == all {
 		lateRows, err := client.LaneLateRows(ctx)
 		if err != nil {
 			fail("reading the late lane map rows count", err)

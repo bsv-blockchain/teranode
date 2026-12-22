@@ -928,6 +928,42 @@ func TestLaneFloorWorkerWritesEraFloorsWithoutASignal(t *testing.T) {
 	}
 }
 
+// A worker started below an era height writes its floor once the chain passes it, with no signal: a
+// pruner that skips catchup gets none, and a block refused for want of the floor would never end it.
+func TestLaneFloorWorkerWritesAnEraPassedWithoutASignal(t *testing.T) {
+	laneEraRetryDelay = 10 * time.Millisecond
+
+	t.Cleanup(func() { laneEraRetryDelay = time.Minute })
+
+	c := newFloorChain(t, 150)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	s := newFloorServer(c.client, settings.LaneMigrationShadow)
+
+	// The start check, below both era heights, finds nothing to do.
+	s.checkEraFloors(ctx)
+	require.Empty(t, s.laneErasDone)
+	require.False(t, s.laneEraRetry)
+
+	go func() {
+		defer close(done)
+		s.laneFloorWorker(ctx)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	tip := c.blocks[150]
+	for h := uint32(151); h <= 210; h++ {
+		tip = c.extend(t, tip, h)
+	}
+
+	require.Eventually(t, func() bool { return c.laneFloorAt(t, 7, genesisEra) }, 10*time.Second, 5*time.Millisecond)
+}
+
 // A fork that becomes the main chain below an era height gets its own era floor, though no late row
 // moved the count.
 func TestLaneFloorWriterWritesTheEraFloorOfANewMainChain(t *testing.T) {
