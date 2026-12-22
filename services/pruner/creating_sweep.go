@@ -86,7 +86,8 @@ func (s *Server) newHandOff(hash chainhash.Hash, md *meta.Data, blockHeight uint
 // whose announce or unlock still failed goes on a bounded in-memory list, which the next pass
 // drains before its query; the list is lost on restart, and block assembly's reload then announces
 // and unlocks the record as before. With no block assembly client configured a record that does not
-// belong to a block stays finalized and locked for that reload and is not listed. Runs whatever the
+// belong to a block stays finalized and locked for that reload, and is listed only at lanes, where the
+// sweep unlocks it once a block mines it. Runs whatever the
 // value of utxostore_useCreateFirstOrder, so records stranded before the flag was turned off still
 // heal.
 //
@@ -384,8 +385,9 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		// A record that may be mined may owe no announce, so completeHandOff decides.
-		if s.blockAssemblyClient == nil && !s.mayBeMined(md.LanePosition) {
+		// At lanes the record goes on the list all the same: when a block mines it, only the sweep
+		// unlocks it.
+		if s.blockAssemblyClient == nil && !s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 			if !warnedNoBlockAssembly {
 				s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; rolled-forward txs are not announced and stay locked", blockHeight)
 
@@ -867,7 +869,14 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	}
 
 	if announce {
-		if s.blockAssemblyClient == nil || pass.announceDown {
+		if s.blockAssemblyClient == nil && !pass.announceDown {
+			s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; %s and any other record that owes an announce stay locked for a later pass", blockHeight, e.hash)
+			prunerCreatingSweepFailures.Inc()
+
+			pass.announceDown = true
+		}
+
+		if pass.announceDown {
 			return false
 		}
 
