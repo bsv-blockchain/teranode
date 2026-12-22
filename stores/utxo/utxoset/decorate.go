@@ -43,9 +43,8 @@ type inputRef struct {
 // PreviousOutputsDecorate populates tx's inputs with their parents' satoshis and
 // locking scripts.
 //
-// An input whose UTXO tx itself has spent is filled from the undo copy of that spend, so a
-// transaction already applied to the store can still be extended. A UTXO another transaction spent
-// is still not found. BatchPreviousOutputsDecorate reads live UTXOs only.
+// When BatchPreviousOutputsDecorate, which reads live UTXOs only, returns not found, the inputs still
+// without a script are looked for among the undo copies of tx's own spends (decorateFromOwnSpends).
 func (s *Store) PreviousOutputsDecorate(ctx context.Context, tx *bt.Tx) error {
 	if tx == nil {
 		return nil
