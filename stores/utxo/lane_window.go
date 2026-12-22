@@ -38,6 +38,12 @@ type LaneWindow struct {
 	// a Skip record carrying its hash, as utxo.MissingExternalSkipper's scan does, instead of failing
 	// the read. Only Aerospike has external records.
 	SkipMissingExternal bool
+
+	// Only, when not empty, makes the store read just these transactions' records, by hash, instead
+	// of the window. Each is built and returned as a window record is (Wants, SkipMissingExternal and
+	// the parents included); a hash with no record comes back as a Missing record carrying its hash.
+	// From and FromHeight are not read then.
+	Only []chainhash.Hash
 }
 
 // LaneWindowRecord is one record a window read returned, with what the restart judges it by and,

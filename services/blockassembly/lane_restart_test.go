@@ -386,6 +386,10 @@ type fakeLaneWindow struct {
 }
 
 func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	if len(w.Only) > 0 {
+		return utxo.LaneWindowStats{}, errors.NewProcessingError("the restart dry run reads the window, never LaneWindow.Only")
+	}
+
 	f.called = true
 	f.window = w
 
@@ -1176,6 +1180,10 @@ func (w *timedLaneWindow) add(updated time.Time, rec utxo.LaneWindowRecord) {
 }
 
 func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	if len(win.Only) > 0 {
+		return utxo.LaneWindowStats{}, errors.NewProcessingError("the restart dry run reads the window, never LaneWindow.Only")
+	}
+
 	var read []utxo.LaneWindowRecord
 
 	for i, rec := range w.records {
@@ -1359,7 +1367,11 @@ type blockingWindowStore struct {
 	started chan struct{}
 }
 
-func (s *blockingWindowStore) ReadLaneWindow(ctx context.Context, _ utxo.LaneWindow, _ func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+func (s *blockingWindowStore) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, _ func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	if len(w.Only) > 0 {
+		return utxo.LaneWindowStats{}, errors.NewProcessingError("the restart dry run reads the window, never LaneWindow.Only")
+	}
+
 	s.started <- struct{}{}
 
 	<-ctx.Done()

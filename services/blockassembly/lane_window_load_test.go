@@ -81,8 +81,9 @@ func (c laneWindowClient) GetBlockByID(_ context.Context, id uint64) (*model.Blo
 type laneWindowStore struct {
 	utxo.Store
 	records []utxo.LaneWindowRecord
-	// window is the last read's.
+	// window is the last read's, and reads every read's.
 	window utxo.LaneWindow
+	reads  []utxo.LaneWindow
 	// unreadable holds the records BatchDecorate fails to read, as against reporting them not found.
 	unreadable map[chainhash.Hash]bool
 }
@@ -100,10 +101,33 @@ func (s *laneWindowStore) BatchDecorate(ctx context.Context, items []*utxo.Unres
 }
 
 func (s *laneWindowStore) ReadLaneWindow(_ context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	s.reads = append(s.reads, w)
 	s.window = w
-	batch := make([]utxo.LaneWindowRecord, len(s.records))
 
-	for i, rec := range s.records {
+	records := s.records
+
+	// Only names the records to read: the ones the store holds, and a Missing record for the rest.
+	if len(w.Only) > 0 {
+		held := make(map[chainhash.Hash]utxo.LaneWindowRecord, len(s.records))
+		for _, rec := range s.records {
+			held[rec.Hash] = rec
+		}
+
+		records = nil
+
+		for _, hash := range w.Only {
+			rec, ok := held[hash]
+			if !ok {
+				rec = utxo.LaneWindowRecord{Hash: hash, Missing: true}
+			}
+
+			records = append(records, rec)
+		}
+	}
+
+	batch := make([]utxo.LaneWindowRecord, len(records))
+
+	for i, rec := range records {
 		if rec.Tx != nil {
 			tx := *rec.Tx
 			node := *tx.Node

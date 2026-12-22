@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -228,6 +229,14 @@ type laneWindowLoad struct {
 	minedLocked []chainhash.Hash
 	handedOver  bool
 
+	// poolable is the copy of BlockAssembler.skippedForkPoolable the load took when it opened, and
+	// seen the ones of it the window read returned. The others are read by hash after the window
+	// (utxo.LaneWindow.Only). Only the read's goroutine touches seen.
+	poolable map[chainhash.Hash]struct{}
+	seen     map[chainhash.Hash]struct{}
+	// onLoaded is called once, when the read has ended without an error.
+	onLoaded func()
+
 	batches chan []*utxo.UnminedTransaction
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -302,13 +311,25 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	window.Wants = l.judge.wants
 	l.window = window
 
+	// The set is read here, while the loop that owns it waits for the load. A load that does not
+	// finish leaves nothing for clearSkippedForkReload.
+	b.skippedForkPoolableLoaded.Store(nil)
+
+	l.poolable = maps.Clone(b.skippedForkPoolable)
+	l.seen = make(map[chainhash.Hash]struct{}, len(l.poolable))
+	l.onLoaded = func() {
+		if len(l.poolable) > 0 {
+			b.skippedForkPoolableLoaded.Store(&l.poolable)
+		}
+	}
+
 	b.logger.Infof("[loadUnminedTransactions] reading the lane window from %s (height %d) for target at %d", window.From.UTC().Format(time.RFC3339Nano), window.FromHeight, rc.height)
 
 	go func() {
 		defer close(l.done)
 		defer close(l.batches)
 
-		l.stats, l.err = reader.ReadLaneWindow(readCtx, window, func(batch []utxo.LaneWindowRecord) error {
+		judge := func(batch []utxo.LaneWindowRecord) error {
 			out, err := l.judgeBatch(batch)
 			if err != nil {
 				return err
@@ -324,7 +345,26 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 			case <-readCtx.Done():
 				return readCtx.Err()
 			}
-		})
+		}
+
+		l.stats, l.err = reader.ReadLaneWindow(readCtx, window, judge)
+
+		// The window does not hold every record a skipped fork block's transactions may be in (on
+		// utxoset, one created below the scan height and not carried), so those it did not return are
+		// read by hash.
+		if unseen := l.unseenPoolable(); l.err == nil && len(unseen) > 0 {
+			b.logger.Infof("[loadUnminedTransactions] the lane window did not return %d transactions of skipped fork blocks, reading them by hash", len(unseen))
+
+			var only utxo.LaneWindowStats
+
+			only, l.err = reader.ReadLaneWindow(readCtx, utxo.LaneWindow{Only: unseen, Wants: window.Wants, SkipMissingExternal: window.SkipMissingExternal}, judge)
+
+			l.stats.Records += only.Records
+			l.stats.Bytes += only.Bytes
+			l.stats.External += only.External
+			l.stats.ExternalRead += only.ExternalRead
+			l.stats.Duration += only.Duration
+		}
 
 		if l.err == nil {
 			b.logger.Infof("[loadUnminedTransactions] read the lane window: %d records, %d bytes, in %s (%d external, %d of them read); by outcome %v",
@@ -335,6 +375,19 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	return l, nil
 }
 
+// unseenPoolable is the transactions of the poolable set no record of the window read has named.
+func (l *laneWindowLoad) unseenPoolable() []chainhash.Hash {
+	var unseen []chainhash.Hash
+
+	for hash := range l.poolable {
+		if _, ok := l.seen[hash]; !ok {
+			unseen = append(unseen, hash)
+		}
+	}
+
+	return unseen
+}
+
 // judgeBatch judges one batch of the window read into what the reload loads. It skips a transaction it
 // already passed on: the store can return one twice, and the batch load would put both in a subtree.
 func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.UnminedTransaction, error) {
@@ -342,6 +395,10 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 
 	for i := range batch {
 		rec := &batch[i]
+
+		if _, ok := l.poolable[rec.Hash]; ok {
+			l.seen[rec.Hash] = struct{}{}
+		}
 
 		if _, repeat := l.passed[rec.Hash]; repeat {
 			continue
@@ -504,6 +561,10 @@ func (l *laneWindowLoad) Next(ctx context.Context) ([]*utxo.UnminedTransaction, 
 	if !l.handedOver {
 		l.handedOver = true
 		l.rc.minedLocked = append(l.rc.minedLocked, l.minedLocked...)
+
+		if l.onLoaded != nil {
+			l.onLoaded()
+		}
 	}
 
 	return nil, nil

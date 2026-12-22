@@ -110,6 +110,37 @@ func TestReadLaneWindowFiltersOnLastUpdate(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 6, all)
+
+	// Only reads the named records by hash whatever their last-update time, in batches of the chunk
+	// size, and gives a hash with no record back as Missing.
+	defer teranodeaerospike.SetLaneWindowOnlyChunk(2)()
+
+	unknown := *laneParent(t, 15, 2).TxIDChainHash()
+	named := []chainhash.Hash{*untouched.TxIDChainHash(), unknown, *fresh.TxIDChainHash()}
+
+	byHash := map[chainhash.Hash]utxo.LaneWindowRecord{}
+	batches := 0
+
+	st, err = store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Only: named}, func(batch []utxo.LaneWindowRecord) error {
+		batches++
+
+		for _, r := range batch {
+			byHash[r.Hash] = r
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, batches)
+	require.Len(t, byHash, 3)
+	require.Equal(t, uint64(3), st.Records)
+
+	require.False(t, byHash[*untouched.TxIDChainHash()].Missing, "written before the window")
+	require.Equal(t, lane.Pack(3, 1), byHash[*untouched.TxIDChainHash()].LanePosition)
+	require.NotNil(t, byHash[*untouched.TxIDChainHash()].Tx)
+	require.True(t, byHash[*fresh.TxIDChainHash()].Coinbase)
+	require.True(t, byHash[unknown].Missing)
+	require.Nil(t, byHash[unknown].Tx)
 }
 
 // A cancel during the read returns at once with the cancel, and hands the caller no more batches,
