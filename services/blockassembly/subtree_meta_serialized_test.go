@@ -1,7 +1,10 @@
 package blockassembly
 
 import (
+	"encoding/binary"
 	"math/rand"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -9,6 +12,8 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -217,8 +222,283 @@ func TestStoreSubtreeData_SerializedMetaMatchesDecodedPath(t *testing.T) {
 	require.Equal(t, store(t, true), store(t, false))
 }
 
-// BenchmarkBuildSubtreeMeta compares building the meta of a full subtree from
-// the serialized records with decoding every tx's inpoints and serializing a Meta.
+const (
+	diskBenchTxs       = 8 << 20  // transactions held before any row runs
+	diskBenchLeaves    = 1 << 20  // nodes of a measured subtree
+	diskBenchIntakeCap = 20 << 20 // most the intake row adds, which keeps the logs under 2 GB
+)
+
+// diskBenchHash hashes all 8 bytes of i, so every i gives its own hash.
+func diskBenchHash(i int) chainhash.Hash {
+	var buf [8]byte
+
+	binary.LittleEndian.PutUint64(buf[:], uint64(i))
+
+	return chainhash.HashH(buf[:])
+}
+
+// diskBenchParent is a distinct parent for hash that costs no second hashing.
+func diskBenchParent(hash chainhash.Hash) chainhash.Hash {
+	hash[chainhash.HashSize-1] ^= 0xff
+	return hash
+}
+
+// diskBenchInpoints returns transaction i's inpoints: one parent with one vout.
+func diskBenchInpoints(i int) subtreepkg.TxInpoints {
+	return subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{diskBenchParent(diskBenchHash(i))}, []uint32{1, 0})
+}
+
+func diskBenchPosition(i int) uint64 {
+	return lane.Pack(1, uint64(i)+1)
+}
+
+// diskBenchInsert adds transaction i, reusing inpoints, which the map does not keep.
+func diskBenchInsert(diskMap *subtreeprocessor.DiskTxMap, inpoints *subtreepkg.TxInpoints, i int) bool {
+	hash := diskBenchHash(i)
+	inpoints.ParentTxHashes[0] = diskBenchParent(hash)
+
+	_, wasSet := diskMap.SetIfNotExistsAt(hash, inpoints, diskBenchPosition(i))
+
+	return wasSet
+}
+
+// diskBenchSubtree holds transactions first to first+leaves-1, with its root hash already computed.
+func diskBenchSubtree(tb testing.TB, first, leaves int) *subtreepkg.Subtree {
+	subtree, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(tb, err)
+
+	for i := first; i < first+leaves; i++ {
+		require.NoError(tb, subtree.AddNode(diskBenchHash(i), 1, 100))
+	}
+
+	require.NotNil(tb, subtree.RootHash())
+
+	return subtree
+}
+
+// diskPositionsAndInpoints reads each node once and returns every tx's serialized
+// inpoints in one slice and its lane position, 8 bytes per tx, in another.
+func diskPositionsAndInpoints(diskMap *subtreeprocessor.DiskTxMap, subtree *subtreepkg.Subtree) ([]byte, []byte, bool) {
+	inpointsBytes := make([]byte, 0, len(subtree.Nodes)*(4+chainhash.HashSize+8))
+	positions := make([]byte, 0, len(subtree.Nodes)*8)
+
+	for _, node := range subtree.Nodes {
+		inpoints, position, found, err := diskMap.GetAtWithErr(node.Hash)
+		if err != nil || !found || !lane.Valid(position) {
+			return nil, nil, false
+		}
+
+		if inpointsBytes, err = inpoints.AppendSerialized(inpointsBytes); err != nil {
+			return nil, nil, false
+		}
+
+		positions = binary.LittleEndian.AppendUint64(positions, position)
+	}
+
+	return inpointsBytes, positions, true
+}
+
+// benchmarkDiskSubtreeMeta measures building a subtree's meta from the on-disk
+// tx map, reading the oldest records, which Flush has written to the log files.
+func benchmarkDiskSubtreeMeta(b *testing.B) {
+	dir := b.TempDir()
+
+	diskMap, err := subtreeprocessor.NewDiskTxMap(subtreeprocessor.DiskTxMapOptions{BasePaths: []string{dir}})
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, diskMap.Close()) })
+
+	inpoints := diskBenchInpoints(0)
+
+	for i := 0; i < diskBenchTxs; i++ {
+		if !diskBenchInsert(diskMap, &inpoints, i) {
+			b.Fatal("insert refused")
+		}
+	}
+
+	require.NoError(b, diskMap.Flush())
+	require.NoError(b, diskMap.TakeErr())
+
+	ba := &BlockAssembly{logger: ulogger.TestLogger{}}
+	build := func(subtree *subtreepkg.Subtree) bool {
+		_, ok := ba.buildSubtreeMeta(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: diskMap})
+		return ok
+	}
+
+	// check on a small subtree that both shapes read back what was inserted, so no row times a failure
+	const checkLeaves = 1 << 10
+
+	small := diskBenchSubtree(b, 0, checkLeaves)
+	held := subtreeprocessor.NewSplitTxInpointsMap(16)
+
+	var wantInpoints, wantPositions []byte
+
+	for i := 0; i < checkLeaves; i++ {
+		parents := diskBenchInpoints(i)
+		held.Set(diskBenchHash(i), &parents)
+
+		serialized, err := parents.Serialize()
+		require.NoError(b, err)
+
+		wantInpoints = append(wantInpoints, serialized...)
+		wantPositions = binary.LittleEndian.AppendUint64(wantPositions, diskBenchPosition(i))
+	}
+
+	wantMeta, ok := legacyMetaBytes(small, held, nil)
+	require.True(b, ok)
+
+	gotMeta, ok := ba.buildSubtreeMeta(subtreeprocessor.NewSubtreeRequest{Subtree: small, ParentTxMap: diskMap})
+	require.True(b, ok)
+	require.Equal(b, wantMeta, gotMeta)
+
+	gotInpoints, gotPositions, ok := diskPositionsAndInpoints(diskMap, small)
+	require.True(b, ok)
+	require.Equal(b, wantInpoints, gotInpoints)
+	require.Equal(b, wantPositions, gotPositions)
+
+	subtrees := make([]*subtreepkg.Subtree, 4)
+	for k := range subtrees {
+		subtrees[k] = diskBenchSubtree(b, k*diskBenchLeaves, diskBenchLeaves)
+	}
+
+	reportRate := func(b *testing.B, txs int) {
+		b.ReportMetric(float64(txs)/b.Elapsed().Seconds()/1e6, "Mtx/s")
+	}
+
+	b.Run("meta", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			if !build(subtrees[0]) {
+				b.Fatal("failed")
+			}
+		}
+
+		reportRate(b, b.N*diskBenchLeaves)
+	})
+
+	b.Run("meta_parallel", func(b *testing.B) {
+		var failed atomic.Bool
+
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			var wg sync.WaitGroup
+
+			for _, subtree := range subtrees {
+				wg.Go(func() {
+					if !build(subtree) {
+						failed.Store(true)
+					}
+				})
+			}
+
+			wg.Wait()
+		}
+
+		if failed.Load() {
+			b.Fatal("failed")
+		}
+
+		reportRate(b, b.N*len(subtrees)*diskBenchLeaves)
+	})
+
+	b.Run("position_and_inpoints", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			if _, _, ok := diskPositionsAndInpoints(diskMap, subtrees[0]); !ok {
+				b.Fatal("failed")
+			}
+		}
+
+		reportRate(b, b.N*diskBenchLeaves)
+	})
+
+	// last, as it grows the map the other rows read. The cap is shared by every run, and a run that
+	// is not wholly under intake is skipped: -benchtime=2x leaves room for -count=6.
+	intakeNext := diskBenchTxs
+	intakeLimit := diskBenchTxs + diskBenchIntakeCap
+
+	b.Run("meta_under_intake", func(b *testing.B) {
+		var (
+			inserted        atomic.Int64
+			stopped, failed atomic.Bool
+			wg              sync.WaitGroup
+		)
+
+		if intakeNext >= intakeLimit {
+			b.Skip("the intake cap is used up")
+		}
+
+		running := make(chan struct{})
+		signalRunning := sync.OnceFunc(func() { close(running) })
+
+		wg.Go(func() {
+			defer signalRunning()
+
+			intake := diskBenchInpoints(0)
+
+			for !stopped.Load() && intakeNext < intakeLimit {
+				if !diskBenchInsert(diskMap, &intake, intakeNext) {
+					failed.Store(true)
+					return
+				}
+
+				intakeNext++
+
+				if intakeNext%1024 == 0 {
+					inserted.Add(1024)
+					signalRunning()
+				}
+			}
+		})
+
+		stopIntake := func() {
+			stopped.Store(true)
+			wg.Wait()
+		}
+		defer stopIntake()
+
+		<-running
+		b.ReportAllocs()
+		b.ResetTimer()
+
+		before := inserted.Load()
+
+		for i := 0; i < b.N; i++ {
+			if !build(subtrees[0]) {
+				b.Fatal("failed")
+			}
+		}
+
+		during := inserted.Load() - before
+
+		b.StopTimer()
+		stopIntake()
+
+		if failed.Load() {
+			b.Fatal("intake insert refused")
+		}
+
+		if intakeNext >= intakeLimit {
+			b.Skip("intake reached its cap, so this run was not wholly under intake")
+		}
+
+		require.NoError(b, diskMap.TakeErr())
+		reportRate(b, b.N*diskBenchLeaves)
+		b.ReportMetric(float64(during)/b.Elapsed().Seconds()/1e6, "intake_Mtx/s")
+	})
+
+	require.NoError(b, diskMap.Flush())
+	require.NoError(b, diskMap.TakeErr())
+
+	stats := diskMap.Stats()
+	b.Logf("disk tx map: %d entries, %d payload bytes written", stats.Entries, stats.DiskBytesWritten)
+}
+
+// BenchmarkBuildSubtreeMeta compares building the meta of a full subtree from the
+// serialized records with decoding every tx's inpoints and serializing a Meta;
+// the disk rows time it from the on-disk tx map.
 func BenchmarkBuildSubtreeMeta(b *testing.B) {
 	const leaves = 1 << 16
 
@@ -258,5 +538,13 @@ func BenchmarkBuildSubtreeMeta(b *testing.B) {
 		}
 
 		b.ReportMetric(float64(b.N*leaves)/b.Elapsed().Seconds()/1e6, "Mtx/s")
+	})
+
+	b.Run("disk", func(b *testing.B) {
+		if testing.Short() {
+			b.Skip("8M transactions on disk and 1M-node subtrees; skipped in -short")
+		}
+
+		benchmarkDiskSubtreeMeta(b)
 	})
 }
