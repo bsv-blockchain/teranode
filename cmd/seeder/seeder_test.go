@@ -703,6 +703,39 @@ func TestSeeder_CompressedInput_Checksum(t *testing.T) {
 			require.False(t, exists)
 		})
 	}
+
+	t.Run("shadow retry after changed coinbase flag", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		f.records = f.records[:2]
+		f.records[0].Coinbase = false
+		f.records[1].Coinbase = true
+		f.writeSet()
+
+		plain := f.utxoFile()
+		good, err := os.ReadFile(plain)
+		require.NoError(t, err)
+		sum := sha256.Sum256(good)
+		require.NoError(t, os.WriteFile(plain+checksumSidecarExtension, []byte(hex.EncodeToString(sum[:])+"  "+filepath.Base(plain)+"\n"), 0o600))
+
+		f.records[1].Coinbase = false
+		f.writeSet()
+		f.compress(1024)
+
+		seed := func(force bool) error {
+			return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, force, false, false)
+		}
+		require.ErrorContains(t, seed(false), "checksum mismatch")
+		_, granted, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
+		require.NoError(t, err)
+		require.False(t, granted, "a damaged set must not save a grant")
+
+		f.records[1].Coinbase = true
+		require.NoError(t, os.RemoveAll(f.utxoFile()))
+		f.compressed = false
+		require.NoError(t, os.WriteFile(plain, good, 0o600))
+		f.compress(1024)
+		require.NoError(t, seed(true), "the corrected set reuses the blockchain database")
+	})
 }
 
 // withDistinctOutputs gives every output its own value and script, so a misread

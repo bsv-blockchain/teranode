@@ -126,13 +126,17 @@ const maxSeedTipHeight = 1 << 24
 // height above the file's tip, a second coinbase at one height, or a file whose footer does not
 // match what it read.
 func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) {
+	return countSeedLayoutWithChecksum(ctx, utxoFile, "")
+}
+
+func countSeedLayoutWithChecksum(ctx context.Context, utxoFile, expectedSHA256 string) (*seedLayout, error) {
 	// A pipe can be read once, and a seed at shadow reads the file to count it, again to check the
 	// store, and again to import it.
 	if info, statErr := os.Stat(utxoFile); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
 		return nil, errors.NewConfigurationError("%s is a named pipe, but a seed at utxostore_laneMigration shadow reads the snapshot more than once: unpack it to disk", utxoFile)
 	}
 
-	s, _, tipHeight, err := openUTXOSetFile(utxoFile, false)
+	s, _, tipHeight, err := openUTXOSetFile(utxoFile, expectedSHA256 != "")
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +207,14 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 
 	if err = checkCountedFooter(s.footerSource(), footer, l.total(), utxos); err != nil {
 		return nil, errors.NewProcessingError("counting the records of %s", utxoFile, err)
+	}
+	if s.decoder != nil && s.decoder.err != io.EOF {
+		return nil, errors.NewProcessingError("compressed UTXO set did not reach a clean decoder EOF", s.decoder.err)
+	}
+	if expectedSHA256 != "" {
+		if err = s.verify(expectedSHA256, utxoFile); err != nil {
+			return nil, err
+		}
 	}
 
 	l.base = make([]uint64, len(l.counts))
@@ -314,14 +326,14 @@ func (p *seedPositioner) next(frame []byte) (uint64, error) {
 // refuses a store already holding this file's records at other positions. The block IDs are read
 // before the grant, so a main chain it cannot read leaves nothing recorded.
 func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, bcStore blockchain.Store,
-	utxoStore utxo.Store, utxoFile string, tip chainhash.Hash) (*seededLanes, error) {
+	utxoStore utxo.Store, utxoFile string, tip chainhash.Hash, expectedSHA256 string) (*seededLanes, error) {
 	if err := checkLaneSchema(ctx, utxoStore); err != nil {
 		return nil, err
 	}
 
 	logger.Infof("[seeder lanes] counting the records of %s by height", utxoFile)
 
-	layout, err := countSeedLayout(ctx, utxoFile)
+	layout, err := countSeedLayoutWithChecksum(ctx, utxoFile, expectedSHA256)
 	if err != nil {
 		return nil, err
 	}

@@ -813,7 +813,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			return nil, errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
 		}
 
-		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
+		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash, expectedSHA256); err != nil {
 			return nil, err
 		}
 	}

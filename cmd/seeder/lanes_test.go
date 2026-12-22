@@ -739,7 +739,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.True(t, imported)
 
-	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoStore(), f.utxoFile(), f.tip)
+	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoStore(), f.utxoFile(), f.tip, "")
 	require.NoError(t, err)
 
 	imported, err = seedImported(ctx, other, f.tip)
@@ -1675,7 +1675,7 @@ func TestSeededRowsCheckTheirBlocksBeforeAnyInsert(t *testing.T) {
 	require.ErrorContains(t, err, "block ID 0 at height 5")
 
 	// The grant is taken after the read, so a refused read leaves nothing recorded.
-	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, mainChainStore{Store: bc, omit: 5, zeroAt: -1}, f.utxoStore(), f.utxoFile(), f.tip)
+	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, mainChainStore{Store: bc, omit: 5, zeroAt: -1}, f.utxoStore(), f.utxoFile(), f.tip, "")
 	require.ErrorContains(t, err, "no block at height 5")
 	require.Zero(t, handoutCount(t, bc))
 
@@ -1852,7 +1852,7 @@ func TestSeederResumesAnInterruptedSeedWithTheSamePositions(t *testing.T) {
 
 	store := f.utxoStore()
 
-	lanes, err := prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, bc, store, f.utxoFile(), f.tip)
+	lanes, err := prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, bc, store, f.utxoFile(), f.tip, "")
 	require.NoError(t, err)
 
 	opts := testImportOptions()
