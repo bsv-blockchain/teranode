@@ -685,14 +685,14 @@ func (w *countWorker) countFrom(ctx context.Context, pieces []string, index int,
 	return counter, end, nil
 }
 
-// findStart reads the start of a piece into a buffer that starts at countHeadStart bytes and doubles
-// to countHeadMax, until findRecordStart finds a first record start in it, and returns its offset. It
-// returns found false when there is none: the piece ends first, the buffer is full, or the search takes
+// findStart reads the start of a piece into a buffer that starts at countHeadStart bytes (countHeadMax
+// when that is less) and doubles to countHeadMax, until findRecordStart finds a first record start in
+// it, and returns its offset. It returns found false when there is none: the piece ends first, the buffer is full, or the search takes
 // more than countStartSteps steps (see findRecordStart) over all the buffer sizes together, so that a
 // piece built to look like records at every offset does not keep the worker busy. A start found is a
 // guess, which the judge holds to where the record before the piece ends.
 func (w *countWorker) findStart(ctx context.Context, chain *pieceChain) (int64, bool, error) {
-	buf := make([]byte, 0, countHeadStart)
+	buf := make([]byte, 0, min(countHeadStart, countHeadMax))
 	budget := countStartSteps
 
 	for {
@@ -722,8 +722,9 @@ func (w *countWorker) findStart(ctx context.Context, chain *pieceChain) (int64, 
 	}
 }
 
-// countDiscardChunk is the most bytes a skip takes before it looks at its context again.
-const countDiscardChunk = 64 << 20
+// countDiscardChunk is the most bytes a skip takes before it looks at its context again. A variable
+// so that a test can lower it.
+var countDiscardChunk = 64 << 20
 
 // pieceChain reads the pieces of a set, from one on, as a single stream of records: piece after piece,
 // through its worker's one decoder and read buffer. It takes the bytes of a piece through that
@@ -813,14 +814,16 @@ func (c *pieceChain) Read(p []byte) (int, error) {
 // countDiscardChunk bytes it skips after the first. It returns io.ErrUnexpectedEOF when the set ends
 // first.
 func (c *pieceChain) Discard(n int64) error {
+	chunk := int64(countDiscardChunk)
+
 	for n > 0 {
-		if n >= countDiscardChunk {
+		if n >= chunk {
 			if err := c.ctx.Err(); err != nil {
 				return &countStreamError{err}
 			}
 		}
 
-		skipped, err := c.worker.reader.Discard(int(min(n, countDiscardChunk)))
+		skipped, err := c.worker.reader.Discard(int(min(n, chunk)))
 		c.offset += int64(skipped)
 		n -= int64(skipped)
 

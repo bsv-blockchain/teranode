@@ -633,11 +633,8 @@ func readAndVerifyUTXOSetFile(ctx context.Context, path, expected string) (*utxo
 
 const (
 	// countHeadStart is the first size of the buffer a piece's first record start is looked for
-	// in; the buffer doubles up to countHeadMax. countHeadMax bounds that search only: a record
-	// may hold any number of bytes, and a piece whose first record starts further in is counted
-	// from where the record before it ends.
+	// in, or countHeadMax when that is less; the buffer doubles up to countHeadMax.
 	countHeadStart = 1 << 20
-	countHeadMax   = 64 << 20
 
 	// countStartRecords is how many whole records in a row must parse and look right, from an
 	// offset, for the side-by-side count to take it as a record start.
@@ -648,6 +645,11 @@ const (
 	recordHeaderBytes = 32 + 4 + 4
 	recordOutputBytes = 4 + 8 + 4
 )
+
+// countHeadMax is the most bytes a piece's first record start is looked for in. It bounds that search
+// only: a record may hold any number of bytes, and a piece whose first record starts further in is
+// counted from where the record before it ends. A variable so that a test can lower it.
+var countHeadMax = 64 << 20
 
 // scanRecord measures the record at the start of b, reading nothing but the lengths it holds, and
 // returns its size, or false when it is cut short or, with strict, does not look like a record of a

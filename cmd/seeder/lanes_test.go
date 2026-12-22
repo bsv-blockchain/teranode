@@ -2989,14 +2989,11 @@ func TestCountSeedLayoutParallelMatchesSerial(t *testing.T) {
 		}
 	})
 
-	// Cuts through a record bigger than the biggest buffer a start is looked for in, and elsewhere.
+	// Cuts through a record of 2 MiB, bigger than the guess limit, lowered to 1 MiB, and elsewhere.
 	t.Run("random cut points through a big record", func(t *testing.T) {
-		// With the steps lowered, a piece that starts in the record gives up its search at once.
-		defer func(steps int) { countStartSteps = steps }(countStartSteps)
+		withCountHeadMax(t, 1<<20)
 
-		countStartSteps = 1 << 20
-
-		records := bigScriptRecords(300, 100, 10, 7<<20)
+		records := bigScriptRecords(300, 100, 4, 512<<10)
 		big := newPieceSnapshot(t, records)
 		rng := rand.New(rand.NewSource(20261222)) //nolint:gosec // a fixed test sequence
 
@@ -3057,12 +3054,23 @@ func bigScriptRecords(n, big, outputs, size int) []*utxopersister.UTXOWrapper {
 	return records
 }
 
-// A record bigger than the 64 MiB the search for a piece's first record start reads is counted side
-// by side, wherever the cuts fall in it, and the pieces it runs over are counted again or dropped.
+// withCountHeadMax sets the most bytes a piece's first record start is looked for in, for the test.
+func withCountHeadMax(t *testing.T, limit int) {
+	t.Helper()
+
+	saved := countHeadMax
+	countHeadMax = limit
+
+	t.Cleanup(func() { countHeadMax = saved })
+}
+
+// A record bigger than the guess limit, lowered to 4 MiB, is counted side by side, wherever the cuts fall
+// in it, and the pieces it runs over are counted again or dropped.
 func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
 	withCountWorkers(t, 3)
+	withCountHeadMax(t, 4<<20)
 
-	records := bigScriptRecords(600, 310, 10, 7<<20)
+	records := bigScriptRecords(600, 310, 10, 1<<20)
 	s := newPieceSnapshot(t, records)
 	require.Greater(t, s.starts[311]-s.starts[310], countHeadMax)
 
@@ -3071,10 +3079,11 @@ func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
 		cuts  []int
 		again int
 	}{
-		// The piece after the cut starts 69 MiB before the next record: past what its guess reads.
+		// The piece after the cut starts 9 MiB before the next record: past what its guess reads.
 		{"a record that runs from one piece into the next", []int{s.starts[310] + 1<<20}, 1},
 		{"a record inside one piece", []int{s.starts[100] + 17, s.starts[500] + 17}, 0},
-		{"pieces inside one record", []int{s.starts[310] + 1<<20, s.starts[310] + 20<<20, s.starts[310] + 40<<20}, 0},
+		// The last piece starts 3 MiB before the next record, which its guess reaches.
+		{"pieces inside one record", []int{s.starts[310] + 1<<20, s.starts[310] + 3<<20, s.starts[310] + 7<<20}, 0},
 	}
 
 	for _, c := range cases {
@@ -3085,6 +3094,11 @@ func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
 
 	// The skip of a script bigger than countDiscardChunk looks at the context between chunks.
 	t.Run("a skip stops when its context is cancelled", func(t *testing.T) {
+		saved := countDiscardChunk
+		countDiscardChunk = 1 << 20
+
+		t.Cleanup(func() { countDiscardChunk = saved })
+
 		pieces := mustPieces(t, writeSnapshotPieces(t, s.data, s.starts[310]+1<<20))
 
 		worker, err := newCountWorker(200)
@@ -3099,8 +3113,24 @@ func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
 
 		require.NoError(t, chain.open(1))
 		cancel()
-		require.ErrorIs(t, chain.Discard(countDiscardChunk+1), context.Canceled)
+		require.ErrorIs(t, chain.Discard(int64(countDiscardChunk)+1), context.Canceled)
 	})
+}
+
+// A record of more than 64 MiB across a cut, with the real guess limit: the piece after the cut starts
+// further in than the guess reads, as on mainnet, and is counted again.
+func TestCountSeedLayoutParallelBigRecordAtRealScale(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector slows the search for a start over 64 MiB too much; the rows of TestCountSeedLayoutParallelBigRecords reach the same paths at 4 MiB")
+	}
+
+	withCountWorkers(t, 3)
+
+	records := bigScriptRecords(600, 310, 10, 7<<20)
+	s := newPieceSnapshot(t, records)
+	require.Greater(t, s.starts[311]-s.starts[310], countHeadMax)
+
+	requireSideBySideLayout(t, writeSnapshotPieces(t, s.data, s.starts[310]+1<<20), len(records), 1)
 }
 
 // fakeRecords is n records of height 9 and one output with a one byte script, which parse and look
