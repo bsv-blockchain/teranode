@@ -1350,7 +1350,7 @@ func (s *Store) probeZeroUndoCopies(ctx context.Context, hashes []chainhash.Hash
 }
 
 // readSpentParents is step 3: a transaction with no identity row, no containment in the first
-// tier and no live UTXO, answered from the journal row its last spend left behind.
+// tier and no live UTXO, answered from an undo copy of one of its spent outputs.
 //
 // It answers exactly what readUTXOFacts answers, and it has to, because the two are the same
 // claim from two sources: this transaction was mined in this block and the store no longer
