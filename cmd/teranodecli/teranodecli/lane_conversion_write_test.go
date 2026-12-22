@@ -2012,8 +2012,7 @@ func tallyCount(t *testing.T, out string, c audit.Count) int64 {
 
 // A store seeded at off, with no lane row and no position, converts: each record and unspent output
 // takes a position, each seeded block's rows carry the seeded tag, a parent copy names the seeded
-// parent's position, and a repeat run finds nothing to do. Both seeds are accepted: the seeding route
-// stores no inpoints, the plain one stores inpoints that list no parent.
+// parent's position, and a repeat run finds nothing to do, with either seed.
 func TestConvertLaneHistoryOfAStoreSeededAtOff(t *testing.T) {
 	restore := databaseFreeDisk
 	t.Cleanup(func() { databaseFreeDisk = restore })

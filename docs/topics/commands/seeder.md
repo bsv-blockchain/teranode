@@ -145,8 +145,10 @@ reads the snapshot's first records from the UTXO store, so the UTXO store must
 be up; at `off` such a re-run never opens it. On utxoset, run `teranode-cli prepare-lane-schema`
 first.
 
-Do not run `teranode-cli convert-lane-history` on a seeded store. The seeder has already written
-its rows, and the command cannot complete it, because the imported records name block 0.
+Do not run `teranode-cli convert-lane-history` on a store seeded at `shadow` or `lanes`. The
+seeder has already written its rows. A utxoset store seeded at `off` has no rows, and
+`convert-lane-history` converts it, with `seeding=true` or without. An Aerospike store seeded at
+`off` still cannot be completed by it, because the imported records name block 0.
 
 ## 3. Data Model
 

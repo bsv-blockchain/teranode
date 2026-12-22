@@ -240,7 +240,8 @@ func TestWriteLaneRecordPositionsUtxoset(t *testing.T) {
 	}
 }
 
-// A position that is not valid is refused, and the rows it names keep none.
+// A position that is not valid, a pool of one connection and a missing source or out are refused,
+// and the rows it names keep none.
 func TestWriteLaneRecordPositionsRefusesAnInvalidPosition(t *testing.T) {
 	s, ctx := newLaneCopyStore(t)
 	pool := laneConversionPool(t, ctx, s)
@@ -248,6 +249,34 @@ func TestWriteLaneRecordPositionsRefusesAnInvalidPosition(t *testing.T) {
 	tx := mkTx(t, 1, 5_000)
 	_, err := s.Create(ctx, tx, 100)
 	require.NoError(t, err)
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	oneCfg, err := pgxpool.ParseConfig(dsn.(string))
+	require.NoError(t, err)
+	oneCfg.MaxConns = 1
+	onePool, err := pgxpool.NewWithConfig(ctx, oneCfg)
+	require.NoError(t, err)
+	t.Cleanup(onePool.Close)
+
+	held := testCoinPositions{*tx.TxIDChainHash(): lane.Pack(lane.BackfillLane, 2)}.source
+
+	for name, refused := range map[string]struct {
+		pool   *pgxpool.Pool
+		source CoinSource
+		out    io.Writer
+		want   string
+	}{
+		"one connection": {onePool, held, io.Discard, "needs its own connection and one more"},
+		"no source":      {pool, nil, io.Discard, "needs a source and out"},
+		"no out":         {pool, held, nil, "needs a source and out"},
+	} {
+		// A refusal comes at once, so a deadline turns a hang into a failure.
+		runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		_, _, err = WriteLaneRecordPositions(runCtx, refused.pool, refused.source, refused.out)
+		cancel()
+		require.ErrorContains(t, err, refused.want, name)
+	}
 
 	_, _, err = WriteLaneRecordPositions(ctx, pool, testCoinPositions{*tx.TxIDChainHash(): lane.Pack(3, 0)}.source, io.Discard)
 	require.Error(t, err, "a value that is not a position is refused")
@@ -669,7 +698,7 @@ func TestFillLaneParentCopiesStopsOnAPageError(t *testing.T) {
 			cleanSnapshot := parentCopySnapshot(t, cleanCtx, clean)
 
 			// The write of one row that the clean run wrote is refused: one in the middle of the pages (read leaf by leaf) that
-			// also hold a row with inpoints that do not decode, so the page's own counts are at stake.
+			// also hold a row with inpoints that do not decode and a copy with the marker, so the page's own counts are at stake.
 			var (
 				refused    []byte
 				wantFaulty int64
@@ -677,12 +706,14 @@ func TestFillLaneParentCopiesStopsOnAPageError(t *testing.T) {
 
 			require.NoError(t, clean.pool.QueryRow(cleanCtx, `WITH r AS (
 				SELECT leaf, txid, tx_inpoints = '\x05'::bytea AS faulty, parent_lane_positions IS NOT NULL AS written,
+				       position($2::bytea in parent_lane_positions) > 0 AS marked,
 				       (row_number() OVER (PARTITION BY leaf ORDER BY txid) - 1) / $1::int AS page
 				  FROM tx_ident WHERE tx_inpoints IS NOT NULL),
-			p AS (SELECT leaf, page FROM r GROUP BY leaf, page HAVING bool_or(faulty) AND bool_or(written)),
+			p AS (SELECT leaf, page FROM r GROUP BY leaf, page HAVING bool_or(faulty) AND bool_or(written) AND bool_or(marked)),
 			chosen AS (SELECT leaf, page FROM p ORDER BY leaf, page OFFSET (SELECT count(*) / 2 FROM p) LIMIT 1)
 			SELECT (SELECT txid FROM r WHERE written AND (leaf, page) = (SELECT leaf, page FROM chosen) LIMIT 1),
-			       (SELECT count(*) FROM r WHERE faulty AND (leaf, page) <= (SELECT leaf, page FROM chosen))`, LaneConversionBatch).Scan(&refused, &wantFaulty))
+			       (SELECT count(*) FROM r WHERE faulty AND (leaf, page) <= (SELECT leaf, page FROM chosen))`, LaneConversionBatch, lane.AppendPosition(nil, lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel))).Scan(&refused, &wantFaulty))
+			require.NotNil(t, refused, "the scenario has a page with a faulty row, a written row and a marked copy")
 
 			s, ctx := newLaneCopyStore(t)
 			pool := laneConversionPool(t, ctx, s)
@@ -712,11 +743,16 @@ func TestFillLaneParentCopiesStopsOnAPageError(t *testing.T) {
 			require.NotContains(t, err.Error(), "context canceled", "the first error is returned, not the cancellation it caused")
 			require.Less(t, fill.Written, cleanFill.Written, "the step stopped")
 
+			markers, err := markerCopies(ctx, s)
+			require.NoError(t, err)
+
 			if workers == 1 {
 				require.Equal(t, held()-heldBefore, fill.Written, "the counts are of what was written")
 				require.Equal(t, wantFaulty, fill.InpointsFaulty, "and of what was read, the failing page included")
+				require.Equal(t, markers, fill.Marked, "the marked copies are those whose write succeeded")
 			} else {
 				require.LessOrEqual(t, fill.Written, held()-heldBefore)
+				require.LessOrEqual(t, fill.Marked, markers)
 			}
 
 			_, err = s.pool.Exec(ctx, `DROP TRIGGER refuse_copy ON tx_ident`)
@@ -1027,6 +1063,42 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	require.Equal(t, "32GB", inFile)
 	walBack()
 
+	// The undo runs even when the context is cancelled by the time the lowering fails: the statement
+	// waits to be cancelled, with the lowered value written beforehand, and the value is put back.
+	_, err = pool.Exec(ctx, `ALTER SYSTEM SET max_wal_size = '16GB'`) // written, not reloaded
+	require.NoError(t, err)
+
+	cancelled, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	laneWalLowerSQL = "SELECT pg_sleep(30)"
+	cancelDone := make(chan error, 1)
+
+	go func() {
+		var found int64
+		for i := 0; i < 200 && found == 0; i++ {
+			time.Sleep(25 * time.Millisecond)
+			if qErr := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND pid <> pg_backend_pid()`).Scan(&found); qErr != nil {
+				cancelDone <- qErr
+				return
+			}
+		}
+
+		cancelRun()
+		cancelDone <- nil
+	}()
+
+	out.Reset()
+	_, err = WriteLaneCoinPositions(cancelled, pool, none, opts)
+	laneWalLowerSQL = "ALTER SYSTEM SET max_wal_size = '" + laneCoinWalSize + "'"
+	require.NoError(t, <-cancelDone)
+	require.ErrorContains(t, err, "lower max_wal_size")
+	require.NotContains(t, err.Error(), "then put max_wal_size back")
+	require.Contains(t, out.String(), "max_wal_size put back to 32GB")
+	require.NoError(t, pool.QueryRow(ctx, `SELECT setting FROM pg_file_settings WHERE name = 'max_wal_size' AND sourcefile LIKE '%postgresql.auto.conf' ORDER BY seqno DESC LIMIT 1`).Scan(&inFile))
+	require.Equal(t, "32GB", inFile)
+	walBack()
+
 	// So is one whose connection closes during the put-back, on a fresh connection.
 	laneWalReloadSQL = "SELECT pg_reload_conf_missing()"
 	lanePutBackStarting = func(c *pgxpool.Conn) {
@@ -1101,7 +1173,17 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 	}
 
 	rolePool := laneConversionRolePool(t, ctx, s, pool)
+
+	// Reading the free disk reads data_directory, which a role without pg_read_all_settings may not.
+	_, _, err = DatabaseFreeDisk(rolePool.pool)(ctx)
+	require.ErrorContains(t, err, "data_directory")
+
 	rolePool.grant(t, ctx, pool, -1)
+
+	// The test database may run in a container, whose directories this host does not have.
+	if _, _, err = DatabaseFreeDisk(rolePool.pool)(ctx); err != nil {
+		require.ErrorContains(t, err, "run the conversion on the database's host")
+	}
 
 	out.Reset()
 	_, err = WriteLaneCoinPositions(ctx, rolePool.pool, none, opts)
@@ -1342,6 +1424,48 @@ func TestWriteLaneCoinPositionsUtxoset(t *testing.T) {
 		require.Equal(t, left, n)
 		checkCoinSeed(t, ctx, pool, positions, txids, true)
 		walBack()
+	})
+
+	// A writer stopped by its context still cleans its connection: it goes back to the pool open, with
+	// no prepared statement and the planner settings at their defaults.
+	t.Run("a stopped writer cleans its connection", func(t *testing.T) {
+		_, positions := seed(300, 12)
+
+		cfg := oneCfg.Copy()
+		cfg.MaxConns = 2
+		small, pErr := pgxpool.NewWithConfig(ctx, cfg)
+		require.NoError(t, pErr)
+		t.Cleanup(small.Close)
+
+		killed, kill := context.WithCancel(ctx)
+		defer kill()
+
+		bands := atomic.Int64{}
+		tune := coinTuning{pageSpan: 4, rotation: 4, writers: 1, afterBand: func(context.Context) error {
+			if bands.Add(1) == 3 {
+				kill()
+			}
+
+			return nil
+		}}
+
+		_, wErr := writeLaneCoinPositions(killed, small, positions.source, bandOpts, tune)
+		require.Error(t, wErr)
+		walBack()
+
+		require.Equal(t, int32(2), small.Stat().TotalConns(), "the writer's connection was cleaned, not closed")
+
+		for range 2 {
+			c, aErr := small.Acquire(ctx)
+			require.NoError(t, aErr)
+			t.Cleanup(c.Release)
+
+			var prepared int
+			var seqScan string
+			require.NoError(t, c.QueryRow(ctx, `SELECT (SELECT count(*) FROM pg_prepared_statements WHERE name IN ($1, $2)), current_setting('enable_seqscan')`, laneCoinReadName, laneCoinWriteName).Scan(&prepared, &seqScan))
+			require.Zero(t, prepared)
+			require.Equal(t, "on", seqScan)
+		}
 	})
 
 	// The free disk is read every coinDiskCheckEvery while a partition is written. A low reading, or one

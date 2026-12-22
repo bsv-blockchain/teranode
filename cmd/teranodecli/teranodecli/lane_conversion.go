@@ -98,7 +98,10 @@ with the same --manifest:
      (then SELECT pg_reload_conf()); otherwise the next writing run puts it
      back first, once its stores are open (a dry run leaves it). That needs a superuser, or a
      user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON
-     FUNCTION pg_reload_conf(). Without them it stops first.
+     FUNCTION pg_reload_conf(), and CREATE on the schema, for the table that records the
+     server's value. Without them it stops first. Reading the free disk needs a superuser or
+     pg_read_all_settings too (it reads data_directory), also when max_wal_size is already 16GB
+     or lower and is left.
   6. Parent copies, from a record's inputs when each parent's rows hold one position, with lane
      255 position 1 for a parent with no rows, after writing the genesis row that lists it. A
      record written below the checkpoint stores no inputs and gets none.

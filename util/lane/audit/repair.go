@@ -81,8 +81,8 @@ func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
 }
 
 // mergeRepairs adds the repairs other noted to t's, and leaves other's maps to t. Containment rows
-// win over coins whichever tally noted them, so a coin's block that the merged containment rows name
-// is not kept, as RepairFromCoin does not keep it.
+// win over coins whichever tally noted them: other's coin repairs for a block the merged containment
+// rows name are dropped here, and t's own are left out of the repairs Repairs returns.
 func (t *Tally) mergeRepairs(other *Tally) {
 	if other.repair == nil {
 		return

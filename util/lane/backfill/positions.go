@@ -160,7 +160,8 @@ func WritePositionFiles(ctx context.Context, dir string, m *Manifest, index *Sou
 	fillFiles := &bucketWriters{dir: dir, kind: "f"}
 
 	err := buildRawFiles(ctx, m, index, mainFiles, fillFiles)
-	// Both are closed on every path, and a flush that fails is an error.
+	// Both are closed on every path (the main files already are when the first pass finished), and a
+	// flush that fails is an error.
 	for _, w := range []*bucketWriters{mainFiles, fillFiles} {
 		if cErr := w.close(); cErr != nil && err == nil {
 			err = cErr
@@ -253,6 +254,12 @@ func buildRawFiles(ctx context.Context, m *Manifest, index *SourceIndex, mainFil
 
 		return add(mainFiles, txid, position)
 	}); err != nil {
+		return err
+	}
+
+	// Nothing more goes to the main files: they are finished before the fill files open, so at most
+	// one set of bucket files is open at a time.
+	if err := mainFiles.close(); err != nil {
 		return err
 	}
 

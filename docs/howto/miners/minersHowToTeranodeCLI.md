@@ -521,8 +521,10 @@ lowered, and its `coins: max_wal_size lowered` line gives the statement that put
 (then `SELECT pg_reload_conf()`); otherwise the next writing run
 puts it back first, once its stores are open. That needs a superuser, or a user
 granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
-`EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
-on the database's host. Every write is made
+`EXECUTE ON FUNCTION pg_reload_conf()`, and `CREATE` on the schema, for the table that records the
+server's value; without them the step stops before changing anything. Reading the free disk needs a
+superuser or `pg_read_all_settings` as well (it reads `data_directory`), also when `max_wal_size` is
+already 16GB or lower and is left. Run it on the database's host. Every write is made
 only where a row holds nothing, so a killed run is resumed by running it again with the same
 `--manifest`. A run that wrote anything then audits the written store in the same run, reading both
 databases afresh as a second run would, and records the segment complete. If that second pass

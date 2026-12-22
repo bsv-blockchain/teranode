@@ -163,9 +163,19 @@ var laneRecordTables = []string{"tx_ident", "tx_mined", "preserved_parent", "spe
 // laneRecordWriters statements at once. A row read after an earlier flush wrote its transaction is
 // looked up again and nothing is written for it. The unspent outputs are left. It returns how many
 // rows it set by table and how many txids the source holds no position for, counted once per flush
-// that reads the txid, which the audit reports. A store seeded without seeding=true holds hundreds
-// of millions of rows without a position and is written in many flushes, slowly.
+// that reads the txid; writeConversion treats any as a fault and stops before the coin step. A store
+// seeded without seeding=true holds hundreds of millions of rows without a position and is written
+// in many flushes, slowly. It holds one connection to read the rows while its writers take others,
+// so it needs a pool of at least two connections, a source and out, and refuses one without.
 func WriteLaneRecordPositions(ctx context.Context, pool *pgxpool.Pool, source CoinSource, out io.Writer) (LaneWriteCounts, int64, error) {
+	if pool.Config().MaxConns < 2 {
+		return nil, 0, errors.NewProcessingError("[utxoset] the record positions step needs its own connection and one more for its writers, and the pool has %d", pool.Config().MaxConns)
+	}
+
+	if source == nil || out == nil {
+		return nil, 0, errors.NewProcessingError("[utxoset] the record positions step needs a source and out")
+	}
+
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, 0, errors.NewStorageError("[utxoset] acquire a connection to read the rows without a position", err)
@@ -398,7 +408,7 @@ func writeLanePositionBatch(ctx context.Context, pool *pgxpool.Pool, items []Lan
 // parents' positions and stores its inpoints.
 type ParentCopyFill struct {
 	Written          int64 // rows whose copy was written
-	Marked           int64 // transactions whose copy was written with lane 255 position 1 for a parent with no rows
+	Marked           int64 // rows, counted per table, whose copy was written with lane 255 position 1 for a parent with no rows
 	ParentNoPosition int64 // a parent has rows but none holds a position, so no copy
 	ParentsDiffer    int64 // a parent's rows hold different positions, so no copy; the next audit counts the record as missing one
 	InpointsFaulty   int64 // the inpoints do not decode, so no copy; the next audit counts the record as missing one
@@ -702,6 +712,7 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 		leaves []int16
 		txids  [][]byte
 		copies [][]byte
+		marker []bool
 		marked int64
 	)
 
@@ -720,6 +731,7 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 		}
 
 		leaves = append(leaves, LeafFor(row.txid))
+		marker = append(marker, withMarker)
 		txids = append(txids, row.txid)
 		copies = append(copies, lane.AppendPositions(make([]byte, 0, len(positions)*lane.PositionSize), positions))
 	}
@@ -735,15 +747,20 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 		}
 	}
 
-	fill.Marked += marked
-
+	// A copy counts as marked once the statement that writes it has succeeded.
 	if table == "tx_ident" {
 		for _, g := range leafIndexGroups(txids) {
 			groupTxids := make([][]byte, len(g.idx))
 			groupCopies := make([][]byte, len(g.idx))
 
+			var groupMarked int64
+
 			for j, i := range g.idx {
 				groupTxids[j], groupCopies[j] = txids[i], copies[i]
+
+				if marker[i] {
+					groupMarked++
+				}
 			}
 
 			tag, err := pool.Exec(ctx, write, g.leaf, groupTxids, groupCopies)
@@ -752,6 +769,7 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 			}
 
 			fill.Written += tag.RowsAffected()
+			fill.Marked += groupMarked
 		}
 
 		return nil
@@ -765,6 +783,7 @@ func fillParentCopyPage(ctx context.Context, pool *pgxpool.Pool, table, write st
 	}
 
 	fill.Written += tag.RowsAffected()
+	fill.Marked += marked
 
 	return nil
 }
@@ -2023,7 +2042,8 @@ func RecoverLaneCoinStep(ctx context.Context, pool *pgxpool.Pool, out io.Writer)
 
 // DatabaseFreeDisk returns the least free disk, and where, across the database's data directory, its
 // WAL directory and its tablespaces. It reads them on this host, so the conversion runs where the
-// database's files are.
+// database's files are. It reads current_setting('data_directory'), which the server shows only to a
+// superuser or a member of pg_read_all_settings, whatever max_wal_size is.
 func DatabaseFreeDisk(pool *pgxpool.Pool) func(ctx context.Context) (uint64, string, error) {
 	return func(ctx context.Context) (uint64, string, error) {
 		rows, err := pool.Query(ctx, `SELECT current_setting('data_directory') UNION ALL SELECT current_setting('data_directory') || '/pg_wal'

@@ -136,6 +136,22 @@ func TestPositionFilesHoldEverySource(t *testing.T) {
 	for _, e := range entries {
 		require.Equal(t, "s-", e.Name()[:2])
 	}
+
+	// The first pass finishes the main files before the first fill file is created: with the fill
+	// directory missing it stops there, and every main file is already flushed and closed.
+	rawDir := t.TempDir()
+	mainFiles := &bucketWriters{dir: rawDir, kind: "p"}
+	fillFiles := &bucketWriters{dir: filepath.Join(rawDir, "missing"), kind: "f"}
+	require.ErrorContains(t, buildRawFiles(context.Background(), m, x, mainFiles, fillFiles), "could not create a position file")
+
+	for b, f := range mainFiles.files {
+		require.Nil(t, f, "main file %d is closed", b)
+	}
+
+	info, err := os.Stat(rawPath(rawDir, "p", 0x00))
+	require.NoError(t, err)
+	require.Equal(t, int64(mainFiles.counts[0x00])*positionRecordSize, info.Size(), "and flushed")
+	require.Positive(t, mainFiles.counts[0x00])
 }
 
 // With no manifest the files hold the coinbases and fills alone, a fill giving a lane 255 position
