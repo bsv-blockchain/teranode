@@ -930,6 +930,17 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	// The rows written later, and any run that writes them without importing, rest on this
 	// import having given every record its position.
 	if lanes != nil {
+		// A version 2 grant recorded its size, which cannot distinguish zero from one
+		// ordinary record. Upgrade it only after this import has verified the file.
+		recorded, ok, readErr := readSeederGrant(ctx, blockchainStore, hash)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if ok && recorded.version == 2 {
+			if err = setSeederState(ctx, blockchainStore, seederStateKey(seederGrantKeyPrefix, hash), encodeSeederGrant(hash, lanes.layout.nonCoinbase, lanes.grant)); err != nil {
+				return nil, err
+			}
+		}
 		if err = setSeedImported(ctx, blockchainStore, hash, true); err != nil {
 			return nil, err
 		}

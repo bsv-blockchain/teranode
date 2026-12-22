@@ -546,7 +546,14 @@ func (f *seedFixture) recordedGrant() lane.Grant {
 	require.NoError(f.t, err)
 	require.True(f.t, ok)
 	require.Equal(f.t, f.tip, r.tip)
-	require.Equal(f.t, f.grantRecords(), r.records)
+	require.Equal(f.t, f.grantRecords(), r.grant.Len())
+	var ordinary uint64
+	for _, w := range f.records {
+		if !w.Coinbase {
+			ordinary++
+		}
+	}
+	require.Equal(f.t, ordinary, r.records)
 
 	return r.grant
 }
@@ -1060,6 +1067,79 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 	}
 }
 
+// Recovery must compare the imported ordinary-record count even when zero and one both take a
+// grant of one position. An unchanged all-coinbase set remains recoverable.
+func TestSeederRecoverCheckpointOrdinaryCount(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ordinary bool
+		changed  bool
+		legacy   bool
+	}{
+		{"changed from one to zero", true, true, false},
+		{"unchanged all coinbase", false, false, false},
+		{"version 2 all coinbase", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+			f.records = f.records[:2]
+			f.records[0].Coinbase = false
+			f.records[1].Coinbase = true
+			if !tc.ordinary {
+				f.records = f.records[1:]
+			}
+			f.writeSet()
+
+			ctx := context.Background()
+			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+			require.NoError(t, err)
+			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+			_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
+			require.NoError(t, err)
+			require.NoError(t, bc.Close(ctx))
+
+			if tc.changed {
+				f.records = f.records[1:]
+				f.writeSet()
+			}
+			if tc.legacy {
+				key := seederStateKey(seederGrantKeyPrefix, f.tip)
+				store := f.blockchainStore()
+				record, readErr := store.GetState(ctx, key)
+				require.NoError(t, readErr)
+				record[0] = 2
+				binary.LittleEndian.PutUint64(record[33:41], 1)
+				require.NoError(t, store.SetState(ctx, key, record))
+			}
+
+			err = Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
+			if tc.changed || tc.legacy {
+				if tc.legacy {
+					require.ErrorContains(t, err, "version 2 grant")
+				} else {
+					require.ErrorContains(t, err, "ordinary records")
+				}
+				written, stateErr := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+				require.NoError(t, stateErr)
+				require.False(t, written)
+				if tc.legacy {
+					require.NoError(t, f.seed(true))
+					recorded, ok, grantErr := readSeederGrant(ctx, f.blockchainStore(), f.tip)
+					require.NoError(t, grantErr)
+					require.True(t, ok)
+					require.Equal(t, byte(seederGrantVersion), recorded.version)
+					require.Zero(t, recorded.records)
+				}
+				return
+			}
+			require.NoError(t, err)
+			written, stateErr := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+			require.NoError(t, stateErr)
+			require.True(t, written)
+		})
+	}
+}
+
 func utxoStoreHasRecord(t *testing.T, f *seedFixture, txid *chainhash.Hash) bool {
 	_, err := f.utxoStore().Get(context.Background(), txid)
 	if err != nil {
@@ -1238,7 +1318,7 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 	good := encodeSeederGrant(tip, 3, lane.Grant{Lane: 2, First: 10, Last: 12})
 
 	corrupt := map[string]func([]byte) []byte{
-		"version": func(b []byte) []byte { b[0] = 3; return b },
+		"version": func(b []byte) []byte { b[0] = 4; return b },
 		"length":  func(b []byte) []byte { return b[:len(b)-1] },
 		"records": func(b []byte) []byte { binary.LittleEndian.PutUint64(b[33:41], 4); return b },
 		// First 0 to last 2 is still three positions, so only the position check refuses it.
