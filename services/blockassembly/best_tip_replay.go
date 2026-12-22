@@ -1419,6 +1419,14 @@ func (b *BlockAssembler) settleBestTipLowWater(ctx context.Context, data []byte)
 // Blocks below the height floor are skipped: retention bounds how far back block assembly can
 // move, and a deeper move is a reset either way.
 func (b *BlockAssembler) replayBestTipChanges(ctx context.Context) (int, error) {
+	b.bestTipReplayActive.Store(true)
+	completed := false
+	defer func() {
+		b.bestTipReplayActive.Store(false)
+		if !completed {
+			b.bestTipReplayFinished.Store(false)
+		}
+	}()
 	read := 0
 
 	// A reset can finalize its target before its reload or state write fails.
@@ -1490,6 +1498,10 @@ func (b *BlockAssembler) replayBestTipChanges(ctx context.Context) (int, error) 
 			from = nil
 			settle()
 			b.bestTipResetReplayPending.Store(false)
+			if read > 0 {
+				b.bestTipReplayFinished.Store(true)
+			}
+			completed = true
 
 			return read, nil
 		}
@@ -1531,6 +1543,10 @@ func (b *BlockAssembler) replayBestTipChanges(ctx context.Context) (int, error) 
 
 		if reachedBest {
 			b.bestTipResetReplayPending.Store(false)
+			if read > 0 {
+				b.bestTipReplayFinished.Store(true)
+			}
+			completed = true
 			return read, nil
 		}
 	}
@@ -2199,19 +2215,23 @@ func (b *BlockAssembler) saveBestTipPosition(ctx context.Context) {
 		return
 	}
 
-	if saved := b.bestTipPosSaved.Load(); saved != nil && bytes.Equal(saved.Bytes(), pos.Bytes()) {
-		return
-	}
-
-	if err := b.blockchainClient.SetState(ctx, BestTipPositionStateKey, pos.Bytes()); err != nil {
-		if !errors.Is(err, context.Canceled) {
-			b.logger.Errorf("[BlockAssembler] error saving best tip position %s: %v", pos.Hash, err)
+	if saved := b.bestTipPosSaved.Load(); saved == nil || !bytes.Equal(saved.Bytes(), pos.Bytes()) {
+		if err := b.blockchainClient.SetState(ctx, BestTipPositionStateKey, pos.Bytes()); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				b.logger.Errorf("[BlockAssembler] error saving best tip position %s: %v", pos.Hash, err)
+			}
+			return
 		}
-
-		return
+		b.bestTipPosSaved.Store(pos)
 	}
 
-	b.bestTipPosSaved.Store(pos)
+	if !b.bestTipReplayActive.Load() && b.bestTipReplayFinished.Load() {
+		if err := b.endReorgAttempt(ctx); err != nil {
+			b.logger.Errorf("[BlockAssembler] best tip position saved, but reorg records are left: %v", err)
+		} else {
+			b.bestTipReplayFinished.Store(false)
+		}
+	}
 }
 
 // reconcileDue reports whether the idle tick should wake a replay: none has run for

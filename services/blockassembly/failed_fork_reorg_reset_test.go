@@ -366,6 +366,9 @@ func TestFailedForkReorgAndReset_MoveForwardToTheLosingSideResets(t *testing.T) 
 	// block assembly. The reset left subtrees and map in agreement.
 	require.False(t, f.assemblyHas(t, f.a1))
 	require.NoError(t, f.stp.CheckSubtreeProcessor())
+	record, err := f.client.GetState(t.Context(), ReorgAttemptStateKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, record, "a completed recovery reset retires the failed reorg")
 
 	require.NoError(t, f.ba.moveToBlock(t.Context(), f.childA3, f.meta(t, f.childA3)), "after the reset, block assembly moves forward again")
 	require.Equal(t, f.childA3.Hash(), f.stp.GetCurrentBlockHeader().Hash())
@@ -495,7 +498,7 @@ func TestFailedForkReorgAndReset_ReorgStartedTwiceWithoutFinishingResets(t *test
 					want = binary.LittleEndian.Uint32(prior[chainhash.HashSize:]) + 1
 				}
 
-				require.Equal(t, reorgAttemptState(f.tipA.Hash(), want), during, "the reorg is recorded before it changes anything")
+				require.True(t, bytes.Contains(during, reorgAttemptState(f.tipA.Hash(), want)), "the reorg is recorded before it changes anything")
 				require.True(t, f.assemblyHas(t, f.a1), "a1 is back in block assembly once A is off the chain")
 				require.False(t, f.assemblyHas(t, f.f1), "f1 is mined by F")
 			} else {
@@ -534,6 +537,7 @@ func TestFailedForkReorgAndReset_ReorgRecordErrors(t *testing.T) {
 			fail := tc.fail
 			fail.ClientI = f.ba.blockchainClient
 			f.ba.blockchainClient = &fail
+			f.ba.setProcessedBlock(f.tipA, 2)
 
 			var ran atomic.Bool
 
@@ -558,6 +562,54 @@ func TestFailedForkReorgAndReset_ReorgRecordErrors(t *testing.T) {
 			require.NotErrorIs(t, err, errors.ErrBlockAssemblyReset)
 			require.False(t, ran.Load(), "the reorg did not run")
 			require.Equal(t, f.tipA.Hash(), tip.Hash())
+			processed, published := f.ba.ProcessedBlock()
+			require.True(t, published)
+			require.Equal(t, uint32(2), processed.Height)
+		})
+	}
+}
+
+func TestFailedForkReorgAndReset_TipSaveFailureKeepsAttempt(t *testing.T) {
+	f := newFailedForkReorgBA(t)
+	require.NoError(t, f.ba.SetState(t.Context()))
+	fail := &stateFailingClient{ClientI: f.ba.blockchainClient, failTipSave: true}
+	f.ba.blockchainClient = fail
+
+	require.ErrorContains(t, f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2)), "writing state")
+	saved, _, err := f.ba.GetState(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, f.tipA.Hash(), saved.Hash())
+	record, err := f.client.GetState(t.Context(), ReorgAttemptStateKey)
+	require.NoError(t, err)
+	require.Equal(t, reorgAttemptState(f.tipA.Hash(), 1), record)
+}
+
+func TestFailedForkReorgAndReset_CompletedResetsClearAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, *failedForkReorgBA) error
+	}{
+		{"large reorg", func(t *testing.T, f *failedForkReorgBA) error {
+			f.ba.settings.GlobalBlockHeightRetention = 2
+			f.ba.settings.UtxoStore.BlockHeightRetentionAdjustment = 0
+			return f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2))
+		}},
+		{"direct reset", func(t *testing.T, f *failedForkReorgBA) error {
+			return f.ba.reset(t.Context())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFailedForkReorgBA(t)
+			require.NoError(t, f.client.SetState(t.Context(), ReorgAttemptStateKey, reorgAttemptState(f.tipA.Hash(), 2)))
+			err := tc.run(t, f)
+			if tc.name == "large reorg" {
+				require.ErrorIs(t, err, errors.ErrBlockAssemblyReset)
+			} else {
+				require.NoError(t, err)
+			}
+			record, err := f.client.GetState(t.Context(), ReorgAttemptStateKey)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0}, record)
 		})
 	}
 }
@@ -566,7 +618,7 @@ func TestFailedForkReorgAndReset_ReorgRecordErrors(t *testing.T) {
 type stateFailingClient struct {
 	blockchain.ClientI
 
-	failGet, failSet, failClear bool
+	failGet, failSet, failClear, failTipSave bool
 }
 
 func (c *stateFailingClient) GetState(ctx context.Context, key string) ([]byte, error) {
@@ -578,6 +630,9 @@ func (c *stateFailingClient) GetState(ctx context.Context, key string) ([]byte, 
 }
 
 func (c *stateFailingClient) SetState(ctx context.Context, key string, data []byte) error {
+	if c.failTipSave && key == StateKey {
+		return errors.NewStorageError("writing state[%s] failed", key)
+	}
 	if key == ReorgAttemptStateKey && (c.failSet && !bytes.Equal(data, []byte{0}) || c.failClear && bytes.Equal(data, []byte{0})) {
 		return errors.NewStorageError("writing state[%s] failed", key)
 	}

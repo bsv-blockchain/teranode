@@ -282,6 +282,8 @@ type BlockAssembler struct {
 	// that does not serve that order, which leaves block assembly following the best header.
 	bestTipPos                atomic.Pointer[model.BestTipKey]
 	bestTipPosKnown           atomic.Bool
+	bestTipReplayActive       atomic.Bool
+	bestTipReplayFinished     atomic.Bool
 	bestTipResetReplayPending atomic.Bool // candidates stay empty until reset's pending history succeeds or is given up
 
 	// deepReorgHalt is set while block assembly is halted on a reorg that moves back at least the
@@ -1245,7 +1247,13 @@ func (b *BlockAssembler) resetWithResponse(ctx context.Context, validateInputs .
 		return resp, errors.NewProcessingError("[Reset] error getting best block header", err)
 	}
 
-	return b.resetToBlockWithResponse(ctx, bestBlockchainBlockHeader, meta.Height, validateInputs...)
+	resp, err = b.resetToBlockWithResponse(ctx, bestBlockchainBlockHeader, meta.Height, validateInputs...)
+	if err == nil {
+		if clearErr := b.endReorgAttempt(ctx); clearErr != nil {
+			b.logger.Errorf("[BlockAssembler] reset completed, but a reorg record is left: %v", clearErr)
+		}
+	}
+	return resp, err
 }
 
 // resetToBlockWithResponse rebuilds assembly at the requested block, which may be a
@@ -1751,6 +1759,7 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 
 	bestBlockAccordingToBlockAssembly, bestBlockAccordingToBlockAssemblyHeight := b.CurrentBlock()
 	bestBlockAccordingToBlockchain := bestBlockchainBlockHeader
+	reorgMoved := false
 
 	ctxLogger.Debugf("[BlockAssembler] best block header according to blockchain: %d: %s", bestBlockchainBlockHeaderMeta.Height, bestBlockAccordingToBlockchain.Hash())
 	ctxLogger.Debugf("[BlockAssembler] best block header according to block assembly : %d: %s", bestBlockAccordingToBlockAssemblyHeight, bestBlockAccordingToBlockAssembly.Hash())
@@ -1813,6 +1822,7 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 
 				return err
 			}
+			reorgMoved = true
 		}
 	default:
 		ctxLogger.Infof("[BlockAssembler][%s] best block header is the same as the previous best block header, moving up: %s", bestBlockchainBlockHeader.Hash(), bestBlockAccordingToBlockAssembly.Hash())
@@ -1852,8 +1862,17 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 	_, height := b.CurrentBlock()
 	prometheusBlockAssemblyCurrentBlockHeight.Set(float64(height))
 
-	if err = b.SetState(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		ctxLogger.Errorf("[BlockAssembler][%s] error setting state: %v", bestBlockchainBlockHeader.Hash(), err)
+	if err = b.SetState(ctx); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			ctxLogger.Errorf("[BlockAssembler][%s] error setting state: %v", bestBlockchainBlockHeader.Hash(), err)
+		}
+		if reorgMoved || b.bestTipReplayActive.Load() {
+			return err
+		}
+	} else if reorgMoved && !b.bestTipReplayActive.Load() {
+		if clearErr := b.endReorgAttempt(ctx); clearErr != nil {
+			ctxLogger.Errorf("[BlockAssembler][%s] reorg tip saved, but its record is left: %v", bestBlockchainBlockHeader.Hash(), clearErr)
+		}
 	}
 
 	return nil
@@ -3235,9 +3254,14 @@ func (b *BlockAssembler) resetAndRecord(ctx context.Context, validateInputs bool
 }
 
 // resetToBlockAndRecord preserves the movement target when a reorg needs a reset.
-func (b *BlockAssembler) resetToBlockAndRecord(ctx context.Context, header *model.BlockHeader, height uint32, validateInputs bool) error {
+func (b *BlockAssembler) resetToBlockAndRecord(ctx context.Context, header *model.BlockHeader, height uint32, validateInputs bool, clearAttempt ...bool) error {
 	resp, err := b.resetToBlockWithResponse(ctx, header, height, validateInputs)
 	b.onResetDone(false, resp, err)
+	if err == nil && (len(clearAttempt) == 0 || clearAttempt[0]) {
+		if clearErr := b.endReorgAttempt(ctx); clearErr != nil {
+			b.logger.Errorf("[BlockAssembler] reset to %s completed, but a reorg record is left: %v", header.Hash(), clearErr)
+		}
+	}
 
 	return err
 }
@@ -3664,8 +3688,6 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		return errors.NewBlockAssemblyResetError("large reorg, moveBackBlocks: %d, moveForwardBlocks: %d, resetting block assembly", len(moveBackBlocksWithMeta), len(moveForwardBlocksWithMeta))
 	}
 
-	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
-
 	hasInvalidBlock := false
 
 	moveBackBlocks := make([]*model.Block, len(moveBackBlocksWithMeta))
@@ -3693,6 +3715,7 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 	if err != nil {
 		return err
 	}
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
 
 	if attempts > maxReorgAttempts {
 		b.logger.Warnf("[BlockAssembler] a reorg away from %s was started %d times before without finishing, resetting to %s instead, moveBackBlocks: %d, moveForwardBlocks: %d", currentHeader.Hash(), attempts-1, header.Hash(), len(moveBackBlocks), len(moveForwardBlocks))
@@ -3720,7 +3743,7 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		// already detected by reorgBlocks; re-running validateInputs here is redundant
 		// and currently broken (fields.Inputs alone does not populate data.Tx in the
 		// SQL store, so validateUnminedTxInputs always returns false).
-		err = b.resetToBlockAndRecord(ctx, header, height, reorgFailed)
+		err = b.resetToBlockAndRecord(ctx, header, height, reorgFailed, false)
 
 		if err != nil {
 			return errors.NewProcessingError("error resetting block assembly after reorg with invalid block", err)
@@ -3740,21 +3763,13 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		return errors.NewBlockAssemblyResetError("reorg fallback reset, moveBackBlocks: %d, moveForwardBlocks: %d", len(moveBackBlocks), len(moveForwardBlocks))
 	}
 
-	// The reorg is done: failing it now would leave block assembly's best header behind the processor.
-	// The record names the tip block assembly left, so it cannot count a later reorg unless that tip
-	// comes back.
-	if err = b.endReorgAttempt(ctx); err != nil {
-		b.logger.Errorf("[BlockAssembler] reorg to %s done, but its record is left: %v", header.Hash(), err)
-	}
-
 	prometheusBlockAssemblerReorgDuration.Observe(float64(time.Since(startTime).Microseconds()) / 1_000_000)
 
 	return nil
 }
 
-// ReorgAttemptStateKey is the key under which block assembly records the fork reorg it is in: the
-// hash of the tip it moves away from, then how often a reorg away from it was started, a
-// little-endian uint32. A run killed part way leaves it, and the next start counts on from it.
+// ReorgAttemptStateKey records each tip moved away from since the last durable replay position:
+// its hash and a little-endian uint32 count. A run killed part way leaves the counts for replay.
 const ReorgAttemptStateKey = "BlockAssemblerReorgAttempt"
 
 // maxReorgAttempts is how often block assembly starts a fork reorg away from the same tip before it
@@ -3766,7 +3781,7 @@ func reorgAttemptState(from *chainhash.Hash, attempts uint32) []byte {
 }
 
 // startReorgAttempt records one more start of a fork reorg away from from, and returns the starts so far,
-// this one included. A record of another tip is replaced: block assembly has left it.
+// this one included. Other tips remain until the replay position is durable: a restart can revisit them.
 func (b *BlockAssembler) startReorgAttempt(ctx context.Context, from *chainhash.Hash) (uint32, error) {
 	data, err := b.blockchainClient.GetState(ctx, ReorgAttemptStateKey)
 
@@ -3776,13 +3791,28 @@ func (b *BlockAssembler) startReorgAttempt(ctx context.Context, from *chainhash.
 	case err != nil && isStateNotFound(err):
 	case err != nil:
 		return 0, errors.NewStorageError("[BlockAssembler] error reading state[%s]", ReorgAttemptStateKey, err)
-	case len(data) == chainhash.HashSize+4 && bytes.Equal(data[:chainhash.HashSize], from[:]):
-		attempts = binary.LittleEndian.Uint32(data[chainhash.HashSize:])
+	}
+	const recordSize = chainhash.HashSize + 4
+	if len(data)%recordSize != 0 {
+		data = nil
+	}
+	data = slices.Clone(data)
+	found := false
+	for i := 0; i < len(data); i += recordSize {
+		if bytes.Equal(data[i:i+chainhash.HashSize], from[:]) {
+			attempts = binary.LittleEndian.Uint32(data[i+chainhash.HashSize : i+recordSize])
+			binary.LittleEndian.PutUint32(data[i+chainhash.HashSize:i+recordSize], attempts+1)
+			found = true
+			break
+		}
 	}
 
 	attempts++
+	if !found {
+		data = append(data, reorgAttemptState(from, attempts)...)
+	}
 
-	if err = b.blockchainClient.SetState(ctx, ReorgAttemptStateKey, reorgAttemptState(from, attempts)); err != nil {
+	if err = b.blockchainClient.SetState(ctx, ReorgAttemptStateKey, data); err != nil {
 		return 0, errors.NewStorageError("[BlockAssembler] error saving state[%s], start %d of a reorg away from %s", ReorgAttemptStateKey, attempts, from, err)
 	}
 
