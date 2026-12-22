@@ -171,7 +171,7 @@ jobs:
         # Scheduled runs take the repository variable NIGHTLY_PHASES when it is set (e.g. 1,2,3
         # once phases 2 and 3 are stable), and phase 1 otherwise.
         env:
-          PHASES: ${{ inputs.phases || '1,2,3' }}  # TRIAL ONLY
+          PHASES: ${{ inputs.phases || '4' }}  # TRIAL ONLY
           QUICK: ${{ inputs.quick }}
           PREVIOUS: ${{ steps.previous.outputs.dir }}
         run: |
