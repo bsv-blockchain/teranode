@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 )
 
 // isNotFound returns true if err is a NotFound-family error that repair
@@ -59,6 +60,44 @@ func (pf *preflightResult) partitionBlockIDs(blockIDs []uint32) (deleted, surviv
 	return deleted, surviving
 }
 
+// judgedField is the field of a record that survivesRewind reads.
+func (pf *preflightResult) judgedField() fields.FieldName {
+	if pf.judge != nil {
+		return fields.LanePosition
+	}
+
+	return fields.BlockIDs
+}
+
+// survivesRewind reports whether a chain the rewind keeps mined the transaction. Below lanes a block
+// ID the rewind does not delete says so, and trims are the IDs it does delete. At lanes a record
+// mined since the switch lists no block, so the lane rows of the chain ending at the target say, and
+// a position they cannot judge is an error.
+func (e *env) survivesRewind(ctx context.Context, txHash *chainhash.Hash, data *meta.Data, pf *preflightResult) (survives bool, trims []uint32, err error) {
+	if pf.judge == nil {
+		deleted, surviving := pf.partitionBlockIDs(data.BlockIDs)
+
+		return len(surviving) > 0, deleted, nil
+	}
+
+	place := pf.judge.PlaceWait(ctx, data.LanePosition)
+	if place.Mined {
+		return true, nil, nil
+	}
+
+	reason := place.Unjudged
+	if place.Rowless {
+		reason = "a block of the chain has no lane rows"
+	}
+
+	if reason != "" {
+		return false, nil, errors.NewProcessingError("the lane index cannot tell whether transaction %s at lane position %d is mined on the chain the rewind keeps (%s); the rewind stops rather than guess, and a rerun after the cause is fixed finishes it",
+			txHash.String(), data.LanePosition, reason)
+	}
+
+	return false, nil, nil
+}
+
 // maxUnrecordedInputsListed is how many of the refused transactions refuseUnrecordedInputs names.
 const maxUnrecordedInputsListed = 5
 
@@ -95,7 +134,7 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 		height := bl.height
 
 		if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
-			meta, getErr := e.utxoStore.Get(ctx, hash, fields.Tx, fields.BlockIDs)
+			data, getErr := e.utxoStore.Get(ctx, hash, fields.Tx, pf.judgedField())
 			if getErr != nil {
 				if isNotFound(getErr) {
 					return nil
@@ -104,11 +143,12 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 				return errors.NewStorageError("failed to Get tx %s", hash.String(), getErr)
 			}
 
-			if _, survivors := pf.partitionBlockIDs(meta.BlockIDs); len(survivors) > 0 {
-				return nil
+			survives, _, judgeErr := e.survivesRewind(ctx, hash, data, pf)
+			if judgeErr != nil || survives {
+				return judgeErr
 			}
 
-			if meta.Tx != nil && utxo.RequireRecordedInputs(meta.Tx, hash) == nil {
+			if data.Tx != nil && utxo.RequireRecordedInputs(data.Tx, hash) == nil {
 				return nil
 			}
 
@@ -134,16 +174,18 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 // deleteTxWithParents implements the full helper described in the plan:
 //   - Fetches tx + metadata.
 //   - If the tx is still referenced by a surviving block, trims only the
-//     deleted block IDs (queued onto the collector).
+//     deleted block IDs (queued onto the collector). At lanes a surviving tx
+//     is left as it is.
+//   - At lanes a coinbase is left to phase 2 (deleteCoinbase).
 //   - Otherwise: unspends its inputs and removes it from its parents'
 //     conflictingChildren lists (utxo.ClearParentRefsOf), then deletes it.
 //
-// Returns (acted, err) where `acted` is true iff the tx was deleted or
-// trimmed.
+// Returns (acted, err) where `acted` is true iff the tx was deleted or,
+// below lanes, kept for a surviving block.
 func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector) (bool, error) {
-	meta, err := e.utxoStore.Get(ctx, txHash,
+	data, err := e.utxoStore.Get(ctx, txHash,
 		fields.Tx,
-		fields.BlockIDs,
+		pf.judgedField(),
 		fields.Conflicting,
 	)
 	if err != nil {
@@ -154,9 +196,22 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		return false, errors.NewStorageError("failed to Get tx %s", txHash.String(), err)
 	}
 
-	deletedHits, survivors := pf.partitionBlockIDs(meta.BlockIDs)
+	// At lanes no mined write clears a coinbase's unmined marker, so utxoset's iterator hands phase 1
+	// coinbases. Phase 2's deleteCoinbase deletes those of the blocks it rewinds.
+	if pf.judge != nil && data.Tx != nil && data.Tx.IsCoinbase() {
+		return false, nil
+	}
 
-	if len(survivors) > 0 {
+	survives, deletedHits, err := e.survivesRewind(ctx, txHash, data, pf)
+	if err != nil {
+		return false, err
+	}
+
+	if survives {
+		if pf.judge != nil {
+			return false, nil
+		}
+
 		// Tx is still on at least one surviving block. Trim BlockIDs rather
 		// than deleting.
 		if len(deletedHits) > 0 {
@@ -173,7 +228,7 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	// are removed before the record goes, so a stop between them leaves the transaction present and a
 	// re-run finishes it. A UTXO hash mismatch stops the rewind, as on main, rather than leaving that
 	// output spent by a deleted transaction.
-	removed, err := utxo.ClearParentRefsOf(ctx, e.utxoStore, txHash, meta.Tx, meta.Conflicting, utxo.UnspendTolerantOfNotFound)
+	removed, err := utxo.ClearParentRefsOf(ctx, e.utxoStore, txHash, data.Tx, data.Conflicting, utxo.UnspendTolerantOfNotFound)
 	if err != nil {
 		return false, err
 	}

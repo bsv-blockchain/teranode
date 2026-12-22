@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -28,13 +30,19 @@ import (
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	utxofields "github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -2354,4 +2362,498 @@ func (c *callOrder) RemoveFromConflictingChildren(ctx context.Context, removals 
 	}
 
 	return c.Store.RemoveFromConflictingChildren(ctx, removals)
+}
+
+// The lane reader rewindblockchain builds reads the SQL store itself, not a blockchain client.
+var _ lanereader.Source = (*blockchainsql.SQL)(nil)
+
+// At lanes no mined write runs, so a rewind keeps a transaction only if the chain ending at the
+// target lists its lane position, and unspends and deletes the rest.
+func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
+	for _, backend := range []struct {
+		name string
+		open func(t *testing.T, tSettings *settings.Settings) utxo.Store
+	}{
+		{"utxoset", openLanesUtxosetStore},
+		{"aerospike", openLanesAerospikeStore},
+	} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target"} {
+			t.Run(backend.name+" "+tc, func(t *testing.T) {
+				if backend.name == "utxoset" && (tc == "uncut" || tc == "cut after the first block") {
+					t.Skip("utxoset cannot unspend a deleted transaction's parents yet: bsv-blockchain/teranode#2644")
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+				t.Cleanup(cancel)
+
+				var noRowsAt uint32
+				if tc == "no lane rows at the target" {
+					noRowsAt = 2
+				}
+
+				f := newLanesRewindFixture(t, ctx, backend.open, noRowsAt)
+
+				// Every record is present and spends its output, as before the rewind.
+				untouched := map[string]string{
+					"A": "present, spends its output", "B": "present, spends its output",
+					"C": "present, spends its output", "D": "present, spends its output",
+					"E": "present, spends its output",
+				}
+
+				switch tc {
+				case "uncut":
+					coinbases := append(append([]*chainhash.Hash{}, f.keptCoinbases...), f.rewoundCoinbases...)
+
+					stats, err := f.rewind(t, ctx, f.chain, handsOutCoinbases{Store: f.store, coinbases: coinbases})
+					require.NoError(t, err)
+					require.Equal(t, 3, stats.UnminedPurged, "phase 1 purges B, C and E and leaves the coinbases to phase 2")
+
+				case "cut after the first block":
+					stats, err := f.rewind(t, ctx, &cutAfterFirstDelete{SQL: f.chain}, f.store)
+					require.ErrorContains(t, err, "cut after the first delete")
+					require.Equal(t, 1, stats.BlocksDeleted)
+
+					// An operator's rerun is a new process, which opens the blockchain store again.
+					require.NoError(t, f.chain.Close(ctx))
+					f.openChain(t)
+
+					_, err = f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "refused":
+					// D survives, so only B, which does not, is refused for its missing inputs.
+					_, err := f.rewind(t, ctx, f.chain, inputsNotRecorded{
+						Store:  inputsNotRecorded{Store: f.store, target: *f.txs["B"].TxIDChainHash()},
+						target: *f.txs["D"].TxIDChainHash(),
+					})
+					require.ErrorContains(t, err, "no recorded inputs")
+					require.ErrorContains(t, err, f.txs["B"].TxID())
+					require.NotContains(t, err.Error(), f.txs["D"].TxID())
+
+					// A record the index cannot judge stops the rewind rather than being deleted.
+					_, err = f.rewind(t, ctx, f.chain, noLanePosition{Store: f.store, target: *f.txs["B"].TxIDChainHash()})
+					require.ErrorContains(t, err, "no_position")
+					require.ErrorContains(t, err, f.txs["B"].TxID())
+
+					require.Equal(t, untouched, f.state(t, ctx))
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, uint32(4), tip.Height)
+
+					return
+
+				case "no lane rows at the target":
+					// No checkpoint, so only the lane index's own check can stop the run in preflight.
+					f.settings.ChainCfgParams.Checkpoints = nil
+
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.ErrorContains(t, err, "nothing was changed")
+					require.ErrorContains(t, err, lanereader.KindNoRows)
+
+					require.Equal(t, uint32(10), f.store.GetBlockHeight(), "phase 0 did not run")
+					require.Equal(t, untouched, f.state(t, ctx))
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, uint32(4), tip.Height)
+
+					return
+				}
+
+				require.Equal(t, map[string]string{
+					"A": "present, spends its output", // mined at the target
+					"B": "gone, output unspent",       // mined only above the target
+					"C": "gone, output unspent",       // never mined
+					"D": "present, spends its output", // mined at the target and in a fork block above it
+					"E": "gone, output unspent",       // mined only above the target
+				}, f.state(t, ctx))
+
+				for _, coinbase := range f.keptCoinbases {
+					_, err := f.store.Get(ctx, coinbase)
+					require.NoError(t, err)
+				}
+
+				for _, coinbase := range f.rewoundCoinbases {
+					_, err := f.store.Get(ctx, coinbase)
+					require.ErrorIs(t, err, errors.ErrTxNotFound)
+				}
+
+				_, tip, err := f.chain.GetBestBlockHeader(ctx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(2), tip.Height)
+			})
+		}
+	}
+}
+
+// lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to E,
+// each spending the output of its letter's index.
+type lanesRewindFixture struct {
+	settings         *settings.Settings
+	chainSettings    *settings.Settings
+	chainURL         *url.URL
+	chain            *blockchainsql.SQL
+	store            utxo.Store
+	subtrees         *memory.Memory
+	funding          *bt.Tx
+	txs              map[string]*bt.Tx
+	keptCoinbases    []*chainhash.Hash
+	rewoundCoinbases []*chainhash.Hash
+}
+
+// openChain opens the blockchain store on the fixture's database file.
+func (f *lanesRewindFixture) openChain(t *testing.T) {
+	t.Helper()
+
+	chain, err := blockchainsql.New(logger(), f.chainURL, f.chainSettings)
+	require.NoError(t, err)
+
+	// A write right after New can meet the write lock of the rebuild New starts.
+	require.NoError(t, chain.WaitForMainChainRebuild(t.Context()))
+
+	// A test that closed this store and opened another must not close it twice.
+	t.Cleanup(func() {
+		if f.chain == chain {
+			_ = chain.Close(context.Background())
+		}
+	})
+
+	f.chain = chain
+}
+
+// newLanesRewindFixture stores no lane rows for the main block at height noRowsAt, 0 for none.
+func newLanesRewindFixture(t *testing.T, ctx context.Context,
+	open func(t *testing.T, tSettings *settings.Settings) utxo.Store, noRowsAt uint32) *lanesRewindFixture {
+	t.Helper()
+
+	off := test.CreateBaseTestSettings(t)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, off, nil) })
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.BatcherDrainMode = true
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	tSettings.DataFolder = t.TempDir()
+
+	f := &lanesRewindFixture{store: open(t, tSettings), subtrees: memory.New(), txs: map[string]*bt.Tx{}}
+
+	// A checkpoint above the chain makes the rewind check recorded inputs. Only the rewind's copy of
+	// the settings has it, not the store's.
+	rewindSettings := *tSettings
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: 10, Hash: &chainhash.Hash{1}}}
+	rewindSettings.ChainCfgParams = &params
+	f.settings = &rewindSettings
+
+	bcURL, err := url.Parse("sqlite:///lanesrewind")
+	require.NoError(t, err)
+
+	f.chainURL, f.chainSettings = bcURL, tSettings
+	f.openChain(t)
+
+	coinbase := func(salt byte, outputs int) *bt.Tx {
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(strings.Repeat("0", 64), 0xffffffff, "", 0))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, salt, 0x00, 0x00, salt})
+
+		for range outputs {
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000))
+		}
+
+		require.True(t, tx.IsCoinbase())
+
+		return tx
+	}
+
+	f.funding = coinbase(1, 5)
+
+	for vout, name := range []string{"A", "B", "C", "D", "E"} {
+		tx := bt.NewTx()
+		require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+			TxIDHash:      f.funding.TxIDChainHash(),
+			Vout:          uint32(vout),
+			LockingScript: f.funding.Outputs[vout].LockingScript,
+			Satoshis:      f.funding.Outputs[vout].Satoshis,
+		}))
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+		f.txs[name] = tx
+	}
+
+	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	// block stores a block above parent with the named transactions, its lane map rows, and its
+	// coinbase's record, with no mined write, as at lanes.
+	block := func(parent *chainhash.Hash, height uint32, cb *bt.Tx, names ...string) *model.Block {
+		b := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1700000000 + height,
+				Nonce:          uint32(cb.Inputs[0].UnlockingScript.Bytes()[1]),
+				HashPrevBlock:  parent,
+				HashMerkleRoot: cb.TxIDChainHash(),
+				Bits:           *bits,
+			},
+			CoinbaseTx:       cb,
+			TransactionCount: uint64(len(names) + 1),
+		}
+
+		var taken []uint64
+
+		if len(names) > 0 {
+			nodes := make([]subtreeNode, 0, len(names))
+			for _, name := range names {
+				nodes = append(nodes, subtreeNode{hash: *f.txs[name].TxIDChainHash(), fee: 1, size: uint64(f.txs[name].Size())})
+				taken = append(taken, positions[name])
+			}
+
+			root := makeSubtreeAndStore(t, ctx, blobStoreSet{store: f.subtrees}, nodes)
+			b.Header.HashMerkleRoot = root
+			b.Subtrees = []*chainhash.Hash{root}
+		}
+
+		id, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
+		require.NoError(t, err)
+
+		rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(id))
+		require.NoError(t, err)
+
+		if len(taken) > 0 {
+			txRows, err := lane.BuildMapRows(1, roaring64.BitmapOf(taken...))
+			require.NoError(t, err)
+
+			rows = append(txRows, rows...)
+		}
+
+		if height != noRowsAt {
+			require.NoError(t, f.chain.InsertLaneMapRows(ctx, uint32(id), rows))
+		}
+
+		_, _, err = f.store.SpendAndCreate(ctx, cb, height, utxo.WithCreateOnly(),
+			utxo.WithCaller(utxo.CallerBlockAssembly), utxo.WithLanePosition(lane.CoinbasePosition(uint32(id))))
+		require.NoError(t, err)
+
+		record, err := f.store.Get(ctx, cb.TxIDChainHash(), utxofields.UnminedSince)
+		require.NoError(t, err)
+		require.NotZero(t, record.UnminedSince, "no mined write clears a coinbase's unmined marker at lanes")
+
+		return b
+	}
+
+	cb2, cb3, cb4, cbFork := coinbase(2, 1), coinbase(3, 1), coinbase(4, 1), coinbase(5, 1)
+
+	block1 := block(tSettings.ChainCfgParams.GenesisHash, 1, f.funding)
+	block2 := block(block1.Hash(), 2, cb2, "A", "D")
+	block3 := block(block2.Hash(), 3, cb3, "E")
+	block(block3.Hash(), 4, cb4, "B")
+	block(block2.Hash(), 3, cbFork, "D")
+
+	f.keptCoinbases = []*chainhash.Hash{f.funding.TxIDChainHash(), cb2.TxIDChainHash()}
+	f.rewoundCoinbases = []*chainhash.Hash{cb3.TxIDChainHash(), cb4.TxIDChainHash(), cbFork.TxIDChainHash()}
+
+	require.NoError(t, f.store.SetBlockHeight(10))
+
+	for name, tx := range f.txs {
+		_, _, err = f.store.SpendAndCreate(ctx, tx, 3, utxo.WithLanePosition(lane.Pack(1, positions[name])))
+		require.NoError(t, err, name)
+	}
+
+	require.NoError(t, f.chain.SetFSMState(ctx, "IDLE"))
+
+	return f
+}
+
+// rewind runs the CLI's entry point down to height 2, and fails the test if it does not return.
+func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blockchain_store.Store, store utxo.Store) (*Stats, error) {
+	t.Helper()
+
+	var (
+		stats *Stats
+		err   error
+	)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		stats, err = Rewind(ctx, logger(), f.settings, Options{
+			TargetHeight: 2,
+			AssumeYes:    true,
+			Verify:       true,
+			Stores:       &Stores{Blockchain: chain, UTXO: store, Subtree: f.subtrees},
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Minute):
+		t.Fatal("the rewind did not return")
+	}
+
+	return stats, err
+}
+
+// state is each of A to D's record and what holds the output it spends.
+func (f *lanesRewindFixture) state(t *testing.T, ctx context.Context) map[string]string {
+	t.Helper()
+
+	state := map[string]string{}
+
+	for vout, name := range []string{"A", "B", "C", "D", "E"} {
+		hash := f.txs[name].TxIDChainHash()
+
+		record := "present"
+		if _, err := f.store.Get(ctx, hash); err != nil {
+			require.ErrorIs(t, err, errors.ErrTxNotFound, name)
+
+			record = "gone"
+		}
+
+		utxoHash, err := util.UTXOHashFromOutput(f.funding.TxIDChainHash(), f.funding.Outputs[vout], uint32(vout))
+		require.NoError(t, err)
+
+		spend, err := f.store.GetSpend(ctx, &utxo.Spend{TxID: f.funding.TxIDChainHash(), Vout: uint32(vout), UTXOHash: utxoHash})
+		require.NoError(t, err, name)
+
+		switch {
+		case spend.SpendingData == nil:
+			state[name] = record + ", output unspent"
+		case spend.SpendingData.TxID.IsEqual(hash):
+			state[name] = record + ", spends its output"
+		default:
+			state[name] = record + ", output spent by another"
+		}
+	}
+
+	return state
+}
+
+// openLanesUtxosetStore is a utxoset store on PostgreSQL at lanes, its lane columns installed as
+// prepare-lane-schema does.
+func openLanesUtxosetStore(t *testing.T, tSettings *settings.Settings) utxo.Store {
+	t.Helper()
+
+	dsn, cleanup, err := postgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	shadow := *tSettings
+	shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	s, err := utxoset.New(context.Background(), logger(), &shadow, u)
+	require.NoError(t, err)
+	require.NoError(t, s.PrepareLaneSchema(context.Background()))
+	require.NoError(t, s.Close(context.Background()))
+
+	s, err = utxoset.New(context.Background(), logger(), tSettings, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	return s
+}
+
+func openLanesAerospikeStore(t *testing.T, tSettings *settings.Settings) utxo.Store {
+	t.Helper()
+
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	s, err := utxoaerospike.New(context.Background(), logger(), tSettings, u)
+	require.NoError(t, err)
+
+	return s
+}
+
+// cutAfterFirstDelete is the SQL store with GetBlock failing once a block has been deleted, so a
+// rewind stops before it reaches the second block's subtree files.
+type cutAfterFirstDelete struct {
+	*blockchainsql.SQL
+
+	deletes int
+}
+
+func (s *cutAfterFirstDelete) DeleteBlock(ctx context.Context, hash *chainhash.Hash) error {
+	err := s.SQL.DeleteBlock(ctx, hash)
+	if err == nil {
+		s.deletes++
+	}
+
+	return err
+}
+
+func (s *cutAfterFirstDelete) GetBlock(ctx context.Context, hash *chainhash.Hash) (*model.Block, uint32, error) {
+	if s.deletes > 0 {
+		return nil, 0, errors.NewStorageError("cut after the first delete")
+	}
+
+	return s.SQL.GetBlock(ctx, hash)
+}
+
+// noLanePosition reads target's record without its lane position.
+type noLanePosition struct {
+	utxo.Store
+
+	target chainhash.Hash
+}
+
+func (s noLanePosition) Get(ctx context.Context, hash *chainhash.Hash, fields ...utxofields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, fields...)
+	if err == nil && data != nil && *hash == s.target {
+		copied := *data
+		copied.LanePosition = lane.None
+		data = &copied
+	}
+
+	return data, err
+}
+
+// handsOutCoinbases is a store whose unmined iterator returns the coinbases too, as utxoset's does
+// at lanes, where no mined write clears their marker. Aerospike's iterator skips them.
+type handsOutCoinbases struct {
+	utxo.Store
+
+	coinbases []*chainhash.Hash
+}
+
+func (s handsOutCoinbases) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	inner, err := s.Store.GetUnminedTxIterator()
+	if err != nil {
+		return nil, err
+	}
+
+	batch := make([]*utxo.UnminedTransaction, 0, len(s.coinbases))
+	for _, hash := range s.coinbases {
+		batch = append(batch, &utxo.UnminedTransaction{Node: &gosubtree.Node{Hash: *hash}})
+	}
+
+	return &firstBatchIterator{UnminedTxIterator: inner, first: batch}, nil
+}
+
+// firstBatchIterator returns first before the batches of the iterator it wraps.
+type firstBatchIterator struct {
+	utxo.UnminedTxIterator
+
+	first []*utxo.UnminedTransaction
+}
+
+func (it *firstBatchIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction, error) {
+	if batch := it.first; len(batch) > 0 {
+		it.first = nil
+
+		return batch, nil
+	}
+
+	return it.UnminedTxIterator.Next(ctx)
 }

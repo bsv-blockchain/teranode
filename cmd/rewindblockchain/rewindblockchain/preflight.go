@@ -6,11 +6,16 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
+
+// laneIndexWait bounds the wait for the lane index's first load at lanes.
+const laneIndexWait = 2 * time.Minute
 
 // preflightResult holds everything the phases need to know up-front.
 type preflightResult struct {
@@ -26,6 +31,10 @@ type preflightResult struct {
 	// refuses to raise it; Phase 4 asserts it never went up.
 	persisterHeight      uint32
 	persisterHeightKnown bool
+
+	// judge answers, at utxostore_laneMigration lanes, whether the chain ending at the target mined
+	// a lane position; nil below lanes.
+	judge *lanereader.ParentJudge
 }
 
 // blockToDelete is one row from the enumeration query, preserving processing
@@ -130,6 +139,12 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 		persisterHeightKnown: persisterHeightKnown,
 	}
 
+	// 6a. At lanes the lane rows say which transactions survive. They are loaded before phase 0
+	// writes anything, and in a dry run too.
+	if err = e.loadLaneJudge(ctx, res); err != nil {
+		return nil, err
+	}
+
 	// 6b. A transaction whose parents' spends cannot be undone stops the run here, before phase 0
 	// writes anything, and in a dry run too.
 	if err = e.refuseUnrecordedInputs(ctx, res); err != nil {
@@ -144,6 +159,40 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	}
 
 	return res, nil
+}
+
+// loadLaneJudge sets pf.judge at utxostore_laneMigration lanes, on the chain ending at the target:
+// on the tip's chain a transaction mined only in a rewound block would read as mined. The lane
+// reader it starts follows the chain until ctx ends.
+func (e *env) loadLaneJudge(ctx context.Context, pf *preflightResult) error {
+	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
+	reader := lanereader.Start(ctx, e.logger, e.settings, e.blockchainStore)
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneIndexWait)
+	defer cancel()
+
+	for reader.Snapshot() == nil {
+		select {
+		case <-waitCtx.Done():
+			return errors.NewServiceUnavailableError("the lane index did not load within %s; nothing was changed", laneIndexWait)
+		case <-time.After(time.Second):
+		}
+	}
+
+	judge := reader.ParentJudge(ctx, *pf.targetHash)
+
+	// A judge that can answer "not mined" for no position would stop the rewind after phase 0.
+	if reason := judge.Unjudgeable(); reason != "" {
+		return errors.NewProcessingError("the lane index cannot tell what the chain ending at the target block %s (height %d) did not mine (%s); nothing was changed",
+			pf.targetHash.String(), pf.target, reason)
+	}
+
+	pf.judge = judge
+
+	return nil
 }
 
 // refuseBelowStampBoundary refuses a target that would leave the highest stamped height less
