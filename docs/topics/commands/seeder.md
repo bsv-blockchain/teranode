@@ -91,14 +91,19 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    take one run of positions. A second coinbase record at one height is
    refused. A compressed set in a directory of two or more pieces is counted
    piece by piece, up to 8 pieces (or `GOMAXPROCS`, if lower) at once. A record
-   can run from one piece into the next, so a worker finds the first place in
-   its piece where 16 whole records in a row parse, keeps the bytes before it
-   and the bytes of the last record the piece cuts short, and the seeder checks
-   that each piece's end and the next piece's start make whole records, and
-   that the footer matches the totals. When any of that fails, or a piece
-   cannot be read, the seeder logs a warning with the reason and counts the
-   whole set in one pass, which gives the answer or the error. A plain file or
-   one compressed file is counted in one pass. The import and its checksum are
+   can run from one piece into the next, whatever its size, so a worker guesses
+   where its piece's first record starts (the first place where 16 whole records
+   in a row parse, within the first 64 MiB), counts from there, and reads on into
+   the next piece to finish the record the piece cuts short. That shows where the
+   next piece's first record really starts. A piece whose guess is not that place,
+   or that had none, is counted again from that place, which costs the time of
+   reading that piece alone, and a piece inside one record counts nothing. The
+   seeder also checks that the footer matches the totals. When a piece cannot be
+   read, a record is damaged or the footer does not match, the seeder logs a
+   warning with the reason and counts the whole set in one pass, which gives the
+   answer or the error. So does a set whose pieces would need counters of over
+   1 GiB together, without a warning. A plain file or one compressed file is
+   counted in one pass. The import and its checksum are
    unchanged: the import still hashes every byte it reads, in its own passes.
 3. Creates the blocks height index (`idx_height`) if the blockchain store is
    Postgres opened in seeder mode, which skips the indexes, then reads the ID

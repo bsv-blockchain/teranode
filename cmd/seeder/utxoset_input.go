@@ -633,8 +633,9 @@ func readAndVerifyUTXOSetFile(ctx context.Context, path, expected string) (*utxo
 
 const (
 	// countHeadStart is the first size of the buffer a piece's first record start is looked for
-	// in; the buffer doubles up to countHeadMax. countHeadMax is also the most bytes a record may
-	// hold for the side-by-side count, and the most that count keeps of a piece's head or tail.
+	// in; the buffer doubles up to countHeadMax. countHeadMax bounds that search only: a record
+	// may hold any number of bytes, and a piece whose first record starts further in is counted
+	// from where the record before it ends.
 	countHeadStart = 1 << 20
 	countHeadMax   = 64 << 20
 
@@ -732,35 +733,86 @@ func findRecordStart(b []byte, tipHeight uint32, budget *int) (int, bool) {
 	return 0, false
 }
 
-// errRecordTooLong is what a recordTracker returns when the bytes since its last mark pass its limit.
-var errRecordTooLong = errors.NewProcessingError("a record holds more than %d bytes", countHeadMax)
+// countStreamError is a fault of the bytes a count reads and not of the records in them: a piece
+// that cannot be opened or read, a damaged zstd frame, a cancelled context.
+type countStreamError struct{ err error }
 
-// recordTracker passes reads through and keeps the bytes read since mark, which a record reader
-// that gives up on a record cut short does not return, up to limit: a read that would pass it
-// fails instead, so a wrong record start or a bogus length cannot make one record hold a whole
-// piece.
-type recordTracker struct {
-	r       io.Reader
-	kept    []byte
-	limit   int
-	tooLong bool // a read passed limit
+func (e *countStreamError) Error() string { return e.err.Error() }
+
+func (e *countStreamError) Unwrap() error { return e.err }
+
+// isStreamError reports whether err is a countStreamError as a stream or a walk returned it: the
+// package's errors.As does not look past the first teranode error in a chain, which a stream error wraps.
+func isStreamError(err error) bool {
+	_, ok := err.(*countStreamError) //nolint:errorlint // the type itself, as returned
+
+	return ok
 }
 
-func (t *recordTracker) Read(p []byte) (int, error) {
-	n, err := t.r.Read(p)
+// recordSource is a stream of records from which the bytes of a script can be skipped. Read gives
+// io.EOF only at the end of the stream, and Discard io.ErrUnexpectedEOF when it ends before n bytes.
+// Any other error is a countStreamError.
+type recordSource interface {
+	io.Reader
+	Discard(n int64) error
+}
 
-	if len(t.kept)+n > t.limit {
-		t.tooLong = true
+// walkedRecord is what the count of a record needs: its height and coinbase flag, and the number of
+// outputs it holds.
+type walkedRecord struct {
+	height   uint32
+	coinbase bool
+	outputs  uint32
+}
 
-		return 0, errRecordTooLong
+// walkRecord reads the record at the start of src and skips its scripts, holding nothing of it, so a
+// record of any size takes no memory. It refuses what utxopersister.ReadUTXOWrapperFrame refuses and
+// nothing else, and returns what it returns at the end of the stream: io.EOF when no byte is left,
+// and *utxopersister.ErrRecordBoundary, holding the bytes, when exactly utxopersister.FooterSize are.
+// A record the stream ends in is an error; so is any error src gives. header is scratch space.
+func walkRecord(src recordSource, header *[recordHeaderBytes]byte) (walkedRecord, error) {
+	n, err := io.ReadFull(src, header[:32])
+	if err != nil {
+		if err == io.EOF {
+			return walkedRecord{}, io.EOF
+		}
+
+		if n == utxopersister.FooterSize && err == io.ErrUnexpectedEOF {
+			boundary := &utxopersister.ErrRecordBoundary{}
+			copy(boundary.FooterBytes[:], header[:utxopersister.FooterSize])
+
+			return walkedRecord{}, boundary
+		}
+
+		return walkedRecord{}, cutShort(err, "txid")
 	}
 
-	t.kept = append(t.kept, p[:n]...)
+	if _, err = io.ReadFull(src, header[32:recordHeaderBytes]); err != nil {
+		return walkedRecord{}, cutShort(err, "height and number of outputs")
+	}
 
-	return n, err
+	encodedHeight := binary.LittleEndian.Uint32(header[32:36])
+	rec := walkedRecord{height: encodedHeight >> 1, coinbase: encodedHeight&1 == 1, outputs: binary.LittleEndian.Uint32(header[36:40])}
+
+	for range rec.outputs {
+		if _, err = io.ReadFull(src, header[:recordOutputBytes]); err != nil {
+			return walkedRecord{}, cutShort(err, "output")
+		}
+
+		if err = src.Discard(int64(binary.LittleEndian.Uint32(header[12:16]))); err != nil {
+			return walkedRecord{}, cutShort(err, "script")
+		}
+	}
+
+	return rec, nil
 }
 
-// mark forgets the bytes read so far: the record they hold was read whole.
-func (t *recordTracker) mark() {
-	t.kept = t.kept[:0]
+// cutShort is the error for a record the stream ends in, in the part of it named what, or err itself
+// when the stream failed.
+func cutShort(err error, what string) error {
+	if isStreamError(err) {
+		return err
+	}
+
+	return errors.NewProcessingError("the set ends inside the %s of a record", what)
 }

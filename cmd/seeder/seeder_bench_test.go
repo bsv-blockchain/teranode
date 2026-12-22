@@ -319,7 +319,7 @@ func benchSeedCount(b *testing.B, path string, workers int) {
 	require.NoError(b, err)
 
 	for i := 0; i < b.N; i++ {
-		_, _, err = countSeedPieces(ctx, pieces, tipHeight, min(workers, len(pieces)))
+		_, _, _, err = countSeedPieces(ctx, pieces, tipHeight, min(workers, len(pieces)))
 		require.NoError(b, err)
 	}
 }

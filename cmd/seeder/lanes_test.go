@@ -1,10 +1,12 @@
 package seeder
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/url"
 	"os"
@@ -2903,7 +2905,8 @@ func writeSnapshotPieces(t testing.TB, data []byte, cuts ...int) string {
 
 // requireSideBySideLayout counts the pieces at path side by side and in one pass, and requires that the
 // first took the count, and that the layouts match field for field, as does the layout countSeedLayout gives.
-func requireSideBySideLayout(t *testing.T, path string, records int) {
+// With again of zero or more, it also requires the log to say that many pieces were counted again.
+func requireSideBySideLayout(t *testing.T, path string, records, again int) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -2918,6 +2921,10 @@ func requireSideBySideLayout(t *testing.T, path string, records int) {
 	require.NoError(t, err, "the count side by side must not give way")
 	require.True(t, taken)
 	require.Equal(t, serial, layout)
+
+	if again >= 0 {
+		require.Contains(t, logger.infos[0], fmt.Sprintf("(%d counted again from the previous piece's end)", again))
+	}
 
 	got, err := countSeedLayout(ctx, logger, path)
 	require.NoError(t, err)
@@ -2958,7 +2965,7 @@ func TestCountSeedLayoutParallelMatchesSerial(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			path := writeSnapshotPieces(t, s.data, s.starts[c.first]+c.delta, s.starts[c.first+150]+c.delta, s.starts[c.first+300]+c.delta)
 
-			requireSideBySideLayout(t, path, len(s.records))
+			requireSideBySideLayout(t, path, len(s.records), -1)
 		})
 	}
 
@@ -2977,7 +2984,35 @@ func TestCountSeedLayoutParallelMatchesSerial(t *testing.T) {
 			}
 
 			t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
-				requireSideBySideLayout(t, writeSnapshotPieces(t, s.data, at...), len(s.records))
+				requireSideBySideLayout(t, writeSnapshotPieces(t, s.data, at...), len(s.records), -1)
+			})
+		}
+	})
+
+	// Cuts through a record bigger than the biggest buffer a start is looked for in, and elsewhere.
+	t.Run("random cut points through a big record", func(t *testing.T) {
+		// With the steps lowered, a piece that starts in the record gives up its search at once.
+		defer func(steps int) { countStartSteps = steps }(countStartSteps)
+
+		countStartSteps = 1 << 20
+
+		records := bigScriptRecords(300, 100, 10, 7<<20)
+		big := newPieceSnapshot(t, records)
+		rng := rand.New(rand.NewSource(20261222)) //nolint:gosec // a fixed test sequence
+
+		for trial := range 16 {
+			cuts := make([]int, 1, 5)
+			cuts[0] = big.starts[100] + rng.Intn(big.starts[101]-big.starts[100]+1)
+
+			for range rng.Intn(4) {
+				record := 20 + rng.Intn(260)
+				cuts = append(cuts, big.starts[record]+rng.Intn(big.starts[record+1]-big.starts[record]+1))
+			}
+
+			slices.Sort(cuts)
+
+			t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
+				requireSideBySideLayout(t, writeSnapshotPieces(t, big.data, cuts...), len(records), -1)
 			})
 		}
 	})
@@ -3004,13 +3039,86 @@ func TestCountSeedLayoutParallelMatchesSerial(t *testing.T) {
 		records[100].UTXOs[0].Script = bytes.Repeat([]byte{0xAB}, 3<<20)
 		big := newPieceSnapshot(t, records)
 
-		requireSideBySideLayout(t, writeSnapshotPieces(t, big.data, big.starts[100]+100), len(records))
+		requireSideBySideLayout(t, writeSnapshotPieces(t, big.data, big.starts[100]+100), len(records), -1)
 	})
 }
 
-// A count that cannot be made side by side gives way to the count in one pass, which gives the answer,
-// and the reason is logged once.
-func TestCountSeedLayoutParallelGivesWay(t *testing.T) {
+// bigScriptRecords is n records with the record at index big holding outputs outputs of scripts of
+// size bytes each, which compress to nothing.
+func bigScriptRecords(n, big, outputs, size int) []*utxopersister.UTXOWrapper {
+	records := pieceSnapshotRecords(n)
+	script := bytes.Repeat([]byte{0xAB}, size)
+	records[big].UTXOs = nil
+
+	for j := range outputs {
+		records[big].UTXOs = append(records[big].UTXOs, &utxopersister.UTXO{Index: uint32(j), Value: 1, Script: script}) //nolint:gosec // a test index
+	}
+
+	return records
+}
+
+// A record bigger than the 64 MiB the search for a piece's first record start reads is counted side
+// by side, wherever the cuts fall in it, and the pieces it runs over are counted again or dropped.
+func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
+	withCountWorkers(t, 3)
+
+	records := bigScriptRecords(600, 310, 10, 7<<20)
+	s := newPieceSnapshot(t, records)
+	require.Greater(t, s.starts[311]-s.starts[310], countHeadMax)
+
+	cases := []struct {
+		name  string
+		cuts  []int
+		again int
+	}{
+		// The piece after the cut starts 69 MiB before the next record: past what its guess reads.
+		{"a record that runs from one piece into the next", []int{s.starts[310] + 1<<20}, 1},
+		{"a record inside one piece", []int{s.starts[100] + 17, s.starts[500] + 17}, 0},
+		{"pieces inside one record", []int{s.starts[310] + 1<<20, s.starts[310] + 20<<20, s.starts[310] + 40<<20}, 0},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			requireSideBySideLayout(t, writeSnapshotPieces(t, s.data, c.cuts...), len(records), c.again)
+		})
+	}
+
+	// The skip of a script bigger than countDiscardChunk looks at the context between chunks.
+	t.Run("a skip stops when its context is cancelled", func(t *testing.T) {
+		pieces := mustPieces(t, writeSnapshotPieces(t, s.data, s.starts[310]+1<<20))
+
+		worker, err := newCountWorker(200)
+		require.NoError(t, err)
+
+		defer worker.close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		chain := &pieceChain{ctx: ctx, worker: worker, pieces: pieces}
+
+		defer chain.close()
+
+		require.NoError(t, chain.open(1))
+		cancel()
+		require.ErrorIs(t, chain.Discard(countDiscardChunk+1), context.Canceled)
+	})
+}
+
+// fakeRecords is n records of height 9 and one output with a one byte script, which parse and look
+// right as the start of a set, 57 bytes each.
+func fakeRecords(n int) []byte {
+	fake := make([]byte, 0, 57*n)
+
+	for i := range n {
+		fake = append(fake, (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte{byte(i)}), Height: 9,
+			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1, Script: []byte{0x51}}}}).Bytes()...)
+	}
+
+	return fake
+}
+
+// A piece whose first record start cannot be told, or is told wrong, is counted again from where the
+// record before it ends, and the layout is still the one the count in one pass gives.
+func TestCountSeedLayoutParallelCountsAgain(t *testing.T) {
 	withCountWorkers(t, 3)
 
 	s := newPieceSnapshot(t, pieceSnapshotRecords(600))
@@ -3018,16 +3126,35 @@ func TestCountSeedLayoutParallelGivesWay(t *testing.T) {
 
 	// A carrier record whose script holds 20 records that parse and look right, and ends where the
 	// carrier does. A piece cut at the start of its script has a first start that is wrong.
-	fake := make([]byte, 0, 2000)
-
-	for i := range 20 {
-		fake = append(fake, (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte{byte(i)}), Height: 9,
-			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1, Script: []byte{0x51}}}}).Bytes()...)
-	}
-
 	records := pieceSnapshotRecords(600)
-	records[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: fake}}
+	records[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: fakeRecords(20)}}
 	carrier := newPieceSnapshot(t, records)
+
+	// A carrier whose script holds 19 such records and a 20th whose script is as long as records 201
+	// to 207, which the carrier does not hold: from the start of the script, the walk ends in the next
+	// piece at another place than the walk from the record's true start does.
+	longFake := func(skipped int) *pieceSnapshot {
+		script := fakeRecords(19)
+		last := (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte{19}), Height: 9,
+			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1}}}).Bytes()
+		script = append(script, last...)
+
+		records := pieceSnapshotRecords(600)
+		records[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: script}}
+		first := newPieceSnapshot(t, records)
+
+		binary.LittleEndian.PutUint32(script[len(script)-4:], uint32(first.starts[201+skipped]-first.starts[201])) //nolint:gosec // a test length
+
+		return newPieceSnapshot(t, records)
+	}
+	long := longFake(7)
+
+	// A carrier whose script holds 16 such records and a 17th at a height above the tip: from the start
+	// of the script, the count of the piece fails on a record.
+	failing := pieceSnapshotRecords(600)
+	failing[200].UTXOs = []*utxopersister.UTXO{{Index: 0, Value: 1, Script: append(fakeRecords(16),
+		(&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte{16}), Height: 250, UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1, Script: []byte{0x51}}}}).Bytes()...)}}
+	failingSnapshot := newPieceSnapshot(t, failing)
 
 	// A script of outputs that look like a record at every 24th offset, in a piece the cut starts inside.
 	// The budget is lowered so that the search for a start in it gives up at once.
@@ -3039,44 +3166,38 @@ func TestCountSeedLayoutParallelGivesWay(t *testing.T) {
 	hostileSnapshot := newPieceSnapshot(t, hostile)
 
 	cases := []struct {
-		name   string
-		path   string
-		reason string
+		name  string
+		path  string
+		again int
 	}{
-		{"a piece that looks like records at every offset", writeSnapshotPieces(t, hostileSnapshot.data, hostileSnapshot.starts[200]+100), "no record start found within"},
-		{"a piece smaller than one record", writeSnapshotPieces(t, s.data, s.starts[200]+10, s.starts[200]+20), "the piece ends after"},
-		{"a piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[200], s.starts[210]), "the piece ends after"},
-		{"a last piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[300], s.starts[590]), "the piece ends after"},
-		{"a last piece of the footer alone", writeSnapshotPieces(t, s.data, s.starts[300], footer), "the piece ends after"},
-		{"a cut inside the footer", writeSnapshotPieces(t, s.data, s.starts[300], footer+8), "the piece ends after"},
+		{"a piece that looks like records at every offset", writeSnapshotPieces(t, hostileSnapshot.data, hostileSnapshot.starts[200]+100), 1},
+		// The record the pieces share is counted by the first, and the piece between has no record.
+		{"a piece smaller than one record", writeSnapshotPieces(t, s.data, s.starts[200]+10, s.starts[200]+20), 0},
+		{"a piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[200], s.starts[210]), 1},
+		// Record 301 has no output, which the search for a start refuses, so a piece that starts at 300 is
+		// counted again whatever follows it.
+		{"a last piece of fewer than 16 records", writeSnapshotPieces(t, s.data, s.starts[300], s.starts[590]), 2},
+		{"a last piece of the footer alone", writeSnapshotPieces(t, s.data, s.starts[300], footer), 2},
+		{"a cut inside the footer", writeSnapshotPieces(t, s.data, s.starts[300], footer+8), 1},
 		// The first start found in the second piece is the one inside the carrier's script.
-		{"scripts that look like records at the start of a piece", writeSnapshotPieces(t, carrier.data, carrier.starts[200]+56), "do not make whole records"},
+		{"scripts that look like records at the start of a piece", writeSnapshotPieces(t, carrier.data, carrier.starts[200]+56), 1},
+		{"a wrong start whose count fails on a record", writeSnapshotPieces(t, failingSnapshot.data, failingSnapshot.starts[200]+56), 1},
+		// The pieces between are cut inside the carrier's script, and hold records of its fake ones.
+		{"a piece that is all of one record's script", writeSnapshotPieces(t, carrier.data, carrier.starts[200]+56, carrier.starts[200]+56+len(fakeRecords(20))), 0},
+		{"an empty piece", writeSnapshotPieces(t, s.data, s.starts[200], s.starts[200]), 0},
+		{"a wrong start whose record ends elsewhere in the next piece", writeSnapshotPieces(t, long.data, long.starts[200]+56, long.starts[205]+17, long.starts[400]+17), 1},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			ctx := context.Background()
-
-			serial, err := countSeedLayoutSerial(ctx, c.path)
-			require.NoError(t, err)
-
-			_, taken, parErr := countSeedLayoutParallel(ctx, ulogger.TestLogger{}, c.path)
-			require.False(t, taken)
-			require.ErrorContains(t, parErr, c.reason)
-
-			logger := &recordingLogger{}
-			got, err := countSeedLayout(ctx, logger, c.path)
-			require.NoError(t, err)
-			require.Equal(t, serial, got)
-			require.Len(t, logger.warns, 1)
-			require.Contains(t, logger.warns[0], c.reason)
-			require.Empty(t, logger.infos)
+			requireSideBySideLayout(t, c.path, len(s.records), c.again)
 		})
 	}
 }
 
 // The steps of the search for a start are one budget over all the buffer sizes: a piece whose first
-// 1.5 MiB are random bytes finds its start in the second, after the steps of the first and of the second.
+// 1.5 MiB are random bytes finds its start in the second, after the steps of the first and of the second,
+// and with fewer steps than both it finds none.
 func TestCountSeedLayoutParallelSharesItsStepsAcrossBufferSizes(t *testing.T) {
 	withCountWorkers(t, 3)
 
@@ -3091,15 +3212,37 @@ func TestCountSeedLayoutParallelSharesItsStepsAcrossBufferSizes(t *testing.T) {
 	s := newPieceSnapshot(t, records)
 	path := writeSnapshotPieces(t, s.data, s.starts[100]+60)
 
+	// Found within the steps: the piece is counted from its start. Not found: counted from where the
+	// record before it ends.
 	countStartSteps = 3 << 20
-	_, taken, err := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, path)
-	require.NoError(t, err)
-	require.True(t, taken)
+	requireSideBySideLayout(t, path, len(records), 0)
 
 	countStartSteps = 2 << 20
-	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, path)
-	require.False(t, taken)
-	require.ErrorContains(t, err, "no record start found within")
+	requireSideBySideLayout(t, path, len(records), 1)
+
+	// With the steps used up in the first megabyte, the search ends there, and the piece is not read on.
+	countStartSteps = 1 << 19
+	pieces := mustPieces(t, path)
+	tip, err := readPieceTip(pieces[0])
+	require.NoError(t, err)
+
+	worker, err := newCountWorker(tip)
+	require.NoError(t, err)
+
+	defer worker.close()
+
+	chain := &pieceChain{ctx: context.Background(), worker: worker, pieces: pieces}
+	defer chain.close()
+
+	require.NoError(t, chain.open(1))
+
+	_, found, err := worker.findStart(context.Background(), chain)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	rest, err := io.Copy(io.Discard, worker.reader)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(s.data)-(s.starts[100]+60)-countHeadStart), rest)
 }
 
 // A set the count side by side does not apply to is counted in one pass without a warning.
@@ -3166,6 +3309,45 @@ func TestCountSeedLayoutParallelAppliesToPiecesOnly(t *testing.T) {
 	_, err = countSeedLayout(context.Background(), logger, tall)
 	require.ErrorContains(t, err, "names tip height")
 	require.Empty(t, logger.warns)
+
+	// So many pieces for the tip that a counter for each would hold more than countCounterBytesMax: the
+	// one pass, with one counter, counts them, without a warning.
+	var cuts []int
+	for record := 5; record < 65; record += 5 {
+		cuts = append(cuts, s.starts[record])
+	}
+
+	atMostTip := bytes.Clone(s.data)
+	binary.LittleEndian.PutUint32(atMostTip[len(fileformat.NewHeader(fileformat.FileTypeUtxoSet).Bytes())+32:], maxSeedTipHeight)
+
+	logger = &recordingLogger{}
+	many := writeSnapshotPieces(t, atMostTip, cuts...)
+
+	layout, taken, err = countSeedLayoutParallel(context.Background(), logger, many)
+	require.NoError(t, err)
+	require.False(t, taken)
+	require.Nil(t, layout)
+
+	got, err := countSeedLayout(context.Background(), logger, many)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), got.total())
+	require.Empty(t, logger.warns)
+	require.Empty(t, logger.infos)
+
+	// The limit itself is met: four pieces of a tip of 200 hold 4 x 5 x 201 bytes.
+	defer func(limit uint64) { countCounterBytesMax = limit }(countCounterBytesMax)
+
+	four := writeSnapshotPieces(t, s.data, s.starts[20], s.starts[40], s.starts[60])
+
+	countCounterBytesMax = 4 * 5 * 201
+	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, four)
+	require.NoError(t, err)
+	require.True(t, taken)
+
+	countCounterBytesMax--
+	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, four)
+	require.NoError(t, err)
+	require.False(t, taken)
 }
 
 // What the count in one pass refuses, the count in pieces refuses with the same error: the side-by-side
@@ -3241,9 +3423,34 @@ func TestCountSeedLayoutParallelRefusesWhatSerialRefuses(t *testing.T) {
 		}, "the footer says"},
 		{"a last record cut short", func() string {
 			return writeSnapshotPieces(t, s.data[:len(s.data)-utxopersister.FooterSize-5], cuts(s)...)
-		}, "the last piece ends"},
+		}, "the set ends inside the script of a record"},
+		{"a footer cut short", func() string {
+			return writeSnapshotPieces(t, s.data[:len(s.data)-5], cuts(s)...)
+		}, "the set ends inside the txid of a record"},
+		{"a footer of 16 bytes less 16 bytes of footer", func() string {
+			return writeSnapshotPieces(t, s.data[:len(s.data)-utxopersister.FooterSize], cuts(s)...)
+		}, "the records ended without a footer"},
+		{"a last record cut in its txid", func() string {
+			return writeSnapshotPieces(t, s.data[:s.starts[599]+20], cuts(s)...)
+		}, "the set ends inside the txid of a record"},
+		{"a last record cut in its height and outputs", func() string {
+			return writeSnapshotPieces(t, s.data[:s.starts[599]+34], cuts(s)...)
+		}, "the set ends inside the height and number of outputs of a record"},
+		{"a last record cut in an output", func() string {
+			return writeSnapshotPieces(t, s.data[:s.starts[599]+recordHeaderBytes+5], cuts(s)...)
+		}, "the set ends inside the output of a record"},
+		{"a last record cut leaving 16 bytes, which a footer is", func() string {
+			return writeSnapshotPieces(t, s.data[:s.starts[599]+utxopersister.FooterSize], cuts(s)...)
+		}, "the footer says"},
 		{"a height above the tip", func() string {
 			return withRecords(func(records []*utxopersister.UTXOWrapper) { records[400].Height = 250 })
+		}, "above the tip"},
+		{"a height above the tip after the first records of a piece", func() string {
+			records := pieceSnapshotRecords(600)
+			records[220].Height = 250
+			snapshot := newPieceSnapshot(t, records)
+
+			return writeSnapshotPieces(t, snapshot.data, snapshot.starts[200], snapshot.starts[300]+17, snapshot.starts[450]+17)
 		}, "above the tip"},
 		{"two coinbases at one height in different pieces", func() string {
 			return withRecords(func(records []*utxopersister.UTXOWrapper) { coinbaseAt(100)(records); coinbaseAt(400)(records) })
@@ -3275,65 +3482,97 @@ func TestCountSeedLayoutParallelRefusesWhatSerialRefuses(t *testing.T) {
 	}
 }
 
-// A piece whose zstd frame is cut short or damaged is no end of the piece: countPiece returns an error,
-// not the bytes it left out. The later checks of the count would catch it, so the call is tested itself.
+// A piece whose zstd frame is cut short or damaged is a fault of the bytes read, not the end of a piece
+// and not a start that failed: countPiece returns it as an error, for a piece with or without a start found.
 func TestCountPieceRefusesAPieceItCannotReadToItsEnd(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261221)) //nolint:gosec // a fixed test sequence
 	records := pieceSnapshotRecords(300)
 
-	// A script of random bytes, so that the piece holds many blocks and a cut or a flip falls in one.
-	script := make([]byte, 600<<10)
-	_, err := rng.Read(script)
-	require.NoError(t, err)
+	// Scripts of random bytes, so that each piece holds many blocks and a cut or a flip falls in one,
+	// the second past the first megabyte the second piece's start is looked for in.
+	for _, record := range []int{50, 200} {
+		script := make([]byte, 4<<20)
+		_, err := rng.Read(script)
+		require.NoError(t, err)
 
-	records[50].UTXOs[0].Script = script
+		records[record].UTXOs[0].Script = script
+	}
+
 	s := newPieceSnapshot(t, records)
-	dir := writeSnapshotPieces(t, s.data, s.starts[150]+17)
-	first := filepath.Join(dir, "piece_0000.zst")
-
-	compressed, err := os.ReadFile(first)
-	require.NoError(t, err)
+	cut := s.starts[150] + 17
+	dir := writeSnapshotPieces(t, s.data, cut)
+	pieces := mustPieces(t, dir)
 
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	require.NoError(t, err)
 
 	defer dec.Close()
 
-	flipped := bytes.Clone(compressed)
-	for i := len(flipped) / 2; i < len(flipped)/2+16; i++ {
-		flipped[i] ^= 0xFF
-	}
-
-	tip, err := readPieceTip(first)
+	tip, err := readPieceTip(pieces[0])
 	require.NoError(t, err)
 
+	damage := func(compressed []byte) []byte {
+		flipped := bytes.Clone(compressed)
+		for i := len(flipped) / 2; i < len(flipped)/2+16; i++ {
+			flipped[i] ^= 0xFF
+		}
+
+		return flipped
+	}
+
 	cases := []struct {
-		name string
-		data []byte
-		err  string
+		name  string
+		index int
+		data  func(compressed []byte) []byte
+		err   string
 	}{
-		{"a piece that ends cleanly", compressed, ""},
-		{"a truncated frame", compressed[:len(compressed)/2], "reading the records"},
-		{"a damaged frame", flipped, "reading the records"},
+		{"a first piece that ends cleanly", 0, func(c []byte) []byte { return c }, ""},
+		{"a first piece with a truncated frame", 0, func(c []byte) []byte { return c[:len(c)/2] }, "reading the records"},
+		{"a first piece with a damaged frame", 0, damage, "reading the records"},
+		{"a second piece that ends cleanly", 1, func(c []byte) []byte { return c }, ""},
+		{"a second piece with a truncated frame", 1, func(c []byte) []byte { return c[:len(c)/2] }, "reading the"},
+		{"a second piece with a damaged frame", 1, damage, "reading the"},
+		{"a second piece cut short in its first megabyte", 1, func(c []byte) []byte { return c[:100] }, "reading the start of the piece"},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "piece_0000.zst")
-			require.NoError(t, os.WriteFile(path, c.data, 0o600))
+			compressed, err := os.ReadFile(pieces[c.index])
+			require.NoError(t, err)
 
-			worker := &countWorker{dec: dec, counter: newSeedCounter(tip)}
-			edges, err := worker.countPiece(context.Background(), 0, path)
+			path := filepath.Join(t.TempDir(), "piece.zst")
+			require.NoError(t, os.WriteFile(path, c.data(compressed), 0o600))
 
-			if c.err == "" {
-				require.NoError(t, err)
-				require.Len(t, edges.tail, 17, "the record the piece cuts short")
+			set := slices.Clone(pieces)
+			set[c.index] = path
+
+			worker := &countWorker{dec: dec, reader: bufio.NewReaderSize(nil, countReadBuffer), tipHeight: tip}
+			result, err := worker.countPiece(context.Background(), set, c.index)
+
+			if c.err != "" {
+				var streamErr *countStreamError
+
+				require.ErrorContains(t, err, c.err)
+				require.ErrorAs(t, err, &streamErr)
+				require.Nil(t, result.counter)
 
 				return
 			}
 
-			require.ErrorContains(t, err, c.err)
-			require.Empty(t, edges.tail)
+			require.NoError(t, err)
+			require.NotNil(t, result.counter)
+
+			if c.index == 0 {
+				// The record the cut runs through ends in the second piece, where the next starts.
+				require.Equal(t, walkEnd{piece: 1, offset: int64(s.starts[151] - cut)}, result.end)
+
+				return
+			}
+
+			// Record 151 has no output, so the first start found is that of record 152.
+			require.Equal(t, int64(s.starts[152]-cut), result.start)
+			require.True(t, result.end.ended)
+			require.Len(t, result.end.footer, utxopersister.FooterSize)
 		})
 	}
 }
@@ -3381,7 +3620,7 @@ func TestCountSeedLayoutParallelStops(t *testing.T) {
 	for range 20 {
 		running, stop := context.WithCancel(context.Background())
 		timer := time.AfterFunc(time.Millisecond, stop)
-		_, _, err = countSeedPieces(running, mustPieces(t, path), 200, 4)
+		_, _, _, err = countSeedPieces(running, mustPieces(t, path), 200, 4)
 
 		if err != nil {
 			require.ErrorIs(t, err, context.Canceled)
@@ -3394,7 +3633,7 @@ func TestCountSeedLayoutParallelStops(t *testing.T) {
 	requireNoneLeft()
 
 	// A context cancelled before the workers start is no success: no piece was counted.
-	_, _, err = countSeedPieces(cancelled, mustPieces(t, path), 200, 4)
+	_, _, _, err = countSeedPieces(cancelled, mustPieces(t, path), 200, 4)
 	require.ErrorIs(t, err, context.Canceled)
 
 	_, taken, err = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, damaged)

@@ -442,28 +442,159 @@ func TestFindRecordStartBudget(t *testing.T) {
 	require.Positive(t, budget, "with enough steps it ends having found none")
 }
 
-// A recordTracker keeps what is read since mark up to its limit, and fails the read that passes it.
-func TestRecordTracker(t *testing.T) {
-	tracker := &recordTracker{r: bytes.NewReader(make([]byte, 30)), limit: 10}
+// sliceSource is a recordSource over bytes.
+type sliceSource struct{ *bytes.Reader }
 
-	n, err := tracker.Read(make([]byte, 10))
-	require.NoError(t, err)
-	require.Equal(t, 10, n)
-	require.Len(t, tracker.kept, 10)
-	require.False(t, tracker.tooLong)
+func (s sliceSource) Discard(n int64) error {
+	if _, err := io.CopyN(io.Discard, s.Reader, n); err != nil {
+		return io.ErrUnexpectedEOF
+	}
 
-	n, err = tracker.Read(make([]byte, 1))
-	require.ErrorIs(t, err, errRecordTooLong)
-	require.Zero(t, n)
-	require.True(t, tracker.tooLong)
-	require.Len(t, tracker.kept, 10, "what was kept does not grow")
+	return nil
+}
 
-	tracker.mark()
+// failingSource gives data and then err, at a read or a skip that goes past it.
+type failingSource struct {
+	data []byte
+	err  error
+}
 
-	n, err = tracker.Read(make([]byte, 10))
-	require.NoError(t, err)
-	require.Equal(t, 10, n)
-	require.Len(t, tracker.kept, 10)
+func (f *failingSource) Read(p []byte) (int, error) {
+	if len(f.data) == 0 {
+		return 0, f.err
+	}
+
+	n := copy(p, f.data)
+	f.data = f.data[n:]
+
+	return n, nil
+}
+
+func (f *failingSource) Discard(n int64) error {
+	if int64(len(f.data)) < n {
+		return f.err
+	}
+
+	f.data = f.data[n:]
+
+	return nil
+}
+
+// walkOutcome is what reading a stream of records gives: the height, coinbase flag and number of outputs of
+// each record, and how the stream ended: at io.EOF, at a footer (with its bytes), or in an error.
+type walkOutcome struct {
+	records []walkedRecord
+	end     string
+}
+
+func frameOutcome(stream []byte) walkOutcome {
+	var (
+		out     walkOutcome
+		reader  = bytes.NewReader(stream)
+		scratch []byte
+	)
+
+	for {
+		frame, _, err := utxopersister.ReadUTXOWrapperFrame(reader, scratch)
+		if err != nil {
+			var boundary *utxopersister.ErrRecordBoundary
+
+			switch {
+			case errors.As(err, &boundary):
+				out.end = fmt.Sprintf("footer %x", boundary.FooterBytes)
+			case err == io.EOF:
+				out.end = "eof"
+			default:
+				out.end = "error"
+			}
+
+			return out
+		}
+
+		scratch = frame
+		height, coinbase := frameHeight(frame)
+		out.records = append(out.records, walkedRecord{height: height, coinbase: coinbase, outputs: utxopersister.FrameUTXOCount(frame)})
+	}
+}
+
+func walkOutcomeOf(stream []byte) walkOutcome {
+	var (
+		out    walkOutcome
+		src    = sliceSource{bytes.NewReader(stream)}
+		header [recordHeaderBytes]byte
+	)
+
+	for {
+		rec, err := walkRecord(src, &header)
+		if err != nil {
+			if boundary, ok := err.(*utxopersister.ErrRecordBoundary); ok { //nolint:errorlint // the type itself
+				out.end = fmt.Sprintf("footer %x", boundary.FooterBytes)
+			} else if err == io.EOF { //nolint:errorlint // the sentinel itself
+				out.end = "eof"
+			} else {
+				out.end = "error"
+			}
+
+			return out
+		}
+
+		out.records = append(out.records, rec)
+	}
+}
+
+// walkRecord reads the records of a stream, and ends it, as utxopersister.ReadUTXOWrapperFrame does,
+// at every length the stream can be cut to and for lengths and counts that claim more than it holds.
+func TestWalkRecordMatchesFrameReader(t *testing.T) {
+	records := []*utxopersister.UTXOWrapper{
+		{TxID: chainhash.HashH([]byte("a")), Height: 7, UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 5, Script: []byte{1, 2, 3}}}},
+		{TxID: chainhash.HashH([]byte("b")), Height: 9, Coinbase: true, UTXOs: []*utxopersister.UTXO{{Index: 3, Value: 6}, {Index: 4, Value: 7, Script: bytes.Repeat([]byte{9}, 40)}}},
+		{TxID: chainhash.HashH([]byte("c")), Height: 11},
+		{TxID: chainhash.HashH([]byte("d")), Height: 300, UTXOs: []*utxopersister.UTXO{{Index: 1, Value: 8, Script: []byte{4}}}},
+	}
+
+	var stream []byte
+
+	for _, record := range records {
+		stream = append(stream, record.Bytes()...)
+	}
+
+	whole := len(stream)
+	stream = append(stream, bytes.Repeat([]byte{0xF0}, utxopersister.FooterSize)...)
+
+	// A header that claims four billion outputs, and an output that claims a four billion byte script,
+	// over bytes that hold neither.
+	claims := binary.LittleEndian.AppendUint32(bytes.Repeat([]byte{1}, 36), 0xFFFFFFFF)
+	claims = append(claims, make([]byte, 40)...)
+
+	script := (&utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte("e")), UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1}}}).Bytes()
+	binary.LittleEndian.PutUint32(script[len(script)-4:], 0xFFFFFFFF)
+
+	streams := map[string][]byte{"claimed outputs": claims, "a claimed script": script, "empty": nil}
+	for cut := 1; cut <= len(stream); cut++ {
+		streams[fmt.Sprintf("cut at %d", cut)] = stream[:cut]
+	}
+
+	// Bytes after a whole record that are not a footer, whatever their length.
+	for extra := 1; extra < 2*utxopersister.FooterSize+recordHeaderBytes; extra++ {
+		streams[fmt.Sprintf("%d bytes after the records", extra)] = append(bytes.Clone(stream[:whole]), bytes.Repeat([]byte{0xF0}, extra)...)
+	}
+
+	for name, data := range streams {
+		require.Equal(t, frameOutcome(data), walkOutcomeOf(data), name)
+	}
+
+	// A stream that fails is no end of it: at every length the error comes back as it was given,
+	// and 16 bytes are no footer.
+	streamErr := &countStreamError{errors.NewProcessingError("the disk failed")}
+	whole0 := records[1].Bytes()
+
+	for cut := range whole0 {
+		_, err := walkRecord(&failingSource{data: whole0[:cut], err: streamErr}, &[recordHeaderBytes]byte{})
+		require.Same(t, streamErr, err, "failing after %d bytes", cut)
+	}
+
+	// The whole stream is the records and a footer, so the comparison above reached both.
+	require.Equal(t, walkOutcome{records: []walkedRecord{{7, false, 1}, {9, true, 2}, {11, false, 0}, {300, false, 1}}, end: fmt.Sprintf("footer %x", stream[whole:])}, walkOutcomeOf(stream))
 }
 
 // within runs fn and fails the test, naming what, when it has not returned in five seconds.

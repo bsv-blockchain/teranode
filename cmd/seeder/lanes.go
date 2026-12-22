@@ -262,24 +262,37 @@ const countReadBuffer = 1 << 20
 // so that a test can lower it.
 var countStartSteps = 1 << 29
 
+// seedCounterBytesPerHeight is what a seedCounter holds per height: a record count and a coinbase flag.
+const seedCounterBytesPerHeight = 4 + 1
+
+// countCounterBytesMax is the most that the counters of all the pieces of a set may hold together, for
+// the count side by side to be taken. A variable so that a test can lower it.
+var countCounterBytesMax uint64 = 1 << 30
+
 // countSeedLayoutParallel counts the records of a compressed set that comes as two or more pieces,
 // side by side, and returns the layout countSeedLayoutSerial gives. It is a fast path that may fail
 // where the count in one pass would not, and so reports whether it was taken: when it was not, err
-// says why, or is nil when the set is not one it applies to (a plain file, one piece, or a tip
-// height above maxSeedTipHeight), and the caller counts in one pass.
+// says why, or is nil when the set is not one it applies to (a plain file, one piece, a tip height
+// above maxSeedTipHeight, or so many pieces for the tip that their counters would hold more than
+// countCounterBytesMax), and the caller counts in one pass.
 //
 // Each piece is a stretch of the set compressed on its own, so pieces can be read at once, but a
-// record may run from one piece into the next. Piece 0 starts with the file header, so its first
-// record starts where the header ends. For any other piece, a worker looks for the first offset from
-// which countStartRecords whole records in a row parse and look right (findRecordStart) and counts
-// from there, keeping the bytes before it (the piece's head) and, at the end of the piece, the bytes
-// of the last record that the piece cuts short (its tail). Once every piece is read, the tail of
-// piece i-1 followed by the head of piece i must parse as whole records exactly, and those records
-// are counted too. A start found in piece i is a true record start when that holds, given that the
-// last record start in piece i-1 was one, and piece 0's is, so a wrong guess at a start is always
-// caught. Any other trouble, a footer that does not match or a search for a start that uses up its
-// steps (countStartSteps) included, also stops the count: the caller then reads the whole set in one
-// pass, which gives the answer or its own error.
+// record may run from one piece into the next, and be of any size. Piece 0 starts with the file header,
+// so its first record starts where the header ends. For any other piece, a worker guesses where its
+// first record starts: the first offset from which countStartRecords whole records in a row parse and
+// look right (findRecordStart), searched for in at most countHeadMax bytes. It counts the records
+// from the guess, and finishes the last one, which the piece cuts short, by reading on into the next
+// piece, where it stops: the bytes it took there are where the next piece's first record really
+// starts. Once every piece is counted, the pieces are judged in order, each against the true start the
+// walk before it gave, and the first is true. A guess that equals the true start keeps its count. Any
+// other piece, whether it had no guess, or a wrong one, or its count from the guess failed on a record,
+// is counted again from the true start, which also gives the true start of the piece after it. A piece
+// that lies inside one record has no record to count, and what it counted is dropped. Counting again
+// costs the time of reading that piece alone, so a set whose every guess is wrong is read piece by
+// piece in order, as slowly as in one pass. A fault of the bytes read (a piece that cannot be read, a
+// damaged zstd frame), a fault of the records from a true start, or a footer that does not match
+// stops the count, and the caller then reads the whole set in one pass, which gives the answer or its
+// own error.
 func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFile string) (*seedLayout, bool, error) {
 	pieces := piecesForParallelCount(utxoFile)
 	if pieces == nil {
@@ -295,14 +308,14 @@ func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFil
 		return nil, false, errors.NewProcessingError("counting the pieces of %s side by side", utxoFile, err)
 	}
 
-	if tipHeight > maxSeedTipHeight {
+	if tipHeight > maxSeedTipHeight || uint64(len(pieces))*seedCounterBytesPerHeight*(uint64(tipHeight)+1) > countCounterBytesMax {
 		return nil, false, nil
 	}
 
 	workers := min(countWorkers, len(pieces))
 	started := time.Now()
 
-	total, footer, err := countSeedPieces(ctx, pieces, tipHeight, workers)
+	total, footer, again, err := countSeedPieces(ctx, pieces, tipHeight, workers)
 	if err == nil {
 		err = checkCountedFooter(nil, footer, total.layout.total(), total.utxos)
 	}
@@ -313,7 +326,7 @@ func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFil
 
 	total.layout.setBases()
 
-	logger.Infof("[seeder lanes] counted %d records of %s in %d pieces with %d workers in %.1f seconds", total.layout.total(), utxoFile, len(pieces), workers, time.Since(started).Seconds())
+	logger.Infof("[seeder lanes] counted %d records of %s in %d pieces with %d workers in %.1f seconds (%d counted again from the previous piece's end)", total.layout.total(), utxoFile, len(pieces), workers, time.Since(started).Seconds(), again)
 
 	return total.layout, true, nil
 }
@@ -373,14 +386,14 @@ func newSeedCounter(tipHeight uint32) *seedCounter {
 	}
 }
 
-// add counts one whole record, refusing a height above the tip or a second coinbase at one height.
-func (c *seedCounter) add(frame []byte) error {
-	height, coinbase := frameHeight(frame)
+// addRecord counts one whole record from its height, coinbase flag and number of outputs, refusing a
+// height above the tip or a second coinbase at one height.
+func (c *seedCounter) addRecord(height uint32, coinbase bool, outputs uint32) error {
 	if height > c.tipHeight {
 		return errors.NewProcessingError("a record is at height %d, above the tip %d", height, c.tipHeight)
 	}
 
-	c.utxos += uint64(utxopersister.FrameUTXOCount(frame))
+	c.utxos += uint64(outputs)
 
 	if coinbase {
 		if c.layout.coinbaseAt[height] {
@@ -424,26 +437,45 @@ func (c *seedCounter) merge(other *seedCounter) error {
 	return nil
 }
 
-// pieceEdges are the bytes of a piece the worker that read it did not count: the head, before its
-// first record start, and the tail, a last record the piece cuts short. Each holds at most
-// countHeadMax bytes.
-type pieceEdges struct {
-	head, tail []byte
+// walkEnd is where a walk over records stopped: in the first piece after the one it began in, at the
+// offset of the next record, or at the end of the set.
+type walkEnd struct {
+	piece  int    // the piece the walk stopped in
+	offset int64  // the bytes of that piece the walk took, which is where its first record starts
+	ended  bool   // the walk reached the end of the set, which is then in the last piece
+	footer []byte // the 16 bytes the set ends in, or nil when it ends after a whole record
+}
+
+// pieceResult is what a worker made of one piece: where it started counting, the records counted
+// from there in counter, and where the walk stopped. The counter is nil when the piece was not
+// counted: no start was found in it, or the count from the start found failed on a record.
+type pieceResult struct {
+	counter *seedCounter
+	start   int64 // the offset in the piece counted from, or -1 when no start was found
+	end     walkEnd
 }
 
 // countSeedPieces counts the records of the pieces of a compressed set by height, on workers
-// goroutines that each take the next piece, and returns the sum, and the footer: the 16 bytes the
-// last piece ends in, or nil when it ends after a whole record. It checks the joins between pieces,
-// but not the footer, which only the caller needs to hold to what it counted.
+// goroutines that each take the next piece, and returns the sum, the footer (the 16 bytes the set
+// ends in, or nil when it ends after a whole record) and how many pieces were counted again. It
+// checks the pieces against each other, but not the footer, which only the caller needs to hold to
+// what it counted.
 //
-// What a call holds is bounded. Each worker has one counter, 5 bytes per height up to the tip (about
-// 5 MB at a tip near one million, 80 MiB at maxSeedTipHeight), one zstd decoder, whose window is that
-// of the frames it reads (at most 512 MiB, as for the import), a 1 MiB read buffer and the frame
-// scratch, with at most countHeadMax bytes for a piece's head buffer or a record. The edges of
-// all pieces wait for the joins, each at most countHeadMax bytes but in practice a record's size. No
-// worker reads a piece whole. The workers all stop when one fails or ctx is cancelled, and none
-// outlives the call.
-func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, workers int) (*seedCounter, []byte, error) {
+// Each worker counts its piece from the start it found (see countSeedLayoutParallel) and carries on
+// into the next pieces until it has counted the record the piece ends in, where the next piece's
+// first record really starts. Once every piece is counted, the pieces are judged in order, from the
+// start of the first record of piece 0: a piece whose start found is where the record before it ended
+// keeps its count, a piece the record before it runs over is not counted, and any other is counted
+// again from where the record before it ended. The workers all stop when one fails or ctx is
+// cancelled, and none outlives the call.
+//
+// What a call holds is bounded. Each piece has a counter, 5 bytes per height up to the tip (about
+// 5 MB at a tip near one million, 80 MiB at maxSeedTipHeight) that lives until the pieces are judged
+// and its count is added to the sum, which countSeedLayoutParallel keeps at most countCounterBytesMax
+// over all pieces. Each worker has one zstd decoder, whose window is that of the frames it reads (at
+// most 512 MiB, as for the import), a 1 MiB read buffer, and at most countHeadMax bytes while it looks
+// for a piece's first record start. A record is skipped as it is read, whatever its size.
+func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, workers int) (*seedCounter, []byte, int, error) {
 	stop, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -452,8 +484,7 @@ func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, wor
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		firstErr error
-		counters = make([]*seedCounter, workers)
-		edges    = make([]pieceEdges, len(pieces))
+		results  = make([]pieceResult, len(pieces))
 	)
 
 	fail := func(err error) {
@@ -467,19 +498,16 @@ func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, wor
 		cancel()
 	}
 
-	for w := range workers {
+	for range workers {
 		wg.Go(func() {
-			dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			worker, err := newCountWorker(tipHeight)
 			if err != nil {
-				fail(errors.NewProcessingError("failed to start a zstd decoder", err))
+				fail(err)
 
 				return
 			}
 
-			defer dec.Close()
-
-			worker := &countWorker{dec: dec, counter: newSeedCounter(tipHeight)}
-			counters[w] = worker.counter
+			defer worker.close()
 
 			for stop.Err() == nil {
 				i := int(next.Add(1)) - 1
@@ -487,7 +515,7 @@ func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, wor
 					return
 				}
 
-				if edges[i], err = worker.countPiece(stop, i, pieces[i]); err != nil {
+				if results[i], err = worker.countPiece(stop, pieces, i); err != nil {
 					fail(errors.NewProcessingError("piece %s", filepath.Base(pieces[i]), err))
 
 					return
@@ -500,182 +528,375 @@ func countSeedPieces(ctx context.Context, pieces []string, tipHeight uint32, wor
 
 	// The caller's own cancellation first, so that it is reported as such, whichever worker saw it.
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	if firstErr != nil {
-		return nil, nil, firstErr
+		return nil, nil, 0, firstErr
 	}
 
-	return joinPieces(tipHeight, counters, edges)
+	return judgePieces(ctx, pieces, tipHeight, results)
 }
 
-// joinPieces adds the workers' counts, counts the records the pieces' tails and heads make up where
-// the pieces meet, and takes the footer from the last piece's tail.
-func joinPieces(tipHeight uint32, counters []*seedCounter, edges []pieceEdges) (*seedCounter, []byte, error) {
-	// Every piece's tail is joined to the next piece's head before anything is counted from them,
-	// so that a wrong start is reported as that.
-	joins := newSeedCounter(tipHeight)
+// judgePieces adds the counts of the pieces in order, as countSeedPieces describes, and counts a piece
+// again where its own start found is not where the records before it end. Piece 0 starts at its first
+// record, so the true start of each next piece is where the last walk it trusts ended, and a walk
+// from a start that was not the true one is never trusted.
+func judgePieces(ctx context.Context, pieces []string, tipHeight uint32, results []pieceResult) (*seedCounter, []byte, int, error) {
+	total := newSeedCounter(tipHeight)
+	end := results[0].end
 
-	for i := 1; i < len(edges); i++ {
-		for rest := slices.Concat(edges[i-1].tail, edges[i].head); len(rest) > 0; {
-			// A scan of rest walks at most len(rest) / 16 outputs, so this budget is never used up.
-			budget := len(rest)
-
-			n, ok := scanRecord(rest, tipHeight, false, &budget)
-			if !ok {
-				return nil, nil, errors.NewProcessingError("the end of piece %d and the start of piece %d do not make whole records: the first record start found in piece %d was wrong, or a piece is damaged", i-1, i, i)
-			}
-
-			if err := joins.add(rest[:n]); err != nil {
-				return nil, nil, err
-			}
-
-			rest = rest[n:]
-		}
-
-		edges[i-1].tail, edges[i].head = nil, nil
+	if err := total.merge(results[0].counter); err != nil {
+		return nil, nil, 0, err
 	}
 
-	total := joins
+	results[0] = pieceResult{}
 
-	for _, c := range counters {
-		if c == nil {
+	var (
+		again  int
+		worker *countWorker
+	)
+
+	defer func() {
+		if worker != nil {
+			worker.close()
+		}
+	}()
+
+	for i := 1; i < len(pieces); i++ {
+		result := results[i]
+		results[i] = pieceResult{}
+
+		// The record before it runs over this piece, or on to the end of the set: it holds no record.
+		if end.ended || i < end.piece {
 			continue
 		}
 
-		if err := total.merge(c); err != nil {
-			return nil, nil, err
+		if result.counter == nil || result.start != end.offset {
+			var err error
+
+			if worker == nil {
+				if worker, err = newCountWorker(tipHeight); err != nil {
+					return nil, nil, 0, err
+				}
+			}
+
+			if result.counter, result.end, err = worker.countFrom(ctx, pieces, i, end.offset); err != nil {
+				return nil, nil, 0, errors.NewProcessingError("piece %s", filepath.Base(pieces[i]), err)
+			}
+
+			again++
 		}
+
+		if err := total.merge(result.counter); err != nil {
+			return nil, nil, 0, err
+		}
+
+		end = result.end
 	}
 
-	var footer []byte
-
-	switch last := edges[len(edges)-1].tail; len(last) {
-	case 0:
-	case utxopersister.FooterSize:
-		footer = last
-	default:
-		return nil, nil, errors.NewProcessingError("the last piece ends %d bytes into a record, not at its footer", len(last))
-	}
-
-	return total, footer, nil
+	return total, end.footer, again, nil
 }
 
-// countWorker reads pieces for countSeedPieces and counts their records into one counter.
+// countWorker reads pieces for countSeedPieces with one zstd decoder and one read buffer.
 type countWorker struct {
-	dec     *zstd.Decoder
-	counter *seedCounter
-	scratch []byte
+	dec       *zstd.Decoder
+	reader    *bufio.Reader
+	tipHeight uint32
 }
 
-// countPiece counts the whole records of the piece at path, from its first record start (see
-// countSeedLayoutParallel), and returns the bytes it left out.
-func (w *countWorker) countPiece(ctx context.Context, index int, path string) (pieceEdges, error) {
-	var edges pieceEdges
-
-	f, err := openRegularFile(path)
+func newCountWorker(tipHeight uint32) (*countWorker, error) {
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
-		return edges, err
+		return nil, errors.NewProcessingError("failed to start a zstd decoder", err)
 	}
 
-	defer func() { _ = f.Close() }()
-
-	if err = w.dec.Reset(f); err != nil {
-		return edges, errors.NewProcessingError("failed to start the zstd decoder", err)
-	}
-
-	src := &utxoSetDecoder{decoder: w.dec}
-	reader := bufio.NewReaderSize(src, countReadBuffer)
-
-	var records io.Reader = reader
-
-	if index == 0 {
-		if _, _, err = readUTXOSetHeader(reader); err != nil {
-			return edges, err
-		}
-	} else if edges.head, records, err = w.findStart(ctx, src, reader); err != nil {
-		return edges, err
-	}
-
-	tracker := &recordTracker{r: records, limit: countHeadMax}
-
-	for n := 0; ; n++ {
-		if n%256 == 0 {
-			if err = ctx.Err(); err != nil {
-				return edges, err
-			}
-		}
-
-		frame, _, readErr := utxopersister.ReadUTXOWrapperFrame(tracker, w.scratch)
-		if readErr == nil {
-			w.scratch = frame
-			tracker.mark()
-
-			if err = w.counter.add(frame); err != nil {
-				return edges, err
-			}
-
-			continue
-		}
-
-		// A read that fails after the decoder reached its clean end is the end of the piece, and
-		// the bytes of a record it cut short, up to the 16 a footer holds or more, are its tail.
-		// ReadUTXOWrapperFrame returns none of them, so the tracker kept them. Any other failure
-		// is not the end of the piece: a truncated frame ends the decoder with
-		// io.ErrUnexpectedEOF, and a damaged one with its own error.
-		if tracker.tooLong || src.err != io.EOF {
-			return edges, errors.NewProcessingError("reading the records", readErr)
-		}
-
-		edges.tail = bytes.Clone(tracker.kept)
-
-		return edges, nil
-	}
+	return &countWorker{dec: dec, reader: bufio.NewReaderSize(nil, countReadBuffer), tipHeight: tipHeight}, nil
 }
 
-// findStart reads the start of a piece other than the first into a buffer that starts at
-// countHeadStart bytes and doubles to countHeadMax, until findRecordStart finds a first record start
-// in it. It returns the bytes before the start, and a reader of the records from the start on. The
-// search for a start takes at most countStartSteps steps (see findRecordStart) over all the buffer
-// sizes together, so that a piece built to look like records at every offset ends the search with an
-// error, which sends the count to the pass over the whole set, and does not keep the worker busy.
-func (w *countWorker) findStart(ctx context.Context, src *utxoSetDecoder, reader *bufio.Reader) ([]byte, io.Reader, error) {
+func (w *countWorker) close() { w.dec.Close() }
+
+// countPiece counts the records of pieces[index], from its first record start (see
+// countSeedLayoutParallel): from the end of the file header for piece 0, and from the first offset
+// at which records are found to start for any other. A piece with no such offset, or whose count from
+// it fails on its records, is returned with no counter, for the judge to count again. A fault of the
+// bytes read, or any fault in piece 0, is an error.
+func (w *countWorker) countPiece(ctx context.Context, pieces []string, index int) (pieceResult, error) {
+	if index == 0 {
+		counter, end, err := w.countFrom(ctx, pieces, 0, -1)
+
+		return pieceResult{counter: counter, end: end}, err
+	}
+
+	chain := &pieceChain{ctx: ctx, worker: w, pieces: pieces}
+	defer chain.close()
+
+	if err := chain.open(index); err != nil {
+		return pieceResult{}, err
+	}
+
+	start, found, err := w.findStart(ctx, chain)
+	chain.close()
+
+	if err != nil || !found {
+		return pieceResult{start: -1}, err
+	}
+
+	counter, end, err := w.countFrom(ctx, pieces, index, start)
+
+	if isStreamError(err) {
+		return pieceResult{}, err
+	}
+
+	if err != nil {
+		return pieceResult{start: start}, nil
+	}
+
+	return pieceResult{counter: counter, start: start, end: end}, nil
+}
+
+// countFrom counts the records from byte offset of pieces[index], or from the end of the file header
+// with a negative offset, on into the later pieces until it has counted the last record that starts in
+// pieces[index]. It returns the counter and where the walk stopped (see walkEnd).
+func (w *countWorker) countFrom(ctx context.Context, pieces []string, index int, offset int64) (*seedCounter, walkEnd, error) {
+	chain := &pieceChain{ctx: ctx, worker: w, pieces: pieces}
+	defer chain.close()
+
+	if err := chain.open(index); err != nil {
+		return nil, walkEnd{}, err
+	}
+
+	if offset < 0 {
+		if _, _, err := readUTXOSetHeader(chain.worker.reader); err != nil {
+			return nil, walkEnd{}, err
+		}
+	} else if err := chain.Discard(offset); err != nil {
+		return nil, walkEnd{}, err
+	}
+
+	counter := newSeedCounter(w.tipHeight)
+
+	end, err := chain.walk(counter)
+	if err != nil {
+		return nil, walkEnd{}, err
+	}
+
+	return counter, end, nil
+}
+
+// findStart reads the start of a piece into a buffer that starts at countHeadStart bytes and doubles
+// to countHeadMax, until findRecordStart finds a first record start in it, and returns its offset. It
+// returns found false when there is none: the piece ends first, the buffer is full, or the search takes
+// more than countStartSteps steps (see findRecordStart) over all the buffer sizes together, so that a
+// piece built to look like records at every offset does not keep the worker busy. A start found is a
+// guess, which the judge holds to where the record before the piece ends.
+func (w *countWorker) findStart(ctx context.Context, chain *pieceChain) (int64, bool, error) {
 	buf := make([]byte, 0, countHeadStart)
 	budget := countStartSteps
 
 	for {
-		n, err := io.ReadFull(reader, buf[len(buf):cap(buf)])
+		n, err := io.ReadFull(chain.worker.reader, buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
 		ended := err != nil
 
-		if ended && src.err != io.EOF {
-			return nil, nil, errors.NewProcessingError("reading the start of the piece", err)
+		if ended && chain.src.err != io.EOF {
+			return 0, false, &countStreamError{errors.NewProcessingError("reading the start of the piece", err)}
 		}
 
 		if err = ctx.Err(); err != nil {
-			return nil, nil, err
+			return 0, false, &countStreamError{err}
 		}
 
-		if off, ok := findRecordStart(buf, w.counter.tipHeight, &budget); ok {
-			return bytes.Clone(buf[:off]), io.MultiReader(bytes.NewReader(buf[off:]), reader), nil
+		if off, ok := findRecordStart(buf, w.tipHeight, &budget); ok {
+			return int64(off), true, nil
 		}
 
-		if budget < 0 {
-			return nil, nil, errors.NewProcessingError("no record start found within %d steps", countStartSteps)
-		}
-
-		if ended {
-			return nil, nil, errors.NewProcessingError("no record start found: the piece ends after %d bytes without %d whole records in a row", len(buf), countStartRecords)
-		}
-
-		if cap(buf) >= countHeadMax {
-			return nil, nil, errors.NewProcessingError("no record start found in the first %d bytes of the piece", len(buf))
+		if budget < 0 || ended || cap(buf) >= countHeadMax {
+			return 0, false, nil
 		}
 
 		grown := make([]byte, len(buf), 2*cap(buf))
 		copy(grown, buf)
 		buf = grown
+	}
+}
+
+// countDiscardChunk is the most bytes a skip takes before it looks at its context again.
+const countDiscardChunk = 64 << 20
+
+// pieceChain reads the pieces of a set, from one on, as a single stream of records: piece after piece,
+// through its worker's one decoder and read buffer. It takes the bytes of a piece through that
+// piece's own buffer, so offset is exact: the bytes taken from the piece it is in.
+type pieceChain struct {
+	ctx    context.Context
+	worker *countWorker
+	pieces []string
+	index  int
+	file   *os.File
+	src    *utxoSetDecoder
+	offset int64
+}
+
+// open starts reading pieces[index] from its first byte.
+func (c *pieceChain) open(index int) error {
+	c.close()
+
+	if err := c.ctx.Err(); err != nil {
+		return &countStreamError{err}
+	}
+
+	f, err := openRegularFile(c.pieces[index])
+	if err != nil {
+		return &countStreamError{err}
+	}
+
+	if err = c.worker.dec.Reset(f); err != nil {
+		_ = f.Close()
+
+		return &countStreamError{errors.NewProcessingError("failed to start the zstd decoder", err)}
+	}
+
+	c.file, c.index, c.offset = f, index, 0
+	c.src = &utxoSetDecoder{decoder: c.worker.dec}
+	c.worker.reader.Reset(c.src)
+
+	return nil
+}
+
+func (c *pieceChain) close() {
+	if c.file != nil {
+		_ = c.file.Close()
+		c.file = nil
+	}
+}
+
+// endOrNext handles err, which the current piece's reader gave when it could give no more bytes. A clean
+// end of the piece is only the decoder's own end of stream: a truncated or damaged frame is a fault of
+// the bytes. At the clean end of a piece it opens the next, or reports the end of the set when there is
+// none.
+func (c *pieceChain) endOrNext(err error) (bool, error) {
+	if err != io.EOF {
+		return false, &countStreamError{errors.NewProcessingError("reading the records", err)}
+	}
+
+	if c.index+1 >= len(c.pieces) {
+		return true, nil
+	}
+
+	return false, c.open(c.index + 1)
+}
+
+// Read reads from the current piece, and from the next when it has ended: io.EOF is the end of the
+// last piece.
+func (c *pieceChain) Read(p []byte) (int, error) {
+	for {
+		n, err := c.worker.reader.Read(p)
+		c.offset += int64(n)
+
+		if n > 0 || err == nil {
+			return n, nil
+		}
+
+		ended, nextErr := c.endOrNext(err)
+		if nextErr != nil {
+			return 0, nextErr
+		}
+
+		if ended {
+			return 0, io.EOF
+		}
+	}
+}
+
+// Discard skips n bytes, over as many pieces as it takes, looking at the context before each chunk of
+// countDiscardChunk bytes it skips after the first. It returns io.ErrUnexpectedEOF when the set ends
+// first.
+func (c *pieceChain) Discard(n int64) error {
+	for n > 0 {
+		if n >= countDiscardChunk {
+			if err := c.ctx.Err(); err != nil {
+				return &countStreamError{err}
+			}
+		}
+
+		skipped, err := c.worker.reader.Discard(int(min(n, countDiscardChunk)))
+		c.offset += int64(skipped)
+		n -= int64(skipped)
+
+		if err == nil {
+			continue
+		}
+
+		ended, nextErr := c.endOrNext(err)
+		if nextErr != nil {
+			return nextErr
+		}
+
+		if ended {
+			return io.ErrUnexpectedEOF
+		}
+	}
+
+	return nil
+}
+
+// atEnd moves on past pieces that are used up, and reports whether the whole set is.
+func (c *pieceChain) atEnd() (bool, error) {
+	for {
+		_, err := c.worker.reader.Peek(1)
+		if err == nil {
+			return false, nil
+		}
+
+		if ended, nextErr := c.endOrNext(err); ended || nextErr != nil {
+			return ended, nextErr
+		}
+	}
+}
+
+// walk counts whole records into counter from where the chain is, until it has counted the last record
+// that starts in the piece it began in, or reaches the end of the set. When a piece ends on a record
+// boundary the walk stops in the next piece at offset 0 without reading from it. It refuses what the
+// count in one pass refuses, and returns a countStreamError for a fault of the bytes read, which a
+// caller that guessed its start must not take for a fault of the set.
+func (c *pieceChain) walk(counter *seedCounter) (walkEnd, error) {
+	var (
+		start  = c.index
+		header [recordHeaderBytes]byte
+	)
+
+	for n := 0; ; n++ {
+		if n%256 == 0 {
+			if err := c.ctx.Err(); err != nil {
+				return walkEnd{}, &countStreamError{err}
+			}
+		}
+
+		ended, err := c.atEnd()
+		if err != nil {
+			return walkEnd{}, err
+		}
+
+		if ended {
+			return walkEnd{piece: c.index, ended: true}, nil
+		}
+
+		if c.index > start {
+			return walkEnd{piece: c.index, offset: c.offset}, nil
+		}
+
+		rec, err := walkRecord(c, &header)
+		if err != nil {
+			if boundary, ok := err.(*utxopersister.ErrRecordBoundary); ok { //nolint:errorlint // the type itself, not wrapped
+				return walkEnd{piece: c.index, ended: true, footer: bytes.Clone(boundary.FooterBytes[:])}, nil
+			}
+
+			return walkEnd{}, err
+		}
+
+		if err = counter.addRecord(rec.height, rec.coinbase, rec.outputs); err != nil {
+			return walkEnd{}, err
+		}
 	}
 }
 
