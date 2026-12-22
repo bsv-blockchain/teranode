@@ -797,8 +797,10 @@ func TestLaneRestartWindowStart(t *testing.T) {
 		pool       []*utxo.UnminedTransaction
 		from       time.Time
 		fromHeight uint32
-		records    map[string]uint64
-		sample     map[string]uint64
+		// withoutRows is of the cap blocks above the floor anchor, 910; three of those have rows.
+		withoutRows uint64
+		records     map[string]uint64
+		sample      map[string]uint64
 	}{
 		{
 			// Grants handed out after the cap time, or recorded above the cap height, do not move it;
@@ -811,9 +813,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				{Lane: 3, First: 40, Height: 970, HandedAt: capAt.Add(2 * time.Hour)},
 			},
 			from:       capAt,
-			fromHeight: 860,
-			records:    map[string]uint64{},
-			sample:     map[string]uint64{},
+			fromHeight: 860, withoutRows: 97,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
 		},
 		{
 			// A lane with one grant handed out 30 days ago caps nothing, and can still be taking from it.
@@ -830,9 +832,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
 			from:       capAt,
-			fromHeight: 1010 - 144,
-			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
+			fromHeight: 1010 - 144, withoutRows: 97,
+			records: map[string]uint64{laneRecKeep: 1},
+			sample:  map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
 		},
 		{
 			// A target within the retention has cap height 0, and its cap time is when genesis was
@@ -844,9 +846,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 50, HandedAt: now.Add(-2 * time.Hour)}},
 			pool:       []*utxo.UnminedTransaction{tx(14, lane.Pack(1, 35), now.Add(-3*time.Hour))},
 			from:       now.Add(-2 * time.Hour),
-			fromHeight: 0,
-			records:    map[string]uint64{},
-			sample:     map[string]uint64{laneSampleTodayNotRead: 1},
+			fromHeight: 0, withoutRows: 1,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{laneSampleTodayNotRead: 1},
 		},
 		{
 			// An unknown lane has no hand-out time, so with one the window starts at the cap time
@@ -855,9 +857,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: capAt.Add(time.Hour)}},
 			unknown:    []uint8{2},
 			from:       capAt,
-			fromHeight: 1010 - 144,
-			records:    map[string]uint64{},
-			sample:     map[string]uint64{},
+			fromHeight: 1010 - 144, withoutRows: 97,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -905,6 +907,7 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			require.True(t, tc.from.Equal(res.window.From), "window from %s, want %s", res.window.From, tc.from)
 			require.Zero(t, res.window.FromHeight, "utxoset reads every body on disk")
 			require.Equal(t, uint64(target-tc.fromHeight)+1, res.capBlocks, "the cap blocks count from the scan height")
+			require.Equal(t, tc.withoutRows, res.capBlocksWithoutRows, "a block the floors answer for is not missing its rows")
 			require.Equal(t, tc.records, res.records)
 			require.Equal(t, tc.sample, res.sample)
 		})
