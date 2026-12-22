@@ -687,10 +687,11 @@ func (w *countWorker) countFrom(ctx context.Context, pieces []string, index int,
 
 // findStart reads the start of a piece into a buffer that starts at countHeadStart bytes (countHeadMax
 // when that is less) and doubles to countHeadMax, until findRecordStart finds a first record start in
-// it, and returns its offset. It returns found false when there is none: the piece ends first, the buffer is full, or the search takes
-// more than countStartSteps steps (see findRecordStart) over all the buffer sizes together, so that a
-// piece built to look like records at every offset does not keep the worker busy. A start found is a
-// guess, which the judge holds to where the record before the piece ends.
+// it, and returns its offset. It returns found false when there is none: the piece ends first, the
+// buffer is full, or the search takes more than countStartSteps steps (see findRecordStart) over all
+// the buffer sizes together, so that a piece built to look like records at every offset does not keep
+// the worker busy. A start found is a guess, which the judge holds to where the record before the
+// piece ends.
 func (w *countWorker) findStart(ctx context.Context, chain *pieceChain) (int64, bool, error) {
 	buf := make([]byte, 0, min(countHeadStart, countHeadMax))
 	budget := countStartSteps
@@ -816,8 +817,8 @@ func (c *pieceChain) Read(p []byte) (int, error) {
 func (c *pieceChain) Discard(n int64) error {
 	chunk := int64(countDiscardChunk)
 
-	for n > 0 {
-		if n >= chunk {
+	for first := true; n > 0; first = false {
+		if !first {
 			if err := c.ctx.Err(); err != nil {
 				return &countStreamError{err}
 			}

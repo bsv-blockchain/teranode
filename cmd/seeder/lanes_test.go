@@ -3093,7 +3093,7 @@ func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
 	}
 
 	// The skip of a script bigger than countDiscardChunk looks at the context between chunks.
-	t.Run("a skip stops when its context is cancelled", func(t *testing.T) {
+	t.Run("a skip stops after its first chunk when its context is cancelled", func(t *testing.T) {
 		saved := countDiscardChunk
 		countDiscardChunk = 1 << 20
 
@@ -3114,6 +3114,7 @@ func TestCountSeedLayoutParallelBigRecords(t *testing.T) {
 		require.NoError(t, chain.open(1))
 		cancel()
 		require.ErrorIs(t, chain.Discard(int64(countDiscardChunk)+1), context.Canceled)
+		require.Equal(t, int64(countDiscardChunk), chain.offset, "the first chunk is skipped, the check comes before the second")
 	})
 }
 
