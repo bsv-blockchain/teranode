@@ -501,8 +501,10 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   that fails is kept in a list in memory and tried again on later passes. That list is lost when
   the pruner process stops, and above 10000 entries its oldest is dropped. Such a record is final
   and locked, and the sweep no longer selects it, so block assembly is not told about it: its
-  outputs stay locked until a block mines the transaction or block assembly loads its unmined set
-  again, which unlocks it and takes it in.
+  outputs stay locked until block assembly loads its unmined set again, which unlocks it and takes it
+  in. Below `lanes` a block that mines the transaction unlocks it too. At `lanes` no block does, and
+  a reload unlocks a mined record only if the running cap acts and the record is in the window the
+  reload reads.
 - **setMined** — a pre-flight in `SetMinedMulti` rolls a still-creating record forward
   (re-spend, then finalize) before the mined write. `MarkTransactionsOnLongestChain(true)` runs the
   same pre-flight, because it clears `unminedSince`, which the sweep selects by. The pre-flight
