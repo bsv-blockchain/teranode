@@ -535,7 +535,7 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 	}
 
 	wrote += fill.Written
-	_, _ = fmt.Fprintf(out, "write: parent copies written %d, of them with lane 255 position 1 for a parent with no rows %d; not written: a parent's rows hold no position %d, a parent's rows hold different positions %d, inpoints unreadable %d\n",
+	_, _ = fmt.Fprintf(out, "write: parent copies written %d rows; transactions whose copy holds lane 255 position 1 for a parent with no rows %d, once per table; not written: a parent's rows hold no position %d, a parent's rows hold different positions %d, inpoints unreadable %d\n",
 		fill.Written, fill.Marked, fill.ParentNoPosition, fill.ParentsDiffer, fill.InpointsFaulty)
 
 	return wrote, nil
