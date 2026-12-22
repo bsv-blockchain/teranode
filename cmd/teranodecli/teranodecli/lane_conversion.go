@@ -31,8 +31,9 @@ const laneConversionCommand = "convert-lane-history"
 
 const laneConversionLongHelp = `Converts the lane history of a stopped node, or with --count-only numbers it without recording a
 segment. Completion makes lane input strict at utxostore_laneMigration shadow from the next start of
-every process. A converted node then starts at lanes, on a store that runs at lanes; there is no
-rows stage.
+every process. The conversion does not change utxostore_laneMigration: to run at lanes, set it to
+lanes on every process while they are stopped, on a store that supports lanes. There is no rows
+stage.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
 the main chain from genesis. And it numbers it: every readable transaction without a lane position,
