@@ -283,13 +283,20 @@ func laneWindowUnminedSince(t *testing.T, store utxo.Store, hash chainhash.Hash)
 // and is inside the cap, unlocked; it leaves out, and locks where capped, everything else. At lanes
 // it also unlocks a record the rows call mined that it read locked.
 func TestLaneWindowReloadLoadsByRows(t *testing.T) {
+	const batched, oneByOne = 1024 * 1024 * 10, 0 // blockassembly_unminedLoadingBatchSize, its default first
+
 	for _, tc := range []struct {
-		step     settings.LaneMigration
-		diskSort bool
-	}{{settings.LaneMigrationRows, false}, {settings.LaneMigrationRows, true}, {settings.LaneMigrationLanes, false}, {settings.LaneMigrationLanes, true}} {
+		step      settings.LaneMigration
+		diskSort  bool
+		batchSize int
+	}{
+		{settings.LaneMigrationRows, false, batched}, {settings.LaneMigrationRows, true, batched},
+		{settings.LaneMigrationLanes, false, batched}, {settings.LaneMigrationLanes, true, batched},
+		{settings.LaneMigrationLanes, false, oneByOne}, {settings.LaneMigrationLanes, true, oneByOne},
+	} {
 		diskSort := tc.diskSort
 
-		t.Run(string(tc.step)+"/"+map[bool]string{false: "in memory", true: "disk sort"}[diskSort], func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%s/batch %d", tc.step, map[bool]string{false: "in memory", true: "disk sort"}[diskSort], tc.batchSize), func(t *testing.T) {
 			// Lane 1: 1 to 10 in block 905, folded into the floor; 20 in 1003; 61 in 1004; 60 in 1008,
 			// above the target. Lane 2: 300 in block 2004, a fork off 1003 the reorg left.
 			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{
@@ -298,6 +305,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 
 			ba, store := setupLaneWindowReload(t, diskSort, idx, 1005, laneWindowIDs(900, 1005))
 			ba.settings.UtxoStore.LaneMigration = tc.step
+			ba.settings.BlockAssembly.UnminedLoadingBatchSize = tc.batchSize
 			p := chainhash.HashH([]byte("window-parent"))
 
 			// A lost handoff: created locked, never handed to block assembly, inside the cap. Its
@@ -344,6 +352,8 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			// onto the block, before its queued unlock. At lanes no block unlocks it, so the reload does.
 			minedLocked := store.add(t, p, 15, lane.Pack(1, 62), true, nil)
 			floorLocked := store.add(t, p, 16, lane.Pack(1, 3), true, nil)
+			// The store returns the lost handoff twice, as when its body partition drops during the read.
+			store.records = append(store.records, store.records[0])
 
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
@@ -359,6 +369,16 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild} {
 				require.True(t, pool.Exists(h), "%s is loaded", h)
 			}
+
+			copies := map[chainhash.Hash]int{}
+			for _, st := range append(ba.subtreeProcessor.GetChainedSubtrees(), ba.subtreeProcessor.GetCurrentSubtree()) {
+				for _, node := range st.Nodes {
+					copies[node.Hash]++
+				}
+			}
+
+			require.Equal(t, map[chainhash.Hash]int{subtree.CoinbasePlaceholderHashValue: 1, lost: 1, above: 1, quiet: 1, minedParentChild: 1}, copies,
+				"each loaded transaction is in the subtrees once")
 
 			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip, creating, wide, minedLocked, floorLocked} {
 				require.False(t, pool.Exists(h), "%s is not loaded", h)

@@ -233,6 +233,8 @@ type laneWindowLoad struct {
 	err    error
 	stats  utxo.LaneWindowStats
 	counts map[string]uint64
+	// passed holds the transactions judgeBatch has passed on. Only the read's goroutine uses it.
+	passed map[chainhash.Hash]struct{}
 
 	closeOnce sync.Once
 }
@@ -283,6 +285,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		batches:             make(chan []*utxo.UnminedTransaction, 4),
 		done:                make(chan struct{}),
 		counts:              map[string]uint64{},
+		passed:              map[chainhash.Hash]struct{}{},
 	}
 
 	window.Wants = l.judge.wants
@@ -321,12 +324,19 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	return l, nil
 }
 
-// judgeBatch judges one batch of the window read into what the reload loads.
+// judgeBatch judges one batch of the window read into what the reload loads. It skips a transaction it
+// already passed on: the store can return one twice, and the batch load would put both in a subtree.
 func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.UnminedTransaction, error) {
 	out := make([]*utxo.UnminedTransaction, 0, len(batch))
 
 	for i := range batch {
 		rec := &batch[i]
+
+		if _, repeat := l.passed[rec.Hash]; repeat {
+			continue
+		}
+
+		held := len(out)
 
 		var outcome string
 
@@ -416,6 +426,10 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 			rec.Tx.ParentOverCap = over
 			rec.Tx.ParentLanePositions = rec.ParentLanePositions
 			out = append(out, rec.Tx)
+		}
+
+		if len(out) > held {
+			l.passed[rec.Hash] = struct{}{}
 		}
 
 		l.counts[outcome]++

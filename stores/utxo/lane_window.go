@@ -109,7 +109,8 @@ type LaneLastUpdateReader interface {
 
 // LaneWindowReader is a store that can read block assembly's restart window without a whole-store
 // scan or a new index. fn is called with each batch from one goroutine at a time; it must not keep
-// the slice. An error from fn stops the read and is returned.
+// the slice. An error from fn stops the read and is returned. A record can come twice (utxoset, when a
+// body partition drops during the read), so a caller that must not take one twice skips the repeat.
 type LaneWindowReader interface {
 	ReadLaneWindow(ctx context.Context, w LaneWindow, fn func([]LaneWindowRecord) error) (LaneWindowStats, error)
 }
