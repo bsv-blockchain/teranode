@@ -4147,12 +4147,14 @@ func TestValidateRejectsSpendOnlyBlockAssemblyAtStrictLanes(t *testing.T) {
 		migration  settings.LaneMigration
 		converted  bool
 		baDisabled bool
+		notToBA    bool
 		refused    bool
 	}{
 		{name: "shadow, converted", migration: settings.LaneMigrationShadow, converted: true, refused: true},
 		{name: "lanes", migration: settings.LaneMigrationLanes, converted: true, refused: true},
 		{name: "shadow, converted, block assembly off", migration: settings.LaneMigrationShadow, converted: true, baDisabled: true},
 		{name: "shadow, not yet converted", migration: settings.LaneMigrationShadow},
+		{name: "shadow, converted, not sent to block assembly", migration: settings.LaneMigrationShadow, converted: true, notToBA: true},
 	}
 
 	for _, tc := range cases {
@@ -4166,7 +4168,7 @@ func TestValidateRejectsSpendOnlyBlockAssemblyAtStrictLanes(t *testing.T) {
 			readyForHandoff(v)
 
 			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
-			_, err := v.Validate(ctx, child, 201, WithSkipUtxoCreation(true), WithSkipPolicyChecks(true), WithSkipScriptValidation(true))
+			_, err := v.Validate(ctx, child, 201, WithSkipUtxoCreation(true), WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithAddTXToBlockAssembly(!tc.notToBA))
 
 			if !tc.refused {
 				require.NoError(t, err)
