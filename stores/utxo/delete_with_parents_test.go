@@ -34,6 +34,18 @@ func dwpTx(t *testing.T, parents ...*chainhash.Hash) *bt.Tx {
 	return tx
 }
 
+// outpointStore answers UnspendsByOutpoint with byOutpoint.
+type outpointStore struct {
+	Store
+	byOutpoint bool
+}
+
+func (s *outpointStore) UnspendsByOutpoint() bool { return s.byOutpoint }
+
+type wrappingStore struct{ Store }
+
+func (s *wrappingStore) Unwrap() Store { return s.Store }
+
 func TestDeleteWithParents(t *testing.T) {
 	ctx := context.Background()
 	txHash := dwpHash(0xaa)
@@ -274,6 +286,60 @@ func TestClearParentRefs(t *testing.T) {
 		require.True(t, errors.Is(err, errors.ErrStorageError))
 		s.AssertNumberOfCalls(t, "Unspend", 2)
 	})
+
+	// A store that unspends by outpoint needs no parent output read, so a spent output it cannot
+	// decorate is still unspent. Any other store is decorated first. A wrapper does not hide it.
+	for _, tc := range []struct {
+		name       string
+		byOutpoint bool
+		wrapped    bool
+	}{
+		{name: "unspends by outpoint", byOutpoint: true},
+		{name: "unspends by outpoint, behind a wrapper", byOutpoint: true, wrapped: true},
+		{name: "answers that it does not unspend by outpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := dwpTx(t, dwpHash(0x01), dwpHash(0x02))
+			spender := tx.TxIDChainHash()
+
+			mockStore := &MockUtxostore{}
+			mockStore.On("Get", mock.Anything, spender, getFields).Return(&meta.Data{Tx: tx}, nil)
+
+			if tc.byOutpoint {
+				mockStore.On("PreviousOutputsDecorate", mock.Anything, tx).Return(errors.NewTxNotFoundError("spent"))
+			} else {
+				mockStore.On("PreviousOutputsDecorate", mock.Anything, tx).Return(nil)
+			}
+
+			var got []*Spend
+
+			mockStore.On("Unspend", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				got = args.Get(1).([]*Spend)
+			}).Return(nil)
+
+			var s Store = &outpointStore{Store: mockStore, byOutpoint: tc.byOutpoint}
+			if tc.wrapped {
+				s = &wrappingStore{Store: s}
+			}
+
+			require.NoError(t, ClearParentRefs(ctx, s, spender))
+
+			require.Len(t, got, 2)
+
+			for i, sp := range got {
+				require.Equal(t, *tx.Inputs[i].PreviousTxIDChainHash(), *sp.TxID)
+				require.Equal(t, tx.Inputs[i].PreviousTxOutIndex, sp.Vout)
+				require.Equal(t, *spender, *sp.SpendingData.TxID)
+				require.Equal(t, tc.byOutpoint, sp.OutpointOnly)
+			}
+
+			if tc.byOutpoint {
+				mockStore.AssertNotCalled(t, "PreviousOutputsDecorate", mock.Anything, mock.Anything)
+			} else {
+				mockStore.AssertNumberOfCalls(t, "PreviousOutputsDecorate", 1)
+			}
+		})
+	}
 
 	t.Run("conflicting tx removes each parent once", func(t *testing.T) {
 		p1, p2 := dwpHash(0x01), dwpHash(0x02)

@@ -7,7 +7,9 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/jackc/pgx/v5"
@@ -931,4 +933,178 @@ func crossedLockChangeOnce(t *testing.T, holdFirst int) bool {
 	}
 
 	return true
+}
+
+// Unspend answers ErrTxNotFound only when every missing spend is proven to be of a deleted parent:
+// nothing is held of it and the spender's undo row cannot have expired. Else a coin could be lost.
+func TestUnspendTellsADeletedParentFromAnExpiredUndoRow(t *testing.T) {
+	// The checkpoint sits below spendHeight, whose journal leaf goes when the journal is dropped
+	// below laterHeight: only the netted row's spender is at or below it.
+	const (
+		parentHeight = uint32(100)
+		checkpoint   = uint32(300)
+		spendHeight  = uint32(400)
+		laterHeight  = uint32(1_000)
+		oldestKept   = laterHeight / SpendJournalPartitionBlocks * SpendJournalPartitionBlocks
+	)
+
+	minedParent := func(t *testing.T, s *Store, ctx context.Context, nOut int, sats uint64) *bt.Tx {
+		t.Helper()
+
+		parent := mkTx(t, nOut, sats)
+		_, err := s.Create(ctx, parent, parentHeight, utxo.WithMinedBlockInfo(
+			utxo.MinedBlockInfo{BlockID: 7, BlockHeight: parentHeight, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		return parent
+	}
+
+	dropJournal := func(t *testing.T, s *Store, ctx context.Context) {
+		t.Helper()
+
+		require.NoError(t, s.ensureSpendJournalPartition(ctx, laterHeight))
+		_, err := s.DropSpendJournalPartitionsBelow(ctx, laterHeight)
+		require.NoError(t, err)
+
+		floor, err := s.oldestUndoPartitionStart(ctx)
+		require.NoError(t, err)
+		require.Equal(t, undoPartitionFloor{attached: true, start: oldestKept}, floor)
+	}
+
+	deleteParent := func(t *testing.T, s *Store, ctx context.Context, parent *bt.Tx) {
+		t.Helper()
+
+		require.NoError(t, s.Delete(ctx, parent.TxIDChainHash()))
+		_, err := s.Get(ctx, parent.TxIDChainHash())
+		require.ErrorIs(t, err, errors.ErrTxNotFound)
+	}
+
+	spendsOf := func(t *testing.T, child *bt.Tx) []*utxo.Spend {
+		t.Helper()
+
+		spends, err := utxo.GetSpends(child)
+		require.NoError(t, err)
+
+		return spends
+	}
+
+	// expiredUndo leaves a parent with a second, live output whose first output's undo row is dropped.
+	expiredUndo := func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+		t.Helper()
+
+		parent := minedParent(t, s, ctx, 2, 6_000)
+		child := spendOneOutputInBlock(t, s, ctx, parent, 0, spendHeight, 8)
+		dropJournal(t, s, ctx)
+
+		_, err := s.Get(ctx, parent.TxIDChainHash())
+		require.NoError(t, err, "the parent is still held")
+
+		return spendsOf(t, child)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		setup    func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend
+		notFound bool
+	}{
+		{name: "deleted parent, waiting spender older than the journal", notFound: true,
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				child := spendOneOutput(t, s, ctx, parent, 0, spendHeight)
+				deleteParent(t, s, ctx, parent)
+				dropJournal(t, s, ctx)
+
+				return spendsOf(t, child)
+			}},
+		{name: "deleted parent, recently created mined spender", notFound: true,
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				child := spendOneOutputInBlock(t, s, ctx, parent, 0, spendHeight, 8)
+				deleteParent(t, s, ctx, parent)
+
+				return spendsOf(t, child)
+			}},
+		{name: "unknown parent, mined spender, no journal partition attached",
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				child := spendOneOutputInBlock(t, s, ctx, parent, 0, spendHeight, 8)
+				deleteParent(t, s, ctx, parent)
+
+				_, err := s.DropSpendJournalPartitionsBelow(ctx, 10*laterHeight)
+				require.NoError(t, err)
+
+				floor, err := s.oldestUndoPartitionStart(ctx)
+				require.NoError(t, err)
+				require.False(t, floor.attached)
+
+				return spendsOf(t, child)
+			}},
+		{name: "parent still held, undo row expired", setup: expiredUndo},
+		{name: "unknown parent, mined spender older than the journal",
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				child := spendOneOutputInBlock(t, s, ctx, parent, 0, spendHeight, 8)
+				deleteParent(t, s, ctx, parent)
+				dropJournal(t, s, ctx)
+
+				return spendsOf(t, child)
+			}},
+		{name: "unknown parent, unknown spender",
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				child := spendOutput(t, parent, 0, 1)
+				deleteParent(t, s, ctx, parent)
+
+				return spendsOf(t, child)
+			}},
+		{name: "unknown parent, spent by the netted write, which journals nothing",
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				require.Equal(t, 1, retireWindows(t, s, ctx, 0, map[uint32]uint32{parentHeight: 7}))
+				require.NoError(t, s.ensureSpendJournalPartition(ctx, checkpoint))
+
+				child := spendOutput(t, parent, 0, 1)
+				res, err := s.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{child}), checkpoint,
+					belowCheckpointOptions(checkpoint)...)
+				require.NoError(t, err)
+				require.NoError(t, res[0].Err)
+
+				_, err = s.Get(ctx, parent.TxIDChainHash())
+				require.ErrorIs(t, err, errors.ErrTxNotFound)
+
+				// The spender is no older than the journal, so only the checkpoint rules it out.
+				floor, err := s.oldestUndoPartitionStart(ctx)
+				require.NoError(t, err)
+				require.True(t, floor.attached)
+				require.LessOrEqual(t, floor.start, checkpoint)
+
+				return spendsOf(t, child)
+			}},
+		{name: "one miss provable and one not",
+			setup: func(t *testing.T, s *Store, ctx context.Context) []*utxo.Spend {
+				parent := minedParent(t, s, ctx, 1, 5_000)
+				child := spendOneOutput(t, s, ctx, parent, 0, spendHeight)
+				deleteParent(t, s, ctx, parent)
+
+				return append(spendsOf(t, child), expiredUndo(t, s, ctx)...)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parallelOnOwnDatabase(t)
+
+			s, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+				withCheckpoints(ts, []chaincfg.Checkpoint{{Height: int32(checkpoint)}})
+			})
+
+			err := s.Unspend(ctx, tc.setup(t, s, ctx))
+			if tc.notFound {
+				require.ErrorIs(t, err, errors.ErrTxNotFound)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.False(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+		})
+	}
 }

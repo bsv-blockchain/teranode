@@ -27,7 +27,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -1903,7 +1905,7 @@ func (s *countingLaneSource) Next(context.Context) (uint64, error) {
 // list, taking none from the lease; at off, or for block ID 0's coinbase, nothing changes from
 // before the coinbase lane.
 func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
-	shadow, off := settings.LaneMigrationShadow, settings.LaneMigrationOff
+	shadow, off, lanes := settings.LaneMigrationShadow, settings.LaneMigrationOff, settings.LaneMigrationLanes
 	cb, none := lane.CoinbasePosition(42), lane.None
 
 	cases := []struct {
@@ -1916,7 +1918,11 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 		// oldCoinbase, when set, is the position of a coinbase record stored before the coinbase lane.
 		oldCoinbase   uint64
 		before, after []uint64
+		// only, when set, is the one store the case runs on.
+		only string
 	}{
+		{name: "lanes", create: lanes, back: lanes, forward: lanes, blockID: 42, only: "utxoset",
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 		{name: "shadow", create: shadow, back: shadow, forward: shadow, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 		{name: "shadow, reorg apply", create: shadow, back: shadow, forward: shadow, blockID: 42, apply: true,
@@ -1936,6 +1942,10 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 
 	for _, store := range reorgLaneStores(t) {
 		for _, c := range cases {
+			if c.only != "" && c.only != store.name {
+				continue
+			}
+
 			t.Run(store.name+"/"+c.name, func(t *testing.T) {
 				ctx := context.Background()
 
@@ -2023,9 +2033,8 @@ type reorgLaneStore struct {
 	open func(t *testing.T, tSettings *settings.Settings) utxostore.Store
 }
 
-// reorgLaneStores are SQLite and Aerospike, each Aerospike case on its own set of one container.
-// utxoset is not here: its move back cannot save a coinbase's children at any lane setting, since the
-// spent coinbase output it decorates them from is no longer in its UTXO set.
+// reorgLaneStores are SQLite, Aerospike, each Aerospike case on its own set of one container, and
+// utxoset, each case on its own database with the lane columns installed.
 func reorgLaneStores(t *testing.T) []reorgLaneStore {
 	t.Helper()
 
@@ -2086,6 +2095,27 @@ func reorgLaneStores(t *testing.T) []reorgLaneStore {
 			}, time.Minute, 250*time.Millisecond, "open the aerospike store: %v", err)
 
 			s.SetExternalStore(blob_memory.New())
+
+			return s
+		}},
+		{name: "utxoset", open: func(t *testing.T, tSettings *settings.Settings) utxostore.Store {
+			dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+			test.SkipIfContainerUnavailable(t, err)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cleanup() })
+
+			u, err := url.Parse(dsn)
+			require.NoError(t, err)
+
+			s, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+			require.NoError(t, err)
+			require.NoError(t, s.PrepareLaneSchema(context.Background()))
+			require.NoError(t, s.Close(context.Background()))
+
+			// The store finds the lane columns as it opens.
+			s, err = utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
 
 			return s
 		}},

@@ -42,12 +42,98 @@ type inputRef struct {
 
 // PreviousOutputsDecorate populates tx's inputs with their parents' satoshis and
 // locking scripts.
+//
+// An input whose UTXO tx itself has spent is filled from the undo copy of that spend, so a
+// transaction already applied to the store can still be extended. A UTXO another transaction spent
+// is still not found. BatchPreviousOutputsDecorate reads live UTXOs only.
 func (s *Store) PreviousOutputsDecorate(ctx context.Context, tx *bt.Tx) error {
 	if tx == nil {
 		return nil
 	}
 
-	return s.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{tx})
+	err := s.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{tx})
+	if !errors.Is(err, errors.ErrTxNotFound) {
+		return err
+	}
+
+	filled, ownErr := s.decorateFromOwnSpends(ctx, tx)
+	if ownErr != nil {
+		return ownErr
+	}
+
+	if !filled {
+		return err
+	}
+
+	return nil
+}
+
+// decorateFromOwnSpends fills the inputs of tx that have no script from the undo copies of the UTXOs
+// tx spent, and reports whether that filled all of them. If any of those copies is of a reassigned
+// UTXO it writes nothing and returns a processing error: the copy holds the old owner's output.
+func (s *Store) decorateFromOwnSpends(ctx context.Context, tx *bt.Tx) (bool, error) {
+	var (
+		ukeys     [][16]byte
+		ptxids    [][]byte
+		positions []int32
+	)
+
+	for inpIdx, in := range tx.Inputs {
+		if in == nil || in.PreviousTxScript != nil {
+			continue
+		}
+
+		parent := in.PreviousTxIDChainHash()
+
+		ukeys = append(ukeys, Pack(parent[:], in.PreviousTxOutIndex))
+		ptxids = append(ptxids, parent[:])
+		positions = append(positions, int32(inpIdx)) //nolint:gosec // bounded by input count
+	}
+
+	txHash := tx.TxIDChainHash()
+
+	rows, err := s.pool.Query(ctx, spendsMadeBySQL, ukeys, ptxids, positions, txHash[:])
+	if err != nil {
+		return false, errors.NewStorageError("[utxoset][PreviousOutputsDecorate] %s own spends", txHash.String(), err)
+	}
+
+	defer rows.Close()
+
+	outputs := make(map[int32]bt.Output, len(positions))
+
+	for rows.Next() {
+		var (
+			pos, vin     int32
+			satoshis     int64
+			script       []byte
+			hashOverride []byte
+		)
+
+		if err := rows.Scan(&pos, &vin, &satoshis, &script, &hashOverride); err != nil {
+			return false, errors.NewStorageError("[utxoset][PreviousOutputsDecorate] %s scan own spends", txHash.String(), err)
+		}
+
+		if len(hashOverride) > 0 {
+			in := tx.Inputs[pos]
+
+			return false, errors.NewProcessingError("[utxoset][PreviousOutputsDecorate] parent output %s:%d was reassigned; this store holds only the hash of the new output, so the spending transaction must arrive extended",
+				in.PreviousTxIDChainHash(), in.PreviousTxOutIndex)
+		}
+
+		outputs[pos] = bt.Output{Satoshis: uint64(satoshis), LockingScript: bscript.NewFromBytes(script)} //nolint:gosec // satoshis are never negative
+	}
+
+	if err := rows.Err(); err != nil {
+		return false, errors.NewStorageError("[utxoset][PreviousOutputsDecorate] %s own spends rows", txHash.String(), err)
+	}
+
+	for pos, out := range outputs {
+		tx.Inputs[pos].PreviousTxSatoshis = out.Satoshis
+		tx.Inputs[pos].PreviousTxScript = out.LockingScript
+	}
+
+	// Counted by input, not by row: two copies can name one spend (see the one CTE in unspendSQL).
+	return len(outputs) == len(positions), nil
 }
 
 // BatchPreviousOutputsDecorate decorates many transactions in one round trip.
