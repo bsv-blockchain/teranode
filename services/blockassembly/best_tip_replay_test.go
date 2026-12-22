@@ -1104,7 +1104,7 @@ func TestReplayBestTipChanges_FailedResetRetainsPosition(t *testing.T) {
 // chain, so the replay's retry goes to the best tip and loads the pool in one pass.
 func TestReplayBestTipChanges_ResetOffTheBestChainRetriesOnTheBestTip(t *testing.T) {
 	initPrometheusMetrics()
-	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes), func(s *settings.Settings) {
+	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes), withoutRecentRuleChange, func(s *settings.Settings) {
 		s.UtxoStore.UnminedTxRetention = 10
 		s.BlockAssembly.UnminedTxDiskSortEnabled = false
 		s.BlockAssembly.OnRestartValidateParentChain = false
@@ -3515,12 +3515,14 @@ func TestMarkSkippedForkTxs_HeldRepairOfAGoneForkBlock(t *testing.T) {
 
 		// The list a restart reads.
 		require.NoError(t, items.utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*y.TxIDChainHash()}, true))
-		store.markedOff = nil
+		store.markedOff, store.reads = nil, nil
 		ba.skippedForkHeldRepair = []chainhash.Hash{*y.TxIDChainHash(), *z.TxIDChainHash()}
 
 		_, err = ba.applyHeldRepair(ctx, c3)
 		require.NoError(t, err)
 		require.Equal(t, [][]chainhash.Hash{{*y.TxIDChainHash()}}, store.markedOff, "only Y is written")
+		require.NotEmpty(t, store.askedFor(fields.UnminedSince), "below lanes unmined_since is read")
+		require.Empty(t, store.askedFor(fields.Creating), "and creating is not")
 	})
 
 	// A step of the run that fails before the fork blocks are read does not keep Y from being
@@ -3801,10 +3803,62 @@ func calledFrom(name string) bool {
 	}
 }
 
-// recordingUtxoStore records the hashes of each mark as not on the longest chain.
+// recordingUtxoStore records the hashes of each mark as not on the longest chain, and the fields
+// each BatchDecorate asks for, with its callers.
 type recordingUtxoStore struct {
 	utxo.Store
 	markedOff [][]chainhash.Hash
+	mu        sync.Mutex
+	reads     []recordedRead
+}
+
+type recordedRead struct {
+	callers string
+	fields  []fields.FieldName
+}
+
+func (s *recordingUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
+	read := recordedRead{fields: append([]fields.FieldName(nil), requested...)}
+	for _, item := range items {
+		read.fields = append(read.fields, item.Fields...)
+	}
+
+	pcs := make([]uintptr, 4)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+
+	for more := true; more; {
+		var frame runtime.Frame
+
+		frame, more = frames.Next()
+		read.callers += frame.Function[strings.LastIndex(frame.Function, ".")+1:] + " "
+	}
+
+	s.mu.Lock()
+	s.reads = append(s.reads, read)
+	s.mu.Unlock()
+
+	return s.Store.BatchDecorate(ctx, items, requested...)
+}
+
+// askedFor returns the callers of each read that asked for field.
+func (s *recordingUtxoStore) askedFor(field fields.FieldName) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var callers []string
+
+	for _, read := range s.reads {
+		if slices.Contains(read.fields, field) {
+			callers = append(callers, read.callers)
+		}
+	}
+
+	return strings.Join(callers, "\n")
+}
+
+// Unwrap lets utxo.As find the lane window reader and the other interfaces beneath it.
+func (s *recordingUtxoStore) Unwrap() utxo.Store {
+	return s.Store
 }
 
 func (s *recordingUtxoStore) MarkTransactionsOnLongestChain(ctx context.Context, hashes []chainhash.Hash, onLongestChain bool) error {
@@ -4395,6 +4449,14 @@ func (store *laneBlobStore) Del(ctx context.Context, key []byte, fileType filefo
 	return store.Store.Del(ctx, key, fileType, opts...)
 }
 
+// withoutRecentRuleChange starts the chain under the latest consensus rules. At lanes a reload near a
+// rule change leaves out a waiting transaction that nothing dates after it.
+func withoutRecentRuleChange(tSettings *settings.Settings) {
+	params := *tSettings.ChainCfgParams
+	params.GenesisActivationHeight, params.ChronicleActivationHeight = 0, 0
+	tSettings.ChainCfgParams = &params
+}
+
 // newLaneProof builds the fixture: block assembly and its subtree processor at lanes on a store of
 // aero, and the lane index following the blockchain store's best block. opts adjust the settings
 // before any store is built.
@@ -4409,6 +4471,7 @@ func newLaneProof(t *testing.T, aero *laneAerospike, opts ...func(*settings.Sett
 			tSettings.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
 			tSettings.GlobalBlockHeightRetention = 50
 		},
+		withoutRecentRuleChange,
 	}, opts...)...)
 	ba := items.blockAssembler
 	ba.subtreeProcessor.Stop(context.Background())
@@ -4611,17 +4674,15 @@ func (proof *laneProof) waitForIndexTip(t *testing.T, tip *model.BlockHeader) {
 	}, 30*time.Second, 25*time.Millisecond, "the lane index follows the best block %s", tip.Hash())
 }
 
-// requireLaneMined asserts what lanes leaves of a tx the block miner took: no block IDs, an
-// unmined_since that is set, a valid lane position, and the lane index judging, on the chain
-// ending at miner, that a row took the position. It is the precondition of a test that no write
-// of a mined state exists.
+// requireLaneMined asserts what lanes leaves of a tx the block miner took: no block IDs, a valid
+// lane position, and the lane index judging, on the chain ending at miner, that a row took the
+// position. It is the precondition of a test that no write of a mined state exists.
 func (proof *laneProof) requireLaneMined(t *testing.T, tx *bt.Tx, miner *model.BlockHeader) {
 	t.Helper()
 
-	data, err := proof.store.Get(t.Context(), tx.TxIDChainHash(), fields.BlockIDs, fields.UnminedSince, fields.LanePosition)
+	data, err := proof.store.Get(t.Context(), tx.TxIDChainHash(), fields.BlockIDs, fields.LanePosition)
 	require.NoError(t, err)
 	require.Empty(t, data.BlockIDs, "precondition: no block ID is written")
-	require.NotZero(t, data.UnminedSince, "precondition: unmined_since is set")
 	require.True(t, lane.Valid(data.LanePosition), "precondition: the lane position is valid")
 
 	snap := proof.reader.Snapshot()
@@ -5190,6 +5251,8 @@ func TestFollowBestHeader_AtLanesPassLeavesACreatingRecordAndItsStampAlone(t *te
 
 			ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
 			loadsBefore := fork.log.count("reading the lane window")
+			reads := &recordingUtxoStore{Store: ba.utxoStore}
+			ba.utxoStore = reads
 
 			ba.processNewBlockAnnouncement(ctx)
 
@@ -5216,6 +5279,9 @@ func TestFollowBestHeader_AtLanesPassLeavesACreatingRecordAndItsStampAlone(t *te
 				require.True(t, after.Creating, "the record is still creating")
 				require.False(t, fork.inPool(fork.stamped), "the pool does not hold a creating record")
 			}
+
+			require.Empty(t, reads.askedFor(fields.UnminedSince), "at lanes no read of a pass asks for unmined_since")
+			require.Contains(t, reads.askedFor(fields.Creating), "markSkippedForkTxs", "the mark read F's records")
 		})
 	}
 }
@@ -5455,12 +5521,18 @@ func TestFollowBestHeader_AtLanesHeldTxOfAGoneForkBlockSurvivesARestart(t *testi
 	y := laneTestChild(t, funding)
 	proof.create(t, y, 1, lane.Pack(1, 9), true)
 
+	// old is a record F2 mined before the switch: it alone carries F2's block ID.
+	oldParent := laneTestTx(t, 7005)
+	proof.create(t, oldParent, 1, lane.Pack(1, 7), false)
+	old := laneTestChild(t, oldParent)
+	proof.create(t, old, 1, lane.Pack(1, 11), true)
+
 	// stamped is a creating record the best chain's block C2 took.
 	parent := laneTestTx(t, 7002)
 	proof.create(t, parent, 1, lane.Pack(1, 6), false)
 	stamped := proof.createCreating(t, parent, lane.Pack(1, 10), true)
 
-	a1 := proof.storeBlock(t, genesis, 130000, funding, parent)
+	a1 := proof.storeBlock(t, genesis, 130000, funding, parent, oldParent)
 	proof.waitForIndexTip(t, a1)
 
 	// F2 is stored before A2, so it is the best tip, and the lane index holds it.
@@ -5476,6 +5548,12 @@ func TestFollowBestHeader_AtLanesHeldTxOfAGoneForkBlockSurvivesARestart(t *testi
 	proof.requireLaneMined(t, y, f2)
 	proof.requireLaneMined(t, stamped, c3)
 	proof.requireLaneNotTaken(t, y, c3)
+	proof.requireLaneNotTaken(t, old, c3)
+
+	_, f2Meta, err := items.blockchainClient.GetBlockHeader(ctx, f2.Hash())
+	require.NoError(t, err)
+	_, err = proof.store.SetMinedMulti(ctx, []*chainhash.Hash{old.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: f2Meta.ID, BlockHeight: 2, OnLongestChain: true})
+	require.NoError(t, err)
 
 	// F2's subtree file is gone, though its row is there.
 	block, err := items.blockchainClient.GetBlock(ctx, f2.Hash())
@@ -5492,14 +5570,21 @@ func TestFollowBestHeader_AtLanesHeldTxOfAGoneForkBlockSurvivesARestart(t *testi
 	require.NoError(t, err)
 	require.Equal(t, subtreeprocessor.Admitted, proof.stp.AddPositionedBatchBounded([]subtree.Node{{Hash: *y.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(len(y.Bytes()))}}, []*subtree.TxInpoints{&inpoints}, false, nil, []uint64{proof.positions[*y.TxIDChainHash()]}))
 	require.Eventually(t, func() bool { return proof.inPool(y) }, 5*time.Second, 10*time.Millisecond, "precondition: block assembly holds Y")
+	proof.addToPool(t, old)
 
 	ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
+	reads := &recordingUtxoStore{Store: ba.utxoStore}
+	ba.utxoStore = reads
+
 	ba.processNewBlockAnnouncement(ctx)
 
 	requireBlockAssemblyTip(t, items, c3)
 	require.Empty(t, ba.skippedForkRecheck, "the lane index judged every tx, none is left for the recheck")
 	t.Logf("after the pass: Y in the pool=%v F2 in skippedForkBlocksMarked=%v skippedForkMarkPending=%v", proof.inPool(y), ba.skippedForkBlocksMarked[*f2.Hash()] != 0, ba.skippedForkMarkPending)
 	require.Positive(t, proof.log.count("has no subtree in the subtree store"), "the mark found F2's subtree gone")
+	require.Equal(t, 1, proof.log.count("marked 1 held transactions of fork blocks whose subtree is gone"), "the held repair marked old")
+	require.Empty(t, reads.askedFor(fields.UnminedSince), "at lanes no read of a pass asks for unmined_since")
+	require.Contains(t, reads.askedFor(fields.Creating), "applyHeldRepair", "and the held repair read the record")
 	require.True(t, proof.inPool(y), "the pool still holds Y after the pass")
 	require.True(t, proof.stampOf(t, stamped).MarkOwed, "the creating record the best chain took keeps its stamp")
 

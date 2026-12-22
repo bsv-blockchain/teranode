@@ -4238,8 +4238,12 @@ func (b *BlockAssembler) validateParentChainOn(
 
 			// Batch fetch all parent metadata at once
 			// Request only the fields we need for validation
-			err := b.utxoStore.BatchDecorate(ctx, unresolvedParents,
-				fields.BlockIDs, fields.UnminedSince, fields.Locked, fields.Conflicting, fields.Creating)
+			parentFields := []fields.FieldName{fields.BlockIDs, fields.Locked, fields.Conflicting, fields.Creating}
+			if parentRows == nil {
+				parentFields = append(parentFields, fields.UnminedSince) // parentRows judge a parent without it
+			}
+
+			err := b.utxoStore.BatchDecorate(ctx, unresolvedParents, parentFields...)
 			if err != nil {
 				// Log the batch error but continue - individual errors are in UnresolvedMetaData
 				b.logger.Warnf("[BlockAssembler][validateParentChain] BatchDecorate error (will check individual results): %v", err)

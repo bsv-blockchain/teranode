@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
@@ -244,13 +245,12 @@ func (b *BlockAssembler) followBestTipChanges(ctx context.Context) bool {
 // It marks the transactions of recent fork blocks that no block of the best chain contains
 // (branchOnlyTxs) and that are marked mined as not on the longest chain, as the replay's restamp
 // does (markOffLongestChain). Which fork block was the best tip does not matter: one still
-// stamped unmined is left as it is. At utxostore_laneMigration lanes that stamp says nothing, since
-// no mined write clears unmined_since there, so every record branchOnlyMeta kept is marked, and
-// judged by the lane rows alone, except one still being created, which keeps its stamp for the
-// creating sweep. When one it marked is not in the pool and is not conflicting,
-// which the pool never loads, the pool needs a reload (skippedForkReloadPending), which it runs
-// unless beforeReload. beforeReload says a load of the unmined transactions follows anyway, at
-// start-up or in the reset that comes next, and the need stays recorded until that load is done;
+// stamped unmined is left as it is. At utxostore_laneMigration lanes unmined_since is not read:
+// every record branchOnlyMeta kept, judged by the lane rows alone, is marked, except one still being
+// created, which is left to the creating sweep. When one it marked is not in the pool and is not
+// conflicting, which the pool never loads, the pool needs a reload (skippedForkReloadPending), which
+// it runs unless beforeReload. beforeReload says a load of the unmined transactions follows anyway,
+// at start-up or in the reset that comes next, and the need stays recorded until that load is done;
 // it also lets the run start off the best tip, since that load is on the best tip. Otherwise the
 // run waits for block assembly to be on the best tip, where its own blocks are not fork blocks:
 // it returns errSkippedForkMarkOffTip and stays pending, without a back-off.
@@ -445,14 +445,9 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			continue
 		}
 
-		// Creating is read only at lanes: on Aerospike it also reads Hold, which changes what a
-		// rolled-back record looks like to the other migration steps.
-		lookup := []fields.FieldName{fields.UnminedSince, fields.Conflicting}
-		if atLanes {
-			lookup = append(lookup, fields.Creating)
-		}
+		stateField, leftOut := b.markOffExclusion()
 
-		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, lookup...)
+		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, stateField, fields.Conflicting)
 		if err != nil {
 			return errors.NewProcessingError("[markSkippedForkTxs] error finding the transactions of fork block %s off the best chain", hash, err)
 		}
@@ -463,13 +458,11 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		var onBest, byHash []chainhash.Hash
 
 		for _, u := range branchOnly {
-			// Still stamped unmined: no block marked it mined on the longest chain, as for one
-			// only a fork block that never was the best tip has. At lanes no write clears the
-			// stamp, so branchOnlyMeta's judgement by the lane rows has already decided. A record
-			// still being created keeps its stamp at lanes, as unmined_since keeps it out below
-			// lanes: the creating sweep owns it, and block validation may stamp it markOwed after
-			// the judgement.
-			if u.Data == nil || (!atLanes && u.Data.UnminedSince != 0) || (atLanes && u.Data.Creating) {
+			// Below lanes one still stamped unmined is left out: no block marked it mined on the
+			// longest chain, as for one only a fork block that never was the best tip has. At lanes
+			// only one still being created is left out: the creating sweep owns it, and block
+			// validation may stamp it markOwed after branchOnlyMeta's judgement.
+			if u.Data == nil || leftOut(u.Data) {
 				continue
 			}
 
@@ -1108,9 +1101,9 @@ func (b *BlockAssembler) goneForkBlocks(ctx context.Context, forkBlocks []blockH
 }
 
 // repairHeldTxsOfGoneBlocks marks off the longest chain the transactions block assembly holds
-// that a fork block in gone, whose subtree is gone, mined: those still stamped mined and that
-// no block of the best chain holds. Then it gives the blocks in gone up. The fork block cannot
-// say which transactions it has, but block assembly still holds those it had; a reorg marks
+// that a fork block in gone, whose subtree is gone, mined: those no block of the best chain holds,
+// less those markOffExclusion leaves out. Then it gives the blocks in gone up. The fork block
+// cannot say which transactions it has, but block assembly still holds those it had; a reorg marks
 // only the transactions it moves back. With no block in gone it finishes a repair an earlier
 // run or the previous process left (skippedForkHeldRepair).
 //
@@ -1170,13 +1163,26 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 	return nil
 }
 
-// heldTxsOfGoneBlocks returns the transactions block assembly holds that a block in gone mined,
-// that are still stamped mined and that no block of the best chain holds. It copies the hashes
+// markOffExclusion returns the field that markSkippedForkTxs and the held repair ask
+// branchOnlyMeta for, and the test of it that leaves a record out of their mark off: below
+// utxostore_laneMigration lanes one stamped unmined, at lanes one still being created. Creating is
+// read only at lanes: on Aerospike it also reads Hold, which changes what a rolled-back record looks
+// like to the other migration steps.
+func (b *BlockAssembler) markOffExclusion() (fields.FieldName, func(*meta.Data) bool) {
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		return fields.Creating, func(data *meta.Data) bool { return data.Creating }
+	}
+
+	return fields.UnminedSince, func(data *meta.Data) bool { return data.UnminedSince != 0 }
+}
+
+// heldTxsOfGoneBlocks returns the transactions block assembly holds that a block in gone mined and
+// that no block of the best chain holds, less those markOffExclusion leaves out. It copies the hashes
 // of the whole pool first (GetTransactionHashes, 32 bytes a transaction: about 12 GB at 380
 // million), as the reorg's whole-pool mark did on every reorg and the reset's still does; it
 // runs only when a fork block's subtree is gone. Their metadata it reads a chunk at a time, so
 // it keeps the metadata of one chunk. At utxostore_laneMigration lanes it finds only records mined
-// before the switch, since a later one always has unmined_since set.
+// before the switch, since lanes writes no block IDs and only such a record can name a block in gone.
 func (b *BlockAssembler) heldTxsOfGoneBlocks(ctx context.Context, gone []blockHeaderWithMeta, best *model.BlockHeader) ([]chainhash.Hash, error) {
 	goneIDs := make(map[uint32]struct{}, len(gone))
 	for _, fb := range gone {
@@ -1190,14 +1196,16 @@ func (b *BlockAssembler) heldTxsOfGoneBlocks(ctx context.Context, gone []blockHe
 
 	var repair []chainhash.Hash
 
+	stateField, leftOut := b.markOffExclusion()
+
 	for start := 0; start < len(held); start += resetExistenceChunkSize {
-		offBest, _, _, err := b.branchOnlyMeta(ctx, held[start:min(start+resetExistenceChunkSize, len(held))], nil, best, fields.UnminedSince)
+		offBest, _, _, err := b.branchOnlyMeta(ctx, held[start:min(start+resetExistenceChunkSize, len(held))], nil, best, stateField)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, u := range offBest {
-			if u.Data == nil || u.Data.UnminedSince != 0 {
+			if u.Data == nil || leftOut(u.Data) {
 				continue
 			}
 
@@ -1228,15 +1236,17 @@ func (b *BlockAssembler) addHeldRepair(hashes []chainhash.Hash) {
 	}
 }
 
-// applyHeldRepair marks off the longest chain the transactions of skippedForkHeldRepair still
-// stamped mined that no block of the best chain holds, then clears it. markOffLongestChain
-// marks again those a block of the best chain holds by then, which it returns.
+// applyHeldRepair marks off the longest chain the transactions of skippedForkHeldRepair that no
+// block of the best chain holds, less those markOffExclusion leaves out, then clears it.
+// markOffLongestChain marks again those a block of the best chain holds by then, which it returns.
 func (b *BlockAssembler) applyHeldRepair(ctx context.Context, best *model.BlockHeader) ([]chainhash.Hash, error) {
 	if len(b.skippedForkHeldRepair) == 0 {
 		return nil, nil
 	}
 
-	offBest, _, _, err := b.branchOnlyMeta(ctx, b.skippedForkHeldRepair, nil, best, fields.UnminedSince)
+	stateField, leftOut := b.markOffExclusion()
+
+	offBest, _, _, err := b.branchOnlyMeta(ctx, b.skippedForkHeldRepair, nil, best, stateField)
 	if err != nil {
 		return nil, err
 	}
@@ -1244,7 +1254,7 @@ func (b *BlockAssembler) applyHeldRepair(ctx context.Context, best *model.BlockH
 	toMark := make([]chainhash.Hash, 0, len(offBest))
 
 	for _, u := range offBest {
-		if u.Data != nil && u.Data.UnminedSince == 0 {
+		if u.Data != nil && !leftOut(u.Data) {
 			toMark = append(toMark, u.Hash)
 		}
 	}

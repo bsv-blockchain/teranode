@@ -298,6 +298,11 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			mockBC := &blockchain.Mock{}
 			// The whole chain's block IDs, height+1 of them.
 			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(2)).Return([]uint32{7, 6}, nil).Once()
+			// With no index the check waits for one, asking each time round whether the target is on the best chain.
+			if !tc.index {
+				mockBC.On("GetBlockHeader", mock.Anything, model.GenesisBlockHeader.Hash()).Return(model.GenesisBlockHeader, &model.BlockHeaderMeta{ID: 7, Height: 1}, nil)
+				mockBC.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{7}).Return(true, nil)
+			}
 			txHash := chainhash.HashH([]byte(tc.name))
 			record := laneCheckRecord(txHash, tc.position)
 			record.ParentsNotCarried = tc.notCarried

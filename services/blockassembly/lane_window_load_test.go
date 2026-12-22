@@ -1770,24 +1770,23 @@ func TestLaneWindowReloadAtLanesAfterTheSwitch(t *testing.T) {
 			require.True(t, idx.Snapshot().ViewOfIDs(forkChain).Lookup(reorgedPos).Mined, "the fork's row takes the reorged record")
 
 			for _, record := range []struct {
-				name        string
-				hash        chainhash.Hash
-				pos         uint64
-				blockIDs    []uint32
-				unminedMark bool
-				locked      bool
-				rowTakes    bool
+				name     string
+				hash     chainhash.Hash
+				pos      uint64
+				blockIDs []uint32
+				locked   bool
+				rowTakes bool
 			}{
-				{name: "mined at lanes", hash: minedAtLanes, pos: minedAtLanesPos, unminedMark: true, rowTakes: true},
+				{name: "mined at lanes", hash: minedAtLanes, pos: minedAtLanesPos, rowTakes: true},
 				{name: "mined before the switch", hash: minedBefore, pos: minedBeforePos, blockIDs: []uint32{laneWindowBlockID(1003)}, rowTakes: true},
 				{name: "reorged off", hash: reorged, pos: reorgedPos, blockIDs: []uint32{forkID}},
-				{name: "never mined", hash: unmined, pos: unminedPos, unminedMark: true},
-				{name: "locked as mined", hash: lockedAsMined, pos: lockedPos, unminedMark: true, locked: true, rowTakes: true},
+				{name: "never mined", hash: unmined, pos: unminedPos},
+				{name: "locked as mined", hash: lockedAsMined, pos: lockedPos, locked: true, rowTakes: true},
 			} {
 				meta, err := lanes.Get(ctx, &record.hash, fields.BlockIDs, fields.UnminedSince, fields.Locked, fields.LanePosition)
 				require.NoError(t, err)
 				require.ElementsMatch(t, record.blockIDs, meta.BlockIDs, record.name)
-				require.Equal(t, record.unminedMark, meta.UnminedSince != 0, record.name)
+				require.Zero(t, meta.UnminedSince, "%s: a complete record has no unmined_since", record.name)
 				require.Equal(t, record.locked, meta.Locked, record.name)
 				require.Equal(t, record.pos, meta.LanePosition, record.name)
 				require.Equal(t, record.rowTakes, view.Lookup(record.pos).Mined, record.name)
@@ -2104,6 +2103,7 @@ func TestLaneWindowReloadUnderARealCap(t *testing.T) {
 			ba.settings.BlockAssembly.OnRestartValidateParentChain = check
 			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 			ba.settings.UtxoStore.UnminedTxRetention = 40
+			withoutRecentRuleChange(ba.settings)
 			ba.blockchainClient = laneStoreCapClient{laneWindowClient: laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(1, 100)}, store: bc}
 
 			header, _, err := bc.GetBlockHeader(ctx, target)
