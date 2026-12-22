@@ -449,6 +449,12 @@ func TestLaneCap(t *testing.T) {
 		topID, top := openTestLease(t, s, "top", 80)
 		recordTestLeaseRows(t, s, top.Lane, lane.MaxPosition-9, 1, &topID, capAt(1))
 		lapse(topID, capAt(80))
+		_, err = s.db.ExecContext(ctx, `UPDATE lane_close SET last = 0 WHERE lease_id = $1`, s.leaseParam(topID))
+		require.NoError(t, err)
+
+		nearID, near := openTestLease(t, s, "stopped short of the top", 80)
+		recordTestLeaseRows(t, s, near.Lane, lane.MaxPosition-9, 1, &nearID, capAt(1))
+		release(nearID, near.Lane, lane.MaxPosition-4, true, capAt(50))
 
 		handoverID, handover := three("handover")
 		release(handoverID, handover, 15_000, true, capAt(50))
@@ -466,7 +472,7 @@ func TestLaneCap(t *testing.T) {
 		release(laterID, laterLane, 30_000, false, capAt(101))
 
 		justID, justLane := three("closed just before it")
-		release(justID, justLane, 25_000, false, capAt(100).Add(-time.Millisecond))
+		release(justID, justLane, 29_999, false, capAt(100).Add(-time.Millisecond))
 
 		highID, highLane := three("reported above its grants")
 		release(highID, highLane, 40_000, true, capAt(50))
@@ -501,11 +507,12 @@ func TestLaneCap(t *testing.T) {
 		}{
 			lapsedLane:   {why: "lapsed: above its newest grant", first: 30_001, height: 95},
 			top.Lane:     {why: "no higher than the lane's last position, which is kept", first: lane.MaxPosition, height: 90, handedAt: capAt(1)},
+			near.Lane:    {why: "stopped short of the lane's last position: capped whole", first: lane.MaxPosition - 3, height: 90},
 			handover:     {why: "a handover: above the last position taken, inside its grant", first: 15_001, height: 95},
 			empty.Lane:   {why: "took nothing: its own first position", first: 5_001, height: 85},
 			atLane:       {why: "closed at the cap time", first: 10_001, height: 90, handedAt: capAt(2)},
 			laterLane:    {why: "closed after the cap time", first: 10_001, height: 90, handedAt: capAt(2)},
-			justLane:     {why: "closed a millisecond before the cap time", first: 25_001, height: 95},
+			justLane:     {why: "closed a millisecond before the cap time, one short of its grant", first: 30_000, height: 95},
 			highLane:     {why: "reported above its grants: as if lapsed", first: 30_001, height: 95},
 			negativeLane: {why: "reported below zero: as if lapsed", first: 30_001, height: 95},
 			older.Lane:   {why: "the newer lease's first and hand-out", first: 101, height: 85, handedAt: capAt(150)},
