@@ -153,7 +153,7 @@ var (
 	})
 	spendsCarriedForward = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "utxoset_prune_spends_carried_forward_total",
-		Help: "Spend journal rows moved out of a retiring partition into a live one, for spenders still waiting or recently mined",
+		Help: "Spend journal rows moved out of a retiring partition into a live one, for spenders still waiting (at lanes, with an identity row) or recently mined",
 	})
 	indexRebuilds = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "utxoset_prune_index_rebuilds_total",

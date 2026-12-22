@@ -487,7 +487,8 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 		}
 
 		// Before the partition goes, carry forward the spends of transactions still waiting to
-		// be mined. The table exists in every state below until the DROP, attached or not.
+		// be mined, or at utxostore_laneMigration lanes of those with an identity row. The table
+		// exists in every state below until the DROP, attached or not.
 		if l.parent == "spend_journal" {
 			keepFrom := cutoff * s.widths.SpendJournal
 
@@ -597,8 +598,7 @@ func (s *Store) loadOldestUndoLeaf(ctx context.Context) error {
 // unminedInpointsSQL reads every transaction still waiting to be mined, with its inputs. The
 // marker's partial index covers exactly these rows, so this reads the waiting population and
 // nothing else: a few thousand at the tip, none during a sync from genesis. At
-// utxostore_laneMigration lanes a transaction mined above the checkpoint keeps the marker until
-// its identity row goes, so the read takes the recent blocks' transactions too. It has no
+// utxostore_laneMigration lanes unminedInpointsLanesSQL runs instead. It has no
 // created_height bound: a spend-only call journals a spend, and a later create of the same
 // transaction writes its identity row at a higher height.
 const unminedInpointsSQL = `
@@ -606,13 +606,19 @@ SELECT txid, tx_inpoints
   FROM tx_ident
  WHERE off_chain_since IS NOT NULL`
 
+// unminedInpointsLanesSQL is unminedInpointsSQL at utxostore_laneMigration lanes: every identity row
+// but a coinbase's ($1 is FlagCoinbase), which has no inputs. It reads the whole table, so it runs
+// inside scanByDesign.
+var unminedInpointsLanesSQL = laneStatement(unminedInpointsSQL,
+	"off_chain_since IS NOT NULL", "(flags & $1::smallint) = 0")
+
 // recentlyMinedInpointsSQL reads, with its inputs, every transaction contained in a block at or
 // above $1 that was first written below $2, the lowest height the journal keeps.
 //
 // These are the spenders a reorg can still take back: their block is inside the journal's
 // retention, so un-mining it and then giving the spender's coins back needs the journal rows of
 // their spends. Their spends sit below $2, in the partition about to drop. The waiting set's
-// copy does not see them, because mining cleared their marker.
+// copy does not see them below utxostore_laneMigration lanes, because mining cleared their marker.
 //
 // The created_height test rests on one assumption: a spend is never journaled in an earlier
 // partition than its spender's created_height. SpendAndCreate takes one height for both, which
@@ -716,16 +722,17 @@ const copyForwardBatch = 10_000
 type copyForwardSet struct {
 	ukeys, parents, spenders [][]byte
 	seen                     map[string]struct{}
-	// unmined is how many leading entries are spends of waiting transactions; the rest are spends
-	// of recently mined ones, carried for a reorg.
+	// unmined is how many leading entries are spends of waiting transactions, or at
+	// utxostore_laneMigration lanes of those with an identity row; the rest are spends of recently
+	// mined ones, carried for a reorg.
 	unmined int
 }
 
 // collectSpenders runs stmt, whose rows are a spender's txid and its packed inputs, and adds
 // every input of every spender not already in c. A spender with no inputs recorded is counted
 // and logged, because its spends cannot be carried.
-func (s *Store) collectSpenders(ctx context.Context, c *copyForwardSet, what, stmt string, args ...any) error {
-	rows, err := s.pool.Query(ctx, stmt, args...)
+func (s *Store) collectSpenders(ctx context.Context, q querier, c *copyForwardSet, what, stmt string, args ...any) error {
+	rows, err := q.Query(ctx, stmt, args...)
 	if err != nil {
 		return errors.NewStorageError("[utxoset] list %s transactions for the journal copy-forward", what, err)
 	}
@@ -783,7 +790,8 @@ func (s *Store) collectSpenders(ctx context.Context, c *copyForwardSet, what, st
 var copyForwardCollected func()
 
 // collectCopyForward reads the spends the copy-forward carries: those of every waiting
-// transaction, and of every transaction mined at or above keepFrom.
+// transaction, or at utxostore_laneMigration lanes of every identity row but a coinbase's, and of
+// every transaction mined at or above keepFrom.
 func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyForwardSet, error) {
 	if copyForwardCollected != nil {
 		copyForwardCollected()
@@ -791,7 +799,11 @@ func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyF
 
 	c := &copyForwardSet{seen: make(map[string]struct{})}
 
-	if err := s.collectSpenders(ctx, c, "unmined", unminedInpointsSQL); err != nil {
+	if s.laneRuleDecides() {
+		if err := s.collectIdentitySpenders(ctx, c); err != nil {
+			return nil, err
+		}
+	} else if err := s.collectSpenders(ctx, s.pool, c, "unmined", unminedInpointsSQL); err != nil {
 		return nil, err
 	}
 
@@ -801,12 +813,24 @@ func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyF
 	// read starts above it. During a sync below the checkpoint it reads no partition at all.
 	minedFrom := max(keepFrom, model.HighestCheckpointHeight(s.checkpoints)+1)
 
-	if err := s.collectSpenders(ctx, c, "recently mined", recentlyMinedInpointsSQL,
+	if err := s.collectSpenders(ctx, s.pool, c, "recently mined", recentlyMinedInpointsSQL,
 		int32(minedFrom), int32(keepFrom)); err != nil { //nolint:gosec // heights fit int32
 		return nil, err
 	}
 
 	return c, nil
+}
+
+// collectIdentitySpenders adds the spends of unminedInpointsLanesSQL to c.
+func (s *Store) collectIdentitySpenders(ctx context.Context, c *copyForwardSet) error {
+	dbTx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] list identity row transactions for the journal copy-forward", err)
+	}
+
+	defer rollbackScanTx(dbTx)
+
+	return s.collectSpenders(ctx, dbTx, c, "identity row", unminedInpointsLanesSQL, FlagCoinbase)
 }
 
 // copyForwardFrom carries the spends in c out of the journal partition for leaf.
@@ -850,7 +874,7 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 		tag, err := s.pool.Exec(ctx, stmt, ukeys[lo:hi], parents[lo:hi], spenders[lo:hi],
 			int32(stampAt), int32(keepFrom)) //nolint:gosec // heights fit int32
 		if err != nil {
-			return copied, errors.NewStorageError("[utxoset] copy forward unmined spends from journal leaf %d", leaf, err)
+			return copied, errors.NewStorageError("[utxoset] copy forward spends from journal leaf %d", leaf, err)
 		}
 
 		// Each statement commits on its own, so rows moved before a later failure are counted.
@@ -859,7 +883,7 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 	}
 
 	if copied > 0 {
-		s.logger.Infof("[utxoset] carried %d spends of unmined transactions forward from journal leaf %d to height %d", copied, leaf, stampAt)
+		s.logger.Infof("[utxoset] carried %d spends forward from journal leaf %d to height %d", copied, leaf, stampAt)
 	}
 
 	return copied, nil

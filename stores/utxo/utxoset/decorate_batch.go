@@ -242,7 +242,8 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 // lockUnminedIdentSQL takes the row lock of each listed identity row that still carries the
 // unmined marker, and returns their transactions. A mine clears the marker before it releases the
 // lock, in one transaction (recordMined), so the two orders are: this waits for the mine and then
-// finds the marker clear, or the mine waits for this and then releases the lock this writes.
+// finds the marker clear, or the mine waits for this and then releases the lock this writes. At
+// utxostore_laneMigration lanes lockUnminedIdentLanesSQL runs instead.
 const lockUnminedIdentSQL = `
 SELECT i.txid
   FROM tx_ident i
@@ -251,12 +252,18 @@ SELECT i.txid
    AND i.off_chain_since IS NOT NULL
    FOR UPDATE`
 
+// lockUnminedIdentLanesSQL is lockUnminedIdentSQL at utxostore_laneMigration lanes: it takes the row
+// lock of each listed identity row, marked or not. The caller has judged by lane position that no
+// block of its chain mined them.
+var lockUnminedIdentLanesSQL = laneStatement(lockUnminedIdentSQL, `
+   AND i.off_chain_since IS NOT NULL`, "")
+
 // forkMinedSQL returns which of the listed transactions have a containment row at or above the
 // lookup floor ($2). It runs after lockUnminedIdentSQL in the same transaction, on transactions
-// that still carry the unmined marker, so a row it finds is a block off the longest chain. A
-// fork mine that releases the lock writes the identity row, so it either committed before the
-// row lock and is seen here, or waits for this transaction. The probe is the fenced LATERAL every
-// by-txid probe of tx_mined takes.
+// that still carry the unmined marker, or at lanes that the caller judged unmined, so a row it finds
+// is a block off the longest chain. A fork mine that releases the lock writes the identity row, so
+// it either committed before the row lock and is seen here, or waits for this transaction. The probe
+// is the fenced LATERAL every by-txid probe of tx_mined takes.
 const forkMinedSQL = `
 SELECT k.txid
   FROM unnest($1::bytea[]) AS k(txid)
@@ -271,7 +278,8 @@ SELECT k.txid
 
 // LockUnmined locks the listed transactions whose identity row carries the unmined marker, and
 // returns them, with those a fork block contains. One with no identity row (mined and stamped, or
-// not stored) or a clear marker is skipped.
+// not stored) or a clear marker is skipped. At utxostore_laneMigration lanes the marker is not
+// asked, and every listed transaction with an identity row is locked.
 func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	if len(txHashes) == 0 {
 		return nil, nil, nil
@@ -306,8 +314,13 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 
 	var unmined []chainhash.Hash
 
+	lockIdent := lockUnminedIdentSQL
+	if s.laneRuleDecides() {
+		lockIdent = lockUnminedIdentLanesSQL
+	}
+
 	for _, g := range leafGroups(txids) {
-		hashes, err := queryTxids(ctx, dbTx, inline(lockUnminedIdentSQL, lit{1, int64(g.leaf)}), g.txids)
+		hashes, err := queryTxids(ctx, dbTx, inline(lockIdent, lit{1, int64(g.leaf)}), g.txids)
 		if err != nil {
 			return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] ident", err)
 		}

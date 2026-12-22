@@ -79,7 +79,7 @@ func (s *Store) lanesStampedAt(window uint32) uint32 {
 
 // journalKeep is how far back the pruner keeps undo copies: the journal retention, raised at lanes to
 // the retention when it is below it. At lanes a settled row retires only once every undo copy of it
-// is a retention old (retireBatch), and each journal drop restamps a waiting row's copies to the
+// is a retention old (retireBatch), and each journal drop restamps an identity row's copies to the
 // store's height, so a copy must outlive a retention before the next drop moves it.
 func (s *Store) journalKeep() uint32 {
 	if !s.laneRuleDecides() || s.journalRetention >= s.replayRetention() {
