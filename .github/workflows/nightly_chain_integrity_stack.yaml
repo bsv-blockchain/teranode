@@ -11,6 +11,8 @@ name: nightly-chain-integrity-stack
 on:
   schedule:
     - cron: '0 5 * * *'  # after nightly_tests (02:00) and fuzz (04:00), which share the runner pool
+  push:
+    branches: [chaostest/nightly-trial]  # TRIAL ONLY: run from a branch before this workflow is on main
   workflow_dispatch:
     inputs:
       quick:
@@ -42,7 +44,7 @@ env:
   # chaos on services, the UTXO hash for teranode's freeze RPC), pinned to a commit until they are
   # merged upstream in galt-tr/chaos-test.
   CHAOS_TEST_REPO: sugh01/chaos-test
-  CHAOS_TEST_REF: 4488120ecf6f653fbc77183bf2a0adab490ee117
+  CHAOS_TEST_REF: f799934a82b092df1abc680643c1878f8cfe5706
 
 jobs:
   chain-integrity-stack:
@@ -169,11 +171,11 @@ jobs:
         # Scheduled runs take the repository variable NIGHTLY_PHASES when it is set (e.g. 1,2,3
         # once phases 2 and 3 are stable), and phase 1 otherwise.
         env:
-          PHASES: ${{ inputs.phases || vars.NIGHTLY_PHASES || '1' }}
+          PHASES: ${{ inputs.phases || '1,2,3' }}  # TRIAL ONLY
           QUICK: ${{ inputs.quick }}
           PREVIOUS: ${{ steps.previous.outputs.dir }}
         run: |
-          args=(--phases "$PHASES")
+          args=(--phases "$PHASES" --cover)  # TRIAL ONLY: --cover
           [ "$QUICK" = true ] && args=(--quick)
           [ -n "$PREVIOUS" ] && args+=(--previous "$PREVIOUS")
           compose/chaostest/nightly.sh "${args[@]}"
