@@ -378,9 +378,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		}
 
 		if !completed {
-			// Another actor's finalize completed the record, so the hand-off is not the sweep's. The
-			// validator, for a transaction in a block, may neither announce nor unlock it; at lanes it
-			// then stays locked, at least until block assembly reloads.
+			// Another actor's finalize completed the record, so the hand-off is not the sweep's.
 			progressed++
 
 			return nil
@@ -526,7 +524,7 @@ func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, has
 
 	if !completed {
 		// Another actor's finalize completed the record, possibly as conflicting, so the sweep neither
-		// announces nor unlocks it. That actor may not either, as in sweepCreatingTxs.
+		// announces nor unlocks it.
 		s.logger.Infof("[pruner][creating-sweep][%d] %s, which belongs to a block, was completed by another actor, so the sweep does not announce or unlock it", blockHeight, hash)
 
 		return true, nil

@@ -1749,16 +1749,17 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 	//
 	// delivered tracks whether the tx has actually reached block assembly, which is
 	// the fact the unlock decision must be gated on. It starts true when this tx
-	// skips block assembly entirely (nothing to deliver), and is flipped to true
-	// only after sendToBlockAssembler returns successfully below. Deliberately NOT
-	// inferred from `err == nil`: a panic between entering the addToBlockAssembly
+	// skips block assembly entirely (nothing to deliver; see below), and is flipped
+	// to true only after sendToBlockAssembler returns successfully below. Deliberately
+	// NOT inferred from `err == nil`: a panic between entering the addToBlockAssembly
 	// block and sendToBlockAssembler returning would leave err nil while the tx was
 	// never delivered, and unlocking on that basis would be exactly the hazard this
 	// function exists to prevent.
 	persistedMeta := txMetaData
 
-	// A rolled-forward record is never marked delivered here: its lock belongs to whoever created it, and setMined clears it when the block is mined.
-	delivered := !addToBlockAssembly && !rolledForward
+	// Below lanes a rolled-forward record is not marked delivered here: its lock is left for setMined.
+	// At lanes no mined write runs, so it is unlocked here, as a record this call created is not locked.
+	delivered := !addToBlockAssembly && (!rolledForward || v.stopsMinedWrites())
 	shedInBlock := false
 
 	defer func() {
