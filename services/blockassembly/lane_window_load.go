@@ -511,7 +511,8 @@ func (l *laneWindowLoad) Close() error {
 // laneRowsFrom is the lowest block whose rows the reload needs on v's chain: the lane depth below the
 // target, since the window holds records mined that deep and one whose block has no rows reads as
 // waiting. It stops above the floor anchor when the floors hold on the chain, because they answer for
-// the blocks they folded and the index may not hold those, but it is never above fromHeight.
+// the blocks they folded and the index may not hold those, but it is never above fromHeight. A block
+// folded before its rows came is the exception: waitLaneWindowView waits for it at any depth.
 func laneRowsFrom(v *lane.ChainView, fromHeight, targetHeight, depth uint32) uint32 {
 	low := targetHeight - min(targetHeight, depth)
 	if v.FloorValid() {
@@ -523,7 +524,7 @@ func laneRowsFrom(v *lane.ChainView, fromHeight, targetHeight, depth uint32) uin
 
 // waitLaneWindowView waits, bounded by laneRestartViewWait, for the lane index to hold the target at
 // targetHeight on the chain ids and the rows of every block of that chain from laneRowsFrom to the
-// target, and returns its view of the chain.
+// target and of any older one whose mined step has not finished, and returns its view of the chain.
 func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight uint32, ids map[uint32]bool, fromHeight uint32) (*lane.ChainView, error) {
 	deadline := time.Now().Add(laneRestartViewWait)
 
@@ -540,9 +541,15 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 			rowsFrom = laneRowsFrom(view, fromHeight, targetHeight, b.settings.LaneDepth())
 
 			var folded uint64
-			if blocks, withoutRows, folded = laneCapCoverage(view, ids, rowsFrom, targetHeight); withoutRows == 0 {
+
+			blocks, withoutRows, folded = laneCapCoverage(view, ids, rowsFrom, targetHeight)
+
+			pending := view.RowsPendingBelow(rowsFrom)
+			if withoutRows += pending; withoutRows == 0 {
 				return view, nil
 			}
+
+			blocks += pending
 
 			// Folded on a chain the floors do not hold: the index will never give those blocks' rows
 			// back, so waiting cannot help.
@@ -558,7 +565,7 @@ func (b *BlockAssembler) waitLaneWindowView(ctx context.Context, targetHeight ui
 				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index did not reach the reload target at %d within %s", targetHeight, laneRestartViewWait)
 			}
 
-			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index holds no rows of %d of the %d blocks from %d to the reload target at %d after %s", withoutRows, blocks, rowsFrom, targetHeight, laneRestartViewWait)
+			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index holds no rows of %d of the %d blocks it needs (all from %d, and any older one whose mined step has not finished) for the reload target at %d after %s", withoutRows, blocks, rowsFrom, targetHeight, laneRestartViewWait)
 		}
 
 		t := time.NewTimer(laneReloadPoll)

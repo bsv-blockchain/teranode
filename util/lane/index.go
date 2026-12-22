@@ -347,6 +347,7 @@ type snapshotBlock struct {
 	// parentLoaded is whether the parent is loaded; parent is meaningful only then.
 	parentLoaded bool
 	hasRows      bool
+	rowsPending  bool // IndexBlock.RowsPending
 	folded       bool
 	rows         []*indexRow
 	lanes        []uint8 // rows[i] is in lanes[i]
@@ -875,6 +876,25 @@ func (v *ChainView) BlocksWithoutRows() int {
 
 	for id, b := range v.snap.blocks {
 		if b.hasRows {
+			continue
+		}
+
+		if _, onChain := v.Height(id); onChain {
+			n++
+		}
+	}
+
+	return n
+}
+
+// RowsPendingBelow counts the blocks of the chain below height that the index holds with no rows while
+// their mined step can still insert some. The floors lack a folded one's positions until FillRows gives
+// them, so a position it took reads unmined.
+func (v *ChainView) RowsPendingBelow(height uint32) uint64 {
+	n := uint64(0)
+
+	for id, b := range v.snap.blocks {
+		if b.hasRows || !b.rowsPending || b.height >= height {
 			continue
 		}
 
@@ -1962,7 +1982,7 @@ func (x *Index) publish() {
 	}
 
 	for id, b := range x.blocks {
-		sb := &snapshotBlock{id: id, height: b.Height, hasRows: b.hasRows, folded: b.folded, rows: b.rows, lanes: b.lanes}
+		sb := &snapshotBlock{id: id, height: b.Height, hasRows: b.hasRows, rowsPending: b.RowsPending, folded: b.folded, rows: b.rows, lanes: b.lanes}
 
 		if p, ok := x.byHash[b.Parent]; ok && p != id {
 			sb.parent, sb.parentLoaded = p, true

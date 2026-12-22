@@ -735,7 +735,7 @@ func TestLaneWindowReloadLocksCappedBeforeValidating(t *testing.T) {
 func TestLaneWindowReloadFails(t *testing.T) {
 	full := map[uint32]map[uint8][]uint64{1003: {1: {20}}}
 
-	// rowless is an index of blocks 900 to 1010 with no rows for block missing.
+	// rowless is an index of blocks 900 to 1010 with no rows for block missing, its mined step unfinished.
 	rowless := func(missing uint32) func(*testing.T) *lane.Index {
 		return func(t *testing.T) *lane.Index {
 			idx := lane.NewIndex(lanetest.Depth)
@@ -745,7 +745,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 					rows = laneWindowRows(t, h, nil)
 				}
 
-				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), RowsPending: h == missing}, rows))
 			}
 
 			require.NoError(t, idx.SetTip(laneTestHash(1010)))
@@ -830,7 +830,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 			index:  rowless(1000),
 			height: 1005,
 			noRead: true,
-			want:   "holds no rows of 1 of the 11 blocks",
+			want:   "holds no rows of 1 of the 11 blocks it needs",
 		},
 		{
 			// The window holds records mined below the cap too, so a block down to the lane depth
@@ -840,7 +840,15 @@ func TestLaneWindowReloadFails(t *testing.T) {
 			height: 1005,
 			noRead: true,
 			edit:   func(ba *BlockAssembler) { ba.settings.GlobalBlockHeightRetention = lanetest.Depth },
-			want:   "holds no rows of 1 of the 95 blocks from 911",
+			want:   "holds no rows of 1 of the 95 blocks it needs (all from 911",
+		},
+		{
+			// Folded into floors that never got its positions, so a record it mined reads as waiting.
+			name:   "a folded block whose rows are still due",
+			index:  rowless(905),
+			height: 1005,
+			noRead: true,
+			want:   "holds no rows of 1 of the 12 blocks it needs",
 		},
 		{
 			// The cap acts at lanes, so a cap that cannot be read fails the reload before the window.
