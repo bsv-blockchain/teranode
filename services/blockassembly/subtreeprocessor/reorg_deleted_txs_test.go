@@ -920,6 +920,20 @@ func TestReorgDeletedTxsAtLanesRequeueExistingRecords(t *testing.T) {
 	require.NoError(t, err)
 	stp.blockchainClient.(*blockchain.Mock).On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{42}).Return(true, nil)
 
+	// a record on the current chain is still marked (on Aerospike that completes a creating one), and a
+	// failed mark fails the restore
+	realStore := stp.utxoStore
+	stp.utxoStore = &faultyUtxoStore{Store: realStore, markErr: func(onLongestChain bool) error {
+		require.True(t, onLongestChain)
+
+		return errors.NewStorageError("injected mark failure")
+	}}
+
+	_, err = stp.restoreReorgDeletedTxs(ctx, block)
+	require.ErrorContains(t, err, "injected mark failure")
+
+	stp.utxoStore = realStore
+
 	requeued, err = stp.restoreReorgDeletedTxs(ctx, block)
 	require.NoError(t, err)
 	require.False(t, containsTx(requeued, first))

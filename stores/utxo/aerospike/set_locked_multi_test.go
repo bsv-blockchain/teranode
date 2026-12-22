@@ -302,7 +302,17 @@ func TestStore_LockUnmined(t *testing.T) {
 
 	// At lanes an unmined record carries no unminedSince, and the lock does not ask for one.
 	t.Run("at lanes an ordinary record is locked, a conflicting one is not, and none is created", func(t *testing.T) {
+		atLaneStep(t, tSettings, settings.LaneMigrationShadow)
+
+		// mined at shadow, which removed its unminedSince; a reorg at lanes writes nothing to bring it back
+		reorged := create(t)
+		mine(t, reorged, true)
+
 		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+		require.False(t, masterHasBin(t, client, store, reorged, fields.UnminedSince))
+		require.Equal(t, []chainhash.Hash{*reorged}, lockUnmined(t, reorged), "mined at shadow, then reorged out")
+		require.True(t, recordLocked(t, client, store, reorged, 0))
+
 		require.NoError(t, store.SetBlockHeight(200))
 
 		plain := create(t)

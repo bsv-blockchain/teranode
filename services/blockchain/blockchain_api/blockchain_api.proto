@@ -453,7 +453,6 @@ message LaneCapGrant {
   uint64 first = 2;          // positions below it, unpacked, were taken below the height; 1, the lowest position, when the lane has no cap grant, which caps nothing
   uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
   int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
-  uint64 after = 5;          // the first position, unpacked, of the oldest of the lane's newest grants that were each handed out at or after the cap time with a tip at or above the height; 0 when the newest is not one
 }
 
 // GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane, and where the window starts.

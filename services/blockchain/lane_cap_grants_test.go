@@ -69,7 +69,7 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 	store := &capGrantsStore{Store: tc.server.store, cap: &lane.Cap{
 		Height: 995, Time: capTime, ScanHeight: 990, Unknown: []uint8{7, 200},
 		Grants: []lane.CapGrant{
-			{Lane: 3, First: 2_001, Height: 996, HandedAt: handedAt, After: 4_001},
+			{Lane: 3, First: 2_001, Height: 996, HandedAt: handedAt},
 			{Lane: 255, First: lane.MaxPosition, Height: 1_000, HandedAt: handedAt.Add(time.Minute)},
 		},
 	}}
@@ -91,7 +91,6 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 		require.Equal(t, want.Lane, got.Grants[i].Lane)
 		require.Equal(t, want.First, got.Grants[i].First)
 		require.Equal(t, want.Height, got.Grants[i].Height)
-		require.Equal(t, want.After, got.Grants[i].After)
 		require.True(t, want.HandedAt.Equal(got.Grants[i].HandedAt), "%s, want %s", got.Grants[i].HandedAt, want.HandedAt)
 	}
 
@@ -126,7 +125,6 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 		"lane above 255":       ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: lane.MaxLane + 1, First: 1}}}),
 		"first above the lane": ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: 1, First: lane.MaxPosition + 1}}}),
 		"first 0":              ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: 1, First: 0}}}),
-		"after above the lane": ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: 1, First: 1, After: lane.MaxPosition + 1}}}),
 		"unknown lane 256":     ok(&blockchain_api.GetLaneCapGrantsResponse{UnknownLanes: []uint32{256}}),
 		"scan above the cap":   {CapTimeNanos: capTime.UnixNano(), ScanHeight: 996},
 		"no cap time":          {ScanHeight: 990},

@@ -1852,7 +1852,6 @@ func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.G
 			First:         g.First,
 			Height:        g.Height,
 			HandedAtNanos: g.HandedAt.UnixNano(),
-			After:         g.After,
 		})
 	}
 

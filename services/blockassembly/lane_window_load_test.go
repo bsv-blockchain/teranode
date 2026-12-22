@@ -245,8 +245,7 @@ func laneWindowIDs(from, height uint32) []uint32 {
 
 // setupLaneWindowReload is a block assembler at utxostore_laneMigration rows, cap 10, reloading
 // against block height (cap height height-10) on the chain ids, with idx as its lane index. Lane 1's
-// cap grant starts at 15 and lane 2's at 1,000; lane 4 has too few grants to cap anything. Each
-// grant's After is its First, and no block is stored above height.
+// cap grant starts at 15 and lane 2's at 1,000; lane 4 has too few grants to cap anything.
 func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height uint32, ids []uint32) (*BlockAssembler, *laneWindowStore) {
 	t.Helper()
 
@@ -262,7 +261,7 @@ func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height 
 	ba.settings.UtxoStore.UnminedTxRetention = 10
 
 	ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: ids, tip: height, cap: &lane.Cap{ScanHeight: height - 10, Grants: []lane.CapGrant{
-		{Lane: 1, First: 15, After: 15}, {Lane: 2, First: 1_000, After: 1_000}, {Lane: 4, First: lane.FirstPosition, After: lane.FirstPosition},
+		{Lane: 1, First: 15}, {Lane: 2, First: 1_000}, {Lane: 4, First: lane.FirstPosition},
 	}}}
 
 	header, _ := ba.CurrentBlock()
@@ -758,6 +757,13 @@ func TestLaneWindowReloadOnAShortChain(t *testing.T) {
 			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 			ba.settings.UtxoStore.UnminedTxRetention = 144
 
+			// All of this chain is within the retention of a rule change, where the era keeps out every record
+			// in no block, so run with no era: an unknown network clears it.
+			params := *ba.settings.ChainCfgParams
+			params.Name = "no-era"
+			ba.settings.ChainCfgParams = &params
+			ba.subtreeProcessor.SetTxEra(tip + 1)
+
 			p := chainhash.HashH([]byte("window-parent"))
 			unmined := store.add(t, p, 1, lane.Pack(1, 30), false, nil)
 			mined := store.add(t, p, 2, lane.Pack(1, 20), false, nil)
@@ -1064,9 +1070,9 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 	}
 }
 
-// At lanes no ordinary record carries unminedSince, so the reload dates a record for the transaction era by
-// its lane position: by a fork block that took it, else by the side of the era's bound it was handed
-// out on, with one read a bound. A read that fails fails the reload.
+// At lanes the reload dates a record for the transaction era by its lane position: a fork block that took
+// it, else the side of the next rule change it was handed out on, from one grant read. Just past the
+// last rule change no grant dates it, so only such a fork block admits it.
 func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 	const target = 1005
 
@@ -1085,22 +1091,23 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 		ids   []uint32
 		extra []lane.IndexBlock
 		takes map[uint32]map[uint8][]uint64
+		// rowless blocks are in the index before any of their rows has arrived
+		rowless []lane.IndexBlock
+		// window: the tip is within the retention of the era's lower bound, so no grant is read
+		window bool
 		// spill keeps the rows with holes out of memory, behind a cache that starts empty
 		spill   bool
 		wantErr string
 	}{
 		{
-			name: "activation below the tip", chronicle: 1003,
-			// lane 1's grant that straddles the activation starts at 90: what it gave out below 200 may be
-			// older. Lane 4 handed nothing out after it, lane 3 is unknown and has no record here, lane 2
-			// has no grant.
+			name: "activation below the tip", chronicle: 1003, window: true,
 			reads: map[uint32]func() (*lane.Cap, error){
-				1003: granted([]lane.CapGrant{{Lane: 1, First: 90, After: 200}, {Lane: 4, First: 10}}, 3),
+				1003: granted([]lane.CapGrant{{Lane: 1, First: 90}, {Lane: 4, First: 10}}, 3),
 				1250: noBlock,
 			},
-			// 300: a fork block at 1004 took it. 400: a fork block at 1002.
-			in:  []uint64{lane.Pack(1, 200), lane.Pack(1, 300)},
-			out: []uint64{lane.Pack(1, 199), lane.Pack(2, 2_000), lane.Pack(1, 400), lane.Pack(4, 2_000)},
+			// 300: a fork block at 1004 took it. 400: a fork block at 1002. Lane 3 is unknown.
+			in:  []uint64{lane.Pack(1, 300)},
+			out: []uint64{lane.Pack(1, 200), lane.Pack(1, 199), lane.Pack(2, 2_000), lane.Pack(3, 2_000), lane.Pack(1, 400), lane.Pack(4, 2_000)},
 		},
 		{
 			name: "activation above the tip, a block past it stored", chronicle: 1008,
@@ -1115,7 +1122,7 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 		},
 		{
 			// the activation is the next block, so nothing was handed out after a block at it
-			name: "activation at the next block", chronicle: 1006,
+			name: "activation at the next block", chronicle: 1006, window: true,
 			reads: map[uint32]func() (*lane.Cap, error){1006: noBlock},
 			out:   []uint64{lane.Pack(1, 200), lane.Pack(1, 300), lane.Pack(2, 2_000)},
 		},
@@ -1123,12 +1130,6 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 			name: "activation past the retention", chronicle: 990,
 			reads: map[uint32]func() (*lane.Cap, error){1250: noBlock},
 			in:    []uint64{lane.Pack(1, 199), lane.Pack(2, 2_000), lane.Pack(1, 400)},
-		},
-		{
-			name: "a record in an unknown lane, activation below the tip", chronicle: 1003,
-			reads:   map[uint32]func() (*lane.Cap, error){1003: granted([]lane.CapGrant{{Lane: 1, First: 90, After: 200}}, 3), 1250: noBlock},
-			out:     []uint64{lane.Pack(3, 2_000)},
-			wantErr: "lane 3",
 		},
 		{
 			name: "a record in an unknown lane, activation above the tip", chronicle: 1008,
@@ -1139,8 +1140,8 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 		{
 			// The target's branch leaves the index's main chain at 1002. What only the main block at
 			// 1004 took is dated by that block: it is not on the target's chain.
-			name: "the index's main chain is another branch", chronicle: 1003,
-			reads: map[uint32]func() (*lane.Cap, error){1003: granted([]lane.CapGrant{{Lane: 1, First: 90, After: 200}}), 1250: noBlock},
+			name: "the index's main chain is another branch", chronicle: 1003, window: true,
+			reads: map[uint32]func() (*lane.Cap, error){1003: granted([]lane.CapGrant{{Lane: 1, First: 90}}), 1250: noBlock},
 			ids:   append(laneWindowIDs(900, 1002), 3003, 3004, 3005),
 			extra: []lane.IndexBlock{
 				{ID: 3003, Height: 1003, Hash: laneTestHash(3003), Parent: laneTestHash(1002)},
@@ -1148,17 +1149,24 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 				{ID: 3005, Height: 1005, Hash: laneTestHash(3005), Parent: laneTestHash(3004)},
 			},
 			takes: map[uint32]map[uint8][]uint64{1004: {4: {500}}},
-			in:    []uint64{lane.Pack(4, 500), lane.Pack(1, 200)},
-			out:   []uint64{lane.Pack(1, 199), lane.Pack(2, 2_000)},
+			in:    []uint64{lane.Pack(4, 500)},
+			out:   []uint64{lane.Pack(1, 200), lane.Pack(1, 199), lane.Pack(2, 2_000)},
 		},
 		{
 			// a fork block's row is out of memory, as every spilled row is after a restart
-			name: "a fork row is read back", chronicle: 1003,
-			reads: map[uint32]func() (*lane.Cap, error){1003: granted([]lane.CapGrant{{Lane: 1, First: 90, After: 200}}), 1250: noBlock},
+			name: "a fork row is read back", chronicle: 1003, window: true,
+			reads: map[uint32]func() (*lane.Cap, error){1003: granted([]lane.CapGrant{{Lane: 1, First: 90}}), 1250: noBlock},
 			takes: map[uint32]map[uint8][]uint64{2004: {1: {150, 152}}},
 			spill: true,
-			in:    []uint64{lane.Pack(1, 152), lane.Pack(1, 200)},
-			out:   []uint64{lane.Pack(1, 199)},
+			in:    []uint64{lane.Pack(1, 152)},
+			out:   []uint64{lane.Pack(1, 200), lane.Pack(1, 199)},
+		},
+		{
+			// nothing waits for its rows: an invalid block's never arrive
+			name: "a fork block with no rows yet", chronicle: 1003, window: true,
+			reads:   map[uint32]func() (*lane.Cap, error){1003: granted([]lane.CapGrant{{Lane: 1, First: 90}}), 1250: noBlock},
+			rowless: []lane.IndexBlock{{ID: 2005, Height: 1004, Hash: laneTestHash(2005), Parent: laneTestHash(1003), TxCount: 2}},
+			out:     []uint64{lane.Pack(1, 250)},
 		},
 	} {
 		for _, diskSort := range []bool{false, true} {
@@ -1184,6 +1192,12 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 						{ID: 2004, Height: 1004, Hash: laneTestHash(2004), Parent: laneTestHash(1003)},
 					}, era.extra...)
 					idx := fillLaneWindowIndex(t, newIndex, 900, takes, extra...)
+
+					for _, b := range era.rowless {
+						require.NoError(t, idx.AddBlock(b, nil))
+					}
+
+					require.NoError(t, idx.SetTip(laneTestHash(1010)))
 
 					ids := era.ids
 					if ids == nil {
@@ -1225,7 +1239,7 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 					}
 
 					err := ba.loadUnminedTransactions(t.Context(), false)
-					if failRead {
+					if failRead && !era.window {
 						require.ErrorContains(t, err, "read failed")
 
 						return
@@ -1238,7 +1252,6 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 					}
 
 					require.NoError(t, err)
-					require.Equal(t, int32(len(era.reads)), reads.Load(), "one read a bound, however many records") //nolint:gosec // two at most
 
 					pool := ba.subtreeProcessor.GetCurrentTxMap()
 
@@ -1249,6 +1262,13 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 					for i, h := range out {
 						require.False(t, pool.Exists(h), "position %d is kept out", era.out[i])
 					}
+
+					wantReads := int32(len(era.reads)) //nolint:gosec // two at most
+					if era.window {
+						wantReads = 0
+					}
+
+					require.Equal(t, wantReads, reads.Load(), "one read a bound, however many records, and none in the window")
 				})
 			}
 		}

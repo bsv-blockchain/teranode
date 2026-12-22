@@ -86,7 +86,7 @@ func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32
 	}
 
 	for l := 0; l <= lane.MaxLane; l++ {
-		g, ok, err := s.laneCapGrant(ctx, uint8(l), capTime, height)
+		g, ok, err := s.laneCapGrant(ctx, uint8(l), capTime)
 
 		switch {
 		case err != nil && ctx.Err() != nil:
@@ -331,22 +331,14 @@ func (s *SQL) readLaneCapBlocks(ctx context.Context, blocks map[int64]laneCapBlo
 // is G_{j-2}; a lane with no G_{j-2} gets First lane.FirstPosition, which caps nothing. Rows are
 // recorded by rising first, so the walk stops at the second row handed out before capTime. Its
 // Height and HandedAt are the lowest of every row the walk read, from G_{j-2}, or the lane's first
-// grant when there is none, up to the newest.
-//
-// Its After is the first position of the oldest grant in the unbroken run of newest grants that were
-// each handed out at or after capTime with a tip height at or above capHeight, 0 when the newest
-// grant is not one. A grant recorded with the tip below capHeight ends the run: the tip can fall
-// below the cap height after capTime, or capTime can be that of an invalid block, and what such a
-// grant hands out was not necessarily validated at or above it. The walk never reads a seed's grant
+// grant when there is none, up to the newest. The walk never reads a seed's grant
 // (laneCapGrantSQL), so it returns false for a lane with no other hand-out.
-func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time, capHeight uint32) (lane.CapGrant, bool, error) {
+func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lane.CapGrant, bool, error) {
 	var (
 		g = lane.CapGrant{Lane: l, First: lane.FirstPosition, Height: math.MaxUint32}
 		// belowRead and cutRead are set once the walk has read G_{j-1} and G_{j-2}.
 		belowRead, cutRead bool
-		// runEnded is set once a grant has ended After's run.
-		runEnded bool
-		read     int
+		read               int
 	)
 
 	before := int64(math.MaxInt64)
@@ -386,17 +378,12 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time, capH
 				g.HandedAt = handedAt
 			}
 
-			// rows are read newest first, so the last one kept here is the oldest of the run
-			runEnded = runEnded || handedAt.Before(capTime) || h < int64(capHeight)
-			if !runEnded {
-				g.After = uint64(first)
-			}
-
 			switch {
-			case belowRead:
-				g.First, cutRead = uint64(first), true
-			case handedAt.Before(capTime):
+			case !belowRead && !handedAt.Before(capTime):
+			case !belowRead:
 				belowRead = true
+			default:
+				g.First, cutRead = uint64(first), true
 			}
 
 			if cutRead {
