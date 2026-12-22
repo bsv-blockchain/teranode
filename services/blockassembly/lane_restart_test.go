@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -144,8 +145,9 @@ func laneTestHash(id uint32) chainhash.Hash {
 
 // laneTestIndex is a lane index of main-chain blocks 900 to 1010, block ID equal to height, whose
 // rows take: lane 1 positions 1 to 10 in block 905 (folded into the floor at tip 1010), 20 in
-// block 1003, 61 in block 1004 and 60 in block 1008.
-func laneTestIndex(t *testing.T) *lane.Index {
+// block 1003, 61 in block 1004 and 60 in block 1008. The blocks at the pending heights still wait for
+// their mined step.
+func laneTestIndex(t *testing.T, pending ...uint32) *lane.Index {
 	t.Helper()
 
 	idx := lane.NewIndex(lanetest.Depth)
@@ -162,7 +164,7 @@ func laneTestIndex(t *testing.T) *lane.Index {
 			require.NoError(t, err)
 		}
 
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), RowsPending: slices.Contains(pending, h)}, rows))
 	}
 
 	require.NoError(t, idx.SetTip(laneTestHash(1010)))
@@ -774,11 +776,12 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 }
 
-// The window starts at the cap time and the cap's scan height, whatever the heights on the lanes'
-// grants; Aerospike's starts later only when every grant was handed out after the cap time. Unread transactions in a lane that caps nothing count as capped only if created
-// before the cap time.
+// The window starts at height 0 and the cap time, or later when every grant was handed out after it and
+// no lane is unknown; the cap blocks count from the scan height. Unread transactions in a lane that caps nothing count as
+// capped only if created before the cap time.
 func TestLaneRestartWindowStart(t *testing.T) {
-	idx := laneTestIndex(t)
+	// Blocks 902 and 904 are folded below the floor anchor before their rows came.
+	idx, pendingIdx := laneTestIndex(t), laneTestIndex(t, 902, 904)
 	now := time.Now()
 	capAt := now.Add(-24 * time.Hour)
 
@@ -797,8 +800,11 @@ func TestLaneRestartWindowStart(t *testing.T) {
 		pool       []*utxo.UnminedTransaction
 		from       time.Time
 		fromHeight uint32
-		// withoutRows is of the cap blocks above the floor anchor, 910; three of those have rows.
+		// withoutRows is the cap blocks above the floor anchor, 910, less the three that have rows, and
+		// any below it whose rows are still due.
 		withoutRows uint64
+		pending     bool   // use pendingIdx
+		retention   uint32 // 144 when 0
 		records     map[string]uint64
 		sample      map[string]uint64
 	}{
@@ -814,6 +820,18 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			},
 			from:       capAt,
 			fromHeight: 860, withoutRows: 97,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
+		},
+		{
+			// The floors lack the positions of a block folded before its rows came, so 904 is missing
+			// its rows too; 902 is below the cap blocks.
+			name:       "a folded cap block whose rows are still due",
+			scan:       903,
+			retention:  105, // cap height 905
+			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: capAt.Add(-time.Hour)}},
+			from:       capAt,
+			fromHeight: 903, withoutRows: 98, pending: true,
 			records: map[string]uint64{},
 			sample:  map[string]uint64{},
 		},
@@ -868,14 +886,16 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				target = 1010
 			}
 
-			wantCapHeight := uint32(0)
-			if target > 144 {
-				wantCapHeight = target - 144
+			retention := tc.retention
+			if retention == 0 {
+				retention = 144
 			}
+
+			wantCapHeight := target - min(target, retention)
 
 			deps := laneRestartDeps{
 				logger:    ulogger.TestLogger{},
-				retention: 144,
+				retention: retention,
 				window:    &fakeLaneWindow{records: tc.read},
 				laneCap: func(_ context.Context, hash *chainhash.Hash, height uint32) (*lane.Cap, error) {
 					require.Equal(t, laneTestHash(target), *hash)
@@ -893,6 +913,10 @@ func TestLaneRestartWindowStart(t *testing.T) {
 					return c, nil
 				},
 				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
+					if tc.pending {
+						return pendingIdx.Snapshot().ViewOfIDs(ids)
+					}
+
 					return idx.Snapshot().ViewOfIDs(ids)
 				},
 			}
