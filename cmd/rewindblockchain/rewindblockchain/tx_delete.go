@@ -304,8 +304,8 @@ func (e *env) deleteAndClearParents(ctx context.Context, txHash *chainhash.Hash,
 
 // spendersChildrenFirst returns the stored transactions that spend txHash, directly or through one
 // another, each after its own spenders. It only reads. A spender that a surviving block holds is an
-// error, since no surviving block holds txHash. The walk keeps its own stack: a chain of unmined
-// transactions can be very long.
+// error, since no surviving block holds txHash, and so is one survivesRewind cannot judge. The walk
+// keeps its own stack: a chain of unmined transactions can be very long.
 func (e *env) spendersChildrenFirst(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult) ([]chainhash.Hash, error) {
 	// A frame with walked set is met again once everything that spends it has been listed.
 	type frame struct {
@@ -336,7 +336,7 @@ func (e *env) spendersChildrenFirst(ctx context.Context, txHash *chainhash.Hash,
 
 		expanded[next.hash] = struct{}{}
 
-		data, err := e.utxoStore.Get(ctx, &next.hash, fields.BlockIDs, fields.Utxos, fields.ConflictingChildren)
+		data, err := e.utxoStore.Get(ctx, &next.hash, pf.judgedField(), fields.Utxos, fields.ConflictingChildren)
 		if err != nil {
 			if isNotFound(err) {
 				continue
@@ -346,7 +346,12 @@ func (e *env) spendersChildrenFirst(ctx context.Context, txHash *chainhash.Hash,
 		}
 
 		if next.hash != *txHash {
-			if _, survivors := pf.partitionBlockIDs(data.BlockIDs); len(survivors) > 0 {
+			survives, _, err := e.survivesRewind(ctx, &next.hash, data, pf)
+			if err != nil {
+				return nil, err
+			}
+
+			if survives {
 				return nil, errors.NewProcessingError("tx %s is in a block the rewind keeps and spends tx %s, which is in none", next.hash.String(), next.parent.String())
 			}
 		}

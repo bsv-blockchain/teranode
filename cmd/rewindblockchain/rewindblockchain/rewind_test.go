@@ -2216,15 +2216,11 @@ func (s *countingLaneSource) Next(context.Context) (uint64, error) {
 	return lane.Pack(3, s.taken), nil
 }
 
-// newUtxosetStore is a utxoset store on its own database, and that database's address. New refuses
-// lanes on utxoset, so a lanes store opens at shadow, which turns lane positions on in the store,
-// installs the lane schema and reopens so the store finds it, and then moves the setting to lanes.
-func newUtxosetStore(t *testing.T, ctx context.Context, tSettings *settings.Settings, lanes bool) (utxo.Store, string) {
+// newUtxosetStore is a utxoset store on its own database at mode, and that database's address. At
+// lanes it opens at shadow, which turns lane positions on in the store, installs the lane schema as
+// prepare-lane-schema does, and reopens with tSettings, which the store keeps.
+func newUtxosetStore(t *testing.T, ctx context.Context, tSettings *settings.Settings, mode settings.LaneMigration) (utxo.Store, string) {
 	t.Helper()
-
-	if lanes {
-		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-	}
 
 	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
 	test.SkipIfContainerUnavailable(t, err)
@@ -2237,25 +2233,27 @@ func newUtxosetStore(t *testing.T, ctx context.Context, tSettings *settings.Sett
 	// One create or read at a time would otherwise wait out the batch window each time.
 	tSettings.UtxoStore.StoreBatcherSize = 1
 	tSettings.UtxoStore.GetBatcherSize = 1
+	tSettings.UtxoStore.LaneMigration = mode
+
+	if mode == settings.LaneMigrationLanes {
+		shadow := *tSettings
+		shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		s, err := utxoset.New(ctx, logger(), &shadow, u)
+		require.NoError(t, err)
+		require.NoError(t, s.PrepareLaneSchema(ctx))
+		require.NoError(t, s.Close(ctx))
+	}
 
 	s, err := utxoset.New(ctx, logger(), tSettings, u)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	if lanes {
-		require.NoError(t, s.PrepareLaneSchema(ctx))
-		require.NoError(t, s.Close(ctx))
-
-		s, err = utxoset.New(ctx, logger(), tSettings, u)
-		require.NoError(t, err)
-
-		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-
+	if mode == settings.LaneMigrationLanes {
 		// Strict lane input refuses a spend of a parent without a lane position.
 		s.SetLanePositionSource(&countingLaneSource{})
 		requireLanePositions(t, ctx, s)
 	}
-
-	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
 	return s, dsn
 }
@@ -2297,14 +2295,13 @@ var rewindBackends = []rewindBackend{
 	}},
 	{name: "utxoset", atomic: true, open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings, string) {
 		tSettings := test.CreateBaseTestSettings(t)
-		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
-		s, dsn := newUtxosetStore(t, ctx, tSettings, false)
+		s, dsn := newUtxosetStore(t, ctx, tSettings, settings.LaneMigrationOff)
 
 		return s, tSettings, dsn
 	}},
 	{name: "utxoset at lanes", atomic: true, open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings, string) {
 		tSettings := test.CreateBaseTestSettings(t)
-		s, dsn := newUtxosetStore(t, ctx, tSettings, true)
+		s, dsn := newUtxosetStore(t, ctx, tSettings, settings.LaneMigrationLanes)
 
 		return s, tSettings, dsn
 	}},
@@ -2555,10 +2552,14 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		name string
 		open func(t *testing.T, tSettings *settings.Settings) utxo.Store
 	}{
-		{"utxoset", openLanesUtxosetStore},
+		{"utxoset", func(t *testing.T, tSettings *settings.Settings) utxo.Store {
+			s, _ := newUtxosetStore(t, t.Context(), tSettings, settings.LaneMigrationLanes)
+
+			return s
+		}},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "target below the tip's index", "a fork that joins below the window", "a two-block fork inside the window"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "target below the tip's index", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
@@ -2567,10 +2568,15 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					"no lane rows at the target": {noRows: 2},
 					"no lane rows at a fork tip": {noRows: 6},
 					// Enough blocks to leave height 2 out of an index built at the tip (extend).
-					"target below the tip's index":       {emptyBlocks: 288},
-					"a fork that joins below the window": {noRows: 9, deepFork: true},
-					"a two-block fork inside the window": {deepFork: true},
+					"target below the tip's index":                          {emptyBlocks: 288},
+					"a fork that joins below the window":                    {noRows: 9, deepFork: true},
+					"a two-block fork inside the window":                    {deepFork: true},
+					"a kept block holds a spender of a rewound transaction": {keptSpender: true},
 				}[tc]
+
+				if shape.keptSpender && backend.name == "aerospike" {
+					t.Skip("aerospike has no ParentRefsDeleter, so the rewind does not walk spenders")
+				}
 
 				f := newLanesRewindFixture(t, ctx, backend.open, shape)
 
@@ -2665,6 +2671,18 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 				case "a two-block fork inside the window":
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.NoError(t, err)
+
+				case "a kept block holds a spender of a rewound transaction":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+
+					for _, name := range []string{"S", "B"} {
+						_, getErr := f.store.Get(ctx, f.txs[name].TxIDChainHash())
+						require.NoError(t, getErr, "%s must still be stored", name)
+					}
+
+					require.ErrorContains(t, err, "is in a block the rewind keeps")
+
+					return
 				}
 
 				want := map[string]string{
@@ -3165,6 +3183,7 @@ type lanesRewindShape struct {
 	noRows      byte   // no lane rows for the block whose coinbase has this salt
 	emptyBlocks uint32 // coinbase-only blocks above block 4, with a stored floor among them
 	deepFork    bool   // a two-block fork from genesis whose second block alone holds H
+	keptSpender bool   // block 2 also holds S, which spends B
 }
 
 // lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to H,
@@ -3267,7 +3286,11 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		f.txs[name] = tx
 	}
 
-	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8}
+	if shape.keptSpender {
+		f.txs["S"] = spender(t, 1, outpoint{f.txs["B"], 0})
+	}
+
+	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8, "S": 9}
 
 	bits, err := model.NewNBitFromString("207fffff")
 	require.NoError(t, err)
@@ -3333,7 +3356,12 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	cb2, cb3, cb4, cbFork := coinbase(2, 1), coinbase(3, 1), coinbase(4, 1), coinbase(5, 1)
 
 	block1 := block(tSettings.ChainCfgParams.GenesisHash, 1, f.funding)
-	block2 := block(block1.Hash(), 2, cb2, "A", "D")
+	inBlock2 := []string{"A", "D"}
+	if shape.keptSpender {
+		inBlock2 = append(inBlock2, "S")
+	}
+
+	block2 := block(block1.Hash(), 2, cb2, inBlock2...)
 	block3 := block(block2.Hash(), 3, cb3, "E")
 	block4 := block(block3.Hash(), 4, cb4, "B")
 	block(block2.Hash(), 3, cbFork, "D")
@@ -3362,9 +3390,20 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 
 	require.NoError(t, f.store.SetBlockHeight(10))
 
-	for name, tx := range f.txs {
-		_, _, err = f.store.SpendAndCreate(ctx, tx, 3, utxo.WithLanePosition(lane.Pack(1, positions[name])))
+	create := func(name string) {
+		_, _, err := f.store.SpendAndCreate(ctx, f.txs[name], 3, utxo.WithLanePosition(lane.Pack(1, positions[name])))
 		require.NoError(t, err, name)
+	}
+
+	for name := range f.txs {
+		if name != "S" {
+			create(name)
+		}
+	}
+
+	// S spends B, so B's record comes first.
+	if shape.keptSpender {
+		create("S")
 	}
 
 	require.NoError(t, f.chain.SetFSMState(ctx, "IDLE"))
@@ -3483,34 +3522,6 @@ func (f *lanesRewindFixture) state(t *testing.T, ctx context.Context) map[string
 	}
 
 	return state
-}
-
-// openLanesUtxosetStore is a utxoset store on PostgreSQL at lanes, its lane columns installed as
-// prepare-lane-schema does.
-func openLanesUtxosetStore(t *testing.T, tSettings *settings.Settings) utxo.Store {
-	t.Helper()
-
-	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
-	test.SkipIfContainerUnavailable(t, err)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cleanup() })
-
-	u, err := url.Parse(dsn)
-	require.NoError(t, err)
-
-	shadow := *tSettings
-	shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-
-	s, err := utxoset.New(context.Background(), logger(), &shadow, u)
-	require.NoError(t, err)
-	require.NoError(t, s.PrepareLaneSchema(context.Background()))
-	require.NoError(t, s.Close(context.Background()))
-
-	s, err = utxoset.New(context.Background(), logger(), tSettings, u)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = s.Close(context.Background()) })
-
-	return s
 }
 
 func openLanesAerospikeStore(t *testing.T, tSettings *settings.Settings) utxo.Store {
@@ -3746,7 +3757,12 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 			child := spender(c.t, 1, outpoint{parent, 0})
 			_, id2 := c.block(c.block1, parent)
 			c.create(parent, 2, c.minedIn(id2, 2))
-			c.create(child, 2, c.minedIn(c.id1, 1))
+			c.create(child, 2, c.minedIn(c.id1, 1), utxo.WithLanePosition(lane.Pack(1, 1)))
+
+			// At lanes block 1 holds child by its lane rows, not by child's block IDs.
+			rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(1))
+			require.NoError(c.t, err)
+			require.NoError(c.t, c.bc.InsertLaneMapRows(c.ctx, c.id1, rows))
 
 			return expected{stored: []*bt.Tx{parent, child}}
 		}},
