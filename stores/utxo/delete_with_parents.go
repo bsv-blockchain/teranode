@@ -40,6 +40,12 @@ func RequireRecordedInputs(tx *bt.Tx, txHash *chainhash.Hash) error {
 	return nil
 }
 
+// OutpointUnspender is a store whose Unspend finds the coin by outpoint and spender and does not
+// read UTXOHash, so a caller need not read the parent outputs to build the spends.
+type OutpointUnspender interface {
+	UnspendsByOutpoint() bool
+}
+
 // ClearParentRefs removes every reference surviving parent records hold to a transaction, without
 // deleting the transaction. It unspends the outputs the transaction spent and removes the
 // transaction from the conflictingChildren list of each parent when it was marked conflicting.
@@ -74,24 +80,9 @@ func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx 
 		return 0, err
 	}
 
-	if err := s.PreviousOutputsDecorate(ctx, tx); err != nil {
-		return 0, errors.NewStorageError("[ClearParentRefs][%s] failed to decorate previous outputs", txHash.String(), err)
-	}
-
-	spends := make([]*Spend, 0, len(tx.Inputs))
-
-	for i, input := range tx.Inputs {
-		utxoHash, hashErr := util.UTXOHashFromInput(input)
-		if hashErr != nil {
-			return 0, errors.NewProcessingError("[ClearParentRefs][%s] failed to hash input %d", txHash.String(), i, hashErr)
-		}
-
-		spends = append(spends, &Spend{
-			TxID:         input.PreviousTxIDChainHash(),
-			Vout:         input.PreviousTxOutIndex,
-			UTXOHash:     utxoHash,
-			SpendingData: spendpkg.NewSpendingData(txHash, i),
-		})
+	spends, err := spendsToReverse(ctx, s, txHash, tx)
+	if err != nil {
+		return 0, err
 	}
 
 	if err := unspend(ctx, s, spends); err != nil {
@@ -128,6 +119,36 @@ func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx 
 	}
 
 	return len(removals), nil
+}
+
+// spendsToReverse builds the spends that undo tx's inputs. A store that unspends by outpoint gets them
+// addressed by outpoint alone. Any other store needs each UTXO hash, so the parent outputs are read.
+func spendsToReverse(ctx context.Context, s Store, txHash *chainhash.Hash, tx *bt.Tx) ([]*Spend, error) {
+	if unspender, ok := As[OutpointUnspender](s); ok && unspender.UnspendsByOutpoint() {
+		return GetSpendsOutpointOnly(tx)
+	}
+
+	if err := s.PreviousOutputsDecorate(ctx, tx); err != nil {
+		return nil, errors.NewStorageError("[ClearParentRefs][%s] failed to decorate previous outputs", txHash.String(), err)
+	}
+
+	spends := make([]*Spend, 0, len(tx.Inputs))
+
+	for i, input := range tx.Inputs {
+		utxoHash, hashErr := util.UTXOHashFromInput(input)
+		if hashErr != nil {
+			return nil, errors.NewProcessingError("[ClearParentRefs][%s] failed to hash input %d", txHash.String(), i, hashErr)
+		}
+
+		spends = append(spends, &Spend{
+			TxID:         input.PreviousTxIDChainHash(),
+			Vout:         input.PreviousTxOutIndex,
+			UTXOHash:     utxoHash,
+			SpendingData: spendpkg.NewSpendingData(txHash, i),
+		})
+	}
+
+	return spends, nil
 }
 
 // UnspendTolerantOfMissingParents unspends the outputs, skipping any whose parent is gone and any whose

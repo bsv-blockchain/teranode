@@ -38,7 +38,7 @@ import (
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
-	"github.com/bsv-blockchain/teranode/test/utils/postgres"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -2206,122 +2206,196 @@ func TestDeleteTxWithParents_RefusesATransactionWithoutRecordedInputs(t *testing
 	require.NoError(t, err, "the record must not be deleted")
 }
 
+// countingLaneSource hands out positions 1, 2, 3 and so on in lane 3, as a validator's lease would.
+type countingLaneSource struct{ taken uint64 }
+
+func (s *countingLaneSource) Next(context.Context) (uint64, error) {
+	s.taken++
+
+	return lane.Pack(3, s.taken), nil
+}
+
+// newUtxosetStore is a utxoset store on its own database. At lanes the lane columns are installed,
+// and the setting moves to lanes after the store opens, since New refuses it.
+func newUtxosetStore(t *testing.T, ctx context.Context, tSettings *settings.Settings, lanes bool) utxo.Store {
+	t.Helper()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	s, err := utxoset.New(ctx, logger(), tSettings, u)
+	require.NoError(t, err)
+
+	if lanes {
+		require.NoError(t, s.PrepareLaneSchema(ctx))
+		require.NoError(t, s.Close(ctx))
+
+		s, err = utxoset.New(ctx, logger(), tSettings, u)
+		require.NoError(t, err)
+
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		// Strict lane input refuses a spend of a parent without a lane position.
+		s.SetLanePositionSource(&countingLaneSource{})
+	}
+
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	return s
+}
+
 // Deleting a transaction must free every parent output it spent, even when one parent is already gone,
 // and must clear its parents' conflicting-children entries before the record goes, so a stop between
 // the two leaves no parent naming a deleted child.
 func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
-	for _, tc := range []struct {
+	backends := []struct {
+		name string
+		open func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings)
+	}{
+		{name: "sqlite", open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings) {
+			_, s, _, tSettings := newTestStores(t, ctx)
+
+			return s, tSettings
+		}},
+		{name: "utxoset", open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+			return newUtxosetStore(t, ctx, tSettings, false), tSettings
+		}},
+		{name: "utxoset at lanes", open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings) {
+			tSettings := test.CreateBaseTestSettings(t)
+
+			return newUtxosetStore(t, ctx, tSettings, true), tSettings
+		}},
+	}
+
+	cases := []struct {
 		name          string
 		conflicting   bool
 		parentTwoGone bool
 		removeFails   bool
 		hashMismatch  bool
 	}{
+		{name: "a plain child"},
 		{name: "one parent already gone", parentTwoGone: true},
 		{name: "conflicting, collector never flushed", conflicting: true},
 		{name: "conflicting, the removal fails", conflicting: true, removeFails: true},
 		{name: "a parent's UTXO hash does not match", hashMismatch: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			_, utxoStore, _, tSettings := newTestStores(t, ctx)
+	}
 
-			parents := []*bt.Tx{makeRegularTx(t, 0x41), makeRegularTx(t, 0x42)}
-			for _, p := range parents {
-				_, _, err := utxoStore.SpendAndCreate(ctx, p, 1, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 1}))
+	for _, backend := range backends {
+		for _, tc := range cases {
+			t.Run(backend.name+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				utxoStore, tSettings := backend.open(t, ctx)
+
+				parents := []*bt.Tx{makeRegularTx(t, 0x41), makeRegularTx(t, 0x42)}
+				for _, p := range parents {
+					_, _, err := utxoStore.SpendAndCreate(ctx, p, 1, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 1}))
+					require.NoError(t, err)
+				}
+
+				child := bt.NewTx()
+				for _, p := range parents {
+					require.NoError(t, child.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
+				}
+
+				for _, in := range child.Inputs {
+					in.UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+				}
+
+				child.AddOutput(&bt.Output{Satoshis: 1000, LockingScript: parents[0].Outputs[0].LockingScript})
+
+				_, _, err := utxoStore.SpendAndCreate(ctx, child, 2, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}), utxo.WithConflicting(tc.conflicting))
 				require.NoError(t, err)
-			}
 
-			child := bt.NewTx()
-			for _, p := range parents {
-				require.NoError(t, child.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
-			}
+				if tc.parentTwoGone {
+					require.NoError(t, utxoStore.Delete(ctx, parents[1].TxIDChainHash()))
+				}
 
-			for _, in := range child.Inputs {
-				in.UnlockingScript = bscript.NewFromBytes([]byte{0x51})
-			}
+				if tc.conflicting {
+					data, getErr := utxoStore.Get(ctx, parents[0].TxIDChainHash(), utxofields.ConflictingChildren)
+					require.NoError(t, getErr)
+					require.Contains(t, data.ConflictingChildren, *child.TxIDChainHash(), "setup: the parent names the conflicting child")
+				}
 
-			child.AddOutput(&bt.Output{Satoshis: 1000, LockingScript: parents[0].Outputs[0].LockingScript})
+				recorder := &callOrder{Store: utxoStore}
+				if tc.removeFails {
+					recorder.removeErr = errors.NewStorageError("removal refused")
+				}
 
-			_, _, err := utxoStore.SpendAndCreate(ctx, child, 2, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}), utxo.WithConflicting(tc.conflicting))
-			require.NoError(t, err)
+				if tc.hashMismatch {
+					recorder.unspendErr = errors.NewUtxoHashMismatchError("parent record damaged")
+				}
 
-			if tc.parentTwoGone {
-				require.NoError(t, utxoStore.Delete(ctx, parents[1].TxIDChainHash()))
-			}
-
-			if tc.conflicting {
-				data, getErr := utxoStore.Get(ctx, parents[0].TxIDChainHash(), utxofields.ConflictingChildren)
-				require.NoError(t, getErr)
-				require.Contains(t, data.ConflictingChildren, *child.TxIDChainHash(), "setup: the parent names the conflicting child")
-			}
-
-			recorder := &callOrder{Store: utxoStore}
-			if tc.removeFails {
-				recorder.removeErr = errors.NewStorageError("removal refused")
-			}
-
-			if tc.hashMismatch {
-				recorder.unspendErr = errors.NewUtxoHashMismatchError("parent record damaged")
-			}
-
-			if tc.conflicting {
-				// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
-				recorder.beforeDelete = func() {
-					for _, p := range parents {
-						data, getErr := utxoStore.Get(ctx, p.TxIDChainHash(), utxofields.ConflictingChildren)
-						require.NoError(t, getErr)
-						require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash(), "a parent still names the child when it is deleted")
+				if tc.conflicting {
+					// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
+					recorder.beforeDelete = func() {
+						for _, p := range parents {
+							data, getErr := utxoStore.Get(ctx, p.TxIDChainHash(), utxofields.ConflictingChildren)
+							require.NoError(t, getErr)
+							require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash(), "a parent still names the child when it is deleted")
+						}
 					}
 				}
-			}
-			e := &env{logger: logger(), settings: tSettings, utxoStore: recorder, stats: &Stats{}}
-			pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
+				e := &env{logger: logger(), settings: tSettings, utxoStore: recorder, stats: &Stats{}}
+				pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
 
-			acted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector())
+				acted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector())
 
-			if tc.hashMismatch {
-				require.ErrorIs(t, err, errors.ErrUtxoHashMismatch)
-				require.Empty(t, recorder.calls, "a hash mismatch must stop the delete")
+				if tc.hashMismatch {
+					require.ErrorIs(t, err, errors.ErrUtxoHashMismatch)
+					require.Empty(t, recorder.calls, "a hash mismatch must stop the delete")
+
+					_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+					require.NoError(t, err, "the child stays for an operator to look at")
+
+					return
+				}
+
+				if tc.removeFails {
+					require.ErrorIs(t, err, errors.ErrStorageError)
+					require.Equal(t, []string{"RemoveFromConflictingChildren"}, recorder.calls, "a failed removal must stop the delete")
+
+					_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+					require.NoError(t, err, "the child stays for a re-run")
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.True(t, acted)
 
 				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
-				require.NoError(t, err, "the child stays for an operator to look at")
+				require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must be deleted")
 
-				return
-			}
+				for i, parent := range parents {
+					if i == 1 && tc.parentTwoGone {
+						continue
+					}
 
-			if tc.removeFails {
-				require.ErrorIs(t, err, errors.ErrStorageError)
-				require.Equal(t, []string{"RemoveFromConflictingChildren"}, recorder.calls, "a failed removal must stop the delete")
+					utxoHash, hashErr := util.UTXOHashFromInput(child.Inputs[i])
+					require.NoError(t, hashErr)
 
-				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
-				require.NoError(t, err, "the child stays for a re-run")
+					res, spendErr := utxoStore.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+					require.NoError(t, spendErr)
+					require.Equal(t, int(utxo.Status_OK), res.Status, "the surviving parent's output must be free")
+				}
 
-				return
-			}
-
-			require.NoError(t, err)
-			require.True(t, acted)
-
-			_, err = utxoStore.Get(ctx, child.TxIDChainHash())
-			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must be deleted")
-
-			if tc.parentTwoGone {
-				utxoHash, hashErr := util.UTXOHashFromInput(child.Inputs[0])
-				require.NoError(t, hashErr)
-
-				res, spendErr := utxoStore.GetSpend(ctx, &utxo.Spend{TxID: parents[0].TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
-				require.NoError(t, spendErr)
-				require.Equal(t, int(utxo.Status_OK), res.Status, "the surviving parent's output must be free")
-			}
-
-			if tc.conflicting {
-				require.Equal(t, []string{"RemoveFromConflictingChildren", "Delete"}, recorder.calls, "the parents' entries must go before the record, with no flush")
-				require.Equal(t, 2, e.stats.ParentConflictsCleaned)
-			} else {
-				require.Equal(t, []string{"Delete"}, recorder.calls)
-			}
-		})
+				if tc.conflicting {
+					require.Equal(t, []string{"RemoveFromConflictingChildren", "Delete"}, recorder.calls, "the parents' entries must go before the record, with no flush")
+					require.Equal(t, 2, e.stats.ParentConflictsCleaned)
+				} else {
+					require.Equal(t, []string{"Delete"}, recorder.calls)
+				}
+			})
+		}
 	}
 }
 
@@ -2335,6 +2409,9 @@ type callOrder struct {
 	removeErr    error
 	unspendErr   error
 }
+
+// Unwrap lets utxo.As see what the wrapped store can do, as it does through the node's wrappers.
+func (c *callOrder) Unwrap() utxo.Store { return c.Store }
 
 func (c *callOrder) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
 	if c.unspendErr != nil {
@@ -2379,10 +2456,6 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 	} {
 		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
-				if backend.name == "utxoset" && (tc == "uncut" || tc == "cut after the first block") {
-					t.Skip("utxoset cannot unspend a deleted transaction's parents yet: bsv-blockchain/teranode#2644")
-				}
-
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
 
@@ -2736,7 +2809,7 @@ func (f *lanesRewindFixture) state(t *testing.T, ctx context.Context) map[string
 func openLanesUtxosetStore(t *testing.T, tSettings *settings.Settings) utxo.Store {
 	t.Helper()
 
-	dsn, cleanup, err := postgres.SetupTestPostgresContainer()
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
 	test.SkipIfContainerUnavailable(t, err)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cleanup() })

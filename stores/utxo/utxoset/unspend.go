@@ -2,8 +2,12 @@ package utxoset
 
 import (
 	"context"
+	"math"
+	"strings"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
 )
@@ -353,11 +357,186 @@ func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 		// UTXOs are a full success rather than a tolerated miss: with flagAsLocked the
 		// `held` arm above has just put the hold on them, so the caller gets the UTXO
 		// unspent and held, which is the whole instruction.
+		//
+		// The other cause is a deleted parent, whose outputs' undo rows Delete removed. When every
+		// missing spend is proven to be of one, the answer is not found, which the tolerant unspend
+		// helpers skip.
+		if err := s.deletedParentError(ctx, req); err != nil {
+			return err
+		}
+
 		return errors.NewProcessingError("[utxoset][Unspend] restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
 			res.restored, res.alreadyLive, res.otherOwner, res.requested)
 	}
 
 	return nil
+}
+
+// missingSpendsSQL names, of the spends an Unspend asked for, those nothing records: no live UTXO at
+// the outpoint and no undo row of it under any spender.
+const missingSpendsSQL = `
+SELECT k.ptxid, k.stxid
+  FROM unnest($1::uuid[], $2::bytea[], $3::bytea[]) AS k(ukey, ptxid, stxid)
+  LEFT JOIN LATERAL (
+    SELECT 1 AS found FROM utxo u
+     WHERE u.leaf = (get_byte(k.ptxid, 0) & 7)::smallint AND u.ukey = k.ukey AND u.txid = k.ptxid
+     LIMIT 1 OFFSET 0 ) AS live ON true
+  LEFT JOIN LATERAL (
+    SELECT 1 AS found FROM spend_journal j
+     WHERE j.ukey = k.ukey AND j.txid = k.ptxid
+     LIMIT 1 OFFSET 0 ) AS undo ON true
+ WHERE live.found IS NULL AND undo.found IS NULL`
+
+// unexpiredSpendersSQL names those of these spenders whose undo rows a partition drop cannot have
+// taken: one waiting to be mined with its inputs recorded, whose rows every drop carries forward
+// (unminedInpointsSQL), or one created at or above $2, which is neither before the oldest journal
+// partition (see recentlyMinedInpointsSQL) nor at or below the highest checkpoint. It relies on the
+// spender having been waiting, or mined inside the journal's retention, at every partition drop, so it
+// does not cover a spender un-mined by a reorg deeper than that retention.
+const unexpiredSpendersSQL = `
+SELECT k.stxid
+  FROM unnest($1::bytea[]) AS k(stxid)
+  LEFT JOIN LATERAL (
+    SELECT i.off_chain_since IS NOT NULL AND length(i.tx_inpoints) > 0 AS waiting, i.created_height
+      FROM tx_ident i
+     WHERE i.leaf = (get_byte(k.stxid, 0) & 7)::smallint AND i.txid = k.stxid
+    OFFSET 0 ) AS ident ON true
+  LEFT JOIN LATERAL (
+    SELECT min(m.created_height) AS created_height FROM tx_mined m
+     WHERE m.txid = k.stxid
+    OFFSET 0 ) AS mined ON true
+ WHERE ident.waiting OR least(ident.created_height, mined.created_height) >= $2::int`
+
+// maxDeletedParentsNamed is how many parents deletedParentError names.
+const maxDeletedParentsNamed = 5
+
+// deletedParentError is errors.ErrTxNotFound when every spend of req that nothing records is proven
+// to be of a deleted parent. It is nil when that is not proven, and a storage error when a read fails.
+//
+// Proven needs both: the store holds nothing on the parent, and the spender's undo row cannot have
+// expired. The first alone is not enough, because a parent mined long ago and fully spent is unknown
+// too, and a caller told it was deleted would delete the spender.
+func (s *Store) deletedParentError(ctx context.Context, req unspendRequest) error {
+	rows, err := s.pool.Query(ctx, missingSpendsSQL, req.ukeys, req.ptxids, req.stxids)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Unspend] read the missing spends", err)
+	}
+
+	defer rows.Close()
+
+	var (
+		parents      []chainhash.Hash
+		spenders     [][]byte
+		seenParents  = make(map[chainhash.Hash]struct{})
+		seenSpenders = make(map[chainhash.Hash]struct{})
+	)
+
+	for rows.Next() {
+		var ptxid, stxid []byte
+
+		if err := rows.Scan(&ptxid, &stxid); err != nil {
+			return errors.NewStorageError("[utxoset][Unspend] scan a missing spend", err)
+		}
+
+		parent, spender := chainhash.Hash(ptxid), chainhash.Hash(stxid)
+
+		if _, ok := seenParents[parent]; !ok {
+			seenParents[parent] = struct{}{}
+			parents = append(parents, parent)
+		}
+
+		if _, ok := seenSpenders[spender]; !ok {
+			seenSpenders[spender] = struct{}{}
+			spenders = append(spenders, stxid)
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][Unspend] read the missing spends", err)
+	}
+
+	if len(parents) == 0 {
+		return nil
+	}
+
+	held, err := s.lookupMany(ctx, parents, false, true)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Unspend] look up the parents of the missing spends", err)
+	}
+
+	if len(held.found) > 0 || len(held.failed) > 0 {
+		return nil
+	}
+
+	// Read from the database after the restore failed: another process may have dropped partitions.
+	start, ok, err := s.oldestReadableUndoStart(ctx)
+	if err != nil {
+		return err
+	}
+
+	if !ok {
+		start = math.MaxInt32
+	}
+
+	// The netted write, which runs only at or below the highest checkpoint, writes no undo rows, so a
+	// created_height there proves nothing.
+	start = max(start, model.HighestCheckpointHeight(s.checkpoints)+1)
+
+	unexpired, err := s.pool.Query(ctx, unexpiredSpendersSQL, spenders, int32(start)) //nolint:gosec // heights fit int32
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Unspend] read the spenders of the missing spends", err)
+	}
+
+	defer unexpired.Close()
+
+	proven := 0
+
+	for unexpired.Next() {
+		proven++
+	}
+
+	if err := unexpired.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][Unspend] read the spenders of the missing spends", err)
+	}
+
+	if proven != len(spenders) {
+		return nil
+	}
+
+	names := make([]string, 0, maxDeletedParentsNamed)
+	for _, parent := range parents[:min(len(parents), maxDeletedParentsNamed)] {
+		names = append(names, parent.String())
+	}
+
+	return errors.NewTxNotFoundError("[utxoset][Unspend] %d parents of the spends to restore were deleted: %s",
+		len(parents), strings.Join(names, ", "))
+}
+
+// oldestReadableUndoStart is the first height of the oldest spend_journal partition a new statement
+// reads through the table, and false when there is none. It leaves out a partition pending detach,
+// which oldestUndoPartitionStart counts.
+func (s *Store) oldestReadableUndoStart(ctx context.Context) (uint32, bool, error) {
+	leaves, err := s.listPartitionLeaves(ctx, "spend_journal")
+	if err != nil {
+		return 0, false, err
+	}
+
+	var (
+		start uint32
+		found bool
+	)
+
+	for _, l := range leaves {
+		if !l.attached || l.detachPending {
+			continue
+		}
+
+		if first := l.leaf * s.widths.SpendJournal; !found || first < start {
+			start, found = first, true
+		}
+	}
+
+	return start, found, nil
 }
 
 // unspendOnce is one attempt of Unspend, in one database transaction of three statements: the
@@ -392,6 +571,12 @@ var unspendLaneSQL = laneStatement(unspendSQL,
 	"spendable_from, flags, hash_override, mined_height, block_id)\n    SELECT (get_byte", "spendable_from, flags, hash_override, mined_height, block_id, lane_position)\n    SELECT (get_byte",
 	"WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END\n      FROM won t", "WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END,\n           t.lane_position\n      FROM won t",
 )
+
+var _ utxo.OutpointUnspender = (*Store)(nil)
+
+// UnspendsByOutpoint implements utxo.OutpointUnspender: a restore is located by outpoint and spender
+// (newUnspendRequest), and the UTXO hash is not read.
+func (s *Store) UnspendsByOutpoint() bool { return true }
 
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
 type unspendRequest struct {
