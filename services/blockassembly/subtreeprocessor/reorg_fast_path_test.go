@@ -7,6 +7,8 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -835,6 +837,8 @@ func TestReorgScenario_FastPathLeavesEveryChainedNodeWithItsSubtreeHint(t *testi
 // quarters of GOMEMLIMIT, when one is set.
 func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 	defer func(prev func() (uint64, int64)) { reorgMemoryStats = prev }(reorgMemoryStats)
+	defer func(prev func() uint64) { reorgCurrentHeap = prev }(reorgCurrentHeap)
+	reorgCurrentHeap = func() uint64 { return 0 }
 
 	t.Run("no limit set", func(t *testing.T) {
 		reorgMemoryStats = func() (uint64, int64) { return 1 << 60, math.MaxInt64 }
@@ -908,6 +912,51 @@ func TestReorgScenario_FastPathMemoryGate(t *testing.T) {
 
 		requireFastPathDeclines(t, cfg, "memory")
 	})
+}
+
+func TestReorgScenario_FastPathMemoryGateSeesQueueGrowthBeforeGC(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+	stats := reorgMemoryStats
+	currentHeap := reorgCurrentHeap
+	defer func() { reorgMemoryStats = stats }()
+	gcPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(gcPercent)
+	runtime.GC()
+	baseline := currentHeap()
+	limit := int64((baseline + 1<<20) / 3 * 4)
+	reorgMemoryStats = func() (uint64, int64) {
+		current, _ := stats()
+		return current, limit
+	}
+
+	const size = 40_000
+	nodes := make([]subtreepkg.Node, size)
+	inpoints := make([]*subtreepkg.TxInpoints, size)
+	for i := range nodes {
+		id := kindIntake | scenarioID(i)
+		p := voutZeroInpoints(sc.confirmedParent(id))
+		nodes[i] = subtreepkg.Node{Hash: sc.hash(id), Fee: 200, SizeInBytes: 250}
+		inpoints[i] = &p
+	}
+	sc.stp.AddBatch(nodes, inpoints)
+	require.EqualValues(t, size, sc.stp.QueueLength())
+	current := currentHeap()
+	require.Greater(t, current, uint64(limit)/4*3)
+	require.False(t, sc.stp.applyMemoryFits(&fastReorgPlan{survivors: 1495}))
+}
+
+func TestReorgScenario_FastPathMemoryGateChargesForkReservation(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+	stats := reorgMemoryStats
+	currentHeap := reorgCurrentHeap
+	defer func() { reorgMemoryStats, reorgCurrentHeap = stats, currentHeap }()
+	reorgMemoryStats = func() (uint64, int64) { return 740_000, 1_000_000 }
+	reorgCurrentHeap = func() uint64 { return 0 }
+	sc.stp.preparedMu.Lock()
+	sc.stp.forkReserved = 20_000
+	sc.stp.preparedMu.Unlock()
+
+	require.False(t, sc.stp.applyMemoryFits(&fastReorgPlan{}))
 }
 
 const olderLostHeadroom = 260_000
@@ -1516,6 +1565,9 @@ func TestReorgFastPath_MemoryGateChargesCancelledPrepare(t *testing.T) {
 // mask: it is alive through the reorg, and need not be in the live figure. Three quarters of the limit
 // rounds down to a multiple of 3, so one row's gate sits 1 to 3 bytes under the full charge, the other at it.
 func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
+	oldCurrentHeap := reorgCurrentHeap
+	reorgCurrentHeap = func() uint64 { return 0 }
+	defer func() { reorgCurrentHeap = oldCurrentHeap }()
 	for _, tc := range []struct {
 		name     string
 		target   func(need uint64) uint64 // what three quarters of the limit is rounded down from

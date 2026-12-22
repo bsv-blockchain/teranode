@@ -40,6 +40,16 @@ var reorgMemoryStats = func() (liveHeap uint64, limit int64) {
 	return liveHeap, debug.SetMemoryLimit(-1)
 }
 
+// reorgCurrentHeap includes allocations since the last GC for the post-wait apply gate.
+var reorgCurrentHeap = func() uint64 {
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() == metrics.KindUint64 {
+		return sample[0].Value.Uint64()
+	}
+	return 0
+}
+
 // reorgGCCycles identifies a later completed GC sample that includes a retired fork set.
 var reorgGCCycles = func() uint64 {
 	sample := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
@@ -121,7 +131,7 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 		// The gate sampled the heap before that wait, which on a large network lasts minutes while the
 		// intake queue grows by hundreds of millions of transactions. The sets the plan built are in the
 		// heap by now; what the apply has yet to allocate is checked against it again.
-		if !applyMemoryFits(plan) {
+		if !stp.applyMemoryFits(plan) {
 			plan, reason = nil, "memory"
 		}
 	}
@@ -383,17 +393,21 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	return plan, ""
 }
 
-// applyMemoryFits reports whether the apply's own allocations, the flat copy of effective D1 and the
-// survivors and the subtrees built from it, fit within three quarters of GOMEMLIMIT beside the live heap.
-func applyMemoryFits(plan *fastReorgPlan) bool {
+// applyMemoryFits checks current heap occupancy after the wait plus the copy and subtree allocations
+// still to come. A concurrent fork builder's reservation is charged until it finishes.
+func (stp *SubtreeProcessor) applyMemoryFits(plan *fastReorgPlan) bool {
+	stp.preparedMu.Lock()
+	defer stp.preparedMu.Unlock()
 	live, limit := reorgMemoryStats()
 	if limit <= 0 || limit >= 1<<62 {
 		return true
 	}
+	live = max(live, reorgCurrentHeap())
 
 	apply := 2 * uint64(len(plan.d1Nodes)+plan.survivors) * fastPathBytesPerPending //nolint:gosec // counts, never negative
 
-	return live+apply <= uint64(limit)/4*3 //nolint:gosec // limit is positive
+	threshold := uint64(limit) / 4 * 3 //nolint:gosec // limit is positive
+	return live <= threshold && apply <= threshold-live && stp.forkReserved <= threshold-live-apply
 }
 
 // coinbaseHasChildren reports whether the lost block's coinbase has a recorded spender. It only reads:
