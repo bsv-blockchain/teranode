@@ -392,8 +392,10 @@ type Config struct {
 	// messages.
 	Listeners MessageListeners
 
-	// BlockRejectReason maps a refused block body's error to a peer-safe reject
-	// reason. When nil, the generic reason is sent.
+	// BlockRejectReason maps the error a refused block body was refused with to
+	// the reason of the reject the peer is sent. It must return a fixed string,
+	// never text taken from the error. When nil, the reason is "block body
+	// rejected". The legacy service sets it to netsync.BlockRejectReason.
 	BlockRejectReason func(error) string
 
 	// TrickleInterval is the duration of the ticker which trickles down the

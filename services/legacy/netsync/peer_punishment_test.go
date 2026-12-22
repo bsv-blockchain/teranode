@@ -263,6 +263,37 @@ func TestPeer_ARepeatedTransactionSendsTheRejectReason(t *testing.T) {
 	require.False(t, sm.blockPark.Has(hash), "a body refused before conversion has no parked record")
 }
 
+// A body that declares no transactions at all is refused as the stream opens, before the merkle
+// root is checked, and the peer is told bad-cb-missing: bitcoin-sv's CheckBlock reason for an
+// empty transaction list.
+func TestPeer_ABlockWithNoTransactionsSendsTheRejectReason(t *testing.T) {
+	sm := newPipelineParkManager(t, memory.New(), 8)
+	// regtestStreamedBlock registers each nonce it tries with the tracker, so
+	// it is set before the block is built, and again for the delivery.
+	sm.blockDownloads = newBlockDownloadTracker(time.Hour)
+
+	msgBlock, hash := regtestStreamedBlock(t, sm, 6)
+	msgBlock.Transactions = nil
+
+	sm.blockDownloads = newBlockDownloadTracker(time.Hour)
+	sender, receiver, capture := punishmentPeerPair(t, sm, 37)
+	require.True(t, sm.blockDownloads.Add(receiver, hash))
+	sender.QueueMessage(msgBlock, nil)
+
+	require.True(t, disconnectsWithin(receiver, 5*time.Second))
+	rejected := capture.oneRejected(t)
+	require.Equal(t, hash, rejected.Hash)
+	require.True(t, errors.Is(rejected.Err, errors.ErrBlockInvalid))
+	require.Contains(t, rejected.Err.Error(), "has no transactions")
+
+	reject := capture.oneReject(t)
+	require.Equal(t, wire.CmdBlock, reject.Cmd)
+	require.Equal(t, wire.RejectInvalid, reject.Code)
+	require.Equal(t, hash, reject.Hash)
+	require.Equal(t, "bad-cb-missing", reject.Reason)
+	require.False(t, sm.blockPark.Has(hash), "a body refused before conversion has no parked record")
+}
+
 // framedBlock returns msgBlock as the bytes a peer writes on the wire: message
 // header, then header, count and transactions.
 func framedBlock(t *testing.T, msgBlock *wire.MsgBlock) []byte {

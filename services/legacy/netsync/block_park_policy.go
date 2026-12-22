@@ -108,7 +108,7 @@ type parkDisposition struct {
 	reAsk bool
 
 	// rejectReason is the reason the peer is told when the block is rejected to it
-	// (blockRejectReason), set by the caller that holds the error. Empty means the
+	// (BlockRejectReason), set by the caller that holds the error. Empty means the
 	// generic reason.
 	rejectReason string
 }
