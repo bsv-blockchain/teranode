@@ -40,12 +40,14 @@ func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 		require.Error(t, CheckLaneMigration(m), "%q", m)
 	}
 
-	// Only lanes stops the mined write; an unknown value keeps it.
+	// Only lanes stops the mined write and stores the reorg files; an unknown value does neither.
 	for _, m := range []LaneMigration{LaneMigrationOff, LaneMigrationShadow, LaneMigrationRows, "on", ""} {
 		require.False(t, m.StopsMinedWrites(), "%q", m)
+		require.False(t, m.StoresReorgFiles(), "%q", m)
 	}
 
 	require.True(t, LaneMigrationLanes.StopsMinedWrites())
+	require.True(t, LaneMigrationLanes.StoresReorgFiles())
 
 	require.False(t, LaneMigrationOff.Stamps())
 	require.True(t, LaneMigrationShadow.Stamps())

@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,6 +112,32 @@ func runProcessFile(t *testing.T, path string) (string, error) {
 	require.NoError(t, r.Close())
 
 	return string(out), processErr
+}
+
+// The lane positions file is dumped with its checksum result, and a damaged one is rejected with
+// a non-zero exit.
+func TestHandleSubtreeLanePositions(t *testing.T) {
+	root := chainhash.HashH([]byte("lane positions"))
+	body, err := lane.EncodeSubtreePositions(root, []uint64{lane.None, lane.Pack(7, 100)})
+	require.NoError(t, err)
+
+	path := filepath.Join(t.TempDir(), root.String()+".subtreeLanePositions")
+	contents := append(fileformat.NewHeader(fileformat.FileTypeSubtreeLanePositions).Bytes(), body...)
+	require.NoError(t, os.WriteFile(path, contents, 0o600))
+
+	out, err := runProcessFile(t, path)
+	require.NoError(t, err)
+	require.Contains(t, out, "Subtree root hash: "+root.String())
+	require.Contains(t, out, "Number of transactions: 2")
+	require.Contains(t, out, "Checksum: OK")
+	require.Contains(t, out, "         1: lane 7 position 100")
+
+	contents[len(contents)-1] ^= 1
+	require.NoError(t, os.WriteFile(path, contents, 0o600))
+
+	out, err = runProcessFile(t, path)
+	require.ErrorContains(t, err, "checksum")
+	require.Contains(t, out, "Subtree lane positions REJECTED")
 }
 
 // TestHandleSubtreeMeta covers the reader shapes issue 1425 is about, through

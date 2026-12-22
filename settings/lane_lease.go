@@ -32,6 +32,12 @@ func (m LaneMigration) StopsMinedWrites() bool {
 	return m == LaneMigrationLanes
 }
 
+// StoresReorgFiles reports whether each subtree is stored with the files block assembly undoes a
+// block from in a reorg, at this step: lanes only. An unknown value does not.
+func (m LaneMigration) StoresReorgFiles() bool {
+	return m == LaneMigrationLanes
+}
+
 // Stamps reports whether new records carry lane positions at this step: shadow and every later one.
 func (m LaneMigration) Stamps() bool {
 	switch m {

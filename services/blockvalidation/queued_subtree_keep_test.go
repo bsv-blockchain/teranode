@@ -52,6 +52,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		fileformat.FileTypeSubtreeToCheck,
 		fileformat.FileTypeSubtreeData,
 		fileformat.FileTypeSubtreeLaneBitmaps,
+		fileformat.FileTypeSubtreeLanePositions,
 		fileformat.FileTypeSubtreeConflicting,
 	}
 

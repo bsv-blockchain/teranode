@@ -322,13 +322,14 @@ const (
 )
 
 // deleteSafetySubtreeFileTypes are the subtree files written with a delete-at height that a
-// block's validation and its mined marking can read.
+// block's validation and its mined marking can read, and the lane positions file.
 var deleteSafetySubtreeFileTypes = []fileformat.FileType{
 	fileformat.FileTypeSubtree,
 	fileformat.FileTypeSubtreeMeta,
 	fileformat.FileTypeSubtreeToCheck,
 	fileformat.FileTypeSubtreeData,
 	fileformat.FileTypeSubtreeLaneBitmaps,
+	fileformat.FileTypeSubtreeLanePositions,
 	fileformat.FileTypeSubtreeConflicting,
 }
 
