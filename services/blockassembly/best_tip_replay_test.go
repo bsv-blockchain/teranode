@@ -37,6 +37,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -1097,6 +1098,86 @@ func TestReplayBestTipChanges_FailedResetRetainsPosition(t *testing.T) {
 	_, err := items.blockAssembler.replayBestTipChanges(t.Context())
 	require.ErrorIs(t, err, failure)
 	requireReplayPosition(t, items, a1)
+}
+
+// A reset onto a tip that has left the best chain fails at once when the lane index holds none of its
+// chain, so the replay's retry goes to the best tip and loads the pool in one pass.
+func TestReplayBestTipChanges_ResetOffTheBestChainRetriesOnTheBestTip(t *testing.T) {
+	initPrometheusMetrics()
+	items := setupBlockAssemblyTest(t, withLaneMigration(settings.LaneMigrationLanes), func(s *settings.Settings) {
+		s.UtxoStore.UnminedTxRetention = 10
+		s.BlockAssembly.UnminedTxDiskSortEnabled = false
+		s.BlockAssembly.OnRestartValidateParentChain = false
+	})
+	ba := items.blockAssembler
+	store := &laneWindowStore{Store: items.utxoStore}
+	ba.utxoStore = store
+
+	ba.subtreeProcessor.Stop(context.Background())
+	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, ba.settings, items.blobStore, items.blockchainClient, items.utxoStore, items.newSubtreeChan)
+	require.NoError(t, err)
+
+	ba.subtreeProcessor = stp
+	stp.Start(t.Context())
+
+	// Block assembly's tip is stale, which was the best tip until a longer branch ending in best was stored.
+	genesis := genesisHeader(t, items)
+	stale := buildChain(genesis, 1, 40000)[0]
+	addChain(t, items, []*model.BlockHeader{stale})
+	startReplayAt(t, items, stale, 1)
+	stp.InitCurrentBlockHeader(stale)
+
+	branch := buildChain(genesis, 2, 41000)
+	addChain(t, items, branch)
+
+	// The reset validates inputs, so the transaction's parent is in the store and on the best chain.
+	funding := replayPoolTx(&chainhash.Hash{}, 100)
+	_, err = items.utxoStore.(*utxosql.Store).Create(t.Context(), funding, 1)
+	require.NoError(t, err)
+	require.NoError(t, items.utxoStore.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{*funding.TxIDChainHash()}, true))
+
+	unmined := store.add(t, *funding.TxIDChainHash(), 1, lane.Pack(1, 30), false, nil)
+
+	// The lane index of a restarted node holds the best chain only.
+	idx := lane.NewIndex(lanetest.Depth)
+
+	for i, header := range append([]*model.BlockHeader{genesis}, branch...) {
+		_, meta, err := items.blockchainClient.GetBlockHeader(t.Context(), header.Hash())
+		require.NoError(t, err)
+
+		block := lane.IndexBlock{ID: meta.ID, Height: meta.Height, Hash: *header.Hash()}
+
+		var rows []lane.MapRow
+
+		if i == 0 {
+			block.TxCount = 1
+		} else {
+			block.Parent = *header.HashPrevBlock
+			rows = laneWindowRows(t, meta.ID, nil)
+		}
+
+		require.NoError(t, idx.AddBlock(block, rows))
+	}
+
+	require.NoError(t, idx.SetTip(*branch[1].Hash()))
+
+	// The index holds no view of the stale tip's chain: the reset onto it fails and leaves its reload owed.
+	err = ba.resetToBlockAndRecord(t.Context(), stale, 1, true)
+	require.ErrorContains(t, err, stale.Hash().String()+" is not on the best chain")
+	require.True(t, ba.bestTipResetIncomplete.Load())
+	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined))
+	require.NotZero(t, laneWindowUnminedSince(t, store, unmined))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+
+	ba.followBestTipChanges(t.Context())
+
+	requireBlockAssemblyTip(t, items, branch[1])
+	require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined), "the pool is loaded")
+	require.False(t, ba.bestTipResetIncomplete.Load())
+	require.Zero(t, ba.bestTipReplayFailures.Load())
+	require.False(t, ba.bestTipResetReplayPending.Load())
 }
 
 func TestReplayBestTipChanges_ExternalResetFailureGatesCandidates(t *testing.T) {
@@ -2345,11 +2426,11 @@ func TestFinishSkippedForkMarkAtStart_WaitsForBlockValidation(t *testing.T) {
 	require.NotZero(t, unminedSince(t, items, y), "Y is marked once block validation finished F")
 }
 
-// TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt: a pool reload that fails after the
-// reset rotated the tx map leaves no tip history pending, which would keep mining candidates
-// empty, and while a replay position makes the replay retry that reset the mark does not run a
-// second one beside it. A reset that finishes satisfies the reload the mark owes.
-func TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt(t *testing.T) {
+// TestMarkSkippedForkTxs_FailedReloadLeavesNoTipHistoryPending: a pool reload that fails after the
+// reset rotated the tx map leaves no tip history pending, and holds candidates empty only through
+// the missing pool. While a replay position makes the replay retry that reset the mark does not run
+// a second one beside it. A reset that finishes satisfies the reload the mark owes.
+func TestMarkSkippedForkTxs_FailedReloadLeavesNoTipHistoryPending(t *testing.T) {
 	items, client, _, _ := skippedForkSetup(t, true, true)
 	ba := items.blockAssembler
 	ctx := t.Context()
@@ -2362,6 +2443,7 @@ func TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt(t *testing.T) {
 	require.Error(t, ba.markSkippedForkTxs(ctx, false))
 	require.True(t, ba.bestTipResetIncomplete.Load(), "precondition: the reload failed after the rotation")
 	require.False(t, ba.bestTipResetReplayPending.Load(), "a failed reload leaves no history pending")
+	require.True(t, ba.unminedPoolOut(), "the pool is not loaded")
 	require.True(t, ba.skippedForkReloadPending)
 
 	client.headerIDsCalls = 0
@@ -2371,6 +2453,7 @@ func TestMarkSkippedForkTxs_FailedReloadLeavesCandidatesBuilt(t *testing.T) {
 	client.fail = ""
 	require.NoError(t, ba.resetToBlockAndRecord(ctx, tip, height, true))
 	require.False(t, ba.skippedForkReloadPending, "the reset's reload is the one owed")
+	require.False(t, ba.unminedPoolOut(), "the reset that succeeds loads the pool")
 }
 
 // TestHandleResetRequests_SkippedForkMarkBeforeTheReset: without a replay position a reset runs

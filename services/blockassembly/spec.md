@@ -128,6 +128,8 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 
 **BA-CANDIDATE-011.** The service SHALL expose `GetCandidateBlock`, which returns the full Bitcoin-wire-format block bytes for a previously issued candidate identified by ID. The operation MUST return `NotFound` if the candidate ID has expired or is unknown.
 
+**BA-CANDIDATE-012.** While a reload of the unmined transactions has failed, or a start left it to a later reset, the service MUST return a coinbase-only candidate until a reload succeeds, because a transaction taken in meanwhile may spend one that is not loaded. A candidate whose read of the template data overlaps the subtree processor's part of a reset, which empties the transactions and reloads them, MUST be coinbase-only too.
+
 ### Mining Solution Contract (`BA-SOLUTION-NNN`)
 
 **BA-SOLUTION-001.** The service SHALL accept mining solutions for previously issued candidates via `SubmitMiningSolution`.
@@ -354,7 +356,7 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Idempotency** | No (each call mints a fresh candidate ID) |
 | **Concurrency** | Safe; lock-free hot path (BA-CANDIDATE-007) |
 | **Persistence** | Candidate held in-memory only |
-| **Requirement IDs** | BA-CANDIDATE-001, BA-CANDIDATE-002, BA-CANDIDATE-003, BA-CANDIDATE-004, BA-CANDIDATE-007, BA-CANDIDATE-008 |
+| **Requirement IDs** | BA-CANDIDATE-001, BA-CANDIDATE-002, BA-CANDIDATE-003, BA-CANDIDATE-004, BA-CANDIDATE-007, BA-CANDIDATE-008, BA-CANDIDATE-012 |
 
 ### `GetCurrentDifficulty`
 

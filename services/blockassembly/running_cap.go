@@ -41,8 +41,9 @@ type reloadCap struct {
 	dryRun bool
 	// laneCap is the cap read, nil when the target is within the cap and nothing is over it.
 	laneCap *lane.Cap
-	// height is the reload target's height.
+	// height and hash are the reload target's height and block hash.
 	height uint32
+	hash   chainhash.Hash
 	// firsts holds, by lane, the first position of the lane's cap grant; 0 caps nothing.
 	firsts [lane.MaxLane + 1]uint64
 	// skipped holds the records skipped, as read (where the cap acts, for the dropped set to put
@@ -77,8 +78,10 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context, header *model.BlockHe
 		return nil, nil
 	}
 
+	r := &reloadCap{acts: acts, height: height, hash: *header.Hash()}
+
 	if height <= retention {
-		return &reloadCap{acts: acts, height: height}, nil
+		return r, nil
 	}
 
 	c, err := b.blockchainClient.LaneCap(ctx, header.Hash(), height-retention)
@@ -101,7 +104,7 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context, header *model.BlockHe
 		return nil, errors.NewProcessingError("[loadUnminedTransactions] the running cap for height %d has unknown lanes %v", height-retention, c.Unknown)
 	}
 
-	r := &reloadCap{acts: acts, height: height, laneCap: c}
+	r.laneCap = c
 
 	for _, g := range c.Grants {
 		if g.First > lane.FirstPosition {
