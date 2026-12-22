@@ -433,3 +433,19 @@ func appendCacheFromLaneMetaBytes(dst, b []byte, strict bool) ([]byte, error) {
 
 	return lane.AppendPosition(dst, own), nil
 }
+
+// ParentLanePositionsFromBytes decodes a stored copy of a record's parents' lane positions, as
+// lane.AppendPositions writes it, without checking the values. It returns nil when b is empty or is
+// not a whole number of positions.
+func ParentLanePositionsFromBytes(b []byte) []uint64 {
+	if len(b) == 0 || len(b)%lane.PositionSize != 0 {
+		return nil
+	}
+
+	positions := make([]uint64, len(b)/lane.PositionSize)
+	for i := range positions {
+		positions[i] = binary.LittleEndian.Uint64(b[i*lane.PositionSize:])
+	}
+
+	return positions
+}

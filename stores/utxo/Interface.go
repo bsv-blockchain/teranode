@@ -902,6 +902,8 @@ type Store interface {
 	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
 	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
 	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	// At utxostore_laneMigration lanes, a store that can run there refuses to delete a record with a
+	// spent output, with outcome UnwindDeleteFailed and nothing reversed.
 	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by

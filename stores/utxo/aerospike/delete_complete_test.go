@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -352,10 +353,13 @@ func TestDeleteComplete_AbsentChildrenAreSuccess(t *testing.T) {
 		numOutputs int
 		// removeAll deletes every child by hand; otherwise only child 1 goes.
 		removeAll bool
+		// atLanes deletes at utxostore_laneMigration lanes, where the children are read first.
+		atLanes bool
 	}{
 		{name: "all children already gone", vout: 4, satoshis: 6001, numOutputs: utxoBatchSize + 72, removeAll: true},
 		{name: "one child already gone", vout: 3, satoshis: 6002, numOutputs: utxoBatchSize + 72, removeAll: false},
 		{name: "single child transaction", vout: 2, satoshis: 6003, numOutputs: utxoBatchSize + 1, removeAll: true},
+		{name: "absent child at lanes", vout: 1, satoshis: 6004, numOutputs: utxoBatchSize + 72, removeAll: true, atLanes: true},
 	}
 
 	for _, tc := range cases {
@@ -375,6 +379,10 @@ func TestDeleteComplete_AbsentChildrenAreSuccess(t *testing.T) {
 				deleteChildRecordsByHand(t, client, store, hash, 1, childCount)
 			} else {
 				deleteChildRecordsByHand(t, client, store, hash, 1, 1)
+			}
+
+			if tc.atLanes {
+				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
 			}
 
 			require.NoError(t, store.DeleteComplete(ctx, hash),
@@ -742,4 +750,21 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 	requireHeld(t, ctx, store, hash)
 
 	require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "the hold drops the reversed marker with every other bin")
+}
+
+// TestDeleteCompleteAndUnspendSpentOutput: at lanes a record with a spent output, on the master or
+// on a pagination record, is not deleted. Below lanes it is.
+func TestDeleteCompleteAndUnspendSpentOutput(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			atLaneStep(t, tSettings, step)
+			tests.DeleteCompleteAndUnspendSpentOutput(t, store, step == settings.LaneMigrationLanes, tSettings.UtxoStore.UtxoBatchSize)
+		})
+	}
 }

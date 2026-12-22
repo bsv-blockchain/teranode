@@ -89,6 +89,18 @@ func wantsLanePosition(fieldNames []fields.FieldName) bool {
 	return false
 }
 
+// wantsParentLanePositions reports whether the caller named the copy of the parents' lane
+// positions. As with the position, an empty list does not mean yes.
+func wantsParentLanePositions(fieldNames []fields.FieldName) bool {
+	for _, f := range fieldNames {
+		if f == fields.ParentLanePositions {
+			return true
+		}
+	}
+
+	return false
+}
+
 // wantsConflictingChildren reports whether the caller asked which losing transactions contest
 // this one's UTXOs.
 //

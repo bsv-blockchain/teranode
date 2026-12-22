@@ -182,10 +182,43 @@ func TestLanePositionContractUtxoset(t *testing.T) {
 	t.Run("no checkpoints", func(t *testing.T) {
 		s, _ := newUncheckpointedLaneStore(t)
 		tests.LanePositionContract(t, s)
+		t.Run("parent positions without their column", func(t *testing.T) {
+			require.False(t, s.laneParentColumn)
+
+			tx := mkTx(t, 0xea, 5_000)
+			_, err := s.Create(context.Background(), tx, 100)
+			require.NoError(t, err)
+
+			got, err := s.Get(context.Background(), tx.TxIDChainHash(), fields.ParentLanePositions)
+			require.NoError(t, err)
+			require.Nil(t, got.ParentLanePositions)
+		})
 		t.Run("returned by spend and create", func(t *testing.T) { tests.LanePositionReturnedBySpendAndCreate(t, s) })
 		t.Run("returned by the mined write", func(t *testing.T) { tests.LanePositionReturnedByMinedWrite(t, s, utxo.MinedLaneRouteUtxoset) })
 		t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, s, "utxoset") })
 		t.Run("returns", func(t *testing.T) { tests.LanePositionReturns(t, s, "utxoset", utxosetLaneRules, utxosetLaneRows(s)) })
+	})
+
+	// No checkpoints: at or below one a block-path create stores no inpoints, and no copy of the
+	// parents' positions beside them.
+	t.Run("parent positions", func(t *testing.T) {
+		s, ctx := newUncheckpointedLaneStore(t)
+		require.NoError(t, s.PrepareLaneSchema(ctx))
+		tests.ParentLanePositionsRead(t, reopenWithFlag(t, s, true), nil)
+	})
+
+	t.Run("parent positions of a record mined below the checkpoint", func(t *testing.T) {
+		s, ctx := newLaneCopyStore(t)
+
+		child := childOf(t, mkTx(t, 0xeb, 5_000), 0)
+		_, err := s.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(4, 2)),
+			utxo.WithParentLanePositions([]uint64{lane.Pack(4, 1)}),
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 3, BlockHeight: 101, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		got, err := s.Get(ctx, child.TxIDChainHash(), fields.ParentLanePositions)
+		require.NoError(t, err)
+		require.Nil(t, got.ParentLanePositions)
 	})
 
 	t.Run("no batchers, returns", func(t *testing.T) {

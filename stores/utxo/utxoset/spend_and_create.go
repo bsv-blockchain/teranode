@@ -377,7 +377,7 @@ func (s *Store) burnUnlessStored(ctx context.Context, tx *bt.Tx, options *utxo.C
 
 	// Read directly, not through the get batcher: queueing on it takes the store's close lock,
 	// which a closing store with a writer stuck on a full queue can hold past any deadline.
-	md, getErr := s.getDirect(probeCtx, &txid, false, false, true)
+	md, getErr := s.getDirect(probeCtx, &txid, false, false, true, false)
 
 	switch {
 	case getErr == nil && md != nil && md.LanePosition == position:

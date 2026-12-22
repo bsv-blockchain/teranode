@@ -118,9 +118,23 @@ type Data struct {
 	// is on utxoset, where a GetMeta that shares a get batch with a read that
 	// named the field can get the position, because the batch reads the column if
 	// any item asked, so a non-zero value on a read that did not name the field is
-	// not an answer to it. The validator's handoff to block assembly reads the
+	// not an answer to it. A utxoset read naming only fields.ParentLanePositions
+	// can get it too. The validator's handoff to block assembly reads the
 	// position a create returned on this struct (lanes Phase 1, P2b).
 	LanePosition uint64 `json:"lanePosition,omitempty"`
+
+	// ParentLanePositions is the record's copy of its parents' lane positions
+	// (util/lane): one per distinct parent, in TxInpoints.ParentTxHashes order.
+	// A store returns it only when the caller names fields.ParentLanePositions.
+	// The values are as stored, unchecked. No serialized form carries it.
+	//
+	// Nil means the read found no copy, not that none exists anywhere. A record
+	// has none when it was created before lanes, on utxoset as mined at or below
+	// the checkpoint, or on Aerospike with more parents than the store keeps a
+	// copy for. A read also answers nil for a stored value it cannot decode, on a
+	// database without the column, and on utxoset when a coin row or an undo copy
+	// answers, which carry none.
+	ParentLanePositions []uint64 `json:"parentLanePositions,omitempty"`
 
 	// Frozen is a flag indicating if the transaction is frozen
 	Frozen bool `json:"frozen"`

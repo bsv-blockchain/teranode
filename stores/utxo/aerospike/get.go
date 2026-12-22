@@ -1265,6 +1265,14 @@ NEXT_BATCH_RECORD:
 						s.logger.Warnf("[BatchDecorate][%s] ignoring lane position bin of unexpected type %T", items[idx].Hash, v)
 					}
 				}
+			case fields.ParentLanePositions:
+				// Absent on a record created with none, or with too many parents to keep, and leaves
+				// nil. A malformed bin is ignored, as the lane position's is.
+				if v := bins[key.String()]; v != nil {
+					if items[idx].Data.ParentLanePositions = anyLaneList(v); items[idx].Data.ParentLanePositions == nil {
+						s.logger.Warnf("[BatchDecorate][%s] ignoring malformed parent lane positions bin of type %T", items[idx].Hash, v)
+					}
+				}
 			}
 		}
 	}

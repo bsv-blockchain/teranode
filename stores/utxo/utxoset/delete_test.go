@@ -675,6 +675,58 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 
 	s, _ := newUncheckpointedStore(t)
 	tests.DeleteCompleteAndUnspendContract(t, s)
+
+	// The second store takes over the database, so it comes last.
+	t.Run("spent output below lanes", func(t *testing.T) {
+		tests.DeleteCompleteAndUnspendSpentOutput(t, s, false, 8)
+	})
+
+	t.Run("spent output at lanes", func(t *testing.T) {
+		lanes, _ := newLaneCopyStore(t)
+		atLanes(t, lanes)
+		tests.DeleteCompleteAndUnspendSpentOutput(t, lanes, true, 8)
+	})
+}
+
+// A spend of an output still in flight when the unwind starts is one the unwind must see: it waits
+// on the coin's row, then reads the journal in a later statement.
+func TestDeleteCompleteAndUnspendWaitsForASpendOfAnOutput(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	p, c := unwindFixture(t, s, ctx)
+	spends := offerCreated(t, s, ctx, c)
+	h := c.TxIDChainHash()
+
+	atLanes(t, s)
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(context.Background()) }()
+
+	// What a spend of one of c's outputs writes: the coin goes and its undo copy arrives.
+	_, err = holder.Exec(ctx, `
+WITH del AS (DELETE FROM utxo WHERE txid = $1 RETURNING *)
+INSERT INTO spend_journal (spent_height, spending_vin, satoshis, created_height, spendable_from, flags,
+                           mined_height, block_id, ukey, txid, spending_txid, script, hash_override)
+SELECT 101, 0, satoshis, created_height, spendable_from, flags, mined_height, block_id, ukey, txid, $2,
+       script, hash_override FROM del`, h[:], p.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.DeleteCompleteAndUnspend(ctx, h, spends, true) }()
+
+	waitForLockWait(t, s, ctx, "utxo")
+	require.NoError(t, holder.Commit(ctx))
+
+	unwind, ok := utxo.AsUnwindError(<-done)
+	require.True(t, ok)
+	require.Equal(t, utxo.UnwindDeleteFailed, unwind.Outcome)
+	require.Equal(t, 1, identityCount(t, s, ctx, c), "the record stays")
+	require.Zero(t, utxoCount(t, s, ctx, p), "the input stays spent")
 }
 
 // TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction: the unwind takes the transaction's

@@ -44,6 +44,7 @@ func TestLanePositionContract(t *testing.T) {
 	t.Cleanup(deferFn)
 
 	tests.LanePositionContract(t, store)
+	t.Run("parent positions", func(t *testing.T) { tests.ParentLanePositionsRead(t, store, nil) })
 	t.Run("returned by spend and create", func(t *testing.T) { tests.LanePositionReturnedBySpendAndCreate(t, store) })
 	t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, store, "aerospike") })
 	t.Run("returned by the mined write", func(t *testing.T) {

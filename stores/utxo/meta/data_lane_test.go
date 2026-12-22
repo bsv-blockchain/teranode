@@ -559,3 +559,22 @@ func TestStrictLaneMetaBytesView(t *testing.T) {
 	_, err := StrictLaneMetaBytesView(few[:len(few)-lane.PositionSize])
 	require.Error(t, err, "an entry the view refuses, here one parent position short")
 }
+
+// A stored copy of parent positions is returned as stored, and a ragged one as none.
+func TestParentLanePositionsFromBytes(t *testing.T) {
+	invalid := []uint64{lane.Pack(3, 4), 0, ^uint64(0)}
+
+	for name, tc := range map[string]struct {
+		stored []byte
+		want   []uint64
+	}{
+		"absent":           {stored: nil},
+		"empty":            {stored: []byte{}},
+		"ragged":           {stored: make([]byte, lane.PositionSize+1)},
+		"values as stored": {stored: lane.AppendPositions(nil, invalid), want: invalid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.want, ParentLanePositionsFromBytes(tc.stored))
+		})
+	}
+}

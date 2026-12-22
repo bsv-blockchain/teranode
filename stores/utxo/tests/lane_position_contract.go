@@ -527,6 +527,88 @@ func LanePositionReturnedByMinedWrite(t *testing.T, db utxostore.Store, route st
 	require.Empty(t, collected.Routes(), "unmarking asks for no position")
 }
 
+// ParentLanePositionsRead: a record's copy of its parents' lane positions comes back from Get and
+// BatchDecorate, in parent order, when the read names it, and not otherwise. writeCopy writes the
+// copy after the create, for a store whose create writes none; nil for one that does.
+func ParentLanePositionsRead(t *testing.T, db utxostore.Store,
+	writeCopy func(t *testing.T, txid *chainhash.Hash, positions []uint64)) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		seed byte
+		opts []utxostore.CreateOption
+	}{
+		{name: "unmined", seed: 0xe8},
+		{name: "mined at create", seed: 0xe9, opts: []utxostore.CreateOption{utxostore.WithMinedBlockInfo(
+			utxostore.MinedBlockInfo{BlockID: 9, BlockHeight: 950, OnLongestChain: true})}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := BuildMultiWorkload(t, tc.seed, 0, 2)
+			// Not ascending, so that a sorted answer would not pass.
+			want := []uint64{lane.Pack(31, uint64(tc.seed)), lane.Pack(30, uint64(tc.seed))}
+
+			for i, root := range w.Roots {
+				_, _, err := db.SpendAndCreate(ctx, root, 950, utxostore.WithCreateOnly(),
+					utxostore.WithLanePosition(want[i]))
+				require.NoError(t, err)
+			}
+
+			child := bt.NewTx()
+			addMultiInput(t, child, w.Roots[0], 0)
+			addMultiInput(t, child, w.Roots[1], 0)
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 100))
+
+			opts := append([]utxostore.CreateOption{utxostore.WithLanePosition(lane.Pack(32, uint64(tc.seed))),
+				utxostore.WithParentLanePositions(want)}, tc.opts...)
+			_, _, err := db.SpendAndCreate(ctx, child, 951, opts...)
+			require.NoError(t, err)
+
+			if writeCopy != nil {
+				writeCopy(t, child.TxIDChainHash(), want)
+			}
+
+			got, err := db.Get(ctx, child.TxIDChainHash(), fields.ParentLanePositions)
+			require.NoError(t, err)
+			require.Equal(t, want, got.ParentLanePositions)
+
+			got, err = db.Get(ctx, child.TxIDChainHash(), fields.Fee, fields.TxInpoints, fields.LanePosition)
+			require.NoError(t, err)
+			require.Nil(t, got.ParentLanePositions, "not named")
+
+			got, err = db.Get(ctx, w.Roots[0].TxIDChainHash(), fields.ParentLanePositions)
+			require.NoError(t, err)
+			require.Nil(t, got.ParentLanePositions, "no copy")
+
+			// The child twice: two entries for one record both get the list.
+			items := []*utxostore.UnresolvedMetaData{{Hash: *child.TxIDChainHash()},
+				{Hash: *w.Roots[0].TxIDChainHash()}, {Hash: *child.TxIDChainHash()}}
+			require.NoError(t, db.BatchDecorate(ctx, items, fields.TxInpoints, fields.ParentLanePositions))
+
+			for _, item := range items {
+				require.NoError(t, item.Err)
+				require.NotNil(t, item.Data)
+			}
+
+			require.Equal(t, want, items[0].Data.ParentLanePositions)
+			require.Nil(t, items[1].Data.ParentLanePositions, "no copy")
+			require.Equal(t, want, items[2].Data.ParentLanePositions)
+			require.Len(t, items[0].Data.TxInpoints.ParentTxHashes, len(want))
+
+			for i, parent := range items[0].Data.TxInpoints.ParentTxHashes {
+				require.Equal(t, *w.Roots[i].TxIDChainHash(), parent, "one position per parent, in this order")
+			}
+
+			items = []*utxostore.UnresolvedMetaData{{Hash: *child.TxIDChainHash()}}
+			require.NoError(t, db.BatchDecorate(ctx, items, fields.Fee, fields.TxInpoints))
+			require.NoError(t, items[0].Err)
+			require.Nil(t, items[0].Data.ParentLanePositions, "not named")
+		})
+	}
+}
+
 // LanePositionContract runs every lane position contract test against db.
 func LanePositionContract(t *testing.T, db utxostore.Store) {
 	t.Run("create only", func(t *testing.T) { LanePositionCreateOnly(t, db) })
