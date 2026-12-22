@@ -2387,7 +2387,7 @@ func (f reorgFilesBlock) atLanes(t *testing.T) {
 }
 
 // retentions sets what the keep height is counted from, with coinbase maturity 100. It also drops
-// the fixture's checkpoint, which block 1 is below, so that a reorg can undo the block.
+// the fixture's checkpoint, which block 1 is below, so that a missing file is counted.
 func (f reorgFilesBlock) retentions(global uint32, utxoAdjustment, subtreeAdjustment int32) {
 	params := *f.bv.settings.ChainCfgParams
 	params.CoinbaseMaturity = 100
