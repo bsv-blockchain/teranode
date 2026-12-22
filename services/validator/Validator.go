@@ -2329,8 +2329,9 @@ func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID st
 // with lane positions on (utxostore_laneMigration shadow), the lane position of each distinct
 // parent in TxInpoints parent order, taken from the same parent reads. A parent the reads give no
 // position for is zero there. Under strict lane input it also returns those positions for the
-// parents still unmined on the longest chain, zero for the others, or nil when there is none. It
-// also returns the latest createdAt among the parents, zero when the store reads none.
+// parents block assembly is to judge, zero for the others, or nil when there is none: those still
+// unmined on the longest chain, and at lanes mined ones too (resolveParentOutputs). It also returns
+// the latest createdAt among the parents, zero when the store reads none.
 func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, []uint64, int64, bool, error) {
 	ctx, span, endSpan := tracing.Tracer("validator").Start(ctx, "getTransactionInputBlockHeightsAndExtendTx",
 		tracing.WithHistogram(getTransactionInputBlockHeights),
