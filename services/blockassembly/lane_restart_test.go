@@ -190,13 +190,11 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		store func(t *testing.T) laneTestStore
-		// readsUntouched: the store reads B, which nothing wrote since the cap.
-		readsUntouched bool
 		// creating: the store has the create-first creating state.
 		creating bool
 	}{
-		{"utxoset", newLaneUtxosetCopyStore, true, false},
-		{"aerospike", newLaneAerospikeStore, false, true},
+		{"utxoset", newLaneUtxosetCopyStore, false},
+		{"aerospike", newLaneAerospikeStore, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -211,7 +209,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			}
 
 			// Before the cap. P is an old parent block 1003 took. B is still waiting, at a position its
-			// cap grant does not cap, and only utxoset reads it.
+			// cap grant does not cap.
 			p := create(1, nil, 900, lane.Pack(1, 20))
 			create(2, nil, 990, lane.Pack(1, 16))
 
@@ -279,7 +277,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 					require.Equal(t, uint32(995), height)
 					require.Equal(t, laneTestHash(1005), *target)
 
-					// The window starts at the cap time, whatever the grants' own.
+					// The window starts at the earliest hand-out, two hours before the cap time.
 					return &lane.Cap{Height: height, Time: handedAt, ScanHeight: 995, Grants: []lane.CapGrant{
 						{Lane: 2, First: 1_000, Height: 998, HandedAt: handedAt.Add(-time.Hour)},
 						{Lane: 1, First: 15, Height: 996, HandedAt: handedAt.Add(-2 * time.Hour)},
@@ -294,12 +292,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			res := runLaneRestartDryRun(ctx, deps, today)
 			require.Equal(t, laneRunDone, res.outcome)
 
-			keep, read := uint64(5), uint64(13)
-
-			if tc.readsUntouched {
-				keep++
-				read++
-			}
+			keep, read := uint64(6), uint64(14)
 
 			want := map[string]uint64{
 				laneRecKeep:             keep,
@@ -332,7 +325,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			require.Equal(t, uint64(9), res.todayRead)
 			require.Equal(t, uint64(6), res.todayKept)
 			require.Equal(t, uint64(1), res.sampleRate)
-			require.Equal(t, handedAt, res.window.From)
+			require.Equal(t, handedAt.Add(-2*time.Hour), res.window.From)
 			require.Zero(t, res.window.FromHeight)
 			require.Equal(t, uint64(1), res.keptWithoutCapGrant, "lane 9's record")
 
@@ -785,38 +778,51 @@ func TestLaneRestartWindowStart(t *testing.T) {
 		sample     map[string]uint64
 	}{
 		{
-			// Grants handed out after the cap time, or recorded above the cap height, do not move it;
-			// a scan height below the cap height, after the tip fell, is where the cap blocks count from.
-			name: "the cap time and scan height, not the grants'",
+			// The earliest hand-out starts the window, before the cap time too; grant heights do not move
+			// it, and a scan height below the cap height, after the tip fell, is where the cap blocks count from.
+			name: "the earliest hand-out and the scan height",
 			scan: 860,
 			grants: []lane.CapGrant{
 				{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: capAt.Add(time.Hour)},
 				{Lane: 2, First: 30, Height: 990, HandedAt: capAt.Add(-time.Hour)},
 				{Lane: 3, First: 40, Height: 970, HandedAt: capAt.Add(2 * time.Hour)},
 			},
-			from:       capAt,
+			from:       capAt.Add(-time.Hour),
 			fromHeight: 860,
 			records:    map[string]uint64{},
 			sample:     map[string]uint64{},
 		},
 		{
 			// A lane with one grant handed out 30 days ago caps nothing, and can still be taking from it.
-			name:   "a lane that caps nothing from the cap time",
+			name:   "a lane that caps nothing from its hand-out",
 			grants: []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 100, HandedAt: now.Add(-30 * 24 * time.Hour)}},
 			read:   []utxo.LaneWindowRecord{{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: now.Add(-time.Hour).UnixMilli()}},
 			pool: []*utxo.UnminedTransaction{
 				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
-				tx(10, lane.Pack(1, 34), capAt.Add(-time.Second)), // a second before the cap time: capped
-				tx(16, lane.Pack(1, 36), capAt),                   // at the cap time: missed, not capped
-				tx(12, lane.None, capAt.Add(-time.Hour)),          // no position, however old
-				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
+				tx(10, lane.Pack(1, 34), capAt.Add(-time.Second)), // a second before the cap time: missed, not capped
+				tx(16, lane.Pack(1, 36), capAt),
+				tx(12, lane.None, capAt.Add(-time.Hour)),   // no position, however old
+				tx(8, lane.Pack(1, 33), time.UnixMilli(0)), // no creation time: missed, not capped
 			},
-			from:       capAt,
+			from:       now.Add(-30 * 24 * time.Hour),
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayNotRead: 5, laneSampleTodayNoPosition: 1},
+		},
+		{
+			// An unread transaction is capped by its position alone, not by its age.
+			name:   "unread below and above the cap grant",
+			grants: []lane.CapGrant{{Lane: 1, First: 31, Height: 990, HandedAt: capAt.Add(-time.Hour)}},
+			pool: []*utxo.UnminedTransaction{
+				tx(4, lane.Pack(1, 30), capAt.Add(time.Hour)),
+				tx(6, lane.Pack(1, 31), capAt.Add(-time.Hour)),
+			},
+			from:       capAt.Add(-time.Hour),
+			fromHeight: 1010 - 144,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{laneSampleTodayCapped: 1, laneSampleTodayNotRead: 1},
 		},
 		{
 			// A target within the retention has cap height 0, and its cap time is when genesis was
@@ -831,6 +837,37 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			fromHeight: 0,
 			records:    map[string]uint64{},
 			sample:     map[string]uint64{laneSampleTodayNotRead: 1},
+		},
+		{
+			// A lane capped whole has no hand-out time and gives the window no start.
+			name: "a zero hand-out beside one before the cap time",
+			grants: []lane.CapGrant{
+				{Lane: 1, First: 5, Height: 950},
+				{Lane: 2, First: 30, Height: 990, HandedAt: capAt.Add(-time.Hour)},
+			},
+			from:       capAt.Add(-time.Hour),
+			fromHeight: 1010 - 144,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{},
+		},
+		{
+			name: "a zero hand-out beside one after the cap time",
+			grants: []lane.CapGrant{
+				{Lane: 1, First: 5, Height: 950},
+				{Lane: 2, First: 30, Height: 990, HandedAt: capAt.Add(time.Hour)},
+			},
+			from:       capAt.Add(time.Hour),
+			fromHeight: 1010 - 144,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{},
+		},
+		{
+			name:       "every hand-out zero",
+			grants:     []lane.CapGrant{{Lane: 1, First: 5, Height: 950}, {Lane: 2, First: 30, Height: 990}},
+			from:       capAt,
+			fromHeight: 1010 - 144,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{},
 		},
 		{
 			// An unknown lane has no hand-out time, so with one the window starts at the cap time
@@ -1050,7 +1087,8 @@ func TestLaneRestartReadsAClosedGenesisGrant(t *testing.T) {
 	_, err = bc.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First})
 	require.NoError(t, err)
 
-	_, err = bc.GetDB().ExecContext(ctx, `UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, time.Now().Add(-24*time.Hour).UTC(), int(g.Lane))
+	handedAt := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
+	_, err = bc.GetDB().ExecContext(ctx, `UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, handedAt, int(g.Lane))
 	require.NoError(t, err)
 
 	capAt := time.Now().Add(-time.Hour)
@@ -1077,7 +1115,7 @@ func TestLaneRestartReadsAClosedGenesisGrant(t *testing.T) {
 	res := runLaneRestartDryRun(ctx, deps, today)
 	require.Equal(t, laneRunDone, res.outcome)
 	require.Equal(t, map[string]uint64{laneRecKeep: 1}, res.records, "the record is read and kept, not capped")
-	require.True(t, capAt.Truncate(time.Second).Equal(res.window.From), "the grant is older than the cap time, so the window starts at the cap time: %s", res.window.From)
+	require.True(t, handedAt.Equal(res.window.From), "the window starts at the grant's hand-out, before the cap time: %s", res.window.From)
 }
 
 // timedLaneWindow is a window reader that keeps, as Aerospike does, every record last updated at or

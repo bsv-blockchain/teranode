@@ -533,9 +533,9 @@ type Store interface {
 	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
 
 	// LaneCap returns where block assembly's restart window starts for a reload against target with
-	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it (a seed's grant,
-	// lane.SeedHolderPrefix, is never read), the lanes whose hand-outs could not be read, and where
-	// utxoset's scan starts. A nil target leaves the scan at height.
+	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it and by when its
+	// leases closed (a seed's grant, lane.SeedHolderPrefix, is never read), the lanes whose hand-outs
+	// could not be read, and where utxoset's scan starts. A nil target leaves the scan at height.
 	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 
 	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
