@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
@@ -119,7 +120,7 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 	require.NoError(t, err)
 
 	// open runs New, which registers script, at step.
-	open := func(t *testing.T, step settings.LaneMigration, script []byte) (*Store, error) {
+	open := func(t *testing.T, ctx context.Context, step settings.LaneMigration, script []byte) (*Store, error) {
 		t.Helper()
 
 		was := teranodeLUA
@@ -130,7 +131,7 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 		tSettings.UtxoStore.LaneMigration = step
 		tSettings.Aerospike.UseNativeTeranodeOps = false
 
-		store, err := New(t.Context(), ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
+		store, err := New(ctx, ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
 		if err == nil {
 			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 		}
@@ -151,26 +152,41 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 			require.Contains(t, string(teranodeLUA), tc.removed)
 			script := []byte(strings.Replace(string(teranodeLUA), tc.removed, "", 1))
 
+			// What is left is the stats goroutine util keeps for each client, and the check's own.
 			before := runtime.NumGoroutine()
 
 			for range 2 {
-				_, err := open(t, settings.LaneMigrationLanes, script)
+				_, err := open(t, t.Context(), settings.LaneMigrationLanes, script)
 				require.ErrorIs(t, err, errors.ErrStorageError)
 				require.ErrorContains(t, err, tc.check)
 				require.ErrorContains(t, err, "node ")
 			}
 
-			require.Eventually(t, func() bool { return runtime.NumGoroutine() < before+20 }, 10*time.Second, 10*time.Millisecond,
-				"a refused open left its batchers and client running")
+			require.Eventually(t, func() bool { return runtime.NumGoroutine() <= before+3 }, 10*time.Second, 10*time.Millisecond,
+				"a refused open left its batchers, caches or client running")
 
-			store, err := open(t, settings.LaneMigrationShadow, script)
+			store, err := open(t, t.Context(), settings.LaneMigrationShadow, script)
 			require.NoError(t, err)
 			require.NotNil(t, store)
 		})
 	}
 
+	// Every store on a host shares one client, so a later open must not find the one being closed.
+	t.Run("a cancelled open has closed its client when it returns", func(t *testing.T) {
+		client, err := util.GetAerospikeClient(ulogger.NewErrorTestLogger(t), aeroURL, test.CreateBaseTestSettings(t))
+		require.NoError(t, err)
+		require.True(t, client.IsConnected())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_, err = open(t, ctx, settings.LaneMigrationLanes, teranodeLUA)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, client.IsConnected())
+	})
+
 	t.Run("the real script", func(t *testing.T) {
-		store, err := open(t, settings.LaneMigrationLanes, teranodeLUA)
+		store, err := open(t, t.Context(), settings.LaneMigrationLanes, teranodeLUA)
 		require.NoError(t, err)
 		require.True(t, store.LaneSlotPositionsRecorded())
 		require.True(t, store.LaneSlotPositionsReported())

@@ -698,7 +698,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	switch {
 	case tSettings.UtxoStore.LaneMigration.StopsMinedWrites():
 		if err = s.requireLaneSlotsOnEveryNode(ctx); err != nil {
-			_ = s.Close(ctx)
+			// Closed in full even when ctx has ended: Close evicts the client every store on the host
+			// shares, and a later open could otherwise pick it up first.
+			_ = s.Close(context.WithoutCancel(ctx))
 
 			return nil, err
 		}
@@ -1075,6 +1077,10 @@ func (s *Store) Close(ctx context.Context) error {
 		}
 		if s.finalizeBatcher != nil {
 			s.finalizeBatcher.Close()
+		}
+
+		if s.externalTxCache != nil {
+			s.externalTxCache.Stop()
 		}
 
 		// The outpoint batcher has drained, so nothing reads this cache any more.
