@@ -1,17 +1,18 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -530,41 +530,9 @@
+@@ -530,44 +530,12 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
+ 		stp.logger.Errorf("[reorgInPlace][%s] error clearing block processed_at timestamp: %v", lost.String(), err)
  	}
 
  	stp.phases.done("fast_remove_coinbase")
  	stp.reportProgressUnlessDone(ctx)
--
+
 -	// Effective D1 goes into the map before the subtrees are built and sent: the meta of a subtree
 -	// that holds one reads its inpoints from the map.
--	// Each goes in with its lane position, as in a move-back, so the subtrees built from it keep
--	// complete lane bitmaps: at utxostore_laneMigration lanes the one its subtree's positions file
--	// holds, below lanes, at shadow, the one the UTXO store holds.
+-	// Each goes in with its lane positions, as in a move-back, so the subtrees built from it keep
+-	// complete lane bitmaps and files: at utxostore_laneMigration lanes the ones its subtree's
+-	// positions file holds, below lanes, at shadow, the own one the UTXO store holds.
 -	d1Positions := plan.d1Positions
 -
 -	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
@@ -23,12 +24,12 @@ diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/servic
 -	}
 -
 -	for i := range plan.d1Nodes {
--		var d1Position uint64
+-		var held lane.TxPositions
 -		if d1Positions != nil {
--			d1Position = d1Positions[i]
+-			held = d1Positions[i]
 -		}
-
--		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position); !inserted {
+-
+-		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], held); !inserted {
 -			return nil, errors.NewProcessingError("[reorgInPlace][%s] effective D1 transaction %s is already in the tx map", lost.String(), plan.d1Nodes[i].Hash.String())
 -		}
 -	}
@@ -43,15 +44,19 @@ diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/servic
  	stp.reportProgressUnlessDone(ctx)
 
  	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
-@@ -637,11 +605,42 @@
+
+ 	kept := stp.copySurvivors(plan, workers)
+@@ -636,12 +604,43 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
+
+ 	stp.phases.done("fast_build")
  	stp.reportProgressUnlessDone(ctx)
 
  	stp.deleteFlaggedEntries(plan, workers)
 
 +	// mutant: effective D1 goes into the map after the subtrees are installed
-+	// Each goes in with its lane position, as in a move-back, so the subtrees built from it keep
-+	// complete lane bitmaps: at utxostore_laneMigration lanes the one its subtree's positions file
-+	// holds, below lanes, at shadow, the one the UTXO store holds.
++	// Each goes in with its lane positions, as in a move-back, so the subtrees built from it keep
++	// complete lane bitmaps and files: at utxostore_laneMigration lanes the ones its subtree's
++	// positions file holds, below lanes, at shadow, the own one the UTXO store holds.
 +	d1Positions := plan.d1Positions
 +
 +	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
@@ -63,26 +68,24 @@ diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/servic
 +	}
 +
 +	for i := range plan.d1Nodes {
-+		var d1Position uint64
++		var held lane.TxPositions
 +		if d1Positions != nil {
-+			d1Position = d1Positions[i]
++			held = d1Positions[i]
 +		}
 +
-+		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position); !inserted {
++		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], held); !inserted {
 +			return nil, errors.NewProcessingError("[reorgInPlace][%s] effective D1 transaction %s is already in the tx map", lost.String(), plan.d1Nodes[i].Hash.String())
 +		}
-+	}
-+
- 	stp.flushDiskTxMapWriters()
-
- 	if mapErr := stp.diskTxMapErr(); mapErr != nil {
-+		return nil, errors.NewStorageError("[reorgInPlace][%s] disk tx map storage error after inserting D1", lost.String(), mapErr)
 +	}
 +
 +	stp.flushDiskTxMapWriters()
 +
 +	if mapErr := stp.diskTxMapErr(); mapErr != nil {
++		return nil, errors.NewStorageError("[reorgInPlace][%s] disk tx map storage error after inserting D1", lost.String(), mapErr)
++	}
++
+ 	stp.flushDiskTxMapWriters()
+
+ 	if mapErr := stp.diskTxMapErr(); mapErr != nil {
  		return nil, errors.NewStorageError("[reorgInPlace][%s] disk tx map storage error after the build", lost.String(), mapErr)
  	}
-
- 	stp.phases.done("fast_delete")
