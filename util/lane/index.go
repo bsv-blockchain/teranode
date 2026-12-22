@@ -347,6 +347,7 @@ type snapshotBlock struct {
 	// parentLoaded is whether the parent is loaded; parent is meaningful only then.
 	parentLoaded bool
 	hasRows      bool
+	rowsPending  bool // IndexBlock.RowsPending
 	folded       bool
 	rows         []*indexRow
 	lanes        []uint8 // rows[i] is in lanes[i]
@@ -953,6 +954,25 @@ func (v *ChainView) BlocksWithoutRows() int {
 	return n
 }
 
+// RowsPendingBelow counts the blocks of the chain below height that the index holds with no rows while
+// their mined step can still insert some. The floors lack a folded one's positions until FillRows gives
+// them, so a position it took reads unmined.
+func (v *ChainView) RowsPendingBelow(height uint32) uint64 {
+	n := uint64(0)
+
+	for id, b := range v.snap.blocks {
+		if b.hasRows || !b.rowsPending || b.height >= height {
+			continue
+		}
+
+		if _, onChain := v.Height(id); onChain {
+			n++
+		}
+	}
+
+	return n
+}
+
 // WithoutRows is the blocks BlocksWithoutRows counts, by ID with their hash, for a reader to read
 // their rows again.
 func (v *ChainView) WithoutRows() map[uint32]chainhash.Hash {
@@ -1462,14 +1482,20 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 }
 
 // FinishRowsWithoutRows records that a block's mined step finished without adding rows. A folded
-// block held past the metadata window can then leave it on the next tip update.
-func (x *Index) FinishRowsWithoutRows(id uint32) {
+// block held past the metadata window can then leave it on the next tip update. It reports whether the
+// block was still waiting for rows.
+func (x *Index) FinishRowsWithoutRows(id uint32) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 
-	if b := x.blocks[id]; b != nil && !b.hasRows {
-		b.RowsPending = false
+	b := x.blocks[id]
+	if b == nil || b.hasRows || !b.RowsPending {
+		return false
 	}
+
+	b.RowsPending = false
+
+	return true
 }
 
 // loadRow parses one row. Rows come from the blockchain store, which checked them, so this parses
@@ -2029,7 +2055,7 @@ func (x *Index) publish() {
 	}
 
 	for id, b := range x.blocks {
-		sb := &snapshotBlock{id: id, height: b.Height, hasRows: b.hasRows, folded: b.folded, rows: b.rows, lanes: b.lanes}
+		sb := &snapshotBlock{id: id, height: b.Height, hasRows: b.hasRows, rowsPending: b.RowsPending, folded: b.folded, rows: b.rows, lanes: b.lanes}
 
 		if p, ok := x.byHash[b.Parent]; ok && p != id {
 			sb.parent, sb.parentLoaded = p, true

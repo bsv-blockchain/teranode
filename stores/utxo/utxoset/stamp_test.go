@@ -544,7 +544,7 @@ func TestReplayAfterTheContainmentDropIsRefused(t *testing.T) {
 				withCheckpoints(ts, nil)
 				ts.UtxoStore.SpendJournalRetentionBlocks = journal
 			})
-			require.Equal(t, s.settings.GetUtxoStoreBlockHeightRetention(), s.replayRetention())
+			require.Equal(t, s.settings.GetUtxoStoreBlockHeightRetention(), s.replayRetention(), "the age rule reads the store's own retention, the adjustment included")
 
 			parent := mkTx(t, 2, 5_000)
 			_, err := s.Create(ctx, parent, 99)
@@ -900,7 +900,9 @@ func TestStampRefreshesStatisticsOnItsCadence(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.False(t, s.refreshStatistics(cancelled, 36), "a failed analyze is not a refresh that ran")
+	ran, err := s.refreshStatistics(cancelled, 36)
+	require.Error(t, err)
+	require.False(t, ran, "a failed analyze is not a refresh that ran")
 
 	// Statistics reach pg_stat_all_tables asynchronously, so wait for the one refresh, then make
 	// sure no other partition added a second.
