@@ -511,9 +511,25 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 	// external one's from its file, so the run costs what that reload would.
 	res.window.Wants = j.wants
 
+	// counted holds the records judged waiting, which the store can return twice. A mined or missing one
+	// is not held: those are most of the window.
+	counted := map[chainhash.Hash]struct{}{}
+
 	res.stats, err = deps.window.ReadLaneWindow(ctx, res.window, func(batch []utxo.LaneWindowRecord) error {
 		for i := range batch {
-			res.records[j.judge(&batch[i])]++
+			rec := &batch[i]
+			if _, repeat := counted[rec.Hash]; repeat {
+				continue
+			}
+
+			outcome := j.judge(rec)
+			res.records[outcome]++
+
+			switch outcome {
+			case laneRecMinedRow, laneRecMinedFloor, laneRecMissing, laneRecNotMaster:
+			default:
+				counted[rec.Hash] = struct{}{}
+			}
 		}
 
 		return nil
