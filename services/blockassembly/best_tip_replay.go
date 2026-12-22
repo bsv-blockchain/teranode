@@ -442,7 +442,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			continue
 		}
 
-		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, fields.UnminedSince, fields.Conflicting, fields.Creating)
+		// Creating is read only at lanes: on Aerospike it also reads Hold, which changes what a
+		// rolled-back record looks like to the other migration steps.
+		lookup := []fields.FieldName{fields.UnminedSince, fields.Conflicting}
+		if atLanes {
+			lookup = append(lookup, fields.Creating)
+		}
+
+		branchOnly, _, unjudgedHashes, err := b.branchOnlyMeta(ctx, hashes, map[uint32]struct{}{fb.meta.ID: {}}, best, lookup...)
 		if err != nil {
 			return errors.NewProcessingError("[markSkippedForkTxs] error finding the transactions of fork block %s off the best chain", hash, err)
 		}
@@ -1084,6 +1091,7 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 	for _, fb := range gone {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_subtree_lost").Inc()
 		b.logger.Errorf("[BlockAssembler] giving up the mark of the skipped transactions of fork block %s, whose subtree is gone, but those block assembly holds", fb.header.Hash())
+		delete(b.skippedForkUnjudged, *fb.header.Hash())
 		b.skippedForkBlocksMarked[*fb.header.Hash()] = fb.meta.Height
 	}
 

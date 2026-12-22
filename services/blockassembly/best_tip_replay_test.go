@@ -4624,15 +4624,8 @@ type laneForkShape struct {
 	lateTx bool
 }
 
-// skippedForkAtLanes builds that chain with Y's only mined state a lane row of F. Y spends the
-// funding tx, which A1's row took.
-func skippedForkAtLanes(t *testing.T, aero *laneAerospike) *laneSkippedFork {
-	t.Helper()
-
-	return skippedForkAtLanesShaped(t, aero, laneForkShape{})
-}
-
-// skippedForkAtLanesShaped builds the chain of skippedForkAtLanes as shape asks.
+// skippedForkAtLanesShaped builds that chain as shape asks. By default Y's only mined state is a lane
+// row of F, and Y spends the funding tx, which A1's row took.
 func skippedForkAtLanesShaped(t *testing.T, aero *laneAerospike, shape laneForkShape) *laneSkippedFork {
 	t.Helper()
 	ctx := t.Context()
@@ -4871,13 +4864,13 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 }
 
 // While the lane index lacks C3's rows the pass cannot judge F's tx: it keeps F for a later run and
-// leaves the mark pending. Once the rows land, a run pools Y, and so does a restart, which loses the
-// in-memory list of what waits.
+// leaves the mark pending. Then a run once the rows land pools Y, and so does a restart, which loses
+// the in-memory list of what waits; F's subtree going first gives F up and drops its entry.
 func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *testing.T) {
 	aero := newLaneAerospike(t)
 
-	for _, restart := range []bool{false, true} {
-		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+	for _, then := range []string{"run", "restart", "subtree gone"} {
+		t.Run(then, func(t *testing.T) {
 			fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
 			items := fork.items
 			ba := items.blockAssembler
@@ -4895,9 +4888,24 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 			require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y, the tx that waits for the index")
 			require.False(t, fork.inPool(fork.y), "Y waits for the index")
 
+			if then == "subtree gone" {
+				block, err := items.blockchainClient.GetBlock(ctx, fork.f.Hash())
+				require.NoError(t, err)
+				require.Len(t, block.Subtrees, 1)
+				require.NoError(t, items.blobStore.Del(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtree))
+
+				ba.skippedForkMarkRetryAt = time.Time{}
+				ba.processNewBlockAnnouncement(ctx)
+
+				require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is given up")
+				require.NotContains(t, ba.skippedForkUnjudged, *fork.f.Hash(), "F's entry is dropped with it")
+
+				return
+			}
+
 			fork.landRows(t)
 
-			if restart {
+			if then == "restart" {
 				ba, _ = fork.restart(t)
 			} else {
 				ba.skippedForkMarkRetryAt = time.Time{}
@@ -5115,48 +5123,66 @@ func TestFollowBestHeader_AtLanesForkBlockJoiningTheBestChainStillOwesItsUnjudge
 }
 
 // A reload owed for a tx the index cannot judge yet survives a reset that fails before it rotates the
-// pool, and the pass that follows, once the rows landed, puts the tx in the pool.
-func TestFollowBestHeader_AtLanesIndexBehindReloadOnlyIdleRetryAfterFailedReset(t *testing.T) {
+// pool, unless the pool holds the tx already; the pass that follows the rows then has the tx pooled.
+func TestFollowBestHeader_AtLanesIndexBehindReloadSurvivesAFailedReset(t *testing.T) {
 	aero := newLaneAerospike(t)
-	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
-	items := fork.items
-	ba := items.blockAssembler
-	ba.settings.BlockAssembly.ReconcileInterval = 0
-	ctx := t.Context()
 
-	client := &noBestTipOrderClient{ClientI: items.blockchainClient}
-	ba.blockchainClient = client
-	ba.processNewBlockAnnouncement(ctx)
+	for _, tc := range []struct {
+		name string
+		// held puts Y in the pool before the reset, so no reload is owed for it.
+		held bool
+	}{
+		{name: "the pool lacks Y"},
+		{name: "the pool holds Y", held: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
+			items := fork.items
+			ba := items.blockAssembler
+			ctx := t.Context()
 
-	requireBlockAssemblyTip(t, items, fork.c3)
-	require.True(t, ba.skippedForkMarkPending, "precondition: the mark waits for the index")
-	require.False(t, fork.inPool(fork.y), "precondition: Y waits for the index")
+			client := &noBestTipOrderClient{ClientI: items.blockchainClient}
+			ba.blockchainClient = client
+			ba.processNewBlockAnnouncement(ctx)
 
-	// The reset's own read of the best header fails, before it rotates the pool.
-	failed := false
-	client.onBestCall = func(n int) {
-		if !failed && calledFrom("resetWithResponse") {
-			failed = true
-			client.failBestCall = n
-		}
+			requireBlockAssemblyTip(t, items, fork.c3)
+			require.True(t, ba.skippedForkMarkPending, "precondition: the mark waits for the index")
+			require.False(t, fork.inPool(fork.y), "precondition: Y waits for the index")
+
+			if tc.held {
+				inpoints, err := subtree.NewTxInpointsFromTx(fork.y)
+				require.NoError(t, err)
+				require.Equal(t, subtreeprocessor.Admitted, fork.stp.AddPositionedBatchBounded([]subtree.Node{{Hash: *fork.y.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(len(fork.y.Bytes()))}}, []*subtree.TxInpoints{&inpoints}, false, nil, []uint64{fork.positions[*fork.y.TxIDChainHash()]}))
+				require.Eventually(t, func() bool { return fork.inPool(fork.y) }, 5*time.Second, 10*time.Millisecond, "precondition: block assembly holds Y")
+			}
+
+			// The reset's own read of the best header fails, before it rotates the pool.
+			failed := false
+			client.onBestCall = func(n int) {
+				if !failed && calledFrom("resetWithResponse") {
+					failed = true
+					client.failBestCall = n
+				}
+			}
+
+			answer := make(chan error, 1)
+			ba.handleResetRequests(ctx, resetRequest{ErrCh: answer})
+			require.ErrorContains(t, <-answer, "error getting best block header", "the reset fails reading the best header")
+			require.True(t, failed)
+			require.Equal(t, tc.held, fork.inPool(fork.y), "the failed reset left the pool as it was")
+			require.Equal(t, !tc.held, ba.skippedForkReloadPending, "a reload is owed only for a tx the pool lacks")
+
+			client.onBestCall, client.failBestCall = nil, 0
+
+			fork.landRows(t)
+
+			ba.skippedForkMarkRetryAt = time.Now().Add(-time.Millisecond)
+			ba.processNewBlockAnnouncement(ctx)
+
+			require.True(t, fork.inPool(fork.y), "the pool holds Y")
+			require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+		})
 	}
-
-	answer := make(chan error, 1)
-	ba.handleResetRequests(ctx, resetRequest{ErrCh: answer})
-	require.ErrorContains(t, <-answer, "error getting best block header", "the reset fails reading the best header")
-	require.True(t, failed)
-	require.False(t, fork.inPool(fork.y), "Y is not in the pool")
-	require.True(t, ba.skippedForkReloadPending, "the reload is owed")
-
-	client.onBestCall, client.failBestCall = nil, 0
-
-	fork.landRows(t)
-
-	ba.skippedForkMarkRetryAt = time.Now().Add(-time.Millisecond)
-	ba.processNewBlockAnnouncement(ctx)
-
-	require.True(t, fork.inPool(fork.y), "the reload put Y in the pool")
-	require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 }
 
 // At lanes a tx block assembly holds, which only a fork block whose subtree file is gone took, is
