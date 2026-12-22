@@ -1903,6 +1903,7 @@ func (s *Server) disconnectBannedPeerByID(ctx context.Context, peerID peer.ID, r
 		}
 	}
 
+	s.connectedPeersProbe.Store(nil)
 	s.removePeer(peerID)
 }
 

@@ -1921,7 +1921,15 @@ func (s *Server) hasConnectedPeers() bool {
 		return v.nonEmpty
 	}
 
-	nonEmpty := s.P2PClient != nil && len(s.P2PClient.GetPeers()) > 0
+	nonEmpty := false
+	if s.P2PClient != nil {
+		for _, p := range s.P2PClient.GetPeers() {
+			if len(p.Addrs) > 0 {
+				nonEmpty = true
+				break
+			}
+		}
+	}
 	s.connectedPeersProbe.Store(&peersProbe{nonEmpty: nonEmpty, checkedAt: time.Now()})
 
 	return nonEmpty

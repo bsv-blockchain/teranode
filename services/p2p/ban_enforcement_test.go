@@ -860,10 +860,12 @@ func TestBanPaths_RealClient_CloseOnlyTheBannedPeer(t *testing.T) {
 	for _, path := range paths {
 		t.Run(path.name, func(t *testing.T) {
 			f := newBanFixture(t)
+			f.s.connectedPeersProbe.Store(&peersProbe{nonEmpty: true, checkedAt: time.Now()})
 
 			path.ban(t, f)
 
 			require.Equal(t, []peer.ID{f.bID}, f.a.disconnects())
+			require.Nil(t, f.s.connectedPeersProbe.Load(), "disconnect must invalidate the cached peer probe")
 			require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick,
 				"the ban must close A's connection to B")
 			require.True(t, f.connected(f.cID), "the ban of B must leave C connected")
