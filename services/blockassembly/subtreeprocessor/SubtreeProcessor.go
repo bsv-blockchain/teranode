@@ -6500,7 +6500,17 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// been deleted. The rollback below only restores in-memory state. See
 	// findReMinedInMoveForward and checkMoveForwardSubtreesOpen.
 	if err = stp.checkMoveForwardSubtreesOpen(ctx, moveForwardBlocks); err != nil {
-		return errors.NewProcessingError("[reorgBlocks] moveForward subtree cannot be opened", err)
+		// Block validation may still be fetching a missing file while its setMined is pending.
+		// Wait for that recovery before deciding the read failure requires a reset.
+		if stp.awaitPendingBlocks == nil {
+			return errors.NewProcessingError("[reorgBlocks] moveForward subtree cannot be opened", err)
+		}
+		if waitErr := stp.awaitPendingBlocks(); waitErr != nil {
+			return waitErr
+		}
+		if err = stp.checkMoveForwardSubtreesOpen(ctx, moveForwardBlocks); err != nil {
+			return errors.NewProcessingError("[reorgBlocks] moveForward subtree cannot be opened after waiting", err)
+		}
 	}
 
 	moveBackConflicting, err := stp.collectMoveBackConflictingNodes(ctx, moveBackBlocks)

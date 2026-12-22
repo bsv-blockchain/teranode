@@ -1,14 +1,17 @@
 package subtreeprocessor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -37,6 +40,69 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
+
+type recoveringForwardSubtreeClient struct {
+	blockchain.ClientI
+	forward    []*model.Block
+	restore    func() error
+	failedRead <-chan struct{}
+	polls      atomic.Int32
+}
+
+func (c *recoveringForwardSubtreeClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
+	switch c.polls.Add(1) {
+	case 1:
+		return c.forward, nil
+	case 2:
+		select {
+		case <-c.failedRead:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if err := c.restore(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+type failedForwardReadSignalStore struct {
+	blob.Store
+	key     []byte
+	missing chan struct{}
+	once    sync.Once
+}
+
+func (s *failedForwardReadSignalStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	r, err := s.Store.GetIoReader(ctx, key, fileType, opts...)
+	if err != nil && fileType == fileformat.FileTypeSubtreeToCheck && bytes.Equal(key, s.key) {
+		s.once.Do(func() { close(s.missing) })
+	}
+	return r, err
+}
+
+func TestReorgBlocks_RetriesForwardSubtreeAfterPendingBlocks(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	key := sc.forward[0].Subtrees[0][:]
+	saved, err := sc.blobStore.Get(ctx, key, fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.NoError(t, sc.blobStore.Del(ctx, key, fileformat.FileTypeSubtree))
+	signal := &failedForwardReadSignalStore{Store: sc.stp.subtreeStore, key: key, missing: make(chan struct{})}
+	sc.stp.subtreeStore = signal
+	client := &recoveringForwardSubtreeClient{
+		ClientI:    sc.stp.blockchainClient,
+		forward:    sc.forward[:1],
+		failedRead: signal.missing,
+		restore:    func() error { return sc.blobStore.Set(ctx, key, fileformat.FileTypeSubtree, saved) },
+	}
+	sc.stp.blockchainClient = client
+
+	require.NoError(t, fastReorgPath(t, sc))
+	require.GreaterOrEqual(t, client.polls.Load(), int32(2))
+	require.False(t, sc.stp.failedForkReorgNeedsReset.Load())
+}
 
 // SubtreeProcessorState captures the state of a SubtreeProcessor for verification
 type SubtreeProcessorState struct {
