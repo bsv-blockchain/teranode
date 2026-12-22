@@ -522,18 +522,19 @@ func (l *laneWindowLoad) Close() error {
 	return nil
 }
 
-// laneRowsFrom is the lowest block whose rows the reload needs on v's chain: the lane depth below the
-// target, since the window holds records mined that deep and one whose block has no rows reads as
-// waiting. It stops above the floor anchor when the floors hold on the chain, because they answer for
-// the blocks they folded and the index may not hold those, but it is never above fromHeight. A block
-// folded before its rows came is the exception: waitLaneWindowView waits for it at any depth.
+// laneRowsFrom is the lowest block whose rows the reload needs on v's chain: fromHeight, or the lane
+// depth below the target when that is lower, since the window holds records mined that deep and one
+// whose block has no rows reads as waiting. It stops above the floor anchor when the floors hold on
+// the chain, because they answer for the blocks they folded and an index built from stored floors
+// never loads most of those, but it is never above the target. A block folded before its rows came is
+// the exception: waitLaneWindowView waits for it at any depth.
 func laneRowsFrom(v *lane.ChainView, fromHeight, targetHeight, depth uint32) uint32 {
-	low := targetHeight - min(targetHeight, depth)
+	low := min(fromHeight, targetHeight-min(targetHeight, depth))
 	if v.FloorValid() {
 		low = max(low, v.Snapshot().AnchorHeight()+1)
 	}
 
-	return min(fromHeight, low)
+	return min(low, targetHeight)
 }
 
 // waitLaneWindowView waits, bounded by laneRestartViewWait, for the lane index to hold the target at
