@@ -212,6 +212,24 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// A page gets its lane position from the write that clears its creating, so the clear of a
+			// stuck page writes the master's.
+			name: "a page whose creating is cleared takes the master's lane position",
+			run: func(t *testing.T, f *fixture) {
+				position := int(lane.ToSigned(lane.Pack(3, 9)))
+				setFlag(t, f, 0, fields.LanePosition.String(), position)
+				setFlag(t, f, 2, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{2, 0}, indexes(res.Cleared))
+
+				page, err := f.client.Get(nil, recordKey(t, f.store, &f.hash, 2), fields.LanePosition.String())
+				require.NoError(t, err)
+				require.Equal(t, position, page.Bins[fields.LanePosition.String()])
+			},
+		},
+		{
 			name: "page locked under an unlocked master",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 1, fields.Locked.String(), true)
@@ -314,7 +332,7 @@ func TestClearStuckFlags(t *testing.T) {
 					require.NoError(t, err, name)
 					require.True(t, state.CreateFirst, name)
 
-					err = f.store.clearStuckRecord(f.hash, state.Records[0], time.Now().Add(time.Minute), fence)
+					err = f.store.clearStuckRecord(f.hash, state.Records[0], time.Now().Add(time.Minute), fence, state.LanePosition)
 					require.ErrorAs(t, err, new(*utxo.StuckFlagsChangedError), "%s: the master's write is fenced too", name)
 
 					setFlag(t, f, 0, fields.Attempt.String(), nil)

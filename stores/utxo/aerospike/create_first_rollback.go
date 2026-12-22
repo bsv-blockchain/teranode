@@ -710,12 +710,14 @@ func (s *Store) ClearCreateFirstHold(_ context.Context, hash *chainhash.Hash, ad
 	return true, nil
 }
 
-// creatingState is what a master record's creating, rolling back and hold bins say.
+// creatingState is what a master record's creating, rolling back and hold bins say, and its lane
+// position.
 type creatingState struct {
 	attempt         []byte
 	holdUntil       int64
 	unminedSince    int
 	childCount      int
+	lanePosition    uint64
 	absent          bool
 	creating        bool
 	rollingBack     bool
@@ -738,12 +740,18 @@ var creatingStateBins = []string{
 	fields.Busy.String(),
 	fields.TotalExtraRecs.String(),
 	fields.UnminedSince.String(),
+	fields.LanePosition.String(),
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
 // attempt. An absent record is reported, not an error.
 func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
-	rec, err := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, creatingStateBins...)
+	return s.readCreatingStateWith(s.client.Get, key)
+}
+
+// readCreatingStateWith is readCreatingState with get as the record read.
+func (s *Store) readCreatingStateWith(get func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error), key *aerospike.Key) (creatingState, error) {
+	rec, err := get(util.GetAerospikeReadPolicy(s.settings), key, creatingStateBins...)
 	if err != nil {
 		if errors.Is(err, aerospike.ErrKeyNotFound) {
 			return creatingState{absent: true}, nil
@@ -779,6 +787,8 @@ func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 		state.unminedSince = v
 		state.hasUnminedSince = true
 	}
+
+	state.lanePosition, _ = lanePositionFromBins(rec.Bins)
 
 	return state, nil
 }

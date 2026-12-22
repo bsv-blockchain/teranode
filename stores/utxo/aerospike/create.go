@@ -1756,10 +1756,19 @@ func (s *Store) storeExternallyWithLock(
 			s.logger.Warnf("[%s] Transaction %s exists but its child records could not be given the token of its master: %v", funcName, bItem.txHash, alignErr)
 		}
 
-		if masterToken := s.masterAttempt(bItem.txHash); len(masterToken) == 0 {
-			// The master is another attempt's, so this one does not know its lane position: the
-			// pages it clears get none.
-			clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), lane.None, masterToken, nil))
+		// This call did not write the master, so the pages it clears take the position the master
+		// holds, from the same read as its token.
+		master, readErr := s.recoveryMasterState(bItem.txHash)
+		if len(master.attempt) == 0 {
+			var clearErr error
+
+			if readErr != nil && s.laneShadow() && len(binsToStore) > 1 {
+				// A page cleared without a position gets none later, so nothing is cleared.
+				clearErr = errors.NewStorageError("[%s] the lane position of the master of %s could not be read", funcName, bItem.txHash, readErr)
+			} else {
+				clearErr = unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), master.lanePosition, master.attempt, nil))
+			}
+
 			if clearErr != nil {
 				// A mined create's caller may read ErrTxExists as done: the seeder and
 				// block assembly's coinbase store do. See creatingNotClearedError.
@@ -2401,21 +2410,21 @@ func (s *Store) masterRollingBack(txHash *chainhash.Hash) bool {
 	return getErr == nil && state.rollingBack
 }
 
-// masterAttempt returns the token of the attempt that wrote the master record of txHash, nil
-// when the record is absent, unreadable or carries none. The recovery of a duplicate create
-// completes whatever attempt wrote the records it finds, so it clears under that token.
-func (s *Store) masterAttempt(txHash *chainhash.Hash) []byte {
+// recoveryMasterState reads the master record of txHash for the recovery of a duplicate create,
+// which completes whatever attempt wrote the records it finds: it clears under that attempt's
+// token, nil when the record is absent or carries none. The state is zero when the read fails.
+func (s *Store) recoveryMasterState(txHash *chainhash.Hash) (creatingState, error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if err != nil {
-		return nil
+		return creatingState{}, err
 	}
 
-	state, getErr := s.readCreatingState(key)
-	if getErr != nil {
-		return nil
+	get := s.client.Get
+	if s.masterReadFn != nil {
+		get = s.masterReadFn
 	}
 
-	return state.attempt
+	return s.readCreatingStateWith(get, key)
 }
 
 // refuseForeignMaster returns ErrTxNotFound when the master record of txHash is rolling back or

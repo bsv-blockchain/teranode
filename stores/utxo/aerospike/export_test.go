@@ -146,6 +146,19 @@ func (s *Store) RestoreBatchOperate() {
 	s.batchOperateFn = nil
 }
 
+// FailMasterRead makes the master reads that find the lane position for the pages fail.
+// RestoreMasterRead undoes it.
+func (s *Store) FailMasterRead() {
+	s.masterReadFn = func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error) {
+		return nil, aerospike.ErrTimeout
+	}
+}
+
+// RestoreMasterRead removes the override that FailMasterRead installed.
+func (s *Store) RestoreMasterRead() {
+	s.masterReadFn = nil
+}
+
 // SetBatcherWait sets how long a submitter waits for a batcher to deliver.
 func (s *Store) SetBatcherWait(d time.Duration) {
 	s.batcherWait = d

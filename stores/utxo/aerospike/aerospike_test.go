@@ -68,6 +68,8 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -76,6 +78,44 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Expression spends record no spender lane position, so at lanes a store that would send them
+// does not open. Off the lanes step, or with more than one utxo per record, it opens.
+func TestNewRefusesExpressionSpendsAtLanes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		step      settings.LaneMigration
+		batchSize int
+		refused   bool
+	}{
+		{name: "lanes, one utxo per record", step: settings.LaneMigrationLanes, batchSize: 1, refused: true},
+		{name: "lanes, two utxos per record", step: settings.LaneMigrationLanes, batchSize: 2},
+		{name: "shadow, one utxo per record", step: settings.LaneMigrationShadow, batchSize: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Aerospike.EnableSpendFilterExpressions = true
+			tSettings.UtxoStore.UtxoBatchSize = tc.batchSize
+			tSettings.UtxoStore.LaneMigration = tc.step
+
+			server := AcquireSharedTestServer(t, "", "", tc.batchSize)
+			aeroURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/test?set=test&externalStore=file://%s", server.Host, server.Port, t.TempDir()))
+			require.NoError(t, err)
+
+			store, err := New(context.Background(), ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
+			if tc.refused {
+				require.ErrorIs(t, err, errors.ErrConfiguration)
+				require.ErrorContains(t, err, "aerospike_enable_spend_filter_expressions")
+				require.ErrorContains(t, err, "utxostore_utxoBatchSize")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, store)
+		})
+	}
+}
 
 func TestResolveBatcherMaxConcurrent(t *testing.T) {
 	tests := []struct {

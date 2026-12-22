@@ -2,13 +2,16 @@ package aerospike
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
@@ -25,15 +28,186 @@ var probeLaneSlotPosition = lane.Pack(200, 1)
 // spent record's position echoes in the spend reply. Lane 201 also sets the top bit.
 var probeLaneRecordPosition = lane.Pack(201, 1)
 
-// probeLaneSlotWrites reports whether the server records a spend's lane position in the parent's
+// laneProbeTriesPerNode bounds the probe records tried, per node of the cluster, until each node is
+// partition master of one.
+const laneProbeTriesPerNode = 64
+
+// requireLaneSlotsOnEveryNode is the start-up probe at utxostore_laneMigration lanes: it probes
+// with a record on every node that is partition master of one, and fails unless each of those
+// passed all three checks of probeLaneSlotWrites, a probe that could not finish included. The verdicts the
+// store keeps (laneSlotWrites, laneParentReplies, laneSlotReplies, lanesDAHProven) are true only
+// when every probed node proved them; lanesDAHProven is only logged.
+func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
+	nodes := s.client.GetNodes()
+
+	names := make([]string, len(nodes))
+	for i, node := range nodes {
+		names[i] = node.GetName()
+	}
+
+	base := laneProbeSatoshis()
+
+	chosen, err := chooseLaneProbes(names, laneProbeTriesPerNode*len(names), func(try int) (string, error) {
+		return s.laneProbeMaster(base + uint64(try)) //nolint:gosec // try is bounded by the tries above
+	})
+	if err != nil {
+		return errors.NewStorageError("[lane] slot position probe: no node could be probed", err)
+	}
+
+	writes, parentReplies, slotReplies, dah := true, true, true, true
+
+	var failures []string
+
+	for _, name := range names {
+		try, ok := chosen[name]
+		if !ok {
+			s.logger.Warnf("[lane] slot position probe: node %s is partition master of none of the probe keys, so it is not probed", name)
+			continue
+		}
+
+		s.lanesDAHProven.Store(false)
+
+		nodeWrites := s.probeLaneSlotRecord(ctx, base+uint64(try), name) //nolint:gosec // try is bounded by the tries above
+		nodeParent, nodeSlot := s.laneParentReplies.Load(), s.laneSlotReplies.Load()
+
+		writes, parentReplies, slotReplies = writes && nodeWrites, parentReplies && nodeParent, slotReplies && nodeSlot
+		dah = dah && s.lanesDAHProven.Load()
+
+		var failed []string
+		if !nodeWrites {
+			failed = append(failed, "recording the spender's lane position")
+		}
+
+		if !nodeParent {
+			failed = append(failed, "reporting the spent record's lane position")
+		}
+
+		if !nodeSlot {
+			failed = append(failed, "reporting the slot's position to a repeated spend")
+		}
+
+		if len(failed) > 0 {
+			failures = append(failures, fmt.Sprintf("node %s did not pass %s", name, strings.Join(failed, ", ")))
+		}
+	}
+
+	s.laneSlotWrites.Store(writes)
+	s.laneParentReplies.Store(parentReplies)
+	s.laneSlotReplies.Store(slotReplies)
+	s.lanesDAHProven.Store(dah)
+
+	if len(failures) > 0 {
+		return errors.NewStorageError("[lane] slot position probe: %s. At utxostore_laneMigration=lanes every Aerospike server must run the module or Lua that records and reports lane positions", strings.Join(failures, "; "))
+	}
+
+	return nil
+}
+
+// chooseLaneProbes chooses, for each of nodes, the first try whose probe record owner answers that
+// node as partition master of, over at most tries tries. A node no try reaches is left out. It
+// fails when there is no node, or no try reaches any of them.
+func chooseLaneProbes(nodes []string, tries int, owner func(try int) (string, error)) (map[string]int, error) {
+	if len(nodes) == 0 {
+		return nil, errors.NewStorageError("the cluster reports no node")
+	}
+
+	wanted := make(map[string]bool, len(nodes))
+	for _, node := range nodes {
+		wanted[node] = true
+	}
+
+	chosen := make(map[string]int, len(nodes))
+
+	var lastErr error
+
+	for try := 0; try < tries && len(chosen) < len(wanted); try++ {
+		name, err := owner(try)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		if _, done := chosen[name]; wanted[name] && !done {
+			chosen[name] = try
+		}
+	}
+
+	if len(chosen) == 0 {
+		if lastErr != nil {
+			return nil, errors.NewStorageError("the partition master of no probe key could be found", lastErr)
+		}
+
+		return nil, errors.NewStorageError("no node is partition master of a probe key")
+	}
+
+	return chosen, nil
+}
+
+// laneProbeSatoshis is a probe output's amount, never zero. Per-process entropy gives a unique
+// txid, so two instances probing one cluster never share a record.
+func laneProbeSatoshis() uint64 {
+	return (uint64(os.Getpid())<<32 | uint64(time.Now().UnixNano())&0xFFFFFFFF) | 1 //nolint:gosec // entropy only
+}
+
+// laneProbeTx is the one-output transaction of the probe record with that amount.
+func laneProbeTx(satoshis uint64) (*bt.Tx, error) {
+	lockingScript, err := bscript.NewFromHexString("76a914000000000000000000000000000000000000000088ac")
+	if err != nil {
+		return nil, err
+	}
+
+	tx := bt.NewTx()
+	tx.Outputs = append(tx.Outputs, &bt.Output{Satoshis: satoshis, LockingScript: lockingScript})
+
+	return tx, nil
+}
+
+// laneProbeKey is the key of a probe record.
+func (s *Store) laneProbeKey(txHash *chainhash.Hash) (*aerospike.Key, error) {
+	return aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txHash, 0, s.utxoBatchSize))
+}
+
+// laneProbeMaster is the name of the node that is partition master of the probe record with that
+// amount.
+func (s *Store) laneProbeMaster(satoshis uint64) (string, error) {
+	tx, err := laneProbeTx(satoshis)
+	if err != nil {
+		return "", err
+	}
+
+	key, err := s.laneProbeKey(tx.TxIDChainHash())
+	if err != nil {
+		return "", err
+	}
+
+	policy := aerospike.NewPolicy()
+	policy.ReplicaPolicy = aerospike.MASTER
+
+	partition, aErr := aerospike.PartitionForWrite(s.client.Cluster(), policy, key)
+	if aErr != nil {
+		return "", aErr
+	}
+
+	node, aErr := partition.GetNodeWrite(s.client.Cluster())
+	if aErr != nil {
+		return "", aErr
+	}
+
+	return node.GetName(), nil
+}
+
+// probeLaneSlotWrites probes with one record, on whichever node is its partition master.
+//
+// It reports whether the server records a spend's lane position in the parent's
 // slot, the spendLanePos bin. It writes a one-output probe record, spends it with a lane position
 // through spendMulti (the native sub-op when that is in use, the Lua UDF otherwise), reads the bin
 // back and deletes the record. It does not probe the expression operate
 // (Aerospike.EnableSpendFilterExpressions with utxoBatchSize 1), which sends no lane position:
 // countLaneSpends counts those spends as not carried, including a FILTERED_OUT spend retried
-// through Lua that does write the bin. It runs only with lane positions on, and its answer only
-// decides how spends are counted: a spend carries its position either way, and a server that
-// predates the lanePos key ignores it. Every failure answers false, with a warning.
+// through Lua that does write the bin. It runs only with lane positions on. Below lanes its answer
+// only decides how spends are counted: a spend carries its position either way, and a server that
+// predates the lanePos key ignores it. At lanes the store does not open unless every node passes
+// (requireLaneSlotsOnEveryNode). Every failure answers false, with a warning.
 //
 // The same spend also checks the reply: the probe record carries its own lane position, and a
 // server that reports the spent record's position echoes it (laneParentReplies). A server that does
@@ -42,8 +216,9 @@ var probeLaneRecordPosition = lane.Pack(201, 1)
 //
 // At utxostore_laneMigration lanes the same spend also carries lanesDAH, with a block height
 // retention of 1, and the probe reads back whether the fully spent, unmined record got a
-// deleteAtHeight (lanesDAHProven, reportLanesDAH). Its answer is only logged, and holds only for the
-// server that owns the probe key; a probe that could not finish says nothing about that server.
+// deleteAtHeight (lanesDAHProven, reportLanesDAH). Its answer is only logged, and one probe's holds
+// only for the server that owns its key; a probe that could not finish says nothing about that
+// server.
 //
 // Like probeConflictingIndex, the probe record is no transaction anything else reads: it carries no
 // txID, unminedSince or createdAt bin, so block assembly's unmined iterator and the pruner's
@@ -53,8 +228,20 @@ var probeLaneRecordPosition = lane.Pack(201, 1)
 // a write that carries one. The deferred delete removes it; a process that dies in between leaves
 // it behind, harmless but permanent.
 func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
+	return s.probeLaneSlotRecord(ctx, laneProbeSatoshis(), "")
+}
+
+// probeLaneSlotRecord is probeLaneSlotWrites with the probe record of that amount. node names the
+// node that record is on, for the log, or is empty when it was not chosen for one.
+func (s *Store) probeLaneSlotRecord(ctx context.Context, satoshis uint64, node string) bool {
 	warn := func(format string, args ...interface{}) bool {
+		if node != "" {
+			s.logger.Warnf("[lane] slot position probe of node %s: "+format, append([]interface{}{node}, args...)...)
+			return false
+		}
+
 		s.logger.Warnf("[lane] slot position probe: "+format+"; spends are counted as not carrying lane positions", args...)
+
 		return false
 	}
 
@@ -73,18 +260,10 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 		return warn("invalid utxoBatchSize %d", s.utxoBatchSize)
 	}
 
-	lockingScript, err := bscript.NewFromHexString("76a914000000000000000000000000000000000000000088ac")
+	tx, err := laneProbeTx(satoshis)
 	if err != nil {
 		return warn("script: %v", err)
 	}
-
-	tx := bt.NewTx()
-	tx.Outputs = append(tx.Outputs, &bt.Output{
-		// Per-process entropy gives a unique txid, so two instances probing one cluster never
-		// share a record.
-		Satoshis:      (uint64(os.Getpid())<<32 | uint64(time.Now().UnixNano())&0xFFFFFFFF) | 1, //nolint:gosec // entropy only
-		LockingScript: lockingScript,
-	})
 
 	txHash := tx.TxIDChainHash()
 
@@ -100,7 +279,7 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 
 	probeBins := withoutProbeBins(bins[0])
 
-	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txHash, 0, s.utxoBatchSize))
+	key, err := s.laneProbeKey(txHash)
 	if err != nil {
 		return warn("key: %v", err)
 	}

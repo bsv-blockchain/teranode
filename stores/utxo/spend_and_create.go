@@ -391,6 +391,12 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		return nil, nil, errors.NewInvalidArgumentError("SpendAndCreate: WithCreating is managed by the create-first path and must not be passed by callers")
 	}
 
+	// A caller's bad list of the parents' positions is refused first, for every call shape.
+	strict, ok := findIn[LaneStrictStore](s)
+	if err = CheckParentLanePositionList(ok && strict.LaneStrict(), tx, options.ParentLanePositions); err != nil {
+		return nil, nil, err
+	}
+
 	// Under strict lane input a parent without a lane position is a fault. The parents are read
 	// before anything is taken or spent, so a refusal writes nothing and a repeat meets it again.
 	var parentLanes map[chainhash.Hash]uint64

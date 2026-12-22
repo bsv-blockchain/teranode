@@ -206,23 +206,25 @@ type Store struct {
 	creatingConflictEvictor func([]chainhash.Hash)
 
 	// laneSlotWrites is whether the server records a spend's lane position in the parent's slot,
-	// which the start-up probe checks with lane positions on. It only decides how spends are
-	// counted; a spend carries its position either way.
+	// which the start-up probe checks with lane positions on. Below lanes it only decides how spends
+	// are counted, as a spend carries its position either way; at lanes the store does not open
+	// without it, on any node (requireLaneSlotsOnEveryNode).
 	laneSlotWrites atomic.Bool
 
 	// lanesDAHProven is whether the server set a delete height on a fully spent unmined record when
 	// the spend carried lanesDAH, which the same start-up probe checks at
-	// utxostore_laneMigration lanes. It only decides what the probe logs.
+	// utxostore_laneMigration lanes, on every node. It only decides what the probe logs.
 	lanesDAHProven atomic.Bool
 
 	// laneParentReplies is whether the server reports the spent record's own lane position in a
-	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
-	// counted (countLaneParentPositions).
+	// spend reply, which the same start-up probe checks. Below lanes it only decides how a spend
+	// without one is counted (countLaneParentPositions); at lanes the store does not open without it.
 	laneParentReplies atomic.Bool
 
 	// laneSlotReplies is whether the server reports, in the reply to a repeated spend by the same
 	// spender, the position the slot holds, which the same start-up probe checks. Without it two
-	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition).
+	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition),
+	// so at lanes the store does not open without it.
 	laneSlotReplies atomic.Bool
 
 	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
@@ -367,6 +369,10 @@ type Store struct {
 	// (s.client.Get); nil means use the real client.
 	stuckFlagRecheckFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
 
+	// masterReadFn is a test-only override for s.client.Get on the master reads that find the lane
+	// position for the pages (finalize and duplicate-create recovery); nil means use the real client.
+	masterReadFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
+
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
 	// for the life of the process. Computed once from the batch policy.
@@ -471,6 +477,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	utxoBatchSize := tSettings.UtxoStore.UtxoBatchSize
 	if utxoBatchSize < 1 || utxoBatchSize > math.MaxUint32 {
 		return nil, errors.NewInvalidArgumentError("utxoBatchSize must be between 1 and %d", math.MaxUint32)
+	}
+
+	// Expression spends (useExpressionSpend) record no spender lane position in the parent's slot,
+	// which lanes needs, so a store that would send them does not open there.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && tSettings.Aerospike.EnableSpendFilterExpressions && utxoBatchSize == 1 {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes cannot run with aerospike_enable_spend_filter_expressions on and utxostore_utxoBatchSize 1: those spends record no lane position. Turn aerospike_enable_spend_filter_expressions off")
 	}
 
 	// the external tx cache is used to cache externally stored transactions for a short time after being read from
@@ -680,9 +692,15 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	s.publishNativeRouting()
 
 	// With lane positions on, check that the server records a spender's lane position in the
-	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
-	// positions off it does not run. At lanes it also logs whether the server honours lanesDAH.
-	if s.laneShadow() {
+	// parent's slot, on the route spends take; with them off it does not run. At shadow it probes
+	// one server and only decides how spends are counted. At lanes every node must pass, or the
+	// store does not open, and it also logs whether each honours lanesDAH.
+	switch {
+	case tSettings.UtxoStore.LaneMigration.StopsMinedWrites():
+		if err = s.requireLaneSlotsOnEveryNode(ctx); err != nil {
+			return nil, err
+		}
+	case s.laneShadow():
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
 	}
 

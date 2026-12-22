@@ -616,9 +616,16 @@ func (s *listLaneReadingFake) ReadListLanes(_ context.Context, txids []chainhash
 	return stored, nil
 }
 
+// strictListLaneReadingFake is listLaneReadingFake under strict lane input.
+type strictListLaneReadingFake struct {
+	*listLaneReadingFake
+}
+
+func (s *strictListLaneReadingFake) LaneStrict() bool { return true }
+
 // A chained child an earlier attempt of the list stored holds a copy built from that attempt's
 // positions. Its repeated spends rewrite it when they answer other positions and remove it when they
-// answer none; a failed read leaves it, counted.
+// answer none. A failed read of it leaves the copy, counted, and under strict lane input fails it unspent.
 func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 	stale := []uint64{lane.Pack(9, 9)}
 
@@ -632,6 +639,7 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		wantRepair bool
 		want       []uint64
 		failed     float64
+		strict     bool
 	}{
 		{name: "the spends answer other positions", answered: true, stored: stale, wantRepair: true, want: []uint64{lane.Pack(4, 1)}},
 		{name: "the parent's record holds no position", answered: false, stored: stale, wantRepair: true, want: nil},
@@ -639,40 +647,80 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		{name: "the spends answer the same", answered: true, stored: []uint64{lane.Pack(4, 1)}},
 		{name: "the read fails", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1},
 		{name: "the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1},
+		{name: "strict, the read fails", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1, strict: true},
+		{name: "strict, the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1, strict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := multiTx(t, 1, 1, outsideOutpoint(1))
+			parent := multiTx(t, 1, 2, outsideOutpoint(1))
 			child := multiTx(t, 2, 1, outOf(parent, 0))
+			sibling := multiTx(t, 3, 1, outOf(parent, 1))
 
 			real := map[chainhash.Hash]uint64{*child.TxIDChainHash(): lane.Pack(1, 5)}
 			if tc.answered {
 				real[*parent.TxIDChainHash()] = lane.Pack(4, 1)
 			}
 
-			fixture := newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, real, child)
+			fixture := newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2), lane.Pack(4, 3)}, real, child)
 			fixture.storedCopies = map[chainhash.Hash][]uint64{*child.TxIDChainHash(): tc.stored}
 			fixture.readErr, fixture.unreadable, fixture.cannotSay = tc.readErr, tc.unreadable, tc.cannotSay
-			store := &listLaneReadingFake{listLaneFakeStore: fixture}
+			reading := &listLaneReadingFake{listLaneFakeStore: fixture}
+
+			var store SpendAndCreateMultiStore = reading
+			if tc.strict {
+				store = &strictListLaneReadingFake{listLaneReadingFake: reading}
+			}
+
+			list := func() []SpendAndCreateMultiResult {
+				results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+					[]*bt.Tx{parent, child, sibling}, 100, WithBelowCheckpoint())
+				require.NoError(t, err)
+
+				return results
+			}
 
 			failedBefore := testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))
 
-			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-				[]*bt.Tx{parent, child}, 100, WithBelowCheckpoint())
-			require.NoError(t, err)
+			results := list()
+
+			if tc.strict {
+				require.Equal(t, map[string]int{LaneBurnError: 1}, fixture.burns, "the position the list took for it burns")
+
+				for range 2 {
+					require.Equal(t, MultiTxFailed, results[1].Status)
+					require.ErrorIs(t, results[1].Err, errors.ErrStorageError)
+					require.True(t, errors.IsRetryableError(results[1].Err))
+					require.NotContains(t, fixture.spendLane, *child.TxIDChainHash(), "nothing of it is spent")
+					require.Equal(t, MultiTxCreated, results[0].Status, "the rest of the list is written")
+					require.Equal(t, MultiTxCreated, results[2].Status)
+					require.Contains(t, fixture.spendLane, *sibling.TxIDChainHash())
+					require.Empty(t, fixture.repairs)
+
+					results = list()
+				}
+
+				// Once the record can be read, a repeat spends with its own position.
+				fixture.readErr, fixture.unreadable = nil, false
+				results = list()
+				require.Equal(t, MultiTxExisted, results[1].Status)
+				require.Equal(t, lane.Pack(1, 5), fixture.spendLane[*child.TxIDChainHash()])
+
+				return
+			}
+
 			require.Equal(t, MultiTxExisted, results[1].Status)
 
-			got, repaired := store.repairs[*child.TxIDChainHash()]
+			got, repaired := fixture.repairs[*child.TxIDChainHash()]
 			require.Equal(t, tc.wantRepair, repaired)
 			require.Equal(t, tc.want, got)
 
 			if repaired {
-				require.Equal(t, tc.stored, store.held[*child.TxIDChainHash()], "the copy it read, which a removal is conditional on")
-				require.Equal(t, lane.Pack(1, 5), store.own[*child.TxIDChainHash()], "the own position it read, which the repair is fenced on")
+				require.Equal(t, tc.stored, fixture.held[*child.TxIDChainHash()], "the copy it read, which a removal is conditional on")
+				require.Equal(t, lane.Pack(1, 5), fixture.own[*child.TxIDChainHash()], "the own position it read, which the repair is fenced on")
 			}
 			require.InDelta(t, tc.failed, testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))-failedBefore, 0)
 
 			if tc.readErr == nil && !tc.unreadable {
-				require.Equal(t, lane.Pack(1, 5), store.spendLane[*child.TxIDChainHash()], "spent with its record's own position")
+				require.Equal(t, lane.Pack(1, 5), fixture.spendLane[*child.TxIDChainHash()], "spent with its record's own position")
 			}
 		})
 	}

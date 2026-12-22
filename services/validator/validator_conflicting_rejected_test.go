@@ -2,27 +2,37 @@ package validator
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -667,6 +677,148 @@ func TestBlockPathConflictingFallbackOverARecordThatIsNotATransaction(t *testing
 			require.Nil(t, txMeta)
 			require.Empty(t, shim.clearAdopt, "only a hold is cleared")
 			require.Zero(t, shim.setConflicts, "another attempt's record is not marked conflicting")
+		})
+	}
+}
+
+// A block's transaction that loses a double spend is stored as conflicting with its parents' lane
+// positions, as a transaction stored by the primary create is.
+func TestBlockPathConflictingLoserCarriesItsParentsLanePositions(t *testing.T) {
+	ctx := context.Background()
+
+	backends := map[string]func(t *testing.T, tSettings *settings.Settings) (utxostore.Store, func(t *testing.T, hash *chainhash.Hash) []uint64){
+		"aerospike": func(t *testing.T, tSettings *settings.Settings) (utxostore.Store, func(t *testing.T, hash *chainhash.Hash) []uint64) {
+			container, err := aeroTest.RunContainer(ctx, aeroTest.WithImage(test.AerospikeImage), aeroTest.WithTTLSupport("test"))
+			test.SkipIfContainerUnavailable(t, err)
+			t.Cleanup(func() { require.NoError(t, container.Terminate(context.Background())) })
+
+			host, err := container.Host(ctx)
+			require.NoError(t, err)
+
+			port, err := container.ServicePort(ctx)
+			require.NoError(t, err)
+
+			aeroURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/test?set=test&expiration=1m&externalStore=file://%s", host, port, t.TempDir()))
+			require.NoError(t, err)
+
+			store, err := teranode_aerospike.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
+			require.NoError(t, err)
+
+			client, err := uaerospike.NewClient(host, port)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			return store, func(t *testing.T, hash *chainhash.Hash) []uint64 {
+				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
+				require.NoError(t, err)
+
+				rec, err := client.Get(nil, key, fields.ParentLanePositions.String())
+				require.NoError(t, err)
+
+				list, ok := rec.Bins[fields.ParentLanePositions.String()].([]interface{})
+				if !ok {
+					return nil
+				}
+
+				positions := make([]uint64, len(list))
+				for i, v := range list {
+					n, isInt := v.(int)
+					require.True(t, isInt)
+
+					positions[i] = lane.FromSigned(int64(n))
+				}
+
+				return positions
+			}
+		},
+		"utxoset": func(t *testing.T, tSettings *settings.Settings) (utxostore.Store, func(t *testing.T, hash *chainhash.Hash) []uint64) {
+			dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+			if err != nil {
+				test.SkipIfContainerUnavailable(t, err)
+				t.Fatalf("postgres container unavailable: %v", err)
+			}
+
+			t.Cleanup(func() { _ = cleanup() })
+
+			u, err := url.Parse(dsn)
+			require.NoError(t, err)
+
+			first, err := utxoset.New(ctx, ulogger.TestLogger{}, tSettings, u)
+			require.NoError(t, err)
+			require.NoError(t, first.PrepareLaneSchema(ctx))
+			require.NoError(t, first.Close(ctx))
+
+			store, err := utxoset.New(ctx, ulogger.TestLogger{}, tSettings, u)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close(ctx) })
+
+			pool, err := pgxpool.New(ctx, dsn)
+			require.NoError(t, err)
+			t.Cleanup(pool.Close)
+
+			return store, func(t *testing.T, hash *chainhash.Hash) []uint64 {
+				var stored []byte
+				require.NoError(t, pool.QueryRow(ctx, `SELECT parent_lane_positions FROM tx_ident WHERE txid = $1`, hash[:]).Scan(&stored))
+
+				var positions []uint64
+				for ; len(stored) >= lane.PositionSize; stored = stored[lane.PositionSize:] {
+					positions = append(positions, binary.LittleEndian.Uint64(stored))
+				}
+
+				return positions
+			}
+		},
+	}
+
+	for name, open := range backends {
+		t.Run(name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockAssembly.Disabled = true
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+			store, storedParentLanes := open(t, tSettings)
+			require.NoError(t, store.SetBlockHeight(100))
+			require.NoError(t, store.SetMedianBlockTime(uint32(time.Now().Unix()))) //nolint:gosec
+
+			taker, ok := store.(utxostore.LanePositionTaker)
+			require.True(t, ok)
+			taker.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(7, 1), lane.Pack(7, 2), lane.Pack(7, 3), lane.Pack(7, 4), lane.Pack(7, 5)))
+
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("CONFLICTING_LANE_POSITIONS_TEST!"))
+			parent := transactions.Create(t,
+				transactions.WithCoinbaseData(1, "/conflicting lane positions/"),
+				transactions.WithP2PKHOutputs(1, 100_000, publicKey),
+			)
+			_, _, err := store.SpendAndCreate(ctx, parent, 1, utxostore.WithCreateOnly(), utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 1, BlockHeight: 1}))
+			require.NoError(t, err)
+
+			read, err := store.Get(ctx, parent.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.True(t, lane.Valid(read.LanePosition), "precondition: the parent holds a position")
+
+			winner := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0, privateKey),
+				transactions.WithP2PKHOutputs(1, 90_000, publicKey),
+			)
+			loser := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0, privateKey),
+				transactions.WithP2PKHOutputs(1, 80_000, publicKey),
+			)
+
+			validator, err := New(ctx, ulogger.NewErrorTestLogger(t), tSettings, store, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = validator.Validate(ctx, winner, 100)
+			require.NoError(t, err)
+
+			txMeta, err := validator.ValidateWithOptions(ctx, loser, 100, ProcessOptions(WithCreateConflicting(true)))
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+			require.NotNil(t, txMeta)
+			require.True(t, txMeta.Conflicting)
+
+			require.Equal(t, []uint64{read.LanePosition}, storedParentLanes(t, loser.TxIDChainHash()))
 		})
 	}
 }

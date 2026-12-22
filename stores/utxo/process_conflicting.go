@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -653,10 +654,13 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 		// mempool with no winner in their place. Left as it is, D keeps its inputs and stays
 		// the winner, which is the state before this block's promotion, and the skip is counted.
 		counterTxs := make([]*bt.Tx, 0, len(countersToPromote))
+		// The counter's own lane position, read with its body, so the re-spend records it beside the
+		// spender on each parent's output as its first spend did.
+		counterPositions := make([]uint64, 0, len(countersToPromote))
 		missingBody := false
 
 		for _, counterHash := range countersToPromote {
-			counterMeta, getCounterErr := s.Get(ctx, &counterHash, fields.Tx)
+			counterMeta, getCounterErr := s.Get(ctx, &counterHash, fields.Tx, fields.LanePosition)
 			if getCounterErr != nil {
 				return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting][%s] error getting counter tx %s", demotedHash.String(), counterHash.String(), getCounterErr)
 			}
@@ -668,6 +672,7 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			}
 
 			counterTxs = append(counterTxs, counterMeta.Tx)
+			counterPositions = append(counterPositions, counterMeta.LanePosition)
 		}
 
 		if missingBody {
@@ -721,8 +726,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 
 		// Step 4 & 5: per counter, re-spend its inputs and un-cascade.
 		for k, counterHash := range countersToPromote {
-			if _, _, spendErr := s.SpendAndCreate(ctx, counterTxs[k], blockHeight, WithSpendOnly(),
-				WithIgnoreConflicting(true), WithIgnoreLocked(true)); spendErr != nil {
+			respend := []CreateOption{WithSpendOnly(), WithIgnoreConflicting(true), WithIgnoreLocked(true)}
+			if lane.Valid(counterPositions[k]) {
+				respend = append(respend, WithLanePosition(counterPositions[k]))
+			}
+
+			if _, _, spendErr := s.SpendAndCreate(ctx, counterTxs[k], blockHeight, respend...); spendErr != nil {
 				return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting][%s] error spending counter %s", demotedHash.String(), counterHash.String(), spendErr)
 			}
 

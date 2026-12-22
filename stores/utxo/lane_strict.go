@@ -19,6 +19,8 @@ import (
 // list and conflict-processing routes; its bare Spend, which only SpendAndCreate calls, does not
 // repeat it.
 
+// laneParentMissingKey marks a refusal that comes of this node's lane data or its caller, not of the
+// transaction: a parent without a lane position, or a bad list of the parents' positions.
 const laneParentMissingKey = "lane_parent_missing"
 
 // NewLaneParentMissingError is the refusal, under strict lane input, of a spend of output vout of
@@ -35,9 +37,36 @@ func NewLaneParentMissingError(parent *chainhash.Hash, vout uint32) error {
 	return e
 }
 
+// NewLaneParentListError is the refusal, under strict lane input, of a SpendAndCreate of txid whose
+// caller brought a list of its parents' lane positions that is not one valid position per distinct
+// parent (CheckParentLanePositionList).
+func NewLaneParentListError(txid *chainhash.Hash, entries int) error {
+	e := errors.NewProcessingError("transaction %s came with a list of %d parent lane positions that is not one valid position per parent, which strict lane input requires", txid, entries)
+	e.SetData(laneParentMissingKey, true)
+
+	return e
+}
+
+// CheckParentLanePositionList refuses, under strict lane input, a list of tx's parents' lane
+// positions (WithParentLanePositions) that is not one valid position per distinct parent, which a
+// store would otherwise drop, writing the record without it. No list, nil or empty, passes, and so
+// does every list when lane input is not strict.
+func CheckParentLanePositionList(strict bool, tx *bt.Tx, positions []uint64) error {
+	if !strict || tx == nil || len(positions) == 0 {
+		return nil
+	}
+
+	if len(positions) == distinctParentCount(tx) && allValid(positions) {
+		return nil
+	}
+
+	return NewLaneParentListError(tx.TxIDChainHash(), len(positions))
+}
+
 // IsLaneParentMissing reports whether err, or an error it wraps, is a strict lane refusal of a
-// spend whose parent holds no lane position (NewLaneParentMissingError). Nothing of the refused
-// spend was written: the store rolled it back.
+// spend whose parent holds no lane position (NewLaneParentMissingError) or of a bad list of the
+// parents' positions (NewLaneParentListError). Nothing of the refused call was written: the store
+// refused it first, or rolled it back.
 func IsLaneParentMissing(err error) bool {
 	for cur := err; cur != nil; {
 		var e *errors.Error
@@ -102,10 +131,12 @@ func checkParentLanes(ctx context.Context, s any, tx *bt.Tx, options *CreateOpti
 		return nil, nil
 	}
 
-	parents := distinctParents(tx)
-	if len(options.ParentLanePositions) == len(parents) && allValid(options.ParentLanePositions) {
+	// Counted before the parents are listed, so a full copy costs no list of them.
+	if len(options.ParentLanePositions) == distinctParentCount(tx) && allValid(options.ParentLanePositions) {
 		return nil, nil
 	}
+
+	parents := distinctParents(tx)
 
 	positions, err := reader.ReadLanePositions(ctx, parents)
 	if err != nil {

@@ -1,17 +1,144 @@
 package aerospike
 
 import (
+	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
+
+// The lines of teranode.lua each probe check depends on, taken out to stand for a server without it.
+const (
+	probeSlotWriteLine   = "slotLanes = setSlotLanePos(slotLanes, offset, lanePos)"
+	probeParentReplyLine = "            response[FIELD_LANE_POS] = lanePos\n"
+	probeRepeatReplyLine = "            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes\n"
+)
+
+// The start-up probe needs a record on every node, so it tries probe records until each node is
+// partition master of one, and gives up on a node that is master of none.
+func TestChooseLaneProbes(t *testing.T) {
+	nodes := []string{"A", "B", "C"}
+
+	for _, tc := range []struct {
+		name   string
+		nodes  []string
+		owner  func(try int) (string, error)
+		want   map[string]int
+		failed bool
+	}{
+		{name: "every node is covered", nodes: nodes,
+			owner: func(try int) (string, error) { return []string{"A", "A", "B", "A", "C"}[try%5], nil },
+			want:  map[string]int{"A": 0, "B": 2, "C": 4}},
+		{name: "a node that masters no key is left out", nodes: nodes,
+			owner: func(try int) (string, error) { return []string{"A", "C"}[try%2], nil },
+			want:  map[string]int{"A": 0, "C": 1}},
+		{name: "a lookup that fails on some tries", nodes: []string{"A"},
+			owner: func(try int) (string, error) {
+				if try == 0 {
+					return "", errors.NewStorageError("no partition map")
+				}
+
+				return "A", nil
+			},
+			want: map[string]int{"A": 1}},
+		{name: "a lookup that always fails", nodes: nodes,
+			owner:  func(int) (string, error) { return "", errors.NewStorageError("no partition map") },
+			failed: true},
+		{name: "no key has one of the nodes as master", nodes: nodes,
+			owner:  func(int) (string, error) { return "D", nil },
+			failed: true},
+		{name: "no node", nodes: nil,
+			owner:  func(int) (string, error) { return "A", nil },
+			failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tried := 0
+
+			got, err := chooseLaneProbes(tc.nodes, 20, func(try int) (string, error) {
+				tried++
+				return tc.owner(try)
+			})
+			require.LessOrEqual(t, tried, 20)
+
+			if tc.failed {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// At lanes a store does not open on a server that fails a slot check. Every later open probes again,
+// so it keeps refusing. At shadow it opens and only warns.
+func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
+	server := acquireOwnTestServerForInternalTests(t)
+
+	aeroURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/test?set=test&externalStore=file://%s", server.Host, server.Port, t.TempDir()))
+	require.NoError(t, err)
+
+	// open runs New, which registers script, at step.
+	open := func(t *testing.T, step settings.LaneMigration, script []byte) (*Store, error) {
+		t.Helper()
+
+		was := teranodeLUA
+		teranodeLUA = script
+		t.Cleanup(func() { teranodeLUA = was })
+
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = step
+
+		return New(t.Context(), ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		removed string
+		check   string
+	}{
+		{name: "no slot write", removed: probeSlotWriteLine, check: "recording the spender's lane position"},
+		{name: "no parent position in the reply", removed: probeParentReplyLine, check: "reporting the spent record's lane position"},
+		{name: "no slot position in a repeat's reply", removed: probeRepeatReplyLine, check: "reporting the slot's position to a repeated spend"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Contains(t, string(teranodeLUA), tc.removed)
+			script := []byte(strings.Replace(string(teranodeLUA), tc.removed, "", 1))
+
+			for range 2 {
+				_, err := open(t, settings.LaneMigrationLanes, script)
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.ErrorContains(t, err, tc.check)
+				require.ErrorContains(t, err, "node ")
+			}
+
+			store, err := open(t, settings.LaneMigrationShadow, script)
+			require.NoError(t, err)
+			require.NotNil(t, store)
+		})
+	}
+
+	t.Run("the real script", func(t *testing.T) {
+		store, err := open(t, settings.LaneMigrationLanes, teranodeLUA)
+		require.NoError(t, err)
+		require.True(t, store.LaneSlotPositionsRecorded())
+		require.True(t, store.LaneSlotPositionsReported())
+		require.True(t, store.laneParentReplies.Load())
+		require.True(t, store.lanesDAHProven.Load())
+	})
+}
 
 // The slot probe answers false whenever it cannot prove the server records the position, and a
 // store that probed false counts its spends as not carrying one. The server here runs a copy of
@@ -51,10 +178,8 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 	}
 
 	t.Run("a server that does not store the position", func(t *testing.T) {
-		const slotWrite = "slotLanes = setSlotLanePos(slotLanes, offset, lanePos)"
-
-		require.Contains(t, string(teranodeLUA), slotWrite)
-		registerLua(t, []byte(strings.Replace(string(teranodeLUA), slotWrite, "", 1)))
+		require.Contains(t, string(teranodeLUA), probeSlotWriteLine)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), probeSlotWriteLine, "", 1)))
 		t.Cleanup(func() { registerLua(t, teranodeLUA) })
 
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
@@ -75,10 +200,8 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 	})
 
 	t.Run("a server that stores the position but does not report the parent's", func(t *testing.T) {
-		const reply = "            response[FIELD_LANE_POS] = lanePos\n"
-
-		require.Contains(t, string(teranodeLUA), reply)
-		registerLua(t, []byte(strings.Replace(string(teranodeLUA), reply, "", 1)))
+		require.Contains(t, string(teranodeLUA), probeParentReplyLine)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), probeParentReplyLine, "", 1)))
 		t.Cleanup(func() { registerLua(t, teranodeLUA) })
 
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
@@ -101,10 +224,8 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 	})
 
 	t.Run("a server that does not report a repeat's slot position", func(t *testing.T) {
-		const reply = "            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes\n"
-
-		require.Contains(t, string(teranodeLUA), reply)
-		registerLua(t, []byte(strings.Replace(string(teranodeLUA), reply, "", 1)))
+		require.Contains(t, string(teranodeLUA), probeRepeatReplyLine)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), probeRepeatReplyLine, "", 1)))
 		t.Cleanup(func() { registerLua(t, teranodeLUA) })
 
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
