@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -135,12 +136,17 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 //   - Fetches tx + metadata.
 //   - If the tx is still referenced by a surviving block, trims only the
 //     deleted block IDs (queued onto the collector).
-//   - Otherwise: unspends its inputs and removes it from its parents'
-//     conflictingChildren lists (utxo.ClearParentRefsOf), then deletes it.
+//   - Otherwise: unspends its inputs, removes it from its parents'
+//     conflictingChildren lists and deletes it (utxo.DeleteAndClearParentRefs).
 //
-// Returns (acted, err) where `acted` is true iff the tx was deleted or
-// trimmed.
-func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector) (bool, error) {
+// On a store with utxo.ParentRefsDeleter the transactions that spend it are deleted first. Delete
+// removes the undo rows of the deleted transaction's outputs, so a child deleted later could not be
+// told from one whose undo rows expired. keepShortLoser keeps a conflicting transaction whose spent
+// coin cannot be accounted for, rather than stopping.
+//
+// It returns how many transactions it deleted or trimmed, which counts the ones it deleted before
+// an error.
+func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector, keepShortLoser bool) (int, error) {
 	meta, err := e.utxoStore.Get(ctx, txHash,
 		fields.Tx,
 		fields.BlockIDs,
@@ -149,9 +155,9 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	if err != nil {
 		if isNotFound(err) {
 			// Already gone — idempotent.
-			return false, nil
+			return 0, nil
 		}
-		return false, errors.NewStorageError("failed to Get tx %s", txHash.String(), err)
+		return 0, errors.NewStorageError("failed to Get tx %s", txHash.String(), err)
 	}
 
 	deletedHits, survivors := pf.partitionBlockIDs(meta.BlockIDs)
@@ -165,26 +171,129 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 				BlockIDs: deletedHits,
 			})
 		}
-		return true, nil
+		return 1, nil
 	}
 
-	// Proceed with full deletion. The inputs are unspent, one spend at a time if a parent is gone, and
-	// the conflictingChildren entries are removed before the record goes, so a stop between them leaves
-	// the transaction present and a re-run finishes it. A UTXO hash mismatch stops the rewind, as on
-	// main, rather than leaving that output spent by a deleted transaction.
-	removed, err := utxo.ClearParentRefsOf(ctx, e.utxoStore, txHash, meta.Tx, meta.Conflicting, utxo.UnspendTolerantOfNotFound)
-	if err != nil {
-		return false, err
-	}
+	deleted := 0
 
-	e.stats.ParentConflictsCleaned += removed
+	if _, ok := utxo.As[utxo.ParentRefsDeleter](e.utxoStore); ok {
+		spenders, err := e.spendersChildrenFirst(ctx, txHash, pf)
+		if err != nil {
+			return 0, err
+		}
 
-	if err = e.utxoStore.Delete(ctx, txHash); err != nil {
-		if !isNotFound(err) {
-			return false, errors.NewStorageError("Delete tx %s", txHash.String(), err)
+		for i := range spenders {
+			spender, err := e.utxoStore.Get(ctx, &spenders[i], fields.Tx, fields.Conflicting)
+			if err != nil {
+				if isNotFound(err) {
+					continue
+				}
+
+				return deleted, errors.NewStorageError("failed to Get tx %s", spenders[i].String(), err)
+			}
+
+			if err = e.deleteAndClearParents(ctx, &spenders[i], spender.Tx, spender.Conflicting); err != nil {
+				return deleted, errors.NewProcessingError("deleting tx %s, which spends tx %s", spenders[i].String(), txHash.String(), err)
+			}
+
+			deleted++
 		}
 	}
 
+	if err = e.deleteAndClearParents(ctx, txHash, meta.Tx, meta.Conflicting); err != nil {
+		var shortfall *utxo.SpendRestoreShortfallError
+
+		if keepShortLoser && meta.Conflicting && errors.As(err, &shortfall) {
+			e.logger.Warnf("keeping conflicting tx %s, a coin it wanted to spend is not accounted for: %v", txHash.String(), err)
+			e.stats.ConflictingKept++
+
+			return deleted, nil
+		}
+
+		return deleted, err
+	}
+
+	return deleted + 1, nil
+}
+
+// deleteAndClearParents deletes one transaction that no surviving block holds. A conflictingChildren
+// entry goes no later than the record, so a re-run finishes what a stop left. On a store without
+// utxo.ParentRefsDeleter the inputs are unspent one spend at a time if a parent is gone, and a UTXO
+// hash mismatch stops the rewind, as on main, rather than leaving that output spent by a deleted
+// transaction.
+func (e *env) deleteAndClearParents(ctx context.Context, txHash *chainhash.Hash, tx *bt.Tx, conflicting bool) error {
+	removed, err := utxo.DeleteAndClearParentRefs(ctx, e.utxoStore, txHash, tx, conflicting, utxo.UnspendTolerantOfNotFound,
+		func(err error) error {
+			return errors.NewStorageError("Delete tx %s", txHash.String(), err)
+		})
+	e.stats.ParentConflictsCleaned += removed
+
+	if err != nil {
+		return err
+	}
+
 	e.stats.TxsDeleted++
-	return true, nil
+
+	return nil
+}
+
+// spendersChildrenFirst returns the stored transactions that spend txHash, directly or through one
+// another, each after its own spenders. It only reads. A spender that a surviving block holds is an
+// error, since no surviving block holds txHash. The walk keeps its own stack: a chain of unmined
+// transactions can be very long.
+func (e *env) spendersChildrenFirst(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult) ([]chainhash.Hash, error) {
+	// A frame with walked set is met again once everything that spends it has been listed.
+	type frame struct {
+		hash, parent chainhash.Hash
+		walked       bool
+	}
+
+	var ordered []chainhash.Hash
+
+	expanded := make(map[chainhash.Hash]struct{})
+	stack := []frame{{hash: *txHash}}
+
+	for len(stack) > 0 {
+		next := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		if next.walked {
+			if next.hash != *txHash {
+				ordered = append(ordered, next.hash)
+			}
+
+			continue
+		}
+
+		if _, ok := expanded[next.hash]; ok {
+			continue
+		}
+
+		expanded[next.hash] = struct{}{}
+
+		data, err := e.utxoStore.Get(ctx, &next.hash, fields.BlockIDs, fields.Utxos, fields.ConflictingChildren)
+		if err != nil {
+			if isNotFound(err) {
+				continue
+			}
+
+			return nil, errors.NewStorageError("failed to Get tx %s", next.hash.String(), err)
+		}
+
+		if next.hash != *txHash {
+			if _, survivors := pf.partitionBlockIDs(data.BlockIDs); len(survivors) > 0 {
+				return nil, errors.NewProcessingError("tx %s is in a block the rewind keeps and spends tx %s, which is in none", next.hash.String(), next.parent.String())
+			}
+		}
+
+		stack = append(stack, frame{hash: next.hash, walked: true})
+
+		for _, spender := range utxo.KnownSpenders(data) {
+			if _, ok := expanded[spender]; !ok {
+				stack = append(stack, frame{hash: spender, parent: next.hash})
+			}
+		}
+	}
+
+	return ordered, nil
 }

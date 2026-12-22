@@ -91,7 +91,7 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 	collector := newRemovalCollector()
 
 	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
-		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector)
+		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector, false)
 		return delErr
 	}); err != nil {
 		return err

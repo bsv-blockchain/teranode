@@ -7983,8 +7983,9 @@ func (stp *SubtreeProcessor) removeCoinbaseUtxos(ctx context.Context, block *mod
 		stp.logger.Warnf("[removeCoinbaseUtxos][%s] removing %d child spends of coinbase tx %s", block.String(), len(savedHashes), block.CoinbaseTx.String())
 	}
 
-	// remove all the saved txs from the utxo store
-	for _, childSpendHash := range savedHashes {
+	// remove all the saved txs from the utxo store, children first: deleting a tx removes the record of
+	// what spent its outputs, so a child deleted after its parent may have no coin left to give back
+	for _, childSpendHash := range slices.Backward(savedHashes) {
 		if err = utxostore.DeleteWithParents(ctx, stp.utxoStore, &childSpendHash); err != nil {
 			return errors.NewProcessingError("[removeCoinbaseUtxos][%s] error deleting child spend utxo for tx %s", block.String(), childSpendHash.String(), err)
 		}

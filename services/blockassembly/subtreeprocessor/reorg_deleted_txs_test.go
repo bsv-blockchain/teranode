@@ -671,14 +671,269 @@ type deleteFailsOnce struct {
 	failed bool
 }
 
-func (s *deleteFailsOnce) Delete(ctx context.Context, hash *chainhash.Hash) error {
-	if !s.failed && *hash == s.target {
+func (s *deleteFailsOnce) Unwrap() utxostore.Store { return s.Store }
+
+func (s *deleteFailsOnce) fail(hash chainhash.Hash) error {
+	if !s.failed && hash == s.target {
 		s.failed = true
 
 		return errors.NewStorageError("injected")
 	}
 
+	return nil
+}
+
+func (s *deleteFailsOnce) Delete(ctx context.Context, hash *chainhash.Hash) error {
+	if err := s.fail(*hash); err != nil {
+		return err
+	}
+
 	return s.Store.Delete(ctx, hash)
+}
+
+// atomicDeleteFailsOnce is deleteFailsOnce over a store that deletes and restores in one call.
+type atomicDeleteFailsOnce struct{ *deleteFailsOnce }
+
+func (s atomicDeleteFailsOnce) DeleteWithParentRefs(ctx context.Context, hash *chainhash.Hash, spends []*utxostore.Spend, removals []utxostore.ConflictingChildRemoval) error {
+	if err := s.fail(*hash); err != nil {
+		return err
+	}
+
+	deleter, ok := utxostore.As[utxostore.ParentRefsDeleter](s.Store)
+	if !ok {
+		return errors.NewProcessingError("store cannot delete with parent refs")
+	}
+
+	return deleter.DeleteWithParentRefs(ctx, hash, spends, removals)
+}
+
+func failDeleteOnce(store utxostore.Store, target *bt.Tx) utxostore.Store {
+	faults := &deleteFailsOnce{Store: store, target: *target.TxIDChainHash()}
+	if _, ok := utxostore.As[utxostore.ParentRefsDeleter](store); ok {
+		return atomicDeleteFailsOnce{faults}
+	}
+
+	return faults
+}
+
+// deleteOrder records the order transactions are deleted in, and how many of them went through
+// DeleteWithParentRefs.
+type deleteOrder struct {
+	utxostore.Store
+	deleted []chainhash.Hash
+	atomic  int
+}
+
+func (s *deleteOrder) Unwrap() utxostore.Store { return s.Store }
+
+func (s *deleteOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
+	s.deleted = append(s.deleted, *hash)
+
+	return s.Store.Delete(ctx, hash)
+}
+
+// atomicDeleteOrder is deleteOrder over a store that deletes and restores in one call.
+type atomicDeleteOrder struct{ *deleteOrder }
+
+func (s atomicDeleteOrder) DeleteWithParentRefs(ctx context.Context, hash *chainhash.Hash, spends []*utxostore.Spend, removals []utxostore.ConflictingChildRemoval) error {
+	s.deleted = append(s.deleted, *hash)
+	s.atomic++
+
+	deleter, ok := utxostore.As[utxostore.ParentRefsDeleter](s.Store)
+	if !ok {
+		return errors.NewProcessingError("store cannot delete with parent refs")
+	}
+
+	return deleter.DeleteWithParentRefs(ctx, hash, spends, removals)
+}
+
+// moveBackStore builds a processor over one kind of store, for a block with an ID.
+type moveBackStore struct {
+	name string
+	open func(t *testing.T) (*SubtreeProcessor, *model.Block)
+}
+
+// moveBackStores are SQLite and utxoset, the latter at off and at lanes.
+func moveBackStores(t *testing.T) []moveBackStore {
+	t.Helper()
+
+	kinds := make(map[string]reorgLaneStore)
+	for _, store := range reorgLaneStores(t) {
+		kinds[store.name] = store
+	}
+
+	processor := func(kind string, mode settings.LaneMigration) func(t *testing.T) (*SubtreeProcessor, *model.Block) {
+		return func(t *testing.T) (*SubtreeProcessor, *model.Block) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = mode
+			store := kinds[kind].open(t, tSettings)
+
+			if mode.StopsMinedWrites() {
+				taker, ok := utxostore.As[utxostore.LanePositionTaker](store)
+				require.True(t, ok)
+				taker.SetLanePositionSource(&countingLaneSource{})
+			}
+
+			stp, block := newMoveForwardCommitBoundaryProcessor(t, commitBoundaryStore{settings: tSettings, store: store})
+			block.ID = 42
+
+			return stp, block
+		}
+	}
+
+	return []moveBackStore{
+		{name: "sqlite", open: processor("sqlite", settings.LaneMigrationOff)},
+		{name: "utxoset", open: processor("utxoset", settings.LaneMigrationOff)},
+		{name: "utxoset at lanes", open: processor("utxoset", settings.LaneMigrationLanes)},
+	}
+}
+
+// The saved file lists parents first, since a move forward recreates from it, and the move back
+// deletes children first, since a delete removes the record of what spent the deleted outputs.
+func TestRemoveCoinbaseUtxosDeletesChildrenBeforeParents(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(t *testing.T, ctx context.Context, stp *SubtreeProcessor, block *model.Block) []*bt.Tx
+	}{
+		{name: "chain", build: func(t *testing.T, ctx context.Context, stp *SubtreeProcessor, block *model.Block) []*bt.Tx {
+			first, second := createCoinbaseChain(t, ctx, stp, block)
+
+			return []*bt.Tx{first, second}
+		}},
+		{name: "diamond", build: func(t *testing.T, ctx context.Context, stp *SubtreeProcessor, block *model.Block) []*bt.Tx {
+			require.NoError(t, stp.processCoinbaseUtxos(ctx, block))
+
+			spendHeight := block.Height + uint32(stp.settings.ChainCfgParams.CoinbaseMaturity) //nolint:gosec // small chain constant
+
+			top := spendingTx(t, block.CoinbaseTx, 0, block.CoinbaseTx.Outputs[0].Satoshis/4)
+			require.NoError(t, top.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", block.CoinbaseTx.Outputs[0].Satoshis/4))
+
+			left := spendingTx(t, top, 0, top.Outputs[0].Satoshis/2)
+			right := spendingTx(t, top, 1, top.Outputs[1].Satoshis/2)
+			bottom := spendingTx(t, left, 0, left.Outputs[0].Satoshis/2)
+			require.NoError(t, bottom.From(right.TxIDChainHash().String(), 0, right.Outputs[0].LockingScript.String(), right.Outputs[0].Satoshis))
+			bottom.Inputs[1].UnlockingScript = bscript.NewFromBytes([]byte{})
+
+			txs := []*bt.Tx{top, left, right, bottom}
+			for _, tx := range txs {
+				_, _, err := stp.utxoStore.SpendAndCreate(ctx, tx, spendHeight)
+				require.NoError(t, err)
+			}
+
+			return txs
+		}},
+	}
+
+	for _, store := range moveBackStores(t) {
+		for _, c := range cases {
+			t.Run(store.name+"/"+c.name, func(t *testing.T) {
+				ctx := context.Background()
+				stp, block := store.open(t)
+				txs := c.build(t, ctx, stp, block)
+
+				recorder := &deleteOrder{Store: stp.utxoStore}
+				stp.utxoStore = recorder
+				_, atomic := utxostore.As[utxostore.ParentRefsDeleter](recorder.Store)
+
+				if atomic {
+					stp.utxoStore = atomicDeleteOrder{recorder}
+				}
+
+				require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+
+				wantAtomic := 0
+				if atomic {
+					wantAtomic = len(txs)
+				}
+
+				require.Equal(t, wantAtomic, recorder.atomic, "each descendant goes through the store's one call")
+
+				saved, err := stp.readReorgDeletedTxs(ctx, block.Header.Hash())
+				require.NoError(t, err)
+
+				filed := make(map[chainhash.Hash]int, len(saved))
+				for i, entry := range saved {
+					filed[*entry.tx.TxIDChainHash()] = i
+				}
+
+				deleted := make(map[chainhash.Hash]int, len(recorder.deleted))
+				for i, hash := range recorder.deleted {
+					deleted[hash] = i
+				}
+
+				require.Len(t, filed, len(txs))
+				require.Len(t, deleted, len(txs)+1, "the coinbase and each of its descendants are deleted")
+
+				for _, tx := range txs {
+					for _, input := range tx.Inputs {
+						parent := *input.PreviousTxIDChainHash()
+						require.Less(t, deleted[*tx.TxIDChainHash()], deleted[parent], "a child is deleted before its parent")
+
+						if at, ok := filed[parent]; ok {
+							require.Less(t, at, filed[*tx.TxIDChainHash()], "the file lists a parent before its child")
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// A move back reaches a saved transaction whose undo row has expired only from its saved file. Its
+// delete cannot give its parent's coin back, so it must stop with the transaction still stored.
+func TestRemoveCoinbaseUtxosKeepsATxWhoseSpendCannotBeRestored(t *testing.T) {
+	for _, store := range moveBackStores(t) {
+		t.Run(store.name, func(t *testing.T) {
+			ctx := context.Background()
+			stp, block := store.open(t)
+
+			expirer, ok := utxostore.As[*utxoset.Store](stp.utxoStore)
+			if !ok {
+				t.Skip("the store keeps no undo rows")
+			}
+
+			first, second := createCoinbaseChain(t, ctx, stp, block)
+
+			realStore := stp.utxoStore
+			stp.utxoStore = failDeleteOnce(realStore, second)
+
+			require.ErrorContains(t, stp.removeCoinbaseUtxos(ctx, block), "injected", "the first attempt saves the file and deletes nothing")
+
+			stp.utxoStore = realStore
+
+			// Lanes stops the mined write, so the two are mined as before the store moved to lanes.
+			mode := stp.settings.UtxoStore.LaneMigration
+			if mode.StopsMinedWrites() {
+				stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
+
+			// the height createCoinbaseChain spends at, long before the height the store is moved to
+			spendHeight := block.Height + uint32(stp.settings.ChainCfgParams.CoinbaseMaturity) //nolint:gosec // small chain constant
+
+			_, err := stp.utxoStore.SetMinedMulti(ctx, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+				utxostore.MinedBlockInfo{BlockID: 43, BlockHeight: spendHeight, OnLongestChain: true})
+			require.NoError(t, err)
+
+			stp.settings.UtxoStore.LaneMigration = mode
+
+			require.NoError(t, expirer.SetBlockHeight(spendHeight+2_000))
+			dropped, err := expirer.DropSpendJournalPartitionsBelow(ctx, spendHeight+1_000)
+			require.NoError(t, err)
+			require.Positive(t, dropped)
+
+			for range 2 {
+				err = stp.removeCoinbaseUtxos(ctx, block)
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.ErrorContains(t, err, "beyond journal retention", "the delete is what refused")
+				require.NotErrorIs(t, err, errors.ErrTxNotFound)
+
+				for name, tx := range map[string]*bt.Tx{"first": first, "second": second} {
+					_, getErr := stp.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.Tx)
+					require.NoError(t, getErr, "%s must stay stored", name)
+				}
+			}
+		})
+	}
 }
 
 // inputsNotRecorded answers Get for one tx without its inputs, as the aerospike store does for a record
@@ -717,23 +972,31 @@ func TestRemoveCoinbaseUtxosRefusesATxWithoutRecordedInputs(t *testing.T) {
 	}
 }
 
-// DeleteWithParents clears the parent references of a tx before it deletes the tx. If the delete
-// fails, the coinbase output no longer names the tx, so a retry does not walk to it. The saved file
-// still lists it, and the retry must delete what the file lists.
+// A move back stopped by a failed delete must complete on retry. On SQLite the parent references are
+// cleared first, so the walk no longer finds the tx: the retry must delete what the saved file lists.
+// The child is deleted before its parent fails.
 func TestRemoveCoinbaseUtxosRetryDeletesATxWhoseParentRefsWereCleared(t *testing.T) {
-	ctx := context.Background()
-	stp, block := newMoveForwardCommitBoundaryProcessor(t)
+	for _, store := range moveBackStores(t) {
+		t.Run(store.name, func(t *testing.T) {
+			ctx := context.Background()
+			stp, block := store.open(t)
 
-	first, second := createCoinbaseChain(t, ctx, stp, block)
+			first, second := createCoinbaseChain(t, ctx, stp, block)
 
-	stp.utxoStore = &deleteFailsOnce{Store: stp.utxoStore, target: *first.TxIDChainHash()}
+			stp.utxoStore = failDeleteOnce(stp.utxoStore, first)
 
-	require.Error(t, stp.removeCoinbaseUtxos(ctx, block), "the first attempt fails on the delete of the first tx")
-	require.NoError(t, stp.removeCoinbaseUtxos(ctx, block), "the retry must complete")
+			require.ErrorContains(t, stp.removeCoinbaseUtxos(ctx, block), "injected", "the first attempt fails on the delete of the first tx")
 
-	for name, tx := range map[string]*bt.Tx{"first": first, "second": second, "coinbase": block.CoinbaseTx} {
-		_, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash())
-		require.ErrorIs(t, err, errors.ErrTxNotFound, "%s must be deleted by the retry", name)
+			_, err := stp.utxoStore.Get(ctx, second.TxIDChainHash())
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child was deleted before its parent failed")
+
+			require.NoError(t, stp.removeCoinbaseUtxos(ctx, block), "the retry must complete")
+
+			for name, tx := range map[string]*bt.Tx{"first": first, "second": second, "coinbase": block.CoinbaseTx} {
+				_, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash())
+				require.ErrorIs(t, err, errors.ErrTxNotFound, "%s must be deleted by the retry", name)
+			}
+		})
 	}
 }
 
@@ -1950,6 +2213,11 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 				ctx := context.Background()
 
 				tSettings := test.CreateBaseTestSettings(t)
+				if store.name == "utxoset" {
+					// The store reads the setting once, when it opens, to turn lane positions on.
+					tSettings.UtxoStore.LaneMigration = c.create
+				}
+
 				stp, block := newMoveForwardCommitBoundaryProcessor(t, commitBoundaryStore{settings: tSettings, store: store.open(t, tSettings)})
 				block.ID = c.blockID
 
@@ -2099,6 +2367,14 @@ func reorgLaneStores(t *testing.T) []reorgLaneStore {
 			return s
 		}},
 		{name: "utxoset", open: func(t *testing.T, tSettings *settings.Settings) utxostore.Store {
+			// New refuses lanes on utxoset, so a lanes store opens at shadow, which turns lane positions
+			// on in the store, and the setting moves to lanes afterwards. The lane schema is installed and
+			// the store reopened so that it finds every column.
+			lanes := tSettings.UtxoStore.LaneMigration.StopsMinedWrites()
+			if lanes {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
+
 			dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
 			test.SkipIfContainerUnavailable(t, err)
 			require.NoError(t, err)
@@ -2117,9 +2393,42 @@ func reorgLaneStores(t *testing.T) []reorgLaneStore {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = s.Close(context.Background()) })
 
+			if lanes {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				requireLanePositions(t, s)
+			}
+
 			return s
 		}},
 	}
+}
+
+// requireLanePositions creates and deletes one transaction to require that s records a lane position.
+// The unmined iterator reads it only from a store opened at shadow or later.
+func requireLanePositions(t *testing.T, s *utxoset.Store) {
+	t.Helper()
+
+	ctx := context.Background()
+	s.SetLanePositionSource(&countingLaneSource{})
+
+	defer s.SetLanePositionSource(nil)
+
+	probe := bt.NewTx()
+	require.NoError(t, probe.From("0000000000000000000000000000000000000000000000000000000000000001", 0, "51", 2))
+	probe.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+	require.NoError(t, probe.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	_, _, err := s.SpendAndCreate(ctx, probe, 1, utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	it, err := s.GetUnminedTxIterator()
+	require.NoError(t, err)
+
+	batch, err := it.Next(ctx)
+	require.NoError(t, err)
+	require.Len(t, batch, 1)
+	require.True(t, lane.Valid(batch[0].LanePosition), "the store records no lane position")
+	require.NoError(t, it.Close())
+	require.NoError(t, s.Delete(ctx, probe.TxIDChainHash()))
 }
 
 // coinbasesWithoutBlockID reads block assembly's teranode_lane_coinbase_without_block_id_total.

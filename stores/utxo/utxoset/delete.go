@@ -371,7 +371,7 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	)
 
 	err = withDeadlockRetry(ctx, "delete and unspend", func() (err error) {
-		unowned, absent, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
+		unowned, absent, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created, nil)
 		return err
 	})
 
@@ -409,11 +409,51 @@ func commitFailedOutcome(created bool) utxo.UnwindOutcome {
 // unwindCommit commits the unwind's database transaction; a test swaps it to make the commit fail.
 var unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error { return dbTx.Commit(ctx) }
 
+var _ utxo.ParentRefsDeleter = (*Store)(nil)
+
+// DeleteWithParentRefs is DeleteCompleteAndUnspend's delete of a record, with the transaction taken
+// off its parents' conflicting-children lists in the same database transaction. See
+// utxo.ParentRefsDeleter for what it returns.
+func (s *Store) DeleteWithParentRefs(ctx context.Context, txHash *chainhash.Hash, spends []*utxo.Spend, removals []utxo.ConflictingChildRemoval) error {
+	if txHash == nil {
+		return errors.NewProcessingError("[utxoset][DeleteWithParentRefs] nil hash")
+	}
+
+	req, err := newUnspendRequest(spends, false)
+	if err != nil {
+		return err
+	}
+
+	var res unspendResult
+
+	err = withDeadlockRetry(ctx, "delete with parent refs", func() (err error) {
+		_, _, _, res, err = s.deleteAndUnspendOnce(ctx, *txHash, req, true, removals)
+		return err
+	})
+	if err != nil {
+		// The counts are filled only by a restore that ran, and they fall short only when it could
+		// not account for a spend.
+		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
+			return &utxo.SpendRestoreShortfallError{Err: errors.NewProcessingError("[utxoset][DeleteWithParentRefs][%s]", txHash.String(), err)}
+		}
+
+		return err
+	}
+
+	if res.repaired > 0 {
+		unspendRepaired.Add(float64(res.repaired))
+	}
+
+	return nil
+}
+
 // deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
 // refused because the store holds something of the transaction; nothing is written then. absent
 // reports a spend-only call that read the store holding nothing of the transaction, so a later
-// failure is the restore's. commitFailed reports a failed commit, whose outcome is unknown.
-func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, absent, commitFailed bool, res unspendResult, err error) {
+// failure is the restore's. commitFailed reports a failed commit, whose outcome is unknown. removals
+// are the conflicting-children entries to delete with it.
+func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool,
+	removals []utxo.ConflictingChildRemoval) (unowned, absent, commitFailed bool, res unspendResult, err error) {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
@@ -460,6 +500,12 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
 			return false, absent, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
 				res.restored, res.alreadyLive, res.otherOwner, res.requested)
+		}
+	}
+
+	if parents, children := conflictChildKeys(removals); len(parents) > 0 {
+		if _, err = dbTx.Exec(ctx, removeConflictingChildrenSQL, parents, children); err != nil {
+			return false, absent, false, res, errors.NewStorageError("[utxoset][DeleteWithParentRefs] remove conflicting children", err)
 		}
 	}
 
