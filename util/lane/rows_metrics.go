@@ -55,15 +55,23 @@ const (
 	ReorgFileMeta      = "meta"
 )
 
-// Why one of those files is not stored, the reason label.
+// What went wrong with one of those files, the reason label.
 const (
 	// ReorgFileBuildFailed: the file could not be built from what the service holds.
 	ReorgFileBuildFailed = "build_failed"
 	// ReorgFileWriteFailed: the subtree store did not take the file, or its delete-at update.
 	ReorgFileWriteFailed = "write_failed"
+	// ReorgFileMissing, ReorgFileReadFailed and ReorgFileDamaged: a reorg found no file, could not
+	// read it, or read one that failed its checks. A reorg counts a file twice when its fast path
+	// declines on it and its slow path reads it again.
+	ReorgFileMissing    = "missing"
+	ReorgFileReadFailed = "read_failed"
+	ReorgFileDamaged    = "damaged"
+	// ReorgFileNotExtended: the mined step found no file whose deletion height it could move.
+	ReorgFileNotExtended = "not_extended"
 )
 
-// CountReorgFileFailure counts a subtree's file, ReorgFilePositions or ReorgFileMeta, not stored
+// CountReorgFileFailure counts a failure on a subtree's file, ReorgFilePositions or ReorgFileMeta,
 // for reason.
 func CountReorgFileFailure(file, reason string) {
 	initRowsMetrics()
@@ -155,7 +163,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "reorg_file_failures_total",
-			Help:      "Subtree positions and meta files, which a reorg undoes a block from, not stored at utxostore_laneMigration lanes, by file and reason",
+			Help:      "Failures to store, keep or read the subtree positions and meta files a reorg undoes a block from, at utxostore_laneMigration lanes, by file and reason",
 		}, []string{"file", "reason"})
 	})
 }

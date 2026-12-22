@@ -1101,7 +1101,11 @@ func (s *reorgFileStore) SetDAH(ctx context.Context, key []byte, fileType filefo
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		s.dahs[fileType] = dah
+		// an extend-only update leaves a permanent file or a later height as it is
+		current, known := s.dahs[fileType]
+		if !options.MergeOptions(nil, opts).ExtendOnly || !known || (current != 0 && dah > current) {
+			s.dahs[fileType] = dah
+		}
 	}
 
 	return err
@@ -1392,16 +1396,29 @@ func TestSubtreeStoreResult_ReorgFilesThatCannotBeBuilt(t *testing.T) {
 }
 
 // At lanes a subtree found already stored gets both files written when either is missing, and
-// their delete-at heights extended with its own, with or without a waiter for the result.
+// their delete-at heights extended with its own, never shortened, with or without a waiter.
 func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtree(t *testing.T) {
 	const positionsType, metaType = fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta
 
+	// later is a delete-at height past any the server gives
+	const later = uint32(1_000_000)
+
 	for _, tc := range []struct {
-		name     string
-		there    []fileformat.FileType
-		refuse   fileformat.FileType
-		noResult bool
+		name      string
+		there     []fileformat.FileType
+		later     bool // the files already there have a later delete-at height
+		newBlock  bool // the subtree file itself is not there
+		refuse    fileformat.FileType
+		refuseDAH fileformat.FileType
+		noResult  bool
 	}{
+		{name: "both there with a later height", there: []fileformat.FileType{positionsType, metaType}, later: true},
+		{name: "both there with a later height, the positions update refused once", there: []fileformat.FileType{positionsType, metaType}, later: true, refuseDAH: positionsType},
+		{name: "only the positions there with a later height", there: []fileformat.FileType{positionsType}, later: true},
+		{name: "only the meta there with a later height", there: []fileformat.FileType{metaType}, later: true},
+		{name: "positions there with a later height, the meta refused once", there: []fileformat.FileType{positionsType}, later: true, refuse: metaType},
+		{name: "meta there with a later height, the positions refused once", there: []fileformat.FileType{metaType}, later: true, refuse: positionsType},
+		{name: "a new subtree, both there with a later height", there: []fileformat.FileType{positionsType, metaType}, later: true, newBlock: true},
 		{name: "neither file there"},
 		{name: "neither file there, no result wanted", noResult: true},
 		{name: "only the meta there", there: []fileformat.FileType{metaType}},
@@ -1413,12 +1430,25 @@ func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtree(t *testing.T) {
 			server, faults, store := reorgFileServer(t, settings.LaneMigrationLanes)
 			subtree, txMap, _ := positionedSubtree(t, 4)
 
-			for _, fileType := range append([]fileformat.FileType{fileformat.FileTypeSubtree}, tc.there...) {
-				require.NoError(t, faults.Set(t.Context(), subtree.RootHash()[:], fileType, []byte{1}, options.WithDeleteAt(1)))
+			if !tc.newBlock {
+				require.NoError(t, faults.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtree, []byte{1}, options.WithDeleteAt(1)))
+			}
+
+			seeded := uint32(1)
+			if tc.later {
+				seeded = later
+			}
+
+			for _, fileType := range tc.there {
+				require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileType, []byte{1}, options.WithDeleteAt(seeded)))
 			}
 
 			if tc.refuse != "" {
 				faults.OnSetAny(tc.refuse, blobfault.Rule{FailTimes: 1})
+			}
+
+			if tc.refuseDAH != "" {
+				store.refuseDAH[tc.refuseDAH] = 1
 			}
 
 			p := startStorePipeline(t, server)
@@ -1436,7 +1466,7 @@ func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtree(t *testing.T) {
 			} else {
 				result := awaitResult(t, p.store(subtree, txMap, false))
 				require.True(t, result.OK(), "%+v", result)
-				require.True(t, result.ExistedAlready)
+				require.Equal(t, !tc.newBlock, result.ExistedAlready)
 				require.True(t, result.MetaStored)
 			}
 
@@ -1447,7 +1477,13 @@ func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtree(t *testing.T) {
 
 			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, positionsType, metaType} {
 				require.True(t, exists(t, store, subtree, fileType), fileType.String())
-				require.Equal(t, dah, store.dah(fileType), fileType.String())
+
+				want := dah
+				if tc.later && slices.Contains(tc.there, fileType) {
+					want = later
+				}
+
+				require.Equal(t, want, store.dah(fileType), fileType.String())
 			}
 		})
 	}
@@ -1465,12 +1501,12 @@ type supersedeHarness struct {
 	seq      int
 }
 
-func newSupersedeHarness(t *testing.T) *supersedeHarness {
+func newSupersedeHarness(t *testing.T, opts ...func(*settings.Settings)) *supersedeHarness {
 	t.Helper()
 
 	initPrometheusMetrics()
 
-	items := setupBlockAssemblyTest(t)
+	items := setupBlockAssemblyTest(t, opts...)
 	items.blockAssembler.subtreeProcessor.Stop(t.Context())
 
 	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, items.newSubtreeChan)
@@ -1496,7 +1532,12 @@ func (h *supersedeHarness) complete(t *testing.T) subtreeprocessor.NewSubtreeReq
 		inpoints = append(inpoints, &subtreepkg.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}})
 	}
 
-	h.stp.AddBatch(nodes, inpoints)
+	positions := make([]uint64, len(nodes))
+	for i := range positions {
+		positions[i] = lane.Pack(1, uint64(h.seq+i)) //nolint:gosec // small test values
+	}
+
+	h.stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, positions)
 
 	select {
 	case req := <-h.requests:
@@ -1541,8 +1582,32 @@ func (m *pausedParents) Get(hash chainhash.Hash) (*subtreepkg.TxInpoints, bool) 
 }
 
 func TestSubtreeStoreSuperseded_ResetWhileTheMetaBuildIsPaused_ResetDoesNotWaitAndTheBuildIsCancelled(t *testing.T) {
-	server, _, _, _ := setup(t)
-	h := newSupersedeHarness(t)
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+	}{
+		{name: "lanes off", migration: settings.LaneMigrationOff},
+		{name: "lanes", migration: settings.LaneMigrationLanes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server *BlockAssembly
+
+			if tc.migration == settings.LaneMigrationLanes {
+				server, _, _ = reorgFileServer(t, tc.migration)
+			} else {
+				server, _, _, _ = setup(t)
+			}
+
+			requireSupersededBuildIsCancelled(t, server, newSupersedeHarness(t, withLaneMigration(tc.migration)))
+		})
+	}
+}
+
+// requireSupersededBuildIsCancelled resets the processor while server builds the meta of one of its
+// subtrees, and requires the request cancelled and nothing counted as failed.
+func requireSupersededBuildIsCancelled(t *testing.T, server *BlockAssembly, h *supersedeHarness) {
+	t.Helper()
+
 	p := startStorePipeline(t, server)
 
 	req := h.complete(t)
@@ -1559,6 +1624,8 @@ func TestSubtreeStoreSuperseded_ResetWhileTheMetaBuildIsPaused_ResetDoesNotWaitA
 	}
 
 	failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+	positionsBefore := reorgFileFailures(t, lane.ReorgFilePositions, lane.ReorgFileBuildFailed)
+	metaBefore := reorgFileFailures(t, lane.ReorgFileMeta, lane.ReorgFileBuildFailed)
 
 	// the build is blocked inside the map: a reset that waited for it would not return
 	resetDone := make(chan error, 1)
@@ -1579,6 +1646,8 @@ func TestSubtreeStoreSuperseded_ResetWhileTheMetaBuildIsPaused_ResetDoesNotWaitA
 	require.True(t, got.Cancelled, "%+v", got)
 	require.False(t, got.OK())
 	require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed), "a superseded build is not a store failure")
+	require.Equal(t, positionsBefore, reorgFileFailures(t, lane.ReorgFilePositions, lane.ReorgFileBuildFailed))
+	require.Equal(t, metaBefore, reorgFileFailures(t, lane.ReorgFileMeta, lane.ReorgFileBuildFailed))
 }
 
 func TestSubtreeStoreSuperseded_RequestMadeAfterTheReset_StillFailsWhenItsParentIsMissing(t *testing.T) {

@@ -1069,7 +1069,7 @@ func (ba *BlockAssembly) storeSubtreePositionsWithRetry(ctx context.Context, sub
 	)
 
 	if errors.Is(err, errors.ErrBlobAlreadyExists) {
-		err = ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeLanePositions, dah)
+		err = ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeLanePositions, dah, ba.reorgFileDAHOptions(fileformat.FileTypeSubtreeLanePositions)...)
 	}
 
 	if err != nil {
@@ -1093,7 +1093,7 @@ func (ba *BlockAssembly) storeSubtreeMetaWithRetry(ctx context.Context, subtreeR
 	if err != nil {
 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
 			ba.logger.Debugf("[BlockAssembly:Init][%s] subtreeRetryChan: subtree meta already exists, updating DeleteAtHeight", subtreeRetry.subtreeHash.String())
-			if dahErr := ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeMeta, dah); dahErr != nil {
+			if dahErr := ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeMeta, dah, ba.reorgFileDAHOptions(fileformat.FileTypeSubtreeMeta)...); dahErr != nil {
 				// a guard for stores whose Set does not refresh the DAH of an existing file (the file store already scheduled it): a failed update is not stored, retried like a failed write
 				ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: failed to update subtree meta DAH: %s", subtreeRetry.subtreeHash.String(), dahErr)
 				subtreeRetry.lastErr = dahErr
@@ -1533,7 +1533,18 @@ func (ba *BlockAssembly) setDAHStaged(ctx context.Context, stage chan struct{}, 
 	}
 	defer release()
 
-	return ba.subtreeStore.SetDAH(ctx, key, fileType, dah)
+	return ba.subtreeStore.SetDAH(ctx, key, fileType, dah, ba.reorgFileDAHOptions(fileType)...)
+}
+
+// reorgFileDAHOptions are the options of a delete-at update of fileType. At utxostore_laneMigration
+// lanes a lane positions or meta file only moves later: block validation's mined step moves both to
+// the block's height plus the retention, which a lagging block assembly height must not pull back.
+func (ba *BlockAssembly) reorgFileDAHOptions(fileType fileformat.FileType) []options.FileOption {
+	if ba.storesReorgFiles() && (fileType == fileformat.FileTypeSubtreeLanePositions || fileType == fileformat.FileTypeSubtreeMeta) {
+		return []options.FileOption{options.WithExtendOnly()}
+	}
+
+	return nil
 }
 
 // retryGate orders hand-offs to one retry channel before its processor's exit drain: a hand-off

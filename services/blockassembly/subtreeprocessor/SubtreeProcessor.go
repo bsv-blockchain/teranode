@@ -7517,7 +7517,7 @@ func (stp *SubtreeProcessor) moveBackBlock(ctx context.Context, block *model.Blo
 	// its child spends already deleted, leaving handleReorg to fall back to a full
 	// assembly reset on top of a half-mutated store, and to do it again on every
 	// retry because nothing repairs the file.
-	subtreesNodes, subtreeMetaTxInpoints, conflictingHashes, err := stp.moveBackBlockGetSubtrees(ctx, block)
+	subtreesNodes, subtreeMetaTxInpoints, subtreePositions, conflictingHashes, err := stp.moveBackBlockGetSubtrees(ctx, block)
 	if err != nil {
 		return nil, nil, errors.NewProcessingError("[moveBackBlock][%s] error getting subtrees", block.String(), err)
 	}
@@ -7539,7 +7539,7 @@ func (stp *SubtreeProcessor) moveBackBlock(ctx context.Context, block *model.Blo
 
 	// Bulk build: get block subtrees, collect all nodes, then build subtrees in parallel
 	if subtreesNodes, conflictingHashes, err = stp.moveBackBlockBulkBuild(ctx, block, createProperlySizedSubtrees, chainedSubtrees, lastIncompleteSubtree,
-		subtreesNodes, subtreeMetaTxInpoints, conflictingHashes); err != nil {
+		subtreesNodes, subtreeMetaTxInpoints, subtreePositions, conflictingHashes); err != nil {
 		return nil, nil, err
 	}
 
@@ -7571,6 +7571,7 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	previousCurrentSubtree *subtreepkg.Subtree,
 	subtreesNodes [][]subtreepkg.Node,
 	subtreeMetaTxInpoints [][]subtreepkg.TxInpoints,
+	subtreePositions [][]uint64,
 	conflictingHashes []chainhash.Hash) ([][]subtreepkg.Node, []chainhash.Hash, error) {
 
 	_, _, deferFn := tracing.Tracer("subtreeprocessor").Start(ctx, "moveBackBlockBulkBuild",
@@ -7603,6 +7604,14 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 
 	flatHashes := make([]chainhash.Hash, 0, blockNodeCount)
 	flatInpoints := make([]*subtreepkg.TxInpoints, 0, blockNodeCount)
+
+	// At utxostore_laneMigration lanes, each tx's position from its subtree's file.
+	var flatPositions []uint64
+
+	atLanes := stp.settings.UtxoStore.LaneMigration.StoresReorgFiles()
+	if atLanes {
+		flatPositions = make([]uint64, 0, blockNodeCount)
+	}
 
 	// The block's transactions were validated at its height: keep out the ones under other
 	// rules than the next block's, as on every other way into the template.
@@ -7637,6 +7646,12 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 
 			flatHashes = append(flatHashes, subtreeNodes[i].Hash)
 			flatInpoints = append(flatInpoints, &subtreeMetaTxInpoints[idx][i])
+
+			// in the same iteration as the hash, so the nodes left out cannot shift a position
+			// onto another tx
+			if atLanes {
+				flatPositions = append(flatPositions, subtreePositions[idx][i])
+			}
 		}
 	}
 	stp.droppedMu.Unlock()
@@ -7654,13 +7669,20 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	streamed := !droppedFromBlock
 
 	if len(flatHashes) > 0 {
-		// At utxostore_laneMigration shadow the block's txs come back with the lane positions
-		// their records hold, so the subtrees rebuilt from them get complete lane bitmaps.
-		positions, err := stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
-		if err != nil {
-			// A strict failure lands after removeCoinbaseUtxos, but the read is the same either way: no
-			// block tx descends from its own coinbase. It goes to handleReorg's reset as the bulk build's do.
-			return nil, nil, err
+		// The block's txs come back with their lane positions, so the subtrees rebuilt from them get
+		// complete lane bitmaps: at utxostore_laneMigration lanes the positions its subtrees' files
+		// hold, below lanes, at shadow, the ones their records hold.
+		positions := flatPositions
+
+		if !atLanes {
+			var err error
+
+			positions, err = stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
+			if err != nil {
+				// A strict failure lands after removeCoinbaseUtxos, but the read is the same either way: no
+				// block tx descends from its own coinbase. It goes to handleReorg's reset as the bulk build's do.
+				return nil, nil, err
+			}
 		}
 
 		wasSet := make([]bool, len(flatHashes))
@@ -8125,10 +8147,10 @@ func (stp *SubtreeProcessor) inAssemblyDescendantsOf(removed, missing []chainhas
 var moveBackStoreReadBatchSize = 16_384
 
 // txInpointsFromUtxoStore reads the parent links of nodes from the utxo store, in batches of
-// moveBackStoreReadBatchSize, for a moved-back block whose subtree meta was not written
-// (blockassembly_storeTxInpointsForSubtreeMeta off). A node whose record is gone, and the coinbase
-// placeholder, get empty links; any other read failure is returned, so the move-back fails rather
-// than return txs to block assembly blind.
+// moveBackStoreReadBatchSize, for a moved-back block whose subtree meta was not written: below
+// utxostore_laneMigration lanes with blockassembly_storeTxInpointsForSubtreeMeta off. A node whose
+// record is gone, and the coinbase placeholder, get empty links; any other read failure is returned,
+// so the move-back fails rather than return txs to block assembly blind.
 func (stp *SubtreeProcessor) txInpointsFromUtxoStore(ctx context.Context, nodes []subtreepkg.Node) ([]subtreepkg.TxInpoints, error) {
 	txInpoints := make([]subtreepkg.TxInpoints, len(nodes))
 	unresolved := make([]*utxostore.UnresolvedMetaData, 0, len(nodes))
@@ -8167,10 +8189,12 @@ func (stp *SubtreeProcessor) txInpointsFromUtxoStore(ctx context.Context, nodes 
 	return txInpoints, nil
 }
 
-// lanePositionsFromUtxoStore returns the lane position (util/lane) each of hashes, txs of block
-// that a move-back returns to block assembly, has in the UTXO store, 0 for one it has none for, or
-// nil when the pool keeps no positions (utxostore_laneMigration off). The subtree files a block
-// comes back from carry no positions, so at shadow this reads the store, one read per tx, in the
+// lanePositionsFromUtxoStore returns the lane position (util/lane) each of hashes, txs that a
+// move-back of block returns to block assembly, has in the UTXO store, 0 for one it has none for, or
+// nil when the pool keeps no positions (utxostore_laneMigration off). Below lanes this is where a
+// moved-back block's txs get their positions. At lanes they come from the block's lane positions
+// files, and this reads only for the txs a move-back restores that are in none of them: the saved
+// descendants of an orphaned coinbase. It makes one read per tx, in the
 // batches the parent-link read uses, run concurrently up to blockassembly_moveBackBlockConcurrency.
 // Each batch allocates its own read entries and drops them once its positions are copied, so the
 // memory held is the batches in flight, not the block.
@@ -8243,7 +8267,10 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 	return positions, nil
 }
 
-func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block *model.Block) ([][]subtreepkg.Node, [][]subtreepkg.TxInpoints, []chainhash.Hash, error) {
+// moveBackBlockGetSubtrees reads the block's subtrees, the parent links of their nodes and their
+// conflicting txs. At utxostore_laneMigration lanes it also reads each node's lane position, from the
+// subtree's lane positions file; below lanes the positions returned are nil.
+func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block *model.Block) ([][]subtreepkg.Node, [][]subtreepkg.TxInpoints, [][]uint64, []chainhash.Hash, error) {
 	_, _, deferFn := tracing.Tracer("subtreeprocessor").Start(ctx, "moveBackBlockGetSubtrees",
 		tracing.WithLogMessage(stp.logger, "[moveBackBlock:GetSubtrees][%s] with %d subtrees: get subtrees", block.String(), len(block.Subtrees)),
 	)
@@ -8257,6 +8284,13 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 	subtreeMetaTxInpoints := make([][]subtreepkg.TxInpoints, len(block.Subtrees))
 	conflictingHashes := make([]chainhash.Hash, 0, 1024) // preallocate some space
 	conflictingHashesMu := sync.Mutex{}
+
+	var subtreePositions [][]uint64
+
+	atLanes := stp.settings.UtxoStore.LaneMigration.StoresReorgFiles()
+	if atLanes {
+		subtreePositions = make([][]uint64, len(block.Subtrees))
+	}
 
 	for idx, subtreeHash := range block.Subtrees {
 		idx := idx
@@ -8287,9 +8321,8 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 			// its nodes inserted into currentTxMap carrying the committed subtree's
 			// positional inpoints, and handleReorg only falls back to a reset on
 			// error — so it poisons assembly state rather than failing. It has to sit
-			// here rather than only in the meta reader below, because
-			// StoreTxInpointsForSubtreeMeta is optional and the else branch reads no
-			// meta at all.
+			// here rather than only in the meta reader below, because a subtree meta
+			// is not always stored and the else branch reads none.
 			if err := model.ValidateSubtreeMatchesKey(subtree, subtreeHash); err != nil {
 				return errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s]", block.String(), err)
 			}
@@ -8300,12 +8333,24 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 				// Skip coinbase placeholder subtree
 				stp.logger.Debugf("[moveBackBlock:GetSubtrees][%s] skipping coinbase placeholder subtree %s", block.String(), subtreeHash.String())
 				subtreeMetaTxInpoints[idx] = make([]subtreepkg.TxInpoints, len(subtree.Nodes))
+				if atLanes {
+					subtreePositions[idx] = make([]uint64, len(subtree.Nodes))
+				}
+
 				return nil
 			}
 
-			if stp.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta {
+			if atLanes {
+				if subtreePositions[idx], err = stp.readSubtreeLanePositions(gCtx, block, subtree, subtreeHash); err != nil {
+					return err
+				}
+			}
+
+			if stp.settings.SubtreeMetaStored() {
 				subtreeMetaReader, err := stp.subtreeStore.GetIoReader(gCtx, subtreeHash[:], fileformat.FileTypeSubtreeMeta)
 				if err != nil {
+					stp.reorgFileFailed(gCtx, block, subtreeHash, lane.ReorgFileMeta, reorgFileOpenFailure(err), err)
+
 					return errors.NewServiceError("[moveBackBlock:GetSubtrees][%s] error getting subtree meta %s", block.String(), subtreeHash.String(), err)
 				}
 
@@ -8318,8 +8363,17 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 				// deserializer, and this call runs in an errgroup goroutine where a
 				// panic kills the process — recurring on every restart, since the
 				// file is on disk.
-				subtreeMeta, err := model.NewSubtreeMetaFromValidatedReader(*subtreeHash, subtree, subtreeMetaReader)
+				reader := &readErrorRecorder{reader: subtreeMetaReader}
+
+				subtreeMeta, err := model.NewSubtreeMetaFromValidatedReader(*subtreeHash, subtree, reader)
 				if err != nil {
+					reason := lane.ReorgFileDamaged
+					if reader.err != nil {
+						reason = lane.ReorgFileReadFailed
+					}
+
+					stp.reorgFileFailed(gCtx, block, subtreeHash, lane.ReorgFileMeta, reason, err)
+
 					return errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s] error deserializing subtree meta", block.String(), err)
 				}
 
@@ -8346,10 +8400,80 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 	}
 
 	if err := g.Wait(); err != nil {
-		return nil, nil, nil, errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s] error getting subtrees", block.String(), err)
+		return nil, nil, nil, nil, errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s] error getting subtrees", block.String(), err)
 	}
 
-	return subtreesNodes, subtreeMetaTxInpoints, conflictingHashes, nil
+	return subtreesNodes, subtreeMetaTxInpoints, subtreePositions, conflictingHashes, nil
+}
+
+// readSubtreeLanePositions returns the lane position of each node of subtree, read from the lane
+// positions file stored under subtreeHash. A file that is not there, cannot be read or does not
+// match the subtree is an error.
+func (stp *SubtreeProcessor) readSubtreeLanePositions(ctx context.Context, block *model.Block, subtree *subtreepkg.Subtree, subtreeHash *chainhash.Hash) ([]uint64, error) {
+	reader, err := stp.subtreeStore.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLanePositions)
+	if err != nil {
+		stp.reorgFileFailed(ctx, block, subtreeHash, lane.ReorgFilePositions, reorgFileOpenFailure(err), err)
+
+		return nil, errors.NewServiceError("[moveBackBlock:GetSubtrees][%s] error getting subtree lane positions %s", block.String(), subtreeHash.String(), err)
+	}
+
+	defer func() {
+		_ = reader.Close()
+	}()
+
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		stp.reorgFileFailed(ctx, block, subtreeHash, lane.ReorgFilePositions, lane.ReorgFileReadFailed, err)
+
+		return nil, errors.NewServiceError("[moveBackBlock:GetSubtrees][%s] error reading subtree lane positions %s", block.String(), subtreeHash.String(), err)
+	}
+
+	positions, err := lane.SubtreePositionsFor(data, subtree)
+	if err != nil {
+		stp.reorgFileFailed(ctx, block, subtreeHash, lane.ReorgFilePositions, lane.ReorgFileDamaged, err)
+
+		return nil, errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s] invalid subtree lane positions %s", block.String(), subtreeHash.String(), err)
+	}
+
+	return positions, nil
+}
+
+// reorgFileFailed counts and logs, at utxostore_laneMigration lanes, a lane positions or meta file a
+// move-back could not use. Nothing is counted once ctx is cancelled: another subtree's read failed
+// first, or the reorg was given up.
+func (stp *SubtreeProcessor) reorgFileFailed(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, file, reason string, err error) {
+	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() || ctx.Err() != nil {
+		return
+	}
+
+	lane.CountReorgFileFailure(file, reason)
+	stp.logger.Errorf("[moveBackBlock:GetSubtrees][%s] the %s file of subtree %s is %s: %v", block.String(), file, subtreeHash.String(), reason, err)
+}
+
+// reorgFileOpenFailure is the reason a subtree store file could not be opened. A storage error is the
+// store failing while it looked, whatever it wraps, so it is not a missing file.
+func reorgFileOpenFailure(err error) string {
+	if errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrStorageError) {
+		return lane.ReorgFileMissing
+	}
+
+	return lane.ReorgFileReadFailed
+}
+
+// readErrorRecorder keeps the error, end of file aside, that a read of reader returned: it tells a
+// file that could not be read from one that was read and failed its checks.
+type readErrorRecorder struct {
+	reader io.Reader
+	err    error
+}
+
+func (r *readErrorRecorder) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.err = err
+	}
+
+	return n, err
 }
 
 // processBlockSubtrees creates a reverse lookup map of block subtrees and filters out chained subtrees
@@ -11185,7 +11309,8 @@ func verifyToCheckSubtree(reader io.ReadCloser, key chainhash.Hash, maxBytes int
 // keepLaneBitmapsWithSubtree extends subtree subtreeHash's lane bitmaps file to delete-at height dah,
 // the height its rewritten subtree file was just given, at utxostore_laneMigration shadow and later,
 // so the file is kept as long as the subtree file. It never shortens a later deletion or ends a
-// permanent file's permanence. A subtree without the file is passed over.
+// permanent file's permanence. A subtree without the file is passed over. At lanes its lane positions
+// and meta files, which a reorg reads, are extended the same way.
 func (stp *SubtreeProcessor) keepLaneBitmapsWithSubtree(ctx context.Context, subtreeHash *chainhash.Hash, dah uint32) error {
 	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
@@ -11194,6 +11319,17 @@ func (stp *SubtreeProcessor) keepLaneBitmapsWithSubtree(ctx context.Context, sub
 	err := stp.subtreeStore.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, dah, options.WithExtendOnly())
 	if err != nil && !errors.Is(err, errors.ErrNotFound) {
 		return errors.NewServiceError("error extending the lane bitmaps of subtree %s to height %d", subtreeHash.String(), dah, err)
+	}
+
+	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
+		return nil
+	}
+
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta} {
+		err = stp.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly())
+		if err != nil && !errors.Is(err, errors.ErrNotFound) {
+			return errors.NewServiceError("error extending the %s file of subtree %s to height %d", fileType.String(), subtreeHash.String(), dah, err)
+		}
 	}
 
 	return nil

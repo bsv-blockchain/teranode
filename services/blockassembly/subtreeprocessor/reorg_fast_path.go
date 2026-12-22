@@ -79,9 +79,11 @@ type fastReorgPlan struct {
 	delta   *reorgDelta
 
 	// d1Nodes and d1Inpoints are effective D1: raw D1 without the transactions the tx map holds, in
-	// the lost block's order.
-	d1Nodes    []subtreepkg.Node
-	d1Inpoints []subtreepkg.TxInpoints
+	// the lost block's order. d1Positions is each one's lane position from the lost block's files, at
+	// utxostore_laneMigration lanes, and nil below.
+	d1Nodes     []subtreepkg.Node
+	d1Inpoints  []subtreepkg.TxInpoints
+	d1Positions []uint64
 
 	subtrees  []*subtreepkg.Subtree // the installed subtrees: chained, then current
 	flags     [][]byte              // per installed node, zero when it stays
@@ -430,9 +432,10 @@ func (stp *SubtreeProcessor) flagPending(plan *fastReorgPlan, suppressed map[cha
 	return found, survivors, deletes
 }
 
-// readEffectiveD1 reads the nodes and the inpoints of effective D1 from the lost block's subtrees that
-// hold any, and refuses a lost transaction that spends a pending one: the move-back holds such a
-// child behind its pending parent, which this path does not reproduce. It returns the reason to decline.
+// readEffectiveD1 reads the nodes, the inpoints and at utxostore_laneMigration lanes the lane
+// positions of effective D1 from the lost block's subtrees that hold any, and refuses a lost
+// transaction that spends a pending one: the move-back holds such a child behind its pending parent,
+// which this path does not reproduce. It returns the reason to decline.
 func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReorgPlan, lost *model.Block, effective []reorgDeltaNode) string {
 	if len(effective) == 0 {
 		return ""
@@ -460,7 +463,7 @@ func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReor
 		part.Subtrees = append(part.Subtrees, lost.Subtrees[subtree])
 	}
 
-	nodes, inpoints, _, err := stp.moveBackBlockGetSubtrees(ctx, part)
+	nodes, inpoints, positions, _, err := stp.moveBackBlockGetSubtrees(ctx, part)
 	if err != nil {
 		stp.logger.Warnf("[reorgInPlace] cannot read the lost block's transactions, declining: %v", err)
 
@@ -487,6 +490,10 @@ func (stp *SubtreeProcessor) readEffectiveD1(ctx context.Context, plan *fastReor
 
 		plan.d1Nodes = append(plan.d1Nodes, nodes[i][d.Node])
 		plan.d1Inpoints = append(plan.d1Inpoints, inpoints[i][d.Node])
+
+		if positions != nil {
+			plan.d1Positions = append(plan.d1Positions, positions[i][d.Node])
+		}
 	}
 
 	return ""
@@ -527,13 +534,17 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 
 	// Effective D1 goes into the map before the subtrees are built and sent: the meta of a subtree
 	// that holds one reads its inpoints from the map.
-	// At utxostore_laneMigration shadow each goes in with the lane position the UTXO store holds for it,
-	// as in a move-back, so the subtrees built from it keep complete lane bitmaps.
-	d1Positions, err := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
-	if err != nil {
-		// Strict lane input only. As in moveBackBlock, the coinbase is already removed: the error
-		// goes to handleReorg's reset.
-		return nil, err
+	// Each goes in with its lane position, as in a move-back, so the subtrees built from it keep
+	// complete lane bitmaps: at utxostore_laneMigration lanes the one its subtree's positions file
+	// holds, below lanes, at shadow, the one the UTXO store holds.
+	d1Positions := plan.d1Positions
+
+	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
+		if d1Positions, err = stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes); err != nil {
+			// Strict lane input only. As in moveBackBlock, the coinbase is already removed: the error
+			// goes to handleReorg's reset.
+			return nil, err
+		}
 	}
 
 	for i := range plan.d1Nodes {
