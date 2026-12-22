@@ -442,6 +442,10 @@ func TestLaneCap(t *testing.T) {
 		lapsedID, lapsedLane := three("lapsed")
 		lapse(lapsedID, capAt(30))
 
+		// Only a clean release reports what it took, so a lapse's last is not read.
+		_, err := s.db.ExecContext(ctx, `UPDATE lane_close SET last = 15000 WHERE lease_id = $1`, s.leaseParam(lapsedID))
+		require.NoError(t, err)
+
 		topID, top := openTestLease(t, s, "top", 80)
 		recordTestLeaseRows(t, s, top.Lane, lane.MaxPosition-9, 1, &topID, capAt(1))
 		lapse(topID, capAt(80))
@@ -465,7 +469,7 @@ func TestLaneCap(t *testing.T) {
 		release(justID, justLane, 25_000, false, capAt(100).Add(-time.Millisecond))
 
 		highID, highLane := three("reported above its grants")
-		release(highID, highLane, lane.MaxPosition+1, true, capAt(50))
+		release(highID, highLane, 40_000, true, capAt(50))
 
 		negativeID, negativeLane := three("reported below zero")
 		release(negativeID, negativeLane, lane.FromSigned(-1), true, capAt(50))
@@ -582,6 +586,7 @@ func TestLaneCap(t *testing.T) {
 		"first above the lane": {first: int64(lane.MaxPosition) + 1, height: 200},
 		"height above 32 bits": {first: 1, height: int64(1) << 33},
 		"last above the lane":  {first: 1, height: 200, last: int64(lane.MaxPosition) + 1},
+		"last below the lane":  {first: 1, height: 200, last: -1},
 	} {
 		runLaneHandoutTests(t, "an unknown lane: "+name, func(t *testing.T, s *SQL) {
 			ctx := context.Background()
