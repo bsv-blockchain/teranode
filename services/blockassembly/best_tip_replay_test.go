@@ -5122,6 +5122,42 @@ func TestFollowBestHeader_AtLanesForkBlockJoiningTheBestChainStillOwesItsUnjudge
 	require.False(t, fork.inPool(fork.late), "the block that took the late tx keeps it out of the pool")
 }
 
+// A fork block whose run ends because a block that joined the best chain took one of the txs waiting
+// for the lane index drops that list, so a later run reads the block in full.
+func TestFollowBestHeader_AtLanesForkBlockJoiningTheBestChainDropsItsWaitingList(t *testing.T) {
+	aero := newLaneAerospike(t)
+	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true, lateTx: true})
+	items := fork.items
+	ba := items.blockAssembler
+	ctx := t.Context()
+
+	client := &noBestTipOrderClient{ClientI: items.blockchainClient}
+	ba.blockchainClient = client
+	ba.processNewBlockAnnouncement(ctx)
+
+	requireBlockAssemblyTip(t, items, fork.c3)
+	require.ElementsMatch(t, []chainhash.Hash{*fork.y.TxIDChainHash(), *fork.late.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "precondition: F waits for the index with both txs")
+
+	// The rows land, and during the mark a block on C3 that took the late tx joins the best chain.
+	fork.landRows(t)
+
+	var top *model.BlockHeader
+
+	client.onBestCall = func(int) {
+		if top == nil && calledFrom("remarkOnBestChain") {
+			top = fork.storeBlock(t, fork.c3, 103000, fork.late)
+			fork.waitForIndexTip(t, top)
+		}
+	}
+
+	ba.skippedForkMarkRetryAt = time.Time{}
+	ba.processNewBlockAnnouncement(ctx)
+
+	require.NotNil(t, top, "a block that took the late tx joined the best chain during the mark")
+	require.NotContains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is read in full on a later run")
+	require.NotContains(t, ba.skippedForkUnjudged, *fork.f.Hash(), "F's list of waiting txs is dropped")
+}
+
 // A reload owed for a tx the index cannot judge yet survives a reset that fails before it rotates the
 // pool, unless the pool holds the tx already; the pass that follows the rows then has the tx pooled.
 func TestFollowBestHeader_AtLanesIndexBehindReloadSurvivesAFailedReset(t *testing.T) {

@@ -349,7 +349,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 	for hash := range b.skippedForkUnjudged {
 		if _, listed := inRun[hash]; !listed {
-			delete(b.skippedForkUnjudged, hash)
+			b.endSkippedForkRun(hash, 0, false)
 		}
 	}
 
@@ -523,7 +523,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		case len(onBest) > 0:
 			// The block may have joined the best chain during the run and could leave it again
 			// without block assembly moving onto it, so it is read in full on a later run.
-			delete(b.skippedForkUnjudged, hash)
+			b.endSkippedForkRun(hash, 0, false)
 
 			if waiting {
 				unjudged++
@@ -544,8 +544,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			continue
 		}
 
-		delete(b.skippedForkUnjudged, hash)
-		b.skippedForkBlocksMarked[hash] = fb.meta.Height
+		b.endSkippedForkRun(hash, fb.meta.Height, true)
 	}
 
 	if len(lateGone) > 0 {
@@ -583,6 +582,17 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	}
 
 	return nil
+}
+
+// endSkippedForkRun ends fork block hash's run of the mark. Its list of transactions waiting for the
+// lane index is dropped, so a later run that meets the block reads it in full; done also records the
+// block as marked (skippedForkBlocksMarked).
+func (b *BlockAssembler) endSkippedForkRun(hash chainhash.Hash, height uint32, done bool) {
+	delete(b.skippedForkUnjudged, hash)
+
+	if done {
+		b.skippedForkBlocksMarked[hash] = height
+	}
 }
 
 // errSkippedForkMarkOffTip is markSkippedForkTxs waiting for block assembly to reach the best tip.
@@ -1085,14 +1095,17 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 	// again without block assembly moving onto it, so the blocks are checked again on a later
 	// run, as a readable fork block is.
 	if len(onBest) > 0 {
+		for _, fb := range gone {
+			b.endSkippedForkRun(*fb.header.Hash(), 0, false)
+		}
+
 		return nil
 	}
 
 	for _, fb := range gone {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_subtree_lost").Inc()
 		b.logger.Errorf("[BlockAssembler] giving up the mark of the skipped transactions of fork block %s, whose subtree is gone, but those block assembly holds", fb.header.Hash())
-		delete(b.skippedForkUnjudged, *fb.header.Hash())
-		b.skippedForkBlocksMarked[*fb.header.Hash()] = fb.meta.Height
+		b.endSkippedForkRun(*fb.header.Hash(), fb.meta.Height, true)
 	}
 
 	return nil
