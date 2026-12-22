@@ -2454,14 +2454,21 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		{"utxoset", openLanesUtxosetStore},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "target below the tip's index", "a fork that joins below the window", "a two-block fork inside the window"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
 
-				noRows := map[string]string{"no lane rows at the target": "A", "no lane rows at a fork tip": "F"}[tc]
+				shape := map[string]lanesRewindShape{
+					"no lane rows at the target": {noRows: 2},
+					"no lane rows at a fork tip": {noRows: 6},
+					// Enough blocks to leave height 2 out of an index built at the tip (extend).
+					"target below the tip's index":       {emptyBlocks: 288},
+					"a fork that joins below the window": {noRows: 9, deepFork: true},
+					"a two-block fork inside the window": {deepFork: true},
+				}[tc]
 
-				f := newLanesRewindFixture(t, ctx, backend.open, noRows)
+				f := newLanesRewindFixture(t, ctx, backend.open, shape)
 
 				// Every record is present and spends its output, as before the rewind.
 				untouched := map[string]string{
@@ -2537,9 +2544,26 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					require.Equal(t, uint32(4), tip.Height)
 
 					return
+
+				case "target below the tip's index":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a fork that joins below the window":
+					// At lane depth 1 the window is height 2 alone, and the fork's first block, at
+					// height 1, is outside it.
+					f.settings.GlobalBlockHeightRetention = 1
+					require.Equal(t, uint32(1), f.settings.LaneDepth())
+
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a two-block fork inside the window":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
 				}
 
-				require.Equal(t, map[string]string{
+				want := map[string]string{
 					"A": "present, spends its output", // mined at the target
 					"B": "gone, output unspent",       // mined only above the target
 					"C": "gone, output unspent",       // never mined
@@ -2547,7 +2571,15 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					"E": "gone, output unspent",       // mined only above the target
 					"F": "present, spends its output", // mined only in a fork block at the target
 					"G": "gone, output unspent",       // mined only in an invalid fork block at the target
-				}, f.state(t, ctx))
+				}
+				switch tc {
+				case "a fork that joins below the window":
+					want["H"] = "gone, output unspent" // only in the fork that leaves the window
+				case "a two-block fork inside the window":
+					want["H"] = "present, spends its output" // mined only in the fork's second block
+				}
+
+				require.Equal(t, want, f.state(t, ctx))
 
 				for _, coinbase := range f.keptCoinbases {
 					_, err := f.store.Get(ctx, coinbase)
@@ -2567,7 +2599,14 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 	}
 }
 
-// lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to G,
+// lanesRewindShape is how a fixture's chain differs from the plain one.
+type lanesRewindShape struct {
+	noRows      byte   // no lane rows for the block whose coinbase has this salt
+	emptyBlocks uint32 // coinbase-only blocks above block 4, with a stored floor among them
+	deepFork    bool   // a two-block fork from genesis whose second block alone holds H
+}
+
+// lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to H,
 // each spending the output of its letter's index.
 type lanesRewindFixture struct {
 	settings         *settings.Settings
@@ -2582,6 +2621,8 @@ type lanesRewindFixture struct {
 	rewoundCoinbases []*chainhash.Hash
 	// forkTip is the valid fork block at height 2, off the target's chain.
 	forkTip *chainhash.Hash
+	// forceDeep is the rewind's option for a chain more than the coinbase maturity above height 2.
+	forceDeep bool
 }
 
 // openChain opens the blockchain store on the fixture's database file.
@@ -2604,10 +2645,8 @@ func (f *lanesRewindFixture) openChain(t *testing.T) {
 	f.chain = chain
 }
 
-// newLanesRewindFixture stores no lane rows for the block whose first transaction is noRows, "" for
-// none.
 func newLanesRewindFixture(t *testing.T, ctx context.Context,
-	open func(t *testing.T, tSettings *settings.Settings) utxo.Store, noRows string) *lanesRewindFixture {
+	open func(t *testing.T, tSettings *settings.Settings) utxo.Store, shape lanesRewindShape) *lanesRewindFixture {
 	t.Helper()
 
 	off := test.CreateBaseTestSettings(t)
@@ -2648,9 +2687,14 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		return tx
 	}
 
-	f.funding = coinbase(1, 7)
+	f.funding = coinbase(1, 8)
 
-	for vout, name := range []string{"A", "B", "C", "D", "E", "F", "G"} {
+	names := []string{"A", "B", "C", "D", "E", "F", "G"}
+	if shape.deepFork {
+		names = append(names, "H")
+	}
+
+	for vout, name := range names {
 		tx := bt.NewTx()
 		require.NoError(t, tx.FromUTXOs(&bt.UTXO{
 			TxIDHash:      f.funding.TxIDChainHash(),
@@ -2662,7 +2706,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		f.txs[name] = tx
 	}
 
-	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7}
+	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8}
 
 	bits, err := model.NewNBitFromString("207fffff")
 	require.NoError(t, err)
@@ -2710,7 +2754,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 			rows = append(txRows, rows...)
 		}
 
-		if len(names) == 0 || names[0] != noRows {
+		if cb.Inputs[0].UnlockingScript.Bytes()[1] != shape.noRows {
 			require.NoError(t, f.chain.InsertLaneMapRows(ctx, uint32(id), rows))
 		}
 
@@ -2730,7 +2774,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	block1 := block(tSettings.ChainCfgParams.GenesisHash, 1, f.funding)
 	block2 := block(block1.Hash(), 2, cb2, "A", "D")
 	block3 := block(block2.Hash(), 3, cb3, "E")
-	block(block3.Hash(), 4, cb4, "B")
+	block4 := block(block3.Hash(), 4, cb4, "B")
 	block(block2.Hash(), 3, cbFork, "D")
 
 	cbF, cbG := coinbase(6, 1), coinbase(7, 1)
@@ -2741,6 +2785,19 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 
 	f.keptCoinbases = []*chainhash.Hash{f.funding.TxIDChainHash(), cb2.TxIDChainHash(), cbF.TxIDChainHash(), cbG.TxIDChainHash()}
 	f.rewoundCoinbases = []*chainhash.Hash{cb3.TxIDChainHash(), cb4.TxIDChainHash(), cbFork.TxIDChainHash()}
+
+	if shape.deepFork {
+		cbDeep, cbDeepTip := coinbase(8, 1), coinbase(9, 1)
+		deep := block(tSettings.ChainCfgParams.GenesisHash, 1, cbDeep)
+		block(deep.Hash(), 2, cbDeepTip, "H")
+
+		f.keptCoinbases = append(f.keptCoinbases, cbDeep.TxIDChainHash(), cbDeepTip.TxIDChainHash())
+	}
+
+	if shape.emptyBlocks > 0 {
+		f.forceDeep = true
+		f.extend(t, ctx, block4, shape.emptyBlocks, *bits)
+	}
 
 	require.NoError(t, f.store.SetBlockHeight(10))
 
@@ -2772,6 +2829,7 @@ func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blo
 			TargetHeight: 2,
 			AssumeYes:    true,
 			Verify:       true,
+			ForceDeep:    f.forceDeep,
 			Stores:       &Stores{Blockchain: chain, UTXO: store, Subtree: f.subtrees},
 		})
 	}()
@@ -2785,13 +2843,59 @@ func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blo
 	return stats, err
 }
 
-// state is each of A to G's record and what holds the output it spends.
+// extend stores count coinbase-only blocks above parent, at height 4, with no records, and a floor
+// halfway up them at a position above every row's, to leave height 2 out of an index built at the tip.
+func (f *lanesRewindFixture) extend(t *testing.T, ctx context.Context, parent *model.Block, count uint32, bits model.NBit) {
+	t.Helper()
+
+	var anchor uint32
+
+	for i := range count {
+		height := 5 + i
+
+		cb := f.funding.Clone()
+		cb.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, byte(height), byte(height >> 8), 0x00, 0x0a})
+
+		b := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1700000000 + height,
+				HashPrevBlock:  parent.Hash(),
+				HashMerkleRoot: cb.TxIDChainHash(),
+				Bits:           bits,
+			},
+			CoinbaseTx:       cb,
+			TransactionCount: 1,
+		}
+
+		id, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
+		require.NoError(t, err)
+
+		if i == count/2 {
+			anchor = uint32(id)
+		}
+
+		parent = b
+	}
+
+	lateRows, err := f.chain.LaneLateRows(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.chain.InsertLaneFloors(ctx, anchor, lateRows, []lane.Floor{
+		{Lane: lane.CoinbaseLane, Position: 10_000}, {Lane: 1, Position: 10_000},
+	}))
+}
+
+// state is each transaction's record and what holds the output it spends.
 func (f *lanesRewindFixture) state(t *testing.T, ctx context.Context) map[string]string {
 	t.Helper()
 
 	state := map[string]string{}
 
-	for vout, name := range []string{"A", "B", "C", "D", "E", "F", "G"} {
+	for vout, name := range []string{"A", "B", "C", "D", "E", "F", "G", "H"} {
+		if f.txs[name] == nil {
+			continue
+		}
+
 		hash := f.txs[name].TxIDChainHash()
 
 		record := "present"

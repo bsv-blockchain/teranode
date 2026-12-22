@@ -49,7 +49,7 @@ func Rewind(ctx context.Context, logger ulogger.Logger, s *settings.Settings, op
 	}
 	_ = ownedByUs // currently unused; would drive Close() calls once the store interfaces expose them.
 
-	// Ends the lane reader preflight starts at lanes, which follows the chain until then.
+	// Preflight starts a lane reader on this context at lanes, so cancelling it on return stops it.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 

@@ -164,15 +164,34 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	return res, nil
 }
 
+// targetSource is a blockchain store that answers header and meta, the target block's, as the best
+// block.
+type targetSource struct {
+	lanereader.Source
+
+	header *model.BlockHeader
+	meta   *model.BlockHeaderMeta
+}
+
+func (s targetSource) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	return s.header, s.meta, nil
+}
+
 // loadLaneJudge sets pf.judge and pf.forkJudges at utxostore_laneMigration lanes, on the chain
 // ending at the target and on the surviving forks: on the tip's chain a transaction mined only in a
-// rewound block would read as mined. The lane reader it starts follows the chain until ctx ends.
+// rewound block would read as mined. The lane reader it starts takes the target as its best block,
+// not the tip.
 func (e *env) loadLaneJudge(ctx context.Context, pf *preflightResult) error {
 	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return nil
 	}
 
-	reader := lanereader.Start(ctx, e.logger, e.settings, e.blockchainStore)
+	header, headerMeta, err := e.blockchainStore.GetBlockHeader(ctx, pf.targetHash)
+	if err != nil {
+		return errors.NewStorageError("could not read the header of the target block %s; nothing was changed", pf.targetHash.String(), err)
+	}
+
+	reader := lanereader.Start(ctx, e.logger, e.settings, targetSource{Source: e.blockchainStore, header: header, meta: headerMeta})
 
 	waitCtx, cancel := context.WithTimeout(ctx, laneIndexWait)
 	defer cancel()
@@ -198,9 +217,11 @@ func (e *env) loadLaneJudge(ctx context.Context, pf *preflightResult) error {
 	return e.loadForkJudges(ctx, pf, reader)
 }
 
-// loadForkJudges adds a judge for the chain of each valid fork block the rewind keeps that no other
-// such block builds on. A reorg deeper than the lane depth fails, so only fork blocks less than that
-// depth below the target are read.
+// loadForkJudges adds a judge for the chain of each valid fork block in the window, above the lane
+// depth below the target and at most the target's height, that no other such block builds on and
+// whose parents lead through such blocks to the target's chain at or above the window's lower
+// height. A chain that leaves the window without meeting the target's chain joins it below that
+// height, so switching to it would be a reorg deeper than the lane depth: it gets no judge.
 func (e *env) loadForkJudges(ctx context.Context, pf *preflightResult, reader *lanereader.Reader) error {
 	var low uint32
 	if depth := e.settings.LaneDepth(); pf.target > depth {
@@ -212,7 +233,8 @@ func (e *env) loadForkJudges(ctx context.Context, pf *preflightResult, reader *l
 		return errors.NewStorageError("could not list the blocks above height %d; nothing was changed", low, err)
 	}
 
-	headers, _, err := e.blockchainStore.GetBlockHeaders(ctx, pf.targetHash, uint64(pf.target-low))
+	// The target's chain from the target down to low, both included.
+	headers, _, err := e.blockchainStore.GetBlockHeaders(ctx, pf.targetHash, uint64(pf.target-low)+1)
 	if err != nil {
 		return errors.NewStorageError("could not read the target's chain; nothing was changed", err)
 	}
@@ -224,6 +246,7 @@ func (e *env) loadForkJudges(ctx context.Context, pf *preflightResult, reader *l
 
 	var forks []model.BlockRef
 
+	parents := make(map[chainhash.Hash]chainhash.Hash)
 	builtOn := make(map[chainhash.Hash]bool)
 
 	for _, ref := range refs {
@@ -242,11 +265,22 @@ func (e *env) loadForkJudges(ctx context.Context, pf *preflightResult, reader *l
 		}
 
 		forks = append(forks, ref)
+		parents[*ref.Hash] = *header.HashPrevBlock
 		builtOn[*header.HashPrevBlock] = true
 	}
 
 	for _, fork := range forks {
 		if builtOn[*fork.Hash] {
+			continue
+		}
+
+		// Down the fork blocks of the window to the first block that is not one.
+		below := parents[*fork.Hash]
+		for next, inWindow := parents[below]; inWindow; next, inWindow = parents[below] {
+			below = next
+		}
+
+		if !onTargetChain[below] {
 			continue
 		}
 
