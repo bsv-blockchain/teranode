@@ -1161,10 +1161,6 @@ func (s laneRestartViewSource) GetBlockHeader(context.Context, *chainhash.Hash) 
 	return s.header, &model.BlockHeaderMeta{MinedSet: true}, nil
 }
 
-func (laneRestartViewSource) GetBlockHeadersByHeight(context.Context, uint32, uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	return nil, nil, nil
-}
-
 func (laneRestartViewSource) LaneMapRows(context.Context, uint32) ([]lane.MapRow, error) {
 	return nil, nil
 }

@@ -1595,25 +1595,6 @@ func (x *Index) SetEraFloors(height uint32, floors []Floor, missing []uint8) err
 	return nil
 }
 
-// EraMissing returns the lanes whose floor the loaded era at height marks missing.
-func (s *IndexSnapshot) EraMissing(height uint32) []uint8 {
-	var missing []uint8
-
-	for i, h := range s.eraHeights {
-		if h != height || s.eras[i] == nil {
-			continue
-		}
-
-		for l, m := range s.eras[i].missing {
-			if m {
-				missing = append(missing, uint8(l)) //nolint:gosec // l is at most MaxLane
-			}
-		}
-	}
-
-	return missing
-}
-
 // ErasDue returns the era heights at or below the anchor whose floors are not all loaded.
 func (s *IndexSnapshot) ErasDue() []uint32 {
 	var due []uint32
@@ -1670,10 +1651,11 @@ func storedLaneFloor(f Floor) (*laneFloor, error) {
 	return fl, nil
 }
 
-// StartFrom gives the index base's floors to fold on, its era floors, and whether base holds every lane from position 1,
-// for an index that loads base's chain on from base's anchor, which it returns (ok false when base
-// has folded nothing). base's rows are not taken: the caller loads the blocks above the anchor
-// again. base's folded blocks below the anchor are taken, so one with no rows yet still takes its
+// StartFrom gives the index base's floors to fold on, its era floors below base's anchor, and
+// whether base holds every lane from position 1, for an index that loads base's chain on from base's
+// anchor, which it returns (ok false when base has folded nothing). base's rows are not taken: the
+// caller loads the blocks above the anchor again. base's folded blocks below the anchor are taken,
+// so one with no rows yet still takes its
 // late rows through FillRows, linked by parent to the anchor the caller loads. Floors are immutable once published, so the two indexes share them.
 func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) {
 	base.mu.Lock()
@@ -1687,6 +1669,9 @@ func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) 
 
 	fromGenesis, anchored, id, h := base.fromGenesis, base.anchored, base.anchorID, base.anchorH
 	eras := maps.Clone(base.eras)
+	// The anchor block is folded again with its rows read afresh, which an era floor loaded at its
+	// height may not hold.
+	maps.DeleteFunc(eras, func(height uint32, _ *eraFloors) bool { return height >= h })
 
 	var folded []indexBlockState
 

@@ -31,6 +31,27 @@ type Floor struct {
 	Listed []byte
 }
 
+// EmptyFloor is the floor the pruner stores at an era height for a lane with no row there. It lists
+// position 1, the only one below it, which no computed floor does: a floor ends one past a taken
+// position.
+func EmptyFloor(laneNum uint8) Floor {
+	return Floor{Lane: laneNum, Position: 2, Listed: onlyPositionOne}
+}
+
+// SettlesNothing reports whether f is an EmptyFloor, which stands for no floor at all.
+func (f Floor) SettlesNothing() bool {
+	return f.Position == 2 && bytes.Equal(f.Listed, onlyPositionOne)
+}
+
+var onlyPositionOne = func() []byte {
+	b, err := EncodeListed(roaring64.BitmapOf(1))
+	if err != nil {
+		panic(err)
+	}
+
+	return b
+}()
+
 // EraHeights are the last block heights before Genesis and before Chronicle on params, ascending
 // and without repeats. Every lane's floor at each is kept for good: a position it settles was mined
 // at or below that height, which picks the script rules for a coin with no stored height. An

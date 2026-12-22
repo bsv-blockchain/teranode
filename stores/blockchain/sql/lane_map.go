@@ -31,7 +31,9 @@ import (
 // is an index of the blockchain database, not of a UTXO store.
 //
 // lane_floor holds the per-lane floors: below floor every position was mined in the anchor block or
-// an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
+// an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none). At an
+// era height the pruner stores one for every lane it did not refuse, an empty one (lane.EmptyFloor)
+// for a lane with no row there.
 // InsertLaneFloors writes them and deletes its lanes' floors more than laneFloorKeep blocks below
 // the new one, but for those anchored at an era height (lane.EraHeights), and those whose anchor
 // block is no longer stored (deleteOldLaneFloors); a late row insert deletes the floors above its

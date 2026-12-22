@@ -1213,7 +1213,8 @@ func p2shSpend(t *testing.T, redeem []byte) *bt.Tx {
 }
 
 // The engine gives one verdict for every coin height within a script era, so a height that stands
-// in for a coin's own, within its era, decides the spend as the own height would.
+// in for a coin's own, within its era, decides the spend as the own height would. In policy mode that
+// holds for a free consolidation only when the coin is at least MinConfConsolidationInput deep.
 func TestScriptVerdictIsTheSameAcrossACoinsScriptEra(t *testing.T) {
 	const candidate = uint32(1_000_000)
 

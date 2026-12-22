@@ -707,6 +707,46 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 	require.Equal(t, BlockNotLoaded, state, "completed old blocks can leave the metadata window")
 }
 
+// A late row folded into the floors drops the era floors loaded at its block's height, and an index
+// started from a base does not take the one at the base's anchor, whose block it reads again.
+func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
+	eras := []uint32{1, 3}
+	pending := IndexBlock{ID: 3, Height: 3, Hash: blockHash(3), Parent: blockHash(2), TxCount: 2, RowsPending: true}
+
+	c := newTestChain(t, 2)
+	c.idx.SetEraHeights(eras)
+	c.line(1, 2)
+	require.NoError(t, c.idx.AddBlock(pending, nil))
+	c.line(4, 5)
+	c.tip(5) // blocks 1 to 3 fold
+
+	for _, height := range eras {
+		require.NoError(t, c.idx.SetEraFloors(height, nil, nil))
+	}
+
+	c.idx.Publish()
+	require.Empty(t, c.idx.Snapshot().ErasDue())
+
+	// A rebuild from this index folds block 3 again, here with its rows.
+	next := newTestChain(t, 2)
+	next.idx.SetEraHeights(eras)
+	next.idx.StartFrom(c.idx)
+	require.NoError(t, next.idx.FoldSettled([]IndexBlock{pending}, [][]MapRow{rowsOf(t, 4, 1)}, 0))
+	next.line(4, 5)
+	next.tip(5)
+
+	_, known := next.idx.Snapshot().RulesHeight(Pack(4, 1))
+	require.False(t, known, "the era at the anchor is read again")
+	require.Equal(t, []uint32{3}, next.idx.Snapshot().ErasDue())
+
+	got, err := c.idx.FillRows(3, rowsOf(t, 4, 1))
+	require.NoError(t, err)
+	require.True(t, got)
+
+	c.idx.Publish()
+	require.Equal(t, []uint32{3}, c.idx.Snapshot().ErasDue(), "a row in the block at the era height")
+}
+
 // A row whose hole data does not parse is refused.
 func TestIndexRefusesHoleDataThatDoesNotParse(t *testing.T) {
 	idx := NewIndex(100)

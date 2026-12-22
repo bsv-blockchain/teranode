@@ -125,10 +125,9 @@ type Server struct {
 	// laneFloorsAskedAt is the late-rows count the last run read. Worker-owned.
 	laneFloorsAsked   bool
 	laneFloorsAskedAt uint64
-	// laneErasDone is, by era height, where the era floors were last found stored, and laneEraRetry
-	// says an era check waits to be tried again (lane_floors.go). Worker-owned.
+	// laneErasDone is, by era height, where the era floors were last found stored (lane_floors.go).
+	// Worker-owned.
 	laneErasDone map[uint32]laneEraDone
-	laneEraRetry bool
 }
 
 // New creates a new Pruner server instance with the provided dependencies.

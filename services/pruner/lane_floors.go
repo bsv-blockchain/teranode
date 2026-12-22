@@ -38,12 +38,13 @@ import (
 //
 // ERA FLOORS. The writer also keeps every lane's floor at each era height (lane.EraHeights), the
 // last block before Genesis and before Chronicle, for good: a reader takes from them the script
-// rules of a coin whose record holds no height. A run whose anchor is past an era height stores the
-// floors at exactly it: before the normal floors when a floor other than an era floor is stored below
-// the era height, so their insert cannot delete it first, and after them otherwise, so a walk to
-// genesis never delays them. The worker also does this at its start, on the best block, and every
-// laneEraRetryDelay with no signal: until every era height's floors are stored, and after that when
-// the late-rows count has moved.
+// rules of a coin whose record holds no height. A lane with no row there is stored an empty floor,
+// so the era height's floors are all stored once every lane has one. A run whose anchor is past an
+// era height stores the floors at exactly it: before the normal floors when a floor other than an era
+// floor is stored below the era height, so their insert cannot delete it first, and after them
+// otherwise, so a walk to genesis never delays them. The worker also does this at its start, on the
+// best block, and every laneEraRetryDelay with no signal, where a stored era height costs the read of
+// its block.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
 // insert at least the late-row depth (settings.LaneLateRowDepth) deep, or under a stored floor's
@@ -153,13 +154,11 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 	}
 
 	client := boundedFloorClient{s.blockchainClient}
-	s.laneEraRetry = false
 
 	// Read before any floor or row, so a late row insert after any of those reads changes it.
 	lateRows, err := client.LaneLateRows(ctx)
 	if err != nil {
 		s.laneFloorsFailed(ctx, sig, anchorHeight, errors.NewServiceError("reading the late lane map rows count", err))
-		s.laneEraRetry = len(eras) > 0
 
 		return
 	}
@@ -168,7 +167,8 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 	var after []uint32
 
 	for _, era := range eras {
-		if !write || (era != anchorHeight && !s.writeEraFloors(ctx, client, sig, era, lateRows, true)) {
+		// An era at this anchor goes after the normal floors, which leave out the lanes with no row.
+		if !write || era == anchorHeight || !s.writeEraFloors(ctx, client, sig, era, lateRows, true) {
 			after = append(after, era)
 		}
 	}
@@ -246,7 +246,7 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 	// A lane whose only rows are on forks waits for the next ask or its first main-chain row.
 	ask := !s.laneFloorsAsked || lateRows != s.laneFloorsAskedAt
 
-	counts, err := s.computeAndStoreFloors(ctx, client, sig, anchor, ask, lateRows)
+	counts, err := s.computeAndStoreFloors(ctx, client, sig, anchor, ask, lateRows, false)
 	if err != nil {
 		return nil, anchor, err
 	}
@@ -257,8 +257,9 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 }
 
 // computeAndStoreFloors computes the floors at anchor (lanereader.ComputeFloors, with askUnfloored
-// ask) and stores every lane's with the late-rows count lateRows.
-func (s *Server) computeAndStoreFloors(ctx context.Context, client boundedFloorClient, sig pruneSignal, anchor chainhash.Hash, ask bool, lateRows uint64) (map[string]int, error) {
+// ask) and stores every lane's with the late-rows count lateRows. With everyLane it also stores an
+// empty floor for each lane the computation returned nothing for; a refused lane gets none.
+func (s *Server) computeAndStoreFloors(ctx context.Context, client boundedFloorClient, sig pruneSignal, anchor chainhash.Hash, ask bool, lateRows uint64, everyLane bool) (map[string]int, error) {
 	floors, err := lanereader.ComputeFloors(ctx, client, anchor, ask)
 	if err != nil {
 		return nil, err
@@ -267,7 +268,11 @@ func (s *Server) computeAndStoreFloors(ctx context.Context, client boundedFloorC
 	counts := map[string]int{}
 	store := make([]lane.Floor, 0, len(floors))
 
+	var computed [lane.MaxLane + 1]bool
+
 	for _, f := range floors {
+		computed[f.Lane] = true
+
 		switch {
 		case f.Err != nil:
 			counts[laneFloorRefused]++
@@ -281,6 +286,14 @@ func (s *Server) computeAndStoreFloors(ctx context.Context, client boundedFloorC
 		}
 
 		store = append(store, f.Floor)
+	}
+
+	if everyLane {
+		for l, has := range computed {
+			if !has {
+				store = append(store, lane.EmptyFloor(uint8(l))) //nolint:gosec // l is at most MaxLane
+			}
+		}
 	}
 
 	if len(store) > 0 {
@@ -313,19 +326,15 @@ func (s *Server) laneEras(anchorHeight uint32) []uint32 {
 }
 
 // checkEraFloors is the era check with no signal, on the best block: at the worker's start and on
-// its retry timer. Once every era height's floors have been found stored, and with no check waiting to
-// be retried, it goes on only if the late-rows count has moved since.
+// its retry timer.
 func (s *Server) checkEraFloors(ctx context.Context) {
-	all := len(lane.EraHeights(s.settings.ChainCfgParams))
-	if !s.laneFloorsOn() || all == 0 {
+	if !s.laneFloorsOn() || len(lane.EraHeights(s.settings.ChainCfgParams)) == 0 {
 		return
 	}
 
 	client := boundedFloorClient{s.blockchainClient}
 
 	fail := func(what string, err error) {
-		s.laneEraRetry = true
-
 		if ctx.Err() != nil {
 			return
 		}
@@ -334,32 +343,12 @@ func (s *Server) checkEraFloors(ctx context.Context) {
 		prunerErrors.WithLabelValues("lane_floors").Inc()
 	}
 
-	if !s.laneEraRetry && len(s.laneErasDone) == all {
-		lateRows, err := client.LaneLateRows(ctx)
-		if err != nil {
-			fail("reading the late lane map rows count", err)
-
-			return
-		}
-
-		moved := false
-		for _, done := range s.laneErasDone {
-			moved = moved || done.lateRows != lateRows
-		}
-
-		if !moved {
-			return
-		}
-	}
-
 	header, meta, err := client.GetBestBlockHeader(ctx)
 	if err != nil {
 		fail("reading the best block", err)
 
 		return
 	}
-
-	s.laneEraRetry = false
 
 	anchorHeight, ok := s.laneFloorAnchorHeight(meta.Height)
 	if !ok {
@@ -401,7 +390,6 @@ func (s *Server) writeEraFloors(ctx context.Context, client boundedFloorClient, 
 	handled, err := s.ensureEraFloors(ctx, client, sig, era, lateRows, onlyAboveStored)
 	if err != nil {
 		delete(s.laneErasDone, era)
-		s.laneEraRetry = true
 
 		if ctx.Err() == nil {
 			s.logger.Warnf("[pruner][%s:%d] lane floors at era height %d not written, trying again: %v", sig.blockHash.String(), sig.blockHeight, era, err)
@@ -445,7 +433,7 @@ func (s *Server) ensureEraFloors(ctx context.Context, client boundedFloorClient,
 		return true, nil
 	}
 
-	missing, err := eraFloorsMissing(ctx, client, era, metas[0].ID, block)
+	missing, err := eraFloorsMissing(ctx, client, era, metas[0].ID)
 	if err != nil {
 		return false, err
 	}
@@ -462,7 +450,7 @@ func (s *Server) ensureEraFloors(ctx context.Context, client boundedFloorClient,
 
 		start := time.Now()
 
-		counts, err := s.computeAndStoreFloors(ctx, client, sig, block, true, lateRows)
+		counts, err := s.computeAndStoreFloors(ctx, client, sig, block, true, lateRows, true)
 		if err != nil {
 			return false, err
 		}
@@ -480,47 +468,23 @@ func (s *Server) ensureEraFloors(ctx context.Context, client boundedFloorClient,
 	return true, nil
 }
 
-// eraFloorsMissing reports whether a lane with a row on the chain of the era block has no floor
-// stored at it. With no floor stored at that block, any lane with a row at or below era counts, a
-// fork's rows included: reading a lane's rows to tell them apart could outlast the call's bound on
-// every try, and a compute gives a lane whose rows are all on forks no floor.
-func eraFloorsMissing(ctx context.Context, client boundedFloorClient, era, blockID uint32, block chainhash.Hash) (bool, error) {
+// eraFloorsMissing reports whether a lane has no floor stored at the era block. An era write stores
+// one for every lane but a refused one, so no lane's rows are read.
+func eraFloorsMissing(ctx context.Context, client boundedFloorClient, era, blockID uint32) (bool, error) {
 	anchors, err := client.LaneFloorAnchors(ctx, era)
 	if err != nil {
 		return false, errors.NewServiceError("listing the lane floor anchors from height %d", era, err)
 	}
 
-	var (
-		stored [lane.MaxLane + 1]bool
-		found  bool
-	)
+	var stored [lane.MaxLane + 1]bool
 
 	for _, a := range anchors {
 		if a.AnchorBlockID == blockID {
-			stored[a.Lane], found = true, true
+			stored[a.Lane] = true
 		}
 	}
 
-	for l := 0; l <= lane.MaxLane; l++ {
-		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
-		if stored[laneNum] {
-			continue
-		}
-
-		var has bool
-
-		if found {
-			has, err = lanereader.LaneHasChainRows(ctx, client, laneNum, era, block)
-		} else if has, err = client.LaneHasRowsAtOrBelow(ctx, laneNum, era); err != nil {
-			err = errors.NewServiceError("reading whether lane %d has rows at height %d or below", laneNum, era, err)
-		}
-
-		if err != nil || has {
-			return has, err
-		}
-	}
-
-	return false, nil
+	return slices.Contains(stored[:], false), nil
 }
 
 // floorStoredBelow reports whether a floor anchored below height on the chain of tip is stored. One
@@ -584,13 +548,6 @@ func (b boundedFloorClient) GetBlockHeadersByHeight(ctx context.Context, startHe
 	defer cancel()
 
 	return b.c.GetBlockHeadersByHeight(ctx, startHeight, endHeight)
-}
-
-func (b boundedFloorClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
 }
 
 func (b boundedFloorClient) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {

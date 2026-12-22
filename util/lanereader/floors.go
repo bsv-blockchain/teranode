@@ -58,57 +58,6 @@ type FloorSource interface {
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 }
 
-// ChainRowsSource is what LaneHasChainRows reads: the blockchain client or the blockchain store.
-type ChainRowsSource interface {
-	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
-	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
-	CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
-}
-
-// chainRowsBatch bounds the block IDs of one ancestor check: its query takes a placeholder per ID.
-const chainRowsBatch = 1_000
-
-// LaneHasChainRows reports whether the lane has a row in a block at maxHeight or below that is
-// block or an ancestor of it. LaneHasRowsAtOrBelow counts forks' rows too, and ComputeFloors gives a
-// lane whose rows are all on forks no floor, so beside other lanes' floors at an era height a lane
-// is missing its own only when this says yes. When the lane has any such row, it reads every one of the lane's rows at
-// maxHeight or below.
-func LaneHasChainRows(ctx context.Context, src ChainRowsSource, laneNum uint8, maxHeight uint32, block chainhash.Hash) (bool, error) {
-	has, err := src.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
-	if err != nil {
-		return false, errors.NewServiceError("reading whether lane %d has rows at height %d or below", laneNum, maxHeight, err)
-	}
-
-	if !has {
-		return false, nil
-	}
-
-	rows, err := src.LaneMapRowsEndingAbove(ctx, laneNum, 0, maxHeight)
-	if err != nil {
-		return false, errors.NewServiceError("reading lane %d's rows at height %d or below", laneNum, maxHeight, err)
-	}
-
-	ids := make([]uint32, 0, len(rows))
-	for _, r := range rows {
-		ids = append(ids, r.BlockID)
-	}
-
-	slices.Sort(ids)
-
-	for batch := range slices.Chunk(slices.Compact(ids), chainRowsBatch) {
-		ok, err := src.CheckBlockIsAncestorOfBlock(ctx, batch, &block)
-		if err != nil {
-			return false, errors.NewServiceError("checking whether lane %d's rows are on the chain of block %s", laneNum, block.String(), err)
-		}
-
-		if ok {
-			return true, nil
-		}
-	}
-
-	return false, nil
-}
-
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
 type ComputedFloor struct {
 	lane.Floor
@@ -251,7 +200,7 @@ type floorCalc struct {
 // chain. Only for a lane whose newest floor is off the chain (a fork's) does it list that lane's
 // anchors and read the one it picks. A picked floor gone by the time it is read (its anchor block
 // deleted) leaves the lane with no valid floor: it starts from position 1 and the walk goes to
-// genesis.
+// genesis. A floor that settles nothing is passed over, here and in choosePrevOffChain.
 func (c *floorCalc) choosePrev(ctx context.Context) error {
 	newest, err := c.src.NewestLaneFloors(ctx, c.anchorHeight)
 	if err != nil {
@@ -262,6 +211,9 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 
 	for i := range newest {
 		f := &newest[i]
+		if f.SettlesNothing() {
+			continue
+		}
 
 		ok, err := c.isAncestor(ctx, f.AnchorBlockID)
 		if err != nil {
@@ -397,6 +349,10 @@ func (c *floorCalc) choosePrevOffChain(ctx context.Context, lanes map[uint8]bool
 			continue
 		}
 
+		if f.SettlesNothing() {
+			continue
+		}
+
 		if err = c.startFrom(f); err != nil {
 			return false, err
 		}
@@ -421,7 +377,8 @@ func (c *floorCalc) startFrom(f *lane.StoredFloor) error {
 // newestFloors picks each lane's valid floor for a chain: its newest stored floor anchored below
 // height below whose anchor isAncestor says is on the chain. It lists the anchors first and reads only
 // the floors it picks. A picked floor gone by the time it is read (its anchor block deleted) leaves
-// its lane in gone, with no valid floor. The reader's start uses it. The floor calculator picks by the
+// its lane in gone, with no valid floor; a picked floor that settles nothing leaves its lane out of
+// both. The reader's start uses it. The floor calculator picks by the
 // same rule in choosePrev, which first reads each lane's newest floor in one call; each proves the
 // anchors are on its chain by walking to them.
 func newestFloors(ctx context.Context, src FloorSource, below uint32, isAncestor func(context.Context, uint32) (bool, error)) (map[uint8]*lane.StoredFloor, []uint8, error) {
@@ -461,6 +418,10 @@ func newestFloors(ctx context.Context, src FloorSource, below uint32, isAncestor
 		if f == nil {
 			gone = append(gone, l)
 
+			continue
+		}
+
+		if f.SettlesNothing() {
 			continue
 		}
 

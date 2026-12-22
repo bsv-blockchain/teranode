@@ -3,6 +3,7 @@ package pruner
 import (
 	"context"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -154,14 +155,6 @@ type floorClient struct {
 	// moreRows adds rows to what LaneMapRows reads for a block.
 	moreRows func(blockID uint32) []lane.MapRow
 	insert   func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
-	// laneReads counts the reads of a whole lane's rows.
-	laneReads atomic.Int32
-}
-
-func (f *floorClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
-	f.laneReads.Add(1)
-
-	return f.ClientI.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
 }
 
 func (f *floorClient) LaneLateRows(ctx context.Context) (uint64, error) {
@@ -727,6 +720,67 @@ func (c *floorChain) eraFloor(t *testing.T, laneNum uint8, height uint32) *lane.
 	return f
 }
 
+// eraLanes counts the lanes with a floor at the main-chain block at height.
+func (c *floorChain) eraLanes(t *testing.T, height uint32) int {
+	t.Helper()
+
+	got, err := c.store.LaneFloorAnchors(context.Background(), height)
+	require.NoError(t, err)
+
+	id := mustID(t, c, height)
+	n := 0
+
+	for _, a := range got {
+		if a.AnchorBlockID == id {
+			n++
+		}
+	}
+
+	return n
+}
+
+// A lane whose floor cannot be made gets none at the era height, not an empty one, and is not
+// computed again until the late-rows count moves.
+func TestLaneFloorWriterLeavesARefusedLaneWithoutAnEraFloor(t *testing.T) {
+	c := newFloorChain(t, 50)
+	ctx := t.Context()
+	// Lane 13's row is too far above the start to list.
+	tip := c.extend(t, c.blocks[50], 51)
+	_, meta, err := c.store.GetBlockHeader(ctx, &tip)
+	require.NoError(t, err)
+	require.NoError(t, c.store.InsertLaneMapRows(ctx, meta.ID, takesLane(t, 13, 1<<45)))
+
+	c.blocks = append(c.blocks, tip)
+
+	for h := uint32(52); h <= 260; h++ {
+		tip = c.extend(t, tip, h)
+		c.blocks = append(c.blocks, tip)
+	}
+
+	var eraInserts int
+
+	client := &floorClient{ClientI: c.client}
+	client.insert = func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+		if *anchor == c.blocks[genesisEra] {
+			eraInserts++
+		}
+
+		return c.client.InsertLaneFloors(ctx, anchor, lateRows, floors)
+	}
+
+	s := newFloorServer(client, settings.LaneMigrationShadow)
+	s.writeLaneFloors(ctx, c.sig(260))
+	require.Equal(t, 1, eraInserts)
+	require.Equal(t, lane.MaxLane, c.eraLanes(t, genesisEra))
+
+	got, err := c.store.LaneFloor(ctx, 13, mustID(t, c, genesisEra))
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	s.writeLaneFloors(ctx, c.sig(260))
+	require.Equal(t, 1, eraInserts)
+}
+
 // A run that jumps over an era height stores every lane's floor at exactly it and keeps it past the
 // age limit; a restart walks no block for it, though lane 12 has rows below it on a fork only.
 func TestLaneFloorWriterStoresTheEraFloors(t *testing.T) {
@@ -761,9 +815,16 @@ func TestLaneFloorWriterStoresTheEraFloors(t *testing.T) {
 	require.Equal(t, uint64(4), c.eraFloor(t, 9, genesisEra).Position)
 
 	s.writeLaneFloors(ctx, c.sig(450))
-	require.Zero(t, client.laneReads.Load(), "a first write reads no lane's rows")
 	require.Equal(t, []uint32{350, chronicleEra, 160, genesisEra}, c.anchors(t))
-	require.False(t, c.laneFloorAt(t, 12, genesisEra), "lane 12 has no row on this chain")
+	require.True(t, c.eraFloor(t, 12, genesisEra).SettlesNothing(), "lane 12 has no row on this chain: an empty floor")
+	require.Equal(t, lane.MaxLane+1, c.eraLanes(t, genesisEra))
+	require.Equal(t, lane.MaxLane+1, c.eraLanes(t, chronicleEra))
+
+	walked := c.rowReads(t, client)
+	s.writeLaneFloors(ctx, c.sig(455))
+	read := walked()
+	require.NotEmpty(t, read)
+	require.GreaterOrEqual(t, slices.Min(read), uint32(350), "a lane with only an empty floor sends no walk to an era height")
 
 	// The era check a restarted worker makes, on the best block at 460.
 	restarted := newFloorServer(client, settings.LaneMigrationShadow)
@@ -772,12 +833,13 @@ func TestLaneFloorWriterStoresTheEraFloors(t *testing.T) {
 	require.Len(t, restarted.laneErasDone, 2)
 	require.Empty(t, reads(), "a restart walks no block for the era floors it holds")
 
-	// A main-chain lane left without its era floor is built again, the fork-only one still not.
-	_, err = c.store.(*blockchainsql.SQL).GetDB().ExecContext(ctx, "DELETE FROM lane_floor WHERE lane = 9 AND anchor_block_id = $1", int64(mustID(t, c, genesisEra)))
+	// A lane left without its era floor, used or not, as by a partly stored insert, gets it again.
+	_, err = c.store.(*blockchainsql.SQL).GetDB().ExecContext(ctx, "DELETE FROM lane_floor WHERE lane IN (9, 200) AND anchor_block_id = $1", int64(mustID(t, c, genesisEra)))
 	require.NoError(t, err)
 
 	newFloorServer(client, settings.LaneMigrationShadow).writeLaneFloors(ctx, c.sig(450))
 	require.Equal(t, uint64(4), c.eraFloor(t, 9, genesisEra).Position)
+	require.True(t, c.eraFloor(t, 200, genesisEra).SettlesNothing())
 
 	// A late row below the era heights deletes lane 9's floors, and the next run builds them again.
 	require.NoError(t, c.store.InsertLaneMapRows(ctx, c.forkBlock(t, 60), takesLane(t, 9, 4)))
@@ -847,6 +909,26 @@ func TestLaneFloorWriterBuildsPassedErasAfterTheNormalFloors(t *testing.T) {
 // The worker writes the era floors at its start, with no signal, and retries a check or write that
 // failed without waiting for a new block.
 func TestLaneFloorWorkerWritesEraFloorsWithoutASignal(t *testing.T) {
+	// The start check itself writes them: the first retry is a minute away.
+	t.Run("at the start", func(t *testing.T) {
+		c := newFloorChain(t, 260)
+		s := newFloorServer(c.client, settings.LaneMigrationShadow)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+			s.laneFloorWorker(ctx)
+		}()
+
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		require.Eventually(t, func() bool { return c.laneFloorAt(t, 7, genesisEra) }, 10*time.Second, 5*time.Millisecond)
+	})
+
 	laneEraRetryDelay = 10 * time.Millisecond
 
 	t.Cleanup(func() { laneEraRetryDelay = time.Minute })
@@ -901,7 +983,7 @@ func TestLaneFloorWorkerWritesEraFloorsWithoutASignal(t *testing.T) {
 				<-done
 			})
 
-			// Both lanes' floors at the era height.
+			// Every lane's floor at the era height.
 			stored := func() bool {
 				got, err := c.store.LaneFloorAnchors(context.Background(), genesisEra)
 				n := 0
@@ -912,7 +994,7 @@ func TestLaneFloorWorkerWritesEraFloorsWithoutASignal(t *testing.T) {
 					}
 				}
 
-				return err == nil && n == 2
+				return err == nil && n == lane.MaxLane+1
 			}
 			require.Eventually(t, stored, 10*time.Second, 5*time.Millisecond)
 
@@ -944,7 +1026,6 @@ func TestLaneFloorWorkerWritesAnEraPassedWithoutASignal(t *testing.T) {
 	// The start check, below both era heights, finds nothing to do.
 	s.checkEraFloors(ctx)
 	require.Empty(t, s.laneErasDone)
-	require.False(t, s.laneEraRetry)
 
 	go func() {
 		defer close(done)
@@ -962,6 +1043,53 @@ func TestLaneFloorWorkerWritesAnEraPassedWithoutASignal(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool { return c.laneFloorAt(t, 7, genesisEra) }, 10*time.Second, 5*time.Millisecond)
+}
+
+// With every era done and no signal, the worker still notices a new main chain below the era
+// heights and writes its blocks' floors.
+func TestLaneFloorWorkerWritesTheEraFloorsOfANewMainChainWithoutASignal(t *testing.T) {
+	laneEraRetryDelay = 10 * time.Millisecond
+
+	t.Cleanup(func() { laneEraRetryDelay = time.Minute })
+
+	c := newFloorChain(t, 330)
+	stored := func(height uint32) bool {
+		headers, metas, err := c.store.GetBlockHeadersByHeight(context.Background(), height, height)
+		if err != nil || len(headers) != 1 {
+			return false
+		}
+
+		f, err := c.store.LaneFloor(context.Background(), 7, metas[0].ID)
+
+		return err == nil && f != nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	s := newFloorServer(c.client, settings.LaneMigrationShadow)
+
+	go func() {
+		defer close(done)
+		s.laneFloorWorker(ctx)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.Eventually(t, func() bool { return stored(genesisEra) && stored(chronicleEra) }, 10*time.Second, 5*time.Millisecond)
+
+	tip := c.blocks[89]
+	for h := uint32(90); h <= 340; h++ {
+		tip = c.extend(t, tip, h)
+	}
+
+	require.Eventually(t, func() bool { return stored(genesisEra) && stored(chronicleEra) }, 10*time.Second, 5*time.Millisecond)
+
+	headers, _, err := c.store.GetBlockHeadersByHeight(context.Background(), genesisEra, genesisEra)
+	require.NoError(t, err)
+	require.NotEqual(t, c.blocks[genesisEra], *headers[0].Hash(), "the new chain's era block")
 }
 
 // A fork that becomes the main chain below an era height gets its own era floor, though no late row
@@ -1079,10 +1207,6 @@ func (stallingClient) GetBlockHeadersByHeight(ctx context.Context, _, _ uint32) 
 	return nil, nil, err
 }
 
-func (stallingClient) LaneMapRowsEndingAbove(ctx context.Context, _ uint8, _ uint64, _ uint32) ([]lane.BlockMapRow, error) {
-	return stall[[]lane.BlockMapRow](ctx)
-}
-
 func (stallingClient) GetBlockByID(ctx context.Context, _ uint64) (*model.Block, error) {
 	return stall[*model.Block](ctx)
 }
@@ -1159,10 +1283,6 @@ func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
 		"GetBestBlockHeader": func(ctx context.Context) error { _, _, err := b.GetBestBlockHeader(ctx); return err },
 		"GetBlockHeadersByHeight": func(ctx context.Context) error {
 			_, _, err := b.GetBlockHeadersByHeight(ctx, 1, 1)
-			return err
-		},
-		"LaneMapRowsEndingAbove": func(ctx context.Context) error {
-			_, err := b.LaneMapRowsEndingAbove(ctx, 7, 0, 1)
 			return err
 		},
 	} {
