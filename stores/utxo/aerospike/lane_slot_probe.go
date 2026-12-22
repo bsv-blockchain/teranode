@@ -41,8 +41,7 @@ const laneProbeMaxTries = 32 * laneProbePartitions
 // with a record on every node that is partition master of one, and fails unless each of those
 // passed all three checks of probeLaneSlotWrites, a probe that could not finish included. A node is
 // skipped only when every partition's master was seen and it was none of them; a node no probe
-// record was found for while a partition's master stayed unknown fails the call, and so does a ctx
-// that ends. The verdicts the store keeps (laneSlotWrites, laneParentReplies, laneSlotReplies,
+// record was found for before that fails the call, and so does a ctx that ends. The verdicts the store keeps (laneSlotWrites, laneParentReplies, laneSlotReplies,
 // lanesDAHProven) are true only when every probed node proved them; lanesDAHProven is only logged.
 func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 	nodes := s.client.GetNodes()
@@ -55,14 +54,22 @@ func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 	base := laneProbeSatoshis()
 
 	chosen, unprobed, err := chooseLaneProbes(names, laneProbeMaxTries, func(try int) (string, int, error) {
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+
 		return s.laneProbeMaster(base + uint64(try)) //nolint:gosec // try is bounded by the tries above
 	})
+	if ctx.Err() != nil {
+		return errors.NewContextCanceledError("[lane] slot position probe: stopped while choosing the probe records", ctx.Err())
+	}
+
 	if err != nil {
 		return errors.NewStorageError("[lane] slot position probe: no node could be probed", err)
 	}
 
 	if len(unprobed) > 0 {
-		return errors.NewStorageError("[lane] slot position probe: node %s could not be probed, as some partitions had no known master after %d probe keys. At utxostore_laneMigration=lanes every Aerospike server that is master of a partition must be probed", strings.Join(unprobed, ", "), laneProbeMaxTries)
+		return errors.NewStorageError("[lane] slot position probe: no probe key was found for node %s in %d tries, which did not find the master of every partition either. At utxostore_laneMigration=lanes every Aerospike server that is master of a partition must be probed", strings.Join(unprobed, ", "), laneProbeMaxTries)
 	}
 
 	writes, parentReplies, slotReplies, dah := true, true, true, true
@@ -74,10 +81,6 @@ func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 		if !ok {
 			s.logger.Warnf("[lane] slot position probe: node %s is master of no partition, so it is not probed", name)
 			continue
-		}
-
-		if ctx.Err() != nil {
-			return errors.NewContextCanceledError("[lane] slot position probe: stopped before node %s was probed", name, ctx.Err())
 		}
 
 		s.lanesDAHProven.Store(false)
