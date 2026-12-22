@@ -1581,6 +1581,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithSkipExtendedInputs(true))
 				}
 
+				// A create alone spends nothing, so the store has no answers to take the parents'
+				// lane positions from: at lanes the record gets the ones read above.
+				if parentLanes != nil && v.laneParents() {
+					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithParentLanePositions(parentLanes))
+				}
+
 				// Stamped after the parents too, in case a reorg later clears the conflicting flag and
 				// the unmined reload sorts it.
 				if createdAfter > 0 {
@@ -1702,6 +1708,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				// so we can return a conflicting error
 				err = errors.NewTxConflictingError("[Validate][%s] tx is conflicting", txID, err)
 				span.RecordError(err)
+
+				v.setParentPositions(txMetaData, parentLanes)
 
 				return txMetaData, err
 			}
@@ -2070,10 +2078,31 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		}
 	}
 
+	// An outpoint-only spend read no parent: the answer's positions are the ones its spends gave.
+	if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneParents() {
+		parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
+	}
+
+	v.setParentPositions(txMetaData, parentLanes)
+
 	// Unlocking (if the tx is still Locked) happens in the deferred
 	// unlockLockedTxOnExit call registered above, on this and every other return
 	// path from this point in the function.
 	return txMetaData, nil
+}
+
+// laneParents reports whether this node runs at utxostore_laneMigration lanes, where an answer
+// carries each parent's lane position, for the subtree's positions file.
+func (v *Validator) laneParents() bool {
+	return v.settings.UtxoStore.LaneMigration.StoresReorgFiles()
+}
+
+// setParentPositions sets, at lanes, data's parents' lane positions to parentLanes: the ones this
+// call read or spent. Without them, or below lanes, data keeps what it has.
+func (v *Validator) setParentPositions(data *meta.Data, parentLanes []uint64) {
+	if data != nil && parentLanes != nil && v.laneParents() {
+		data.ParentLanePositions = parentLanes
+	}
 }
 
 // isRetryableShed reports whether err is a block assembly shed worth retrying in place: the
@@ -2392,7 +2421,12 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 	readCtx, cancel := v.lockedReadContext(ctx)
 	defer cancel()
 
-	data, err := v.utxoStore.Get(readCtx, hash, existingTxMetaFields...)
+	read := existingTxMetaFields
+	if v.laneParents() {
+		read = existingTxMetaLanesFields
+	}
+
+	data, err := v.utxoStore.Get(readCtx, hash, read...)
 
 	noRecord := err == nil && data == nil
 	if noRecord {
@@ -2476,10 +2510,15 @@ func (v *Validator) lockedReadContext(ctx context.Context) (context.Context, con
 // reader of the validator's answer uses.
 var existingTxMetaFields = append(slices.Clone(utxo.MetaFields), fields.LanePosition)
 
-// existingLanePosition sets data.LanePosition from the record the store holds for hash, at shadow
-// and later, for the paths that answer a submission with a record already stored whose metadata
-// came from elsewhere: the resubmission check and the DAH grace. Under strict lane input a record
-// that cannot be read, is absent, or has no valid position is refused.
+// existingTxMetaLanesFields is what it reads at lanes: the record's copy of its parents' lane
+// positions too.
+var existingTxMetaLanesFields = append(slices.Clone(existingTxMetaFields), fields.ParentLanePositions)
+
+// existingLanePosition sets data.LanePosition, and at lanes data.ParentLanePositions, from the
+// record the store holds for hash, at shadow and later, for the paths that answer a submission with
+// a record already stored whose metadata came from elsewhere: the resubmission check and the DAH
+// grace. Under strict lane input a record that cannot be read, is absent, or has no valid position
+// is refused.
 func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
 	if !v.laneShadow() {
 		return nil
@@ -2491,7 +2530,12 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 	readCtx, cancel := v.lockedReadContext(ctx)
 	defer cancel()
 
-	withLane, err := v.utxoStore.Get(readCtx, hash, fields.LanePosition)
+	read := []fields.FieldName{fields.LanePosition}
+	if v.laneParents() {
+		read = append(read, fields.ParentLanePositions)
+	}
+
+	withLane, err := v.utxoStore.Get(readCtx, hash, read...)
 	if err != nil {
 		if !v.laneStrict() {
 			// Before strict input the position is lane metadata only, so the answer stands without it.
@@ -2517,6 +2561,9 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 	}
 
 	data.LanePosition = withLane.LanePosition
+	if v.laneParents() {
+		data.ParentLanePositions = withLane.ParentLanePositions
+	}
 
 	return v.strictExistingPosition(hash, data.LanePosition)
 }

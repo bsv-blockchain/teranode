@@ -977,11 +977,11 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnUtxoset(t *testing.T) {
 	parentPosition, childPosition := lane.Pack(13, 1), lane.Pack(13, 2)
 
 	store.SetLanePositionSource(tests.NewScriptedLanePositions(parentPosition))
-	positioned := storedParent(t, store, 0x62, 0, script)
+	positioned := storedParent(t, store, 0x62, 0, script, script)
 	store.SetLanePositionSource(nil)
 	unpositioned := storedParent(t, store, 0x63, 0, script)
 	// The refused spend takes the first position and burns it.
-	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(13, 9), childPosition))
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(13, 9), childPosition, lane.Pack(13, 3)))
 
 	tSettings.UtxoStore.SetLaneConversionFinished(true)
 
@@ -1036,5 +1036,25 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnUtxoset(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, childPosition, back.LanePosition)
 		require.Equal(t, []uint64{parentPosition}, parents)
+	})
+
+	// An outpoint-only spend reads no parent, so at lanes the answer's positions are the spends'.
+	t.Run("at lanes the answer carries what the spends answered", func(t *testing.T) {
+		laneSettings := *tSettings
+		laneSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		unpublished := &Validator{
+			logger:      v.logger,
+			utxoStore:   store,
+			settings:    &laneSettings,
+			txValidator: v.txValidator,
+			stats:       v.stats,
+		}
+
+		child := parentOutputsChild(t, []chainhash.Hash{*positioned.TxIDChainHash()}, []uint32{1})
+
+		md, err := unpublished.ValidateWithOptions(ctx, child, 500, opts)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{parentPosition}, md.ParentLanePositions)
 	})
 }

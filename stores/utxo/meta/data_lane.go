@@ -12,8 +12,9 @@ import (
 
 // The lane metadata encoding is the versioned form of MetaBytes that carries lane positions. On the
 // txmeta topic the action byte says which encoding an entry holds. The txmeta cache keeps the
-// embedded MetaBytes, followed at shadow by the own position (CacheBytesInto); the parents'
-// positions stay out of it. MetaBytes stays byte for byte what it was:
+// embedded MetaBytes, followed at shadow by the own position (CacheBytesInto) and at lanes by the
+// parents' positions and the own position (LaneCacheBytesInto). MetaBytes stays byte for byte what
+// it was:
 //
 //	[0]      LaneMetaMagic
 //	[1]      LaneMetaVersion
@@ -35,8 +36,8 @@ const (
 	// say) starts with the same two bytes as LaneMetaMagic and LaneMetaVersion. So whatever carries
 	// the lane encoding must say so outside it, never leaving a reader to guess from the bytes. On
 	// the txmeta topic each entry's action byte says it (txmetacache.WireActionADDLane); the txmeta
-	// cache keeps MetaBytes, followed at shadow by the own position (CacheBytesInto), whose place is
-	// found by walking the inpoints, never by these bytes.
+	// cache keeps MetaBytes, followed by lane positions, whose place is found by walking the
+	// inpoints, never by these bytes.
 	LaneMetaMagic = byte(0xA7)
 
 	// LaneMetaVersion is the only version of the lane metadata encoding.
@@ -249,21 +250,24 @@ func StrictLaneMetaBytesView(b []byte) ([]byte, error) {
 	return legacy, nil
 }
 
-// The txmeta cache form. The cache keeps MetaBytes, and at utxostore_laneMigration shadow the
-// record's own lane position after it:
+// The txmeta cache form. The cache keeps MetaBytes, and with lane positions on the record's lane
+// positions after them:
 //
 //	MetaBytes
+//	then     at utxostore_laneMigration lanes, one lane position per distinct parent, in TxInpoints
+//	         parent order, uint64 LE each
 //	then     the own lane position, uint64 LE, only when it is a valid position
 //
-// MetaBytes ends exactly where its TxInpoints end, so the 8 bytes after them are the position and
-// nothing else can be: a decoder that walks the inpoints, as every cache decoder does, reads the
-// position from what is left, and one that ignores trailing bytes, as NewMetaDataFromBytes does,
-// reads the entry as before. A value with no valid position is plain MetaBytes. The parents'
-// positions stay out of the cache. Subtree validation reads the cached own position when it builds
-// a subtree's lane bitmaps; the block gate later reads those bitmap files, not the cache.
+// MetaBytes ends exactly where its TxInpoints end, and they say how many parents there are, so what
+// follows is nothing, the own position alone (8 bytes), or the parents' positions and the own one
+// (8 bytes for each parent and 8 more). Every cache decoder walks the inpoints and reads the
+// positions from what is left, and one that ignores trailing bytes, as NewMetaDataFromBytes does,
+// reads the entry as before. A value with no valid own position is plain MetaBytes. At shadow only
+// the own position is written. Subtree validation reads the cached positions when it builds a
+// subtree's lane bitmaps and lane positions files.
 
 // CacheBytesInto is MetaBytesInto followed by d.LanePosition when that is a valid position: the
-// txmeta cache form.
+// txmeta cache form below utxostore_laneMigration lanes.
 func (d *Data) CacheBytesInto(dst []byte) ([]byte, error) {
 	b, err := d.MetaBytesInto(dst)
 	if err != nil || !lane.Valid(d.LanePosition) {
@@ -273,38 +277,67 @@ func (d *Data) CacheBytesInto(dst []byte) ([]byte, error) {
 	return lane.AppendPosition(b, d.LanePosition), nil
 }
 
+// LaneCacheBytesInto is the txmeta cache form of utxostore_laneMigration lanes: MetaBytesInto, then
+// d.ParentLanePositions and d.LanePosition, when the own position is valid and there is one valid
+// position per parent. Without that it is CacheBytesInto, which a cache at lanes refuses.
+func (d *Data) LaneCacheBytesInto(dst []byte) ([]byte, error) {
+	p := lane.TxPositions{Parents: d.ParentLanePositions}
+	if !lane.Valid(d.LanePosition) || !p.HasParents(len(d.TxInpoints.ParentTxHashes)) {
+		return d.CacheBytesInto(dst)
+	}
+
+	b, err := d.MetaBytesInto(dst)
+	if err != nil {
+		return b, err
+	}
+
+	return lane.AppendPosition(lane.AppendPositions(b, d.ParentLanePositions), d.LanePosition), nil
+}
+
 // CacheBytes is CacheBytesInto with a fresh buffer.
 func (d *Data) CacheBytes() ([]byte, error) {
 	return d.CacheBytesInto(nil)
 }
 
-// CachedLanePosition returns the own lane position a txmeta cache value carries after its
-// MetaBytes, given rest, the bytes after its TxInpoints, or 0 when it carries none.
-func CachedLanePosition(rest []byte) uint64 {
-	if len(rest) != lane.PositionSize {
-		return 0
-	}
+// CachedLanePosition returns the lane positions a txmeta cache value carries after its MetaBytes,
+// given rest, the bytes after its TxInpoints, and parents, how many parents those list: the own
+// position, or 0 when it carries none, and in the lanes form the parents' positions, still encoded,
+// as a sub-slice of rest.
+func CachedLanePosition(rest []byte, parents int) (uint64, []byte) {
+	switch {
+	case len(rest) == lane.PositionSize:
+		return binary.LittleEndian.Uint64(rest), nil
+	case parents > 0 && len(rest)%lane.PositionSize == 0 && len(rest)/lane.PositionSize == parents+1:
+		end := len(rest) - lane.PositionSize
 
-	return binary.LittleEndian.Uint64(rest)
+		return binary.LittleEndian.Uint64(rest[end:]), rest[:end:end]
+	default:
+		return lane.None, nil
+	}
 }
 
-// CachedPositionOf returns the own lane position the txmeta cache value b carries after its
-// MetaBytes, or 0 when it carries none or does not check out (OwnCacheBytesView).
-func CachedPositionOf(b []byte) uint64 {
+// CachedPositionOf returns the lane positions the txmeta cache value b carries after its MetaBytes:
+// the own position and, in the lanes form, one per parent. It returns 0 and nil when b carries none
+// or does not check out.
+func CachedPositionOf(b []byte) (uint64, []uint64) {
 	// The walk of OwnCacheBytesView, without building an error for the plain entry every cache
 	// holds with lane positions off.
 	w := walkCacheForm(b)
 	if w.fault != cacheFormOK {
-		return lane.None
+		return lane.None, nil
 	}
 
-	return w.own
+	if !w.lanes {
+		return w.own, nil
+	}
+
+	return w.own, ParentLanePositionsFromBytes(b[w.off : uint64(len(b))-lane.PositionSize])
 }
 
 // metaBytesHeader is MetaBytes' fee (8), size (8) and flags (1), before its TxInpoints.
 const metaBytesHeader = 17
 
-// cacheFormFault is what is wrong with a txmeta cache value that should carry an own lane position.
+// cacheFormFault is what is wrong with a txmeta cache value that should carry lane positions.
 type cacheFormFault uint8
 
 const (
@@ -317,24 +350,27 @@ const (
 	cacheFormTruncated
 	// cacheFormNoPosition: well-formed MetaBytes with nothing after them, the plain form.
 	cacheFormNoPosition
-	// cacheFormTrailing: the bytes after the TxInpoints are not one lane position.
+	// cacheFormTrailing: the bytes after the TxInpoints are neither one lane position nor one per
+	// parent and one more.
 	cacheFormTrailing
-	// cacheFormBadPosition: one lane position follows, and it is not a valid one.
+	// cacheFormBadPosition: positions follow, and one of them is not a valid one.
 	cacheFormBadPosition
 )
 
-// cacheFormWalk is one walk of a txmeta cache value: where its MetaBytes end, the own position
-// after them, and the first fault found.
+// cacheFormWalk is one walk of a txmeta cache value: where its MetaBytes end, the positions after
+// them, and the first fault found.
 type cacheFormWalk struct {
-	off    uint64
-	own    uint64
-	fault  cacheFormFault
-	parent uint64 // the parent whose inpoints run past the end, for cacheFormTruncated
+	off     uint64
+	own     uint64 // the own position, or the invalid one for cacheFormBadPosition
+	parents uint64 // how many parents the TxInpoints list
+	lanes   bool   // the parents' positions come before the own one
+	fault   cacheFormFault
+	parent  uint64 // the parent whose inpoints run past the end, for cacheFormTruncated
 }
 
-// walkCacheForm walks b's TxInpoints to the end of its MetaBytes and reads the own lane position
-// after them. It is the one place that judges the cache form; OwnCacheBytesView, CachedPositionOf
-// and OwnCachePositionMissing all read its result.
+// walkCacheForm walks b's TxInpoints to the end of its MetaBytes and reads the lane positions after
+// them. It is the one place that judges the cache form; the views, CachedPositionOf and the
+// missing-position checks all read its result.
 func walkCacheForm(b []byte) cacheFormWalk {
 	if len(b) < metaBytesHeader+4 {
 		return cacheFormWalk{fault: cacheFormTooShort}
@@ -358,19 +394,32 @@ func walkCacheForm(b []byte) cacheFormWalk {
 		off += 4 + 4*uint64(binary.LittleEndian.Uint32(b[off:]))
 	}
 
+	w := cacheFormWalk{off: off, parents: parents}
+
 	switch {
 	case off == size:
-		return cacheFormWalk{off: off, fault: cacheFormNoPosition}
-	case off > size || size-off != lane.PositionSize:
-		return cacheFormWalk{off: off, fault: cacheFormTrailing}
+		w.fault = cacheFormNoPosition
+		return w
+	case off > size:
+		w.fault = cacheFormTrailing
+		return w
+	case size-off == lane.PositionSize:
+	case parents > 0 && size-off == (parents+1)*lane.PositionSize:
+		w.lanes = true
+	default:
+		w.fault = cacheFormTrailing
+		return w
 	}
 
-	own := binary.LittleEndian.Uint64(b[off:])
-	if !lane.Valid(own) {
-		return cacheFormWalk{off: off, own: own, fault: cacheFormBadPosition}
+	for p := off; p < size; p += lane.PositionSize {
+		w.own = binary.LittleEndian.Uint64(b[p:])
+		if !lane.Valid(w.own) {
+			w.fault = cacheFormBadPosition
+			return w
+		}
 	}
 
-	return cacheFormWalk{off: off, own: own}
+	return w
 }
 
 // OwnCachePositionMissing reports whether b is well-formed MetaBytes with no own lane position
@@ -380,43 +429,76 @@ func OwnCachePositionMissing(b []byte) bool {
 	return walkCacheForm(b).fault == cacheFormNoPosition
 }
 
+// LaneCacheParentsMissing reports whether b carries an own lane position and none for its parents,
+// the form LaneCacheBytesView refuses for a transaction that has parents.
+func LaneCacheParentsMissing(b []byte) bool {
+	w := walkCacheForm(b)
+
+	return w.fault == cacheFormOK && !w.lanes && w.parents > 0
+}
+
 // OwnCacheBytesView checks b, a txmeta cache form that carries an own lane position, and returns
 // its MetaBytes, as a sub-slice of b with nothing copied, and the position. It refuses b unless
 // its TxInpoints end exactly one position before its end and that position is valid: the content
 // of a WireActionADDOwn entry, which CacheBytesInto writes for a record with a position.
 func OwnCacheBytesView(b []byte) ([]byte, uint64, error) {
 	w := walkCacheForm(b)
+	if w.fault == cacheFormOK && w.lanes {
+		w.fault = cacheFormTrailing
+	}
 
+	if w.fault != cacheFormOK {
+		return nil, 0, w.err(b)
+	}
+
+	return b[:w.off:w.off], w.own, nil
+}
+
+// LaneCacheBytesView is OwnCacheBytesView for the form of utxostore_laneMigration lanes: it refuses
+// b unless one valid position per parent and then a valid own position follow its TxInpoints.
+func LaneCacheBytesView(b []byte) ([]byte, uint64, error) {
+	w := walkCacheForm(b)
+	if w.fault != cacheFormOK {
+		return nil, 0, w.err(b)
+	}
+
+	if !w.lanes && w.parents > 0 {
+		return nil, 0, errors.NewProcessingError("lane cache form has no positions for its %d parents", w.parents)
+	}
+
+	return b[:w.off:w.off], w.own, nil
+}
+
+// err is the error for b, whose walk found a fault.
+func (w cacheFormWalk) err(b []byte) error {
 	switch w.fault {
-	case cacheFormOK:
-		return b[:w.off:w.off], w.own, nil
 	case cacheFormTooShort:
-		return nil, 0, errors.NewProcessingError("own cache form is %d bytes, too short", len(b))
+		return errors.NewProcessingError("own cache form is %d bytes, too short", len(b))
 	case cacheFormFlags:
-		return nil, 0, errors.NewProcessingError("own cache form has unknown flag bits %#x", b[metaBytesHeader-1])
+		return errors.NewProcessingError("own cache form has unknown flag bits %#x", b[metaBytesHeader-1])
 	case cacheFormTruncated:
-		return nil, 0, errors.NewProcessingError("own cache form inpoints truncated at parent %d", w.parent)
+		return errors.NewProcessingError("own cache form inpoints truncated at parent %d", w.parent)
 	case cacheFormBadPosition:
-		return nil, 0, errors.NewProcessingError("own cache form position", lane.CheckPosition(w.own))
+		return errors.NewProcessingError("own cache form position", lane.CheckPosition(w.own))
 	default:
-		return nil, 0, errors.NewProcessingError("own cache form has %d bytes after its inpoints, not one lane position", int64(len(b))-int64(w.off))
+		return errors.NewProcessingError("own cache form has %d bytes after its inpoints, not one lane position", int64(len(b))-int64(w.off))
 	}
 }
 
-// AppendCacheFromLaneMetaBytes appends the txmeta cache form of a lane metadata encoding, its
-// MetaBytes and own position, to dst, checking the encoding, own position included, as
-// LaneMetaBytesView does.
-func AppendCacheFromLaneMetaBytes(dst, b []byte) ([]byte, error) {
-	return appendCacheFromLaneMetaBytes(dst, b, false)
+// AppendCacheFromLaneMetaBytes appends the txmeta cache form of a lane metadata encoding to dst: its
+// MetaBytes and own position, and between them its parents' positions when withParents, for a cache
+// at utxostore_laneMigration lanes. It checks the encoding as LaneMetaBytesView does.
+func AppendCacheFromLaneMetaBytes(dst, b []byte, withParents bool) ([]byte, error) {
+	return appendCacheFromLaneMetaBytes(dst, b, false, withParents)
 }
 
 // AppendCacheFromStrictLaneMetaBytes is AppendCacheFromLaneMetaBytes with the checks of
 // StrictLaneMetaBytesView, in one walk of b.
-func AppendCacheFromStrictLaneMetaBytes(dst, b []byte) ([]byte, error) {
-	return appendCacheFromLaneMetaBytes(dst, b, true)
+func AppendCacheFromStrictLaneMetaBytes(dst, b []byte, withParents bool) ([]byte, error) {
+	return appendCacheFromLaneMetaBytes(dst, b, true, withParents)
 }
 
-func appendCacheFromLaneMetaBytes(dst, b []byte, strict bool) ([]byte, error) {
+func appendCacheFromLaneMetaBytes(dst, b []byte, strict, withParents bool) ([]byte, error) {
 	view := LaneMetaBytesView
 	if strict {
 		view = StrictLaneMetaBytesView
@@ -430,6 +512,11 @@ func appendCacheFromLaneMetaBytes(dst, b []byte, strict bool) ([]byte, error) {
 	own := binary.LittleEndian.Uint64(b[2:])
 
 	dst = append(dst, legacy...)
+
+	if withParents {
+		// The parents' positions are what follows the MetaBytes in the encoding.
+		dst = append(dst, b[2+lane.PositionSize+len(legacy):]...)
+	}
 
 	return lane.AppendPosition(dst, own), nil
 }

@@ -117,8 +117,14 @@ func runProcessFile(t *testing.T, path string) (string, error) {
 // The lane positions file is dumped with its checksum result, and a damaged one is rejected with
 // a non-zero exit.
 func TestHandleSubtreeLanePositions(t *testing.T) {
-	root := chainhash.HashH([]byte("lane positions"))
-	body, err := lane.EncodeSubtreePositions(root, []uint64{lane.None, lane.Pack(7, 100)})
+	st, err := subtree.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, st.AddCoinbaseNode())
+	require.NoError(t, st.AddNode(chainhash.HashH([]byte("lane positions")), 1, 1))
+
+	root := *st.RootHash()
+	body, err := lane.EncodeSubtreeLanes(st, []uint64{lane.None, lane.Pack(7, 100)}, []uint64{lane.Pack(1, 5), lane.Pack(2, 6)},
+		func(node int) int { return 2 * node })
 	require.NoError(t, err)
 
 	path := filepath.Join(t.TempDir(), root.String()+".subtreeLanePositions")
@@ -129,6 +135,7 @@ func TestHandleSubtreeLanePositions(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "Subtree root hash: "+root.String())
 	require.Contains(t, out, "Number of transactions: 2")
+	require.Contains(t, out, "Parent positions: 2")
 	require.Contains(t, out, "Checksum: OK")
 	require.Contains(t, out, "         1: lane 7 position 100")
 

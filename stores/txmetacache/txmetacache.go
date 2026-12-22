@@ -110,25 +110,38 @@ type TxMetaCache struct {
 	// lane position. GetMetaCached and GetMetaCachedMulti, which no production path calls, do not
 	// check.
 	laneStrict bool
+	// laneParents is utxostore_laneMigration lanes, when an entry also keeps one lane position per
+	// parent for the subtree's lane positions file, and only an entry with all of them is kept or
+	// handed out. GetMetaCached and GetMetaCachedMulti, as for laneStrict, do not check.
+	laneParents bool
 }
 
 // admitStrict refuses, under strict lane input, a batch of cache values unless every one is the
-// cache form with a valid own lane position (meta.OwnCacheBytesView). It checks the whole batch
-// before anything is written, so a refused batch inserts nothing.
+// cache form with a valid own lane position (meta.OwnCacheBytesView), and at
+// utxostore_laneMigration lanes with one per parent too (meta.LaneCacheBytesView). It checks the
+// whole batch before anything is written, so a refused batch inserts nothing.
 func (t *TxMetaCache) admitStrict(values [][]byte) error {
 	if !t.laneStrict {
 		return nil
 	}
 
-	bad, missing, first := 0, 0, -1
+	view := meta.OwnCacheBytesView
+	if t.laneParents {
+		view = meta.LaneCacheBytesView
+	}
+
+	bad, missing, noParents, first := 0, 0, 0, -1
 
 	for i, v := range values {
-		if _, _, err := meta.OwnCacheBytesView(v); err != nil {
+		if _, _, err := view(v); err != nil {
 			bad++
 
 			// Plain MetaBytes lack only the position; anything else does not check out at all.
-			if meta.OwnCachePositionMissing(v) {
+			switch {
+			case meta.OwnCachePositionMissing(v):
 				missing++
+			case t.laneParents && meta.LaneCacheParentsMissing(v):
+				noParents++
 			}
 
 			if first < 0 {
@@ -142,9 +155,16 @@ func (t *TxMetaCache) admitStrict(values [][]byte) error {
 	}
 
 	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, missing)
-	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed, bad-missing)
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonParentMissing, noParents)
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed, bad-missing-noParents)
 
-	return errors.NewProcessingError("txmeta cache refused %d of %d values without a valid own lane position under strict lane input, the first at %d", bad, len(values), first)
+	return errors.NewProcessingError("txmeta cache refused %d of %d values without valid lane positions under strict lane input, the first at %d", bad, len(values), first)
+}
+
+// hasParentPositions reports whether md carries what an entry needs for its parents: below
+// utxostore_laneMigration lanes nothing, at lanes one valid lane position per parent.
+func (t *TxMetaCache) hasParentPositions(md *meta.Data) bool {
+	return !t.laneParents || lane.TxPositions{Parents: md.ParentLanePositions}.HasParents(len(md.TxInpoints.ParentTxHashes))
 }
 
 // checkedGetter is a byte backend whose read tells a present entry that does not decode from a miss.
@@ -173,19 +193,29 @@ func (t *TxMetaCache) cacheGet(hash chainhash.Hash) (*meta.Data, bool, error) {
 }
 
 // readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
-// missing or invalid: such an entry can only have got in before strict input, and is an error, not
-// a miss.
-func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
-	if !t.laneStrict || lane.Valid(position) {
+// missing or invalid, and at utxostore_laneMigration lanes one without a valid position for each of
+// its parents: such an entry can only have got in before strict input, and is an error, not a miss.
+func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64, parents []uint64, parentCount int) error {
+	if !t.laneStrict {
 		return nil
 	}
 
-	lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing, 1)
+	reason, what := lane.StrictReasonOwnMissing, "own lane position"
+
+	if lane.Valid(position) {
+		if !t.laneParents || (lane.TxPositions{Parents: parents}).HasParents(parentCount) {
+			return nil
+		}
+
+		reason, what = lane.StrictReasonParentMissing, "lane position for each parent"
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, reason, 1)
 
 	// Evicted, so a later read misses and goes to the store instead of failing again.
 	t.cache.Del(hash[:])
 
-	return errors.NewProcessingError("txmeta cache entry for %s has no valid own lane position under strict lane input", hash)
+	return errors.NewProcessingError("txmeta cache entry for %s has no valid %s under strict lane input", hash, what)
 }
 
 // CreatingConflictEvictor forwards recovery eviction through the cache wrapper.
@@ -337,6 +367,7 @@ func NewTxMetaCache(
 			return nil, errors.NewProcessingError("error creating pointer cache", err)
 		}
 
+		pc.parents = tSettings.UtxoStore.LaneMigration.StoresReorgFiles()
 		cache = pc
 	} else if bucketType == Lockfree {
 		lc, err := NewLaneCache(maxMB * 1024 * 1024)
@@ -344,7 +375,7 @@ func NewTxMetaCache(
 			return nil, errors.NewProcessingError("error creating lock-free cache", err)
 		}
 
-		cache = &lockFreeBackend{cache: lc, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
+		cache = &lockFreeBackend{cache: lc, positions: tSettings.UtxoStore.LaneMigration.Stamps(), parents: tSettings.UtxoStore.LaneMigration.StoresReorgFiles()}
 	} else {
 		LogCacheConfig(logger, BucketsCount, MapInitialCapacity)
 
@@ -353,7 +384,7 @@ func NewTxMetaCache(
 			return nil, errors.NewProcessingError("error creating cache", err)
 		}
 
-		cache = &improvedCacheBackend{cache: c, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
+		cache = &improvedCacheBackend{cache: c, positions: tSettings.UtxoStore.LaneMigration.Stamps(), parents: tSettings.UtxoStore.LaneMigration.StoresReorgFiles()}
 	}
 
 	const percentageOfGlobalBlockHeightRetentionToKeep = 10
@@ -375,6 +406,7 @@ func NewTxMetaCache(
 		tombstones:                    newTombstones(tSettings.SubtreeValidation.TxMetaTombstoneWindow, time.Now),
 		laneShadow:                    tSettings.UtxoStore.LaneMigration.Stamps(),
 		laneStrict:                    tSettings.UtxoStore.LaneStrict(),
+		laneParents:                   tSettings.UtxoStore.LaneMigration.StoresReorgFiles(),
 	}
 
 	if bucketType == Pointer {
@@ -405,6 +437,12 @@ func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
 		lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, 1)
 
 		return errors.NewProcessingError("txmeta cache refused %s without a valid own lane position under strict lane input", hash)
+	}
+
+	if !t.hasParentPositions(txMeta) {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonParentMissing, 1)
+
+		return errors.NewProcessingError("txmeta cache refused %s without a valid lane position for each parent under strict lane input", hash)
 	}
 
 	if t.skipTombstoned(hash[:]) {
@@ -659,8 +697,9 @@ const (
 )
 
 type intoCarver struct {
-	parents []chainhash.Hash
-	vouts   []uint32
+	parents   []chainhash.Hash
+	vouts     []uint32
+	positions []uint64 // parents' lane positions, at utxostore_laneMigration lanes only
 }
 
 var intoCarverPool = sync.Pool{
@@ -679,6 +718,16 @@ func (cv *intoCarver) take(needP, needV int) ([]chainhash.Hash, []uint32) {
 	}
 
 	return cv.parents, cv.vouts
+}
+
+// takePositions returns room for at least n parent lane positions, starting a new
+// chunk when the current one is too short.
+func (cv *intoCarver) takePositions(n int) []uint64 {
+	if n > len(cv.positions) {
+		cv.positions = make([]uint64, max(n, intoParentChunk))
+	}
+
+	return cv.positions
 }
 
 // advance marks np parents and nv vouts as handed out.
@@ -764,9 +813,15 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 		}
 
 		entry := sc.raw[sp[0]:sp[1]]
-		parents, vouts := carver.take(metaArenaNeed(entry))
+		needParents, needVouts, needPositions := metaArenaNeed(entry)
+		parents, vouts := carver.take(needParents, needVouts)
 
-		m, np, nv, err := decodeCachedMeta(entry, parents, vouts)
+		var positions []uint64
+		if t.laneParents {
+			positions = carver.takePositions(needPositions)
+		}
+
+		m, np, nv, err := decodeCachedMeta(entry, parents, vouts, positions)
 		if err != nil {
 			t.cache.Del(hashes[i][:])
 
@@ -783,7 +838,7 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 			continue
 		}
 
-		if err = t.readStrict(&hashes[i], m.LanePosition); err != nil {
+		if err = t.readStrict(&hashes[i], m.LanePosition, m.ParentLanePositions, len(m.TxInpoints.ParentTxHashes)); err != nil {
 			refuse(i, err)
 
 			continue
@@ -801,6 +856,7 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 		}
 
 		carver.advance(np, nv)
+		carver.positions = carver.positions[len(m.ParentLanePositions):]
 		out[i], found[i] = m, true
 		hits++
 	}
@@ -885,11 +941,12 @@ func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *m
 
 			*data = *cached
 			data.TxInpoints = inpoints
+			data.ParentLanePositions = slices.Clone(cached.ParentLanePositions)
 		} else {
 			*data = *cached
 		}
 
-		if err := t.readStrict(hash, data.LanePosition); err != nil {
+		if err := t.readStrict(hash, data.LanePosition, data.ParentLanePositions, len(data.TxInpoints.ParentTxHashes)); err != nil {
 			return err
 		}
 
@@ -915,7 +972,8 @@ fromStore:
 	// it: an entry without the position would be a hit that leaves the transaction out of its
 	// subtree's lane bitmaps. Every GetMeta for the transaction reads the store until a read that
 	// names fields.LanePosition, subtree validation's BatchDecorate, caches it with its position.
-	if len(data.BlockIDs) == 0 && !data.Conflicting && (!t.laneShadow || lane.Valid(data.LanePosition)) {
+	// At lanes the same holds for the parents' positions.
+	if len(data.BlockIDs) == 0 && !data.Conflicting && (!t.laneShadow || lane.Valid(data.LanePosition)) && t.hasParentPositions(data) {
 		// don't return errors from SetCache, as it is not critical if the cache fails to set
 		_ = t.SetCache(hash, data)
 	}
@@ -1057,6 +1115,11 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 			continue
 		}
 
+		// The same at lanes for the parents' positions.
+		if !t.hasParentPositions(data.Data) {
+			continue
+		}
+
 		if len(data.Data.TxInpoints.ParentTxHashes) > 48 {
 			t.logger.Warnf("stored tx meta maybe too big for txmeta cache, size: %d, parent hash count: %d", data.Data.SizeInBytes, len(data.Data.TxInpoints.ParentTxHashes))
 		}
@@ -1064,8 +1127,8 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		// Serialize into a pooled buffer; the cache copies it on insert.
 		bufPtr := metaBytesBufPool.Get().(*[]byte)
 
-		// The cache form: MetaBytes, and the own lane position when the read asked for it.
-		txMetaBytes, err := data.Data.CacheBytesInto((*bufPtr)[:0])
+		// The cache form: MetaBytes, and the lane positions when the read asked for them.
+		txMetaBytes, err := cacheFormInto(data.Data, t.laneParents, (*bufPtr)[:0])
 		if err != nil {
 			putMetaBytesBuf(bufPtr)
 
@@ -1623,11 +1686,32 @@ func (t *TxMetaCache) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight
 
 	// add to cache, but only if the blockIDs have not been set
 	if len(txMeta.BlockIDs) == 0 && !txMeta.Conflicting {
-		// don't return errors from SetCache, as it is not critical if the cache fails to set
-		_ = t.SetCache(txHash, txMeta)
+		if cached, ok := t.withParentPositions(tx, txMeta, options.ParentLanePositions, spends); ok {
+			// don't return errors from SetCache, as it is not critical if the cache fails to set
+			_ = t.SetCache(txHash, cached)
+		}
 	}
 
 	return txMeta, spends, nil
+}
+
+// withParentPositions returns md as SpendAndCreate and SpendAndCreateMulti cache it. Below
+// utxostore_laneMigration lanes that is md. At lanes it is a copy holding one lane position per
+// parent, from the create's options or from the spends' answers, and false when neither holds them,
+// when nothing is cached.
+func (t *TxMetaCache) withParentPositions(tx *bt.Tx, md *meta.Data, parents []uint64, spends []*utxo.Spend) (*meta.Data, bool) {
+	if t.hasParentPositions(md) {
+		return md, true
+	}
+
+	if parents == nil {
+		parents = utxo.SpendLanePositions(tx, spends)
+	}
+
+	cached := *md
+	cached.ParentLanePositions = parents
+
+	return &cached, t.hasParentPositions(&cached)
 }
 
 // SpendAndCreateMulti forwards the list to the underlying store, never to
@@ -1658,7 +1742,10 @@ func (t *TxMetaCache) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blo
 		}
 
 		if len(r.Meta.BlockIDs) == 0 && !r.Meta.Conflicting {
-			_ = t.SetCache(txHash, r.Meta)
+			// The options' positions are one transaction's, so a list takes them from its spends.
+			if cached, ok := t.withParentPositions(txs[i], r.Meta, nil, r.Spends); ok {
+				_ = t.SetCache(txHash, cached)
+			}
 		}
 	}
 

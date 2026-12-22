@@ -266,6 +266,13 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 		oneByOneFields = append(append(make([]fields.FieldName, 0, len(utxo.MetaFields)+1), utxo.MetaFields...), fields.LanePosition)
 	}
 
+	// At lanes it gives the parents' lane positions too, for the subtree's lane positions file,
+	// which a read that bypasses the cache does not build.
+	if u.laneParents() && !skipCachePopulation {
+		decorateFields = append(decorateFields, fields.ParentLanePositions)
+		oneByOneFields = append(oneByOneFields, fields.ParentLanePositions)
+	}
+
 	var missed atomic.Int32
 
 	// Conflicting transactions are collected by whichever batch decorates them
@@ -358,14 +365,15 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 						}
 
 						txMetaSlice[data.Idx] = metaSliceItem{
-							fee:          data.Data.Fee,
-							sizeInBytes:  data.Data.SizeInBytes,
-							coinbase:     data.Data.IsCoinbase,
-							conflicting:  data.Data.Conflicting,
-							creating:     data.Data.Creating,
-							isSet:        true,
-							txInpoints:   data.Data.TxInpoints,
-							lanePosition: data.Data.LanePosition,
+							fee:             data.Data.Fee,
+							sizeInBytes:     data.Data.SizeInBytes,
+							coinbase:        data.Data.IsCoinbase,
+							conflicting:     data.Data.Conflicting,
+							creating:        data.Data.Creating,
+							isSet:           true,
+							txInpoints:      data.Data.TxInpoints,
+							lanePosition:    data.Data.LanePosition,
+							parentPositions: data.Data.ParentLanePositions,
 						}
 
 						// if the tx is conflicting, we need to check if it is conflicting on the current chain
@@ -457,14 +465,15 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 								}
 
 								txMetaSlice[i+j] = metaSliceItem{
-									fee:          txMeta.Fee,
-									sizeInBytes:  txMeta.SizeInBytes,
-									coinbase:     txMeta.IsCoinbase,
-									conflicting:  txMeta.Conflicting,
-									creating:     txMeta.Creating,
-									isSet:        true,
-									txInpoints:   txMeta.TxInpoints,
-									lanePosition: txMeta.LanePosition,
+									fee:             txMeta.Fee,
+									sizeInBytes:     txMeta.SizeInBytes,
+									coinbase:        txMeta.IsCoinbase,
+									conflicting:     txMeta.Conflicting,
+									creating:        txMeta.Creating,
+									isSet:           true,
+									txInpoints:      txMeta.TxInpoints,
+									lanePosition:    txMeta.LanePosition,
+									parentPositions: txMeta.ParentLanePositions,
 								}
 
 								// The batched branch above collects these too; without it here,

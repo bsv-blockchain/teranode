@@ -49,8 +49,8 @@ const (
 	// written before the subtree file with the same expiry.
 	FileTypeSubtreeLaneBitmaps FileType = "subtreeLaneBitmaps"
 
-	// FileTypeSubtreeLanePositions holds the lane position of each node of a subtree, in node order
-	// (util/lane EncodeSubtreePositions), keyed by the subtree's hash.
+	// FileTypeSubtreeLanePositions holds the lane position of each node of a subtree, in node order,
+	// and then of each node's parents (util/lane EncodeSubtreeLanes), keyed by the subtree's hash.
 	FileTypeSubtreeLanePositions FileType = "subtreeLanePositions"
 
 	// FileTypeLaneProof is a block's proof file: its subtrees in block order, each with the lane

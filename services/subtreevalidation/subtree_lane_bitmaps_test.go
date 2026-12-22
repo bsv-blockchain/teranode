@@ -1,17 +1,21 @@
 package subtreevalidation
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -29,6 +33,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -136,7 +141,7 @@ func TestStoreSubtreeFiles_WritesLaneBitmapsBeforeTheSubtree(t *testing.T) {
 				bitmaps = &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: lane.LaneBitmaps{7: bitmapOfPositions(1, 2)}}
 			}
 
-			require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, tc.positions))
+			require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, tc.positions, noParents(tc.positions)))
 
 			types := make([]fileformat.FileType, 0, len(store.writes))
 			for _, w := range store.writes {
@@ -160,7 +165,7 @@ func TestStoreSubtreeFiles_WritesLaneBitmapsBeforeTheSubtree(t *testing.T) {
 				data, err := store.Get(ctx, root[:], fileformat.FileTypeSubtreeLanePositions)
 				require.NoError(t, err)
 
-				got, err := lane.SubtreePositionsFor(data, st)
+				got, err := lane.SubtreeOwnPositionsFor(data, st)
 				require.NoError(t, err)
 				require.Equal(t, tc.positions, got)
 			}
@@ -194,7 +199,7 @@ func TestStoreSubtreeFiles_WaitsForTheLaneFilesOnAnEarlyReturn(t *testing.T) {
 				positions = []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}
 			}
 
-			require.Error(t, server.storeSubtreeFiles(context.Background(), gocore.NewStat("test"), root, st, m, bitmaps, positions))
+			require.Error(t, server.storeSubtreeFiles(context.Background(), gocore.NewStat("test"), root, st, m, bitmaps, positions, noParents(positions)))
 
 			store.mu.Lock()
 			defer store.mu.Unlock()
@@ -205,24 +210,24 @@ func TestStoreSubtreeFiles_WaitsForTheLaneFilesOnAnEarlyReturn(t *testing.T) {
 	}
 }
 
-// A positions or meta file the store refuses fails the call, so the subtree is not stored. Positions
-// that cannot be encoded leave it stored without the file. Each counts once, and none below lanes.
-func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtreeOnlyWhenTheStoreRefusesIt(t *testing.T) {
+// A positions or meta file the store refuses fails the call, as positions that cannot be encoded
+// do, so the subtree is not stored without them. Each counts once, and none below lanes.
+func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtree(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		refuse        fileformat.FileType
 		positions     []uint64
 		file          string
 		reason        string
-		wantStopped   bool
+		wantErr       error
 		wantCounted   float64
 		wantPositions bool // the positions file is in the store afterwards
 	}{
-		{"the store refuses it", fileformat.FileTypeSubtreeLanePositions, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFilePositions, lane.ReorgFileWriteFailed, true, 1, false},
-		{"the store refuses the meta", fileformat.FileTypeSubtreeMeta, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFileMeta, lane.ReorgFileWriteFailed, true, 1, true},
-		{"the store refuses the meta below lanes", fileformat.FileTypeSubtreeMeta, nil, lane.ReorgFileMeta, lane.ReorgFileWriteFailed, true, 0, false},
-		{"a later node has no position", "", []uint64{lane.Pack(7, 1), 0}, lane.ReorgFilePositions, lane.ReorgFileBuildFailed, false, 1, false},
-		{"a first node that is not the placeholder has no position", "", []uint64{0, lane.Pack(7, 2)}, lane.ReorgFilePositions, lane.ReorgFileBuildFailed, false, 1, false},
+		{"the store refuses it", fileformat.FileTypeSubtreeLanePositions, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFilePositions, lane.ReorgFileWriteFailed, errors.ErrStorageError, 1, false},
+		{"the store refuses the meta", fileformat.FileTypeSubtreeMeta, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFileMeta, lane.ReorgFileWriteFailed, errors.ErrStorageError, 1, true},
+		{"the store refuses the meta below lanes", fileformat.FileTypeSubtreeMeta, nil, lane.ReorgFileMeta, lane.ReorgFileWriteFailed, errors.ErrStorageError, 0, false},
+		{"a later node has no position", "", []uint64{lane.Pack(7, 1), 0}, lane.ReorgFilePositions, lane.ReorgFileBuildFailed, errors.ErrProcessing, 1, false},
+		{"a first node that is not the placeholder has no position", "", []uint64{0, lane.Pack(7, 2)}, lane.ReorgFilePositions, lane.ReorgFileBuildFailed, errors.ErrProcessing, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -235,16 +240,13 @@ func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtreeOnlyWhenTheStoreR
 
 			before := laneReorgFileFailures(t, tc.file, tc.reason)
 
-			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, nil, tc.positions)
-			if tc.wantStopped {
-				require.ErrorIs(t, err, errors.ErrStorageError)
-			} else {
-				require.NoError(t, err)
-			}
+			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, nil, tc.positions, noParents(tc.positions))
+			require.ErrorIs(t, err, tc.wantErr)
+			require.False(t, errors.Is(err, errors.ErrSubtreeInvalid), "the peer is not blamed")
 
 			exists, err := store.Exists(ctx, root[:], fileformat.FileTypeSubtree)
 			require.NoError(t, err)
-			require.Equal(t, !tc.wantStopped, exists, "the subtree is stored only when the file could not be built")
+			require.False(t, exists, "the subtree is not stored without the file")
 
 			exists, err = store.Exists(ctx, root[:], fileformat.FileTypeSubtreeLanePositions)
 			require.NoError(t, err)
@@ -304,7 +306,7 @@ func TestStoreSubtreeFiles_KeepsLaneBitmapsAlreadyThere(t *testing.T) {
 
 	writeFailed := laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed)
 
-	require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil))
+	require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil, nil))
 
 	got, err := store.Get(ctx, root[:], fileformat.FileTypeSubtreeLaneBitmaps)
 	require.NoError(t, err)
@@ -700,7 +702,7 @@ func TestStoreSubtreeFiles_ALaneBitmapsFailureStopsTheSubtreeOnlyWhenTheStoreRef
 
 			writeFailed := laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed)
 
-			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: tc.lanes}, nil)
+			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: tc.lanes}, nil, nil)
 			if tc.wantStopped {
 				require.ErrorIs(t, err, errors.ErrStorageError)
 			} else {
@@ -860,7 +862,7 @@ func TestStoreSubtreeFiles_ADatabaseRestartMidSubtreeFailsItUntilTheNextValidati
 	writeFailed := laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed)
 
 	// the bitmaps write fails while the database is down, so the subtree is not stored
-	err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil)
+	err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil, nil)
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.Equal(t, writeFailed+1, laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed))
 
@@ -877,7 +879,7 @@ func TestStoreSubtreeFiles_ADatabaseRestartMidSubtreeFailsItUntilTheNextValidati
 	// A later validation, once the database is back, stores both. One that meets a connection
 	// the restart broke fails as the first did, and is followed by another, as in service.
 	for attempt := 1; ; attempt++ {
-		if err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil); err == nil || attempt == 5 {
+		if err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil, nil); err == nil || attempt == 5 {
 			break
 		}
 
@@ -970,7 +972,16 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 				inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
 				require.NoError(t, err)
 
-				require.NoError(t, cache.SetCache(tx.TxIDChainHash(), &meta.Data{Fee: 1, SizeInBytes: 1, TxInpoints: inpoints, LanePosition: position}))
+				md := &meta.Data{Fee: 1, SizeInBytes: 1, TxInpoints: inpoints, LanePosition: position}
+
+				// At lanes an entry also holds its parents' positions.
+				if c.mode == settings.LaneMigrationLanes {
+					for range inpoints.ParentTxHashes {
+						md.ParentLanePositions = append(md.ParentLanePositions, lane.Pack(1, 1))
+					}
+				}
+
+				require.NoError(t, cache.SetCache(tx.TxIDChainHash(), md))
 			}
 
 			// A block's first subtree: the coinbase placeholder, which has no position yet and is
@@ -999,7 +1010,7 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 
-				positions, err := lane.SubtreePositionsFor(positionsData, st)
+				positions, err := lane.SubtreeOwnPositionsFor(positionsData, st)
 				require.NoError(t, err)
 				require.Equal(t, c.wantFile, positions, "the members' positions in node order")
 			}
@@ -1159,4 +1170,572 @@ func laneTxsWithoutPosition(t *testing.T) float64 {
 	}
 
 	return 0
+}
+
+// noParents gives each of positions' nodes no parents, nil for nil.
+func noParents(positions []uint64) [][]uint64 {
+	if positions == nil {
+		return nil
+	}
+
+	return make([][]uint64, len(positions))
+}
+
+// parentLaneStore records the metadata reads made of its store, and answers a batched read with
+// stub's metadata for the transactions it holds.
+type parentLaneStore struct {
+	utxo.Store
+
+	stub map[chainhash.Hash]*meta.Data
+
+	mu    sync.Mutex
+	reads []string
+}
+
+func (s *parentLaneStore) record(call string, f []fields.FieldName) {
+	names := make([]string, 0, len(f))
+
+	for _, name := range f {
+		if name == fields.LanePosition || name == fields.ParentLanePositions {
+			names = append(names, string(name))
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.reads = append(s.reads, call+"("+strings.Join(names, ",")+")")
+}
+
+func (s *parentLaneStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	s.record("Get", f)
+
+	return s.Store.Get(ctx, hash, f...)
+}
+
+func (s *parentLaneStore) GetMeta(ctx context.Context, hash *chainhash.Hash, md *meta.Data) error {
+	s.record("GetMeta", nil)
+
+	return s.Store.GetMeta(ctx, hash, md)
+}
+
+func (s *parentLaneStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, f ...fields.FieldName) error {
+	s.record("BatchDecorate", f)
+
+	if err := s.Store.BatchDecorate(ctx, items, f...); err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if md, ok := s.stub[item.Hash]; ok {
+			item.Data, item.Err = md, nil
+		}
+	}
+
+	return nil
+}
+
+func (s *parentLaneStore) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	reads := s.reads
+	s.reads = nil
+
+	return reads
+}
+
+// parentPositionValidator validates as its validator does and gives the answer the positions a
+// validator at lanes gives, its own and its parents', for the transactions it holds.
+type parentPositionValidator struct {
+	validator.Interface
+
+	sql     *utxosql.Store
+	own     map[chainhash.Hash]uint64
+	parents map[chainhash.Hash][]uint64
+}
+
+func (p *parentPositionValidator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, height uint32, opts *validator.Options) (*meta.Data, error) {
+	md, err := p.Interface.ValidateWithOptions(ctx, tx, height, opts)
+	if md != nil {
+		md.LanePosition = p.own[*tx.TxIDChainHash()]
+		md.ParentLanePositions = p.parents[*tx.TxIDChainHash()]
+
+		// The record the validator created holds its own position.
+		if _, updateErr := p.sql.RawDB().ExecContext(ctx, "UPDATE transactions SET lane_position = $1 WHERE hash = $2",
+			lane.ToSigned(md.LanePosition), tx.TxIDChainHash()[:]); updateErr != nil {
+			return nil, updateErr
+		}
+	}
+
+	return md, err
+}
+
+// The places a transaction's metadata can come from when subtree validation builds a subtree.
+const (
+	fromCache     = "cache"
+	fromStore     = "store"
+	fromValidator = "validator"
+)
+
+// parentLaneFixture is a subtree of a coinbase placeholder and three transactions, at lanes: a
+// spends one outside parent, b two (one of them twice) and c spends a, which is in the subtree.
+type parentLaneFixture struct {
+	server  *Server
+	store   *parentLaneStore
+	sql     *utxosql.Store
+	cache   *txmetacache.TxMetaCache
+	blobs   blob.Store
+	outside []*bt.Tx
+	txs     []*bt.Tx
+	st      *subtreepkg.Subtree
+	own     []uint64
+	parents [][]uint64
+	answers *parentPositionValidator
+}
+
+func spendingTx(t *testing.T, outputs int, from ...*bt.UTXO) *bt.Tx {
+	t.Helper()
+
+	script, err := bscript.NewFromHexString("76a914000000000000000000000000000000000000000088ac")
+	require.NoError(t, err)
+
+	tx := bt.NewTx()
+
+	for _, u := range from {
+		u.LockingScript = script
+		u.Satoshis = 10_000
+
+		require.NoError(t, tx.FromUTXOs(u))
+	}
+
+	for _, input := range tx.Inputs {
+		input.UnlockingScript = &bscript.Script{0x51}
+	}
+
+	for range outputs {
+		tx.AddOutput(&bt.Output{Satoshis: 1_000, LockingScript: script})
+	}
+
+	return tx
+}
+
+func output(tx *bt.Tx, vout uint32) *bt.UTXO {
+	return &bt.UTXO{TxIDHash: tx.TxIDChainHash(), Vout: vout}
+}
+
+func newParentLaneFixture(t *testing.T, batched bool, mode ...settings.LaneMigration) *parentLaneFixture {
+	t.Helper()
+
+	InitPrometheusMetrics()
+
+	utxoStore, validatorClient, txStore, subtreeStore, blockchainClient, deferFunc := setup(t)
+	t.Cleanup(deferFunc)
+
+	sqlStore, ok := utxoStore.(*utxosql.Store)
+	require.True(t, ok)
+
+	f := &parentLaneFixture{store: &parentLaneStore{Store: utxoStore}, sql: sqlStore, blobs: subtreeStore}
+
+	for i := range 3 {
+		funding := chainhash.HashH([]byte{byte(i)})
+		f.outside = append(f.outside, spendingTx(t, 2, &bt.UTXO{TxIDHash: &funding}))
+	}
+
+	a := spendingTx(t, 1, output(f.outside[0], 0))
+	b := spendingTx(t, 1, output(f.outside[1], 0), output(f.outside[2], 0), output(f.outside[1], 1))
+	f.txs = []*bt.Tx{a, b, spendingTx(t, 1, output(a, 0))}
+
+	f.own = []uint64{lane.None, lane.Pack(9, 40), lane.Pack(3, 20), lane.Pack(7, 12)}
+	outside := []uint64{lane.Pack(1, 5), lane.Pack(2, 6), lane.Pack(2, 7)}
+	f.parents = [][]uint64{nil, {outside[0]}, {outside[1], outside[2]}, {f.own[1]}}
+
+	f.answers = &parentPositionValidator{Interface: validatorClient, sql: sqlStore, own: map[chainhash.Hash]uint64{}, parents: map[chainhash.Hash][]uint64{}}
+
+	for i, tx := range f.outside {
+		f.create(t, tx)
+		f.setOwn(t, tx, outside[i])
+	}
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.SubtreeValidation.TxMetaCacheEnabled = true
+	tSettings.SubtreeValidation.BatchMissingTransactions = batched
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	if len(mode) > 0 {
+		tSettings.UtxoStore.LaneMigration = mode[0]
+	}
+
+	nilConsumer := &kafka.KafkaConsumerGroup{}
+
+	server, err := New(context.Background(), ulogger.TestLogger{}, tSettings, subtreeStore, txStore, f.store, f.answers, blockchainClient, nilConsumer, nilConsumer, nil, nil)
+	require.NoError(t, err)
+
+	f.server = server
+	f.cache, ok = server.utxoStore.(*txmetacache.TxMetaCache)
+	require.True(t, ok)
+
+	f.st, err = subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, f.st.AddCoinbaseNode())
+
+	for _, tx := range f.txs {
+		require.NoError(t, f.st.AddNode(*tx.TxIDChainHash(), 1, 0))
+	}
+
+	data := subtreepkg.NewSubtreeData(f.st)
+	for i, tx := range f.txs {
+		require.NoError(t, data.AddTx(tx, i+1))
+	}
+
+	dataBytes, err := data.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(context.Background(), f.st.RootHash()[:], fileformat.FileTypeSubtreeData, dataBytes))
+
+	return f
+}
+
+func (f *parentLaneFixture) create(t *testing.T, tx *bt.Tx, opts ...utxo.CreateOption) {
+	t.Helper()
+
+	_, _, err := f.sql.SpendAndCreate(context.Background(), tx, 0, append(opts, utxo.WithCreateOnly())...)
+	require.NoError(t, err)
+}
+
+func (f *parentLaneFixture) set(t *testing.T, column string, tx *bt.Tx, value any) {
+	t.Helper()
+
+	res, err := f.sql.RawDB().ExecContext(context.Background(),
+		"UPDATE transactions SET "+column+" = $1 WHERE hash = $2", value, tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
+func (f *parentLaneFixture) setOwn(t *testing.T, tx *bt.Tx, position uint64) {
+	t.Helper()
+
+	f.set(t, "lane_position", tx, lane.ToSigned(position))
+}
+
+// setCopy writes a record's copy of its parents' positions: no create of the SQL store does.
+func (f *parentLaneFixture) setCopy(t *testing.T, tx *bt.Tx, positions []uint64) {
+	t.Helper()
+
+	f.set(t, "parent_lane_positions", tx, lane.AppendPositions(nil, positions))
+}
+
+// give puts transaction i where validation will find it.
+func (f *parentLaneFixture) give(t *testing.T, i int, source string, opts ...utxo.CreateOption) {
+	t.Helper()
+
+	tx, own, parents := f.txs[i], f.own[i+1], f.parents[i+1]
+
+	switch source {
+	case fromCache:
+		inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
+		require.NoError(t, err)
+		require.NoError(t, f.cache.SetCache(tx.TxIDChainHash(), &meta.Data{Fee: 1, SizeInBytes: 1, TxInpoints: inpoints, LanePosition: own, ParentLanePositions: parents}))
+	case fromStore:
+		f.create(t, tx, opts...)
+		f.setOwn(t, tx, own)
+		f.setCopy(t, tx, parents)
+	case fromValidator:
+		f.answers.own[*tx.TxIDChainHash()] = own
+		f.answers.parents[*tx.TxIDChainHash()] = parents
+	}
+}
+
+func (f *parentLaneFixture) validate() error {
+	hashes := make([]chainhash.Hash, 1, 1+len(f.txs))
+	hashes[0] = *subtreepkg.CoinbasePlaceholderHash
+
+	for _, tx := range f.txs {
+		hashes = append(hashes, *tx.TxIDChainHash())
+	}
+
+	_, err := f.server.ValidateSubtreeInternal(context.Background(), ValidateSubtree{
+		SubtreeHash: *f.st.RootHash(),
+		BaseURL:     "http://localhost:8000",
+		TxHashes:    hashes,
+		FromBlock:   true,
+	}, chaincfg.GenesisActivationHeight, nil, nil,
+		validator.WithSkipPolicyChecks(true), validator.WithCandidateParentMedianTime(uint32(time.Now().Unix())))
+
+	return err
+}
+
+// requireNoFiles checks that neither the subtree nor its positions file is stored.
+func (f *parentLaneFixture) requireNoFiles(t *testing.T) {
+	t.Helper()
+
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeLanePositions} {
+		exists, err := f.blobs.Exists(context.Background(), f.st.RootHash()[:], fileType)
+		require.NoError(t, err)
+		require.False(t, exists, "%s is not stored", fileType)
+	}
+}
+
+func (f *parentLaneFixture) requireFile(t *testing.T) {
+	t.Helper()
+
+	data, err := f.blobs.Get(context.Background(), f.st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
+	require.NoError(t, err)
+
+	own, err := lane.SubtreeOwnPositionsFor(data, f.st)
+	require.NoError(t, err)
+	require.Equal(t, f.own, own, "each node's own position, in node order")
+
+	parents, err := lane.ReadSubtreeParentPositions(bytes.NewReader(data), f.st, func(node int) int { return len(f.parents[node]) })
+	require.NoError(t, err)
+
+	for node := range f.parents {
+		require.Equal(t, f.parents[node], parents.Of(node), "node %d's parents' positions", node)
+	}
+}
+
+// At lanes the subtree's positions file holds each node's parents' positions wherever the node's
+// metadata came from, with no read of the store beyond the ones that find the metadata.
+func TestValidateSubtreeInternal_WritesParentLanePositions(t *testing.T) {
+	decorate := "BatchDecorate(" + string(fields.LanePosition) + "," + string(fields.ParentLanePositions) + ")"
+
+	for _, tc := range []struct {
+		name    string
+		sources [3]string
+		batched bool
+		reads   []string
+	}{
+		{name: "from the cache", sources: [3]string{fromCache, fromCache, fromCache}, batched: true},
+		{name: "from a batched store read", sources: [3]string{fromStore, fromStore, fromStore}, batched: true, reads: []string{decorate}},
+		{name: "from one-by-one store reads", sources: [3]string{fromStore, fromStore, fromStore}, reads: []string{decorate, decorate, decorate}},
+		{name: "from the validator's answer", sources: [3]string{fromValidator, fromValidator, fromValidator}, batched: true, reads: []string{decorate}},
+		{name: "a mix", sources: [3]string{fromCache, fromStore, fromValidator}, batched: true, reads: []string{decorate}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newParentLaneFixture(t, tc.batched)
+
+			for i, source := range tc.sources {
+				f.give(t, i, source)
+			}
+
+			f.store.take()
+			require.NoError(t, f.validate())
+			require.Equal(t, tc.reads, f.store.take())
+			f.requireFile(t)
+		})
+	}
+
+	// Below lanes the same reads name no parents' positions, and there is no file.
+	lanePosition := "BatchDecorate(" + string(fields.LanePosition) + ")"
+
+	for _, tc := range []struct {
+		name    string
+		mode    settings.LaneMigration
+		batched bool
+		reads   []string
+	}{
+		{"shadow, batched", settings.LaneMigrationShadow, true, []string{lanePosition}},
+		{"shadow, one by one", settings.LaneMigrationShadow, false, []string{lanePosition, lanePosition, lanePosition}},
+		{"off, batched", settings.LaneMigrationOff, true, []string{"BatchDecorate()"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newParentLaneFixture(t, tc.batched, tc.mode)
+
+			for i := range f.txs {
+				f.give(t, i, fromStore)
+			}
+
+			f.store.take()
+			require.NoError(t, f.validate())
+			require.Equal(t, tc.reads, f.store.take())
+
+			exists, err := f.blobs.Exists(context.Background(), f.st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
+			require.NoError(t, err)
+			require.False(t, exists)
+		})
+	}
+}
+
+// A node without a valid position for each parent stops the subtree from being stored, with an
+// error that is retried and not the peer's, and the next validation stores it once they are there.
+func TestValidateSubtreeInternal_AMissingParentLanePositionStoresNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// bad is b's copy, nil for none; b has two parents.
+		bad []uint64
+	}{
+		{name: "no copy"},
+		{name: "a copy one short", bad: []uint64{lane.Pack(2, 6)}},
+		{name: "a copy with a zero", bad: []uint64{lane.Pack(2, 6), lane.None}},
+	} {
+		for _, source := range []string{fromStore, fromValidator} {
+			t.Run(source+", "+tc.name, func(t *testing.T) {
+				f := newParentLaneFixture(t, true)
+				good := f.parents[2]
+
+				// From the validator the record does not exist, so it is validated again; from the
+				// store it does, and the copy is what changes.
+				f.give(t, 0, source)
+				f.give(t, 1, source)
+				f.give(t, 2, source)
+
+				if source == fromStore {
+					f.set(t, "parent_lane_positions", f.txs[1], lane.AppendPositions(nil, tc.bad))
+				} else {
+					f.answers.parents[*f.txs[1].TxIDChainHash()] = tc.bad
+				}
+
+				refused := lane.StrictRefusals("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+
+				err := f.validate()
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.False(t, errors.Is(err, errors.ErrSubtreeInvalid))
+				require.False(t, errors.Is(err, errors.ErrTxInvalid))
+				f.requireNoFiles(t)
+				require.Greater(t, lane.StrictRefusals("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonParentMissing), refused)
+
+				// The validator's create left the records, with no copy.
+				if source == fromValidator {
+					f.setCopy(t, f.txs[0], f.parents[1])
+					f.setCopy(t, f.txs[2], f.parents[3])
+				}
+
+				f.setCopy(t, f.txs[1], good)
+
+				require.NoError(t, f.validate())
+				f.requireFile(t)
+			})
+		}
+	}
+}
+
+// A transaction with more parents than one Aerospike record bin holds is read whole in the same
+// batched read as any other, and refused like any other when the read gives no list.
+func TestValidateSubtreeInternal_ATransactionWithVeryManyParents(t *testing.T) {
+	const count = 200_000
+
+	hashes := make([]chainhash.Hash, count)
+	positions := make([]uint64, count)
+
+	for i := range count {
+		hashes[i] = chainhash.HashH([]byte{byte(i), byte(i >> 8), byte(i >> 16)})
+		positions[i] = lane.Pack(2, uint64(i+1))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		copy    []uint64
+		wantErr bool
+	}{
+		{name: "the whole list", copy: positions},
+		{name: "no list", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newParentLaneFixture(t, true)
+
+			for i := range f.txs {
+				f.give(t, i, fromStore)
+			}
+
+			// one output of each parent, in the packed form: a count and then the vouts
+			vouts := make([]uint32, 2*count)
+			for i := range count {
+				vouts[2*i] = 1
+			}
+
+			inpoints := subtreepkg.NewTxInpointsFromPacked(hashes, vouts)
+
+			f.store.stub = map[chainhash.Hash]*meta.Data{
+				*f.txs[1].TxIDChainHash(): {Fee: 1, SizeInBytes: 1, TxInpoints: inpoints, LanePosition: f.own[2], ParentLanePositions: tc.copy},
+			}
+			f.parents[2] = tc.copy
+			f.store.take()
+
+			err := f.validate()
+			require.Equal(t, []string{
+				"BatchDecorate(" + string(fields.LanePosition) + "," + string(fields.ParentLanePositions) + ")",
+			}, f.store.take())
+
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				f.requireNoFiles(t)
+
+				return
+			}
+
+			require.NoError(t, err)
+			f.requireFile(t)
+		})
+	}
+}
+
+// A conflicting transaction's copy can be out of date, its parent deleted and created again since:
+// the block path takes the positions the parents' records hold now, and keeps the copy's for a
+// parent whose record gives none.
+func TestValidateSubtreeInternal_AConflictingTxTakesItsParentsCurrentPositions(t *testing.T) {
+	// b spends outside[1] and outside[2].
+	for _, tc := range []struct {
+		name string
+		// stale is b's copy, given its parents' current positions.
+		stale func(current []uint64) []uint64
+		// unpositioned says outside[1]'s record has no position.
+		unpositioned bool
+		wantErr      bool
+	}{
+		{name: "a parent created again", stale: func(current []uint64) []uint64 { return []uint64{lane.Pack(2, 99), current[1]} }},
+		{name: "no copy", stale: func([]uint64) []uint64 { return nil }},
+		{name: "a parent without a position, held by the copy", stale: func(current []uint64) []uint64 { return current }, unpositioned: true},
+		{name: "a parent without a position and no copy", stale: func([]uint64) []uint64 { return nil }, unpositioned: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newParentLaneFixture(t, true)
+
+			f.give(t, 0, fromStore)
+			f.give(t, 1, fromStore, utxo.WithConflicting(true))
+			f.give(t, 2, fromStore)
+			f.setCopy(t, f.txs[1], tc.stale(f.parents[2]))
+
+			if tc.unpositioned {
+				f.set(t, "lane_position", f.outside[1], nil)
+			}
+
+			err := f.validate()
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				f.requireNoFiles(t)
+
+				return
+			}
+
+			require.NoError(t, err)
+			f.requireFile(t)
+		})
+	}
+}
+
+// A parent read that lists another number of parents than the transaction's metadata, or none,
+// leaves its positions as they are.
+func TestTakeParentPositions(t *testing.T) {
+	held := []uint64{lane.Pack(1, 1), lane.Pack(1, 2)}
+
+	for _, tc := range []struct {
+		name string
+		read []uint64
+		want []uint64
+	}{
+		{"no read, as below lanes", nil, held},
+		{"a read for one parent too few", []uint64{lane.Pack(2, 1)}, held},
+		{"a read with a gap", []uint64{lane.Pack(2, 1), lane.None}, []uint64{lane.Pack(2, 1), lane.Pack(1, 2)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := metaSliceItem{
+				txInpoints:      subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{{1}, {2}}, []uint32{1, 0, 1, 0}),
+				parentPositions: slices.Clone(held),
+			}
+
+			takeParentPositions(&item, tc.read)
+			require.Equal(t, tc.want, item.parentPositions)
+		})
+	}
 }

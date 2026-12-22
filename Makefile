@@ -354,7 +354,6 @@ FUZZ_TARGETS = \
 	util/lane:FuzzDecodeDiskPayload \
 	util/lane:FuzzDecodeHoleData \
 	util/lane:FuzzCheckContainersMatchesValidate \
-	util/lane:FuzzDecodeSubtreePositions \
 	util/lane:FuzzReadSubtreeParentPositions \
 	util/lane:FuzzDecodeProofFile \
 	util/lane:FuzzDecodeSubtreeBitmaps \

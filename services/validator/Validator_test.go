@@ -3222,15 +3222,30 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 	var plain meta.Data
 	require.NoError(t, base.GetMeta(ctx, stored.TxIDChainHash(), &plain))
 
+	// no create of the SQL store writes a record's copy of its parents' positions
+	parentCopy := []uint64{lane.Pack(6, 7)}
+	_, err = base.RawDB().ExecContext(ctx, "UPDATE transactions SET parent_lane_positions = $1 WHERE hash = $2",
+		lane.AppendPositions(nil, parentCopy), stored.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	lanes := func(s utxostore.Store) *Validator {
+		v := laneShadowValidator(t, s)
+		v.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		return v
+	}
+
 	cases := []struct {
 		name         string
 		validator    func(utxostore.Store) *Validator
 		wantGets     int
 		wantGetMetas int
 		want         uint64
+		wantParents  []uint64
 	}{
-		{"shadow", func(s utxostore.Store) *Validator { return laneShadowValidator(t, s) }, 1, 0, lane.Pack(6, 1)},
-		{"off", func(s utxostore.Store) *Validator { return parentOutputsValidator(t, s) }, 0, 1, lane.None},
+		{"lanes", lanes, 1, 0, lane.Pack(6, 1), parentCopy},
+		{"shadow", func(s utxostore.Store) *Validator { return laneShadowValidator(t, s) }, 1, 0, lane.Pack(6, 1), nil},
+		{"off", func(s utxostore.Store) *Validator { return parentOutputsValidator(t, s) }, 0, 1, lane.None, nil},
 	}
 
 	for _, c := range cases {
@@ -3240,6 +3255,7 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 			data, err := c.validator(store).existingTxMeta(ctx, stored.TxIDChainHash())
 			require.NoError(t, err)
 			require.Equal(t, c.want, data.LanePosition)
+			require.Equal(t, c.wantParents, data.ParentLanePositions, "the record's copy, at lanes only")
 			require.Equal(t, c.wantGets, store.gets, "at shadow the position comes in the one read")
 			require.Equal(t, c.wantGetMetas, store.getMetas, "off reads as GetMeta, as before lane positions")
 
@@ -4121,13 +4137,27 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 			store.own = tc.own
 
 			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{tc.vout})
-			_, err := v.Validate(ctx, child, 201, WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithAddTXToBlockAssembly(true))
+			md, err := v.Validate(ctx, child, 201, WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithAddTXToBlockAssembly(true))
 			require.NoError(t, err)
+			require.Equal(t, tc.handedCopy, md.ParentLanePositions, "the answer carries them too, at lanes only")
 
 			require.Len(t, blockAssembly.storedTxs, 1)
 			require.Equal(t, tc.handed, blockAssembly.storedTxs[0].lanePosition)
 			require.Equal(t, tc.handedCopy, blockAssembly.storedTxs[0].parentPositions, "all parents' positions, at lanes only")
 			require.Equal(t, tc.handedParents, blockAssembly.storedTxs[0].unminedParents, "unmined parents' positions, under strict lane input only")
+
+			if !tc.lanes {
+				return
+			}
+
+			// A double spend stored as conflicting is answered with them too.
+			loser := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash(), *parent.TxIDChainHash()}, []uint32{tc.vout, tc.vout - 1})
+
+			md, err = v.Validate(ctx, loser, 201, WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithCreateConflicting(true))
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+			require.Equal(t, tc.handedCopy, md.ParentLanePositions)
+			require.True(t, store.created.Conflicting)
+			require.Equal(t, tc.handedCopy, store.created.ParentLanePositions, "and its record holds them")
 		})
 	}
 }

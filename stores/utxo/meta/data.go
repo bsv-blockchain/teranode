@@ -126,7 +126,8 @@ type Data struct {
 	// ParentLanePositions is the record's copy of its parents' lane positions
 	// (util/lane): one per distinct parent, in TxInpoints.ParentTxHashes order.
 	// A store returns it only when the caller names fields.ParentLanePositions.
-	// The values are as stored, unchecked. No serialized form carries it.
+	// The values are as stored, unchecked. Of the serialized forms only the txmeta cache form at
+	// utxostore_laneMigration lanes (LaneCacheBytesInto) carries it.
 	//
 	// Nil means the read found no copy, not that none exists anywhere. A record
 	// has none when it was created before lanes, on utxoset as mined at or below

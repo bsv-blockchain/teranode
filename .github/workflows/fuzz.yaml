@@ -139,8 +139,6 @@ jobs:
           - pkg: util/lane
             target: FuzzCheckContainersMatchesValidate
           - pkg: util/lane
-            target: FuzzDecodeSubtreePositions
-          - pkg: util/lane
             target: FuzzReadSubtreeParentPositions
           - pkg: util/lane
             target: FuzzDecodeProofFile

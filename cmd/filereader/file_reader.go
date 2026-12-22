@@ -692,7 +692,7 @@ func handleSubtreeLanePositions(br *bufio.Reader) error {
 		return errors.NewProcessingError(msgErrorReadingLanePositions, err)
 	}
 
-	root, positions, err := lane.DecodeSubtreePositions(b)
+	root, positions, parents, err := lane.DecodeSubtreeLanesSummary(b)
 	if err != nil {
 		fmt.Printf("Subtree lane positions REJECTED: %v\n", err)
 
@@ -701,6 +701,7 @@ func handleSubtreeLanePositions(br *bufio.Reader) error {
 
 	fmt.Printf("Subtree root hash: %s\n", root)
 	fmt.Printf(numTransactionsFormat, len(positions))
+	fmt.Printf("Parent positions: %d\n", parents)
 	fmt.Println("Checksum: OK")
 
 	if verbose {

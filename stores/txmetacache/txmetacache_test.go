@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -1673,7 +1674,14 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 
 							var err error
 
-							values[i], err = datas[i].CacheBytes()
+							// At lanes an entry also carries its parent's position.
+							if mode.migration.StoresReorgFiles() {
+								datas[i].ParentLanePositions = []uint64{lane.Pack(9, uint64(i)+1)}
+								values[i], err = datas[i].LaneCacheBytesInto(nil)
+							} else {
+								values[i], err = datas[i].CacheBytes()
+							}
+
 							require.NoError(t, err)
 						}
 
@@ -2021,4 +2029,197 @@ func TestTxMetaCache_ForwardsLockUnmined(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hashes, locked)
 	require.Empty(t, forkMined)
+}
+
+// spendingStore answers a create as a store at lanes does: metadata with no parents' positions, and
+// on each spend the position of the record it spent, or spendPosition 0 for none.
+type spendingStore struct {
+	utxo.Store
+
+	spendPosition uint64
+}
+
+func (s *spendingStore) answer(tx *bt.Tx) (*meta.Data, []*utxo.Spend, error) {
+	inpoints, err := subtree.NewTxInpointsFromTx(tx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	spends := make([]*utxo.Spend, len(tx.Inputs))
+	for i := range spends {
+		spends[i] = &utxo.Spend{ParentLanePosition: s.spendPosition}
+	}
+
+	return &meta.Data{Fee: 1, SizeInBytes: 1, TxInpoints: inpoints, LanePosition: lane.Pack(7, 3)}, spends, nil
+}
+
+func (s *spendingStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint32, _ ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	return s.answer(tx)
+}
+
+func (s *spendingStore) SpendAndCreateMulti(_ context.Context, txs []*bt.Tx, _ uint32, _ ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
+	results := make([]utxo.SpendAndCreateMultiResult, len(txs))
+
+	for i, tx := range txs {
+		md, spends, err := s.answer(tx)
+		if err != nil {
+			return nil, err
+		}
+
+		results[i] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxCreated, Meta: md, Spends: spends}
+	}
+
+	return results, nil
+}
+
+// At lanes every backend keeps each parent's position and hands it back, and an entry without one
+// for each parent is neither kept nor handed out.
+func TestTxMetaCache_LanesKeepTheParentPositions(t *testing.T) {
+	parents := []uint64{lane.Pack(3, 1), lane.Pack(4, 2)}
+
+	entry := func(positions []uint64) *meta.Data {
+		return &meta.Data{
+			Fee:                 1,
+			SizeInBytes:         250,
+			LanePosition:        lane.Pack(7, 11),
+			ParentLanePositions: positions,
+			TxInpoints:          subtree.NewTxInpointsFromPacked([]chainhash.Hash{mixedKey(99), mixedKey(98)}, []uint32{1, 0, 1, 0}),
+		}
+	}
+
+	for _, bt := range allBucketTypes {
+		t.Run(bt.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newLaneInputCache(t, bt.bucket, settings.LaneMigrationLanes, false)
+
+			viaSet, viaBytes := mixedKey(1), mixedKey(2)
+
+			require.NoError(t, c.SetCache(&viaSet, entry(parents)))
+
+			cached, err := entry(parents).LaneCacheBytesInto(nil)
+			require.NoError(t, err)
+			require.NoError(t, c.SetCacheFromBytes(viaBytes[:], cached))
+
+			out := make([]CachedMeta, 2)
+			found := make([]bool, 2)
+
+			hits, err := c.GetMetaCachedInto(ctx, []chainhash.Hash{viaSet, viaBytes}, nil, out, found)
+			require.NoError(t, err)
+			require.Equal(t, 2, hits)
+
+			for i := range out {
+				require.Equal(t, lane.Pack(7, 11), out[i].LanePosition)
+				require.Equal(t, parents, out[i].ParentLanePositions)
+			}
+
+			md := &meta.Data{}
+			require.NoError(t, c.GetMeta(ctx, &viaSet, md))
+			require.Equal(t, parents, md.ParentLanePositions)
+
+			// More parents than one decode chunk holds, so positions cross into a second one.
+			wide, positions := make([]chainhash.Hash, 40), make([]uint64, 40)
+			vouts := make([]uint32, 2*len(wide))
+
+			for i := range wide {
+				wide[i], positions[i], vouts[2*i] = mixedKey(uint64(1000+i)), lane.Pack(5, uint64(i+1)), 1
+			}
+
+			many := make([]chainhash.Hash, intoParentChunk/len(wide)+10)
+			for i := range many {
+				many[i] = mixedKey(uint64(2000 + i))
+				md := entry(positions)
+				md.TxInpoints = subtree.NewTxInpointsFromPacked(wide, vouts)
+				require.NoError(t, c.SetCache(&many[i], md))
+			}
+
+			manyOut, manyFound := make([]CachedMeta, len(many)), make([]bool, len(many))
+
+			hits, err = c.GetMetaCachedInto(ctx, many, nil, manyOut, manyFound)
+			require.NoError(t, err)
+			require.Equal(t, len(many), hits)
+
+			for i := range manyOut {
+				require.Equal(t, positions, manyOut[i].ParentLanePositions, "entry %d", i)
+			}
+
+			// Refused on the way in.
+			refused := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonParentMissing)
+			short := mixedKey(3)
+
+			require.Error(t, c.SetCache(&short, entry(parents[:1])))
+
+			ownOnly, err := entry(parents).CacheBytes()
+			require.NoError(t, err)
+			require.Error(t, c.SetCacheFromBytes(short[:], ownOnly))
+			require.InDelta(t, refused+2, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonParentMissing), 0)
+
+			_, ok := c.GetMetaCached(ctx, short)
+			require.False(t, ok)
+
+			// An entry that got past admission is refused when read, and evicted.
+			require.NoError(t, c.cache.SetFromBytes(short[:], ownOnly))
+
+			_, err = c.GetMetaCachedInto(ctx, []chainhash.Hash{short}, nil, out, found)
+			require.Error(t, err)
+			require.False(t, found[0])
+
+			_, ok = c.GetMetaCached(ctx, short)
+			require.False(t, ok, "evicted")
+
+			require.NoError(t, c.cache.SetFromBytes(short[:], ownOnly))
+			require.Error(t, c.GetMeta(ctx, &short, &meta.Data{}))
+		})
+	}
+}
+
+// At lanes the create wrappers cache the parents' positions the spends answered, and cache nothing
+// when a spend answered none.
+func TestTxMetaCache_LanesCacheWhatTheSpendsAnswered(t *testing.T) {
+	script := bscript.Script{0x51}
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: &chainhash.Hash{1}, LockingScript: &script, Satoshis: 10}))
+	tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: &script})
+
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		want     []uint64
+	}{
+		{name: "every spend answered", position: lane.Pack(3, 1), want: []uint64{lane.Pack(3, 1)}},
+		{name: "a spend answered none"},
+	} {
+		for name, create := range map[string]func(c *TxMetaCache) error{
+			"SpendAndCreate": func(c *TxMetaCache) error {
+				md, _, err := c.SpendAndCreate(context.Background(), tx, 1)
+				require.Nil(t, md.ParentLanePositions, "the store's answer is left as it was")
+
+				return err
+			},
+			"SpendAndCreateMulti": func(c *TxMetaCache) error {
+				_, err := c.SpendAndCreateMulti(context.Background(), []*bt.Tx{tx}, 1)
+
+				return err
+			},
+		} {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				c := newLaneInputCache(t, Unallocated, settings.LaneMigrationLanes, false)
+				c.utxoStore = &spendingStore{Store: c.utxoStore, spendPosition: tc.position}
+
+				refused := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonParentMissing)
+
+				require.NoError(t, create(c))
+
+				cached, ok := c.GetMetaCached(context.Background(), *tx.TxIDChainHash())
+				require.Equal(t, tc.want != nil, ok)
+
+				if ok {
+					require.Equal(t, tc.want, cached.ParentLanePositions)
+				}
+
+				require.InDelta(t, refused, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonParentMissing), 0,
+					"a create with nothing to cache is not a refusal")
+			})
+		}
+	}
 }

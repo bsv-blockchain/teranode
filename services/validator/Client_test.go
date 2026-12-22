@@ -575,15 +575,15 @@ func boolPtr(b bool) *bool {
 }
 
 // laneServer is the validator's own gRPC server, behind a real loopback connection, answering
-// every validation with a record that holds position: what a remote validator at
-// utxostore_laneMigration shadow returns for a transaction it created.
-func laneServer(t *testing.T, position uint64) validator_api.ValidatorAPIClient {
+// every validation with a record that holds position and parents' positions: what a remote
+// validator at utxostore_laneMigration lanes returns for a transaction it created.
+func laneServer(t *testing.T, position uint64, parents ...uint64) validator_api.ValidatorAPIClient {
 	t.Helper()
 
 	server := NewServer(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), nil, nil, nil, nil, nil, nil, nil)
 	server.validator = &MockValidator{
 		ValidateFunc: func(context.Context, *bt.Tx) (*utxometa.Data, error) {
-			return &utxometa.Data{Fee: 1000, SizeInBytes: 250, LanePosition: position}, nil
+			return &utxometa.Data{Fee: 1000, SizeInBytes: 250, LanePosition: position, ParentLanePositions: parents}, nil
 		},
 	}
 
@@ -612,18 +612,20 @@ func laneServer(t *testing.T, position uint64) validator_api.ValidatorAPIClient 
 // useLocalValidator off left every transaction it validated out of the subtree's lane bitmaps.
 func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 	position := lane.Pack(8, 14)
+	parents := []uint64{lane.Pack(1, 2), lane.Pack(1, 3)}
 	tx := createTestTransaction(t)
 
 	t.Run("alone", func(t *testing.T) {
-		c := &Client{client: laneServer(t, position), logger: ulogger.TestLogger{}}
+		c := &Client{client: laneServer(t, position, parents...), logger: ulogger.TestLogger{}}
 
 		md, err := c.ValidateWithOptions(context.Background(), tx, 100, NewDefaultOptions())
 		require.NoError(t, err)
 		require.Equal(t, position, md.LanePosition)
+		require.Equal(t, parents, md.ParentLanePositions)
 	})
 
 	t.Run("in a batch", func(t *testing.T) {
-		c := &Client{client: laneServer(t, position), logger: ulogger.TestLogger{}}
+		c := &Client{client: laneServer(t, position, parents...), logger: ulogger.TestLogger{}}
 
 		group := completion.NewGroup(2)
 		batch := []*batchItem{
@@ -637,11 +639,12 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 		for i, item := range batch {
 			require.NoError(t, item.result.err, "item %d", i)
 			require.Equal(t, position, item.result.lanePosition, "item %d", i)
+			require.Equal(t, parents, item.result.parentPositions, "item %d", i)
 		}
 	})
 
 	t.Run("through the batcher", func(t *testing.T) {
-		c := &Client{client: laneServer(t, position), logger: ulogger.TestLogger{}, batchSize: 1}
+		c := &Client{client: laneServer(t, position, parents...), logger: ulogger.TestLogger{}, batchSize: 1}
 		c.batcher = batcher.New(1, 10*time.Millisecond, func(b []*batchItem) {
 			c.sendBatchToValidator(context.Background(), b)
 		}, true)
@@ -650,6 +653,7 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 		md, err := c.ValidateWithOptions(context.Background(), tx, 100, NewDefaultOptions())
 		require.NoError(t, err)
 		require.Equal(t, position, md.LanePosition)
+		require.Equal(t, parents, md.ParentLanePositions)
 	})
 
 	t.Run("retried alone after an oversized batch", func(t *testing.T) {
@@ -659,7 +663,7 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 					return nil, status.Error(codes.ResourceExhausted, "grpc: received message larger than max")
 				},
 				validateTxFunc: func(context.Context, *validator_api.ValidateTransactionRequest) (*validator_api.ValidateTransactionResponse, error) {
-					return &validator_api.ValidateTransactionResponse{Valid: true, Metadata: validBatchMetadata(), LanePosition: position}, nil
+					return &validator_api.ValidateTransactionResponse{Valid: true, Metadata: validBatchMetadata(), LanePosition: position, ParentLanePositions: parents}, nil
 				},
 			},
 			logger: ulogger.TestLogger{},
@@ -672,6 +676,7 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 		require.NoError(t, group.Wait(context.Background(), 0))
 		require.NoError(t, batch[0].result.err)
 		require.Equal(t, position, batch[0].result.lanePosition)
+		require.Equal(t, parents, batch[0].result.parentPositions)
 	})
 
 	t.Run("each batch item gets its own position", func(t *testing.T) {
@@ -681,13 +686,17 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 		batch := []*batchItem{{group: group}, {group: group}}
 
 		c.processBatchResponse(batch, &validator_api.ValidateTransactionBatchResponse{
-			Errors:        []*errors.TError{errors.Wrap(nil), errors.Wrap(nil)},
-			Metadata:      [][]byte{validBatchMetadata(), validBatchMetadata()},
-			LanePositions: []uint64{lane.Pack(8, 14), lane.Pack(9, 2)},
+			Errors:                   []*errors.TError{errors.Wrap(nil), errors.Wrap(nil)},
+			Metadata:                 [][]byte{validBatchMetadata(), validBatchMetadata()},
+			LanePositions:            []uint64{lane.Pack(8, 14), lane.Pack(9, 2)},
+			ParentLanePositions:      []uint64{lane.Pack(1, 2), lane.Pack(1, 3), lane.Pack(1, 4)},
+			ParentLanePositionCounts: []uint32{2, 1},
 		})
 		require.NoError(t, group.Wait(context.Background(), 0))
 		require.Equal(t, lane.Pack(8, 14), batch[0].result.lanePosition)
 		require.Equal(t, lane.Pack(9, 2), batch[1].result.lanePosition)
+		require.Equal(t, []uint64{lane.Pack(1, 2), lane.Pack(1, 3)}, batch[0].result.parentPositions)
+		require.Equal(t, []uint64{lane.Pack(1, 4)}, batch[1].result.parentPositions)
 	})
 
 	t.Run("a batch from a server built before the field", func(t *testing.T) {
@@ -703,5 +712,24 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 		require.NoError(t, group.Wait(context.Background(), 0))
 		require.NoError(t, batch[0].result.err, "no positions is not an error")
 		require.Zero(t, batch[0].result.lanePosition)
+		require.Nil(t, batch[0].result.parentPositions)
+	})
+
+	t.Run("parent counts that do not add up give none", func(t *testing.T) {
+		for _, counts := range [][]uint32{nil, {3}, {1}, {1, 1}} {
+			c := &Client{logger: ulogger.TestLogger{}}
+
+			group := completion.NewGroup(1)
+			batch := []*batchItem{{group: group}}
+
+			c.processBatchResponse(batch, &validator_api.ValidateTransactionBatchResponse{
+				Errors:                   []*errors.TError{errors.Wrap(nil)},
+				Metadata:                 [][]byte{validBatchMetadata()},
+				ParentLanePositions:      []uint64{lane.Pack(1, 2), lane.Pack(1, 3)},
+				ParentLanePositionCounts: counts,
+			})
+			require.NoError(t, group.Wait(context.Background(), 0))
+			require.Nil(t, batch[0].result.parentPositions, "counts %v", counts)
+		}
 	})
 }

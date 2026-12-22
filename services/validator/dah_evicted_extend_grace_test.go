@@ -446,8 +446,14 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 
 			lanetest.Install(t, lanetest.Options{RowlessTip: tc.rowless, TipHash: tipHash})
 
+			parentCopy := []uint64{lane.Pack(6, 7)}
 			if tc.migration == settings.LaneMigrationLanes {
+				// the grace judges the child by its own position, then the answer reads it with the copy
 				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+				if tc.want == "blessed" {
+					mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition, fields.ParentLanePositions}).
+						Return(&meta.Data{LanePosition: tc.position, ParentLanePositions: parentCopy}, nil)
+				}
 			}
 
 			got, err := v.validateInternal(context.Background(), tx, 100, &Options{})
@@ -456,6 +462,7 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 			case "blessed":
 				require.NoError(t, err)
 				require.NotNil(t, got)
+				require.Equal(t, parentCopy, got.ParentLanePositions)
 			case "missing":
 				require.ErrorIs(t, err, errors.ErrTxMissingParent)
 			case "retry":
