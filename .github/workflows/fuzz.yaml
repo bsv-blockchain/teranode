@@ -141,6 +141,8 @@ jobs:
           - pkg: util/lane
             target: FuzzDecodeSubtreePositions
           - pkg: util/lane
+            target: FuzzReadSubtreeParentPositions
+          - pkg: util/lane
             target: FuzzDecodeProofFile
           - pkg: util/lane
             target: FuzzDecodeSubtreeBitmaps
