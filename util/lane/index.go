@@ -1415,14 +1415,20 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 }
 
 // FinishRowsWithoutRows records that a block's mined step finished without adding rows. A folded
-// block held past the metadata window can then leave it on the next tip update.
-func (x *Index) FinishRowsWithoutRows(id uint32) {
+// block held past the metadata window can then leave it on the next tip update. It reports whether the
+// block was still waiting for rows.
+func (x *Index) FinishRowsWithoutRows(id uint32) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 
-	if b := x.blocks[id]; b != nil && !b.hasRows {
-		b.RowsPending = false
+	b := x.blocks[id]
+	if b == nil || b.hasRows || !b.RowsPending {
+		return false
 	}
+
+	b.RowsPending = false
+
+	return true
 }
 
 // loadRow parses one row. Rows come from the blockchain store, which checked them, so this parses
