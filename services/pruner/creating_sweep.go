@@ -808,7 +808,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 
 		// Read once per pass, before its in-pass retries, and never kept with a queued entry, so a
 		// later pass reads the parents again.
-		unminedParents, readParents, readErr := s.parentLanePositions(ctx, e.inpoints)
+		unminedParents, readErr := s.unminedParentLanePositions(ctx, e.inpoints)
 		if readErr != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
 			prunerCreatingSweepFailures.Inc()
@@ -821,14 +821,8 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		if s.storesReorgFiles() {
 			parents = e.parentLanePositions
 
-			// The record has no copy of more parents than the store keeps one for: the parents
-			// themselves, just read, have their positions.
-			if len(parents) == 0 {
-				parents = readParents
-			}
-
 			if !(lane.TxPositions{Parents: parents}).HasParents(len(e.inpoints.ParentTxHashes)) {
-				s.logger.Warnf("[pruner][creating-sweep][%d] %s has no lane position for each of its parents, in its record or theirs, leaving it locked for a later pass", blockHeight, e.hash)
+				s.logger.Warnf("[pruner][creating-sweep][%d] %s has no lane position for each of its parents in its record, leaving it locked for a later pass", blockHeight, e.hash)
 				prunerCreatingSweepFailures.Inc()
 
 				return false
@@ -877,16 +871,15 @@ func (s *Server) storesReorgFiles() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 }
 
-// parentLanePositions reads inpoints' parents under strict lane input and returns two lists in
-// TxInpoints parent order. unmined is what the validator hands block assembly for its running cap
-// (blockassembly.Store): the lane position of each parent whose record is still marked unmined, zero
-// for the others, or nil when there is none. Without it block assembly cannot hold a child of a
-// parent that is over the cap. all is the lane position of each parent, zero for one that is gone.
-// A parent that is gone counts as mined; a parent that cannot be read, or reads unmined with no
-// valid lane position, fails the call.
-func (s *Server) parentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) (unmined, all []uint64, err error) {
+// unminedParentLanePositions is what the validator hands block assembly for its running cap
+// (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents whose
+// record is still marked unmined, in TxInpoints parent order, zero for the others, or nil when there
+// is none. Without it block assembly cannot hold a child of a parent that is over the cap. A parent
+// that is gone counts as mined; a parent that cannot be read, or reads unmined with no valid lane
+// position, fails the call.
+func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) ([]uint64, error) {
 	if s.settings == nil || !s.settings.UtxoStore.LaneStrict() || len(inpoints.ParentTxHashes) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	reads := make([]*utxo.UnresolvedMetaData, len(inpoints.ParentTxHashes))
@@ -898,45 +891,39 @@ func (s *Server) parentLanePositions(ctx context.Context, inpoints subtree.TxInp
 	for chunk := range slices.Chunk(reads, creatingListReadBatch) {
 		// the Aerospike store's BatchDecorate does not stop for a cancelled context
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
 		if err := s.utxoStore.BatchDecorate(ctx, chunk, fields.UnminedSince, fields.LanePosition); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 
-	all = make([]uint64, len(reads))
+	var positions []uint64
 
 	for i, r := range reads {
 		switch {
 		case r.Err != nil && errors.Is(r.Err, errors.ErrTxNotFound):
 			continue
 		case r.Err != nil:
-			return nil, nil, errors.NewProcessingError("parent %s", r.Hash, r.Err)
+			return nil, errors.NewProcessingError("parent %s", r.Hash, r.Err)
 		case r.Data == nil:
-			return nil, nil, errors.NewProcessingError("parent %s read returned no record", r.Hash)
-		}
-
-		all[i] = r.Data.LanePosition
-
-		if r.Data.UnminedSince == 0 {
+			return nil, errors.NewProcessingError("parent %s read returned no record", r.Hash)
+		case r.Data.UnminedSince == 0:
 			continue
-		}
-
-		if !lane.Valid(r.Data.LanePosition) {
+		case !lane.Valid(r.Data.LanePosition):
 			// strict lane input: block assembly could not hold a child of this parent without it
-			return nil, nil, errors.NewProcessingError("parent %s is unmined with no valid lane position", r.Hash)
+			return nil, errors.NewProcessingError("parent %s is unmined with no valid lane position", r.Hash)
 		}
 
-		if unmined == nil {
-			unmined = make([]uint64, len(reads))
+		if positions == nil {
+			positions = make([]uint64, len(reads))
 		}
 
-		unmined[i] = r.Data.LanePosition
+		positions[i] = r.Data.LanePosition
 	}
 
-	return unmined, all, nil
+	return positions, nil
 }
 
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged

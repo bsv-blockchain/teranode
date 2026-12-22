@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/url"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -26,6 +28,7 @@ import (
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxostoresql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -89,10 +92,11 @@ type failedForkReorgBA struct {
 // atLanes puts the fixture at utxostore_laneMigration lanes with
 // blockassembly_storeTxInpointsForSubtreeMeta off and block assembly's subtrees 4 nodes long. Each
 // record has a lane position, A holds moreInA more txs beside a1, and a reset can reload. fastPath
-// is blockassembly_reorgFastPath.
+// is blockassembly_reorgFastPath. newStore, when set, is the UTXO store in place of sqlitememory.
 type atLanes struct {
 	moreInA  int
 	fastPath bool
+	newStore func(t *testing.T) laneTestStore
 }
 
 // newTestTx builds a record-ready transaction, distinct per tag.
@@ -100,7 +104,8 @@ func newTestTx(t *testing.T, tag byte) *bt.Tx {
 	t.Helper()
 
 	tx := bt.NewTx()
-	in := &bt.Input{PreviousTxOutIndex: uint32(tag), PreviousTxSatoshis: 5000000000, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{})}
+	// the Aerospike store takes an extended tx only
+	in := &bt.Input{PreviousTxOutIndex: uint32(tag), PreviousTxSatoshis: 5000000000, PreviousTxScript: bscript.NewFromBytes([]byte{0x51}), SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{})}
 	require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{tag}))
 	tx.Inputs = []*bt.Input{in}
 	tx.Outputs = []*bt.Output{{Satoshis: 1000, LockingScript: bscript.NewFromBytes([]byte{0x76, 0xa9, 0x14, tag, 0x00, 0x00, 0x00, 0x00, 0x88, 0xac})}}
@@ -233,12 +238,23 @@ func newFailedForkReorgBA(t *testing.T, lanes ...atLanes) *failedForkReorgBA {
 		tSettings.BlockAssembly.ReorgFastPath = lanes[0].fastPath
 	}
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///test")
-	require.NoError(t, err)
+	var (
+		utxoStore utxo.Store
+		sqlStore  bool
+	)
 
-	utxoStore, err := utxostoresql.New(ctx, logger, tSettings, utxoStoreURL)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
+	if len(lanes) > 0 && lanes[0].newStore != nil {
+		utxoStore = lanes[0].newStore(t)
+	} else {
+		utxoStoreURL, err := url.Parse("sqlitememory:///test")
+		require.NoError(t, err)
+
+		store, err := utxostoresql.New(ctx, logger, tSettings, utxoStoreURL)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+		utxoStore, sqlStore = store, true
+	}
 
 	storeURL, err := url.Parse("sqlitememory://")
 	require.NoError(t, err)
@@ -367,7 +383,10 @@ func newFailedForkReorgBA(t *testing.T, lanes ...atLanes) *failedForkReorgBA {
 	if len(lanes) > 0 {
 		takes := map[*model.BlockHeader][]*bt.Tx{f.parent: parents, f.tipA: f.inA, f.forkF: {f.f1}}
 		f.installLaneRows(t, localClient, takes, blockHeader1.HashPrevBlock, f.parent, f.tipA, f.forkF, f.forkF2)
-		f.utxo = &forkLaneWindow{Store: utxoStore, f: f, txs: append(append(slices.Clone(parents), f.inA...), f.f1)}
+
+		if sqlStore {
+			f.utxo = &forkLaneWindow{Store: utxoStore, f: f, txs: append(append(slices.Clone(parents), f.inA...), f.f1)}
+		}
 	}
 
 	newSubtreeChan := make(chan subtreeprocessor.NewSubtreeRequest, 100)
@@ -786,15 +805,28 @@ func fastPathApplied(t *testing.T) float64 {
 	return 0
 }
 
-// At lanes the subtrees a fork reorg rebuilds from the moved-back block's files are stored with
-// each tx's own lane position, which is what the next reorg reads.
+// At lanes the subtrees block assembly seals, before a fork reorg and again from the txs it returns,
+// hold each tx's and its parents' positions, which the next reorg reads and block validation judges
+// a peer's block of those subtrees by.
 func TestForkReorgAtLanes_StoresTheRebuiltSubtreesWithEachTxsPosition(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		fast bool
-	}{{"slow path", false}, {"fast path", true}} {
+		name  string
+		fast  bool
+		store func(t *testing.T) laneTestStore
+	}{
+		{"slow path", false, nil},
+		{"fast path", true, nil},
+		{"utxoset, slow path", false, newLaneUtxosetCopyStore},
+		{"utxoset, fast path", true, newLaneUtxosetCopyStore},
+		{"aerospike, slow path", false, newLaneAerospikeStore},
+		{"aerospike, fast path", true, newLaneAerospikeStore},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFailedForkReorgBA(t, atLanes{moreInA: 6, fastPath: tc.fast})
+			if tc.store != nil && testing.Short() {
+				t.Skip("needs Postgres and Aerospike containers")
+			}
+
+			f := newFailedForkReorgBA(t, atLanes{moreInA: 6, fastPath: tc.fast, newStore: tc.store})
 
 			server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
 				s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
@@ -802,13 +834,27 @@ func TestForkReorgAtLanes_StoresTheRebuiltSubtreesWithEachTxsPosition(t *testing
 			})
 			server.subtreeStore = f.blob
 			retries := make(chan *subtreeRetrySend, 100)
+			sealed := make(chan chainhash.Hash, 100)
 
 			store := func(req subtreeprocessor.NewSubtreeRequest) {
+				root := *req.Subtree.RootHash()
 				if _, done, err := server.storeSubtreeData(context.Background(), req, retries); err == nil {
 					<-done
+					sealed <- root
 				}
 			}
 			f.onRequest.Store(&store)
+
+			// three txs with mined parents fill the first subtree with the coinbase placeholder
+			late := f.addPooledTxs(t, 3)
+
+			var first chainhash.Hash
+
+			select {
+			case first = <-sealed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("block assembly sealed no subtree")
+			}
 
 			// the fast path declines a winning block with no subtrees, as F2 is, so its row stops at F
 			target, want := f.forkF2, 0.0
@@ -878,6 +924,221 @@ func TestForkReorgAtLanes_StoresTheRebuiltSubtreesWithEachTxsPosition(t *testing
 			}
 
 			require.GreaterOrEqual(t, stored, 3)
+
+			rebuilt := make([]chainhash.Hash, len(chained))
+			for i, st := range chained {
+				rebuilt[i] = *st.RootHash()
+			}
+
+			judges := f.laneReaderOfFilePositions(t, late)
+			f.requireLanesBlockValid(t, judges, f.tipA, []chainhash.Hash{first})
+			f.requireLanesBlockValid(t, judges, f.forkF2, rebuilt)
 		})
 	}
+}
+
+// addPooledTxs gives block assembly count unmined txs at its tip, each spending a parent mined in P,
+// and returns their parents.
+func (f *failedForkReorgBA) addPooledTxs(t *testing.T, count int) []*bt.Tx {
+	t.Helper()
+
+	ctx := t.Context()
+
+	_, parentBlock, err := f.client.GetBlockHeader(ctx, f.parent.Hash())
+	require.NoError(t, err)
+
+	parents := make([]*bt.Tx, 0, count)
+	nodes := make([]subtreepkg.Node, 0, count)
+	inpoints := make([]*subtreepkg.TxInpoints, 0, count)
+	positions := make([]lane.TxPositions, 0, count)
+	validated := make([]uint32, 0, count)
+
+	// create stores a record at the next lane position, with the files' position for it in lane 7.
+	create := func(tx *bt.Tx, height uint32, opts ...utxo.CreateOption) {
+		n := uint64(len(f.positionOf) + 1)
+		f.positionOf[*tx.TxIDChainHash()] = lane.Pack(7, n)
+		f.recordPositionOf[*tx.TxIDChainHash()] = lane.Pack(3, n)
+
+		_, _, err := f.utxo.SpendAndCreate(ctx, tx, height, append(opts, utxo.WithLanePosition(f.recordPositionOf[*tx.TxIDChainHash()]))...)
+		require.NoError(t, err)
+	}
+
+	for i := range count {
+		parent := newTestTx(t, byte(0x30+i))
+		create(parent, 0, utxo.WithCreateOnly())
+
+		_, err := f.utxo.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: parentBlock.ID, BlockHeight: parentBlock.Height, OnLongestChain: true})
+		require.NoError(t, err)
+
+		child := newTestChild(t, parent, byte(0xc0+i))
+		create(child, 2)
+
+		childInpoints, err := subtreepkg.NewTxInpointsFromTx(child)
+		require.NoError(t, err)
+
+		parents = append(parents, parent)
+		nodes = append(nodes, subtreepkg.Node{Hash: *child.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(child.Size())}) //nolint:gosec // a test tx
+		inpoints = append(inpoints, &childInpoints)
+		positions = append(positions, lane.TxPositions{Own: f.positionOf[*child.TxIDChainHash()], Parents: []uint64{f.positionOf[*parent.TxIDChainHash()]}})
+		validated = append(validated, 2)
+	}
+
+	require.Equal(t, subtreeprocessor.Admitted, f.ba.AddPositionedTxBatchBounded(nodes, inpoints, false, validated, positions))
+
+	return parents
+}
+
+// laneReaderOfFilePositions is a lane index that holds what the subtree files say: P took the
+// positions of the parents block assembly's txs spend, and A took those of its own txs.
+func (f *failedForkReorgBA) laneReaderOfFilePositions(t *testing.T, pooledParents []*bt.Tx) *lanereader.Reader {
+	t.Helper()
+
+	idx := lane.NewIndex(lanetest.Depth)
+
+	add := func(hash, parent *chainhash.Hash, taken ...*bt.Tx) {
+		_, meta, err := f.client.GetBlockHeader(t.Context(), hash)
+		require.NoError(t, err)
+
+		rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(meta.Height)+1))
+		require.NoError(t, err)
+
+		if len(taken) > 0 {
+			positions := roaring64.New()
+
+			for _, tx := range taken {
+				_, position := lane.Unpack(f.positionOf[*tx.TxIDChainHash()])
+				positions.Add(position)
+			}
+
+			more, err := lane.BuildMapRows(7, positions)
+			require.NoError(t, err)
+
+			rows = append(rows, more...)
+		}
+
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: meta.ID, Height: meta.Height, Hash: *hash, Parent: *parent}, rows))
+	}
+
+	// the parents the fixture's txs in A spend are mined in P too
+	minedInP := append([]*bt.Tx{f.a1Parent}, pooledParents...)
+	for i := range f.inA[1:] {
+		minedInP = append(minedInP, newTestTx(t, byte(0x60+i)))
+	}
+
+	genesis := blockHeader1.HashPrevBlock
+	add(genesis, &chainhash.Hash{})
+	add(f.parent.Hash(), genesis, minedInP...)
+	add(f.tipA.Hash(), f.parent.Hash(), f.inA...)
+	add(f.forkF.Hash(), f.parent.Hash(), f.f1)
+	add(f.forkF2.Hash(), f.forkF.Hash())
+	require.NoError(t, idx.SetTip(*f.forkF2.Hash()))
+
+	return lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+}
+
+// requireLanesBlockValid validates a peer's block on prev that holds the stored subtrees: every
+// parent outside it is judged by the position its file holds, and no record is read.
+func (f *failedForkReorgBA) requireLanesBlockValid(t *testing.T, reader *lanereader.Reader, prev *model.BlockHeader, subtrees []chainhash.Hash) {
+	t.Helper()
+
+	coinbase := newTestCoinbase(t, 0x77)
+	leaves := []chainhash.Hash{}
+	hashes := make([]*chainhash.Hash, len(subtrees))
+
+	for i := range subtrees {
+		hashes[i] = &subtrees[i]
+
+		data, err := f.blob.Get(t.Context(), subtrees[i][:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+
+		st, err := subtreepkg.NewSubtreeFromBytes(data)
+		require.NoError(t, err)
+
+		for _, node := range st.Nodes {
+			leaves = append(leaves, node.Hash)
+		}
+	}
+
+	require.Equal(t, subtreepkg.CoinbasePlaceholderHashValue, leaves[0])
+	leaves[0] = *coinbase.TxIDChainHash()
+
+	root, err := subtreepkg.NewIncompleteTreeByLeafCount(len(leaves))
+	require.NoError(t, err)
+
+	for _, leaf := range leaves {
+		require.NoError(t, root.AddNode(leaf, 0, 0))
+	}
+
+	easy, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	header := &model.BlockHeader{Version: 1, HashPrevBlock: prev.Hash(), HashMerkleRoot: root.RootHash(), Timestamp: prev.Timestamp + 600, Bits: *easy}
+	for {
+		if ok, _, _ := header.HasMetTargetDifficulty(); ok {
+			break
+		}
+
+		header.Nonce++
+	}
+
+	block, err := model.NewBlock(header, coinbase, hashes, uint64(len(leaves)), 1000, 3, 0)
+	require.NoError(t, err)
+
+	judge := &filePositionJudge{LaneParentJudge: reader.ParentJudge(t.Context(), *prev.Hash())}
+	store := &readRefusingStore{Store: f.utxo}
+
+	ok, err := block.Valid(model.ContextWithLaneParentJudge(t.Context(), judge), ulogger.TestLogger{}, f.blob, store,
+		txmap.NewSyncedMap[chainhash.Hash, []uint32](), []*model.BlockHeader{}, []uint32{}, f.ba.settings, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Zero(t, store.reads.Load(), "no record is read")
+	require.Len(t, judge.asked, len(leaves)-1, "each tx has one parent outside the block")
+
+	for parent, position := range judge.asked {
+		require.Equal(t, f.positionOf[parent], position, "parent %s", parent)
+	}
+}
+
+// filePositionJudge records the position each parent was judged by.
+type filePositionJudge struct {
+	model.LaneParentJudge
+	mu    sync.Mutex
+	asked map[chainhash.Hash]uint64
+}
+
+func (j *filePositionJudge) JudgeParent(hash chainhash.Hash, position uint64) model.LaneParentVerdict {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	if j.asked == nil {
+		j.asked = make(map[chainhash.Hash]uint64)
+	}
+
+	j.asked[hash] = position
+
+	return j.LaneParentJudge.JudgeParent(hash, position)
+}
+
+// readRefusingStore counts and refuses record reads.
+type readRefusingStore struct {
+	utxo.Store
+	reads atomic.Int64
+}
+
+func (s *readRefusingStore) refused() error {
+	s.reads.Add(1)
+
+	return errors.NewStorageError("no record is to be read")
+}
+
+func (s *readRefusingStore) Get(context.Context, *chainhash.Hash, ...fields.FieldName) (*meta.Data, error) {
+	return nil, s.refused()
+}
+
+func (s *readRefusingStore) GetMeta(context.Context, *chainhash.Hash, *meta.Data) error {
+	return s.refused()
+}
+
+func (s *readRefusingStore) BatchDecorate(context.Context, []*utxo.UnresolvedMetaData, ...fields.FieldName) error {
+	return s.refused()
 }

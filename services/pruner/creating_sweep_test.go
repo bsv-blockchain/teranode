@@ -2077,7 +2077,8 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
-	// the record's copy of its parents' positions, and the parents themselves with every one of them
+	// the record's copy of its parents' positions, and the parents themselves with every one of them.
+	// The announce takes the copy only, so the parents' own positions never stand in for it.
 	copied := []uint64{lane.Pack(6, 1), lane.Pack(6, 2), lane.Pack(6, 3), lane.Pack(6, 4)}
 	all := []uint64{posA, posB, posC, lane.Pack(3, 14)}
 	present := map[chainhash.Hash]*meta.Data{p1: unmined[p1], p2: unmined[p2], p3: unmined[p3], p4: {LanePosition: all[3]}}
@@ -2093,16 +2094,15 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		announced   bool
 	}{
 		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, copied: copied, want: []uint64{posA, 0, posC, 0}, wantCopy: copied, announced: true},
-		"at lanes, no copy":                      {migration: settings.LaneMigrationLanes, reads: present, want: []uint64{posA, 0, posC, 0}, wantCopy: all, announced: true},
+		"at lanes, no copy":                      {migration: settings.LaneMigrationLanes, reads: present},
 		"at lanes, a short copy":                 {migration: settings.LaneMigrationLanes, reads: present, copied: copied[:3]},
-		"at lanes, no copy and a parent is gone": {migration: settings.LaneMigrationLanes, reads: unmined},
 		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, copied: copied, want: []uint64{posA, 0, posC, 0}, announced: true},
 		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, copied: copied, wantCopy: copied, announced: true},
 		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
-		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
-		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
-		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
-		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
+		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}, copied: copied},
+		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed"), copied: copied},
+		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}, copied: copied},
+		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}, copied: copied},
 	}
 
 	for name, tc := range cases {
@@ -2142,7 +2142,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
 		}
 
-		// the record has no copy of this many, so the announce takes each parent's from the read
+		// the record's copy holds every one of them, however many there are
 		reads := make(map[chainhash.Hash]*meta.Data, len(parents))
 		all := make([]uint64, len(parents))
 
@@ -2162,7 +2162,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		s.blockAssemblyClient = ba
 
-		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}}
+		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}, parentLanePositions: all}
 		require.True(t, s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second}))
 
 		require.LessOrEqual(t, store.largestDecorate, creatingListReadBatch, "the parents are read in bounded batches")
@@ -2176,7 +2176,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		cancelled, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		_, _, err := s.parentLanePositions(cancelled, entry.inpoints)
+		_, err := s.unminedParentLanePositions(cancelled, entry.inpoints)
 		require.ErrorIs(t, err, context.Canceled, "a cancelled sweep stops between batches")
 	})
 }

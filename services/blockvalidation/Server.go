@@ -1880,7 +1880,7 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 		// consensus failures as processing errors too (model/Block.go's target-difficulty check,
 		// for one), so passing all of them through would mislabel real invalid blocks as
 		// infrastructure trouble — the mirror image of the bug being fixed here.
-		if errors.Is(err, errors.ErrStorageError) || errors.Is(err, errors.ErrServiceError) || errors.Is(err, errors.ErrBlockHeaderContext) {
+		if errors.Is(err, errors.ErrStorageError) || errors.Is(err, errors.ErrServiceError) || errors.Is(err, errors.ErrBlockHeaderContext) || errors.Is(err, errors.ErrContextCanceled) {
 			return nil, errors.WrapGRPC(err)
 		}
 		return nil, errors.WrapGRPC(errors.NewBlockInvalidError("[ValidateBlock][%s] block is not valid", block.String(), err))

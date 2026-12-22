@@ -3339,6 +3339,12 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			}
 		}
 
+		// At lanes the full validation judges the block's outside parents from its subtrees' lane
+		// positions files. Without them it cannot, so such a block is not added first.
+		if useOptimisticMining && u.settings.UtxoStore.LaneMigration.StoresReorgFiles() && !u.hasLanePositionsFiles(ctx, block) {
+			useOptimisticMining = false
+		}
+
 		// The block's subtrees are in the subtree store now. Under optimistic mining the block is
 		// added straight away, so block assembly has nothing to get ahead of.
 		if !useOptimisticMining && !opts.IsCatchupMode && !opts.IsRevalidation {
@@ -3599,7 +3605,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// if so do not mark the block as invalid - these are transient issues
 				if errors.Is(err, errors.ErrStorageError) ||
 					errors.Is(err, errors.ErrServiceError) ||
-					errors.Is(err, errors.ErrProcessing) {
+					errors.Is(err, errors.ErrProcessing) ||
+					errors.Is(err, errors.ErrContextCanceled) {
 					// Re-queue ONLY the header-context case (issue #1467): the parent-header run
 					// our own store returned was unanchored, unlinked or too short, and
 					// parentHeaderRun's hash-walk rebuild could not repair it either, so all
@@ -4053,6 +4060,25 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 	return nil
 }
 
+// hasLanePositionsFiles reports whether every subtree of block has its lane positions file. A check
+// that fails counts as missing.
+func (u *BlockValidation) hasLanePositionsFiles(ctx context.Context, block *model.Block) bool {
+	for _, hash := range block.Subtrees {
+		if hash == nil {
+			return false
+		}
+
+		exists, err := u.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLanePositions)
+		if err != nil || !exists {
+			u.logger.Infof("[ValidateBlock][%s] no lane positions file for subtree %s, validating fully before adding (%v)", block.Hash().String(), hash.String(), err)
+
+			return false
+		}
+	}
+
+	return true
+}
+
 // defaultFloaterLabelTimeout bounds the reads floaterReason makes.
 const defaultFloaterLabelTimeout = 5 * time.Second
 
@@ -4065,12 +4091,14 @@ const defaultFloaterLabelTimeout = 5 * time.Second
 //     an ancestor. That includes a failed or timed-out lookup, so the transaction may still be mined.
 //   - floater: the parent's record exists but lists no block, or the error does not say which.
 //
-// Reading the store is best effort: a failed or timed-out read gives the label the parent's state
-// alone gives. The reads get their own deadline, at most half the caller's remaining time, so a
-// store that honours its context cannot use up the caller's deadline.
+// At utxostore_laneMigration lanes the store is not read, and the label is the one the parent's state
+// alone gives. Reading the store is best effort: a failed or timed-out read gives that label too.
+// The reads get their own deadline, at most half the caller's remaining time, so a store that
+// honours its context cannot use up the caller's deadline.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
 	missing, ok := model.MissingParentFrom(err)
-	if !ok {
+	// At lanes block validation reads no record to judge a parent, and none to label the verdict.
+	if !ok || (u.settings != nil && u.settings.UtxoStore.LaneMigration.StoresReorgFiles()) {
 		return parentStateReason(err)
 	}
 

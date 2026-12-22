@@ -78,6 +78,12 @@ func CountReorgFileFailure(file, reason string) {
 	prometheusLaneReorgFileFailure.WithLabelValues(file, reason).Inc()
 }
 
+// CountParentOnNoBlock counts a parent outside its block whose lane position no block took.
+func CountParentOnNoBlock() {
+	initRowsMetrics()
+	prometheusLaneParentOnNoBlock.Inc()
+}
+
 // Directions of a count mismatch: the rows hold fewer members than the block has transactions with
 // a record, its coinbase included, or more.
 const (
@@ -96,6 +102,7 @@ var (
 	prometheusLaneCoinbaseNoID     *prometheus.CounterVec
 	prometheusLaneProofFileFailure *prometheus.CounterVec
 	prometheusLaneReorgFileFailure *prometheus.CounterVec
+	prometheusLaneParentOnNoBlock  prometheus.Counter
 
 	rowsMetricsInitOnce sync.Once
 )
@@ -165,6 +172,12 @@ func initRowsMetrics() {
 			Name:      "reorg_file_failures_total",
 			Help:      "Failures to store, keep or read the subtree positions and meta files a reorg undoes a block from, at utxostore_laneMigration lanes, by file and reason",
 		}, []string{"file", "reason"})
+		prometheusLaneParentOnNoBlock = promauto.NewCounter(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "parent_on_no_block_total",
+			Help:      "Parents outside their block that block validation's parent check found taken by no block, at utxostore_laneMigration lanes",
+		})
 	})
 }
 
