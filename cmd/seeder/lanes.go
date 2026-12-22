@@ -287,9 +287,10 @@ var countCounterBytesMax uint64 = 1 << 30
 // walk before it gave, and the first is true. A guess that equals the true start keeps its count. Any
 // other piece, whether it had no guess, or a wrong one, or its count from the guess failed on a record,
 // is counted again from the true start, which also gives the true start of the piece after it. A piece
-// that lies inside one record has no record to count, and what it counted is dropped. Counting again
-// costs the time of reading that piece alone, so a set whose every guess is wrong is read piece by
-// piece in order, as slowly as in one pass. A fault of the bytes read (a piece that cannot be read, a
+// that lies inside one record has no record to count, and what it counted is dropped. Counting a piece
+// again reads it from the true start to the end of its last record, which may lie in a later piece. So
+// a set whose every guess is wrong is read side by side and then again piece by piece in order, more
+// slowly than in one pass. A fault of the bytes read (a piece that cannot be read, a
 // damaged zstd frame), a fault of the records from a true start, or a footer that does not match
 // stops the count, and the caller then reads the whole set in one pass, which gives the answer or its
 // own error.

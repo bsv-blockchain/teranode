@@ -96,8 +96,8 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    in a row parse, within the first 64 MiB), counts from there, and reads on into
    the next piece to finish the record the piece cuts short. That shows where the
    next piece's first record really starts. A piece whose guess is not that place,
-   or that had none, is counted again from that place, which costs the time of
-   reading that piece alone, and a piece inside one record counts nothing. The
+   or that had none, is counted again from that place, on into later pieces if
+   its last record runs into them, and a piece inside one record counts nothing. The
    seeder also checks that the footer matches the totals. When a piece cannot be
    read, a record is damaged or the footer does not match, the seeder logs a
    warning with the reason and counts the whole set in one pass, which gives the
