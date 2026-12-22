@@ -91,7 +91,7 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 	collector := newRemovalCollector()
 
 	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
-		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector)
+		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector, false)
 		return delErr
 	}); err != nil {
 		return err
@@ -155,17 +155,22 @@ func forEachBlockTx(subtrees []*subtree.Subtree, fn func(hash *chainhash.Hash) e
 // reading block IDs: a coinbase is mined by its own block, which the rewind
 // deletes.
 func (e *env) deleteCoinbase(ctx context.Context, pf *preflightResult, coinbaseHash *chainhash.Hash) error {
-	var blockIDs []uint32
+	// At lanes the read only says whether the coinbase is stored: its block IDs are not written.
+	read := fields.BlockIDs
+	if pf.judge != nil {
+		read = fields.IsCoinbase
+	}
 
-	if pf.judge == nil {
-		meta, err := e.utxoStore.Get(ctx, coinbaseHash, fields.BlockIDs)
-		if err != nil {
-			if isNotFound(err) {
-				return nil
-			}
-			return errors.NewStorageError("Get coinbase %s", coinbaseHash.String(), err)
+	meta, err := e.utxoStore.Get(ctx, coinbaseHash, read)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
 		}
+		return errors.NewStorageError("Get coinbase %s", coinbaseHash.String(), err)
+	}
 
+	var blockIDs []uint32
+	if pf.judge == nil {
 		blockIDs = meta.BlockIDs
 	}
 
@@ -185,6 +190,8 @@ func (e *env) deleteCoinbase(ctx context.Context, pf *preflightResult, coinbaseH
 		if !isNotFound(err) {
 			return errors.NewStorageError("Delete coinbase", err)
 		}
+
+		return nil
 	}
 	e.stats.TxsDeleted++
 	return nil
