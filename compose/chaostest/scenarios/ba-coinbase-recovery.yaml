@@ -95,6 +95,13 @@ steps:
     assert:
       - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
 
+  # same_tip can pass while A, which took 100 blocks from B, is still in catch-up, where
+  # propagation refuses new transactions; wait until it answers getminingcandidate.
+  - name: A is back to RUNNING
+    action: exec
+    with: { node: A, cmd: "for i in $(seq 1 90); do curl -s -u bitcoin:bitcoin -d '{\"method\":\"getminingcandidate\",\"params\":[]}' localhost:9292 | grep -q '\"error\":null' && exit 0; sleep 2; done; exit 1" }
+    timeout: 4m
+
   - { name: the coinbase lost on A, action: coinbase, with: { node: B, height: "${lostHeight}" }, as: cb }
   - { name: a key, action: newkey, with: { name: "ba-cbr-${cb.txid}" }, as: k }
   - { name: spend it, action: spend, with: { node: B, txid: "${cb.txid}", vout: 0, key: miner, to: "${k.name}", fee: "${fee}" }, as: s }
