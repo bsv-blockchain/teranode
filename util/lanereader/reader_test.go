@@ -3107,10 +3107,9 @@ func TestReaderReadsAnErasFloorsTogether(t *testing.T) {
 	source := &pairedFloors{Store: store, paired: make(chan struct{})}
 	r := newReader(ulogger.TestLogger{}, source, 2)
 
-	floors, missing, ok, err := r.readEra(t.Context(), anchor.height, tip.hash)
+	floors, ok, err := r.readEra(t.Context(), anchor.height, tip.hash)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Empty(t, missing)
 	require.Len(t, floors, lane.MaxLane+1)
 
 	for l, f := range floors {
@@ -3500,7 +3499,7 @@ func TestReaderGivesUpAHungRead(t *testing.T) {
 		r := newReader(ulogger.TestLogger{}, source, 2)
 
 		within(t, func() {
-			_, _, _, err := r.readEra(context.Background(), anchor.height, tip.hash)
+			_, _, err := r.readEra(context.Background(), anchor.height, tip.hash)
 			require.Error(t, err)
 		})
 

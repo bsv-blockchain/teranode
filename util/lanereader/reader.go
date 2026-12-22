@@ -1525,13 +1525,13 @@ func (r *Reader) loadMainEras(ctx context.Context, tip chainhash.Hash) {
 	r.unlockLoad()
 
 	for _, era := range eras {
-		floors, missing, ok := r.fetchEra(ctx, era, tip)
+		floors, ok := r.fetchEra(ctx, era, tip)
 		if !ok || !r.lockLoad(ctx) {
 			continue
 		}
 
 		if r.idx.Load() == idx && r.eraNext[era] == until {
-			r.setEra(ctx, idx, era, floors, missing)
+			r.setEra(ctx, idx, era, floors)
 		}
 
 		r.unlockLoad()
@@ -1546,8 +1546,8 @@ func (r *Reader) loadEras(ctx context.Context, idx *lane.Index, tip chainhash.Ha
 	eras, _ := r.takeDueEras(idx, next)
 
 	for _, era := range eras {
-		if floors, missing, ok := r.fetchEra(ctx, era, tip); ok {
-			r.setEra(ctx, idx, era, floors, missing)
+		if floors, ok := r.fetchEra(ctx, era, tip); ok {
+			r.setEra(ctx, idx, era, floors)
 		}
 	}
 }
@@ -1577,20 +1577,20 @@ func (r *Reader) takeDueEras(idx *lane.Index, next map[uint32]time.Time) (eras [
 
 // fetchEra is readEra with a failure logged and counted. ok is false when there is nothing to give an
 // index.
-func (r *Reader) fetchEra(ctx context.Context, era uint32, tip chainhash.Hash) (floors []lane.Floor, missing []uint8, ok bool) {
-	floors, missing, ok, err := r.readEra(ctx, era, tip)
+func (r *Reader) fetchEra(ctx context.Context, era uint32, tip chainhash.Hash) (floors []lane.Floor, ok bool) {
+	floors, ok, err := r.readEra(ctx, era, tip)
 	if err != nil {
 		r.eraFailed(ctx, era, err)
 
-		return nil, nil, false
+		return nil, false
 	}
 
-	return floors, missing, ok
+	return floors, ok
 }
 
 // setEra gives idx an era's floors and publishes them. The caller holds the load token.
-func (r *Reader) setEra(ctx context.Context, idx *lane.Index, era uint32, floors []lane.Floor, missing []uint8) {
-	if err := idx.SetEraFloors(era, floors, missing); err != nil {
+func (r *Reader) setEra(ctx context.Context, idx *lane.Index, era uint32, floors []lane.Floor) {
+	if err := idx.SetEraFloors(era, floors); err != nil {
 		r.eraFailed(ctx, era, err)
 
 		return
@@ -1612,19 +1612,18 @@ func (r *Reader) eraFailed(ctx context.Context, era uint32, err error) {
 	}
 }
 
-// readEra reads every lane's stored floor at the block at height era on tip's chain, and the lanes
-// with none there. The pruner stores one for every lane but one it refused, an empty floor for a
-// lane with no row, so a lane without one is missing. ok is false when no floor is stored at that
-// block: the pruner has not written the era's floors. It computes no floor. It reads the floors
-// eraReadConcurrency at a time, all its reads share one readTimeout, and the first that fails cancels
-// the rest.
-func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (floors []lane.Floor, missing []uint8, ok bool, err error) {
+// readEra reads every lane's stored floor at the block at height era on tip's chain, in lane order.
+// The pruner stores one for every lane but one it refused, an empty floor for a lane with no row, so
+// a lane without one is missing. ok is false when no floor is stored at that block: the pruner has
+// not written the era's floors. It computes no floor. It reads the floors eraReadConcurrency at a
+// time, all its reads share one readTimeout, and the first that fails cancels the rest.
+func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (floors []lane.Floor, ok bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
 	anchors, err := r.source.LaneFloorAnchors(ctx, era)
 	if err != nil {
-		return nil, nil, false, errors.NewServiceError("listing the lane floor anchors from height %d", era, err)
+		return nil, false, errors.NewServiceError("listing the lane floor anchors from height %d", era, err)
 	}
 
 	var (
@@ -1642,7 +1641,7 @@ func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (f
 		on, asked := onChain[a.AnchorBlockID]
 		if !asked {
 			if on, err = r.source.CheckBlockIsAncestorOfBlock(ctx, []uint32{a.AnchorBlockID}, &tip); err != nil {
-				return nil, nil, false, errors.NewServiceError("checking whether block %d is an ancestor of %s", a.AnchorBlockID, tip.String(), err)
+				return nil, false, errors.NewServiceError("checking whether block %d is an ancestor of %s", a.AnchorBlockID, tip.String(), err)
 			}
 
 			onChain[a.AnchorBlockID] = on
@@ -1654,7 +1653,7 @@ func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (f
 	}
 
 	if !found {
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 
 	var read [lane.MaxLane + 1]*lane.StoredFloor
@@ -1682,20 +1681,16 @@ func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash) (f
 	}
 
 	if err = g.Wait(); err != nil {
-		return nil, nil, false, err
+		return nil, false, err
 	}
 
-	for l, f := range read {
-		if f == nil {
-			missing = append(missing, uint8(l)) //nolint:gosec // l is at most MaxLane
-
-			continue
+	for _, f := range read {
+		if f != nil {
+			floors = append(floors, f.Floor)
 		}
-
-		floors = append(floors, f.Floor)
 	}
 
-	return floors, missing, true, nil
+	return floors, true, nil
 }
 
 // prepare loads the ancestry of block hash, which must be stored, into the index and returns the

@@ -3,6 +3,7 @@ package lane
 import (
 	"context"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -707,8 +708,8 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 	require.Equal(t, BlockNotLoaded, state, "completed old blocks can leave the metadata window")
 }
 
-// A late row folded into the floors drops the era floors loaded at its block's height, and an index
-// started from a base does not take the one at the base's anchor, whose block it reads again.
+// A lane with no floor at an era height is not judged. A late row folded into the floors drops the
+// era floors at its block's height, and an index started from a base reads its anchor's again.
 func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
 	eras := []uint32{1, 3}
 	// The block IDs are far from the heights, so neither passes for the other.
@@ -727,8 +728,31 @@ func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
 	line(c, 4, 5)
 	c.tip(id(5)) // blocks 1 to 3 fold
 
+	empty := make([]Floor, MaxLane+1)
+	for l := range empty {
+		empty[l] = EmptyFloor(uint8(l)) //nolint:gosec // l is at most MaxLane
+	}
+
+	// Lane 7 has no floor, and lane 8 is given twice, so the count alone does not show the gap.
+	gap := slices.Clone(empty)
+	gap[7] = gap[8]
+
 	for _, height := range eras {
-		require.NoError(t, c.idx.SetEraFloors(height, nil, nil))
+		require.NoError(t, c.idx.SetEraFloors(height, gap))
+	}
+
+	c.idx.Publish()
+
+	standIn, known := c.idx.Snapshot().RulesHeight(Pack(7, 1))
+	require.False(t, known)
+	require.Zero(t, standIn)
+
+	_, known = c.idx.Snapshot().RulesHeight(Pack(8, 1))
+	require.True(t, known)
+	require.Equal(t, eras, c.idx.Snapshot().ErasDue())
+
+	for _, height := range eras {
+		require.NoError(t, c.idx.SetEraFloors(height, empty))
 	}
 
 	c.idx.Publish()
@@ -742,7 +766,7 @@ func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
 	line(next, 4, 5)
 	next.tip(id(5))
 
-	_, known := next.idx.Snapshot().RulesHeight(Pack(4, 1))
+	_, known = next.idx.Snapshot().RulesHeight(Pack(4, 1))
 	require.False(t, known, "the era at the anchor is read again")
 	require.Equal(t, []uint32{3}, next.idx.Snapshot().ErasDue())
 

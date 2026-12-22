@@ -1549,12 +1549,11 @@ func (x *Index) StartFloor(f Floor) error {
 	return nil
 }
 
-// eraFloors is every lane's stored floor at one era height, and the lanes whose floor there is
-// missing. It is never changed.
+// eraFloors is every lane's stored floor at one era height, nil for a lane with none. It is never
+// changed.
 type eraFloors struct {
 	floors     [MaxLane + 1]*laneFloor
-	missing    [MaxLane + 1]bool
-	incomplete bool
+	incomplete bool // some lane has no floor
 }
 
 // SetEraHeights gives the index its era heights (EraHeights), before it publishes.
@@ -1566,9 +1565,9 @@ func (x *Index) SetEraHeights(heights []uint32) {
 }
 
 // SetEraFloors gives the index the stored floors at the era height height, at the era block on the
-// chain of the index's anchor, and the lanes whose floor there is missing, for the next publish.
-func (x *Index) SetEraFloors(height uint32, floors []Floor, missing []uint8) error {
-	era := &eraFloors{incomplete: len(missing) > 0}
+// chain of the index's anchor, for the next publish. A lane not in floors has none there.
+func (x *Index) SetEraFloors(height uint32, floors []Floor) error {
+	era := &eraFloors{}
 
 	for _, f := range floors {
 		fl, err := storedLaneFloor(f)
@@ -1579,9 +1578,7 @@ func (x *Index) SetEraFloors(height uint32, floors []Floor, missing []uint8) err
 		era.floors[f.Lane] = fl
 	}
 
-	for _, l := range missing {
-		era.missing[l] = true
-	}
+	era.incomplete = slices.Contains(era.floors[:], nil)
 
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -1595,7 +1592,7 @@ func (x *Index) SetEraFloors(height uint32, floors []Floor, missing []uint8) err
 	return nil
 }
 
-// ErasDue returns the era heights at or below the anchor whose floors are not all loaded.
+// ErasDue returns the era heights at or below the anchor where not every lane has a loaded floor.
 func (s *IndexSnapshot) ErasDue() []uint32 {
 	var due []uint32
 
@@ -1610,8 +1607,8 @@ func (s *IndexSnapshot) ErasDue() []uint32 {
 
 // RulesHeight is the height that can stand, in script rules, for the block of a position a floor
 // settles: the lowest era height at or below the anchor whose floor settles pos, else the anchor
-// height. It reports false when an era that decides this is not loaded, or pos's lane's floor there
-// is missing.
+// height. It reports false when an era that decides this is not loaded, or pos's lane has no floor
+// there.
 func (s *IndexSnapshot) RulesHeight(pos uint64) (uint32, bool) {
 	laneNum, p := Unpack(pos)
 
@@ -1621,7 +1618,7 @@ func (s *IndexSnapshot) RulesHeight(pos uint64) (uint32, bool) {
 		}
 
 		era := s.eras[i]
-		if era == nil || era.missing[laneNum] {
+		if era == nil || era.floors[laneNum] == nil {
 			return 0, false
 		}
 

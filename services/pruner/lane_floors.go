@@ -41,10 +41,11 @@ import (
 // rules of a coin whose record holds no height. A lane with no row there is stored an empty floor,
 // so the era height's floors are all stored once every lane has one. A run whose anchor is past an
 // era height stores the floors at exactly it: before the normal floors when a floor other than an era
-// floor is stored below the era height, so their insert cannot delete it first, and after them
-// otherwise, so a walk to genesis never delays them. The worker also does this at its start, on the
-// best block, and every laneEraRetryDelay with no signal, where a stored era height costs the read of
-// its block.
+// floor is stored below the era height, so their insert cannot delete it first, and after them when
+// none is, so a first run's walk to genesis does not delay them. An era write that goes first does
+// delay them when a lane with rows has no floor. The worker also does this at its start, on the best
+// block, and every laneEraRetryDelay with no signal, where a stored era height costs the read of its
+// block.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
 // insert at least the late-row depth (settings.LaneLateRowDepth) deep, or under a stored floor's

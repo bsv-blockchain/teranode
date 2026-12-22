@@ -67,8 +67,8 @@ type Options struct {
 }
 
 // Era is an era height of the index Install builds. Unless Unloaded, its floor of Lane settles
-// every position up to Height, those of the main blocks at Height and below. LaneMissing marks
-// Lane's floor there missing instead.
+// every position up to Height, those of the main blocks at Height and below. LaneMissing gives Lane
+// no floor there instead. Every other lane has an empty floor.
 type Era struct {
 	Height      uint32
 	Unloaded    bool
@@ -128,13 +128,23 @@ func Install(t testing.TB, opts Options) *lanereader.Reader {
 	idx.SetEraHeights(heights)
 
 	for _, era := range opts.Eras {
-		switch {
-		case era.Unloaded:
-		case era.LaneMissing:
-			require.NoError(t, idx.SetEraFloors(era.Height, nil, []uint8{Lane}))
-		default:
-			require.NoError(t, idx.SetEraFloors(era.Height, []lane.Floor{{Lane: Lane, Position: uint64(era.Height) + 1}}, nil))
+		if era.Unloaded {
+			continue
 		}
+
+		var floors []lane.Floor
+
+		for l := 0; l <= lane.MaxLane; l++ {
+			if laneNum := uint8(l); laneNum != Lane { //nolint:gosec // l is at most MaxLane
+				floors = append(floors, lane.EmptyFloor(laneNum))
+			}
+		}
+
+		if !era.LaneMissing {
+			floors = append(floors, lane.Floor{Lane: Lane, Position: uint64(era.Height) + 1})
+		}
+
+		require.NoError(t, idx.SetEraFloors(era.Height, floors))
 	}
 
 	require.NoError(t, idx.SetTip(hashOf(tip)))
