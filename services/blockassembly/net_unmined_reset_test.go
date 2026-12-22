@@ -3,7 +3,6 @@ package blockassembly
 import (
 	"context"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,10 +23,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobopts "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
-	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -563,24 +560,15 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
 	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
-	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
-	test.SkipIfContainerUnavailable(t, err)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cleanup() })
-
-	u, err := url.Parse(aerospikeURL)
-	require.NoError(t, err)
-
 	storeSettings := test.CreateBaseTestSettings(t)
-	store, err := utxoaerospike.New(ctx, ulogger.TestLogger{}, storeSettings, u)
-	require.NoError(t, err)
+	store := openLaneAerospikeStore(t, storeSettings, laneAerospikeURL(t))
 	require.NoError(t, store.SetBlockHeight(1000))
 
 	storeSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 	// The parent carries a lane position, which a spend at lanes needs.
 	parent := laneTestTx(t, 7301)
-	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(1, 7301)))
+	_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(1, 7301)))
 	require.NoError(t, err)
 
 	// stuck is a creating record whose only input a rival took, so the mark on stamps it markOwed.
