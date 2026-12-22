@@ -1270,9 +1270,10 @@ func (u *Server) waitForRetryOrPriority(ctx context.Context, subtreeHash string,
 }
 
 // storeSubtreeFiles writes a validated subtree's files, all with one expiry: its meta, and beside it
-// its lane bitmaps when laneBitmaps is not nil (utxostore_laneMigration shadow), then the subtree
-// file once both are written. A failed lane bitmaps write fails the call as a failed meta write
-// does, so the subtree is not stored and its next validation writes both again.
+// its lane bitmaps when laneBitmaps is not nil (utxostore_laneMigration shadow) and its lane
+// positions file when lanePositions is not nil (utxostore_laneMigration lanes), then the subtree
+// file once all are written. A write the store refuses fails the call, so the subtree is not stored
+// and its next validation tries them all again.
 func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, subtreeMeta *subtreepkg.Meta, laneBitmaps *lane.SubtreeBitmaps, lanePositions []uint64) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "storeSubtreeFiles",
 		tracing.WithParentStat(stat),
@@ -1337,6 +1338,10 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
 			u.logger.Warnf("[ValidateSubtreeInternal][%s] subtree meta already exists in store", subtreeHash.String())
 		} else {
+			if lanePositions != nil && ctx.Err() == nil {
+				lane.CountReorgFileFailure(lane.ReorgFileMeta, lane.ReorgFileWriteFailed)
+			}
+
 			return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree meta", subtreeHash.String(), err)
 		}
 	}
@@ -1445,7 +1450,10 @@ func (u *Server) storeSubtreeLanePositions(ctx context.Context, subtreeHash *cha
 		return nil
 	}
 
-	lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileWriteFailed)
+	// a write cut short by a shutdown is not a store failure
+	if ctx.Err() == nil {
+		lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileWriteFailed)
+	}
 
 	return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree lane positions", subtreeHash.String(), err)
 }

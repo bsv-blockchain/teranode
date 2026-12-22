@@ -7610,14 +7610,6 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	flatHashes := make([]chainhash.Hash, 0, blockNodeCount)
 	flatInpoints := make([]*subtreepkg.TxInpoints, 0, blockNodeCount)
 
-	// At utxostore_laneMigration lanes, each tx's position from its subtree's file.
-	var flatPositions []lane.TxPositions
-
-	atLanes := stp.settings.UtxoStore.LaneMigration.StoresReorgFiles()
-	if atLanes {
-		flatPositions = make([]lane.TxPositions, 0, blockNodeCount)
-	}
-
 	// The block's transactions were validated at its height: keep out the ones under other
 	// rules than the next block's, as on every other way into the template.
 	droppedFromBlock := false
@@ -7651,12 +7643,6 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 
 			flatHashes = append(flatHashes, subtreeNodes[i].Hash)
 			flatInpoints = append(flatInpoints, &subtreeMetaTxInpoints[idx][i])
-
-			// in the same iteration as the hash, so the nodes left out cannot shift a position
-			// onto another tx
-			if atLanes {
-				flatPositions = append(flatPositions, subtreePositions[idx][i])
-			}
 		}
 	}
 	stp.droppedMu.Unlock()
@@ -7675,19 +7661,12 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 
 	if len(flatHashes) > 0 {
 		// The block's txs come back with their lane positions, so the subtrees rebuilt from them get
-		// complete lane bitmaps: at utxostore_laneMigration lanes the positions its subtrees' files
-		// hold, below lanes, at shadow, the ones their records hold.
-		positions := flatPositions
-
-		if !atLanes {
-			var err error
-
-			positions, err = stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
-			if err != nil {
-				// A strict failure lands after removeCoinbaseUtxos, but the read is the same either way: no
-				// block tx descends from its own coinbase. It goes to handleReorg's reset as the bulk build's do.
-				return nil, nil, err
-			}
+		// complete lane bitmaps.
+		positions, err := stp.movedBackLanePositions(ctx, block, flatHashes, subtreePositions, droppedAt)
+		if err != nil {
+			// A strict failure lands after removeCoinbaseUtxos, but the read is the same either way: no
+			// block tx descends from its own coinbase. It goes to handleReorg's reset as the bulk build's do.
+			return nil, nil, err
 		}
 
 		wasSet := make([]bool, len(flatHashes))
@@ -8284,6 +8263,44 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 
 	if err := g.Wait(); err != nil {
 		return nil, err
+	}
+
+	return positions, nil
+}
+
+// movedBackLanePositions returns the lane positions of each of hashes, the txs a move-back of block
+// returns to block assembly: at utxostore_laneMigration lanes from filePositions, the positions its
+// subtrees' files hold, and below lanes as lanePositionsFromUtxoStore does. hashes are the nodes of
+// those subtrees in order, without the coinbase and the nodes at droppedAt, which counts from the
+// first node after the coinbase.
+//
+// It is a pass of its own because the checks, made in the bulk build's loops, slowed a move-back on
+// a disk tx map with lanes off.
+func (stp *SubtreeProcessor) movedBackLanePositions(ctx context.Context, block *model.Block, hashes []chainhash.Hash,
+	filePositions [][]lane.TxPositions, droppedAt map[int]struct{}) ([]lane.TxPositions, error) {
+	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
+		return stp.lanePositionsFromUtxoStore(ctx, block, hashes)
+	}
+
+	positions := make([]lane.TxPositions, 0, len(hashes))
+	pos := -1
+
+	for idx, subtreePositions := range filePositions {
+		if idx == 0 {
+			subtreePositions = subtreePositions[min(len(subtreePositions), 1):]
+		}
+
+		for _, position := range subtreePositions {
+			pos++
+
+			if _, dropped := droppedAt[pos]; !dropped {
+				positions = append(positions, position)
+			}
+		}
+	}
+
+	if len(positions) != len(hashes) {
+		return nil, errors.NewProcessingError("[moveBackBlock][%s] %d lane positions for %d transactions", block.String(), len(positions), len(hashes))
 	}
 
 	return positions, nil

@@ -4,13 +4,12 @@ Mutant-Run: ^TestNoDeleteBeforeLastReader$
 Mutant-Expect: while a block still needs it
 
 diff --git a/services/blockassembly/Server.go b/services/blockassembly/Server.go
-index a3f8e42e1c..0ad768be5b 100644
 --- a/services/blockassembly/Server.go
 +++ b/services/blockassembly/Server.go
-@@ -1048,12 +1048,7 @@ func (ba *BlockAssembly) storeSubtreeMetaWithRetry(ctx context.Context, subtreeR
+@@ -1094,12 +1094,7 @@
  		if errors.Is(err, errors.ErrBlobAlreadyExists) {
  			ba.logger.Debugf("[BlockAssembly:Init][%s] subtreeRetryChan: subtree meta already exists, updating DeleteAtHeight", subtreeRetry.subtreeHash.String())
- 			if dahErr := ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeMeta, dah); dahErr != nil {
+ 			if dahErr := ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeMeta, dah, ba.reorgFileDAHOptions(fileformat.FileTypeSubtreeMeta)...); dahErr != nil {
 -				// a guard for stores whose Set does not refresh the DAH of an existing file (the file store already scheduled it): a failed update is not stored, retried like a failed write
 -				ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: failed to update subtree meta DAH: %s", subtreeRetry.subtreeHash.String(), dahErr)
 -				subtreeRetry.lastErr = dahErr
