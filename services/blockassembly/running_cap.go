@@ -174,11 +174,6 @@ func (r *reloadCap) spendsSkipped(parents []chainhash.Hash) bool {
 	return false
 }
 
-// skipsRoot reports whether filterRoots would leave tx out, without recording anything.
-func (r *reloadCap) skipsRoot(tx *utxo.UnminedTransaction) bool {
-	return r != nil && r.acts && (r.over(tx.LanePosition) || tx.ParentOverCap)
-}
-
 // filterRoots returns txs without the records over the cap by their own lane position or by a parent
 // position they carry (utxo.UnminedTransaction.ParentOverCap), in one pass and in any order.
 // lockReloadRoots then locks them, so that filter derives their descendants only from the roots that

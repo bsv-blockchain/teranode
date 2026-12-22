@@ -5023,8 +5023,8 @@ func (b *BlockAssembler) unminedTxIteratorForLoad() (utxo.UnminedTxIterator, err
 
 // unminedReloadIterator opens what the reload reads: at utxostore_laneMigration rows and lanes the
 // lane window against the running cap rc, for the target's chain ids (lane_window_load.go); otherwise
-// the unmined scan (unminedTxIteratorForLoad). beat is as in openLaneWindowLoad.
-func (b *BlockAssembler) unminedReloadIterator(ctx context.Context, rc *reloadCap, ids map[uint32]bool, beat bool) (utxo.UnminedTxIterator, error) {
+// the unmined scan (unminedTxIteratorForLoad).
+func (b *BlockAssembler) unminedReloadIterator(ctx context.Context, rc *reloadCap, ids map[uint32]bool) (utxo.UnminedTxIterator, error) {
 	if !b.settings.UtxoStore.LaneMigration.ReadsRows() {
 		return b.unminedTxIteratorForLoad()
 	}
@@ -5034,7 +5034,7 @@ func (b *BlockAssembler) unminedReloadIterator(ctx context.Context, rc *reloadCa
 	dropsOrphanedChildren := b.settings.BlockAssembly.OnRestartValidateParentChain &&
 		b.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs
 
-	return b.openLaneWindowLoad(ctx, rc, ids, dropsOrphanedChildren, beat)
+	return b.openLaneWindowLoad(ctx, rc, ids, dropsOrphanedChildren)
 }
 
 // minedOnReloadTarget reports whether the reload leaves tx out as already mined on its target's
@@ -5158,7 +5158,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	b.logger.Infof("[loadUnminedTransactions] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
-	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap, true)
+	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap)
 	duration := time.Since(start).Seconds()
 	if err != nil {
 		prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "error").Observe(duration)
@@ -6149,11 +6149,12 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
-	if b.settings != nil && b.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
-		return b.checkInputValidationAtLanes(ctx)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	headerCount := uint64(1000)
+	if atLanes {
+		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
 	}
-
-	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), 1000)
+	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
 		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
 	}
@@ -6161,6 +6162,20 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	bestBlockHeaderIDsMap := make(map[uint32]bool, len(bestBlockHeaderIDs))
 	for _, id := range bestBlockHeaderIDs {
 		bestBlockHeaderIDsMap[id] = true
+	}
+
+	// At utxostore_laneMigration lanes no mined write fills block IDs or clears unmined_since, so a
+	// transaction's own mined state comes from the lane rows of the best chain. One the index cannot
+	// judge, after waiting for any spilled row it needs, fails the check: validating it could count a
+	// mined transaction's pruned parent as invalid.
+	var laneSnap *lane.IndexSnapshot
+	var laneView *lane.ChainView
+	laneReader := lanereader.Current()
+	if atLanes {
+		laneSnap = laneReader.Snapshot()
+		if laneSnap != nil {
+			laneView, _ = laneSnap.ViewFrom(*bestBlockHeader.Hash())
+		}
 	}
 
 	it, err := b.utxoStore.GetUnminedTxIterator()
@@ -6192,6 +6207,15 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 			if alreadyMined {
 				continue
 			}
+			if atLanes {
+				taken, judged := laneReader.JudgeTakenWait(ctx, laneSnap, laneView, tx.LanePosition)
+				if !judged {
+					return 0, errors.NewProcessingError("[CheckInputValidation] lane index cannot determine whether transaction %s is mined", tx.Hash.String())
+				}
+				if taken {
+					continue
+				}
+			}
 			valid, validateErr := b.validateUnminedTxInputs(ctx, tx.Hash, bestBlockHeaderIDsMap, true)
 			if validateErr != nil {
 				b.logger.Errorf("[BlockAssembler][%s] could not validate inputs during the dry run: %v", tx.Hash.String(), validateErr)
@@ -6203,66 +6227,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 		}
 	}
 	return invalidCount, nil
-}
-
-// checkInputValidationAtLanes is CheckInputValidation at utxostore_laneMigration lanes, where no
-// record carries unmined_since. It reads what the reload of an input-validating reset reads, the lane
-// window judged on the chain of block assembly's current block, and checks the inputs of each record
-// that reset would check. It locks nothing and leaves the reload's state as it is.
-func (b *BlockAssembler) checkInputValidationAtLanes(ctx context.Context) (int, error) {
-	header, height := b.CurrentBlock()
-
-	headerIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, header.Hash(), uint64(height)+1) // back to genesis, as the reload
-	if err != nil {
-		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
-	}
-
-	ids := make(map[uint32]bool, len(headerIDs))
-	for _, id := range headerIDs {
-		ids[id] = true
-	}
-
-	// this check's own cap: the window starts from it, and the reload's is not touched
-	reloadCap, err := b.newReloadCap(ctx, header, height)
-	if err != nil {
-		return 0, err
-	}
-
-	it, err := b.unminedReloadIterator(ctx, reloadCap, ids, false)
-	if err != nil {
-		return 0, errors.NewProcessingError(errGettingUnminedTxIterator, err)
-	}
-	defer it.Close()
-
-	invalidCount := 0
-
-	for {
-		batch, err := it.Next(ctx)
-		if err != nil {
-			return 0, errors.NewProcessingError("error iterating unmined transactions", err)
-		}
-
-		if len(batch) == 0 {
-			return invalidCount, nil
-		}
-
-		for _, tx := range batch {
-			// the reload checks neither these nor the records the running cap skips. The window read
-			// does not pass on a record mined on the target's chain at lanes.
-			if tx.Skip || reloadCap.skipsRoot(tx) {
-				continue
-			}
-
-			valid, validateErr := b.validateUnminedTxInputs(ctx, tx.Hash, ids, true)
-			if validateErr != nil {
-				b.logger.Errorf("[BlockAssembler][%s] could not validate inputs during the dry run: %v", tx.Hash.String(), validateErr)
-			}
-
-			if !valid {
-				invalidCount++
-			}
-		}
-	}
 }
 
 // refuseUnpositionedReload fails the unmined reload, naming the record, when lane input is strict
@@ -6342,7 +6306,7 @@ func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context
 
 	b.logger.Infof("[loadUnminedTransactionsWithDiskSort] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
-	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap, true)
+	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap)
 	duration := time.Since(start).Seconds()
 	if err != nil {
 		prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "error").Observe(duration)

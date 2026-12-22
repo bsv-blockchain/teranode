@@ -135,7 +135,7 @@ When the Block Assembly service starts, it automatically recovers unmined transa
 4. **Re-add to Processing** - Each unmined transaction is added back to the subtree processor using `AddDirectly()`
 5. **Unlock Transactions** - Previously locked transactions are unlocked to allow processing
 
-At `utxostore_laneMigration` `rows` and `lanes` step 2 reads the lane window instead: the records created from the running cap's time on, each judged mined or unmined by its lane position in the lane index. At `lanes` no ordinary record carries `unminedSince`, so the input validation check (`CheckBlockAssemblyValidateInputs`) reads the same window.
+At `utxostore_laneMigration` `rows` and `lanes` step 2 reads the lane window instead: the records created from the running cap's time on, each judged mined or unmined by its lane position in the lane index.
 
 This recovery mechanism ensures that:
 

@@ -4061,7 +4061,7 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	t.Run("the window judge", func(t *testing.T) {
 		ba, _ := setupLaneWindowReload(t, false, cold(), 1005, laneWindowIDs(900, 1005))
 
-		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false, true)
+		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false)
 		require.NoError(t, err)
 
 		t.Cleanup(func() { _ = load.Close() })

@@ -255,7 +255,7 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 	}{
 		{"lanes: mined transaction with pruned parent", lane.Pack(1, 5), true, 0, false, false},
 		{"lanes: unmined transaction with unreadable inputs", lane.Pack(1, 9), true, 1, false, true},
-		{"lanes: position below the first row of its lane is read as unmined, as the reload reads it", lane.Pack(1, 3), true, 1, false, true},
+		{"lanes: position below index coverage", lane.Pack(1, 3), true, 0, true, false},
 		{"lanes: missing position", 0, true, 0, true, false},
 		{"lanes: index unavailable", lane.Pack(1, 5), false, 0, true, false},
 	} {
@@ -267,25 +267,31 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 				require.NoError(t, err)
 				idx := lane.NewIndex(lanetest.Depth)
 				best := model.GenesisBlockHeader
-				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: 0, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 7, Height: 1, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
 				require.NoError(t, idx.SetTip(*best.Hash()))
 				lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 			}
 
 			mockStore := new(utxostore.MockUtxostore)
 			mockBC := &blockchain.Mock{}
-			// the chain back to genesis, as the reload reads it
-			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(1)).Return([]uint32{7}, nil).Once()
-			store := windowMockStore{MockUtxostore: mockStore, records: []utxostore.LaneWindowRecord{windowRecord(chainhash.HashH([]byte(tc.name)), tc.position)}}
+			// A lane depth under 1,000 still reads the 1,000 newest block IDs.
+			mockBC.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(1000)).Return([]uint32{7}, nil).Once()
+			iter := new(utxostore.MockUnminedTxIterator)
+			txHash := chainhash.HashH([]byte(tc.name))
+			iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{Node: &subtreepkg.Node{Hash: txHash}, LanePosition: tc.position}}, nil).Once()
+			if !tc.wantError {
+				iter.On("Next", mock.Anything).Return(nil, nil).Once()
+			}
+			iter.On("Close").Return(nil).Once()
+			mockStore.On("GetUnminedTxIterator").Return(iter, nil).Once()
 			if tc.readInputs {
 				mockStore.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.NewProcessingError("missing parent")).Once()
 			}
-			t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t) })
-			shortLaneReloadWait(t)
+			t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t); iter.AssertExpectations(t) })
 			cfg := createTestSettings(t)
 			cfg.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-			ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: store, blockchainClient: mockBC}
-			ba.setBestBlockHeader(model.GenesisBlockHeader, 0)
+			ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: mockStore, blockchainClient: mockBC}
+			ba.setBestBlockHeader(model.GenesisBlockHeader, 1)
 			count, err := ba.CheckInputValidation(t.Context())
 			if tc.wantError {
 				require.Error(t, err)
@@ -302,7 +308,6 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 
 		const depth = uint32(1000)
 		idx := lane.NewIndex(depth)
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: counterBlockID(0), Height: 0, Hash: laneTestHash(0), TxCount: 1}, nil))
 		for h := uint32(1); h <= depth+1; h++ {
 			var rows []lane.MapRow
 			hash := laneTestHash(h)
@@ -322,11 +327,10 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		require.Equal(t, uint32(1), idx.Snapshot().AnchorHeight())
 		lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 		// The first 1000 IDs stop at height 2, one short of the folded anchor.
-		ids := make([]uint32, 0, depth+2)
+		ids := make([]uint32, 0, depth+1)
 		for h := depth + 1; h > 0; h-- {
 			ids = append(ids, counterBlockID(h))
 		}
-		ids = append(ids, counterBlockID(0))
 
 		txHash := chainhash.HashH([]byte("depth-1000-valid-tx"))
 		parentHash := chainhash.HashH([]byte("depth-1000-parent"))
@@ -337,8 +341,13 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		call.Run(func(args mock.Arguments) {
 			call.ReturnArguments[0] = ids[:args.Get(2).(uint64)]
 		})
-		store := windowMockStore{MockUtxostore: mockStore, records: []utxostore.LaneWindowRecord{windowRecord(txHash, lane.Pack(1, 70))}}
-		mockBC.On("LaneCap", mock.Anything, mock.Anything, mock.Anything).Return(&lane.Cap{}, nil).Once()
+		iter := new(utxostore.MockUnminedTxIterator)
+		iter.On("Next", mock.Anything).Return([]*utxostore.UnminedTransaction{{
+			Node: &subtreepkg.Node{Hash: txHash}, LanePosition: lane.Pack(1, 70),
+		}}, nil).Once()
+		iter.On("Next", mock.Anything).Return(nil, nil).Once()
+		iter.On("Close").Return(nil).Once()
+		mockStore.On("GetUnminedTxIterator").Return(iter, nil).Once()
 		mockStore.On("Get", mock.Anything, hashPtrMatcher(txHash), mock.Anything).
 			Return(&meta.Data{TxInpoints: validationTestInpoints(t, parentHash)}, nil).Once()
 		mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.Utxos)).
@@ -347,87 +356,20 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			Return(&meta.Data{ConflictingChildren: []chainhash.Hash{counterHash}}, nil).Once()
 		mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), fieldsContain(fields.LanePosition)).
 			Return(&meta.Data{LanePosition: lane.Pack(1, 61)}, nil).Once()
-		t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t) })
-		shortLaneReloadWait(t)
+		t.Cleanup(func() { mockBC.AssertExpectations(t); mockStore.AssertExpectations(t); iter.AssertExpectations(t) })
 
 		cfg := createTestSettings(t)
 		cfg.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		cfg.GlobalBlockHeightRetention = depth
 		require.Equal(t, depth, cfg.LaneDepth())
-		ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: store, blockchainClient: mockBC}
+		ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: mockStore, blockchainClient: mockBC}
 		ba.setBestBlockHeader(model.GenesisBlockHeader, depth+1)
 
 		count, err := ba.CheckInputValidation(t.Context())
 		require.NoError(t, err)
 		require.Zero(t, count, "an unmined rival must not make a valid transaction appear invalid")
-		mockBC.AssertCalled(t, "GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(depth+2))
+		mockBC.AssertCalled(t, "GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(depth+1))
 	})
-	// At lanes no ordinary record carries unmined_since: the dry run reads the lane window the reload reads, and
-	// checks what an input-validating reset would check, without locking or loading anything.
-	t.Run("lanes: an invalid unmined record with no unmined_since is found", func(t *testing.T) {
-		idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1004: {1: {61}}})
-		ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
-		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-
-		noMark := func(r *utxostore.LaneWindowRecord) { r.Tx.UnminedSince = 0 }
-		// its parent is not stored, so its inputs do not validate
-		invalid := store.add(t, chainhash.HashH([]byte("gone-parent")), 1, lane.Pack(1, 30), false, noMark)
-		// the reset would not check these: mined by the lanes, and over the running cap
-		mined := store.add(t, chainhash.HashH([]byte("gone-parent")), 2, lane.Pack(1, 61), false, noMark)
-		capped := store.add(t, chainhash.HashH([]byte("gone-parent")), 3, lane.Pack(2, 500), false, noMark)
-		// a child of the capped one, which the reset would not check either, and its child, which it would
-		child := store.add(t, capped, 4, lane.Pack(1, 31), false, func(r *utxostore.LaneWindowRecord) {
-			noMark(r)
-			r.ParentLanePositions = []uint64{lane.Pack(2, 500)}
-		})
-		grandchild := store.add(t, child, 5, lane.Pack(1, 32), false, func(r *utxostore.LaneWindowRecord) {
-			noMark(r)
-			r.ParentLanePositions = []uint64{lane.Pack(1, 31)}
-		})
-		require.NoError(t, store.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{invalid, mined, capped, child, grandchild}, true))
-		// gone, so neither it nor its child has inputs that validate
-		require.NoError(t, store.Delete(t.Context(), &child))
-
-		old := time.Now().Add(-time.Hour)
-		ba.heartbeat.SetLastBeatForTest(old)
-
-		count, err := ba.CheckInputValidation(t.Context())
-		require.NoError(t, err)
-		require.Equal(t, 2, count, "the invalid one and the grandchild")
-		require.Greater(t, ba.heartbeat.Age(), 30*time.Minute, "the dry run runs beside the main loop and does not beat for it")
-
-		for _, hash := range []chainhash.Hash{invalid, mined, capped, grandchild} {
-			require.False(t, laneWindowLocked(t, store, hash), "the dry run locks nothing")
-			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(hash), "and loads nothing")
-		}
-	})
-}
-
-// windowMockStore is a mock UTXO store whose lane window is records.
-type windowMockStore struct {
-	*utxostore.MockUtxostore
-	records []utxostore.LaneWindowRecord
-}
-
-func (s windowMockStore) ReadLaneWindow(_ context.Context, _ utxostore.LaneWindow, fn func([]utxostore.LaneWindowRecord) error) (utxostore.LaneWindowStats, error) {
-	return utxostore.LaneWindowStats{Records: uint64(len(s.records))}, fn(s.records)
-}
-
-// windowRecord is a window record with no parents, at the lane position.
-func windowRecord(hash chainhash.Hash, pos uint64) utxostore.LaneWindowRecord {
-	return utxostore.LaneWindowRecord{Hash: hash, LanePosition: pos, Tx: &utxostore.UnminedTransaction{
-		Node: &subtreepkg.Node{Hash: hash}, TxInpoints: &subtreepkg.TxInpoints{}, LanePosition: pos,
-	}}
-}
-
-// shortLaneReloadWait cuts the wait for the lane index, for a test that expects it to run out.
-func shortLaneReloadWait(t *testing.T) {
-	t.Helper()
-
-	wait, poll := laneRestartViewWait, laneReloadPoll
-	laneRestartViewWait, laneReloadPoll = 50*time.Millisecond, 10*time.Millisecond
-
-	t.Cleanup(func() { laneRestartViewWait, laneReloadPoll = wait, poll })
 }
 
 // CheckBlockAssemblyValidateInputs surfaces the invalid count as a gRPC error
