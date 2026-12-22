@@ -33,8 +33,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-chaincfg"
+	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	crypto "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
@@ -1178,4 +1181,101 @@ func TestExtendedOverheadVarIntFiveToNineTransition(t *testing.T) {
 
 	require.Equal(t, 9, bt.VarInt(uint64(math.MaxUint32+1)).Length())
 	require.Equal(t, 6+8+9+math.MaxUint32+1, extendedOverhead([]int{math.MaxUint32 + 1}))
+}
+
+// eraSpend is a spend of one locking script, extended, for the engine tests of the script eras.
+func eraSpend(t *testing.T, lock, unlock *bscript.Script) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From(strings.Repeat("ab", 32), 0, lock.String(), 100_000))
+	require.NoError(t, tx.PayToAddress("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", 90_000))
+
+	tx.Inputs[0].UnlockingScript = unlock
+
+	return tx
+}
+
+// p2shSpend locks a coin to redeem's hash (OP_HASH160 <h> OP_EQUAL) and spends it by pushing redeem.
+// Pre-Genesis rules then run redeem; later rules stop at the hash match.
+func p2shSpend(t *testing.T, redeem []byte) *bt.Tx {
+	t.Helper()
+
+	lock := &bscript.Script{}
+	require.NoError(t, lock.AppendOpcodes(bscript.OpHASH160))
+	require.NoError(t, lock.AppendPushData(crypto.Hash160(redeem)))
+	require.NoError(t, lock.AppendOpcodes(bscript.OpEQUAL))
+
+	unlock := &bscript.Script{}
+	require.NoError(t, unlock.AppendPushData(redeem))
+
+	return eraSpend(t, lock, unlock)
+}
+
+// The engine gives one verdict for every coin height within a script era, so a height that stands
+// in for a coin's own, within its era, decides the spend as the own height would.
+func TestScriptVerdictIsTheSameAcrossACoinsScriptEra(t *testing.T) {
+	const candidate = uint32(1_000_000)
+
+	policy := test.CreateBaseTestSettings(t).Policy
+	policy.MinMiningTxFee = 0.000001
+	verifier := newScriptVerifierGoBDK(ulogger.TestLogger{}, policy, &chaincfg.MainNetParams, 1)
+
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+	parent := transactions.Create(t,
+		transactions.WithCoinbaseData(100, "/Test miner/"),
+		transactions.WithP2PKHOutputs(40, 1_000_000, publicKey),
+	)
+
+	// Many inputs, one output and no fee: accepted by policy only as a consolidation.
+	options := make([]transactions.TxOption, 0, 42)
+	options = append(options, transactions.WithPrivateKey(privateKey), transactions.WithP2PKHOutputs(1, 40_000_000, publicKey))
+	for vout := range uint32(40) {
+		options = append(options, transactions.WithInput(parent, vout))
+	}
+
+	spends := map[string]*bt.Tx{
+		"P2SH with a redeem script that is false": p2shSpend(t, []byte{bscript.Op0}),
+		"P2SH with a redeem script that is true":  p2shSpend(t, []byte{bscript.Op1}),
+		"a signed P2PKH spend": transactions.Create(t, transactions.WithPrivateKey(privateKey),
+			transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 900_000, publicKey)),
+		"an unlocking script that is not push only": eraSpend(t, bscript.NewFromBytes([]byte{bscript.Op1}),
+			bscript.NewFromBytes([]byte{bscript.Op1, bscript.OpDUP})),
+		"OP_2MUL": eraSpend(t, bscript.NewFromBytes([]byte{bscript.Op2MUL, bscript.Op2, bscript.OpEQUAL}),
+			bscript.NewFromBytes([]byte{bscript.Op1})),
+		"a consolidation": transactions.Create(t, options...),
+		"a spend with no fee": transactions.Create(t, transactions.WithPrivateKey(privateKey),
+			transactions.WithInput(parent, 1), transactions.WithP2PKHOutputs(1, 1_000_000, publicKey)),
+	}
+
+	eras := map[string][]uint32{
+		"before Genesis": {1, 500_000, 620_537},
+		"Genesis":        {620_538, 800_000, 943_815},
+		"Chronicle":      {943_816, 970_000, candidate - 300},
+	}
+
+	for name, tx := range spends {
+		for _, consensus := range []bool{true, false} {
+			for era, heights := range eras {
+				t.Run(fmt.Sprintf("%s, consensus %v, %s", name, consensus, era), func(t *testing.T) {
+					verdicts := make([]string, len(heights))
+
+					for i, height := range heights {
+						utxoHeights := make([]uint32, len(tx.Inputs))
+						for in := range utxoHeights {
+							utxoHeights[in] = height
+						}
+
+						verdicts[i] = fmt.Sprint(verifier.ValidateTransaction(tx, candidate, consensus, utxoHeights))
+					}
+
+					t.Logf("verdict: %s", verdicts[0])
+
+					for i := range verdicts {
+						require.Equal(t, verdicts[0], verdicts[i], "coin height %d against %d", heights[i], heights[0])
+					}
+				})
+			}
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,11 @@ const engineTimeout = 5 * time.Minute
 // A case still running after engineTimeout panics the test binary with the case's name, so a
 // hung store call fails by name.
 func engines(t *testing.T, fn func(t *testing.T, store blockchainstore.Store)) {
+	enginesWith(t, test.CreateBaseTestSettings(t), fn)
+}
+
+// enginesWith is engines with the stores' settings tSettings.
+func enginesWith(t *testing.T, tSettings *settings.Settings, fn func(t *testing.T, store blockchainstore.Store)) {
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
 			name := t.Name()
@@ -46,12 +52,18 @@ func engines(t *testing.T, fn func(t *testing.T, store blockchainstore.Store)) {
 
 			defer timer.Stop()
 
-			fn(t, newStore(t, engine))
+			fn(t, newStoreWith(t, engine, tSettings))
 		})
 	}
 }
 
 func newStore(t *testing.T, engine string) blockchainstore.Store {
+	t.Helper()
+
+	return newStoreWith(t, engine, test.CreateBaseTestSettings(t))
+}
+
+func newStoreWith(t *testing.T, engine string, tSettings *settings.Settings) blockchainstore.Store {
 	t.Helper()
 
 	storeURL := "sqlitememory:///"
@@ -70,7 +82,7 @@ func newStore(t *testing.T, engine string) blockchainstore.Store {
 	u, err := url.Parse(storeURL)
 	require.NoError(t, err)
 
-	s, err := blockchainsql.New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
+	s, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
 	require.NoError(t, err)
 
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
@@ -273,6 +285,12 @@ func (f failingSource) GetBlockHeaders(context.Context, *chainhash.Hash, uint64)
 
 func (f failingSource) GetBlockHeader(context.Context, *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
 	f.t.Error("GetBlockHeader called at off")
+
+	return nil, nil, nil
+}
+
+func (f failingSource) GetBlockHeadersByHeight(context.Context, uint32, uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	f.t.Error("GetBlockHeadersByHeight called at off")
 
 	return nil, nil, nil
 }
@@ -2509,6 +2527,447 @@ func TestReaderJudgesADeepForkFromAnOlderFloor(t *testing.T) {
 		v, ok = prepareView(r, context.Background(), f5.hash)
 		require.True(t, ok)
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: f5.id, Height: f5.height}, v.Lookup(lane.Pack(7, 8)))
+	})
+}
+
+// eraReads counts the reads of floor anchors from an era height up, and the reads of a whole lane's
+// rows, lane 8's apart.
+type eraReads struct {
+	blockchainstore.Store
+	eras  []uint32
+	n     atomic.Int32
+	lanes atomic.Int32
+	lane8 atomic.Int32
+}
+
+func (s *eraReads) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	s.lanes.Add(1)
+
+	if laneNum == 8 {
+		s.lane8.Add(1)
+	}
+
+	return s.Store.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+}
+
+func (s *eraReads) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	if slices.Contains(s.eras, minAnchorHeight) {
+		s.n.Add(1)
+	}
+
+	return s.Store.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+// rulesOf is the script-rules height of the floor answer v gives for pos, and why it has none.
+func rulesOf(t *testing.T, r *Reader, v *lane.ChainView, pos uint64) (uint32, string) {
+	t.Helper()
+
+	p := r.place(v, pos)
+	require.True(t, p.Mined && p.Settled, "a floor answer: %+v", p)
+
+	return p.RulesHeight, p.RulesUnknown
+}
+
+// requireRules asserts the script-rules height of pos's floor answer on v, 0 for one that is unknown.
+func requireRules(t *testing.T, r *Reader, v *lane.ChainView, pos uint64, want uint32) {
+	t.Helper()
+
+	height, unknown := rulesOf(t, r, v, pos)
+	require.Equal(t, want, height, "position %d", pos)
+
+	if want == 0 {
+		require.Equal(t, KindNotLoaded, unknown)
+	} else {
+		require.Empty(t, unknown)
+	}
+}
+
+// writeEveryFloor computes the floors at anchor and stores every lane's, as the pruner does.
+func writeEveryFloor(t *testing.T, store blockchainstore.Store, anchor *stored) {
+	t.Helper()
+
+	computed := computeFloors(t, store, anchor)
+	floors := make([]lane.Floor, 0, len(computed))
+
+	for _, f := range computed {
+		floors = append(floors, f.Floor)
+	}
+
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, 0, floors))
+}
+
+// A reader loads the floors stored at the era heights on every route that makes its index, and
+// until it has them a floor answer that needs one has no script-rules height.
+func TestReaderLoadsTheEraFloors(t *testing.T) {
+	const genesisEra, chronicleEra uint32 = 3, 8
+
+	// The default retention's late-row depth, so the forks' rows below are not late.
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.GlobalBlockHeightRetention, tSettings.UtxoStore.BlockHeightRetentionAdjustment = 288, 0
+
+	enginesWith(t, tSettings, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		// The main block at height h takes position h of lane 7; block 2 also takes lane 8's only one.
+		blocks := []*stored{nil}
+
+		var tip *stored
+
+		for h := uint64(1); h <= 14; h++ {
+			rows := takes(t, 7, h)
+			if h == 2 {
+				rows = append(rows, takes(t, 8, 1)...)
+			}
+
+			tip = c.mined(tip, rows)
+			blocks = append(blocks, tip)
+		}
+
+		// Lane 9's only row is on a fork below the era heights, which also has a floor at one.
+		fork := c.mined(blocks[2], takes(t, 9, 1))
+		require.NoError(t, store.InsertLaneFloors(ctx, fork.id, 0, []lane.Floor{{Lane: 7, Position: 100}}))
+
+		source := &eraReads{Store: store, eras: []uint32{genesisEra, chronicleEra}}
+		newEraReader := func() *Reader {
+			r := newReader(ulogger.TestLogger{}, source, 2)
+			r.eraHeights, r.eraRetry = []uint32{genesisEra, chronicleEra}, 0
+			follow(t, r)
+
+			return r
+		}
+
+		// Built from genesis, with no floor stored on this chain at an era height.
+		r := newEraReader()
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), 0)
+		require.Zero(t, source.lanes.Load(), "an era block with rows and no floor reads no lane's rows")
+
+		idx := r.idx.Load()
+		rebuilds := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap")) + testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("deep_reorg"))
+
+		followCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+			r.follow(followCtx)
+		}()
+
+		t.Cleanup(func() { stop(); <-done })
+
+		rulesAt := func(pos uint64) uint32 {
+			p := r.PlaceOnMain(pos)
+
+			return p.RulesHeight
+		}
+
+		// The follower takes the floors stored later, lane 7's only.
+		require.NoError(t, store.InsertLaneFloors(ctx, blocks[genesisEra].id, 0, []lane.Floor{{Lane: 7, Position: 4}}))
+		require.NoError(t, store.InsertLaneFloors(ctx, blocks[chronicleEra].id, 0, []lane.Floor{{Lane: 7, Position: 9}}))
+		require.Eventually(t, func() bool { return rulesAt(lane.Pack(7, 5)) == chronicleEra }, 15*time.Second, 10*time.Millisecond)
+
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 10), 12)
+		// Lane 8 has a row on this chain and no floor at an era height; lane 9's rows are on a fork.
+		requireRules(t, r, r.MainView(), lane.Pack(8, 1), 0)
+		require.Equal(t, []uint32{genesisEra, chronicleEra}, r.Snapshot().ErasDue())
+
+		missingReads, floorReads := source.lane8.Load(), source.n.Load()
+		require.Eventually(t, func() bool { return source.n.Load() > floorReads+4 }, 15*time.Second, 10*time.Millisecond)
+		require.Equal(t, missingReads, source.lane8.Load(), "a lane known to be missing has its rows read once")
+
+		writeEveryFloor(t, store, blocks[genesisEra])
+		writeEveryFloor(t, store, blocks[chronicleEra])
+		require.Eventually(t, func() bool { return rulesAt(lane.Pack(8, 1)) == genesisEra }, 15*time.Second, 10*time.Millisecond)
+		require.Empty(t, r.Snapshot().ErasDue(), "a lane whose rows are all on a fork is not missing")
+		require.Same(t, idx, r.idx.Load(), "without a rebuild")
+		require.InDelta(t, rebuilds, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap"))+testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("deep_reorg")), 0)
+
+		reads := source.n.Load()
+		time.Sleep(2 * pollInterval)
+		require.Equal(t, reads, source.n.Load(), "once loaded, no more reads")
+
+		stop()
+		<-done
+
+		// Built from the stored floors.
+		writeEveryFloor(t, store, blocks[12])
+
+		r = newEraReader()
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 5), chronicleEra)
+
+		// Rebuilt from the index's own floors, which carry the era floors: nothing is read again.
+		r.maxWalk, r.walkBatch = 1, 1
+		gaps := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap"))
+		reads = source.n.Load()
+
+		longer := c.minedLine(tip, 4)
+		follow(t, r)
+		r.loadMainEras(ctx, longer.hash)
+		require.InDelta(t, gaps+1, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap")), 0)
+		require.Equal(t, reads, source.n.Load())
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 5), chronicleEra)
+
+		// Side indexes, for forks that leave the main chain below its anchor. forkFrom is a fork of n
+		// blocks from height from; its block at height h takes position 100+h.
+		forkFrom := func(from, n int) []*stored {
+			out := make([]*stored, 0, n)
+			parent := blocks[from]
+
+			for range n {
+				parent = c.mined(parent, takes(t, 7, uint64(100+parent.height+1))) //nolint:gosec // small test heights
+				out = append(out, parent)
+			}
+
+			return out
+		}
+		r = newEraReader()
+		r.loadMainEras(ctx, longer.hash)
+
+		view := func(b *stored) *lane.ChainView {
+			v, ok := prepareView(r, ctx, b.hash)
+			require.True(t, ok)
+			require.True(t, v.FloorValid())
+			require.NotSame(t, r.Snapshot(), v.Snapshot(), "the side index's view")
+
+			return v
+		}
+
+		// Above both era blocks: the fork's chain holds them.
+		above := forkFrom(9, 5)
+		v := view(above[len(above)-1])
+		requireRules(t, r, v, lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, v, lane.Pack(7, 5), chronicleEra)
+		requireRules(t, r, v, lane.Pack(7, 110), v.Snapshot().AnchorHeight())
+
+		// Below the Chronicle era block: its floor at that height is the fork's own, not yet written.
+		between := forkFrom(5, 7)
+		r.eraRetry = time.Hour
+		reads = source.n.Load()
+		v = view(between[len(between)-1])
+		requireRules(t, r, v, lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, v, lane.Pack(7, 5), 0)
+		requireRules(t, r, v, lane.Pack(7, 106), 0)
+		require.Greater(t, source.n.Load(), reads)
+
+		// An ask within eraRetry reads nothing.
+		forkEra := between[2]
+		require.Equal(t, chronicleEra, forkEra.height)
+		writeEveryFloor(t, store, forkEra)
+
+		reads = source.n.Load()
+		requireRules(t, r, view(between[len(between)-1]), lane.Pack(7, 5), 0)
+		require.Equal(t, reads, source.n.Load())
+
+		// Rows the side index takes are read for again at once, by either re-read.
+		for _, reread := range []func(){
+			func() { r.bestMined = true; r.rereadRows(ctx) },
+			func() { r.rereadDue(ctx, nil) },
+		} {
+			pending := c.add(between[len(between)-1])
+			view(pending)
+			require.NotEmpty(t, r.side.eraNext)
+			require.NoError(t, store.InsertLaneMapRows(ctx, pending.id, takes(t, 7, uint64(200+pending.id)))) //nolint:gosec // small test IDs
+			reread()
+			require.Empty(t, r.side.eraNext)
+		}
+
+		r.eraRetry = 0
+		v = view(between[len(between)-1])
+		requireRules(t, r, v, lane.Pack(7, 5), chronicleEra)
+		requireRules(t, r, v, lane.Pack(7, 106), chronicleEra)
+
+		// Below both era blocks, with no floor of its own.
+		below := forkFrom(1, 11)
+		v = view(below[len(below)-1])
+		requireRules(t, r, v, lane.Pack(7, 1), 0)
+	})
+}
+
+// An anchor that passes an era height on a live index has no floor answer past the earlier eras
+// until the follower reads the floors there.
+func TestReaderLoadsAnEraTheAnchorPasses(t *testing.T) {
+	const genesisEra, chronicleEra uint32 = 3, 8
+
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		blocks := []*stored{nil}
+
+		var tip *stored
+
+		for h := uint64(1); h <= 9; h++ {
+			tip = c.mined(tip, takes(t, 7, h))
+			blocks = append(blocks, tip)
+		}
+
+		writeEveryFloor(t, store, blocks[genesisEra])
+		writeEveryFloor(t, store, blocks[chronicleEra])
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		r.eraHeights, r.eraRetry = []uint32{genesisEra, chronicleEra}, 0
+		follow(t, r)
+		r.loadMainEras(ctx, tip.hash)
+
+		require.Equal(t, uint32(7), r.Snapshot().AnchorHeight())
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 5), 7)
+
+		idx := r.idx.Load()
+		tip = c.minedLine(tip, 2)
+		follow(t, r)
+
+		require.Same(t, idx, r.idx.Load())
+		require.Equal(t, uint32(9), r.Snapshot().AnchorHeight())
+		requireRules(t, r, r.MainView(), lane.Pack(7, 2), genesisEra)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 5), 0)
+
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 5), chronicleEra)
+	})
+}
+
+// A chain with no row at or below an era height loads that era empty: its own era block has no rows,
+// or the main chain's, which has, is not on it.
+func TestReaderLoadsAnEraBelowTheFirstRow(t *testing.T) {
+	const genesisEra uint32 = 3
+
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		var tip, shared *stored
+
+		for h := uint64(1); h <= 9; h++ {
+			if h < uint64(genesisEra) {
+				tip = c.addCoinbaseOnly(tip)
+				shared = tip
+			} else if h == uint64(genesisEra) {
+				tip = c.addCoinbaseOnly(tip)
+			} else {
+				tip = c.mined(tip, takes(t, 7, h))
+			}
+		}
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		r.eraHeights = []uint32{genesisEra}
+		follow(t, r)
+		r.loadMainEras(ctx, tip.hash)
+
+		requireRules(t, r, r.MainView(), lane.Pack(7, 5), r.Snapshot().AnchorHeight())
+
+		// A second chain on the same store: its main era block takes a position, a shorter fork's
+		// does not.
+		main := c.mined(shared, takes(t, 8, 1))
+		for h := uint64(genesisEra) + 1; h <= 11; h++ {
+			main = c.mined(main, takes(t, 8, h))
+		}
+
+		fork := c.addCoinbaseOnly(shared)
+		for h := uint64(genesisEra) + 1; h <= 8; h++ {
+			fork = c.mined(fork, takes(t, 7, 100+h))
+		}
+
+		r = newReader(ulogger.TestLogger{}, store, 2)
+		r.eraHeights = []uint32{genesisEra}
+		follow(t, r)
+
+		v, ok := prepareView(r, ctx, fork.hash)
+		require.True(t, ok)
+		require.NotSame(t, r.Snapshot(), v.Snapshot(), "the side index's view")
+		requireRules(t, r, v, lane.Pack(7, 105), v.Snapshot().AnchorHeight())
+	})
+}
+
+// A late row folded into the floors drops the loaded era floors at its block's height and above,
+// which are read again; one the index never sees needs none.
+func TestReaderDropsAnEraFloorOnALateRow(t *testing.T) {
+	const genesisEra, chronicleEra uint32 = 3, 8
+
+	// A late-row depth of 8.
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.GlobalBlockHeightRetention, tSettings.UtxoStore.BlockHeightRetentionAdjustment = 8, 0
+
+	enginesWith(t, tSettings, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		// The block at height h takes position 10h of lane 7, but for blocks 5 and 6: block 5's
+		// mined step has not run, block 6 holds only its coinbase.
+		blocks := []*stored{nil}
+
+		var tip *stored
+
+		for h := uint64(1); h <= 14; h++ {
+			switch h {
+			case 5:
+				tip = c.add(tip)
+			case 6:
+				tip = c.addCoinbaseOnly(tip)
+			default:
+				tip = c.mined(tip, takes(t, 7, 10*h))
+			}
+
+			blocks = append(blocks, tip)
+		}
+
+		// floorAt stores lane 7's floor at the block at height: the positions taken at or below it.
+		floorAt := func(height uint32, taken ...uint64) {
+			t.Helper()
+
+			unused := roaring64.New()
+			unused.AddRange(1, taken[len(taken)-1])
+
+			for _, p := range taken {
+				unused.Remove(p)
+			}
+
+			listed, err := lane.EncodeListed(unused)
+			require.NoError(t, err)
+
+			count, err := store.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.NoError(t, store.InsertLaneFloors(ctx, blocks[height].id, count, []lane.Floor{{Lane: 7, Position: taken[len(taken)-1] + 1, Listed: listed}}))
+		}
+
+		floorAt(genesisEra, 10, 20, 30)
+		floorAt(chronicleEra, 10, 20, 30, 40, 70, 80)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		r.eraHeights, r.eraRetry = []uint32{genesisEra, chronicleEra}, 0
+		follow(t, r)
+		r.loadMainEras(ctx, tip.hash)
+
+		requireRules(t, r, r.MainView(), lane.Pack(7, 40), chronicleEra)
+		require.False(t, r.PlaceOnMain(lane.Pack(7, 50)).Mined)
+
+		// Both blocks' rows arrive late, 8 or more blocks below the tip.
+		require.NoError(t, store.InsertLaneMapRows(ctx, blocks[5].id, takes(t, 7, 50)))
+		require.NoError(t, store.InsertLaneMapRows(ctx, blocks[6].id, takes(t, 7, 60)))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &blocks[5].hash, nil))
+
+		follow(t, r)
+		r.rereadRows(ctx)
+
+		// Before the era floor is read again nothing stands in: the old one did not list 50.
+		requireRules(t, r, r.MainView(), lane.Pack(7, 50), 0)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 40), 0)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 20), genesisEra)
+		// Block 6 holds only its coinbase, so its row is never read: not mined, and no era is asked.
+		require.Equal(t, Placement{}, r.PlaceOnMain(lane.Pack(7, 60)))
+
+		// The late insert deleted the stored floor at the Chronicle era too.
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 50), 0)
+
+		floorAt(chronicleEra, 10, 20, 30, 40, 50, 60, 70, 80)
+		r.loadMainEras(ctx, tip.hash)
+		requireRules(t, r, r.MainView(), lane.Pack(7, 50), chronicleEra)
 	})
 }
 

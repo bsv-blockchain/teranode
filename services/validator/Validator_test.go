@@ -4925,6 +4925,70 @@ func TestLaneJudgeBeforeTheFirstSnapshot(t *testing.T) {
 	}
 }
 
+// A coin with no stored height is judged at lanes by the rules of the era its floor puts it in: a
+// P2SH redeem script that matches the hash but is false spends a coin mined after Genesis only.
+func TestLaneScriptRulesFollowTheEraFloor(t *testing.T) {
+	const genesisEra, chronicleEra, candidate uint32 = 160, 180, 400
+
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		refused  bool
+	}{
+		{"mined before Genesis", lanetest.FloorPos, true},
+		{"mined after Genesis", lane.Pack(lanetest.Lane, 170), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			lanetest.Install(t, lanetest.Options{Eras: []lanetest.Era{{Height: genesisEra}, {Height: chronicleEra}}})
+
+			tSettings := test.CreateBaseTestSettings(t)
+			params := *tSettings.ChainCfgParams
+			params.GenesisActivationHeight, params.ChronicleActivationHeight = genesisEra+1, chronicleEra+1
+			tSettings.ChainCfgParams = &params
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			storeURL, err := url.Parse("sqlitememory:///" + t.Name())
+			require.NoError(t, err)
+
+			store, err := sql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+			require.NoError(t, err)
+			require.NoError(t, store.SetBlockHeight(candidate-1))
+			require.NoError(t, store.SetMedianBlockTime(uint32(time.Now().Unix()))) //nolint:gosec // until 2106
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(tc.position, lanetest.UnminedPos+1))
+
+			// The parent holds no height: only its lane position says where it was mined.
+			spend := p2shSpend(t, []byte{bscript.OpFALSE})
+			parent := bt.NewTx()
+			in := &bt.Input{UnlockingScript: bscript.NewFromBytes([]byte{0x00}), SequenceNumber: 0xffffffff}
+			require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{0xaa}))
+			parent.Inputs = append(parent.Inputs, in)
+			parent.AddOutput(&bt.Output{Satoshis: 100_000, LockingScript: spend.Inputs[0].PreviousTxScript})
+
+			_, _, err = store.SpendAndCreate(ctx, parent, 0, utxostore.WithCreateOnly(), utxostore.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+
+			child := bt.NewTx()
+			require.NoError(t, child.From(parent.TxIDChainHash().String(), 0, spend.Inputs[0].PreviousTxScript.String(), 100_000))
+			require.NoError(t, child.PayToAddress("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", 90_000))
+			child.Inputs[0].UnlockingScript = spend.Inputs[0].UnlockingScript
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, store, kafka.NewKafkaAsyncProducerMock(), kafka.NewKafkaAsyncProducerMock(), nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = v.Validate(ctx, child, candidate, WithAddTXToBlockAssembly(false))
+			if !tc.refused {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrTxInvalid)
+			require.ErrorContains(t, err, "false/empty top stack element")
+		})
+	}
+}
+
 // At utxostore_laneMigration lanes a parent's height and a locked record's mined state come from its
 // own lane position on the main chain's rows. A floor answer stands in the anchor height only past
 // Genesis, and a position the index cannot judge is never read as unconfirmed.
@@ -4953,6 +5017,9 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 
 	forkTip := lanetest.Hash(lanetest.ForkBlock)
 
+	const genesisEra, chronicleEra uint32 = 160, 180
+	eras := []lanetest.Era{{Height: genesisEra}, {Height: chronicleEra}}
+
 	for _, tc := range []struct {
 		name      string
 		v         *Validator
@@ -4960,23 +5027,35 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		want      uint32
 		wantErr   bool
 		candidate *chainhash.Hash
+		eras      []lanetest.Era
 	}{
-		{"a row gives its block's height", v, unmined(lanetest.RowPos), lanetest.RowHeight, false, nil},
-		{"a lower recorded height wins over the row, as at off", v, mined(lanetest.RowPos, 7), 7, false, nil},
-		{"a higher recorded height loses to the row", v, mined(lanetest.RowPos, lanetest.Tip), lanetest.RowHeight, false, nil},
-		{"a fork block on the candidate's chain gives its height", v, unmined(lanetest.ForkPos), lanetest.ForkHeight, false, &forkTip},
-		{"a fork block's position recorded before the switch keeps the record", v, mined(lanetest.ForkPos, 7), 7, false, nil},
-		{"the candidate's chain cannot be loaded is an error", v, unmined(lanetest.RowPos), 0, true, &unloadedTip},
-		{"a floor keeps the record's height", v, mined(lanetest.FloorPos, lanetest.FloorHeight), lanetest.FloorHeight, false, nil},
-		{"a floor with no recorded height stands in the anchor", v, unmined(lanetest.FloorPos), lanetest.Anchor, false, nil},
-		{"a floor with no recorded height before Genesis is an error", vPreGenesis, unmined(lanetest.FloorPos), 0, true, nil},
-		{"not mined keeps the record's height, as at off", v, mined(lanetest.UnminedPos, 7), 7, false, nil},
-		{"not mined with no record is the unconfirmed sentinel", v, unmined(lanetest.UnminedPos), unconfirmedParentHeight, false, nil},
-		{"a fork block's position is unconfirmed on main", v, unmined(lanetest.ForkPos), unconfirmedParentHeight, false, nil},
-		{"a position the index cannot judge is an error", v, unmined(lanetest.UnloadedPos), 0, true, nil},
-		{"a coinbase outside the coinbase lane keeps its record", v, utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, 9, false, nil},
+		{name: "a row gives its block's height", v: v, answer: unmined(lanetest.RowPos), want: lanetest.RowHeight},
+		{name: "a lower recorded height wins over the row, as at off", v: v, answer: mined(lanetest.RowPos, 7), want: 7},
+		{name: "a higher recorded height loses to the row", v: v, answer: mined(lanetest.RowPos, lanetest.Tip), want: lanetest.RowHeight},
+		{name: "a fork block on the candidate's chain gives its height", v: v, answer: unmined(lanetest.ForkPos), want: lanetest.ForkHeight, candidate: &forkTip},
+		{name: "a fork block's position recorded before the switch keeps the record", v: v, answer: mined(lanetest.ForkPos, 7), want: 7},
+		{name: "the candidate's chain cannot be loaded is an error", v: v, answer: unmined(lanetest.RowPos), wantErr: true, candidate: &unloadedTip},
+		{name: "a floor keeps the record's height", v: v, answer: mined(lanetest.FloorPos, lanetest.FloorHeight), want: lanetest.FloorHeight},
+		{name: "a floor with no recorded height stands in the anchor", v: v, answer: unmined(lanetest.FloorPos), want: lanetest.Anchor},
+		{name: "a floor with no recorded height before Genesis is an error", v: vPreGenesis, answer: unmined(lanetest.FloorPos), wantErr: true},
+		{name: "not mined keeps the record's height, as at off", v: v, answer: mined(lanetest.UnminedPos, 7), want: 7},
+		{name: "not mined with no record is the unconfirmed sentinel", v: v, answer: unmined(lanetest.UnminedPos), want: unconfirmedParentHeight},
+		{name: "a fork block's position is unconfirmed on main", v: v, answer: unmined(lanetest.ForkPos), want: unconfirmedParentHeight},
+		{name: "a position the index cannot judge is an error", v: v, answer: unmined(lanetest.UnloadedPos), wantErr: true},
+		{name: "a coinbase outside the coinbase lane keeps its record", v: v, answer: utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, want: 9},
+		{name: "under the Genesis era floor", v: v, answer: unmined(lanetest.FloorPos), want: genesisEra, eras: eras},
+		{name: "under only the Chronicle era floor", v: v, answer: unmined(lane.Pack(lanetest.Lane, 170)), want: chronicleEra, eras: eras},
+		{name: "under neither era floor", v: v, answer: unmined(lane.Pack(lanetest.Lane, 190)), want: lanetest.Anchor, eras: eras},
+		{name: "a recorded height wins over the era floor", v: v, answer: mined(lanetest.FloorPos, lanetest.FloorHeight), want: lanetest.FloorHeight, eras: eras},
+		{name: "an era floor not loaded is an error", v: v, answer: unmined(lanetest.FloorPos), wantErr: true, eras: []lanetest.Era{{Height: genesisEra, Unloaded: true}, {Height: chronicleEra}}},
+		{name: "a recorded height needs no era floor", v: v, answer: mined(lanetest.FloorPos, lanetest.FloorHeight), want: lanetest.FloorHeight, eras: []lanetest.Era{{Height: genesisEra, Unloaded: true}}},
+		{name: "the lane's era floor missing is an error", v: v, answer: unmined(lanetest.FloorPos), wantErr: true, eras: []lanetest.Era{{Height: genesisEra, LaneMissing: true}, {Height: chronicleEra}}},
+		{name: "a position the Genesis floor settles needs no Chronicle floor", v: v, answer: unmined(lanetest.FloorPos), want: genesisEra, eras: []lanetest.Era{{Height: genesisEra}, {Height: chronicleEra, Unloaded: true}}},
+		{name: "an anchor before Genesis is an error, era floor or not", v: vPreGenesis, answer: unmined(lanetest.FloorPos), wantErr: true, eras: eras},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			lanetest.Install(t, lanetest.Options{Eras: tc.eras})
+
 			var judge *lanereader.ParentJudge
 			if tc.candidate != nil {
 				judge = tc.v.laneJudge(context.Background(), *tc.candidate)
@@ -4993,6 +5072,8 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+
+	lanetest.Install(t, lanetest.Options{})
 
 	// Validations against one candidate share one lane judge while the index snapshot holds, unless
 	// its load failed: that judge is dropped, so the next validation tries the load again.

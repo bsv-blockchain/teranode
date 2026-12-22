@@ -58,6 +58,57 @@ type FloorSource interface {
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 }
 
+// ChainRowsSource is what LaneHasChainRows reads: the blockchain client or the blockchain store.
+type ChainRowsSource interface {
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
+	CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
+}
+
+// chainRowsBatch bounds the block IDs of one ancestor check: its query takes a placeholder per ID.
+const chainRowsBatch = 1_000
+
+// LaneHasChainRows reports whether the lane has a row in a block at maxHeight or below that is
+// block or an ancestor of it. LaneHasRowsAtOrBelow counts forks' rows too, and ComputeFloors gives a
+// lane whose rows are all on forks no floor, so beside other lanes' floors at an era height a lane
+// is missing its own only when this says yes. When the lane has any such row, it reads every one of the lane's rows at
+// maxHeight or below.
+func LaneHasChainRows(ctx context.Context, src ChainRowsSource, laneNum uint8, maxHeight uint32, block chainhash.Hash) (bool, error) {
+	has, err := src.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
+	if err != nil {
+		return false, errors.NewServiceError("reading whether lane %d has rows at height %d or below", laneNum, maxHeight, err)
+	}
+
+	if !has {
+		return false, nil
+	}
+
+	rows, err := src.LaneMapRowsEndingAbove(ctx, laneNum, 0, maxHeight)
+	if err != nil {
+		return false, errors.NewServiceError("reading lane %d's rows at height %d or below", laneNum, maxHeight, err)
+	}
+
+	ids := make([]uint32, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.BlockID)
+	}
+
+	slices.Sort(ids)
+
+	for batch := range slices.Chunk(slices.Compact(ids), chainRowsBatch) {
+		ok, err := src.CheckBlockIsAncestorOfBlock(ctx, batch, &block)
+		if err != nil {
+			return false, errors.NewServiceError("checking whether lane %d's rows are on the chain of block %s", laneNum, block.String(), err)
+		}
+
+		if ok {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
 type ComputedFloor struct {
 	lane.Floor

@@ -32,6 +32,7 @@ package lanereader
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +59,10 @@ const (
 
 	// pollInterval is how often the follower reads the best block.
 	pollInterval = time.Second
+
+	// eraRetryInterval is how long the Reader waits to read again, for one index, an era's floors
+	// that did not load whole: one read lists every floor anchor from the era height up.
+	eraRetryInterval = 30 * time.Second
 
 	// walkBatch is how many headers one step of a walk back along the chain reads, and maxWalk
 	// how far back a walk goes looking for a block the index holds before it rebuilds instead,
@@ -93,6 +98,7 @@ type Source interface {
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
+	GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeight uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
 	FloorSource
 }
 
@@ -155,6 +161,13 @@ type Reader struct {
 	// poll's reading; only the follower touches it.
 	rowsDue   map[uint32]chainhash.Hash
 	bestMined bool
+
+	// eraHeights are the era heights of the chain (lane.EraHeights): every index the Reader builds
+	// holds the stored floors at them (loadEras). eraNext is when the follower may next read an era
+	// that did not load whole, eraRetry after its last read. Held under the load token.
+	eraHeights []uint32
+	eraRetry   time.Duration
+	eraNext    map[uint32]time.Time
 }
 
 // minedWait is a best block whose mined write has not finished, and when its answers stop counting
@@ -187,6 +200,8 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, tSettings.LaneDepth())
+	r.eraHeights = lane.EraHeights(tSettings.ChainCfgParams)
+
 	if warning := tSettings.LaneDepthLowered(); warning != "" && logger != nil {
 		logger.Warnf("[lanereader] %s", warning)
 	}
@@ -233,7 +248,7 @@ func InstallIndex(logger ulogger.Logger, idx *lane.Index) *Reader {
 func newReader(logger ulogger.Logger, source Source, foldDepth uint32) *Reader {
 	initMetrics()
 
-	r := &Reader{logger: logger, source: source, foldDepth: foldDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
+	r := &Reader{logger: logger, source: source, foldDepth: foldDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now, eraRetry: eraRetryInterval, eraNext: map[uint32]time.Time{}}
 	r.idx.Store(lane.NewIndex(foldDepth))
 
 	return r
@@ -388,6 +403,12 @@ type Placement struct {
 	// fold depth deep, took the position.
 	Settled      bool
 	AnchorHeight uint32
+	// RulesHeight can stand, in script rules, for the block of a floor answer whose record holds no
+	// height: the lowest era height (lane.EraHeights) whose floor settles the position, else
+	// AnchorHeight. RulesUnknown names why that cannot be said, as a reader kind; RulesHeight is
+	// then zero.
+	RulesHeight  uint32
+	RulesUnknown string
 	// Rowless is set, on the main chain with Mined false, while a main-chain block is held without
 	// rows: its mined step has not inserted them yet, and it may have taken the position.
 	Rowless bool
@@ -476,7 +497,17 @@ func (r *Reader) place(v *lane.ChainView, pos uint64) Placement {
 	case a.Via == lane.ViaRow:
 		return Placement{Mined: true, BlockID: a.BlockID, Height: a.Height}
 	case a.Mined:
-		return Placement{Mined: true, Settled: true, AnchorHeight: v.Snapshot().AnchorHeight()}
+		s := v.Snapshot()
+		p := Placement{Mined: true, Settled: true, AnchorHeight: s.AnchorHeight()}
+
+		height, known := s.RulesHeight(pos)
+		if !known {
+			p.RulesUnknown = KindNotLoaded
+		}
+
+		p.RulesHeight = height
+
+		return p
 	case !v.FloorValid() || v.Snapshot().BeforeStart(pos):
 		return Placement{Unjudged: KindNotLoaded}
 	}
@@ -506,6 +537,7 @@ func (r *Reader) follow(ctx context.Context) {
 		tip = next
 
 		r.rereadRows(ctx)
+		r.loadMainEras(ctx, tip)
 
 		sleep(ctx, pollInterval)
 	}
@@ -664,6 +696,7 @@ func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string,
 
 	r.idx.Store(idx)
 	r.rowsDue = due
+	clear(r.eraNext)
 	prometheusLaneReaderRebuilds.WithLabelValues(reason).Inc()
 	r.publishMetrics()
 
@@ -1020,6 +1053,41 @@ func (s timedFloors) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint3
 	return s.Source.LaneFloorAnchors(readCtx, minAnchorHeight)
 }
 
+func (s timedFloors) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.CheckBlockIsAncestorOfBlock(readCtx, blockIDs, blockHash)
+}
+
+func (s timedFloors) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.LaneHasRowsAtOrBelow(readCtx, laneNum, maxHeight)
+}
+
+func (s timedFloors) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.LaneMapRowsEndingAbove(readCtx, laneNum, above, maxHeight)
+}
+
+func (s timedFloors) GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeight uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.GetBlockHeadersByHeight(readCtx, startHeight, endHeight)
+}
+
+func (s timedFloors) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.LaneMapRows(readCtx, blockID)
+}
+
 func (s timedFloors) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -1256,11 +1324,12 @@ func (r *Reader) rereadRows(ctx context.Context) {
 	defer r.unlockLoad()
 
 	if r.rereadInto(ctx, r.idx.Load(), r.rowsDue) {
+		clear(r.eraNext)
 		r.publishMetrics()
 	}
 
-	if r.side != nil {
-		r.rereadInto(ctx, r.side.idx, r.side.due)
+	if r.side != nil && r.rereadInto(ctx, r.side.idx, r.side.due) {
+		clear(r.side.eraNext)
 	}
 }
 
@@ -1366,6 +1435,8 @@ type sideIndex struct {
 	idx     *lane.Index
 	builtAt uint32
 	due     map[uint32]chainhash.Hash
+	// eraNext is the Reader's eraNext for this index.
+	eraNext map[uint32]time.Time
 }
 
 // dropOldSide drops the side index once the main tip is the fold depth past the tip it was built
@@ -1413,14 +1484,14 @@ func (r *Reader) sideView(ctx context.Context, hash chainhash.Hash) *lane.ChainV
 		side := r.side.idx
 
 		if v, ok := side.Snapshot().ViewFrom(hash); ok && v.FloorValid() {
-			return v
+			return r.sideEras(ctx, hash, v)
 		}
 
 		if found, err := r.loadAncestry(ctx, side, hash, side.Snapshot().StartHeight()); err == nil && found {
 			side.Publish()
 
 			if v, ok := side.Snapshot().ViewFrom(hash); ok && v.FloorValid() {
-				return v
+				return r.sideEras(ctx, hash, v)
 			}
 		}
 	}
@@ -1441,17 +1512,199 @@ func (r *Reader) sideView(ctx context.Context, hash chainhash.Hash) *lane.ChainV
 		builtAt = s.TipHeight()
 	}
 
-	r.side = &sideIndex{idx: idx, builtAt: builtAt, due: due}
+	r.side = &sideIndex{idx: idx, builtAt: builtAt, due: due, eraNext: map[uint32]time.Time{}}
 	prometheusLaneReaderRebuilds.WithLabelValues("fork_fallback").Inc()
 
 	s := idx.Snapshot()
 	r.logger.Infof("[lanereader] side index built for the chain ending at %s, which the main index's floors do not hold, from %s: walked %d blocks from height %d, anchor %d, in %s", hash.String(), st.from, st.walked, st.lowest, s.AnchorHeight(), time.Since(start))
 
 	if v, ok := s.ViewFrom(hash); ok && v.FloorValid() {
-		return v
+		return r.sideEras(ctx, hash, v)
 	}
 
 	return nil
+}
+
+// sideEras returns v, the side index's view of the chain ending at hash, after reading the era
+// floors the side index does not hold whole: no follower reads them for it, so a view asked for
+// does, an era at most once per eraRetry. v's floors hold on hash's chain, so the era block on it is
+// the one below the side index's anchor. The caller holds the load token.
+func (r *Reader) sideEras(ctx context.Context, hash chainhash.Hash, v *lane.ChainView) *lane.ChainView {
+	if len(v.Snapshot().ErasDue()) == 0 {
+		return v
+	}
+
+	r.loadEras(ctx, r.side.idx, hash, r.side.eraNext)
+
+	if again, ok := r.side.idx.Snapshot().ViewFrom(hash); ok && again.FloorValid() {
+		return again
+	}
+
+	return v
+}
+
+// loadMainEras reads the era floors the main index does not hold whole, on the chain of its tip.
+func (r *Reader) loadMainEras(ctx context.Context, tip chainhash.Hash) {
+	s := r.Snapshot()
+	if s == nil || len(s.ErasDue()) == 0 || !r.lockLoad(ctx) {
+		return
+	}
+	defer r.unlockLoad()
+
+	r.loadEras(ctx, r.idx.Load(), tip, r.eraNext)
+}
+
+// loadEras reads into idx the stored floors of each era height at or below its anchor that it does
+// not hold whole, at the era block on tip's chain, and publishes what it took. tip's chain holds
+// idx's anchor. next is idx's: an era read is not read again for eraRetry. A failed read leaves the
+// era as it was. It computes no floor. The caller holds the load token.
+func (r *Reader) loadEras(ctx context.Context, idx *lane.Index, tip chainhash.Hash, next map[uint32]time.Time) {
+	s := idx.Snapshot()
+	if s == nil || r.source == nil {
+		return
+	}
+
+	changed := false
+
+	for _, era := range s.ErasDue() {
+		if r.now().Before(next[era]) {
+			continue
+		}
+
+		next[era] = r.now().Add(r.eraRetry)
+
+		floors, missing, ok, err := r.readEra(ctx, era, tip, s.EraMissing(era))
+		if err == nil && ok {
+			err = idx.SetEraFloors(era, floors, missing)
+			changed = changed || err == nil
+		}
+
+		if err != nil && ctx.Err() == nil {
+			prometheusLaneReaderFollowErrors.Inc()
+
+			if r.warnAMinute("era_floors") {
+				r.logger.Warnf("[lanereader] reading the lane floors at era height %d, so the parents they decide are not judged until a read succeeds: %v", era, err)
+			}
+		}
+	}
+
+	if changed {
+		idx.Publish()
+	}
+}
+
+// mainEraBlockHasRows reports whether the main chain's block at height era is on tip's chain and has
+// lane map rows.
+func mainEraBlockHasRows(ctx context.Context, src Source, era uint32, tip chainhash.Hash) (bool, error) {
+	headers, metas, err := src.GetBlockHeadersByHeight(ctx, era, era)
+	if err != nil {
+		return false, errors.NewServiceError("reading the main chain block at height %d", era, err)
+	}
+
+	if len(headers) != 1 || len(metas) != 1 || metas[0].Height != era {
+		return false, nil
+	}
+
+	on, err := src.CheckBlockIsAncestorOfBlock(ctx, []uint32{metas[0].ID}, &tip)
+	if err != nil {
+		return false, errors.NewServiceError("checking whether block %d is an ancestor of %s", metas[0].ID, tip.String(), err)
+	}
+
+	if !on {
+		return false, nil
+	}
+
+	rows, err := src.LaneMapRows(ctx, metas[0].ID)
+	if err != nil {
+		return false, errors.NewServiceError("reading the lane map rows of block %d", metas[0].ID, err)
+	}
+
+	return len(rows) > 0, nil
+}
+
+// readEra reads every lane's stored floor at the block at height era on tip's chain, and the lanes
+// with a row on that chain at or below era and no floor there. ok is false when no floor is stored
+// at that block and a lane has such a row: the pruner has not written the era's floors yet. With no
+// floor stored and rows in the main chain's block at era, it says so without reading a lane's rows.
+// The lanes of known have such a row, as an earlier read on this chain found, and rows are never
+// removed from a chain, so their rows are not read again.
+func (r *Reader) readEra(ctx context.Context, era uint32, tip chainhash.Hash, known []uint8) (floors []lane.Floor, missing []uint8, ok bool, err error) {
+	src := timedFloors{r.source}
+
+	anchors, err := src.LaneFloorAnchors(ctx, era)
+	if err != nil {
+		return nil, nil, false, errors.NewServiceError("listing the lane floor anchors from height %d", era, err)
+	}
+
+	var (
+		stored  [lane.MaxLane + 1]bool
+		found   bool
+		blockID uint32
+		block   = tip
+		onChain = map[uint32]bool{}
+	)
+
+	for _, a := range anchors {
+		if a.AnchorHeight != era {
+			continue
+		}
+
+		on, asked := onChain[a.AnchorBlockID]
+		if !asked {
+			if on, err = src.CheckBlockIsAncestorOfBlock(ctx, []uint32{a.AnchorBlockID}, &tip); err != nil {
+				return nil, nil, false, errors.NewServiceError("checking whether block %d is an ancestor of %s", a.AnchorBlockID, tip.String(), err)
+			}
+
+			onChain[a.AnchorBlockID] = on
+		}
+
+		if on {
+			found, blockID, block, stored[a.Lane] = true, a.AnchorBlockID, a.AnchorHash, true
+		}
+	}
+
+	if !found {
+		rows, err := mainEraBlockHasRows(ctx, src, era, tip)
+		if err != nil || rows {
+			return nil, nil, false, err
+		}
+	}
+
+	for l := 0; l <= lane.MaxLane; l++ {
+		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
+
+		if stored[laneNum] {
+			f, err := src.LaneFloor(ctx, laneNum, blockID)
+			if err != nil {
+				return nil, nil, false, errors.NewServiceError("reading lane %d's floor at anchor block %d", laneNum, blockID, err)
+			}
+
+			if f != nil {
+				floors = append(floors, f.Floor)
+
+				continue
+			}
+		}
+
+		has := slices.Contains(known, laneNum)
+		if !has {
+			if has, err = LaneHasChainRows(ctx, src, laneNum, era, block); err != nil {
+				return nil, nil, false, err
+			}
+		}
+
+		if !has {
+			continue
+		}
+
+		if !found {
+			return nil, nil, false, nil
+		}
+
+		missing = append(missing, laneNum)
+	}
+
+	return floors, missing, true, nil
 }
 
 // prepare loads the ancestry of block hash, which must be stored, into the index and returns the
@@ -1585,6 +1838,7 @@ func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Has
 	}
 
 	if r.rereadInto(ctx, r.idx.Load(), main) {
+		clear(r.eraNext)
 		r.publishMetrics()
 	}
 
@@ -1597,7 +1851,9 @@ func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Has
 			r.side.due[id] = h
 		}
 
-		r.rereadInto(ctx, r.side.idx, r.side.due)
+		if r.rereadInto(ctx, r.side.idx, r.side.due) {
+			clear(r.side.eraNext)
+		}
 	}
 }
 
@@ -1680,11 +1936,14 @@ func overflowStats() lane.OverflowStats {
 
 // newIndex is an empty index under the Reader's budget.
 func (r *Reader) newIndex() *lane.Index {
-	if r.over == nil {
-		return lane.NewIndex(r.foldDepth)
+	idx := lane.NewIndex(r.foldDepth)
+	if r.over != nil {
+		idx = lane.NewIndexWithOverflow(r.foldDepth, r.over)
 	}
 
-	return lane.NewIndexWithOverflow(r.foldDepth, r.over)
+	idx.SetEraHeights(r.eraHeights)
+
+	return idx
 }
 
 // newOverflow is the Reader's overflow under budget, reading spilled rows with readSpilled (watch).

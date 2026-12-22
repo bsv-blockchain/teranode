@@ -1630,6 +1630,58 @@ func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 	})
 }
 
+// The floors at the last block before Genesis and before Chronicle are kept however old they are.
+// A late row under one, or its anchor block gone, still deletes it.
+func TestLaneFloorsAtEraHeightsAreKept(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "era floors", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		chain, id := floorTestChain(t, s)
+
+		params := *s.chainParams
+		params.GenesisActivationHeight, params.ChronicleActivationHeight = 11, 104
+		s.chainParams = &params
+		s.lateRowDepth, s.laneFloorKeep = 100, 50
+
+		anchors := func() []uint32 {
+			got, err := s.LaneFloorAnchors(ctx, 0)
+			require.NoError(t, err)
+
+			heights := make([]uint32, 0, len(got))
+
+			for _, a := range got {
+				heights = append(heights, a.AnchorHeight)
+			}
+
+			return heights
+		}
+
+		insert := func(height int) {
+			t.Helper()
+			require.NoError(t, s.InsertLaneFloors(ctx, id(height), 0, []lane.Floor{{Lane: 7, Position: 100}}))
+		}
+
+		for _, h := range []int{9, 10, 11, 100} {
+			insert(h)
+		}
+
+		require.Equal(t, []uint32{100, 10}, anchors(), "9 and 11 go with age, the era floor at 10 stays")
+
+		// Height 103 is an era height too, but its block goes, and its floor with it.
+		insert(103)
+		require.NoError(t, s.DeleteBlock(ctx, chain[103].Hash()))
+		insert(102)
+		require.Equal(t, []uint32{102, 100, 10}, anchors())
+		require.Equal(t, 3, countRows(t, s, `SELECT count(*) FROM lane_floor`), "no row is left for the deleted block")
+
+		// A late row under the era floor makes it wrong, so it goes.
+		require.NoError(t, s.InsertLaneMapRows(ctx, id(2), holedRows(t, 7, 5, 9)))
+		require.Empty(t, anchors())
+	})
+}
+
 // refuseLaneFloorDeletes makes every delete from lane_floor fail, as a kill between a row insert
 // and its floor delete would stop it.
 func refuseLaneFloorDeletes(t *testing.T, s *SQL) {

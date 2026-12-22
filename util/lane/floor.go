@@ -2,9 +2,11 @@ package lane
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 )
 
@@ -27,6 +29,28 @@ type Floor struct {
 	// Listed is the listed positions as a portable 64-bit Roaring bitmap in canonical
 	// run-optimized form, every one below Position; nil when none.
 	Listed []byte
+}
+
+// EraHeights are the last block heights before Genesis and before Chronicle on params, ascending
+// and without repeats. Every lane's floor at each is kept for good: a position it settles was mined
+// at or below that height, which picks the script rules for a coin with no stored height. An
+// activation height of 1 or less is left out, and nil params give none.
+func EraHeights(params *chaincfg.Params) []uint32 {
+	if params == nil {
+		return nil
+	}
+
+	var eras []uint32
+
+	for _, activation := range []uint32{params.GenesisActivationHeight, params.ChronicleActivationHeight} {
+		if activation > 1 {
+			eras = append(eras, activation-1)
+		}
+	}
+
+	slices.Sort(eras)
+
+	return slices.Compact(eras)
 }
 
 // StoredFloor is a floor with its anchor block, as the store returns it.

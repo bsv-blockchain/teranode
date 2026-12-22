@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"maps"
 	"math/bits"
 	"slices"
 	"sync"
@@ -380,6 +381,9 @@ type IndexSnapshot struct {
 	mainNoRowsLow uint32
 	// fromGenesis is the index's: a lane with no floor and no row has no row on the chain.
 	fromGenesis bool
+	// eraHeights are the index's, and eras the floors loaded at each, nil where none is loaded.
+	eraHeights []uint32
+	eras       []*eraFloors
 	// over reads spilled rows back; nil for an index without a budget, which spills nothing.
 	over     *Overflow
 	stats    IndexStats
@@ -1163,6 +1167,10 @@ type Index struct {
 	// no floor has no row at or below the anchor. A lane with no floor then has no row at or below the
 	// anchor, so its floor starts at position 1 rather than at the first row it folds.
 	fromGenesis bool
+	// eraHeights are the era heights (EraHeights), and eras the stored floors loaded at them, by
+	// height (SetEraFloors).
+	eraHeights []uint32
+	eras       map[uint32]*eraFloors
 	// over is the byte budget for held rows' hole data and the cache that reads spilled rows back;
 	// nil holds every row's hole data.
 	over *Overflow
@@ -1394,6 +1402,14 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	if b.folded {
 		x.foldRows(loaded, lanes)
 
+		// A late row under an era floor makes it wrong, so the floors at its height and above are
+		// no longer loaded.
+		for height := range x.eras {
+			if height >= b.Height {
+				delete(x.eras, height)
+			}
+		}
+
 		return true, nil
 	}
 
@@ -1516,17 +1532,10 @@ func (x *Index) foldRows(rows []*indexRow, lanes []uint8) {
 // of the blocks above that anchor on its chain, and the older rows of the chain that end above the
 // floor, before it publishes. It is for an index that has not folded the lane yet.
 func (x *Index) StartFloor(f Floor) error {
-	listed, err := f.Check()
+	fl, err := storedLaneFloor(f)
 	if err != nil {
 		return err
 	}
-
-	if listed == nil {
-		listed = roaring64.New()
-	}
-
-	fl := &laneFloor{floor: f.Position, seenFrom: 1, listed: listed, settledBelow: roaring64.New()}
-	fl.seal()
 
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -1540,7 +1549,128 @@ func (x *Index) StartFloor(f Floor) error {
 	return nil
 }
 
-// StartFrom gives the index base's floors to fold on, and whether base holds every lane from position 1,
+// eraFloors is every lane's stored floor at one era height, and the lanes whose floor there is
+// missing. It is never changed.
+type eraFloors struct {
+	floors     [MaxLane + 1]*laneFloor
+	missing    [MaxLane + 1]bool
+	incomplete bool
+}
+
+// SetEraHeights gives the index its era heights (EraHeights), before it publishes.
+func (x *Index) SetEraHeights(heights []uint32) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	x.eraHeights = heights
+}
+
+// SetEraFloors gives the index the stored floors at the era height height, at the era block on the
+// chain of the index's anchor, and the lanes whose floor there is missing, for the next publish.
+func (x *Index) SetEraFloors(height uint32, floors []Floor, missing []uint8) error {
+	era := &eraFloors{incomplete: len(missing) > 0}
+
+	for _, f := range floors {
+		fl, err := storedLaneFloor(f)
+		if err != nil {
+			return err
+		}
+
+		era.floors[f.Lane] = fl
+	}
+
+	for _, l := range missing {
+		era.missing[l] = true
+	}
+
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	if x.eras == nil {
+		x.eras = map[uint32]*eraFloors{}
+	}
+
+	x.eras[height] = era
+
+	return nil
+}
+
+// EraMissing returns the lanes whose floor the loaded era at height marks missing.
+func (s *IndexSnapshot) EraMissing(height uint32) []uint8 {
+	var missing []uint8
+
+	for i, h := range s.eraHeights {
+		if h != height || s.eras[i] == nil {
+			continue
+		}
+
+		for l, m := range s.eras[i].missing {
+			if m {
+				missing = append(missing, uint8(l)) //nolint:gosec // l is at most MaxLane
+			}
+		}
+	}
+
+	return missing
+}
+
+// ErasDue returns the era heights at or below the anchor whose floors are not all loaded.
+func (s *IndexSnapshot) ErasDue() []uint32 {
+	var due []uint32
+
+	for i, height := range s.eraHeights {
+		if height <= s.anchorHeight && (s.eras[i] == nil || s.eras[i].incomplete) {
+			due = append(due, height)
+		}
+	}
+
+	return due
+}
+
+// RulesHeight is the height that can stand, in script rules, for the block of a position a floor
+// settles: the lowest era height at or below the anchor whose floor settles pos, else the anchor
+// height. It reports false when an era that decides this is not loaded, or pos's lane's floor there
+// is missing.
+func (s *IndexSnapshot) RulesHeight(pos uint64) (uint32, bool) {
+	laneNum, p := Unpack(pos)
+
+	for i, height := range s.eraHeights {
+		if height > s.anchorHeight {
+			break
+		}
+
+		era := s.eras[i]
+		if era == nil || era.missing[laneNum] {
+			return 0, false
+		}
+
+		if era.floors[laneNum].settled(p) {
+			return height, true
+		}
+	}
+
+	return s.anchorHeight, true
+}
+
+// storedLaneFloor is the floor a stored floor gives: every position below it is settled unless
+// listed.
+func storedLaneFloor(f Floor) (*laneFloor, error) {
+	listed, err := f.Check()
+	if err != nil {
+		return nil, err
+	}
+
+	if listed == nil {
+		listed = roaring64.New()
+	}
+
+	fl := &laneFloor{floor: f.Position, seenFrom: 1, listed: listed, settledBelow: roaring64.New()}
+	fl.seal()
+
+	return fl, nil
+}
+
+// StartFrom gives the index base's floors to fold on, its era floors, and whether base holds every lane from position 1,
 // for an index that loads base's chain on from base's anchor, which it returns (ok false when base
 // has folded nothing). base's rows are not taken: the caller loads the blocks above the anchor
 // again. base's folded blocks below the anchor are taken, so one with no rows yet still takes its
@@ -1556,6 +1686,7 @@ func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) 
 	}
 
 	fromGenesis, anchored, id, h := base.fromGenesis, base.anchored, base.anchorID, base.anchorH
+	eras := maps.Clone(base.eras)
 
 	var folded []indexBlockState
 
@@ -1580,6 +1711,7 @@ func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) 
 	}
 
 	x.fromGenesis = fromGenesis
+	x.eras = eras
 
 	return id, h, anchored
 }
@@ -1975,6 +2107,12 @@ func (x *Index) publish() {
 		startHeight:  x.tipHeight,
 		fromGenesis:  x.fromGenesis,
 		over:         x.over,
+		eraHeights:   x.eraHeights,
+		eras:         make([]*eraFloors, len(x.eraHeights)),
+	}
+
+	for i, height := range x.eraHeights {
+		s.eras[i] = x.eras[height]
 	}
 
 	for h, id := range x.byHash {
