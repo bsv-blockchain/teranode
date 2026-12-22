@@ -604,8 +604,8 @@ var reorgFiles = [...]struct {
 // before a block takes it. The move is extend-only, so a later deletion or a permanent file is left
 // alone. An invalid block and a run that unmarks the block are passed over. A missing file is allowed,
 // since subtrees stored before the upgrade have none: it is counted, and warned about once for the
-// block, except at or below the highest checkpoint, where quick validation stores none. Any other
-// failure is returned, so mined_set stays unset and the retry runs the step again.
+// block, except at or below the highest checkpoint, where quick validation stores no positions file.
+// Any other failure is returned, so mined_set stays unset and the retry runs the step again.
 func (u *BlockValidation) keepReorgFiles(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool) error {
 	if unsetMined || meta.Invalid {
 		return nil

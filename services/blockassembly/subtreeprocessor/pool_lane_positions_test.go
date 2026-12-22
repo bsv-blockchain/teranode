@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -1323,4 +1326,62 @@ func TestReorgFailsOnAFaultySubtreeFileWithoutReadingTheStore(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A blob with a bad header is damaged and a store fault is read_failed, never missing, and a
+// failure is counted only while the reorg's context is live.
+func TestReorgFileFailureReasonAndCount(t *testing.T) {
+	dir := t.TempDir()
+	storeURL, err := url.Parse("file://" + dir)
+	require.NoError(t, err)
+
+	store, err := blobfile.New(ulogger.TestLogger{}, storeURL)
+	require.NoError(t, err)
+
+	key := chainhash.Hash{1}
+	fileType := fileformat.FileTypeSubtreeLanePositions
+	require.NoError(t, store.Set(t.Context(), key[:], fileType, []byte("positions")))
+
+	paths, err := filepath.Glob(filepath.Join(dir, "*."+fileType.String()))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	require.NoError(t, os.Truncate(paths[0], 4))
+
+	_, cutHeader := store.GetIoReader(t.Context(), key[:], fileType)
+	require.ErrorIs(t, cutHeader, errors.ErrStorageError)
+
+	for _, c := range []struct {
+		name   string
+		err    error
+		reason string
+	}{
+		{"not found", errors.NewNotFoundError("no file"), lane.ReorgFileMissing},
+		{"storage error wrapping not found", errors.NewStorageError("open failed", errors.ErrNotFound), lane.ReorgFileReadFailed},
+		{"storage error", errors.NewStorageError("open failed"), lane.ReorgFileReadFailed},
+		{"file store header cut short", cutHeader, lane.ReorgFileDamaged},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.reason, reorgFileOpenFailure(c.err))
+		})
+	}
+
+	t.Run("counted only while the context is live", func(t *testing.T) {
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		stp := &SubtreeProcessor{settings: tSettings, logger: ulogger.TestLogger{}}
+		block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}}
+
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		want := reorgFileFailureCounts(t)
+
+		stp.reorgFileFailed(cancelled, block, &key, lane.ReorgFilePositions, lane.ReorgFileDamaged, cutHeader)
+		require.Equal(t, want, reorgFileFailureCounts(t), "cancelled context")
+
+		want[lane.ReorgFilePositions+"/"+lane.ReorgFileDamaged]++
+
+		stp.reorgFileFailed(t.Context(), block, &key, lane.ReorgFilePositions, lane.ReorgFileDamaged, cutHeader)
+		require.Equal(t, want, reorgFileFailureCounts(t), "live context")
+	})
 }
