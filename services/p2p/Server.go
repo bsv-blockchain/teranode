@@ -67,10 +67,9 @@ const logProcessingNotification = "[processBlockchainNotification] Processing %s
 const (
 	banActionAdd = "add" // Action constant for adding a ban
 
-	// banSweepInterval is how often connected peers are re-checked against the
-	// IP ban list. Without a libp2p connection gater banned peers can redial at
-	// will, so the sweep closes their connections again and drops them from the
-	// registry.
+	// banSweepInterval is the periodic re-check of connected peers against the
+	// IP ban list. Each new IP ban also queues an event-driven scan. Without a
+	// libp2p connection gater, banned peers can redial between scans.
 	banSweepInterval = 1 * time.Minute
 
 	// Default values for peer map cleanup (reduced to prevent memory exhaustion)

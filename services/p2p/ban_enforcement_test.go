@@ -916,3 +916,72 @@ func TestDisconnectPeersOnBanList_RealClient_RedialIsCutOncePerSweep(t *testing.
 
 	require.True(t, f.connected(f.cID), "C must stay connected throughout")
 }
+
+// A new IP ban scans all connected peers, including a banned peer that
+// redialled. A queued score-ban IP event can do the same after the direct cut.
+func TestListenForBanEvents_RealClient_RedialCutOnIPAdds(t *testing.T) {
+	cases := []struct {
+		name      string
+		scoreBan  bool
+		followUps []string
+	}{
+		{name: "operator IP adds", followUps: []string{"192.0.2.57", "192.0.2.58"}},
+		{name: "queued score-ban IP add", scoreBan: true, followUps: []string{""}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBanFixture(t)
+			bl, _ := newOwnedUnbanBanList(t)
+			f.s.banList = bl
+			f.s.banChan = bl.Subscribe()
+			ctx, cancel := context.WithCancel(context.Background())
+			var done chan struct{}
+			t.Cleanup(func() {
+				cancel()
+				if done != nil {
+					<-done
+				}
+				bl.Unsubscribe(f.s.banChan)
+			})
+
+			startListener := func() {
+				done = make(chan struct{})
+				go func() {
+					defer close(done)
+					f.s.listenForBanEvents(ctx)
+				}()
+			}
+			banIP := func(ip string) {
+				resp, err := f.s.BanPeer(ctx, &p2p_api.BanPeerRequest{Addr: ip, Until: time.Now().Add(time.Hour).Unix()})
+				require.NoError(t, err)
+				require.True(t, resp.Ok)
+			}
+
+			start := time.Now()
+			if tc.scoreBan {
+				// Leave the score ban's IP event queued until after the redial.
+				f.s.onPeerBanned(f.bID.String(), ReasonSpam)
+			} else {
+				startListener()
+				banIP("::1")
+			}
+			require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick)
+			require.Equal(t, []peer.ID{f.bID}, f.a.disconnects())
+
+			for i, ip := range tc.followUps {
+				f.redial(t)
+				if tc.scoreBan {
+					startListener()
+				} else {
+					banIP(ip)
+				}
+				require.Eventually(t, func() bool { return !f.connected(f.bID) }, busTestWait, busTestTick)
+				require.Len(t, f.a.disconnects(), i+2)
+				require.Equal(t, f.bID, f.a.disconnects()[i+1])
+				require.True(t, f.connected(f.cID), "unbanned peer must stay connected")
+			}
+			require.Less(t, time.Since(start), banSweepInterval, "each cut must precede the periodic sweep")
+		})
+	}
+}

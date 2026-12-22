@@ -1373,8 +1373,9 @@ type ipBanCacheEntry struct {
 // isPeerIPBanned reports whether any of the peer's connected addresses match
 // an entry in the IP/subnet ban list. This is what keeps operator IP bans
 // effective for gossip: no connection gater refuses a banned peer's redial,
-// and the sweep that closes it runs once per banSweepInterval, so a banned
-// peer can be connected between sweeps and must be filtered here.
+// and the periodic sweep that closes it runs once per banSweepInterval. New
+// IP bans also trigger scans, but a peer can be connected between scans and
+// must be filtered here.
 // Results are cached briefly to avoid a GetPeers scan per gossip message.
 func (s *Server) isPeerIPBanned(peerID string) bool {
 	if s.banList == nil || s.P2PClient == nil {
@@ -1713,7 +1714,8 @@ func (s *Server) reconcileConnectionStates(ctx context.Context) {
 func (s *Server) listenForBanEvents(ctx context.Context) {
 	// Without a libp2p connection gater we cannot refuse dials from banned
 	// addresses, so periodically re-check connected peers against the ban list
-	// to catch peers that reconnected after the initial ban event.
+	// to catch peers that reconnected after the initial ban event. Each IP ban
+	// event also runs a scan, independently of this ticker.
 	sweep := time.NewTicker(banSweepInterval)
 	defer sweep.Stop()
 
