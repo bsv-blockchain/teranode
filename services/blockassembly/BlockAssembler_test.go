@@ -2685,8 +2685,8 @@ func TestFixUnminedSinceInconsistencies(t *testing.T) {
 		require.Contains(t, err.Error(), "no utxostore")
 	})
 
-	// At utxostore_laneMigration lanes nothing clears unminedSince, so there is nothing to make
-	// consistent and the whole-store scan does not run.
+	// At utxostore_laneMigration lanes no ordinary record carries unminedSince, so there is nothing to
+	// make consistent and the whole-store scan does not run.
 	t.Run("at lanes nothing is scanned", func(t *testing.T) {
 		mockStore := new(utxoStore.MockUtxostore)
 		tSettings := test.CreateBaseTestSettings(t)
@@ -4061,7 +4061,7 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 	t.Run("the window judge", func(t *testing.T) {
 		ba, _ := setupLaneWindowReload(t, false, cold(), 1005, laneWindowIDs(900, 1005))
 
-		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false)
+		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false, true)
 		require.NoError(t, err)
 
 		t.Cleanup(func() { _ = load.Close() })

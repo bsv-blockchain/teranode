@@ -745,8 +745,8 @@ func (c *Client) LaneCap(ctx context.Context, target *chainhash.Hash, height uin
 	grants := make([]lane.CapGrant, 0, len(resp.GetGrants()))
 
 	for _, g := range resp.GetGrants() {
-		if g.GetLane() > lane.MaxLane || g.GetFirst() == 0 || g.GetFirst() > lane.MaxPosition {
-			return nil, errors.NewProcessingError("lane cap grant lane %d first %d is out of range", g.GetLane(), g.GetFirst())
+		if g.GetLane() > lane.MaxLane || g.GetFirst() == 0 || g.GetFirst() > lane.MaxPosition || g.GetAfter() > lane.MaxPosition {
+			return nil, errors.NewProcessingError("lane cap grant lane %d first %d after %d is out of range", g.GetLane(), g.GetFirst(), g.GetAfter())
 		}
 
 		grants = append(grants, lane.CapGrant{
@@ -754,6 +754,7 @@ func (c *Client) LaneCap(ctx context.Context, target *chainhash.Hash, height uin
 			First:    g.GetFirst(),
 			Height:   g.GetHeight(),
 			HandedAt: time.Unix(0, g.GetHandedAtNanos()),
+			After:    g.GetAfter(),
 		})
 	}
 

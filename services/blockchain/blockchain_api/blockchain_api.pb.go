@@ -1466,6 +1466,7 @@ type LaneCapGrant struct {
 	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, were taken below the height; 1, the lowest position, when the lane has no cap grant, which caps nothing
 	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
 	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
+	After         uint64                 `protobuf:"varint,5,opt,name=after,proto3" json:"after,omitempty"`                                        // the first position, unpacked, of the lane's first grant handed out at or after the cap time; 0 when there is none
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1524,6 +1525,13 @@ func (x *LaneCapGrant) GetHeight() uint32 {
 func (x *LaneCapGrant) GetHandedAtNanos() int64 {
 	if x != nil {
 		return x.HandedAtNanos
+	}
+	return 0
+}
+
+func (x *LaneCapGrant) GetAfter() uint64 {
+	if x != nil {
+		return x.After
 	}
 	return 0
 }
@@ -9408,12 +9416,13 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x05floor\x18\x01 \x01(\v2\x19.blockchain_api.LaneFloorR\x05floor\"I\n" +
 	"\x17GetLaneCapGrantsRequest\x12\x16\n" +
 	"\x06height\x18\x01 \x01(\rR\x06height\x12\x16\n" +
-	"\x06target\x18\x02 \x01(\fR\x06target\"x\n" +
+	"\x06target\x18\x02 \x01(\fR\x06target\"\x8e\x01\n" +
 	"\fLaneCapGrant\x12\x12\n" +
 	"\x04lane\x18\x01 \x01(\rR\x04lane\x12\x14\n" +
 	"\x05first\x18\x02 \x01(\x04R\x05first\x12\x16\n" +
 	"\x06height\x18\x03 \x01(\rR\x06height\x12&\n" +
-	"\x0fhanded_at_nanos\x18\x04 \x01(\x03R\rhandedAtNanos\"\xbc\x01\n" +
+	"\x0fhanded_at_nanos\x18\x04 \x01(\x03R\rhandedAtNanos\x12\x14\n" +
+	"\x05after\x18\x05 \x01(\x04R\x05after\"\xbc\x01\n" +
 	"\x18GetLaneCapGrantsResponse\x124\n" +
 	"\x06grants\x18\x01 \x03(\v2\x1c.blockchain_api.LaneCapGrantR\x06grants\x12$\n" +
 	"\x0ecap_time_nanos\x18\x02 \x01(\x03R\fcapTimeNanos\x12\x1f\n" +

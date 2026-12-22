@@ -1061,8 +1061,8 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Equal(t, f.stp.txCount.Load(), count, "the pool's count already leaves the dropped descendants out")
 	})
 
-	// At lanes every parent comes in unmined, as nothing clears the mark; one the lane index finds mined
-	// holds nothing, and one it cannot judge holds as the mark says.
+	// At lanes a parent the caller sends as unmined holds nothing if the lane index finds it mined, and
+	// one the index cannot judge holds as the caller says.
 	t.Run("lanes, children of a parent the lane index finds mined", func(t *testing.T) {
 		f := newCapFixtureAt(t, "lanes")
 		f.installLaneIndex(t, capOverPosition)
@@ -1914,6 +1914,82 @@ func TestRunningCapAtLanesForgetsAndUnlocksADropTheLaneIndexFindsMined(t *testin
 		f.stp.readmitCapDrops(t.Context(), nil)
 		require.False(t, f.store.isLocked(late), "and unlocked, with no cap published")
 	})
+}
+
+// At lanes a dropped transaction rejoins only when its lane position dates it under the next block's
+// rules: by a fork block that took it, else by the side of the era's bound it was handed out on. A
+// read of the era's cap grants that fails fails the re-admission, which the next block tries again.
+func TestRunningCapAtLanesReadmitsByTheEraOfThePosition(t *testing.T) {
+	granted := func(grants []lane.CapGrant, unknown ...uint8) func() (*lane.Cap, error) {
+		return func() (*lane.Cap, error) { return &lane.Cap{Grants: grants, Unknown: unknown}, nil }
+	}
+	noBlock := func() (*lane.Cap, error) { return nil, errors.NewNotFoundError("no block is stored that high") }
+	failed := func() (*lane.Cap, error) { return nil, errors.NewStorageError("read failed") }
+	grant := []lane.CapGrant{{Lane: capTestLane, First: capTestFirst, After: capTestFirst + 100}}
+
+	for _, c := range []struct {
+		name string
+		era  txEra
+		// read answers the one read, nil when the era needs none
+		read func() (*lane.Cap, error)
+		// want is for positions 150, 210, 220 (taken by a fork block at height 1) and 160 (taken by
+		// a fork block at height 150)
+		want []bool
+	}{
+		{"activation below the tip", txEra{lo: 101, hi: lastEraHi}, granted(grant), []bool{false, true, false, true}},
+		{"unknown lane", txEra{lo: 101, hi: lastEraHi}, granted(nil, capTestLane), []bool{false, false, false, true}},
+		{"no grant", txEra{lo: 101, hi: lastEraHi}, granted(nil), []bool{false, false, false, true}},
+		{"no block at the activation", txEra{lo: 101, hi: lastEraHi}, noBlock, []bool{false, false, false, true}},
+		{"activation past the retention", txEra{lo: 90, hi: lastEraHi}, nil, []bool{true, true, false, true}},
+		{"activation above the tip", txEra{lo: 0, hi: 200}, granted([]lane.CapGrant{{Lane: capTestLane, First: capTestFirst + 100}}), []bool{true, false, true, true}},
+		{"no block past the activation", txEra{lo: 0, hi: 200}, noBlock, []bool{true, true, true, true}},
+		{"failed read", txEra{lo: 101, hi: lastEraHi}, failed, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixtureAt(t, "lanes")
+
+			positions := []uint64{capFreshPosition, capFreshPosition + 60, capFreshPosition + 70, capFreshPosition + 10}
+			for i, height := range []uint32{1, 150} {
+				require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: 5000 + height, Height: height, Hash: chainhash.HashH([]byte{byte(height)}), Parent: *f.tip.HashPrevBlock}, capRows(t, positions[2+i])))
+			}
+
+			require.NoError(t, f.laneIdx.SetTip(*f.tip.Hash()))
+
+			order := make([]chainhash.Hash, len(positions))
+			drops := make([]capDrop, len(positions))
+
+			for i, pos := range positions {
+				order[i] = createCapRecord(t, f.store.Store, byte(0x81+i), pos)
+				drops[i] = capDrop{inpoints: &subtreepkg.TxInpoints{}}
+			}
+
+			var reads int
+
+			f.stp.laneCapRead = func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+				reads++
+
+				return c.read()
+			}
+			f.stp.txEra.Store(&c.era)
+
+			ok, _, retry, err := f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
+			if c.want == nil {
+				require.ErrorContains(t, err, "read failed")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NoError(t, retry)
+			require.Equal(t, c.want, ok)
+
+			if c.read == nil {
+				require.Zero(t, reads)
+			} else {
+				require.Equal(t, 1, reads, "one read for the bound, however many transactions")
+			}
+		})
+	}
 }
 
 // createCapRecord creates an unmined record at the lane position, spending a parent that is not stored.

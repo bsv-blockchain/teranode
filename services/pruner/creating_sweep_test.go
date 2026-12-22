@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -28,6 +29,8 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -2041,9 +2044,41 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	}
 }
 
-// Under strict lane input the sweep's announce tells block assembly, as the validator does, the lane
-// position of each parent still marked unmined, in parent order and zero for the others, so the
-// running cap can hold a child of a capped parent. A parent read that fails leaves the record owed.
+// installSweepLaneIndex makes the process's lane index one block that took position 1 of every lane,
+// so each lane is known to it, and the positions mined.
+func installSweepLaneIndex(t *testing.T, mined ...uint64) {
+	t.Helper()
+
+	taken := map[uint8]*roaring64.Bitmap{}
+	for laneNum := range int(lane.MaxLane) + 1 {
+		taken[uint8(laneNum)] = roaring64.BitmapOf(1) //nolint:gosec // laneNum is at most lane.MaxLane
+	}
+
+	for _, pos := range mined {
+		laneNum, position := lane.Unpack(pos)
+		taken[laneNum].Add(position)
+	}
+
+	var rows []lane.MapRow
+
+	for laneNum, positions := range taken {
+		laneRows, err := lane.BuildMapRows(laneNum, positions)
+		require.NoError(t, err)
+
+		rows = append(rows, laneRows...)
+	}
+
+	idx := lane.NewIndex(lanetest.Depth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 0, Hash: chainhash.Hash{0x1d}}, rows))
+	require.NoError(t, idx.SetTip(chainhash.Hash{0x1d}))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+}
+
+// Under strict lane input the sweep's announce tells block assembly the lane position of each unmined
+// parent (by its mark below lanes, by the lane index at lanes, where no parent carries one), so the
+// running cap can hold a child of a capped parent. A parent that cannot be judged leaves it owed.
 func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
@@ -2058,26 +2093,40 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
+	// no record at lanes carries the unmined mark, and a mined one may still carry an older one
+	atLanes := map[chainhash.Hash]*meta.Data{
+		p1: {LanePosition: posA},
+		p2: {LanePosition: posB, UnminedSince: 90},
+		p3: {LanePosition: posC},
+	}
+
 	cases := map[string]struct {
 		migration   settings.LaneMigration
 		reads       map[chainhash.Hash]*meta.Data
 		readErrs    map[chainhash.Hash]error
 		decorateErr error
+		noIndex     bool
 		want        []uint64
 		announced   bool
 	}{
-		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: atLanes, want: []uint64{posA, 0, posC, 0}, announced: true},
 		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
 		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
+		"a coinbase outside the coinbase lane":   {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {IsCoinbase: true, LanePosition: posA}}, announced: true},
 		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
-		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
+		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: atLanes, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
 		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
-		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
+		"the lane index cannot judge a parent":   {migration: settings.LaneMigrationLanes, reads: atLanes, noIndex: true},
+		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {}}},
 		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if !tc.noIndex {
+				installSweepLaneIndex(t, posB)
+			}
+
 			store := &fakeSweepStore{NullStore: ns, parentReads: tc.reads, parentReadErrs: tc.readErrs, decorateErr: tc.decorateErr}
 			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: 1}
 
@@ -2107,6 +2156,8 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 	}
 
 	t.Run("more parents than one batch read takes", func(t *testing.T) {
+		installSweepLaneIndex(t, posB)
+
 		parents := make([]chainhash.Hash, 2*creatingListReadBatch+5)
 		for i := range parents {
 			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
@@ -2979,6 +3030,11 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			stale, err := store.QueryStaleCreatingTxs(ctx, 998, 0)
 			require.NoError(t, err)
 			require.ElementsMatch(t, page, stale, "precondition: the sweep's query selects the four records")
+
+			// at lanes the announce judges each parent by the lane index
+			if step == settings.LaneMigrationLanes {
+				installSweepLaneIndex(t)
+			}
 
 			ba := blockassembly.NewMock()
 			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)

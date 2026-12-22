@@ -174,6 +174,11 @@ func (r *reloadCap) spendsSkipped(parents []chainhash.Hash) bool {
 	return false
 }
 
+// skipsRoot reports whether filterRoots would leave tx out, without recording anything.
+func (r *reloadCap) skipsRoot(tx *utxo.UnminedTransaction) bool {
+	return r != nil && r.acts && (r.over(tx.LanePosition) || tx.ParentOverCap)
+}
+
 // filterRoots returns txs without the records over the cap by their own lane position or by a parent
 // position they carry (utxo.UnminedTransaction.ParentOverCap), in one pass and in any order.
 // lockReloadRoots then locks them, so that filter derives their descendants only from the roots that
@@ -469,7 +474,14 @@ func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) er
 // context of reloadCapLockTimeout, which the SQL and utxoset stores stop at; Aerospike's BatchDecorate
 // does not read the context and waits up to its batch policy's timeout (aerospike_batchPolicy). A
 // failed read, or a per-record error other than not found, fails the reload.
+//
+// At utxostore_laneMigration=lanes it returns none without reading: the lock there does not depend on
+// mined state, so a record it did not lock is conflicting or gone, and the unmined mark says nothing.
 func (b *BlockAssembler) reloadSkippedMined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	if b.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil, nil
+	}
+
 	var mined []chainhash.Hash
 
 	for start := 0; start < len(hashes); start += reloadCapLockChunk {

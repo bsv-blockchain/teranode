@@ -334,8 +334,8 @@ func (s *Server) runPrunePhases(ctx context.Context, blockHeight uint32, blockHa
 	// Phase 1: Preserve parents of old unmined transactions
 	// This must run before Phase 2 to protect parents from deletion
 	phase1Failed := false
-	// At utxostore_laneMigration lanes nothing clears a record's unminedSince, so Phase 1 would
-	// preserve the parents of every transaction. The lane rule keeps them instead: the Aerospike
+	// At utxostore_laneMigration lanes only half-written records carry unminedSince, so Phase 1,
+	// which finds old unmined transactions by it, does not run. The lane rule keeps parents instead: the Aerospike
 	// pruner deletes a parent only once its own lane position and every spender's are settled,
 	// except a conflicting parent, which goes at its current delete height whatever its spenders say.
 	phase1AtLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes

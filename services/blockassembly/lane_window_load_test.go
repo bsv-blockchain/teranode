@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,11 +32,26 @@ type laneWindowClient struct {
 	cap    *lane.Cap
 	ids    []uint32
 	capErr error
+	// era answers the reads at the transaction era's bounds, by height; eraReads counts them
+	era      map[uint32]func() (*lane.Cap, error)
+	eraReads *atomic.Int32
+	// tip is the highest stored block: a read above it finds none
+	tip uint32
 }
 
 func (c laneWindowClient) LaneCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	if read, ok := c.era[height]; ok {
+		c.eraReads.Add(1)
+
+		return read()
+	}
+
 	if c.capErr != nil {
 		return nil, c.capErr
+	}
+
+	if height > c.tip {
+		return nil, errors.NewNotFoundError("no block is stored at or above height %d", height)
 	}
 
 	capped := *c.cap
@@ -228,7 +244,8 @@ func laneWindowIDs(from, height uint32) []uint32 {
 
 // setupLaneWindowReload is a block assembler at utxostore_laneMigration rows, cap 10, reloading
 // against block height (cap height height-10) on the chain ids, with idx as its lane index. Lane 1's
-// cap grant starts at 15 and lane 2's at 1,000; lane 4 has too few grants to cap anything.
+// cap grant starts at 15 and lane 2's at 1,000; lane 4 has too few grants to cap anything. Each
+// grant's After is its First, and no block is stored above height.
 func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height uint32, ids []uint32) (*BlockAssembler, *laneWindowStore) {
 	t.Helper()
 
@@ -243,8 +260,8 @@ func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height 
 	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
 	ba.settings.UtxoStore.UnminedTxRetention = 10
 
-	ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: ids, cap: &lane.Cap{ScanHeight: height - 10, Grants: []lane.CapGrant{
-		{Lane: 1, First: 15}, {Lane: 2, First: 1_000}, {Lane: 4, First: lane.FirstPosition},
+	ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: ids, tip: height, cap: &lane.Cap{ScanHeight: height - 10, Grants: []lane.CapGrant{
+		{Lane: 1, First: 15, After: 15}, {Lane: 2, First: 1_000, After: 1_000}, {Lane: 4, First: lane.FirstPosition, After: lane.FirstPosition},
 	}}}
 
 	header, _ := ba.CurrentBlock()
@@ -257,6 +274,10 @@ func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height 
 	laneRestartViewWait, laneReloadPoll = 50*time.Millisecond, 10*time.Millisecond
 
 	t.Cleanup(func() { laneReloadIndexView, laneRestartViewWait, laneReloadPoll = view, wait, poll })
+
+	// the process's index, as at lanes: the reload dates records for the transaction era by it
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
 
 	return ba, store
 }
@@ -413,8 +434,7 @@ func TestLaneWindowJudgeJudgesByTheAnswerAsked(t *testing.T) {
 	require.Equal(t, laneRecKeep, j.verdict(rec), "a record not asked is looked up")
 }
 
-// The reload's parent check at lanes, where nothing clears a mined parent's unmined_since or writes
-// its block IDs: the lane rows of the target's chain decide whether a parent the reload did not load
+// The reload's parent check at lanes, where a mined parent's record says nothing about it: the lane rows of the target's chain decide whether a parent the reload did not load
 // is mined. At rows the check reads unmined_since as before.
 func TestLaneWindowReloadParentCheck(t *testing.T) {
 	for _, tc := range []struct {
@@ -1004,7 +1024,7 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 			ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
 			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
 			ba.settings.UtxoStore.UnminedTxRetention = 10
-			ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(900, 1005), cap: &lane.Cap{
+			ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(900, 1005), tip: 1005, cap: &lane.Cap{
 				Time: capTime, ScanHeight: 995, Grants: []lane.CapGrant{{Lane: 1, First: 15, HandedAt: capTime.Add(-time.Hour)}, {Lane: 2, First: 1_000, HandedAt: capTime.Add(-time.Hour)}},
 			}}
 
@@ -1040,5 +1060,124 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 			require.NoError(t, err)
 			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "carries 0 lane positions for its 1 parents")
 		})
+	}
+}
+
+// At lanes no record carries unminedSince, so the reload dates a record for the transaction era by
+// its lane position: by a fork block that took it, else by the side of the era's bound it was handed
+// out on, with one read a bound. A read that fails fails the reload.
+func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
+	const target = 1005
+
+	granted := func(grants []lane.CapGrant, unknown ...uint8) func() (*lane.Cap, error) {
+		return func() (*lane.Cap, error) { return &lane.Cap{Grants: grants, Unknown: unknown}, nil }
+	}
+	noBlock := func() (*lane.Cap, error) { return nil, errors.NewNotFoundError("no block is stored that high") }
+
+	// the next block is 1006, and regtest's next rule change above these activations is at 1251
+	for _, era := range []struct {
+		name      string
+		chronicle uint32
+		reads     map[uint32]func() (*lane.Cap, error)
+		in, out   []uint64
+	}{
+		{
+			name: "activation below the tip", chronicle: 1003,
+			// lane 1's grant that straddles the activation starts at 90: what it gave out below 200 may be
+			// older. Lane 4 handed nothing out after it, lane 3 is unknown, lane 2 has no grant.
+			reads: map[uint32]func() (*lane.Cap, error){
+				1003: granted([]lane.CapGrant{{Lane: 1, First: 90, After: 200}, {Lane: 4, First: 10}}, 3),
+				1250: noBlock,
+			},
+			// 300: a fork block at 1004 took it. 400: a fork block at 1002.
+			in:  []uint64{lane.Pack(1, 200), lane.Pack(1, 300)},
+			out: []uint64{lane.Pack(1, 199), lane.Pack(2, 2_000), lane.Pack(1, 400), lane.Pack(3, 2_000), lane.Pack(4, 2_000)},
+		},
+		{
+			name: "activation above the tip, a block past it stored", chronicle: 1008,
+			reads: map[uint32]func() (*lane.Cap, error){1007: granted([]lane.CapGrant{{Lane: 1, First: 100}}, 3)},
+			in:    []uint64{lane.Pack(1, 99), lane.Pack(1, 400)},
+			out:   []uint64{lane.Pack(1, 100), lane.Pack(2, 2_000), lane.Pack(3, 5)},
+		},
+		{
+			name: "activation above the tip, no block past it", chronicle: 1008,
+			reads: map[uint32]func() (*lane.Cap, error){1007: noBlock},
+			in:    []uint64{lane.Pack(1, 100), lane.Pack(2, 2_000), lane.Pack(3, 5)},
+		},
+		{
+			// the activation is the next block, so nothing was handed out after a block at it
+			name: "activation at the next block", chronicle: 1006,
+			reads: map[uint32]func() (*lane.Cap, error){1006: noBlock},
+			out:   []uint64{lane.Pack(1, 200), lane.Pack(1, 300), lane.Pack(2, 2_000)},
+		},
+		{
+			name: "activation past the retention", chronicle: 990,
+			reads: map[uint32]func() (*lane.Cap, error){1250: noBlock},
+			in:    []uint64{lane.Pack(1, 199), lane.Pack(2, 2_000), lane.Pack(1, 400)},
+		},
+	} {
+		for _, diskSort := range []bool{false, true} {
+			for _, failRead := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, disk sort %t, failed read %t", era.name, diskSort, failRead), func(t *testing.T) {
+					idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{2002: {1: {400}}, 2004: {1: {300}}},
+						lane.IndexBlock{ID: 2002, Height: 1002, Hash: laneTestHash(2002), Parent: laneTestHash(1001)},
+						lane.IndexBlock{ID: 2004, Height: 1004, Hash: laneTestHash(2004), Parent: laneTestHash(1003)})
+
+					ba, store := setupLaneWindowReload(t, diskSort, idx, target, laneWindowIDs(900, target))
+					ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+					params := *ba.settings.ChainCfgParams
+					params.GenesisActivationHeight, params.ChronicleActivationHeight = 100, era.chronicle
+					ba.settings.ChainCfgParams = &params
+					ba.subtreeProcessor.SetTxEra(target + 1)
+
+					reads := &atomic.Int32{}
+					client := ba.blockchainClient.(laneWindowClient)
+					client.eraReads = reads
+					client.era = map[uint32]func() (*lane.Cap, error){}
+
+					for height, read := range era.reads {
+						if failRead {
+							read = func() (*lane.Cap, error) { return nil, errors.NewStorageError("read failed") }
+						}
+
+						client.era[height] = read
+					}
+
+					ba.blockchainClient = client
+
+					var in, out []chainhash.Hash
+
+					for i, pos := range append(append([]uint64{}, era.in...), era.out...) {
+						hash := store.add(t, chainhash.HashH([]byte("era-parent")), uint64(i)+1, pos, false, func(r *utxo.LaneWindowRecord) { r.Tx.UnminedSince = 0 })
+						if i < len(era.in) {
+							in = append(in, hash)
+						} else {
+							out = append(out, hash)
+						}
+					}
+
+					err := ba.loadUnminedTransactions(t.Context(), false)
+					if failRead {
+						require.ErrorContains(t, err, "read failed")
+
+						return
+					}
+
+					require.NoError(t, err)
+					require.Equal(t, int32(len(era.reads)), reads.Load(), "one read a bound, however many records") //nolint:gosec // two at most
+
+					pool := ba.subtreeProcessor.GetCurrentTxMap()
+
+					for i, h := range in {
+						require.True(t, pool.Exists(h), "position %d is under the next block's rules", era.in[i])
+					}
+
+					for i, h := range out {
+						require.False(t, pool.Exists(h), "position %d is kept out", era.out[i])
+					}
+				})
+			}
+		}
 	}
 }

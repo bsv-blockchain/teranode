@@ -1080,14 +1080,15 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	s.warnMissingExtraRecords(items, missing)
 	s.warnMissingPages("clearLockedOnRecordsMulti", skipped)
 
-	// The master write deletes only `creating`, and only when the bin is there, so
-	// a master without it is not rewritten and comes back FILTERED_OUT. So does a
+	// The master write deletes only `creating` (with unminedSince at lanes), and only when
+	// creating is there, so a master without it is not rewritten and comes back FILTERED_OUT. So does a
 	// master that carries an attempt token or is rolling back: a create-first
 	// attempt owns it, its inputs may not be spent yet, and only a roll-forward
 	// may open it (clearCreatingWithoutAttempt has the same filter).
 	masterWritePolicy := util.GetAerospikeBatchWritePolicy(s.settings)
 	masterWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	masterWritePolicy.FilterExpression = finalizeFilter(nil)
+	masterClearOps := s.clearCreatingMasterOps()
 
 	var (
 		masterRecords []aerospike.BatchRecordIfc
@@ -1105,7 +1106,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 			continue
 		}
 
-		masterRecords = append(masterRecords, aerospike.NewBatchWrite(masterWritePolicy, key, clearCreatingOp))
+		masterRecords = append(masterRecords, aerospike.NewBatchWrite(masterWritePolicy, key, masterClearOps...))
 		masterItems = append(masterItems, n)
 	}
 
@@ -1873,7 +1874,7 @@ func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash, also *aero
 		writePolicy.FilterExpression = aerospike.ExpAnd(finalizeFilter(nil), also)
 	}
 
-	clearOp := aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))
+	clearOps := s.clearCreatingMasterOps()
 	records := make([]aerospike.BatchRecordIfc, 0, len(hashes))
 
 	for _, h := range hashes {
@@ -1882,7 +1883,7 @@ func (s *Store) clearCreatingWithoutAttempt(hashes []*chainhash.Hash, also *aero
 			return errors.NewProcessingError("[setMined] failed to create key for %s", h.String(), err)
 		}
 
-		records = append(records, aerospike.NewBatchWrite(writePolicy, key, clearOp))
+		records = append(records, aerospike.NewBatchWrite(writePolicy, key, clearOps...))
 	}
 
 	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {

@@ -172,6 +172,8 @@ This prevents pruning during blockchain reorganizations when transaction states 
 
 **Purpose**: Protect parent transactions of old unmined transactions from deletion
 
+At `utxostore_laneMigration=lanes` this phase does not run: only half-written records carry `unminedSince` there, and the lane rule keeps parents instead.
+
 **Why This is Critical:**
 
 When a transaction remains unmined for a long time, its parent transactions (UTXOs it spends) might be marked for deletion. If the unmined transaction is later resubmitted, it needs those parent transactions to be valid. Without parent preservation, resubmitted transactions would fail validation due to missing inputs.
@@ -423,6 +425,7 @@ type UTXO struct {
 - **Set By**: UTXO Store when transaction added
 - **Queried By**: Pruner to find old unmined transactions
 - **Used In**: Phase 1 to identify transactions needing parent preservation
+- **At `utxostore_laneMigration=lanes`**: Kept only on half-written records, which the creating sweep finds by it
 
 ### External Transaction Data
 

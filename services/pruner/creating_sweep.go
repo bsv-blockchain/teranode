@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 // defaultCreatingSweepMaxPerPass is the per-pass cap used when
@@ -844,19 +845,27 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 }
 
 // unminedParentLanePositions is what the validator hands block assembly for its running cap
-// (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents whose
-// record is still marked unmined, in TxInpoints parent order, zero for the others, or nil when there
-// is none. Without it block assembly cannot hold a child of a parent that is over the cap. A parent
-// that is gone counts as mined; a parent that cannot be read, or reads unmined with no valid lane
-// position, fails the call.
+// (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents that
+// is unmined, in TxInpoints parent order, zero for the others, or nil when there is none. Unmined is
+// the record's unmined mark below lanes, and at lanes, where no parent carries it, what the lane index
+// says of the parent's position (unminedByLaneIndex). Without it block assembly cannot hold a child of
+// a parent that is over the cap. A parent that is gone counts as mined; a parent that cannot be read
+// or judged, or is unmined with no valid lane position, fails the call.
 func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) ([]uint64, error) {
 	if s.settings == nil || !s.settings.UtxoStore.LaneStrict() || len(inpoints.ParentTxHashes) == 0 {
 		return nil, nil
 	}
 
+	atLanes := s.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+
+	parentFields := []fields.FieldName{fields.UnminedSince, fields.LanePosition}
+	if atLanes {
+		parentFields = []fields.FieldName{fields.LanePosition, fields.IsCoinbase}
+	}
+
 	reads := make([]*utxo.UnresolvedMetaData, len(inpoints.ParentTxHashes))
 	for i, parent := range inpoints.ParentTxHashes {
-		reads[i] = &utxo.UnresolvedMetaData{Hash: parent, Idx: i, Fields: []fields.FieldName{fields.UnminedSince, fields.LanePosition}}
+		reads[i] = &utxo.UnresolvedMetaData{Hash: parent, Idx: i, Fields: parentFields}
 	}
 
 	// A transaction can have more distinct parents than Aerospike takes in one batch.
@@ -866,7 +875,7 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 			return nil, err
 		}
 
-		if err := s.utxoStore.BatchDecorate(ctx, chunk, fields.UnminedSince, fields.LanePosition); err != nil {
+		if err := s.utxoStore.BatchDecorate(ctx, chunk, parentFields...); err != nil {
 			return nil, err
 		}
 	}
@@ -881,7 +890,19 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 			return nil, errors.NewProcessingError("parent %s", r.Hash, r.Err)
 		case r.Data == nil:
 			return nil, errors.NewProcessingError("parent %s read returned no record", r.Hash)
-		case r.Data.UnminedSince == 0:
+		}
+
+		unmined := r.Data.UnminedSince != 0
+
+		if atLanes {
+			var err error
+			if unmined, err = unminedByLaneIndex(r.Data); err != nil {
+				return nil, errors.NewProcessingError("parent %s", r.Hash, err)
+			}
+		}
+
+		switch {
+		case !unmined:
 			continue
 		case !lane.Valid(r.Data.LanePosition):
 			// strict lane input: block assembly could not hold a child of this parent without it
@@ -896,6 +917,22 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 	}
 
 	return positions, nil
+}
+
+// unminedByLaneIndex reports whether the main chain has not mined parent, by its lane position in the
+// process's lane index. A coinbase outside the coinbase lane is mined, as validator.LaneParentHeight
+// takes it. A position the index cannot judge is an error.
+func unminedByLaneIndex(parent *meta.Data) (bool, error) {
+	if lanereader.UnjudgedCoinbase(parent.IsCoinbase, parent.LanePosition) {
+		return false, nil
+	}
+
+	placement := lanereader.Current().PlaceOnMain(parent.LanePosition)
+	if placement.Unjudged != "" {
+		return false, errors.NewProcessingError("the lane index cannot say whether it is mined (%s)", placement.Unjudged)
+	}
+
+	return !placement.Mined, nil
 }
 
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged

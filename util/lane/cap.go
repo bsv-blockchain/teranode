@@ -45,6 +45,10 @@ type CapGrant struct {
 	// the cap height. FirstPosition when that grant does not exist, which no position is below, so the
 	// lane caps nothing.
 	First uint64
+	// After is the first position, unpacked, of the lane's first grant handed out at or after the cap
+	// time (Cap.Time), 0 when there is none. With After not 0, a position at or above it was taken
+	// when a block at or above the cap height was already stored.
+	After uint64
 	// Height is the lowest chain tip the blockchain service recorded on that grant and the lane's
 	// newer ones, or on all of the lane's grants when that grant does not exist, a seed's grant never
 	// among them. The restart window does not start from it.

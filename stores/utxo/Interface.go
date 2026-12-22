@@ -754,7 +754,8 @@ type ParentOutput struct {
 	IsCoinbase bool
 	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
 	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
-	// on; it is false otherwise.
+	// on; it is false otherwise. Aerospike at lanes keeps no such marker and leaves it false: the
+	// caller judges the parent by LanePosition in the lane index.
 	Unmined bool
 	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
 	// store did not read it.
@@ -1255,7 +1256,10 @@ type Store interface {
 	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. A
 	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
 	// those of locked that a block off the longest chain contains: that block's mine released any
-	// lock the transaction had, so a child may have spent it before this call.
+	// lock the transaction had, so a child may have spent it before this call. Aerospike at lanes
+	// holds no mined state on the record: it locks every transaction given that is stored and not
+	// conflicting, so the caller passes only those the lane index says are unmined, and it
+	// reports no forkMined.
 	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) (locked, forkMined []chainhash.Hash, err error)
 
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /

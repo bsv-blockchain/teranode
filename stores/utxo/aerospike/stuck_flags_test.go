@@ -804,6 +804,24 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "at lanes the master's unminedSince goes with creating",
+			run: func(t *testing.T, f *fixture) {
+				f.store.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+				setFlag(t, f, 0, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.UnminedSince.String(), createdAt)
+				setFlag(t, f, 2, fields.Creating.String(), true)
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{2, 0}, indexes(res.Cleared))
+
+				rec, err := f.client.Get(nil, recordKey(t, f.store, &f.hash, 0), fields.TxID.String(), fields.Creating.String(), fields.UnminedSince.String())
+				require.NoError(t, err)
+				require.Nil(t, rec.Bins[fields.Creating.String()])
+				require.Nil(t, rec.Bins[fields.UnminedSince.String()])
+			},
+		},
+		{
 			name: "creating master without a page count fails",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)

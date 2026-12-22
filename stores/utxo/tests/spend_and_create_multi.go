@@ -421,6 +421,16 @@ func SpendAndCreateMultiParentExists(t *testing.T, db utxostore.Store) {
 	_, _, err := db.SpendAndCreate(ctx, w.Txs[1], height-1)
 	require.NoError(t, err)
 
+	// What a rewrite of the record would change, read before the list. At lanes a finished record has
+	// no unminedSince, so there its lane position and creation time are what show one.
+	readExisting := func() *meta.Data {
+		md, err := db.Get(ctx, w.Txs[1].TxIDChainHash(), fields.UnminedSince, fields.CreatedAt, fields.LanePosition)
+		require.NoError(t, err)
+
+		return md
+	}
+	existing := readExisting()
+
 	results, err := db.SpendAndCreateMulti(ctx, w.Txs, height, utxostore.WithIgnoreLocked(true))
 	require.NoError(t, err)
 
@@ -437,7 +447,10 @@ func SpendAndCreateMultiParentExists(t *testing.T, db utxostore.Store) {
 	// level 1 tx 0 (index 3) spent its output 1.
 	records := w.Records(t, db)
 	require.Equal(t, []string{"tx3", "tx4"}, []string{records[1].OutputSpenderLabel[1], records[1].OutputSpenderLabel[0]})
-	require.Equal(t, uint32(height-1), records[1].UnminedSince, "the existing record was not rewritten")
+	after := readExisting()
+	require.Equal(t, existing.UnminedSince, after.UnminedSince, "the existing record was not rewritten")
+	require.Equal(t, existing.CreatedAt, after.CreatedAt, "the existing record was not rewritten")
+	require.Equal(t, existing.LanePosition, after.LanePosition, "the existing record was not rewritten")
 
 	// A conflicting unmined spender of an existing parent's output fails the
 	// child in the list.

@@ -297,6 +297,13 @@ func (s *Store) lanesDAH() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 }
 
+// stopsMinedWrites reports lanes (settings.LaneMigration.StopsMinedWrites), the step at which the
+// lane index answers whether a transaction is mined and a record carries unminedSince only while it
+// is creating (getBinsToStore).
+func (s *Store) stopsMinedWrites() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+}
+
 // withLanesDAH is args with the trailing lanesDAH argument added at lanes (lanesDAH).
 func (s *Store) withLanesDAH(args ...any) []any {
 	if s.lanesDAH() {

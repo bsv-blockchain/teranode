@@ -47,8 +47,8 @@ import (
 // At utxostore_laneMigration shadow before the historical conversion, lane input is not strict, and
 // the cap only counts: the pooled transactions over it after each block, and the arrivals over it.
 //
-// At lanes no block writes a record, so nothing clears the unmined mark the store's lock and the
-// cap's reads take as "not mined", and nothing unlocks a record a block mines. There the cap judges
+// At lanes no block writes a record, so no record says whether it is mined, the store's lock is not
+// conditional on it, and nothing unlocks a record a block mines. There the cap judges
 // "mined" from the lane index, on the chain ending at block assembly's current block
 // (capLaneJudge), before each lock, at expiry and re-admission, and for an arrival's parents. And
 // block assembly unlocks a dropped transaction once it has moved onto a block that mines it
@@ -921,9 +921,9 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 		return admit(nil), nil
 	}
 
-	// At lanes nothing clears a parent record's unmined mark, so every parent comes in as unmined; a
+	// At lanes the caller's unmined parents are those its own lane judgment does not find mined; a
 	// parent over the cap holds the child only if the lane index does not find it mined on block
-	// assembly's chain. One the index cannot judge holds it, as the mark says.
+	// assembly's chain either. One the index cannot judge holds it, as the caller says.
 	// The judge is made at the first parent over the cap, so most batches never look at the index.
 	var (
 		judge      *capLaneJudge
@@ -1769,6 +1769,12 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	era := stp.txEra.Load()
 	blockHeights := make(map[uint32]uint32)
 
+	// at lanes no record carries unminedSince, so one in no block is dated by its lane position
+	var dates *LaneEraDates
+	if era != nil && judge != nil {
+		dates = NewLaneEraDates(era.lo, era.hi, tip, stp.settings.UtxoStore.UnminedTxRetention, judge.snap, stp.laneCapRead)
+	}
+
 	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 3 for
 	// one the lane index cannot judge, or a parent it cannot judge until it holds more rows, 0 else
 	state := func(hash chainhash.Hash, parent bool) (int, error) {
@@ -1832,7 +1838,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 		ok[i], waiting[i] = own == 1, own == 3
 
 		if ok[i] && era != nil {
-			validated, err := stp.capValidatedHeight(ctx, reads[at[hash]].Data, tip, blockHeights)
+			validated, err := stp.capValidatedHeight(ctx, reads[at[hash]].Data, tip, blockHeights, dates)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -1867,8 +1873,13 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 // assembly): the highest height of the blocks it is mined in when it has any, else its unmined_since
 // when that is within utxostore_unminedTxRetention of tip, else 0, which every era admits. Without a
 // blockchain client a mined record is also 0. blockHeights caches block id to height.
-func (stp *SubtreeProcessor) capValidatedHeight(ctx context.Context, data *meta.Data, tip uint32, blockHeights map[uint32]uint32) (uint32, error) {
+func (stp *SubtreeProcessor) capValidatedHeight(ctx context.Context, data *meta.Data, tip uint32, blockHeights map[uint32]uint32,
+	dates *LaneEraDates) (uint32, error) {
 	if len(data.BlockIDs) == 0 {
+		if dates != nil {
+			return dates.ValidatedHeight(ctx, data.LanePosition)
+		}
+
 		retention := stp.settings.UtxoStore.UnminedTxRetention
 		unminedSince := uint32(max(data.UnminedSince, 0)) //nolint:gosec // a block height
 

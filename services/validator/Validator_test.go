@@ -4913,7 +4913,7 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 				judge = tc.v.laneJudge(context.Background(), *tc.candidate)
 			}
 
-			got, err := tc.v.laneParentHeight("tx", parent, tc.answer, judge)
+			got, err := LaneParentHeight(tc.v.settings, "tx", parent, tc.answer, judge)
 			if tc.wantErr {
 				require.ErrorIs(t, err, errors.ErrProcessing)
 
@@ -4954,6 +4954,23 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []uint32{tc.want}, heights)
 	}
+
+	// At lanes no parent answer carries the unmined mark: a parent is unmined for block assembly's
+	// running cap when its lanes did not take its position. A coinbase left unjudged counts as mined.
+	spender := parentOutputsChild(t, []chainhash.Hash{{0xc1}, {0xc2}, {0xc3}}, []uint32{0, 0, 0})
+	coinbase := mined(lanetest.UnminedPos, 9)
+	coinbase.IsCoinbase = true
+	answers := map[utxostore.Outpoint]utxostore.ParentOutput{}
+
+	for i, answer := range []utxostore.ParentOutput{unmined(lanetest.RowPos), unmined(lanetest.UnminedPos), coinbase} {
+		input := spender.Inputs[i]
+		answers[utxostore.Outpoint{TxID: *input.PreviousTxIDChainHash(), Vout: input.PreviousTxOutIndex}] = answer
+	}
+
+	unminedLanes := make([]uint64, len(spender.Inputs))
+	_, _, unminedErr := v.resolveParentOutputs(context.Background(), spender, "tx", answers, make([]uint64, len(spender.Inputs)), unminedLanes, nil, nil)
+	require.NoError(t, unminedErr)
+	require.Equal(t, []uint64{lane.None, lanetest.UnminedPos, lane.None}, unminedLanes)
 
 	// A candidate chain the index cannot load fails the resolution, and its judge, shared by every
 	// input of it, is then dropped so the next validation tries the load again.

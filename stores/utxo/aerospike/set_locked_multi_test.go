@@ -300,6 +300,35 @@ func TestStore_LockUnmined(t *testing.T) {
 		require.Empty(t, lockUnmined(t, new(chainhash.Hash)))
 	})
 
+	// At lanes an unmined record carries no unminedSince, and the lock does not ask for one.
+	t.Run("at lanes an ordinary record is locked, a conflicting one is not, and none is created", func(t *testing.T) {
+		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+		require.NoError(t, store.SetBlockHeight(200))
+
+		plain := create(t)
+		require.False(t, masterHasBin(t, client, store, plain, fields.UnminedSince))
+
+		got, forkMined := lockUnminedBoth(t, plain)
+		require.Equal(t, []chainhash.Hash{*plain}, got)
+		require.Empty(t, forkMined)
+		require.True(t, recordLocked(t, client, store, plain, 0))
+		pagesUnlocked(t, plain)
+
+		conflicting := createTx(t, utxo.WithConflicting(true)).TxIDChainHash()
+		require.Empty(t, lockUnmined(t, conflicting))
+		require.False(t, recordLocked(t, client, store, conflicting, 0))
+
+		missing := chainhash.HashH([]byte("never stored"))
+		require.Empty(t, lockUnmined(t, &missing))
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(&missing, 0))
+		require.NoError(t, err)
+
+		exists, err := client.Exists(nil, key)
+		require.NoError(t, err)
+		require.False(t, exists, "the lock must not create a record")
+	})
+
 	// lanesOn runs the running cap (lane positions kept) until the subtest ends.
 	lanesOn := func(t *testing.T) {
 		t.Helper()

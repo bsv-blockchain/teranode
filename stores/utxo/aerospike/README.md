@@ -915,6 +915,15 @@ keeps it. While such a record is creating, the unmined iterator skips it, and
 `setDeleteAtHeight` sets no `deleteAtHeight` because the record does not count as on the
 longest chain; both are correct for a record that must not be pruned or re-added yet.
 
+At `utxostore_laneMigration=lanes` only a half-written record, one with the `creating` bin,
+is given `unminedSince`. A create of one writes it on the master, and a write that removes
+`creating` from the master removes `unminedSince` in the same operation list, whatever the
+record's block IDs, so the index holds the half-written records. A master without
+`unminedSince` may be mined or unmined there: the lane index answers that from the record's
+lane position. The unmined iterators and `QueryOldUnminedTransactions` return a configuration
+error, and block assembly loads from the lane window. A record written at `lanes` by a build
+older than this rule keeps the `unminedSince` it was given.
+
 ### Duplicate create of a multi-record transaction
 
 When every record of a multi-record transaction already exists, the duplicate `Create`

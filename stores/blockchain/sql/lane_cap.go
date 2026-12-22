@@ -104,13 +104,14 @@ func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32
 	return c, nil
 }
 
-// laneCapTime returns when the blockchain database first stored a block at or above height.
+// laneCapTime returns when the blockchain database first stored a block at or above height, or a
+// not found error when it never stored one.
 func (s *SQL) laneCapTime(ctx context.Context, height uint32) (time.Time, error) {
 	var at modeltime.CustomTime
 
 	err := s.db.QueryRowContext(ctx, laneCapTimeSQL, int64(height)).Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, errors.NewProcessingError("no block is stored at or above the cap height %d", height)
+		return time.Time{}, errors.NewNotFoundError("no block is stored at or above the cap height %d", height)
 	}
 
 	if err != nil {
@@ -330,7 +331,8 @@ func (s *SQL) readLaneCapBlocks(ctx context.Context, blocks map[int64]laneCapBlo
 // is G_{j-2}; a lane with no G_{j-2} gets First lane.FirstPosition, which caps nothing. Rows are
 // recorded by rising first, so the walk stops at the second row handed out before capTime. Its
 // Height and HandedAt are the lowest of every row the walk read, from G_{j-2}, or the lane's first
-// grant when there is none, up to the newest. The walk never reads a seed's grant
+// grant when there is none, up to the newest. Its After is G_j's first position, 0 when the newest
+// grant was handed out before capTime. The walk never reads a seed's grant
 // (laneCapGrantSQL), so it returns false for a lane with no other hand-out.
 func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lane.CapGrant, bool, error) {
 	var (
@@ -379,6 +381,8 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lan
 
 			switch {
 			case !belowRead && !handedAt.Before(capTime):
+				// rows are read newest first, so the last one kept here is the lane's first at or after capTime
+				g.After = uint64(first)
 			case !belowRead:
 				belowRead = true
 			default:

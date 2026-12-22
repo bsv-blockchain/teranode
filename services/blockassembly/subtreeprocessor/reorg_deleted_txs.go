@@ -177,14 +177,17 @@ func (stp *SubtreeProcessor) readReorgDeletedTxs(ctx context.Context, blockHash 
 // A tx that is already in the store, because an earlier attempt recreated it, is judged by its live
 // record, not by the saved block IDs: block validation may have mined it since. A tx whose live
 // blocks are on the current chain is not returned, and a marker an earlier interrupted repair left on
-// it is cleared first, so the saved file is deleted only after that succeeded. A tx without the
-// unmined marker whose live blocks are not on the current chain is wrong: the earlier attempt created
-// it with block IDs and failed before it marked it as not on the longest chain. The retry marks it at once, before
+// it is cleared first, so the saved file is deleted only after that succeeded. Below lanes, a tx
+// without the unmined marker whose live blocks are not on the current chain is wrong: the earlier
+// attempt created it with block IDs and failed before it marked it as not on the longest chain. The retry marks it at once, before
 // the saved file is deleted, then reads the live blocks again. This converges without a lock: a
 // setMined that lands after the mark clears the marker itself, a setMined that lands between the mark
 // and the second read is seen by that read and the tx is marked back on the longest chain, and only a
 // setMined between the first read and the mark needed the repair. A tx that already carries the
-// marker is only returned. A tx that block validation mines after it was returned is removed from
+// marker is only returned. At lanes no record carries the marker and no mined write names a block, so
+// a tx its live blocks do not place on the current chain is judged by its lane position on block
+// assembly's chain (newCapLaneJudge): mined is left alone, unmined is returned, and one the lane
+// index cannot judge fails the restore. A tx that block validation mines after it was returned is removed from
 // block assembly when that block is processed, like any tx the validator hands over while the block
 // is being validated.
 //
@@ -326,9 +329,17 @@ func (stp *SubtreeProcessor) restoreReorgDeletedTxs(ctx context.Context, block *
 
 // repairExistingTx settles the chain status of a record that is already in the store and reports
 // whether the tx belongs in block assembly. A marker left by an earlier interrupted repair is cleared
-// when the live blocks are on the current chain. See restoreReorgDeletedTxs for why the repair converges.
+// when the live blocks are on the current chain. See restoreReorgDeletedTxs for why the repair converges
+// and how lanes differs.
 func (stp *SubtreeProcessor) repairExistingTx(ctx context.Context, txHash chainhash.Hash) (requeue bool, err error) {
-	txMeta, err := stp.utxoStore.Get(ctx, &txHash, fields.BlockIDs, fields.UnminedSince)
+	judge := stp.newCapLaneJudge()
+
+	minedState := fields.UnminedSince
+	if judge != nil {
+		minedState = fields.LanePosition
+	}
+
+	txMeta, err := stp.utxoStore.Get(ctx, &txHash, fields.BlockIDs, minedState)
 	if err != nil {
 		return false, err
 	}
@@ -336,6 +347,25 @@ func (stp *SubtreeProcessor) repairExistingTx(ctx context.Context, txHash chainh
 	onCurrentChain, err := stp.blocksOnCurrentChain(ctx, txHash, txMeta.BlockIDs)
 	if err != nil {
 		return false, err
+	}
+
+	if judge != nil {
+		if !onCurrentChain {
+			switch judge.judge(txMeta.LanePosition) {
+			case capLaneUnjudged:
+				return false, errors.NewProcessingError("the lane index cannot judge whether tx %s is mined on block assembly's chain", txHash.String())
+			case capLaneUnmined:
+				return true, nil
+			case capLaneMined:
+			}
+		}
+
+		// writes no mark at lanes; it completes a record left creating
+		if err = stp.utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{txHash}, true); err != nil {
+			return false, errors.NewStorageError("error marking tx %s as on the longest chain", txHash.String(), err)
+		}
+
+		return false, nil
 	}
 
 	if onCurrentChain {
@@ -455,12 +485,16 @@ const (
 	reorgDeletedHasPosition byte = 2
 )
 
+// newReorgDeletedTx is the entry saved for txMeta. Its unmined flag is what the record said when it was
+// saved. At lanes no record says, so the flag means nothing there; restoreReorgDeletedTxs judges the tx
+// again at every step and does not read it.
 func newReorgDeletedTx(txMeta *meta.Data) (*reorgDeletedTx, error) {
 	if len(txMeta.BlockHeights) != len(txMeta.BlockIDs) || len(txMeta.SubtreeIdxs) != len(txMeta.BlockIDs) {
 		return nil, errors.NewProcessingError("record has %d block IDs, %d block heights and %d subtree indexes", len(txMeta.BlockIDs), len(txMeta.BlockHeights), len(txMeta.SubtreeIdxs))
 	}
 
 	unmined := txMeta.UnminedSince != 0
+
 	mined := make([]utxostore.MinedBlockInfo, len(txMeta.BlockIDs))
 
 	for i := range txMeta.BlockIDs {

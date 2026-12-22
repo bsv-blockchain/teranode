@@ -796,6 +796,31 @@ func TestTrimExternalTx(t *testing.T) {
 
 // TestTrimExternalRecordChecks pins the record checks that run before any file is touched: which
 // records are skipped, and the malformed slots and mismatches that stop a conversion.
+// At lanes an unmined record carries no unminedSince; the empty block list still keeps its files.
+func TestTrimExternalLeavesAnUnminedRecordAtLanes(t *testing.T) {
+	ctx := context.Background()
+	store := newTrimTestStore(t, false, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+
+	tx := largeTx(t, trimLayouts[0].outputs)
+	_, err := store.Create(ctx, tx, 500)
+	require.NoError(t, err)
+
+	spender := bt.NewTx()
+	require.NoError(t, spender.FromUTXOs(&bt.UTXO{TxIDHash: tx.TxIDChainHash(), Vout: 1, Satoshis: tx.Outputs[1].Satoshis, LockingScript: tx.Outputs[1].LockingScript}))
+	spender.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{})
+	require.NoError(t, spender.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	_, err = store.Spend(ctx, spender, 501)
+	require.NoError(t, err)
+
+	hash := tx.TxIDChainHash()
+	require.False(t, hasBinInRecord(t, store.client, store, hash, fields.UnminedSince))
+
+	outcome, err := store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
+	require.NoError(t, err)
+	require.Equal(t, TrimExternalNotMined, outcome)
+	requireExternalFiles(t, store, hash, true, false)
+}
+
 func TestTrimExternalRecordChecks(t *testing.T) {
 	hash := chainhash.HashH([]byte("trim-check"))
 

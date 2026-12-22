@@ -8,8 +8,10 @@ import (
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -439,6 +441,34 @@ func TestRewriteBodyRecords(t *testing.T) {
 	totals, err = store.RewriteBodyRecords(ctx, opts)
 	require.NoError(t, err)
 	require.Zero(t, totals.Outcomes[BodyRewriteRewritten])
+}
+
+// At lanes an unmined record carries no unminedSince; the empty block list still keeps its body.
+func TestRewriteBodyRecordsLeavesAnUnminedRecordAtLanes(t *testing.T) {
+	ctx := context.Background()
+	store := newBodyTestStore(t, false, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+
+	tx := bodyTestTx(t)
+	_, err := store.Create(ctx, tx, 500)
+	require.NoError(t, err)
+
+	spender := bt.NewTx()
+	require.NoError(t, spender.FromUTXOs(&bt.UTXO{TxIDHash: tx.TxIDChainHash(), Vout: 0, Satoshis: tx.Outputs[0].Satoshis, LockingScript: tx.Outputs[0].LockingScript}))
+	spender.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{})
+	require.NoError(t, spender.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	_, err = store.Spend(ctx, spender, 501)
+	require.NoError(t, err)
+
+	require.False(t, hasBinInRecord(t, store.client, store, tx.TxIDChainHash(), fields.UnminedSince))
+
+	totals, err := store.RewriteBodyRecords(ctx, BodyRewriteOptions{
+		Limits: rewriteTestLimits, Partitions: []int{partitionOf(t, store, tx.TxIDChainHash())}, Workers: 1,
+		MinAvailPct: 8, StartAvailPct: 14, AvailPct: func() (int, error) { return 50, nil },
+		TotalBytes: func() (int64, error) { return 1 << 40, nil },
+	})
+	require.NoError(t, err)
+	require.Positive(t, totals.Outcomes[BodyRewriteNotMined])
+	require.NotNil(t, rawBins(t, store, tx.TxIDChainHash())[fields.Inputs.String()], "the body stays")
 }
 
 // TestRewriteBodyRecordsStopsOnCancel pins that a cancelled run writes nothing more, rather than

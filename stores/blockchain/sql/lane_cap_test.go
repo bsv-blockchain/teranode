@@ -192,9 +192,9 @@ func TestLaneCap(t *testing.T) {
 		recordTestGrantAt(t, s, 15, 3_001, 4_000, 4, capAt(5))
 
 		notSeeds := map[uint8]lane.CapGrant{
-			13: {Lane: 13, First: lane.FirstPosition, Height: 0},
-			14: {Lane: 14, First: lane.FirstPosition, Height: 4},
-			15: {Lane: 15, First: 1_001, Height: 4},
+			13: {Lane: 13, First: lane.FirstPosition, Height: 0, After: 1},
+			14: {Lane: 14, First: lane.FirstPosition, Height: 4, After: 1_001},
+			15: {Lane: 15, First: 1_001, Height: 4, After: 3_001},
 		}
 
 		got, err := s.LaneCap(context.Background(), chain[5].Hash(), capHeight)
@@ -209,6 +209,7 @@ func TestLaneCap(t *testing.T) {
 			if want, isNotSeed := notSeeds[g.Lane]; isNotSeed {
 				require.Equal(t, want.First, g.First, "lane %d", g.Lane)
 				require.Equal(t, want.Height, g.Height, "lane %d", g.Lane)
+				require.Equal(t, want.After, g.After, "lane %d", g.Lane)
 				require.Equal(t, g.Lane == 15, g.Below(1_000), "lane %d: only lane 15's cap is above the seed's last position", g.Lane)
 
 				continue
@@ -221,6 +222,18 @@ func TestLaneCap(t *testing.T) {
 			if c.capIdx >= 0 {
 				wantFirst, from = firstOf(c.capIdx), c.capIdx
 			}
+
+			// After is the lane's first grant handed out at or after the cap time, 0 when there is none
+			wantAfter := uint64(0)
+			for i, r := range c.rows {
+				if r.at >= 0 {
+					wantAfter = firstOf(i)
+
+					break
+				}
+			}
+
+			require.Equal(t, wantAfter, g.After, "%s: after", c.why)
 
 			wantHeight := uint32(math.MaxUint32)
 			for _, r := range c.rows[from:] {
@@ -263,6 +276,7 @@ func TestLaneCap(t *testing.T) {
 
 		_, err = s.LaneCap(context.Background(), chain[5].Hash(), 6)
 		require.ErrorContains(t, err, "no block is stored at or above the cap height 6")
+		require.ErrorIs(t, err, errors.ErrNotFound, "a height nothing was stored at is told apart from a failed read")
 
 		_, err = s.LaneCap(context.Background(), &chainhash.Hash{0xAB}, capHeight)
 		require.ErrorContains(t, err, "is not stored")
@@ -321,10 +335,10 @@ func TestLaneCap(t *testing.T) {
 		}{{1, 40}, {10_001, 40}, {15_001, math.MaxInt32}, {25_001, math.MaxInt32}}
 
 		for capTime, want := range map[int]lane.CapGrant{
-			5:  {Lane: 0, First: lane.FirstPosition, Height: 80},
-			15: {Lane: 0, First: lane.FirstPosition, Height: 80},
-			25: {Lane: 0, First: 1, Height: 80},
-			45: {Lane: 0, First: 10_001, Height: 90},
+			5:  {Lane: 0, First: lane.FirstPosition, Height: 80, After: 1},
+			15: {Lane: 0, First: lane.FirstPosition, Height: 80, After: 10_001},
+			25: {Lane: 0, First: 1, Height: 80, After: 15_001},
+			45: {Lane: 0, First: 10_001, Height: 90, After: 25_001},
 			55: {Lane: 0, First: 15_001, Height: 100},
 		} {
 			setStoredAt(t, s, chain[1].Hash(), capAt(capTime))
