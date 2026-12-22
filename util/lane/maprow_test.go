@@ -543,7 +543,7 @@ func TestDecodeHoleDataRefusesMoreRunsThanCanonical(t *testing.T) {
 	require.ErrorContains(t, checkContainers(handBuilt(maxCanonicalRuns+1)), "more than the canonical")
 	require.NoError(t, checkContainers(handBuilt(maxCanonicalRuns)))
 
-	most := runsOfThree(maxCanonicalRuns)
+	most := runsOfFour(maxCanonicalRuns)
 
 	raw, err := hex.DecodeString(canonicalHex(t, most))
 	require.NoError(t, err)
@@ -554,12 +554,12 @@ func TestDecodeHoleDataRefusesMoreRunsThanCanonical(t *testing.T) {
 	require.True(t, got.Equals(most))
 }
 
-// runsOfThree is runs runs of three positions, one run every six positions, in one chunk. It holds
-// enough positions that a run container is smaller than an array of them.
-func runsOfThree(runs int) *roaring64.Bitmap {
+// runsOfFour is runs runs of four positions, one run every six positions, in one chunk. Roaring
+// keeps a first range of four or more as a run container, and of three as an array.
+func runsOfFour(runs int) *roaring64.Bitmap {
 	bm := roaring64.New()
 	for i := uint64(0); i < uint64(runs); i++ { //nolint:gosec // a test
-		bm.AddRange(i*6+1, i*6+4)
+		bm.AddRange(i*6+1, i*6+5)
 	}
 
 	return bm
@@ -616,7 +616,7 @@ func TestRunContainersRoundTripThroughEveryCodec(t *testing.T) {
 		t.Run(codec.name, func(t *testing.T) {
 			for runs := 2044; runs <= 2060; runs++ {
 				t.Run(strconv.Itoa(runs), func(t *testing.T) {
-					bm := runsOfThree(runs)
+					bm := runsOfFour(runs)
 
 					got, err := codec.roundTrip(t, bm)
 					require.NoError(t, err)
@@ -636,14 +636,17 @@ func TestMaxCanonicalRunsIsRoaringsRunContainerLimit(t *testing.T) {
 			bm.Add(i*6 + 1)
 			bm.Add(i*6 + 2)
 			bm.Add(i*6 + 3)
+			bm.Add(i*6 + 4)
 		}
 
 		return bm
 	}
 
-	for name, build := range map[string]func(int) *roaring64.Bitmap{"by range": runsOfThree, "by position": byPosition} {
+	for name, build := range map[string]func(int) *roaring64.Bitmap{"by range": runsOfFour, "by position": byPosition} {
 		for runs := 2044; runs <= 2060; runs++ {
 			bm := build(runs)
+			// Roaring's run and bitmap containers each make the size decision in their own code.
+			require.Equal(t, name == "by range", bm.Stats().RunContainers == 1, "%s, %d runs: the container before RunOptimize", name, runs)
 			bm.RunOptimize()
 
 			// One bucket: its count (8 bytes), its key (4), then the 32-bit bitmap's cookie (4) and,
