@@ -131,30 +131,39 @@ func TestLaneCap(t *testing.T) {
 			height uint32
 		}
 
+		// afterIdx is the oldest of the newest grants that were each handed out at or after the cap time
+		// with a tip height at or above the cap height, -1 when the newest is not one
 		lanes := map[uint8]struct {
-			rows   []grantRow
-			capIdx int
-			why    string
+			rows     []grantRow
+			capIdx   int
+			afterIdx int
+			why      string
 		}{
-			1: {[]grantRow{{-40, 1}, {-30, 2}, {-20, 2}, {10, 3}, {20, 4}}, 1, "rising: the third is the first at or after the cap time"},
-			2: {[]grantRow{{-30, 1}, {-20, 1}, {-10, 2}}, 1, "every grant before the cap time: the second newest caps"},
-			3: {[]grantRow{{10, 3}}, -1, "one grant after the cap time"},
-			4: {[]grantRow{{-10, 2}}, -1, "one grant before the cap time"},
-			5: {[]grantRow{{-10, 2}, {10, 3}}, -1, "two grants, the first before: nothing two before the second"},
-			6: {[]grantRow{{10, 3}, {20, 4}}, -1, "two grants after the cap time"},
+			1: {[]grantRow{{-40, 1}, {-30, 2}, {-20, 2}, {10, 3}, {20, 4}}, 1, 3, "rising: the third is the first at or after the cap time"},
+			2: {[]grantRow{{-30, 1}, {-20, 1}, {-10, 2}}, 1, -1, "every grant before the cap time: the second newest caps"},
+			3: {[]grantRow{{10, 3}}, -1, 0, "one grant after the cap time"},
+			4: {[]grantRow{{-10, 2}}, -1, -1, "one grant before the cap time"},
+			5: {[]grantRow{{-10, 2}, {10, 3}}, -1, 1, "two grants, the first before: nothing two before the second"},
+			6: {[]grantRow{{10, 3}, {20, 4}}, -1, 0, "two grants after the cap time"},
 			// The tip reached the cap height after G0, the tip fell, then G2 was recorded below it.
 			// By height G2 is the first below and G1 the cap grant, yet G0's positions were taken
 			// with the tip at 4. By time G1 is the first at or after the cap time, and nothing caps.
-			7: {[]grantRow{{-10, 2}, {10, 4}, {20, 2}}, -1, "the tip fell after the cap time: heights do not decide"},
+			7: {[]grantRow{{-10, 2}, {10, 4}, {20, 2}}, -1, -1, "the tip fell after the cap time: heights do not decide the cap grant"},
 			// Two grants recorded below the cap height after a fall still come after the cap time.
-			8:   {[]grantRow{{-50, 1}, {-40, 1}, {5, 4}, {10, 1}, {20, 2}}, 0, "the tip fell for two grants"},
-			11:  {[]grantRow{{0, 3}, {5, 2}, {10, 3}}, -1, "a grant at the cap time itself is at or after it"},
-			255: {[]grantRow{{10, 5}}, -1, "the last lane"},
+			8:  {[]grantRow{{-50, 1}, {-40, 1}, {5, 4}, {10, 1}, {20, 2}}, 0, -1, "the tip fell for two grants"},
+			11: {[]grantRow{{0, 3}, {5, 2}, {10, 3}}, -1, 2, "a grant at the cap time itself is at or after it"},
+			// The tip dipped below the cap height between two grants at it: only the grants after the
+			// dip are known to come after it.
+			16:  {[]grantRow{{-20, 2}, {-10, 2}, {5, 3}, {10, 1}, {20, 3}}, 0, 4, "a dip"},
+			17:  {[]grantRow{{-10, 2}, {5, 3}, {10, 2}}, -1, -1, "the newest grant below the cap height"},
+			18:  {[]grantRow{{0, 3}, {10, 3}}, -1, 0, "a run from the cap time itself at the cap height itself"},
+			255: {[]grantRow{{10, 5}}, -1, 0, "the last lane"},
 		}
 
 		// lane 9: more grants than one page of the walk. Grant i is handed out i-45 minutes from the
 		// cap time, so the 255 newest are at or after it, the first before it is the last of the
-		// first page, and the cap grant, 43, is the first of the second.
+		// first page, and the cap grant, 43, is the first of the second. Heights cycle from 1 to 5, so
+		// only the three newest are an unbroken run at or above the cap height.
 		const longLane = 9
 
 		long := make([]grantRow, 300)
@@ -163,10 +172,11 @@ func TestLaneCap(t *testing.T) {
 		}
 
 		lanes[longLane] = struct {
-			rows   []grantRow
-			capIdx int
-			why    string
-		}{long, 43, "the cap grant is on the second page"}
+			rows     []grantRow
+			capIdx   int
+			afterIdx int
+			why      string
+		}{long, 43, 297, "the cap grant is on the second page"}
 
 		firstOf := func(i int) uint64 { return uint64(i)*1_000 + 1 } //nolint:gosec // a test index
 
@@ -192,7 +202,7 @@ func TestLaneCap(t *testing.T) {
 		recordTestGrantAt(t, s, 15, 3_001, 4_000, 4, capAt(5))
 
 		notSeeds := map[uint8]lane.CapGrant{
-			13: {Lane: 13, First: lane.FirstPosition, Height: 0, After: 1},
+			13: {Lane: 13, First: lane.FirstPosition, Height: 0},
 			14: {Lane: 14, First: lane.FirstPosition, Height: 4, After: 1_001},
 			15: {Lane: 15, First: 1_001, Height: 4, After: 3_001},
 		}
@@ -223,14 +233,9 @@ func TestLaneCap(t *testing.T) {
 				wantFirst, from = firstOf(c.capIdx), c.capIdx
 			}
 
-			// After is the lane's first grant handed out at or after the cap time, 0 when there is none
 			wantAfter := uint64(0)
-			for i, r := range c.rows {
-				if r.at >= 0 {
-					wantAfter = firstOf(i)
-
-					break
-				}
+			if c.afterIdx >= 0 {
+				wantAfter = firstOf(c.afterIdx)
 			}
 
 			require.Equal(t, wantAfter, g.After, "%s: after", c.why)

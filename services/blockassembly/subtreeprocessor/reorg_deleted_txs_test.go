@@ -32,7 +32,6 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
-	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -884,59 +883,47 @@ func TestApplyCoinbaseUtxosRetryRequeuesATxRecreatedByAFailedAttempt(t *testing.
 	require.False(t, exists, "the saved file is deleted by the retry")
 }
 
-// At lanes no record carries the unmined mark, so block assembly's lanes say whether an existing
-// record is mined: a mined one is left alone and an unmined one is requeued. A position the lane
-// index cannot judge fails the restore, but not the save, which must not stop a move back.
-func TestReorgDeletedTxsAtLanesJudgeMinedByTheLanes(t *testing.T) {
+// At lanes a saved transaction that exists again is left alone only when its block IDs are on the
+// current chain; no lane index is read, since a reset's chain may not be the one the index judges.
+func TestReorgDeletedTxsAtLanesRequeueExistingRecords(t *testing.T) {
 	ctx := context.Background()
 	stp, block := newMoveForwardCommitBoundaryProcessor(t)
 	require.NoError(t, stp.processCoinbaseUtxos(ctx, block))
 
 	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 	spendHeight := block.Height + uint32(stp.settings.ChainCfgParams.CoinbaseMaturity) //nolint:gosec // small chain constant
-	mined := spendingTx(t, block.CoinbaseTx, 0, block.CoinbaseTx.Outputs[0].Satoshis/2)
-	unmined := spendingTx(t, mined, 0, mined.Outputs[0].Satoshis/2)
-	hashes := []chainhash.Hash{*mined.TxIDChainHash(), *unmined.TxIDChainHash()}
+	first := spendingTx(t, block.CoinbaseTx, 0, block.CoinbaseTx.Outputs[0].Satoshis/2)
+	second := spendingTx(t, first, 0, first.Outputs[0].Satoshis/2)
+	hashes := []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}
 
-	for i, tx := range []*bt.Tx{mined, unmined} {
+	for i, tx := range []*bt.Tx{first, second} {
 		_, _, err := stp.utxoStore.SpendAndCreate(ctx, tx, spendHeight, utxostore.WithLanePosition(lane.Pack(1, uint64(100+i))))
 		require.NoError(t, err)
 	}
 
-	// neither record carries the mark
-	require.NoError(t, stp.utxoStore.MarkTransactionsOnLongestChain(ctx, hashes, true))
-
 	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-	noIndex := func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) }
-	t.Cleanup(noIndex)
-
-	// block assembly's block took the first position
-	installIndex := func() {
-		header := stp.currentBlockHeader.Load()
-		idx := lane.NewIndex(lanetest.Depth)
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: *header.Hash(), Parent: *header.HashPrevBlock}, capRows(t, lane.Pack(1, 1), lane.Pack(1, 100))))
-		require.NoError(t, idx.SetTip(*header.Hash()))
-		lanereader.InstallIndex(ulogger.TestLogger{}, idx)
-	}
-
-	noIndex()
+	lanereader.Start(context.Background(), nil, &settings.Settings{}, nil)
 
 	_, err := stp.keepReorgDeletedTxs(ctx, block, hashes)
 	require.NoError(t, err)
 
-	saved, err := stp.readReorgDeletedTxs(ctx, block.Header.Hash())
-	require.NoError(t, err)
-	require.Len(t, saved, 2)
-
-	_, err = stp.restoreReorgDeletedTxs(ctx, block)
-	require.ErrorContains(t, err, "lane index")
-
-	installIndex()
-
 	requeued, err := stp.restoreReorgDeletedTxs(ctx, block)
 	require.NoError(t, err)
-	require.False(t, containsTx(requeued, mined), "a tx the lanes mined is not put back in block assembly")
-	require.True(t, containsTx(requeued, unmined))
+	require.True(t, containsTx(requeued, first))
+	require.True(t, containsTx(requeued, second))
+
+	// block validation has mined the first on the current chain since it was saved
+	_, err = stp.keepReorgDeletedTxs(ctx, block, hashes)
+	require.NoError(t, err)
+
+	_, err = stp.utxoStore.SetMinedMulti(ctx, []*chainhash.Hash{first.TxIDChainHash()}, utxostore.MinedBlockInfo{BlockID: 42, BlockHeight: 1234, OnLongestChain: true})
+	require.NoError(t, err)
+	stp.blockchainClient.(*blockchain.Mock).On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{42}).Return(true, nil)
+
+	requeued, err = stp.restoreReorgDeletedTxs(ctx, block)
+	require.NoError(t, err)
+	require.False(t, containsTx(requeued, first))
+	require.True(t, containsTx(requeued, second))
 }
 
 func containsTx(txs []*bt.Tx, want *bt.Tx) bool {

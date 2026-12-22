@@ -359,8 +359,8 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 		case laneRecNotLoaded:
 			return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index cannot read a row that may take the lane window's record %s at position %d", rec.Hash.String(), rec.LanePosition)
 		case laneRecMinedRow, laneRecMinedFloor:
-			// mined on the target's chain: passed on only for the repair of its unmined_since, which
-			// lanes leaves set
+			// mined on the target's chain: passed on only at rows, for the repair of its unmined_since.
+			// At lanes one that reads locked is unlocked instead, where the cap acts.
 			if rec.Tx.UnminedSince > 0 && l.repairsUnminedSince {
 				rec.Tx.Mined = true
 				out = append(out, rec.Tx)

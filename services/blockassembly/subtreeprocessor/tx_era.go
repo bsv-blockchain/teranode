@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"context"
 	"math"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -51,14 +52,15 @@ func (stp *SubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
 const lastEraHi = math.MaxInt32 - 1
 
 // LaneEraDates dates, at utxostore_laneMigration lanes, a record in no block for the transaction
-// era. No record there carries unminedSince, so the date comes from its lane position: the height of
-// a block off the main chain that took it, else which side of the era's bounds it was handed out on,
-// from the blockchain database's cap grants (lane.CapGrant). The answer is a height inside the era
-// for a record to admit and one above it for a record to keep out. One value serves one reload or
-// re-admission and reads the grants of each bound at most once. It is not safe for concurrent use.
+// era. No unminedSince dates a record there (only a half-written one carries it), so the date comes
+// from its lane position: the height of a block off the chain the caller dates against that took it,
+// else which side of the era's bounds it was handed out on, from the blockchain database's cap grants
+// (lane.CapGrant). The answer is a height inside the era for a record to admit and one above it for a
+// record to keep out. One value serves one reload or re-admission and reads the grants of each bound
+// at most once. It is not safe for concurrent use.
 type LaneEraDates struct {
 	lo, hi, tip, retention uint32
-	snap                   *lane.IndexSnapshot
+	offChain               func(ctx context.Context, pos uint64) (height uint32, taken, judged bool)
 	read                   func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 	// lower and upper are the reads at lo and hi, nil until a record needs one
 	lower, upper *laneEraBound
@@ -68,27 +70,37 @@ type LaneEraDates struct {
 type laneEraBound struct {
 	// grants is by lane; a lane with no hand-out, or whose grants could not be read, has none
 	grants map[uint8]lane.CapGrant
+	// unknown is the lanes whose grants could not be read (lane.Cap.Unknown)
+	unknown []uint8
 	// noBlocks is that no block at or above the bound was ever stored
 	noBlocks bool
 }
 
 // NewLaneEraDates dates records for the era from lo to hi, with the chain tip at tip, retention as
-// utxostore_unminedTxRetention, the fork blocks of snap and the cap grants read answers.
-func NewLaneEraDates(lo, hi, tip, retention uint32, snap *lane.IndexSnapshot,
+// utxostore_unminedTxRetention, the blocks off the dating chain offChain answers for
+// (lane.ChainView.OffChainHeight, waiting or not as the caller can) and the cap grants read answers.
+func NewLaneEraDates(lo, hi, tip, retention uint32,
+	offChain func(ctx context.Context, pos uint64) (height uint32, taken, judged bool),
 	read func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)) *LaneEraDates {
-	return &LaneEraDates{lo: lo, hi: hi, tip: tip, retention: retention, snap: snap, read: read}
+	return &LaneEraDates{lo: lo, hi: hi, tip: tip, retention: retention, offChain: offChain, read: read}
 }
 
 // ValidatedHeight answers for the record at lane position pos, which is in no block the record
-// names. It fails rather than guess: on a position that is not valid, a row the lane index cannot
-// read, and a failed read of the cap grants.
-func (d *LaneEraDates) ValidatedHeight(ctx context.Context, pos uint64) (uint32, error) {
+// names. judged is false, with no height, when offChain cannot judge the position yet. It fails
+// rather than guess: on a position that is not valid, a failed read of the cap grants, and a lane
+// whose grants could not be read at a bound it has to ask.
+func (d *LaneEraDates) ValidatedHeight(ctx context.Context, pos uint64) (height uint32, judged bool, err error) {
 	if !lane.Valid(pos) {
-		return 0, errors.NewProcessingError("no valid lane position to date the transaction by")
+		return 0, false, errors.NewProcessingError("no valid lane position to date the transaction by")
 	}
 
-	if height, taken, err := d.forkHeight(pos); err != nil || taken {
-		return height, err
+	forkHeight, taken, judged := d.offChain(ctx, pos)
+	if !judged {
+		return 0, false, nil
+	}
+
+	if taken {
+		return forkHeight, true, nil
 	}
 
 	laneNum, p := lane.Unpack(pos)
@@ -99,61 +111,39 @@ func (d *LaneEraDates) ValidatedHeight(ctx context.Context, pos uint64) (uint32,
 	if d.lo > 0 && uint64(d.tip) < uint64(d.lo)+uint64(d.retention) {
 		bound, err := d.bound(ctx, &d.lower, d.lo)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 
-		// at or above After: handed out once a block at lo was stored
+		if slices.Contains(bound.unknown, laneNum) {
+			return 0, false, errors.NewProcessingError("the cap grants of lane %d at height %d could not be read", laneNum, d.lo)
+		}
+
+		// at or above After: from a grant handed out with the tip at lo or above
 		if g, ok := bound.grants[laneNum]; !ok || g.After == 0 || p < g.After {
-			return outside, nil
+			return outside, true, nil
 		}
 	}
 
 	if d.hi < lastEraHi {
 		bound, err := d.bound(ctx, &d.upper, d.hi)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 
 		// below First: taken before any block at hi was stored. With no such block, all were.
 		if !bound.noBlocks {
+			if slices.Contains(bound.unknown, laneNum) {
+				return 0, false, errors.NewProcessingError("the cap grants of lane %d at height %d could not be read", laneNum, d.hi)
+			}
+
 			if g, ok := bound.grants[laneNum]; !ok || p >= g.First {
-				return outside, nil
+				return outside, true, nil
 			}
 		}
 	}
 
 	// 0 means unknown to the filter, which admits it too; 1 is inside every era that starts at 0
-	return max(d.lo, 1), nil
-}
-
-// forkHeight returns the height of the highest block off the main chain whose row takes pos, with
-// whether there is one.
-func (d *LaneEraDates) forkHeight(pos uint64) (uint32, bool, error) {
-	if d.snap == nil {
-		return 0, false, errors.NewProcessingError("the lane index is not ready to date position %d", pos)
-	}
-
-	_, _, taken, judged := d.snap.OffMainTaker(pos)
-
-	var ids []uint32
-	if taken {
-		ids, judged = d.snap.Takers(pos)
-	}
-
-	if !judged {
-		return 0, false, errors.NewProcessingError("the lane index cannot read a row that may take position %d", pos)
-	}
-
-	var highest uint32
-
-	for _, id := range ids {
-		if !d.snap.OnMain(id) {
-			_, height := d.snap.Block(id)
-			highest = max(highest, height)
-		}
-	}
-
-	return highest, taken, nil
+	return max(d.lo, 1), true, nil
 }
 
 // bound returns the cap read at height, kept in cached. A failed read is not kept.
@@ -179,6 +169,7 @@ func (d *LaneEraDates) bound(ctx context.Context, cached **laneEraBound, height 
 	case c == nil:
 		return nil, errors.NewProcessingError("no lane cap returned for height %d", height)
 	default:
+		bound.unknown = c.Unknown
 		bound.grants = make(map[uint8]lane.CapGrant, len(c.Grants))
 		for _, g := range c.Grants {
 			bound.grants[g.Lane] = g

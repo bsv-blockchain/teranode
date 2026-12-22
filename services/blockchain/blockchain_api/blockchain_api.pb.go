@@ -1466,7 +1466,7 @@ type LaneCapGrant struct {
 	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, were taken below the height; 1, the lowest position, when the lane has no cap grant, which caps nothing
 	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
 	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
-	After         uint64                 `protobuf:"varint,5,opt,name=after,proto3" json:"after,omitempty"`                                        // the first position, unpacked, of the lane's first grant handed out at or after the cap time; 0 when there is none
+	After         uint64                 `protobuf:"varint,5,opt,name=after,proto3" json:"after,omitempty"`                                        // the first position, unpacked, of the oldest of the lane's newest grants that were each handed out at or after the cap time with a tip at or above the height; 0 when the newest is not one
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

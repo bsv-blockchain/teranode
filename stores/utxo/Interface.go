@@ -1117,6 +1117,7 @@ type Store interface {
 	// Uses the unmined_since secondary index to query only transactions with unmined_since set,
 	// and does NOT scan all records. For full consistency checking that scans all records
 	// regardless of unmined_since, see ScanInconsistentUnminedTxs.
+	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
 	GetUnminedTxIterator() (UnminedTxIterator, error)
 
 	// ScanInconsistentUnminedTxs returns a lightweight iterator that scans all records
@@ -1129,10 +1130,12 @@ type Store interface {
 	// - Filters server-side for only unmined transactions with unminedSince <= cutoffBlockHeight
 	// - Fetches only the bins needed by the pruner (txID, unminedSince, external, inputs)
 	// This reduces bandwidth by 90-99%+ compared to the full iterator when the mempool is large.
+	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
 	GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (UnminedTxIterator, error)
 
 	// QueryOldUnminedTransactions returns transaction hashes for unmined transactions older than the cutoff height.
 	// This method is used by the store-agnostic cleanup implementation.
+	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
 	QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error)
 
 	// PreserveTransactions marks transactions to be preserved from deletion until a specific block height.

@@ -731,7 +731,7 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 	return dah, version
 }
 
-// A real pass at rows, and at lanes where every master keeps unminedSince: settled records, a loser
+// A real pass at rows, and at lanes where masters keep an older build's unminedSince: settled records, a loser
 // and an orphan page go; an unmined parent and a paged parent with an unmined spender stay, pushed to
 // the pass's height plus the lane depth, a page with the version the query read and a master the next.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
@@ -744,7 +744,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
 			totalExtra := fields.TotalExtraRecs.String()
 
-			// master is a master's bins, marked unmined at lanes, as once the mined write stops.
+			// master is a master's bins, marked unmined at lanes, as a record an older build wrote.
 			master := func(bins aerospike.BinMap) aerospike.BinMap {
 				if step == settings.LaneMigrationLanes {
 					bins[fields.UnminedSince.String()] = 3

@@ -362,7 +362,7 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		require.Zero(t, count, "an unmined rival must not make a valid transaction appear invalid")
 		mockBC.AssertCalled(t, "GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(depth+2))
 	})
-	// At lanes no record carries unmined_since: the dry run reads the lane window the reload reads, and
+	// At lanes no ordinary record carries unmined_since: the dry run reads the lane window the reload reads, and
 	// checks what an input-validating reset would check, without locking or loading anything.
 	t.Run("lanes: an invalid unmined record with no unmined_since is found", func(t *testing.T) {
 		idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1004: {1: {61}}})
@@ -375,17 +375,28 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 		// the reset would not check these: mined by the lanes, and over the running cap
 		mined := store.add(t, chainhash.HashH([]byte("gone-parent")), 2, lane.Pack(1, 61), false, noMark)
 		capped := store.add(t, chainhash.HashH([]byte("gone-parent")), 3, lane.Pack(2, 500), false, noMark)
-		require.NoError(t, store.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{invalid, mined, capped}, true))
+		// a child of the capped one, which the reset would not check either, and its child, which it would
+		child := store.add(t, capped, 4, lane.Pack(1, 31), false, func(r *utxostore.LaneWindowRecord) {
+			noMark(r)
+			r.ParentLanePositions = []uint64{lane.Pack(2, 500)}
+		})
+		grandchild := store.add(t, child, 5, lane.Pack(1, 32), false, func(r *utxostore.LaneWindowRecord) {
+			noMark(r)
+			r.ParentLanePositions = []uint64{lane.Pack(1, 31)}
+		})
+		require.NoError(t, store.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{invalid, mined, capped, child, grandchild}, true))
+		// gone, so neither it nor its child has inputs that validate
+		require.NoError(t, store.Delete(t.Context(), &child))
 
 		old := time.Now().Add(-time.Hour)
 		ba.heartbeat.SetLastBeatForTest(old)
 
 		count, err := ba.CheckInputValidation(t.Context())
 		require.NoError(t, err)
-		require.Equal(t, 1, count)
+		require.Equal(t, 2, count, "the invalid one and the grandchild")
 		require.Greater(t, ba.heartbeat.Age(), 30*time.Minute, "the dry run runs beside the main loop and does not beat for it")
 
-		for _, hash := range []chainhash.Hash{invalid, mined, capped} {
+		for _, hash := range []chainhash.Hash{invalid, mined, capped, grandchild} {
 			require.False(t, laneWindowLocked(t, store, hash), "the dry run locks nothing")
 			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(hash), "and loads nothing")
 		}

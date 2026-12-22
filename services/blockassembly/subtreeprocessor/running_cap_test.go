@@ -1918,7 +1918,7 @@ func TestRunningCapAtLanesForgetsAndUnlocksADropTheLaneIndexFindsMined(t *testin
 
 // At lanes a dropped transaction rejoins only when its lane position dates it under the next block's
 // rules: by a fork block that took it, else by the side of the era's bound it was handed out on. A
-// read of the era's cap grants that fails fails the re-admission, which the next block tries again.
+// failed or unknown-lane grant read fails the re-admission; an unread fork row makes only its own wait.
 func TestRunningCapAtLanesReadmitsByTheEraOfThePosition(t *testing.T) {
 	granted := func(grants []lane.CapGrant, unknown ...uint8) func() (*lane.Cap, error) {
 		return func() (*lane.Cap, error) { return &lane.Cap{Grants: grants, Unknown: unknown}, nil }
@@ -1934,16 +1934,18 @@ func TestRunningCapAtLanesReadmitsByTheEraOfThePosition(t *testing.T) {
 		read func() (*lane.Cap, error)
 		// want is for positions 150, 210, 220 (taken by a fork block at height 1) and 160 (taken by
 		// a fork block at height 150)
-		want []bool
+		want    []bool
+		wantErr string
 	}{
-		{"activation below the tip", txEra{lo: 101, hi: lastEraHi}, granted(grant), []bool{false, true, false, true}},
-		{"unknown lane", txEra{lo: 101, hi: lastEraHi}, granted(nil, capTestLane), []bool{false, false, false, true}},
-		{"no grant", txEra{lo: 101, hi: lastEraHi}, granted(nil), []bool{false, false, false, true}},
-		{"no block at the activation", txEra{lo: 101, hi: lastEraHi}, noBlock, []bool{false, false, false, true}},
-		{"activation past the retention", txEra{lo: 90, hi: lastEraHi}, nil, []bool{true, true, false, true}},
-		{"activation above the tip", txEra{lo: 0, hi: 200}, granted([]lane.CapGrant{{Lane: capTestLane, First: capTestFirst + 100}}), []bool{true, false, true, true}},
-		{"no block past the activation", txEra{lo: 0, hi: 200}, noBlock, []bool{true, true, true, true}},
-		{"failed read", txEra{lo: 101, hi: lastEraHi}, failed, nil},
+		{"activation below the tip", txEra{lo: 101, hi: lastEraHi}, granted(grant), []bool{false, true, false, true}, ""},
+		{"another lane unknown", txEra{lo: 101, hi: lastEraHi}, granted(grant, capTestLane+1), []bool{false, true, false, true}, ""},
+		{"unknown lane", txEra{lo: 101, hi: lastEraHi}, granted(nil, capTestLane), nil, fmt.Sprintf("lane %d", capTestLane)},
+		{"no grant", txEra{lo: 101, hi: lastEraHi}, granted(nil), []bool{false, false, false, true}, ""},
+		{"no block at the activation", txEra{lo: 101, hi: lastEraHi}, noBlock, []bool{false, false, false, true}, ""},
+		{"activation past the retention", txEra{lo: 90, hi: lastEraHi}, nil, []bool{true, true, false, true}, ""},
+		{"activation above the tip", txEra{lo: 0, hi: 200}, granted([]lane.CapGrant{{Lane: capTestLane, First: capTestFirst + 100}}), []bool{true, false, true, true}, ""},
+		{"no block past the activation", txEra{lo: 0, hi: 200}, noBlock, []bool{true, true, true, true}, ""},
+		{"failed read", txEra{lo: 101, hi: lastEraHi}, failed, nil, "read failed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixtureAt(t, "lanes")
@@ -1973,8 +1975,8 @@ func TestRunningCapAtLanesReadmitsByTheEraOfThePosition(t *testing.T) {
 			f.stp.txEra.Store(&c.era)
 
 			ok, _, retry, err := f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
-			if c.want == nil {
-				require.ErrorContains(t, err, "read failed")
+			if c.wantErr != "" {
+				require.ErrorContains(t, err, c.wantErr)
 
 				return
 			}
@@ -1990,6 +1992,45 @@ func TestRunningCapAtLanesReadmitsByTheEraOfThePosition(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a spilled fork row", func(t *testing.T) {
+		f := newCapFixtureAt(t, "lanes")
+
+		// only the fork block's row can date the position, above the row's first hole: the grants put it
+		// before the activation
+		spilled := capRows(t, capFreshPosition+20, capFreshPosition+22)
+		over := lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) { return spilled, nil }, time.Second)
+		f.laneIdx, f.laneIDs = lane.NewIndexWithOverflow(lanetest.Depth, over), 0
+		f.indexBlock(t, f.tip, lane.Pack(capTestLane, 1))
+		require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: 5150, Height: 150, Hash: chainhash.HashH([]byte("fork")), Parent: *f.tip.HashPrevBlock}, spilled))
+		require.NoError(t, f.laneIdx.SetTip(*f.tip.Hash()))
+		lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx)
+
+		order := []chainhash.Hash{
+			createCapRecord(t, f.store.Store, 0x81, capFreshPosition+60),
+			createCapRecord(t, f.store.Store, 0x82, capFreshPosition+22),
+		}
+		drops := []capDrop{{inpoints: &subtreepkg.TxInpoints{}}, {inpoints: &subtreepkg.TxInpoints{}}}
+
+		f.stp.laneCapRead = func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+			return &lane.Cap{Grants: grant}, nil
+		}
+		f.stp.txEra.Store(&txEra{lo: 101, hi: lastEraHi})
+
+		ok, waiting, retry, err := f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
+		require.NoError(t, err)
+		require.NoError(t, retry)
+		require.Equal(t, []bool{true, false}, ok)
+		require.Equal(t, []bool{false, true}, waiting, "only the one whose fork row is unread waits")
+
+		require.NoError(t, over.Wait(t.Context()))
+
+		ok, waiting, retry, err = f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
+		require.NoError(t, err)
+		require.NoError(t, retry)
+		require.Equal(t, []bool{true, true}, ok, "the next pass dates it by the fork block")
+		require.Equal(t, []bool{false, false}, waiting)
+	})
 }
 
 // createCapRecord creates an unmined record at the lane position, spending a parent that is not stored.

@@ -101,7 +101,7 @@ const forkMinedReadKeys = 4_096
 // that landed before the lock is seen. A mine on the longest chain between the two clears
 // unminedSince, so that transaction is not reported.
 func (s *Store) forkMinedOf(ctx context.Context, locked []chainhash.Hash) ([]chainhash.Hash, error) {
-	// At lanes no record carries the mark this reads by, so there is nothing to read.
+	// At lanes no ordinary record carries the mark this reads by, so there is nothing to read.
 	if s.stopsMinedWrites() {
 		return nil, nil
 	}

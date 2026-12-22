@@ -1539,3 +1539,53 @@ func TestChainViewLookupWaitReadsASpilledRow(t *testing.T) {
 	require.Equal(t, Answer{}, busy.LookupWait(t.Context(), Pack(3, 16)), "read back while the queue stays busy")
 	require.Less(t, time.Since(start), 10*time.Second)
 }
+
+// OffChainHeight is the highest block off the view's chain that took a position, and judges nothing
+// while such a block's row is unread, even with another found. OffChainHeightWait reads it back.
+func TestChainViewOffChainHeight(t *testing.T) {
+	c := newSpillChain(t, 100, 0)
+	c.add(1, 0, 1)
+	c.add(2, 1, 2, holed(t, 3, 1, 100))
+	c.add(3, 2, 3)
+	c.add(12, 1, 2, holed(t, 3, 101, 200), rowsOf(t, 3, 300))
+	c.add(13, 12, 3, rowsOf(t, 3, 111), rowsOf(t, 3, 301))
+	c.add(22, 1, 2, rowsOf(t, 3, 301))
+	c.tip(3)
+
+	main := c.idx.Snapshot().Main()
+	answer := func(height uint32, ok, judged bool) [3]any { return [3]any{height, ok, judged} }
+
+	// 111 is a hole of block 12's row, which only its hole data says
+	require.Equal(t, answer(3, true, false), answer(main.OffChainHeight(Pack(3, 111))), "found, but a higher block may be unread")
+	require.Equal(t, answer(3, true, true), answer(main.OffChainHeightWait(t.Context(), Pack(3, 111))))
+	require.Equal(t, answer(3, true, true), answer(main.OffChainHeight(Pack(3, 301))), "the higher of two fork blocks")
+	require.Equal(t, answer(2, true, true), answer(main.OffChainHeight(Pack(3, 300))))
+	require.Equal(t, answer(0, false, true), answer(main.OffChainHeight(Pack(3, 50))), "only a block of the chain covers it")
+	require.Equal(t, 0, c.store.readsOf(2), "a row of the chain's own block is not read")
+	require.Equal(t, answer(0, false, true), answer(main.OffChainHeight(None)))
+
+	cold := newSpillChain(t, 100, 0)
+	cold.add(1, 0, 1)
+	cold.add(2, 1, 2)
+	cold.add(12, 1, 2, holed(t, 3, 101, 200))
+	cold.tip(2)
+
+	view := cold.idx.Snapshot().Main()
+	require.Equal(t, answer(0, false, false), answer(view.OffChainHeight(Pack(3, 150))), "a cold cache cannot answer at once")
+	require.Equal(t, answer(2, true, true), answer(view.OffChainHeightWait(t.Context(), Pack(3, 150))))
+
+	failing := newSpillChain(t, 100, 0)
+	failing.store.fail.Store(true)
+	failing.add(1, 0, 1)
+	failing.add(2, 1, 2)
+	failing.add(12, 1, 2, holed(t, 3, 101, 200))
+	failing.tip(2)
+	require.Equal(t, answer(0, false, false), answer(failing.idx.Snapshot().Main().OffChainHeightWait(t.Context(), Pack(3, 150))), "the waits end")
+
+	plain := newTestChain(t, 100)
+	plain.add(1, 0, 1)
+	plain.add(2, 1, 2)
+	plain.add(12, 1, 2, holed(t, 3, 101, 200))
+	plain.tip(2)
+	require.Equal(t, answer(2, true, true), answer(plain.idx.Snapshot().Main().OffChainHeightWait(t.Context(), Pack(3, 150))), "an index with no overflow answers at once")
+}

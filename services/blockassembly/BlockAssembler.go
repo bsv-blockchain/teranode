@@ -1954,14 +1954,16 @@ func (b *BlockAssembler) currentTxEra() txEraRange {
 
 // filterReloadByTxEra keeps out of a reload the transactions validated under other rules
 // than the next block's, and their descendants (subtreeprocessor.FilterUnminedTxEra).
-// blockHeights caches block id to height across the calls of one reload.
-func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]*utxo.UnminedTransaction, error) {
+// blockHeights caches block id to height across the calls of one reload. targetRows is the reload
+// target's chain in the lane index at lanes (laneWindowLoad.parentRows), nil below it.
+func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32,
+	targetRows *lane.ChainView) ([]*utxo.UnminedTransaction, error) {
 	// Without an era the heights are not needed, but the recorded drops still apply.
 	if _, _, ok := b.subtreeProcessor.TxEra(); !ok {
 		return b.subtreeProcessor.FilterUnminedTxEra(txs, nil), nil
 	}
 
-	heights, err := b.reloadValidatedHeights(ctx, txs, blockHeights)
+	heights, err := b.reloadValidatedHeights(ctx, txs, blockHeights, targetRows)
 	if err != nil {
 		return nil, err
 	}
@@ -1978,11 +1980,12 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 // validated under. Such a value, 1 or at least the retention below the tip, is unknown; a
 // transaction created that long ago is due for pruning anyway. At lanes no ordinary record has an
 // unmined_since, and one in no block is dated by its lane position instead (newLaneEraDates).
-func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]uint32, error) {
+func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32,
+	targetRows *lane.ChainView) ([]uint32, error) {
 	heights := make([]uint32, len(txs))
 
 	_, tip := b.CurrentBlock()
-	dates := b.newLaneEraDates(tip)
+	dates := b.newLaneEraDates(tip, targetRows)
 
 	for i, tx := range txs {
 		height, err := b.reloadValidatedHeight(ctx, tx, tip, blockHeights, dates)
@@ -1997,8 +2000,9 @@ func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo
 }
 
 // newLaneEraDates returns, at lanes with a transaction era set, the dater of one reload's records
-// in no block (subtreeprocessor.LaneEraDates), and nil otherwise.
-func (b *BlockAssembler) newLaneEraDates(tip uint32) *subtreeprocessor.LaneEraDates {
+// in no block (subtreeprocessor.LaneEraDates), and nil otherwise. It dates them against targetRows,
+// the reload target's chain, waiting for a spilled row; with no view it can judge none of them.
+func (b *BlockAssembler) newLaneEraDates(tip uint32, targetRows *lane.ChainView) *subtreeprocessor.LaneEraDates {
 	if !b.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return nil
 	}
@@ -2008,7 +2012,15 @@ func (b *BlockAssembler) newLaneEraDates(tip uint32) *subtreeprocessor.LaneEraDa
 		return nil
 	}
 
-	return subtreeprocessor.NewLaneEraDates(lo, hi, tip, b.settings.UtxoStore.UnminedTxRetention, lanereader.Current().Snapshot(), b.blockchainClient.LaneCap)
+	offChain := func(ctx context.Context, pos uint64) (uint32, bool, bool) {
+		if targetRows == nil {
+			return 0, false, false
+		}
+
+		return b.laneOffChainHeightWait(ctx, targetRows, pos)
+	}
+
+	return subtreeprocessor.NewLaneEraDates(lo, hi, tip, b.settings.UtxoStore.UnminedTxRetention, offChain, b.blockchainClient.LaneCap)
 }
 
 // reloadValidatedHeight is reloadValidatedHeights for one transaction, with the tip read once
@@ -2017,9 +2029,13 @@ func (b *BlockAssembler) reloadValidatedHeight(ctx context.Context, tx *utxo.Unm
 	dates *subtreeprocessor.LaneEraDates) (uint32, error) {
 	if len(tx.BlockIDs) == 0 {
 		if dates != nil {
-			height, err := dates.ValidatedHeight(ctx, tx.LanePosition)
+			height, judged, err := dates.ValidatedHeight(ctx, tx.LanePosition)
 			if err != nil {
 				return 0, errors.NewProcessingError("[loadUnminedTransactions] dating %s for the transaction era", tx.Node.Hash, err)
+			}
+
+			if !judged {
+				return 0, errors.NewProcessingError("[loadUnminedTransactions] dating %s for the transaction era: the lane index cannot read a row that may take position %d", tx.Node.Hash, tx.LanePosition)
 			}
 
 			return height, nil
@@ -4012,6 +4028,19 @@ func (b *BlockAssembler) laneLookupWait(ctx context.Context, view *lane.ChainVie
 	return a
 }
 
+// laneOffChainHeightWait is view.OffChainHeight, waiting for a spilled row the look queued as
+// laneLookupWait does, and beating the heartbeat when that wait ends.
+func (b *BlockAssembler) laneOffChainHeightWait(ctx context.Context, view *lane.ChainView, pos uint64) (uint32, bool, bool) {
+	if height, taken, judged := view.OffChainHeight(pos); judged {
+		return height, taken, judged
+	}
+
+	height, taken, judged := view.OffChainHeightWait(ctx, pos)
+	b.heartbeat.BeatIfStarted()
+
+	return height, taken, judged
+}
+
 // parentMinedByRows reports whether rows, the target's chain, take tx's parent at parentIdx of its
 // TxInpoints.ParentTxHashes, by the lane position tx carries for it. It waits for a spilled row the
 // lookup queued (laneLookupWait), so an empty overflow cache is read back.
@@ -5427,7 +5456,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	addStart := time.Now()
 	addTxs := float64(0)
 
-	if unminedTransactions, err = b.filterReloadByTxEra(ctx, unminedTransactions, map[uint32]uint32{}); err != nil {
+	if unminedTransactions, err = b.filterReloadByTxEra(ctx, unminedTransactions, map[uint32]uint32{}, parentRows); err != nil {
 		return err
 	}
 
@@ -6397,7 +6426,14 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	_, _, eraOn := b.subtreeProcessor.TxEra()
 	_, tip := b.CurrentBlock()
 	blockHeights := map[uint32]uint32{}
-	dates := b.newLaneEraDates(tip)
+
+	// At lanes the reload target's chain in the lane index, the one the window judges by.
+	var targetRows *lane.ChainView
+	if window, ok := it.(*laneWindowLoad); ok {
+		targetRows = window.parentRows()
+	}
+
+	dates := b.newLaneEraDates(tip, targetRows)
 
 	lockedTransactions := make([]chainhash.Hash, 0, 1024)
 	markAsMinedOnLongestChain := make([]chainhash.Hash, 0, 1024)

@@ -2093,7 +2093,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
-	// no record at lanes carries the unmined mark, and a mined one may still carry an older one
+	// no ordinary record at lanes carries the unmined mark, and a mined one may still carry an older one
 	atLanes := map[chainhash.Hash]*meta.Data{
 		p1: {LanePosition: posA},
 		p2: {LanePosition: posB, UnminedSince: 90},

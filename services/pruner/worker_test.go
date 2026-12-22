@@ -741,8 +741,8 @@ func TestPhase1ErrorOnContextCancelIsNotAFailure(t *testing.T) {
 }
 
 // Phase 1 is skipped on purpose, not failed, with pruner_skipPreserveParents set and at
-// utxostore_laneMigration lanes, where the lane rule keeps parents and creates' unminedSince is
-// never cleared: Phase 2 still runs and the failure gauge resets. Off and shadow still run it.
+// utxostore_laneMigration lanes, where the lane rule keeps parents and only half-written records
+// carry unminedSince: Phase 2 still runs and the failure gauge resets. Off and shadow still run it.
 func TestSkipPreserveParentsStillPrunes(t *testing.T) {
 	initPrometheusMetrics()
 
