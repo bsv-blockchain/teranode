@@ -482,7 +482,7 @@ func TestPrunePassRefreshesStatisticsAtLanes(t *testing.T) {
 	require.NoError(t, err)
 
 	failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("statistics"))
-	bounded, cancel := context.WithTimeout(ctx, 60*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
 	_, err = svc.Prune(bounded, 1_728, "test")
