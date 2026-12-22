@@ -26,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/file"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -59,7 +60,7 @@ var legacyValidationStackCounter atomic.Int64
 type legacyValidationStack struct {
 	ctx         context.Context
 	chainStore  blockchainstore.Store
-	utxos       *utxosql.Store
+	utxos       utxo.Store
 	subtrees    blob.Store
 	txs         blob.Store
 	chain       blockchain.ClientI
@@ -72,8 +73,10 @@ type legacyValidationStack struct {
 // about the route: Kafka URLs in memory, a sqlitememory UTXO store URL,
 // the two gRPC addresses, and Legacy.TempStore pointing at the subtree file store
 // so newBlockPark accepts it. Every service is stopped and every store closed in
-// t.Cleanup, in the reverse of the order they were built.
-func newLegacyValidationStack(t *testing.T, s *settings.Settings) *legacyValidationStack {
+// t.Cleanup, in the reverse of the order they were built. A caller that passes
+// utxoStore (an Aerospike store) gets that store in place of the SQL one, and owns
+// closing it.
+func newLegacyValidationStack(t *testing.T, s *settings.Settings, utxoStore ...utxo.Store) *legacyValidationStack {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -99,9 +102,17 @@ func newLegacyValidationStack(t *testing.T, s *settings.Settings) *legacyValidat
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, chainStore.Close(context.Background())) })
 
-	utxos, err := utxosql.New(ctx, logger, s, s.UtxoStore.UtxoStore)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, utxos.Close(context.Background())) })
+	var utxos utxo.Store
+
+	if len(utxoStore) > 0 {
+		utxos = utxoStore[0]
+	} else {
+		sqlStore, err := utxosql.New(ctx, logger, s, s.UtxoStore.UtxoStore)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sqlStore.Close(context.Background())) })
+
+		utxos = sqlStore
+	}
 
 	subtreesURL := &url.URL{Scheme: "file", Path: t.TempDir()}
 	subtrees, err := file.New(logger, subtreesURL, bloboptions.WithDisableDAH(true))
@@ -274,10 +285,10 @@ func requireBlockMinedByValidation(t *testing.T, stack *legacyValidationStack, h
 }
 
 // outpointOnlyBlocksMetric is block validation's count of blocks that entered the
-// below-checkpoint quick route (services/blockvalidation quickValidateBlock and
-// quickValidateBlockAsync, the only two places it is incremented). The full route
-// never touches it, which is what lets a test tell the two routes apart: a block
-// that commits on either route looks the same in the chain.
+// below-checkpoint quick route in outpoint-only mode (services/blockvalidation
+// quickValidateBlock and quickValidateBlockAsync, the only two places it is
+// incremented). Quick validation reading parent outputs and the full route never
+// touch it; quickCommits tells the quick route from the full one in every mode.
 const outpointOnlyBlocksMetric = "teranode_blockvalidation_outpoint_only_blocks_total"
 
 // outpointOnlyBlocks reads outpointOnlyBlocksMetric from the default Prometheus
@@ -301,6 +312,28 @@ func outpointOnlyBlocks(t *testing.T) float64 {
 	}
 
 	require.Failf(t, "metric not registered", "%s is not in the default registry; a blockvalidation server must be built first", outpointOnlyBlocksMetric)
+
+	return 0
+}
+
+// quickCommits is the number of blocks block validation has committed through quick validation in
+// any spend mode: the sample count of its commit histogram, which only commitBlock, the quick
+// route's final commit, observes. Process-wide, so callers compare readings.
+func quickCommits(t *testing.T) uint64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_blockvalidation_quick_commit_add_block_seconds" {
+			require.Len(t, family.GetMetric(), 1, "the quick commit histogram has one series")
+
+			return family.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+
+	require.Fail(t, "the quick commit histogram is not in the default registry; a blockvalidation server must be built first")
 
 	return 0
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -23,11 +24,17 @@ import (
 // goroutine churn and allocation overhead of per-chunk goroutines.
 //
 // Behavior:
-//   - onLongestChain=true: Clears unmined_since (transaction is mined on main chain)
+//   - onLongestChain=true: Clears unmined_since (transaction is mined on main chain). A record
+//     without it is on the longest chain already and is left alone, read but not written, delete
+//     height included: none while an output is unspent, otherwise the stamp setMined or a later
+//     spend gave it.
 //   - onLongestChain=false: Leaves an existing unmined_since untouched. Only when the bin is
 //     absent (the transaction was mined and a reorg/reset moved its block off the longest
 //     chain) is it stamped, with utxo.BackdatedUnminedSince: current height minus
 //     unminedTxRetention, floored at 1.
+//
+// At utxostore_laneMigration lanes neither direction writes unmined_since or the delete height.
+// The create-first settle below still runs on a mark on, and a mark off still removes markOwed.
 //
 // Both rules protect the same invariant: a parent must not be pruned while an unmined child
 // still references it. The pruner's parent-preservation scan keys off unmined_since, while
@@ -65,8 +72,81 @@ import (
 // That is deliberate: the reset reloads the unmined transactions and re-marks the ones the master
 // restore (applyLongestChainChildDAH) left in a mined state with unmined_since set, so nothing is lost,
 // at the price of one transient page failure costing an incremental reorg. Do not swallow this error.
+//
+// Create-first: onLongestChain=true clears unmined_since, and a record that is still creating needs
+// it, because the creating sweep selects by it and a creating record without it is never found
+// again. The call therefore settles the creating records among txHashes first, by the rule the
+// setMined pre-flight uses (rollForwardCreatingRecords). A record it cannot complete, one that is
+// rolling back included, is left out of the mark and keeps its unmined_since for the sweep, the rest
+// are marked, and the call returns an error that names the first of them. A hash whose creating
+// state could not be read is left out in the same way: it is not known to be complete.
+//
+// The read of the creating state is as wide as the mark, so it runs in the mark's batches and on
+// the mark's workers, and one batch that fails leaves only its own hashes unmarked.
+//
+// The transaction of a creating record that this call finds is in a block of the longest chain,
+// so the record is stamped (markOwed) before it is rolled forward: no rollback claims it from then
+// on, and the sweep does not announce it to block assembly. A mark off the longest chain removes
+// the stamp again on the expression write path.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
-	if len(txHashes) == 0 {
+	if len(txHashes) == 0 || !onLongestChain {
+		return s.markTransactionsOnLongestChain(ctx, txHashes, onLongestChain)
+	}
+
+	ptrs := make([]*chainhash.Hash, len(txHashes))
+	for i := range txHashes {
+		ptrs[i] = &txHashes[i]
+	}
+
+	// The height is the least the roll-forward of a record runs at: a record that carries the height
+	// of its own block runs at that height when it is the higher of the two.
+	failed, err := s.rollForwardCreatingRecords(ctx, ptrs, s.GetBlockHeight(), true, true, nil)
+	if err != nil {
+		return errors.NewProcessingError("[MarkTransactionsOnLongestChain] the creating records could not be settled before the mark, nothing was marked", err)
+	}
+
+	if len(failed) == 0 {
+		return s.markTransactionsOnLongestChain(ctx, txHashes, true)
+	}
+
+	markable := make([]chainhash.Hash, 0, len(txHashes))
+
+	var first chainhash.Hash
+
+	var firstErr error
+
+	for _, h := range txHashes {
+		failure, isFailed := failed[h]
+		if !isFailed {
+			markable = append(markable, h)
+
+			continue
+		}
+
+		if firstErr == nil {
+			first, firstErr = h, failure
+		}
+	}
+
+	unsettled := errors.NewProcessingError("[MarkTransactionsOnLongestChain] %d records were not marked and keep unmined_since: a creating record that could not be completed, or a record whose creating state could not be read, first %s", len(failed), first.String(), firstErr)
+
+	// errors.Join keeps the type of its errors only when the first one has it.
+	if markErr := s.markTransactionsOnLongestChain(ctx, markable, true); markErr != nil {
+		return errors.Join(markErr, unsettled)
+	}
+
+	return unsettled
+}
+
+// markTransactionsOnLongestChain is the mark itself, for records that need no settling.
+//
+// At utxostore_laneMigration lanes it writes neither unminedSince nor the delete height: the lane
+// rows say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane
+// rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
+// stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
+func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
+	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if len(txHashes) == 0 || (atLanes && onLongestChain) {
 		return nil
 	}
 
@@ -81,6 +161,33 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	batchWritePolicy := aerospike.NewBatchWritePolicy()
 	batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 
+	// A record without unmined_since is on the longest chain already: setMined cleared it for its
+	// block, and the mark would only restamp its delete height. The filter lets the server skip it
+	// with a read, not a replicated write. A reorg's winners are mostly such records.
+	//
+	// The resend of records a node rejected sub-op 14 for is not filtered: a node may have applied
+	// the mark before failing to answer, and only the write's own reply carries the delete height
+	// its pages must follow.
+	resendWritePolicy := batchWritePolicy
+
+	var onChainFilter *aerospike.Expression
+	if onLongestChain {
+		onChainFilter = aerospike.ExpBinExists(fields.UnminedSince.String())
+
+		// While the running cap runs the mark also unlocks (unlockOp below), so a locked record is let
+		// through too: the settle can finalize a locked creating record and clear its unmined_since.
+		if s.settings.UtxoStore.LaneMigration.Stamps() {
+			onChainFilter = aerospike.ExpOr(onChainFilter, aerospike.ExpAnd(
+				aerospike.ExpBinExists(fields.Locked.String()),
+				aerospike.ExpEq(aerospike.ExpBoolBin(fields.Locked.String()), aerospike.ExpBoolVal(true)),
+			))
+		}
+
+		filtered := *batchWritePolicy
+		filtered.FilterExpression = onChainFilter
+		batchWritePolicy = &filtered
+	}
+
 	batchSize := s.settings.UtxoStore.MaxMinedBatchSize
 	numChunks := (len(txHashes) + batchSize - 1) / batchSize
 	numWorkers := min(s.settings.UtxoStore.MaxMinedRoutines, numChunks)
@@ -88,7 +195,7 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	// Pre-create the shared operations: identical for every transaction (same bin names, same
 	// values). The aerospike *Operation struct is immutable after creation and only read during
 	// serialization, so sharing one slice across all batch writes is safe.
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	restampDAH := onLongestChain && retention > 0
 
 	// The backdated unminedSince stamped off the longest chain (see the doc comment).
@@ -97,6 +204,15 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	// The expression path's operations. They are built even when the call starts native, because a
 	// worker whose records a node rejects sub-op 14 for switches to them.
 	var exprOps []*aerospike.Operation
+
+	// While the running cap runs (lane positions kept), mark-on also unlocks the master, in the
+	// same write that removes unminedSince. The cap locks only while that bin exists (LockUnmined),
+	// and a fork block that mined the transaction can then become best; this mark is the write that
+	// takes it onto the longest chain, as setMined is for a block already on it.
+	var unlockOp *aerospike.Operation
+	if onLongestChain && s.settings.UtxoStore.LaneMigration.Stamps() {
+		unlockOp = aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false))
+	}
 
 	if onLongestChain {
 		unminedOp := aerospike.PutOp(aerospike.NewBin(fields.UnminedSince.String(), nil))
@@ -115,31 +231,53 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				aerospike.GetBinOp(fields.UnminedSince.String()), // old value, for a restore
 				unminedOp,
 			)
+			if unlockOp != nil {
+				exprOps = append(exprOps, unlockOp)
+			}
 			// +1: the store height trails the block being validated, the allowance the spend path makes
-			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true)...)
+			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true, false)...)
 			exprOps = append(exprOps, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		} else {
 			exprOps = []*aerospike.Operation{unminedOp}
+			if unlockOp != nil {
+				exprOps = append(exprOps, unlockOp)
+			}
 		}
 	} else {
 		// Only stamp unminedSince when the bin is absent. ExpUnknown with EvalNoFail makes the
 		// existing-value branch a no-op, so an earlier unminedSince is never overwritten.
-		exprOps = []*aerospike.Operation{aerospike.ExpWriteOp(
-			fields.UnminedSince.String(),
-			aerospike.ExpCond(
-				aerospike.ExpBinExists(fields.UnminedSince.String()), aerospike.ExpUnknown(),
-				aerospike.ExpIntVal(int64(unminedSince)),
+		//
+		// A creating record that was stamped as owed the longest-chain mark is no longer owed it once
+		// its block has left the longest chain, so the stamp goes. Only this path removes it: the
+		// native sub-op does not know the bin. A stamp that outlived its block would keep the record
+		// from every rollback, also when its transaction can no longer win its inputs, so a mark off
+		// the longest chain always takes this path (see native below).
+		exprOps = []*aerospike.Operation{
+			aerospike.ExpWriteOp(
+				fields.UnminedSince.String(),
+				aerospike.ExpCond(
+					aerospike.ExpBinExists(fields.UnminedSince.String()), aerospike.ExpUnknown(),
+					aerospike.ExpIntVal(int64(unminedSince)),
+				),
+				aerospike.ExpWriteFlagEvalNoFail,
 			),
-			aerospike.ExpWriteFlagEvalNoFail,
-		)}
+			aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil)),
+		}
+
+		if atLanes {
+			exprOps = []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.MarkOwed.String(), nil))}
+		}
 	}
 
 	// With native sub-op 14 each record is one TeranodeModifyOp the server's C module runs, in place
 	// of the expression operations above. Its arguments do not depend on the transaction, so the
 	// call shares one payload, as the expression path shares its ops.
+	//
+	// Only a mark on the longest chain goes native. A mark off it must remove the markOwed stamp,
+	// which sub-op 14 does not know, and its expression write is one conditional put per record.
 	var nativeOps []*aerospike.Operation
 
-	native := s.useNativeMark()
+	native := onLongestChain && s.useNativeMark()
 	if native {
 		// +1: the store height trails the block being validated, the allowance the spend path makes
 		payload, encErr := encodeMarkLongestChainPayload(onLongestChain, currentBlockHeight+1, retention, unminedSince)
@@ -149,6 +287,9 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			native = false
 		} else {
 			nativeOps = []*aerospike.Operation{aerospike.TeranodeModifyOp(nativeOpResultBin, payload)}
+			if unlockOp != nil {
+				nativeOps = append(nativeOps, unlockOp)
+			}
 		}
 	}
 
@@ -159,6 +300,14 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 		if s.useNativeMarkLongestChain.CompareAndSwap(true, false) {
 			s.logger.Warnf("[MarkTransactionsOnLongestChain] server rejected sub-op 14 (markLongestChain); the mark uses its expression path from now on and resends the rejected records that way")
 		}
+	}
+
+	// The native path takes the same filter, on a copy: the store's policy is shared by the other ops.
+	nativeWritePolicy := s.nativeOpBatchWritePolicy
+	if native && onChainFilter != nil {
+		filtered := *s.nativeOpBatchWritePolicy
+		filtered.FilterExpression = onChainFilter
+		nativeWritePolicy = &filtered
 	}
 
 	// Divide work evenly across workers (fewer goroutines, sequential batches within each)
@@ -177,10 +326,10 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			// A native worker makes its expression slots only if a node rejects sub-op 14.
 			slotCount := min(batchSize, len(workerHashes))
 
-			var nativeSlots, exprSlots *longestChainSlots
+			var nativeSlots, exprSlots, resendSlots *longestChainSlots
 
 			if native {
-				nativeSlots = newLongestChainSlots(slotCount, s.nativeOpBatchWritePolicy, nativeOps)
+				nativeSlots = newLongestChainSlots(slotCount, nativeWritePolicy, nativeOps)
 			} else {
 				exprSlots = newLongestChainSlots(slotCount, batchWritePolicy, exprOps)
 			}
@@ -200,7 +349,15 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			// queues each external master's page follow-up from the DAH it reads, changed or not.
 			markBatch := func(useNative bool, chunk []chainhash.Hash, rejected []chainhash.Hash, resend bool) []chainhash.Hash {
 				slots := nativeSlots
-				if !useNative {
+
+				switch {
+				case !useNative && resend:
+					if resendSlots == nil {
+						resendSlots = newLongestChainSlots(slotCount, resendWritePolicy, exprOps)
+					}
+
+					slots = resendSlots
+				case !useNative:
 					if exprSlots == nil {
 						exprSlots = newLongestChainSlots(slotCount, batchWritePolicy, exprOps)
 					}
@@ -281,6 +438,8 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 
 					if useNative {
 						switch outcome, recErr := s.nativeMarkResult(batchRecord.BatchRec(), &res); outcome {
+						case nativeMarkOnChainAlready:
+							// filtered out: nothing written, so no page follows
 						case nativeMarkOK:
 							if restampDAH {
 								collectNativeMarkFollowUp(&followUps, states, &batchHashes[j], &res)
@@ -329,6 +488,10 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 						}
 
 						continue
+					}
+
+					if isFilteredOut(recErr) {
+						continue // on the longest chain already: nothing written, so no page follows
 					}
 
 					if errors.Is(recErr, aerospike.ErrKeyNotFound) {
@@ -564,18 +727,31 @@ type longestChainSlots struct {
 	keys    []*aerospike.Key
 	records []aerospike.BatchRecordIfc
 
-	policy *aerospike.BatchWritePolicy
-	ops    []*aerospike.Operation
+	// newRecord makes the batch record of a slot, once, for the key the slot keeps.
+	newRecord func(key *aerospike.Key) aerospike.BatchRecordIfc
 }
 
 func newLongestChainSlots(size int, policy *aerospike.BatchWritePolicy, ops []*aerospike.Operation) *longestChainSlots {
+	return newBatchSlots(size, func(key *aerospike.Key) aerospike.BatchRecordIfc {
+		// NewBatchWrite, not a struct literal: it sets the unexported flag that routes the record as a write.
+		return aerospike.NewBatchWrite(policy, key, ops...)
+	})
+}
+
+// newBatchReadSlots returns slots whose records read bins, for a read that is as wide as the mark.
+func newBatchReadSlots(size int, policy *aerospike.BatchReadPolicy, bins []string) *longestChainSlots {
+	return newBatchSlots(size, func(key *aerospike.Key) aerospike.BatchRecordIfc {
+		return aerospike.NewBatchRead(policy, key, bins)
+	})
+}
+
+func newBatchSlots(size int, newRecord func(key *aerospike.Key) aerospike.BatchRecordIfc) *longestChainSlots {
 	return &longestChainSlots{
-		hashes:  make([]chainhash.Hash, size),
-		values:  make([]aerospike.Value, size),
-		keys:    make([]*aerospike.Key, size),
-		records: make([]aerospike.BatchRecordIfc, size),
-		policy:  policy,
-		ops:     ops,
+		hashes:    make([]chainhash.Hash, size),
+		values:    make([]aerospike.Value, size),
+		keys:      make([]*aerospike.Key, size),
+		records:   make([]aerospike.BatchRecordIfc, size),
+		newRecord: newRecord,
 	}
 }
 
@@ -600,8 +776,7 @@ func (ls *longestChainSlots) set(k int, hash *chainhash.Hash, namespace, setName
 	}
 
 	ls.keys[k] = key
-	// NewBatchWrite, not a struct literal: it sets the unexported flag that routes the record as a write.
-	ls.records[k] = aerospike.NewBatchWrite(ls.policy, key, ls.ops...)
+	ls.records[k] = ls.newRecord(key)
 
 	return nil
 }
@@ -641,6 +816,8 @@ const (
 	nativeMarkMissing
 	nativeMarkUnsupported
 	nativeMarkFailed
+	// nativeMarkOnChainAlready: the record had no unmined_since, so the mark's filter skipped it.
+	nativeMarkOnChainAlready
 )
 
 // nativeMarkResult reads one sub-op 14 result into res. A missing record comes back as
@@ -650,6 +827,8 @@ const (
 func (s *Store) nativeMarkResult(br *aerospike.BatchRecord, res *LuaMapResponse) (nativeMarkOutcome, error) {
 	if br.Err != nil {
 		switch {
+		case isFilteredOut(br.Err):
+			return nativeMarkOnChainAlready, nil
 		case isKeyNotFound(br.Err):
 			return nativeMarkMissing, nil
 		case hasResultCode(br.Err, types.PARAMETER_ERROR):

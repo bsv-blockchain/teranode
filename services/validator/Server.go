@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -42,6 +43,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -168,6 +170,11 @@ type Server struct {
 	// catch-up, which must go on validating a block's own transactions. nil
 	// accepts everything.
 	unminedTxGate *blockchain.UnminedTxGate
+
+	// fetchPauser shares the Kafka consumer between the backpressure controller
+	// and the unmined transaction gate, each pausing it for its own reason.
+	// NewServer arms it when it is given a consumer.
+	fetchPauser *fetchPauser
 }
 
 // setConsumerContext installs the consumer context and its cancel function,
@@ -235,7 +242,7 @@ func NewServer(logger ulogger.Logger, tSettings *settings.Settings, utxoStore ut
 	blockAssemblyClient blockassembly.ClientI) *Server {
 	initPrometheusMetrics()
 
-	return &Server{
+	v := &Server{
 		logger:                              logger,
 		settings:                            tSettings,
 		utxoStore:                           utxoStore,
@@ -246,8 +253,16 @@ func NewServer(logger ulogger.Logger, tSettings *settings.Settings, utxoStore ut
 		rejectedTxKafkaProducerClient:       rejectedTxKafkaProducerClient,
 		policyRejectedTxKafkaProducerClient: policyRejectedTxKafkaProducerClient,
 		blockAssemblyClient:                 blockAssemblyClient,
-		unminedTxGate:                       blockchain.NewUnminedTxGate(logger, blockchainClient, blockchain.UnminedTxRouteValidatorKafka),
+		unminedTxGate:                       blockchain.NewUnminedTxGate(logger, blockchainClient, tSettings, blockchain.UnminedTxRouteValidatorKafka),
 	}
+
+	// Armed here, before Start, so the consumer is shared with the gate before
+	// it delivers a message or the backpressure controller starts.
+	if consumerClient != nil {
+		v.armFetchPauser(consumerClient)
+	}
+
+	return v
 }
 
 // Health performs health checks on the validator service and its dependencies.
@@ -487,7 +502,19 @@ func (v *Server) handleKafkaTxMessage(consumerCtx context.Context, msg *kafka.Ka
 	// dropped, and nil commits its offset: a transaction held until RUNNING would
 	// be hours old when the node caught up. Propagation refuses at its own intake,
 	// so this catches what was already on the topic when the sync began.
-	if v.unminedTxGate.Refuses(consumerCtx, tx.TxIDChainHash()) {
+	//
+	// Propagation acknowledged each message before queueing it, so the gate must
+	// judge by a height it has read, not by not knowing one yet: a validator
+	// restarted at the tip would otherwise drop its backlog. An error here leaves
+	// the message uncommitted for redelivery once the Kafka wrapper sees its own
+	// context cancelled; bsv-blockchain/teranode#2379 tracks the narrow window
+	// at shutdown where it does not yet.
+	refused, err := v.unminedTxGate.RefusesAfterCheckpointAnswer(consumerCtx, tx.TxIDChainHash())
+	if err != nil {
+		return err
+	}
+
+	if refused {
 		return nil
 	}
 
@@ -708,6 +735,30 @@ func optionsFromValidateRequest(req *validator_api.ValidateTransactionRequest) (
 		opts.OutpointOnlySpend = *req.OutpointOnlySpend
 	}
 
+	if req.IgnoreLocked != nil {
+		opts.IgnoreLocked = *req.IgnoreLocked
+	}
+
+	if req.CandidateForkStartHeight != nil {
+		opts.CandidateForkStartHeight = *req.CandidateForkStartHeight
+	}
+
+	opts.CandidateForkMTPs = req.CandidateForkMtps
+
+	if req.CandidateBaseId != nil {
+		opts.CandidateBaseID = *req.CandidateBaseId
+		opts.CandidateBaseSet = true
+	}
+
+	if req.CandidateParentHash != nil {
+		parent, err := chainhash.NewHash(req.CandidateParentHash)
+		if err != nil {
+			return nil, errors.NewInvalidArgumentError("candidate parent hash", err)
+		}
+
+		opts.CandidateParent = parent
+	}
+
 	return opts, nil
 }
 
@@ -835,8 +886,8 @@ func (v *Server) ValidateTransactionBatch(ctx context.Context, req *validator_ap
 
 	// Pre-warm the MTP store for BIP68 validation before spawning per-transaction goroutines.
 	// All transactions in a block share the same blockHeight; loading the store here (serially)
-	// means the concurrent goroutines below can look up MTPs via direct array reads, with no
-	// locking and no per-transaction gRPC calls.
+	// means the concurrent goroutines below look up MTPs by array reads under a read lock,
+	// with no per-transaction gRPC calls unless the store does not hold the candidate's base.
 	if len(req.GetTransactions()) > 0 {
 		if err := v.validator.EnsureMTPLoaded(ctx, req.GetTransactions()[0].GetBlockHeight()); err != nil {
 			return nil, err
@@ -974,7 +1025,7 @@ func httpStatusForTxError(err error) int {
 // consensus-affecting flag. The gRPC listener is not itself authenticated on the
 // shipped profile either (security_level_grpc defaults to 0 and no auth
 // interceptor is installed), so this removes the HTTP route rather than removing
-// the capability from unauthenticated callers. Issue 4840, finding B-022.
+// the capability from unauthenticated callers.
 //
 // Parameters:
 //   - ctx: Context for the handler operation, passed through to validation
@@ -1088,7 +1139,7 @@ func (v *Server) handleMultipleTx(ctx context.Context) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		// Plain mempool-submission semantics for every transaction in the stream.
 		// Hoisted out of the loop: it is the same value for every request, and no
-		// caller input contributes to it. Issue 4840, finding B-022.
+		// caller input contributes to it.
 		opts := NewDefaultOptions()
 
 		// Read transactions with the bt reader in a loop
@@ -1154,6 +1205,11 @@ func (v *Server) startHTTPServer(ctx context.Context, httpAddresses string) erro
 	v.httpServer = echo.New()
 	v.httpServer.Debug = false
 	v.httpServer.HideBanner = true
+
+	// The rate limiter keys on c.RealIP(), which this decides.
+	if err := clientip.Configure(v.httpServer, v.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Validator] invalid trusted proxy configuration", err)
+	}
 
 	// Configure middleware and timeouts
 	v.httpServer.Use(middleware.RateLimiter(middleware.NewRateLimiterMemoryStore(rate.Limit(v.settings.Validator.HTTPRateLimit))))

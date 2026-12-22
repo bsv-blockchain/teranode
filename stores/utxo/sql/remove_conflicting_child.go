@@ -9,7 +9,9 @@ import (
 
 // RemoveFromConflictingChildren deletes each (parent, child) pair from the
 // conflicting_children table in a single SQL transaction. Idempotent.
-func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
+func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) (err error) {
+	defer wrapDriverFault(&err)
+
 	if len(removals) == 0 {
 		return nil
 	}

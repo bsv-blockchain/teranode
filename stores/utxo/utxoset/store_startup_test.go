@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,6 +18,8 @@ import (
 // than run that way, before any write, and the message names the lever an operator who wants
 // an archive should use instead.
 func TestStoreRefusesToStartWithThePrunerSkippingCatchup(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	ctx := context.Background()
 
 	u, err := url.Parse(testDSN(t))
@@ -38,5 +41,72 @@ func TestStoreRefusesToStartWithThePrunerSkippingCatchup(t *testing.T) {
 
 	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
 	require.NoError(t, err)
+	require.NoError(t, s.Close(ctx))
+}
+
+// Below the reorg depth the node accepts the store refuses to start, writing nothing; with the override
+// it starts. The retention includes utxostore_blockHeightRetentionAdjustment, as block assembly's deep-reorg
+// halt does, and a new database records the widths of that retention.
+func TestStoreRefusesARetentionBelowTheReorgDepth(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	ctx := context.Background()
+
+	u, err := url.Parse(testDSN(t))
+	require.NoError(t, err)
+
+	tSettings := settings.NewSettings()
+	tSettings.GlobalBlockHeightRetention = 8
+
+	s, err := New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.Nil(t, s)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrConfiguration), "a configuration refusal, not a storage fault: %v", err)
+	require.Contains(t, err.Error(), "utxostore_allowRetentionBelowReorgDepth")
+
+	pool, err := pgxpool.New(ctx, u.String())
+	require.NoError(t, err)
+
+	var written bool
+
+	require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass('utxoset_widths') IS NOT NULL OR to_regclass('tx_mined_floor') IS NOT NULL`).Scan(&written))
+	pool.Close()
+	require.False(t, written, "the refusal wrote nothing")
+
+	// A negative adjustment that takes the retention below the reorg depth is refused, by name.
+	tSettings.GlobalBlockHeightRetention = 288
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = -200
+
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.Nil(t, s)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrConfiguration), "a configuration refusal: %v", err)
+	require.Contains(t, err.Error(), "utxostore_blockHeightRetentionAdjustment=-200")
+
+	// A positive adjustment lifts a retention of 8 to 200, which needs no override, and the first start
+	// records the widths of the adjusted retention.
+	tSettings.GlobalBlockHeightRetention = 8
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 192
+
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+
+	effective := tSettings.GetUtxoStoreBlockHeightRetention()
+	require.Equal(t, uint32(200), effective)
+	require.Equal(t, WidthsFor(effective), s.widths, "the first start records the widths of its retention")
+	require.Equal(t, effective, s.journalRetention)
+	require.Equal(t, effective, s.bodyRetention)
+	require.Equal(t, effective, s.replayRetention(), "the replay refusal, the retirement wait and the lanes journal floor follow the adjusted retention")
+	require.Equal(t, effective, s.stampDepth)
+	require.NoError(t, s.Close(ctx))
+
+	// With the override, retention 8 starts on the widths the database recorded.
+	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = true
+
+	s, err = New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+	require.Equal(t, WidthsFor(effective), s.widths, "the database keeps the widths it recorded")
+	require.Equal(t, uint32(8), s.journalRetention)
 	require.NoError(t, s.Close(ctx))
 }

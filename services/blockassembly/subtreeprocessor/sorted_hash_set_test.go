@@ -1,12 +1,15 @@
 package subtreeprocessor
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -127,6 +130,8 @@ func assertMatchesReference(t *testing.T, s *SortedHashSet, hashes []chainhash.H
 }
 
 func TestSortedHashSet_ExactVsMap(t *testing.T) {
+	t.Parallel()
+
 	// sizes around the slot (4/16/32) and partition (65536 per partition) thresholds
 	sizes := []int{0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 100, 1023, 1024, 1025, 4096, 65535, 65536, 65537}
 	if heavyTests() {
@@ -176,6 +181,8 @@ func TestSortedHashSet_Duplicates(t *testing.T) {
 
 // ground hashes share long prefixes, forcing overloaded slots (binary search path)
 func TestSortedHashSet_AdversarialPrefixes(t *testing.T) {
+	t.Parallel()
+
 	mk := func(sharedBytes, n int, seed int64) []chainhash.Hash {
 		hashes := randHashes(n, seed)
 		for i := range hashes {
@@ -214,6 +221,8 @@ func TestSortedHashSet_AdversarialPrefixes(t *testing.T) {
 }
 
 func TestSortedHashSet_DeterministicAcrossLayouts(t *testing.T) {
+	t.Parallel()
+
 	hashes := randHashes(150000, 5)
 	hashes = append(hashes, hashes[:1000]...) // duplicates
 
@@ -245,6 +254,8 @@ func TestSortedHashSet_DeterministicAcrossLayouts(t *testing.T) {
 }
 
 func TestSortedHashSet_ConcurrentBuildAndRead(t *testing.T) {
+	t.Parallel()
+
 	hashes := randHashes(200000, 11)
 	s := NewSortedHashSet(len(hashes))
 
@@ -317,6 +328,12 @@ func TestSortedHashSet_FrozenContract(t *testing.T) {
 	require.Error(t, s.PutMultiBucket(0, []chainhash.Hash{h}), "PutMultiBucket after Freeze must fail")
 	require.Error(t, s.Freeze(1), "second Freeze must fail")
 	require.Equal(t, 1, s.Length())
+
+	// the position API must not answer before Freeze either
+	open := NewSortedHashSet(10)
+	require.Panics(t, func() { open.Find(h) })
+	require.Panics(t, func() { open.Positions() })
+	require.Panics(t, func() { open.IterPositions(1, func(int, uint64, *chainhash.Hash) {}) })
 }
 
 func TestSortedHashSet_EmptyAndSingle(t *testing.T) {
@@ -325,6 +342,12 @@ func TestSortedHashSet_EmptyAndSingle(t *testing.T) {
 	require.Equal(t, 0, s.Length())
 	require.False(t, s.Exists(chainhash.Hash{}))
 	require.Empty(t, collect(s))
+
+	pos, ok := s.Find(chainhash.Hash{1})
+	require.False(t, ok)
+	require.Zero(t, pos)
+	require.Zero(t, s.Positions())
+	s.IterPositions(2, func(int, uint64, *chainhash.Hash) { t.Fatal("empty set visited") })
 
 	h := randHashes(1, 3)[0]
 	s = buildSet(t, []chainhash.Hash{h}, 1, 1)
@@ -379,6 +402,8 @@ func TestSortedHashSet_PartitionLimit(t *testing.T) {
 // partitions laid out in arrays of their own must still answer exactly: many partitions with
 // uneven fill, including empty slots.
 func TestSortedHashSet_ManyPartitionsUneven(t *testing.T) {
+	t.Parallel()
+
 	// The partition count comes from the capacity hint alone, so 30000 hashes still
 	// spread over 64 partitions and the test stays cheap enough for the default run.
 	hashes := randHashes(30000, 21)
@@ -442,5 +467,187 @@ func FuzzSortedHashSet(f *testing.F) {
 		}
 
 		require.Equal(t, sortedDistinct(hashes), collect(s))
+
+		// Find answers Exists, at the first position of a run
+		pos := findReference(hashes)
+
+		for _, h := range hashes {
+			got, ok := s.Find(h)
+			require.True(t, ok)
+			require.Equal(t, pos[h], got)
+		}
 	})
+}
+
+// findReference is the position model of Find: the index of a hash's first
+// occurrence in the whole set laid out partition after partition, each sorted.
+// Partitions are the top bits of the hash, so that is the global sorted order.
+func findReference(hashes []chainhash.Hash) map[chainhash.Hash]uint64 {
+	all := append([]chainhash.Hash(nil), hashes...)
+	sort.Slice(all, func(i, j int) bool { return compareHash(&all[i], &all[j]) < 0 })
+
+	ref := make(map[chainhash.Hash]uint64, len(all))
+
+	for i, h := range all {
+		if _, ok := ref[h]; !ok {
+			ref[h] = uint64(i)
+		}
+	}
+
+	return ref
+}
+
+// TestSortedHashSet_Find pins the position contract: Find agrees with Exists, distinct
+// hashes get distinct positions, a duplicate maps to the first of its run, and
+// IterPositions visits each distinct hash once with the position Find returns.
+func TestSortedHashSet_Find(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		n, dupEach int // dupEach > 0: every dupEach-th hash is added a second time
+		capacity   int
+		shared     int // leading bytes forced equal: overloaded slots take the binary search
+	}{
+		{"single partition", 5000, 0, 100, 0},
+		{"many partitions", 300_000, 0, 300_000, 0},
+		{"duplicates", 100_000, 7, 100_000, 0},
+		{"duplicates in one partition", 3000, 3, 10, 0},
+		{"long slots", 3000, 0, 3000, 8},
+		{"long slots with duplicates", 3000, 3, 3000, 8},
+		{"long slots in many partitions", 20_000, 5, 20_000_000, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hashes := randHashes(tc.n, 31)
+
+			for i := range hashes {
+				for b := 0; b < tc.shared; b++ {
+					hashes[i][b] = 0xAB
+				}
+			}
+
+			for i := 0; tc.dupEach > 0 && i < tc.n; i += tc.dupEach {
+				hashes = append(hashes, hashes[i], hashes[i])
+			}
+
+			s := buildSet(t, hashes, tc.capacity, 4)
+			ref := findReference(hashes)
+
+			require.Equal(t, uint64(len(hashes)), s.Positions())
+
+			for _, h := range hashes {
+				pos, ok := s.Find(h)
+				require.True(t, ok)
+				require.Equal(t, ref[h], pos)
+			}
+
+			for _, h := range randHashes(5000, 4242) {
+				pos, ok := s.Find(h)
+				require.Equal(t, s.Exists(h), ok)
+
+				if !ok {
+					require.Zero(t, pos)
+				}
+			}
+
+			var (
+				mu     sync.Mutex
+				seen   = make(map[chainhash.Hash]uint64)
+				visits int
+			)
+
+			s.IterPositions(4, func(_ int, pos uint64, h *chainhash.Hash) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				seen[*h] = pos
+				visits++
+			})
+			require.Equal(t, len(ref), visits, "a hash was visited twice or not at all")
+			require.Equal(t, ref, seen)
+		})
+	}
+}
+
+// BenchmarkReorgSortedHashSetFind times Find on a frozen in-memory set, probing members
+// in random order: the cost of one probe with a warm directory.
+func BenchmarkReorgSortedHashSetFind(b *testing.B) {
+	sizes := []int{1 << 20, 1 << 22}
+	if testing.Short() {
+		sizes = sizes[:1] // CI runs these with -short and a budget for the whole filter
+	}
+
+	for _, n := range sizes {
+		// the benchmark function runs again for every b.N the framework tries: build once
+		var (
+			hashes []chainhash.Hash
+			set    *SortedHashSet
+		)
+
+		b.Run(fmt.Sprintf("n=%dM", n>>20), func(b *testing.B) {
+			if set == nil {
+				hashes = randHashes(n, 5)
+				set = buildSet(b, hashes, n, 4)
+
+				rand.New(rand.NewSource(6)).Shuffle(len(hashes), func(i, j int) { hashes[i], hashes[j] = hashes[j], hashes[i] }) //nolint:gosec // deterministic benchmark data
+			}
+
+			var sum uint64
+
+			b.ResetTimer()
+
+			for i := 0; i < b.N; i++ {
+				pos, ok := set.Find(hashes[i%n])
+				if !ok {
+					b.Fatal("member not found")
+				}
+
+				sum += pos
+			}
+
+			b.StopTimer()
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "probes/s")
+
+			if sum == 0 && b.N > 1 {
+				b.Fatal("positions all zero")
+			}
+		})
+	}
+}
+
+// cancelAfterCtx reports itself cancelled from its n+1th Err call on.
+type cancelAfterCtx struct {
+	context.Context
+	n     int32
+	calls atomic.Int32
+}
+
+func (c *cancelAfterCtx) Err() error {
+	if c.calls.Add(1) > c.n {
+		return context.Canceled
+	}
+
+	return nil
+}
+
+// A cancelled freeze ends between partitions and leaves the set unfrozen, so a fork build that was
+// cancelled does not run the whole layout of a large set.
+func TestSortedHashSet_FreezeContextEndsBetweenPartitions(t *testing.T) {
+	s := NewSortedHashSet(1 << 20)
+	require.Greater(t, s.Partitions(), 4)
+
+	for i := range 4096 {
+		require.NoError(t, s.Put(chainhash.HashH([]byte(fmt.Sprintf("freeze-%d", i)))))
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, s.FreezeContext(cancelled, 1), context.Canceled)
+	require.Nil(t, s.dir, "a freeze cancelled before it starts allocates no directory")
+
+	ctx := &cancelAfterCtx{Context: context.Background(), n: 3}
+
+	require.ErrorIs(t, s.FreezeContext(ctx, 1), context.Canceled)
+	require.False(t, s.frozen.Load())
+	require.Greater(t, ctx.calls.Load(), int32(3), "the context is read between partitions")
 }

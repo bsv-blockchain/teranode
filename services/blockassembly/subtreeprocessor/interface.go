@@ -22,6 +22,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/model"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // Interface defines the contract for subtree processor implementations.
@@ -64,8 +65,13 @@ type Interface interface {
 	//   - Admission: Admitted, or the bound that refused the batch
 	AddBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32) Admission
 
+	// AddPositionedBatchBounded is AddBatchBounded for a batch that carries each transaction's own
+	// lane position (util/lane), positions[i] for nodes[i] and 0 for none, at
+	// utxostore_laneMigration shadow. A nil positions is AddBatchBounded.
+	AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) Admission
+
 	// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted,
-	// and already in subtrees.
+	// already in subtrees, and kept dropped by the running cap.
 	//
 	// Returns:
 	//   - int64: Transactions held in memory
@@ -107,6 +113,18 @@ type Interface interface {
 	// keeps it when the reload succeeded and restores the previous one when it did not.
 	RestartDroppedTxs() (finish func(reloaded bool))
 
+	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
+	// tip, and keeps as dropped the transactions it skipped for it, each as the reload read it; one
+	// the store declined to lock is kept whatever its lock state. mined are the records its lock found
+	// mined, noted so their dropped children are judged at the next block. See running_cap.go.
+	RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction, mined ...chainhash.Hash)
+
+	// HoldChildrenOfCappedParents keeps out of the pool, where the cap acts, each arriving
+	// transaction with a parent still unmined on the longest chain whose lane position is over the
+	// running cap, recording the holds only when admit queued the rest. See running_cap.go.
+	HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, positions []uint64,
+		unminedParents [][]uint64, admit func(held []bool) bool) (bool, error)
+
 	// Start starts the main processing goroutine for the SubtreeProcessor.
 	// This should be called after loading unmined transactions at startup to avoid race conditions.
 	// Uses sync.Once internally, so multiple calls are safe (only starts once).
@@ -137,6 +155,11 @@ type Interface interface {
 	// back (e.g. reset's postProcess reload), where failing on a pending map
 	// error would incorrectly report an already-committed operation as failed.
 	AddDirectlyReportOnly(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, skipNotification bool) error
+
+	// AddDirectlyAt is AddDirectly, or with reportOnly AddDirectlyReportOnly, keeping the
+	// transaction's own lane position (util/lane) with its inpoints, at utxostore_laneMigration
+	// shadow. Position 0 keeps none.
+	AddDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, position uint64, skipNotification, reportOnly bool) error
 
 	// AddNodesDirectly adds a batch of unmined transactions directly to the processor without going through the queue.
 	// It performs parallel filtering/insertion into currentTxMap and sequential insertion into subtrees.
@@ -227,10 +250,11 @@ type Interface interface {
 	// Parameters:
 	//   - moveBackBlocks: Blocks to be removed from the chain
 	//   - modeUpBlocks: Blocks to be added to the chain
+	//   - opts: Optional request information, such as WithTipSeenAt
 	//
 	// Returns:
 	//   - error: Any error encountered during reorganization
-	Reorg(moveBackBlocks []*model.Block, modeUpBlocks []*model.Block) error
+	Reorg(moveBackBlocks []*model.Block, modeUpBlocks []*model.Block, opts ...ReorgOption) error
 
 	// Reset performs a complete reset of the processor state to a specific block.
 	// This is used during major reorganizations or when recovering from errors.
@@ -256,8 +280,9 @@ type Interface interface {
 	// or Stop) can be the one that observes the error.
 	TakeResetRequested() bool
 
-	// TakeDrainResetRequested reports, and clears, whether the queue drain the
-	// processor runs after answering MoveForwardBlock failed part-way. The txs
+	// TakeDrainResetRequested reports, and clears, whether a queue drain failed
+	// part-way: the one the processor runs after answering MoveForwardBlock, or
+	// a catch-up's (the backlog before its first block, the queue on its last). The txs
 	// it had taken off the queue are then in no subtree, and only a reset,
 	// which reloads unmined transactions from the UTXO store, brings them
 	// back. Unlike TakeResetRequested this is not a storage fault, so it is
@@ -586,4 +611,18 @@ type TxInpointsMap interface {
 
 	// Clear removes all entries from the map.
 	Clear()
+
+	// SetAt is Set keeping the transaction's own lane position (util/lane) with its inpoints, at
+	// utxostore_laneMigration shadow. Position 0 keeps none and is exactly Set.
+	SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64)
+
+	// SetIfNotExistsAt is SetIfNotExists keeping the transaction's own lane position with its
+	// inpoints. Position 0 keeps none and is exactly SetIfNotExists. A hash already in the map
+	// keeps the position it has.
+	SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool)
+
+	// Position returns the lane position kept with hash, or 0 when the map does not hold hash or
+	// keeps no position for it. The lane bitmaps of a subtree block assembly seals are built from
+	// these positions, and a transaction whose subtree is rebuilt keeps its position through them.
+	Position(hash chainhash.Hash) uint64
 }

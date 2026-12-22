@@ -59,6 +59,11 @@ const (
 	// positions already taken were never used.
 	LaneBurnTakeFailed = "take_failed"
 
+	// LaneBurnAdopted: the transaction's spends found the first input's slot naming it at another
+	// validator's position, so the create carried that one (AdoptedLanePosition). The proposed
+	// position may sit in a slot until the rewrite lands, so it is never returned.
+	LaneBurnAdopted = "adopted"
+
 	// LaneBurnError: any other failed create. One exception: a conflicting create on SQL with the
 	// create batcher off whose conflict-link write fails with an error that is not a lock error is
 	// counted here, though its record committed carrying the position (see LaneBurnExists).
@@ -190,7 +195,8 @@ func refusedBeforeWrite(err error) bool {
 	return errors.Is(err, errors.ErrSpent) || errors.Is(err, errors.ErrTxConflicting) ||
 		errors.Is(err, errors.ErrFrozen) || errors.Is(err, errors.ErrUtxoHashMismatch) ||
 		errors.Is(err, errors.ErrTxLocked) || errors.Is(err, errors.ErrTxCreating) ||
-		errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrTxCoinbaseImmature)
+		errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrTxCoinbaseImmature) ||
+		errors.Is(err, errors.ErrUtxoSpendingTxPruned)
 }
 
 // TookLanePosition reports whether a create that named the position named, and holds position after

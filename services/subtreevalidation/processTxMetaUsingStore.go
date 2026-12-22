@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
@@ -204,6 +205,7 @@ func (u *Server) decorateReadPath(skipCachePopulation bool) (utxo.Store, []field
 //   - txHashes: Slice of transaction hashes to process
 //   - txMetaSlice: Pre-allocated slice to store retrieved metadata
 //   - blockIds: Block IDs of the current chain, used to resolve conflicting txs
+//   - laneChain: the lane judge of the chain blockIds holds, loaded once; at utxostore_laneMigration lanes the already-mined checks place lane positions on it
 //   - batched: If true, uses batch operations for retrieval
 //   - failFast: If true, fails quickly when missing transaction threshold is exceeded
 //   - skipCachePopulation: If true, reads bypass the txmeta cache and ask for the
@@ -218,15 +220,15 @@ func (u *Server) decorateReadPath(skipCachePopulation bool) (utxo.Store, []field
 // individual GetMeta calls. It will return a ThresholdExceededError if failFast
 // is true and the number of missing transactions exceeds the configured threshold.
 func (u *Server) processTxMetaUsingStore(ctx context.Context, txHashes []chainhash.Hash, txMetaSlice []metaSliceItem,
-	blockIds map[uint32]bool, batched bool, failFast bool, skipCachePopulation bool) (int, error) {
-	return u.processTxMetaUsingStoreAllowing(ctx, txHashes, txMetaSlice, blockIds, batched, failFast, skipCachePopulation, 0)
+	blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, batched bool, failFast bool, skipCachePopulation bool) (int, error) {
+	return u.processTxMetaUsingStoreAllowing(ctx, txHashes, txMetaSlice, blockIds, laneChain, batched, failFast, skipCachePopulation, 0)
 }
 
 // processTxMetaUsingStoreAllowing is processTxMetaUsingStore with the fail-fast miss
 // threshold raised by missAllowance, for misses already explained, such as txs the
 // validator rejected as conflicting, which are not in the store either.
 func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes []chainhash.Hash, txMetaSlice []metaSliceItem,
-	blockIds map[uint32]bool, batched bool, failFast bool, skipCachePopulation bool, missAllowance int) (int, error) {
+	blockIds map[uint32]bool, laneChain *lanereader.ParentJudge, batched bool, failFast bool, skipCachePopulation bool, missAllowance int) (int, error) {
 	if len(txHashes) != len(txMetaSlice) {
 		return 0, errors.NewInvalidArgumentError("txHashes and txMetaSlice must be the same length")
 	}
@@ -351,6 +353,10 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 							continue
 						}
 
+						if err = u.strictStorePosition(&data.Hash, data.Data.LanePosition); err != nil {
+							return err
+						}
+
 						txMetaSlice[data.Idx] = metaSliceItem{
 							fee:          data.Data.Fee,
 							sizeInBytes:  data.Data.SizeInBytes,
@@ -373,7 +379,7 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 			})
 		}
 
-		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds); err != nil {
+		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds, laneChain); err != nil {
 			return int(missed.Load()), settledError(ctx, errProcessTxMetaSettle, err)
 		}
 
@@ -446,6 +452,10 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 							// Auto-recovery: only use txMeta if it's not in the "creating" state
 							// If Creating is true, treat as missing to trigger re-processing
 							if !txMeta.Creating {
+								if err = u.strictStorePosition(&txHash, txMeta.LanePosition); err != nil {
+									return err
+								}
+
 								txMetaSlice[i+j] = metaSliceItem{
 									fee:          txMeta.Fee,
 									sizeInBytes:  txMeta.SizeInBytes,
@@ -483,7 +493,7 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 			})
 		}
 
-		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds); err != nil {
+		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds, laneChain); err != nil {
 			return int(missed.Load()), settledError(ctx, errProcessTxMetaSettle, err)
 		}
 

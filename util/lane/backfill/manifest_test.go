@@ -380,30 +380,61 @@ func TestManifestCutsALastRecordWhoseBodyFailsItsCRC(t *testing.T) {
 	require.Equal(t, full[:len(cut)], cut)
 }
 
-// A manifest that assigns no position is refused before its end record is written, so the file
-// stays open to blocks and a resume does not find it finished.
-func TestManifestFinishRefusesAnEmptySegment(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "m")
+// A manifest that assigns no position finishes as an empty segment, Last = First-1, as a store
+// synced at shadow records. A resume finds the same segment and digest, and a second manifest with
+// the same header has the same digest, so a run that lost its file records the same segment.
+func TestManifestFinishesAnEmptySegment(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "m")
+	h := testHeader()
 
-	m, err := CreateManifest(path, testHeader())
-	require.NoError(t, err)
-
-	_, err = m.Finish()
-	require.Error(t, err)
-	require.False(t, m.Finished())
-	require.NoError(t, m.Close())
-
-	m, err = ResumeManifest(path)
-	require.NoError(t, err)
-	require.False(t, m.Finished(), "no end record reached the disk")
-
-	_, err = m.AppendBlock(10, 10, txids(1, 2))
+	m, err := CreateManifest(path, h)
 	require.NoError(t, err)
 
 	seg, err := m.Finish()
 	require.NoError(t, err)
-	require.Equal(t, uint64(1_000_002), seg.Last)
+	require.Equal(t, h.First, seg.First)
+	require.Equal(t, h.First-1, seg.PrefixLast)
+	require.Equal(t, h.First-1, seg.Last)
+	require.NotEqual(t, chainhash.Hash{}, seg.ManifestDigest)
+
+	_, err = m.AppendBlock(10, 10, txids(1, 2))
+	require.Error(t, err, "nothing follows the end record")
 	require.NoError(t, m.Close())
+
+	m, err = ResumeManifest(path)
+	require.NoError(t, err)
+	require.True(t, m.Finished())
+
+	again, err := m.Segment()
+	require.NoError(t, err)
+	require.Equal(t, seg, again)
+	require.NoError(t, m.Close())
+
+	other, err := CreateManifest(filepath.Join(dir, "other"), h)
+	require.NoError(t, err)
+
+	otherSeg, err := other.Finish()
+	require.NoError(t, err)
+	require.Equal(t, seg, otherSeg)
+	require.NoError(t, other.Close())
+
+	// A segment that is not valid is refused before the end record is written. No header the
+	// writer accepts makes one, so the test spoils the header held in memory.
+	bad, err := CreateManifest(filepath.Join(dir, "bad"), h)
+	require.NoError(t, err)
+
+	bad.header.Segment = 0
+
+	_, err = bad.Finish()
+	require.Error(t, err)
+	require.False(t, bad.Finished())
+	require.NoError(t, bad.Close())
+
+	bad, err = ResumeManifest(filepath.Join(dir, "bad"))
+	require.NoError(t, err)
+	require.False(t, bad.Finished(), "no end record reached the disk")
+	require.NoError(t, bad.Close())
 }
 
 // A write that fails leaves the manifest refusing every later append, even once the disk would

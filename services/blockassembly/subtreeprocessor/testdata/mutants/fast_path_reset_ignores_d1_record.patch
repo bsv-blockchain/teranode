@@ -1,0 +1,18 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -2002,13 +2002,13 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
+ 		if err := sweep(currentSubtree.Nodes); err != nil {
+ 			return err
+ 		}
+ 
+ 		// A failed in-place fork reorg (reorgInPlace) flagged the lost block's transactions mined and has
+ 		// not put them in the subtrees above yet.
+-		for _, hash := range stp.reorgPendingD1 {
++		for _, hash := range stp.reorgPendingD1[:0] /* mutant: the recorded effective D1 is not swept */ {
+ 			chunk = append(chunk, hash)
+ 
+ 			if len(chunk) == resetSweepChunkSize {
+ 				if err := markChunk(); err != nil {
+ 					return err
+ 				}

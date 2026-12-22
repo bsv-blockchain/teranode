@@ -57,7 +57,10 @@ package aerospike
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
+	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -118,6 +121,9 @@ type batchSpend struct {
 	// idempotent matches, which are the record's own spends
 	// (spendCompletionResult.rollbackSet).
 	requireParentOutput bool
+	// deadline is the deadline of the caller's context, zero when it has none. The store does
+	// not send the write of this item after it; see splitSpendsByDeadline.
+	deadline time.Time
 	// idempotent is set from the Lua response when the utxo already recorded
 	// exactly this spend, so nothing was written. Whether the match is history
 	// is decided from recordedHeight by the age rule (utxo.IsHistoricalSpend): a
@@ -188,9 +194,11 @@ func (s *Store) IncrementSpentRecordsMulti(ctx context.Context, txids []*chainha
 		}
 
 		batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, LuaPackage, key, subOpIncrementSpentExtraRec, "incrementSpentExtraRecs",
-			increment,
-			int(s.effectiveBlockHeight(blockHeight)),
-			s.settings.GetUtxoStoreBlockHeightRetention(),
+			s.withLanesDAH(
+				increment,
+				int(s.effectiveBlockHeight(blockHeight)),
+				s.settings.GetUtxoStoreSpentDeleteRetention(),
+			)...,
 		))
 	}
 
@@ -200,16 +208,22 @@ func (s *Store) IncrementSpentRecordsMulti(ctx context.Context, txids []*chainha
 		return errors.NewStorageError("[IncrementSpentRecordsMulti] error in aerospike batch", err)
 	}
 
-	// Inspect per-record errors
+	// Inspect per-record errors. The first error is assigned, not joined: errors.Join(nil, err)
+	// would drop the error's code.
 	var aggErr error
+
+	addErr := func(err error) {
+		if aggErr == nil {
+			aggErr = err
+		} else {
+			aggErr = errors.Join(aggErr, err)
+		}
+	}
+
 	for i := range batchRecords {
 		if recErr := batchRecords[i].BatchRec().Err; recErr != nil {
 			s.demoteNativeOnUnsupported(recErr)
-			if aggErr == nil {
-				aggErr = recErr
-			} else {
-				aggErr = errors.Join(aggErr, recErr)
-			}
+			addErr(errors.NewStorageError("[IncrementSpentRecordsMulti][%s] record error", describeChainHash(txids[i]), recErr))
 		}
 
 		// Parse the SUCCESS bin via ParseLuaMapResponse rather than a bare
@@ -227,24 +241,24 @@ func (s *Store) IncrementSpentRecordsMulti(ctx context.Context, txids []*chainha
 
 		parsed, perr := s.ParseLuaMapResponse(rawResponse)
 		if perr != nil {
-			aggErr = errors.Join(aggErr, errors.NewProcessingError("[IncrementSpentRecordsMulti][%s] failed to parse response bin %q (value %s): %s", describeChainHash(txids[i]), LuaSuccess.String(), describeAerospikeValue(rawResponse), perr.Error(), perr))
+			addErr(errors.NewProcessingError("[IncrementSpentRecordsMulti][%s] failed to parse response bin %q (value %s): %s", describeChainHash(txids[i]), LuaSuccess.String(), describeAerospikeValue(rawResponse), perr.Error(), perr))
 			continue
 		}
 
 		if parsed.Status != LuaStatusOK {
-			aggErr = errors.Join(aggErr, errors.NewProcessingError("[IncrementSpentRecordsMulti][%s] incrementSpentExtraRecs returned %s: %s", describeChainHash(txids[i]), parsed.Status, parsed.Message))
+			addErr(errors.NewProcessingError("[IncrementSpentRecordsMulti][%s] incrementSpentExtraRecs returned %s: %s", describeChainHash(txids[i]), parsed.Status, parsed.Message))
 			continue
 		}
 
 		switch parsed.Signal {
 		case LuaSignalDAHSet:
 			if sigErr := s.handleDAHSetSignal(ctx, txids[i], parsed, blockHeight); sigErr != nil {
-				aggErr = errors.Join(aggErr, sigErr)
+				addErr(sigErr)
 			}
 
 		case LuaSignalDAHUnset:
 			if sigErr := s.setDAHForChildRecordsAt(txids[i], parsed.ChildCount, 0, reportedDAHVersion(parsed)); sigErr != nil {
-				aggErr = errors.Join(aggErr, sigErr)
+				addErr(sigErr)
 			}
 		}
 	}
@@ -337,18 +351,12 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 
 	var aggErr error
 
-	skippedMissing := 0
-
-	var missingTxIDs []string // txids with a missing page, capped
+	var skipped missingPages
 
 	for i, br := range batchRecords {
 		if recErr := br.BatchRec().Err; recErr != nil {
 			if errors.Is(recErr, aerospike.ErrKeyNotFound) {
-				skippedMissing++ // a page that is gone needs no DAH
-
-				if id := recordTxIDs[i].String(); len(missingTxIDs) < maxLoggedChildDAHTxIDs && (len(missingTxIDs) == 0 || missingTxIDs[len(missingTxIDs)-1] != id) {
-					missingTxIDs = append(missingTxIDs, id)
-				}
+				skipped.add(recordTxIDs[i]) // a page that is gone needs no DAH
 
 				continue
 			}
@@ -358,28 +366,60 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 				continue
 			}
 
+			// The raw Aerospike error has no code of its own.
+			storageErr := errors.NewStorageError("[SetDAHForChildRecordsMulti][%s] record error", recordTxIDs[i].String(), recErr)
+
 			if aggErr == nil {
-				aggErr = recErr
+				aggErr = storageErr
 			} else {
-				aggErr = errors.Join(aggErr, recErr)
+				aggErr = errors.Join(aggErr, storageErr)
 			}
 		}
 	}
 
-	if skippedMissing > 0 {
-		// a master that claims more pages than exist is lost data: pages are pruned with their master,
-		// so a page missing under a live master was deleted early. The write is UPDATE_ONLY, so it is
-		// skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs
-		// masters; the rest are counted into the next line
-		total := missingPagesSkipped.Add(int64(skippedMissing))
-		now := time.Now().UnixNano()
-
-		if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
-			s.logger.Warnf("[SetDAHForChildRecordsMulti] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", skippedMissing, total, len(missingTxIDs), strings.Join(missingTxIDs, ","))
-		}
-	}
+	s.warnMissingPages("SetDAHForChildRecordsMulti", skipped)
 
 	return aggErr
+}
+
+// missingPages counts the pagination records a DAH write found missing and names their masters, up
+// to maxLoggedChildDAHTxIDs, each once when its pages come together.
+type missingPages struct {
+	count   int
+	masters []string
+}
+
+// addCarried counts a missing extra record of a lock-clear item that carries a DAH, and skips the rest.
+func (p *missingPages) addCarried(item lockClearItem) {
+	if item.dah.carry {
+		p.add(item.txID)
+	}
+}
+
+func (p *missingPages) add(txID *chainhash.Hash) {
+	p.count++
+
+	if id := txID.String(); len(p.masters) < maxLoggedChildDAHTxIDs && (len(p.masters) == 0 || p.masters[len(p.masters)-1] != id) {
+		p.masters = append(p.masters, id)
+	}
+}
+
+// warnMissingPages counts the pagination records a DAH write skipped because they no longer exist.
+// A master that claims more pages than exist is lost data: pages are pruned with their master, so a
+// page missing under a live master was deleted early. The writes are UPDATE_ONLY, so such a page is
+// skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs masters;
+// the rest are counted into the next line.
+func (s *Store) warnMissingPages(caller string, skipped missingPages) {
+	if skipped.count == 0 {
+		return
+	}
+
+	total := missingPagesSkipped.Add(int64(skipped.count))
+	now := time.Now().UnixNano()
+
+	if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
+		s.logger.Warnf("[%s] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", caller, skipped.count, total, len(skipped.masters), strings.Join(skipped.masters, ","))
+	}
 }
 
 // batchIncrement handles record count updates for paginated transactions
@@ -532,11 +572,27 @@ var _ utxo.LaneSpender = (*Store)(nil)
 // successful batches, as not carried.
 func (s *Store) spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	spends, err := s.spendItems(ctx, tx, blockHeight, lanePos, ignoreFlags...)
-	if err == nil && s.laneShadow() {
-		s.countLaneSpends(len(spends), lanePos != lane.None)
+	if err == nil {
+		s.countSpendLanes(spends, lanePos)
 	}
 
 	return spends, err
+}
+
+// countSpendLanes counts a successful spend's outputs with lane positions on; see spend.
+func (s *Store) countSpendLanes(spends []*utxo.Spend, lanePos uint64) {
+	if !s.laneShadow() {
+		return
+	}
+
+	// A checkpoint-marker spender has no record, so it stores no copy of its parents' positions.
+	if lanePos == lane.CheckpointSpender {
+		s.countLaneCheckpointSpends(len(spends))
+		return
+	}
+
+	s.countLaneSpends(len(spends), lanePos != lane.None)
+	s.countLaneParentPositions(spends, lanePos != lane.None)
 }
 
 func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) (spends []*utxo.Spend, err error) {
@@ -544,6 +600,42 @@ func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, l
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
 
+	call, err := s.prepareSpendCall(ctx, tx, blockHeight, lanePos, ignoreFlags...)
+	if err != nil {
+		return nil, err
+	}
+
+	s.enqueueSpendItems(ctx, call.toEnqueue)
+
+	return s.finishSpendCall(ctx, call)
+}
+
+// spendCall is one transaction's spends on their way through the spend batcher: the items, the
+// group they complete, and the items the circuit breaker admitted, which go to the batcher.
+type spendCall struct {
+	tx        *bt.Tx
+	spends    []*utxo.Spend
+	items     []*batchSpend
+	group     *completion.Group
+	toEnqueue []*batchSpend
+	// waitUntil, when set, ends the wait instead of the spend wait timeout from the wait's start.
+	waitUntil time.Time
+}
+
+// spendWaitTimeout is utxostore_spendWaitTimeout, or 30 s when it is not set.
+func (s *Store) spendWaitTimeout() time.Duration {
+	return s.settings.UtxoStore.EffectiveSpendWaitTimeout()
+}
+
+// prepareSpendCall builds tx's spend items, one group for all of them, and admits each through the
+// circuit breaker. An item the breaker refuses is completed here and left out of toEnqueue.
+func (s *Store) prepareSpendCall(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
+	return s.prepareSpendCallInputs(ctx, tx, blockHeight, lanePos, nil, ignoreFlags...)
+}
+
+// prepareSpendCallInputs is prepareSpendCall for the inputs of tx that inputs marks, or every input
+// when inputs is nil.
+func (s *Store) prepareSpendCallInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
 	if blockHeight == 0 {
 		return nil, errors.NewProcessingError("blockHeight must be greater than zero")
 	}
@@ -555,13 +647,49 @@ func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, l
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
 
-	spends, err = utxo.GetSpends(tx)
+	// SkipUTXOHashCheck is the below-checkpoint outpoint-only path: the inputs carry no parent
+	// output to hash, so each spend names its output by outpoint alone (Spend.OutpointOnly) and the
+	// store skips the hash comparison for it.
+	var (
+		spends []*utxo.Spend
+		err    error
+	)
+
+	if len(ignoreFlags) > 0 && ignoreFlags[0].SkipUTXOHashCheck {
+		spends, err = utxo.GetSpendsOutpointOnly(tx)
+	} else {
+		spends, err = utxo.GetSpends(tx)
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
+	if inputs != nil {
+		if len(inputs) != len(spends) {
+			return nil, errors.NewProcessingError("[SPEND] %d input marks for %d inputs", len(inputs), len(spends))
+		}
+
+		marked := make([]*utxo.Spend, 0, len(spends))
+
+		for k, sp := range spends {
+			if inputs[k] {
+				marked = append(marked, sp)
+			}
+		}
+
+		spends = marked
+	}
+
 	items := make([]*batchSpend, len(spends))
 	group := completion.NewGroup(int32(len(spends)))
+
+	// Zero unless the caller holds a spend lease that this deadline bounds, so only a create-first
+	// spender is held to it. The store keeps it for the queued items.
+	var deadline time.Time
+	if utxo.IsLeaseBound(ctx) {
+		deadline, _ = ctx.Deadline()
+	}
 
 	// Enqueue all inputs of this tx as one ordered group via a single
 	// PutBatchCtx, instead of one PutCtx per input — cutting the per-item
@@ -588,6 +716,7 @@ func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, l
 			ignoreConflicting:   useIgnoreConflicting,
 			ignoreLocked:        useIgnoreLocked,
 			requireParentOutput: useRequireParentOutputs,
+			deadline:            deadline,
 			lanePos:             lanePos,
 		}
 		items[idx] = item
@@ -616,25 +745,38 @@ func (s *Store) spendItems(ctx context.Context, tx *bt.Tx, blockHeight uint32, l
 		}
 	}
 
+	return &spendCall{tx: tx, spends: spends, items: items, group: group, toEnqueue: toEnqueue}, nil
+}
+
+// enqueueSpendItems puts items into the spend batcher with one send. A send the batcher refuses
+// completes every item with its error.
+func (s *Store) enqueueSpendItems(ctx context.Context, items []*batchSpend) {
 	// PutBatchCtx is a no-op on an empty slice (e.g. every input fast-failed).
 	// Guard the enqueue: Store.Close may close the spend batcher while an
-	// external caller is still spending. One send carries the whole group, so a
-	// rejected send rejects every item — complete all of them and let the
-	// resolveSpendCompletions path below report it, instead of parking on
+	// external caller is still spending. One send carries every item, so a
+	// rejected send rejects every item — complete all of them and let
+	// finishSpendCall report it, instead of parking on
 	// group.Wait for the full spendTimeout and reporting a bogus timeout.
-	if enqueueErr := safeBatcherPutBatchCtx(s.spendBatcher, ctx, toEnqueue, "spend"); enqueueErr != nil {
-		for _, item := range toEnqueue {
+	if enqueueErr := safeBatcherPutBatchCtx(s.spendBatcher, ctx, items, "spend"); enqueueErr != nil {
+		for _, item := range items {
 			// The batcher never saw the item, so its probe slot comes back here.
 			s.spendCircuitBreaker.Release(takeSlot(item))
 			item.complete(enqueueErr)
 		}
 	}
+}
+
+// finishSpendCall waits for every item of call, then resolves the answers and rolls back a failed
+// call's other spends.
+func (s *Store) finishSpendCall(ctx context.Context, call *spendCall) ([]*utxo.Spend, error) {
+	tx, items, spends, group := call.tx, call.items, call.spends, call.group
 
 	// One shared wait for the whole batch, instead of one goroutine + timer
 	// per input. spendTimeout mirrors the previous per-item fallback.
-	spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-	if spendTimeout <= 0 {
-		spendTimeout = 30 * time.Second
+	spendTimeout := s.spendWaitTimeout()
+	if !call.waitUntil.IsZero() {
+		// A call sent with others shares their deadline, which started when they went in.
+		spendTimeout = max(time.Until(call.waitUntil), time.Millisecond)
 	}
 
 	if waitErr := group.Wait(ctx, spendTimeout); waitErr != nil {
@@ -732,6 +874,9 @@ type spendCompletionResult struct {
 	// requireParentOutput mirrors the batchSpend field for the call; see
 	// rollbackPartialSpends and rollbackSet.
 	requireParentOutput bool
+	// leaseBound is true for a call that holds a create-first spend lease
+	// (batchSpend.deadline); see rollbackPartialSpends.
+	leaseBound bool
 
 	spenderChecked bool
 	spenderExists  bool
@@ -851,7 +996,9 @@ func decideRollback(getErr error) rollbackDecision {
 // and permanently wedges block validation on any later block that spends the
 // same output (#1214).
 //
-// It IS gated on the spending tx having no record. With a record present the ref
+// It IS gated on the spending tx having no record, or only the record of a
+// create-first rollback, which is handled under its hold (see below). With a
+// record present the ref
 // is not dangling and rolling back would be the harmful move: it would clear a
 // slot a live (possibly mined) tx legitimately owns. That case is reachable
 // because the record-level locked/conflicting checks run before the per-UTXO
@@ -876,7 +1023,13 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	// failure, either pruned-replay answer included, reverses what the call
 	// wrote, while an infrastructure error leaves it for the retry to match
 	// idempotently.
-	if result.requireParentOutput {
+	//
+	// A call that holds a create-first spend lease is not that caller. Its
+	// record is the tentative one, and its owner reverses the spends only after
+	// it has marked the record rolling back (utxo.RollBackCreating), so that no
+	// roll-forward can finalize the record beside the reversal. It takes the
+	// probe below, which finds that record and leaves the spends.
+	if result.requireParentOutput && !result.leaseBound {
 		if !result.rollbackNeeded {
 			return
 		}
@@ -962,16 +1115,20 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	// same one. On overrun the loop aborts and every spend past that point
 	// stays applied (a bounded truncation, not a full revert), counted by
 	// utxo_spend_rollback_failed.
-	rbCtx, cancel := s.spendRollbackContext()
-	defer cancel()
-
 	if s.rollbackBeforeProbe != nil {
 		s.rollbackBeforeProbe()
 	}
 
-	_, getErr := s.Get(rbCtx, tx.TxIDChainHash(), fields.Fee)
+	rbTimeout := s.settings.UtxoStore.SpendRollbackTimeout
+	if rbTimeout <= 0 {
+		rbTimeout = 120 * time.Second
+	}
 
-	decision := decideRollback(getErr)
+	decision, releaseHold, getErr := s.partialSpendRollbackDecision(tx.TxIDChainHash(), rbTimeout)
+	defer releaseHold()
+
+	rbCtx, cancel := s.spendRollbackContext()
+	defer cancel()
 
 	if prometheusUtxoPartialSpendRollbacks != nil {
 		prometheusUtxoPartialSpendRollbacks.WithLabelValues(decision.String()).Inc()
@@ -1005,12 +1162,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 // rollbackPartialSpends for why it is detached from both the caller's ctx and
 // s.ctx, and bounded by SpendRollbackTimeout rather than SpendWaitTimeout.
 func (s *Store) spendRollbackContext() (context.Context, context.CancelFunc) {
-	rbTimeout := s.settings.UtxoStore.SpendRollbackTimeout
-	if rbTimeout <= 0 {
-		rbTimeout = 120 * time.Second
-	}
-
-	return context.WithTimeout(context.Background(), rbTimeout)
+	return context.WithTimeout(context.Background(), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
 }
 
 // unspendRollback reverses rollback and reports the outcome.
@@ -1033,6 +1185,77 @@ func (s *Store) unspendRollback(rbCtx context.Context, tx *bt.Tx, rollback []*ut
 
 	s.logger.Warnf("[SPEND][%s] rolled back %d partial spend(s) (%s)", tx.TxID(), len(rollback), phase)
 }
+
+// partialSpendRollbackDecision probes for the record of the spending transaction and decides
+// whether its partial spends are reverted. A record that is final or creating is a spender, and
+// the spends stay. No record means that they name nothing, and they are reverted.
+//
+// A record that is rolling back, a hold included, is not a spender: its rollback reverses the
+// inputs of the txid once, and the hold it leaves carries no transaction and expires. A spend
+// this call made beside it would then name a txid with no record, so it is reverted, but only
+// while this call holds the hold of the attempt. Under the hold no create can adopt the record
+// and no other actor reverses, so the revert cannot clear the spends of a replacement. The
+// returned release gives the hold back, and the caller runs it after the revert.
+//
+// A take that is refused is not the end. The hold is taken by the owner of the rollback, by its
+// cleanup or by another holder, and each of those ends within the rollback timeout. The call then
+// probes again, for up to twice that timeout, after which a holder that crashed counts as gone.
+// The record is then a hold that is free, or a record that is not rolling back, or no record, and
+// each of those has an answer above. Giving up at the first refusal would leave the spend in
+// place beside a hold that expires, with nothing left to reverse it.
+func (s *Store) partialSpendRollbackDecision(hash *chainhash.Hash, rbTimeout time.Duration) (rollbackDecision, func(), error) {
+	noHold := func() {}
+
+	// Detached from the caller and from the store, as the revert is: see rollbackPartialSpends.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*rbTimeout)
+	defer cancel()
+
+	wait := partialSpendHoldPollMin
+
+	for {
+		spender, getErr := s.Get(waitCtx, hash, fields.Fee, fields.Creating, fields.RollingBack, fields.Attempt)
+		if getErr != nil || spender == nil || !spender.RollingBack {
+			return decideRollback(getErr), noHold, getErr
+		}
+
+		took, takeErr := s.TakeRollbackHold(waitCtx, hash, spender.Attempt)
+		if takeErr != nil {
+			return rollbackSkipIndeterminate, noHold, takeErr
+		}
+
+		if took {
+			attempt := spender.Attempt
+
+			return rollbackFire, func() {
+				relCtx, relCancel := context.WithTimeout(context.Background(), rbTimeout)
+				defer relCancel()
+
+				if relErr := s.ReleaseRollbackHold(relCtx, hash, attempt); relErr != nil {
+					s.logger.Errorf("[SPEND][%s] releasing the hold of the rolling back spender record failed, it expires on its own: %v", hash.String(), relErr)
+				}
+			}, nil
+		}
+
+		timer := time.NewTimer(wait)
+
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+
+			return rollbackSkipIndeterminate, noHold, errors.NewProcessingError("the spender record is rolling back and its hold was not free within %s", 2*rbTimeout)
+		case <-timer.C:
+		}
+
+		wait = min(wait*2, partialSpendHoldPollMax)
+	}
+}
+
+// partialSpendHoldPollMin and partialSpendHoldPollMax bound the wait between two probes of a
+// spender record whose hold is taken.
+const (
+	partialSpendHoldPollMin = 10 * time.Millisecond
+	partialSpendHoldPollMax = 2 * time.Second
+)
 
 // resolveSpendCompletions applies the ErrTxNotFound "already blessed"
 // fallback and conflict-data extraction to each item exactly once, and
@@ -1085,6 +1308,10 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 		// is safe to read on an unpublished item too.
 		if item.requireParentOutput {
 			result.requireParentOutput = true
+		}
+
+		if !item.deadline.IsZero() {
+			result.leaseBound = true
 		}
 
 		if !onlyCompleted {
@@ -1143,12 +1370,33 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 			// NOT memoized — result.spenderChecked stays false — so it is retried
 			// on the next ErrTxNotFound item in this batch. rollbackPartialSpends
 			// does not read this memo at all; it always probes fresh.
+			//
+			// A parent is pruned only once every output is spent, so a final spender record
+			// whose parent is gone has had that input taken, by this tx or by a rival. A
+			// rival's take is the same exposure spend-first has, and it is bounded by the
+			// conflict path. A record that is still creating or rolling back is not that
+			// evidence: it is the tentative record of a create-first attempt whose spends
+			// are not yet proven, so ErrTxNotFound stays. The sweep rolls such a record back,
+			// unless its transaction is in a block.
+			//
+			// A creating record that carries the markOwed stamp is evidence of another kind:
+			// the pre-flight of a write that marks the transaction as mined on the longest
+			// chain set it, so a block of that chain holds the transaction. No rollback can
+			// claim the record, and without this it could never be completed once its parent
+			// is pruned, which would stop the setMined of a valid block. The exposure is the
+			// one a final record has: a stamp that outlived its block (README, Longest-chain
+			// stamp) completes a record whose input a rival took.
 			if !result.spenderChecked {
-				if _, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee); getErr == nil {
-					s.logger.Warnf("[Validate][%s] parent tx not found, but tx already exists in store, assuming already blessed", tx.TxID())
-
-					result.spenderExists = true
+				if md, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee, fields.Creating, fields.RollingBack, fields.MarkOwed); getErr == nil {
 					result.spenderChecked = true
+
+					if md != nil && (md.RollingBack || (md.Creating && !md.MarkOwed)) {
+						s.logger.Debugf("[Validate][%s] parent tx not found and the tx record is still creating or rolling back, which is no evidence of this tx's spend", tx.TxID())
+					} else {
+						s.logger.Warnf("[Validate][%s] parent tx not found, but tx already exists in store, assuming already blessed", tx.TxID())
+
+						result.spenderExists = true
+					}
 				} else if errors.Is(getErr, errors.ErrTxNotFound) {
 					result.spenderChecked = true
 				}
@@ -1232,11 +1480,18 @@ var afterAgeRuleHook func()
 //
 // A match is historical when its recorded spend is at least utxo.HistoricalSpendAge blocks
 // older than the incoming one. A match with no recorded height is never historical. The call's spender is the transaction being
-// spent for, so one existence read of its record answers for every historical match of the call:
-// absent, each of them is a replay of a transaction the pruner removed and fails with
-// ErrUtxoSpendingTxPruned, which writes nothing; present, they are ordinary matches (a stored
-// transaction resubmitted after waiting unmined, or a block re-applying one). The read is made
-// only when a historical match turns up, so a spend that meets none costs nothing extra.
+// spent for, so one read of its record answers for every historical match of the call. The record
+// is evidence for a match only when it owns the spend (spenderOwnsSpend):
+//   - absent, a hold, or rolling back: nothing owns it. Each historical match is a replay of a
+//     transaction the pruner removed and fails with ErrUtxoSpendingTxPruned, which writes nothing;
+//   - final: an ordinary match (a stored transaction resubmitted after waiting unmined, or a block
+//     re-applying one);
+//   - tentative (create-first, still creating): the record owns only the spends recorded at or
+//     after the height it was created at. A spend recorded before it was made by another record
+//     of the txid, a confirmed one that was pruned, so it is a replay and fails the same way.
+//
+// The read is made only when a historical match turns up, so a spend that meets none costs nothing
+// extra.
 //
 // A read that cannot answer fails the historical inputs with a storage error and counts them as
 // unanswered (result.unresolved), so the rest of the call's matches are held back, not reversed.
@@ -1277,7 +1532,7 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 		return historical
 	}
 
-	exists, err := s.spenderRecordExists(ctx, tx.TxIDChainHash())
+	state, err := s.spenderRecordState(ctx, tx.TxIDChainHash())
 
 	for item := range historical {
 		switch {
@@ -1286,12 +1541,12 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 
 			item.spend.Err = errors.NewStorageError("[SPEND][%s] cannot tell whether the spending transaction exists, so cannot tell whether vout %d of %s is a replay of a pruned transaction: %v",
 				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), err)
-		case !exists:
+		case !spenderOwnsSpend(state, item):
 			// A pruned replay, or an earlier attempt that left the spend behind and never
 			// created its transaction. Name both heights, so an operator can find and free the
 			// output if it is the second.
-			s.logger.Warnf("[SPEND][%s] refusing vout %d of %s as a replay of a pruned transaction: spend recorded at %d, incoming at %d, spender has no record",
-				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), item.recordedHeight, item.blockHeight)
+			s.logger.Warnf("[SPEND][%s] refusing vout %d of %s as a replay of a pruned transaction: spend recorded at %d, incoming at %d, %s",
+				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), item.recordedHeight, item.blockHeight, state.describe())
 
 			item.spend.Err = errors.NewUtxoSpendingTxPrunedError("[SPEND][%s] invalid spend for vout %d of %s: spending transaction was pruned",
 				tx.TxID(), item.spend.Vout, item.spend.TxID.String())
@@ -1301,32 +1556,67 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 	return historical
 }
 
-// spenderRecordExists reads whether the transaction has a record in the store: one existence read
-// of its master record, the key every transaction's own record lives under.
-func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
+// spenderOwnsSpend reports whether the record of the spender stands behind the historical match of
+// item. A tentative record owns the spends recorded at or after its own height: it was created
+// after every spend of an earlier record of the txid, and a spend of the attempt that wrote it is
+// recorded after that. A tentative record that carries no height owns none, because nothing then
+// separates its spends from a pruned record's. A tentative record that carries the markOwed stamp
+// owns every spend, whatever its age: a block of the longest chain holds its transaction, so the
+// spend is not a replay of a pruned record.
+func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
+	switch {
+	case state.absent, state.hold, state.rollingBack:
+		return false
+	case !state.creating:
+		return true
+	case state.markOwed:
+		return true
+	default:
+		return state.hasUnminedSince && state.unminedSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.unminedSince)
+	}
+}
+
+// describe says in a log line what the state of a spender record is.
+func (c creatingState) describe() string {
+	switch {
+	case c.absent:
+		return "spender has no record"
+	case c.hold:
+		return "spender record is a hold"
+	case c.rollingBack:
+		return "spender record is rolling back"
+	default:
+		return fmt.Sprintf("spender record is tentative, created at %d", c.unminedSince)
+	}
+}
+
+// spenderRecordState reads the creating state of the spender's master record, the key every
+// transaction's own record lives under: one read, whose answer for an absent record is not an
+// error.
+func (s *Store) spenderRecordState(ctx context.Context, txHash *chainhash.Hash) (creatingState, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return creatingState{}, err
 	}
 
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txHash, 0, s.utxoBatchSize))
 	if err != nil {
-		return false, err
+		return creatingState{}, err
 	}
 
-	exists, aErr := s.client.Exists(util.GetAerospikeReadPolicy(s.settings), key)
-	if aErr != nil {
-		return false, aErr
-	}
-
-	return exists, nil
+	return s.readCreatingState(key)
 }
 
 type keyIgnoreLocked struct {
-	key               *aerospike.Key
-	hash              *chainhash.Hash
+	key *aerospike.Key
+	// hash is the parent txid by value: every spend carries its own pointer to it, so a pointer
+	// here gave each spend a record operation of its own, even two spends of one record.
+	hash              chainhash.Hash
 	blockHeight       uint32
 	ignoreConflicting bool
 	ignoreLocked      bool
+	// outpointOnly keeps outpoint-only spends (utxo.Spend.OutpointOnly) in records of their own, so
+	// one record's spends take one route: createBatchRecords may send these through the UDF.
+	outpointOnly bool
 }
 
 // useExpressionSpend returns true when the expression-based spend path is safe for
@@ -1363,38 +1653,129 @@ func (s *Store) sendSpendBatchLua(batch []*batchSpend) {
 
 	defer s.releaseUnsettledSlots(batch)
 
-	batch = utxo.FilterConflictingDuplicateSpendClaims(batch,
-		func(item *batchSpend) *utxo.Spend {
-			if item == nil {
-				return nil
+	for _, part := range splitSpendsByDeadline(batch, time.Now()) {
+		// Use expression-based implementation only when each Aerospike record holds a single
+		// UTXO (utxoBatchSize == 1). With multiple UTXOs per record, the expression cannot
+		// byte-compare the specific UTXO hash at a list offset, so we fall back to Lua which
+		// performs the strict precondition check inside the UDF.
+		if s.useExpressionSpend() {
+			// The expression's first-seen filter compares the element with the output's hash, which an
+			// outpoint-only spend does not carry, so those spends go to the Lua UDF directly.
+			expressionBatch, luaBatch := splitOutpointOnlySpends(part)
+			if len(luaBatch) > 0 {
+				s.executeLuaSpendBatch(luaBatch)
 			}
-			return item.spend
-		},
-		func(item *batchSpend, err error) {
-			item.complete(err)
-		},
-	)
-	if len(batch) == 0 {
-		return
+
+			if len(expressionBatch) > 0 {
+				s.SpendMultiWithExpressions(s.ctx, expressionBatch)
+			}
+
+			continue
+		}
+
+		s.executeLuaSpendBatch(part)
+	}
+}
+
+// splitSpendsByDeadline is the end-to-end bound on a queued spend. A create-first spender tells
+// every other actor, with its spend lease, that it spends no later than the deadline of its
+// context (utxo.WithLeaseBound). The caller stops waiting at it, but its batch is queued on the
+// context of the store, so the store must keep the promise itself:
+//   - an item whose deadline has passed is completed with an error and is not sent;
+//   - the items with a deadline are sent apart from the others, grouped by the second their
+//     deadline falls in, and each group under the earliest of its deadlines (spendWriteContext), so
+//     no send of theirs starts after it and each send carries only the time that is left. A group
+//     spans at most a second, so no item is limited by a deadline more than a second shorter than
+//     its own, and a caller that is nearly out of time cannot shorten the budget of an unrelated
+//     one. The items with no deadline keep the timeouts of the policy, and spends that no lease
+//     bounds are not touched.
+//
+// A lease is live for a further utxostore_spendRollbackTimeout after the deadline it names, which
+// covers a write that started just before it.
+func splitSpendsByDeadline(batch []*batchSpend, now time.Time) [][]*batchSpend {
+	var unbounded []*batchSpend
+
+	byBucket := make(map[time.Time][]*batchSpend)
+
+	var buckets []time.Time
+
+	for _, item := range batch {
+		switch {
+		case item == nil:
+			continue
+		case item.deadline.IsZero():
+			unbounded = append(unbounded, item)
+		case !item.deadline.After(now):
+			item.complete(errors.NewServiceUnavailableError("[SPEND] the spend of %s was not sent: the deadline of its caller passed while it was queued", item.spend.TxID.String()))
+		default:
+			bucket := item.deadline.Truncate(time.Second)
+
+			if _, seen := byBucket[bucket]; !seen {
+				buckets = append(buckets, bucket)
+			}
+
+			byBucket[bucket] = append(byBucket[bucket], item)
+		}
 	}
 
-	// Use expression-based implementation only when each Aerospike record holds a single
-	// UTXO (utxoBatchSize == 1). With multiple UTXOs per record, the expression cannot
-	// byte-compare the specific UTXO hash at a list offset, so we fall back to Lua which
-	// performs the strict precondition check inside the UDF.
-	if s.useExpressionSpend() {
-		s.SpendMultiWithExpressions(s.ctx, batch)
-		return
+	parts := make([][]*batchSpend, 0, 1+len(buckets))
+
+	if len(unbounded) > 0 {
+		parts = append(parts, unbounded)
 	}
 
-	s.executeLuaSpendBatch(batch)
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i].Before(buckets[j]) })
+
+	for _, bucket := range buckets {
+		parts = append(parts, byBucket[bucket])
+	}
+
+	return parts
+}
+
+// spendWriteContext returns ctx bounded by the earliest deadline of the items, for the batch write
+// only. The work that follows a write that was applied keeps the context it had.
+func spendWriteContext(ctx context.Context, batch []*batchSpend) (context.Context, context.CancelFunc) {
+	var earliest time.Time
+
+	for _, item := range batch {
+		if item != nil && !item.deadline.IsZero() && (earliest.IsZero() || item.deadline.Before(earliest)) {
+			earliest = item.deadline
+		}
+	}
+
+	if earliest.IsZero() {
+		return ctx, func() {}
+	}
+
+	return context.WithDeadline(ctx, earliest)
+}
+
+// splitOutpointOnlySpends returns the batch's spends that carry a utxo hash and those that do not
+// (utxo.Spend.OutpointOnly). A batch with no outpoint-only spend comes back as it is.
+func splitOutpointOnlySpends(batch []*batchSpend) (hashed, outpointOnly []*batchSpend) {
+	first := slices.IndexFunc(batch, func(item *batchSpend) bool { return item.spend.OutpointOnly })
+	if first < 0 {
+		return batch, nil
+	}
+
+	hashed = append(make([]*batchSpend, 0, len(batch)), batch[:first]...)
+
+	for _, item := range batch[first:] {
+		if item.spend.OutpointOnly {
+			outpointOnly = append(outpointOnly, item)
+		} else {
+			hashed = append(hashed, item)
+		}
+	}
+
+	return hashed, outpointOnly
 }
 
 // executeLuaSpendBatch runs the Lua UDF spend pipeline for the provided batch. It is the
 // shared backend used by sendSpendBatchLua's Lua route and by the expression path's
-// retry-through-Lua handler. Callers MUST have already run any duplicate-claim
-// filtering, since this method does not re-run it and assumes every item still expects
-// exactly one response on its errCh.
+// retry-through-Lua handler. It assumes every item still expects exactly one response
+// on its errCh. Competing claims on one output are decided by the store, not here.
 func (s *Store) executeLuaSpendBatch(batch []*batchSpend) {
 	s.executeLuaSpendBatchContext(s.ctx, batch)
 }
@@ -1440,7 +1821,12 @@ func (s *Store) executeLuaSpendBatchContext(parentCtx context.Context, batch []*
 
 	batchRecords, batchRecordKeys := s.createBatchRecords(batchesByKey)
 
-	if err := s.executeSpendBatchContext(ctx, batchRecords, batch, batchID); err != nil {
+	writeCtx, cancelWrite := spendWriteContext(ctx, batch)
+	err = s.executeSpendBatchContext(writeCtx, batchRecords, batch, batchID)
+
+	cancelWrite()
+
+	if err != nil {
 		return
 	}
 
@@ -1475,10 +1861,11 @@ func (s *Store) prepareSpendBatches(batch []*batchSpend, batchID uint64) (map[ke
 		mapValue := s.createSpendMapValue(idx, bItem)
 		useKey := keyIgnoreLocked{
 			key:               key,
-			hash:              bItem.spend.TxID,
+			hash:              *bItem.spend.TxID,
 			blockHeight:       bItem.blockHeight,
 			ignoreConflicting: bItem.ignoreConflicting,
 			ignoreLocked:      bItem.ignoreLocked,
+			outpointOnly:      bItem.spend.OutpointOnly,
 		}
 
 		batchesByKey[useKey] = append(batchesByKey[useKey], mapValue)
@@ -1537,11 +1924,21 @@ func (s *Store) createSpendMapValue(idx int, bItem *batchSpend) aerospike.MapVal
 		m[spendItemLanePos] = lane.ToSigned(bItem.lanePos)
 	}
 
+	// An outpoint-only spend carries the zero hash, which teranode.lua and the C module compare
+	// unless the item asks them to skip the comparison. A server that predates the key compares
+	// it and refuses the spend with UTXO_HASH_MISMATCH, so an old server fails closed.
+	if bItem.spend.OutpointOnly {
+		m[spendItemSkipUtxoHash] = true
+	}
+
 	return aerospike.NewMapValue(m)
 }
 
 // spendItemLanePos is the spend item key that carries the spender's lane position.
 const spendItemLanePos = "lanePos"
+
+// spendItemSkipUtxoHash is the spend item key that marks an outpoint-only spend (utxo.Spend.OutpointOnly).
+const spendItemSkipUtxoHash = "skipUtxoHash"
 
 // createBatchRecords creates the batch records for Aerospike operations
 func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.MapValue) ([]aerospike.BatchRecordIfc, []keyIgnoreLocked) {
@@ -1556,13 +1953,26 @@ func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.
 			useLuaPackage = s.spendLuaPackages[batchKey.hash[0]%uint8(s.settings.Aerospike.SeparateSpendUDFModuleCount)]
 		}
 
-		batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, useLuaPackage, batchKey.key, subOpSpendMulti, "spendMulti",
+		args := []any{
 			batchItems,
 			batchKey.ignoreConflicting,
 			batchKey.ignoreLocked,
 			batchKey.blockHeight,
-			s.settings.GetUtxoStoreBlockHeightRetention(),
-		))
+			s.settings.GetUtxoStoreSpentDeleteRetention(),
+		}
+
+		if s.lanesDAH() {
+			args = append(args, true)
+		}
+
+		// Outpoint-only spends go native only once the dispatcher proved it skips the hash
+		// comparison for them; otherwise teranode.lua, which always does, takes them.
+		if batchKey.outpointOnly && !s.nativeOutpointOnly.Load() {
+			batchRecords = append(batchRecords, s.teranodeBatchUDFRecord(batchUDFPolicy, useLuaPackage, batchKey.key, "spendMulti", args))
+		} else {
+			batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, useLuaPackage, batchKey.key, subOpSpendMulti, "spendMulti", args...))
+		}
+
 		batchRecordKeys = append(batchRecordKeys, batchKey)
 	}
 
@@ -1575,12 +1985,7 @@ func (s *Store) executeSpendBatch(batchRecords []aerospike.BatchRecordIfc, batch
 }
 
 func (s *Store) executeSpendBatchContext(ctx context.Context, batchRecords []aerospike.BatchRecordIfc, batch []*batchSpend, batchID uint64) error {
-	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
-	err := boundConflictBatchPolicy(ctx, batchPolicy)
-	batchSent := err == nil
-	if err == nil {
-		err = s.batchOperate(batchPolicy, batchRecords)
-	}
+	answered, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), batchRecords)
 	if err != nil {
 		// complete is CAS-guarded: items already completed in prepareSpendBatches
 		// (key-creation/validation failures) are simply no-ops here, so this
@@ -1590,7 +1995,7 @@ func (s *Store) executeSpendBatchContext(ctx context.Context, batchRecords []aer
 			bItem.complete(sendErr)
 		}
 
-		if batchSent {
+		if answered {
 			s.recordSpendOutcome(err, takeSlots(batch))
 		} else {
 			s.releaseSlots(takeSlots(batch))
@@ -1652,6 +2057,8 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
+	s.setSlotLanePositions(res, batchByKey, batch)
+	setParentLanePositions(res, batchByKey, batch, s.onMasterRecord)
 
 	if res.Signal != "" {
 		s.handleSpendSignal(ctx, res, txID, thisBlockHeight)
@@ -1675,6 +2082,65 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 		}
 
 		s.releaseSlots(slots)
+	}
+}
+
+// setParentLanePositions gives each spend of one record that carried the spender's lane position
+// the record's own lane position, when the reply carries one (LuaMapResponse.LanePosition). A spend
+// in the same batch that carried none asked for none and gets none. When the server that answered
+// says the record holds none (LuaMapResponse.NoLanePosition), a spend of a master record learns it
+// (ParentHasNoLanePosition); a page record may hold none while its master holds one, so it cannot
+// say. A server
+// that does not report positions sends neither. It runs before any of the items is completed, so the
+// spender reads it once its spend is answered.
+func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend,
+	onMaster func(vout uint32) bool) {
+	for _, item := range batchByKey {
+		b := batch[item["idx"].(int)]
+		if b.lanePos == lane.None {
+			continue
+		}
+
+		switch {
+		case res.HasLanePosition:
+			b.spend.ParentLanePosition = res.LanePosition
+		case res.NoLanePosition && onMaster(b.spend.Vout):
+			b.spend.ParentHasNoLanePosition = true
+		}
+	}
+}
+
+// setSlotLanePositions gives each idempotent spend of one record that carried the spender's lane
+// position what the reply says its slot holds (utxo.Spend.SlotLaneHeld). It runs after
+// markIdempotentSpends and before any item is completed. A repeat the reply says nothing about,
+// from a server that does not report slots, is counted, and its caller keeps the position it
+// proposed, as before this reply existed.
+func (s *Store) setSlotLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend) {
+	if len(res.Idempotent) == 0 {
+		return
+	}
+
+	for _, item := range batchByKey {
+		b := batch[item["idx"].(int)]
+		if !b.idempotent || b.lanePos == lane.None {
+			continue
+		}
+
+		position, ok := res.IdempotentLanePositions[item["idx"].(int)]
+		if !ok {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatUnreported)
+
+			continue
+		}
+
+		b.spend.SlotLanePosition = position
+		b.spend.SlotLaneHeld = true
+
+		if position == b.lanePos {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatSame)
+		} else {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatOther)
+		}
 	}
 }
 
@@ -2291,10 +2757,7 @@ func (s *Store) IncrementSpentRecords(txid *chainhash.Hash, increment int, block
 		item.complete(nil, enqueueErr)
 	}
 
-	spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-	if spendTimeout <= 0 {
-		spendTimeout = 30 * time.Second
-	}
+	spendTimeout := s.spendWaitTimeout()
 
 	// Bounded by spendTimeout (the previous timer budget) and additionally
 	// cancellable by store shutdown via s.ctx — the only context available to
@@ -2355,9 +2818,11 @@ func (s *Store) sendIncrementBatch(batch []*batchIncrement) {
 		}
 
 		batchRecords[i] = s.teranodeBatchRecord(batchUDFPolicy, LuaPackage, aeroKey, subOpIncrementSpentExtraRec, "incrementSpentExtraRecs",
-			item.increment,
-			int(s.effectiveBlockHeight(item.blockHeight)),
-			s.settings.GetUtxoStoreBlockHeightRetention(),
+			s.withLanesDAH(
+				item.increment,
+				int(s.effectiveBlockHeight(item.blockHeight)),
+				s.settings.GetUtxoStoreSpentDeleteRetention(),
+			)...,
 		)
 	}
 
@@ -2525,6 +2990,13 @@ func (s *Store) sendSetDAHBatch(batch []*batchDAH) {
 // boundConflictBatchPolicy applies the remaining compensation budget to the actual client call.
 // Do not race the call against a timer: the caller must wait for every write to complete.
 func boundConflictBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) error {
+	return boundPolicyByContext(ctx, &policy.BasePolicy)
+}
+
+// boundPolicyByContext gives a client call no more time than ctx has left. It returns the error of
+// a ctx that has ended, and context.DeadlineExceeded for one with less than a millisecond left, so
+// that such a call is not sent. A ctx with no deadline leaves the policy as it is.
+func boundPolicyByContext(ctx context.Context, policy *aerospike.BasePolicy) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

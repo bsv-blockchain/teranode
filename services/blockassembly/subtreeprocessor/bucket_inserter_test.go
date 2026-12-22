@@ -1,8 +1,10 @@
 package subtreeprocessor
 
 import (
+	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/stretchr/testify/require"
@@ -24,13 +26,15 @@ func bucketizeForTest(hashes []chainhash.Hash, m *SortedHashSet) map[uint16][]ch
 // from concurrent goroutines (the CreateTransactionMap shape) and verifies
 // full map content after closeAndWait.
 func TestBucketInserter_AllHashesInserted(t *testing.T) {
+	t.Parallel()
+
 	const (
 		numSubtrees = 32
 		perSubtree  = 4096
 	)
 
 	m := NewSortedHashSet(numSubtrees * perSubtree)
-	ins := newBucketInserter(m, 8)
+	ins := newBucketInserter(context.Background(), m, 8)
 
 	all := genBenchHashes(numSubtrees*perSubtree, 60)
 
@@ -68,7 +72,7 @@ func TestBucketInserter_DuplicateHashesIdempotent(t *testing.T) {
 	const total = 2048
 
 	m := NewSortedHashSet(total)
-	ins := newBucketInserter(m, 4)
+	ins := newBucketInserter(context.Background(), m, 4)
 
 	hashes := genBenchHashes(total, 61)
 	buckets := bucketizeForTest(hashes, m)
@@ -97,7 +101,7 @@ func TestBucketInserter_DuplicateHashesIdempotent(t *testing.T) {
 func TestBucketInserter_EmptySubmitAndClampedWorkers(t *testing.T) {
 	m := NewSortedHashSet(16)
 
-	ins := newBucketInserter(m, 0)
+	ins := newBucketInserter(context.Background(), m, 0)
 	require.NoError(t, ins.submit(map[uint16][]chainhash.Hash{}))
 	require.NoError(t, ins.submit(nil))
 	require.NoError(t, ins.closeAndWait())
@@ -107,7 +111,7 @@ func TestBucketInserter_EmptySubmitAndClampedWorkers(t *testing.T) {
 	// More workers than buckets must clamp rather than spawn idle workers
 	// indexing out of range.
 	m2 := NewSortedHashSet(1024)
-	ins2 := newBucketInserter(m2, 1000)
+	ins2 := newBucketInserter(context.Background(), m2, 1000)
 
 	hashes := genBenchHashes(512, 62)
 	require.NoError(t, ins2.submit(bucketizeForTest(hashes, m2)))
@@ -120,7 +124,7 @@ func TestBucketInserter_EmptySubmitAndClampedWorkers(t *testing.T) {
 // instead of panicking on a closed channel.
 func TestBucketInserter_SubmitAfterCloseErrors(t *testing.T) {
 	m := NewSortedHashSet(16)
-	ins := newBucketInserter(m, 2)
+	ins := newBucketInserter(context.Background(), m, 2)
 
 	require.NoError(t, ins.closeAndWait())
 
@@ -138,7 +142,7 @@ func TestBucketInserter_FrozenMapSurfacesError(t *testing.T) {
 	m := NewSortedHashSet(total)
 	require.NoError(t, m.Freeze(1))
 
-	ins := newBucketInserter(m, 2)
+	ins := newBucketInserter(context.Background(), m, 2)
 
 	hashes := genBenchHashes(total, 64)
 	buckets := bucketizeForTest(hashes, m)
@@ -157,4 +161,50 @@ func TestBucketInserter_FrozenMapSurfacesError(t *testing.T) {
 
 	wg.Wait()
 	require.Error(t, ins.closeAndWait())
+}
+
+// Cancellation releases a submitter blocked on a full channel and skips queued inserts.
+func TestBucketInserter_CancellationStopsQueuedWork(t *testing.T) {
+	m := NewSortedHashSet(16)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ins := newBucketInserter(ctx, m, 1)
+
+	m.parts[0].mu.Lock()
+	var unlock sync.Once
+	defer unlock.Do(func() { m.parts[0].mu.Unlock() })
+
+	hashes := genBenchHashes(10, 65)
+	require.NoError(t, ins.submit(map[uint16][]chainhash.Hash{0: {hashes[0]}}))
+	require.Eventually(t, func() bool { return len(ins.channels[0]) == 0 }, time.Second, time.Millisecond)
+
+	for _, hash := range hashes[1:9] {
+		require.NoError(t, ins.submit(map[uint16][]chainhash.Hash{0: {hash}}))
+	}
+
+	submitted := make(chan error, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		submitted <- ins.submit(map[uint16][]chainhash.Hash{0: {hashes[9]}})
+	}()
+	<-started
+	select {
+	case err := <-submitted:
+		t.Fatalf("submit returned while worker and channel were blocked: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case err := <-submitted:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("submit did not stop after cancellation")
+	}
+
+	unlock.Do(func() { m.parts[0].mu.Unlock() })
+	require.NoError(t, ins.closeAndWait())
+	require.NoError(t, m.Freeze(1))
+	require.LessOrEqual(t, m.Length(), 1)
 }

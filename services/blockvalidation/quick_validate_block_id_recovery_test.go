@@ -1,7 +1,9 @@
 package blockvalidation
 
 import (
+	"context"
 	"net/url"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -159,10 +161,20 @@ func (h *preBindHarness) requireStoredUnder(block *model.Block, id uint32) {
 func (h *preBindHarness) openFileChain() blockchainstore.Store {
 	h.t.Helper()
 
+	// One process holds the file at a time: the store a restart replaces is closed first, and the
+	// last one when the test ends, so none runs on past its test.
+	if h.fileChain != nil {
+		require.NoError(h.t, h.fileChain.Close(context.Background()))
+	} else {
+		h.t.Cleanup(func() { _ = h.fileChain.Close(context.Background()) })
+	}
+
 	logger := ulogger.NewErrorTestLogger(h.t)
 
 	store, err := blockchainstore.NewStore(logger, &url.URL{Scheme: "sqlite", Path: "/blockchain"}, h.bv.settings)
 	require.NoError(h.t, err)
+	h.fileChain = store
+	startBlockIDsApart(h.t, store)
 
 	localClient, err := blockchain.NewLocalClient(logger, h.bv.settings, store, nil, nil)
 	require.NoError(h.t, err)
@@ -173,6 +185,25 @@ func (h *preBindHarness) openFileChain() blockchainstore.Store {
 	return store
 }
 
+// blockIDBases spaces the id sequences of the stores openFileChain and withQuickLaneBlockchain open
+// 1,000 ids apart. model.UpdateTxMinedStatus refuses a block id it is already marking anywhere in the
+// process, so kill runs side by side must not issue the same ids.
+var blockIDBases atomic.Uint64
+
+// startBlockIDsApart moves the id sequence of store, while it has issued no id, to a base no other
+// store in the process starts from. Production ids have gaps too.
+func startBlockIDsApart(t *testing.T, store blockchainstore.Store) {
+	t.Helper()
+
+	var issued uint64
+	require.NoError(t, store.GetDB().QueryRowContext(context.Background(), `SELECT seq FROM sqlite_sequence WHERE name = 'blocks'`).Scan(&issued))
+
+	if issued == 0 {
+		_, err := store.GetDB().ExecContext(context.Background(), `UPDATE sqlite_sequence SET seq = $1 WHERE name = 'blocks'`, blockIDBases.Add(1_000))
+		require.NoError(t, err)
+	}
+}
+
 // TestQuickValidate_ForkHoldsFirstTx_FirstAttemptCommits: the first non-coinbase
 // transaction already carries a stored fork block's id. Taking that id made
 // StoreBlock refuse the block on every attempt.
@@ -181,6 +212,8 @@ func (h *preBindHarness) openFileChain() blockchainstore.Store {
 // any one of the three driver call sites. block.ID then equals the fork's id and
 // commitBlock's AddBlock is refused.
 func TestQuickValidate_ForkHoldsFirstTx_FirstAttemptCommits(t *testing.T) {
+	t.Parallel()
+
 	for _, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -205,6 +238,8 @@ func TestQuickValidate_ForkHoldsFirstTx_FirstAttemptCommits(t *testing.T) {
 // AssignBlockID returns the same id, so the retry commits under the id its
 // transactions were stamped with.
 func TestQuickValidate_ForkHoldsFirstTx_RetryKeepsOwnID(t *testing.T) {
+	t.Parallel()
+
 	for _, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -292,6 +327,8 @@ func TestQuickValidate_RetryAfterSweep_RestampsNewID(t *testing.T) {
 // Mutation target: dropping SubtreeIdx from the restamp's MinedBlockInfo in
 // createAndSpendUTXOsForBatch. The transaction is then recorded under index 0.
 func TestQuickValidate_RestampKeepsSubtreeIndex(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -359,6 +396,8 @@ func (h *preBindHarness) requireNotStored(block *model.Block) {
 // it with AssignBlockID, as the code did before. The child is then created carrying
 // the caller's id, and requireNotStamped fails.
 func TestQuickValidate_CallerBlockIDMismatch_RefusedBeforeStamp(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -384,6 +423,8 @@ func TestQuickValidate_CallerBlockIDMismatch_RefusedBeforeStamp(t *testing.T) {
 // caller's id with the reservation, storing the block under an id the caller did
 // not send; the async one kept the caller's id unchecked until StoreBlock.
 func TestQuickValidate_CallerBlockIDMismatch_NoSubtrees(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -406,6 +447,8 @@ func TestQuickValidate_CallerBlockIDMismatch_NoSubtrees(t *testing.T) {
 // that is the block's reservation is the id the block is stored under, as the
 // ProcessBlock block_id contract says.
 func TestQuickValidate_CallerBlockIDMatchesReservation_Commits(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -486,6 +529,8 @@ func (h *preBindHarness) sweptReservation(store blockchainstore.Store, block *mo
 // Mutation target: removing the checkCallerBlockID call in quickValidateBlock or in
 // quickValidateBlockAsync. The block then commits under the unchecked swept id.
 func TestQuickValidate_CallerBlockIDSwept_CoinbaseOnlySubtree(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -522,6 +567,8 @@ func TestQuickValidate_CallerBlockIDSwept_CoinbaseOnlySubtree(t *testing.T) {
 // Mutation target: narrowing quickValidateBlockAsync's final check back to
 // block.ID == 0. The async driver then commits the block under the swept id.
 func TestQuickValidate_CallerBlockIDSwept_NoSubtrees(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)

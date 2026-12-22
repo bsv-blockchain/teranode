@@ -23,7 +23,7 @@ jobs:
   promtool:
     name: promtool
     # arm64-safe: downloads the upstream prometheus tarball for linux-arm64.
-    runs-on: teranode-runner-4-core-arm
+    runs-on: bsva-aws-arm64-8
     env:
       # Keep in step with the prom/prometheus image tag used by the compose files.
       PROMETHEUS_VERSION: "2.44.0"

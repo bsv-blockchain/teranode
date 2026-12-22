@@ -47,8 +47,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -62,11 +64,13 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	sqlpruner "github.com/bsv-blockchain/teranode/stores/utxo/sql/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	utxo2 "github.com/bsv-blockchain/teranode/test/longtest/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -150,7 +154,7 @@ func TestCreateMinedUnspendableSetsDAH(t *testing.T) {
 
 	t.Run("mined unspendable tx is given a delete_at_height", func(t *testing.T) {
 		store, tx := setup(ctx, t)
-		retention := store.settings.GetUtxoStoreBlockHeightRetention()
+		retention := store.settings.GetUtxoStoreSpentDeleteRetention()
 		require.Greater(t, retention, uint32(0), "test requires a non-zero block height retention")
 
 		tx = makeOpReturnOnly(tx)
@@ -187,6 +191,527 @@ func TestCreateMinedUnspendableSetsDAH(t *testing.T) {
 		dah := readDAH(t, store, tx.TxIDChainHash())
 		assert.Nil(t, dah, "a tx with spendable outputs must only get a delete_at_height once those outputs are spent")
 	})
+}
+
+// Every path that stamps a DAH ignores an unspent output ShouldStoreOutputAsUTXO leaves out of the
+// UTXO set. For a bare OP_RETURN that depends on the era of the tx's highest block, not the creation
+// height, so carriers cross Genesis between creation and mining, and between two blocks.
+func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
+	// A tx created unmined is created at height-1 and mined at height, so with Genesis at height
+	// it is created before Genesis and mined at it.
+	const height = uint32(1000)
+
+	p2pkh := func(t *testing.T) *bt.Output {
+		s, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
+		require.NoError(t, err)
+
+		return &bt.Output{Satoshis: 4000, LockingScript: s}
+	}
+
+	carriers := []struct {
+		name    string
+		script  []byte
+		genesis uint32
+		kept    bool // the UTXO set keeps the carrier, so it holds the DAH back while unspent
+	}{
+		{name: "OP_FALSE OP_RETURN", script: []byte{bscript.OpFALSE, bscript.OpRETURN, 4, 'd', 'a', 't', 'a'}, genesis: 1},
+		{name: "bare OP_RETURN mined before Genesis", script: []byte{bscript.OpRETURN, 4, 'd', 'a', 't', 'a'}, genesis: height + 500},
+		{name: "bare OP_RETURN mined at Genesis", script: []byte{bscript.OpRETURN, 4, 'd', 'a', 't', 'a'}, genesis: height, kept: true},
+	}
+
+	type flowEnv struct {
+		ctx   context.Context
+		store *Store
+		tx    *bt.Tx
+		kept  bool
+	}
+
+	mined := func(id uint32, longest bool) utxo.MinedBlockInfo {
+		return utxo.MinedBlockInfo{BlockID: id, BlockHeight: height, OnLongestChain: longest}
+	}
+	createMined := func(t *testing.T, e flowEnv) {
+		_, err := e.store.Create(e.ctx, e.tx, height, utxo.WithMinedBlockInfo(mined(1, true)))
+		require.NoError(t, err)
+	}
+	createMinedBefore := func(t *testing.T, e flowEnv) {
+		_, err := e.store.Create(e.ctx, e.tx, height-1, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: height - 1, OnLongestChain: true}))
+		require.NoError(t, err)
+	}
+	createUnmined := func(t *testing.T, e flowEnv) {
+		_, err := e.store.Create(e.ctx, e.tx, height-1)
+		require.NoError(t, err)
+	}
+	spendVout0 := func(t *testing.T, e flowEnv) *bt.Tx {
+		spendTx := bt.NewTx()
+		out := e.tx.Outputs[0]
+		require.NoError(t, spendTx.From(e.tx.TxIDChainHash().String(), 0, out.LockingScript.String(), out.Satoshis))
+		require.NoError(t, spendTx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+
+		_, _, err := e.store.SpendAndCreate(e.ctx, spendTx, height+1, utxo.WithSpendOnly())
+		require.NoError(t, err)
+
+		return spendTx
+	}
+	hashes := func(e flowEnv) []chainhash.Hash { return []chainhash.Hash{*e.tx.TxIDChainHash()} }
+
+	cases := []struct {
+		name           string
+		extraSpendable bool // a second P2PKH output, left unspent
+		flow           func(t *testing.T, e flowEnv)
+		wantDAH        bool // when the UTXO set leaves the carrier out
+	}{
+		{
+			name: "spend after mined",
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+
+				var writes atomic.Int32
+				setDAHBeforeWrite = func() { writes.Add(1) }
+				t.Cleanup(func() { setDAHBeforeWrite = nil })
+
+				spendVout0(t, e)
+
+				// The Postgres bulk spend stamps the DAH in its own statement, so the setDAH
+				// that follows it in the same transaction has nothing left to write.
+				if e.store.engine == "postgres" && !e.kept {
+					require.Zero(t, writes.Load(), "the bulk spend statement must stamp the DAH itself")
+				}
+			},
+			wantDAH: true,
+		},
+		{
+			name: "spend after created unmined and mined",
+			flow: func(t *testing.T, e flowEnv) {
+				createUnmined(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(1, true))
+				require.NoError(t, err)
+
+				spendVout0(t, e)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "reorged into a later block after the stamp",
+			flow: func(t *testing.T, e flowEnv) {
+				createMinedBefore(t, e)
+				spendVout0(t, e)
+				require.NoError(t, e.store.MarkTransactionsOnLongestChain(e.ctx, hashes(e), false))
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(2, true))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "mined again in a later fork block after the stamp",
+			flow: func(t *testing.T, e flowEnv) {
+				createMinedBefore(t, e)
+				spendVout0(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(2, false))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "mined after spend",
+			flow: func(t *testing.T, e flowEnv) {
+				createUnmined(t, e)
+				spendVout0(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(1, true))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "mined again off the longest chain",
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(2, false))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "unlocked",
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+				require.NoError(t, e.store.SetLocked(e.ctx, hashes(e), true))
+				require.NoError(t, e.store.SetLocked(e.ctx, hashes(e), false))
+			},
+			wantDAH: true,
+		},
+		{
+			name: "marked on the longest chain",
+			flow: func(t *testing.T, e flowEnv) {
+				createUnmined(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(1, false))
+				require.NoError(t, err)
+
+				spendVout0(t, e)
+				require.NoError(t, e.store.MarkTransactionsOnLongestChain(e.ctx, hashes(e), true))
+			},
+			wantDAH: true,
+		},
+		{
+			name: "preservation expired",
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+				require.NoError(t, e.store.PreserveTransactions(e.ctx, hashes(e), height+5))
+				require.NoError(t, e.store.ProcessExpiredPreservations(e.ctx, height+5))
+			},
+			wantDAH: true,
+		},
+		{
+			name:           "spendable output left unspent",
+			extraSpendable: true,
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+			},
+		},
+		{
+			name: "unspend after the stamp",
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendTx := spendVout0(t, e)
+
+				if !e.kept {
+					require.NotNil(t, readTxDAH(t, e.ctx, e.store, e.tx.TxIDChainHash()), "fixture: the spend stamps a DAH")
+				}
+
+				spends, err := utxo.GetSpends(spendTx)
+				require.NoError(t, err)
+				require.NoError(t, e.store.Unspend(e.ctx, spends))
+			},
+		},
+	}
+
+	for _, tt := range cases {
+		for _, c := range carriers {
+			t.Run(tt.name+"/"+c.name, func(t *testing.T) {
+				forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
+					require.Greater(t, store.settings.GetUtxoStoreSpentDeleteRetention(), uint32(0), "test requires a non-zero retention")
+
+					store.settings.ChainCfgParams.GenesisActivationHeight = c.genesis
+
+					tx := bt.NewTx()
+					require.NoError(t, tx.From(tests.ParentTx.TxIDChainHash().String(), 0, "76a914000000000000000000000000000000000000000088ac", 10_000))
+					tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+					tx.AddOutput(p2pkh(t))
+
+					if tt.extraSpendable {
+						tx.AddOutput(p2pkh(t))
+					}
+
+					tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes(c.script)})
+
+					tt.flow(t, flowEnv{ctx: ctx, store: store, tx: tx, kept: c.kept})
+
+					dah := readTxDAH(t, ctx, store, tx.TxIDChainHash())
+					if tt.wantDAH && !c.kept {
+						require.NotNil(t, dah, "every output the UTXO set keeps is spent, so the tx must have a DAH")
+					} else {
+						require.Nil(t, dah, "an output the UTXO set keeps is unspent, so the tx must not have a DAH")
+					}
+				})
+			})
+		}
+	}
+}
+
+// Every create path writes the same outputs.unspendable value for an output whatever the
+// creation height: NULL for one the UTXO set keeps in every era, true for one it never keeps,
+// and false for one it keeps only when mined from Genesis on.
+func TestOutputsUnspendableIsWrittenOnEveryCreatePath(t *testing.T) {
+	paths := []struct {
+		name     string
+		postgres bool
+		batchSQL bool
+		batcher  bool
+	}{
+		{name: "sqlite batched", batchSQL: true},
+		{name: "sqlite per row"},
+		{name: "postgres create batcher", postgres: true, batchSQL: true, batcher: true},
+		{name: "postgres single statement", postgres: true, batchSQL: true},
+		{name: "postgres per row", postgres: true},
+	}
+
+	eraDependent := sql.NullBool{Valid: true}
+	never := sql.NullBool{Bool: true, Valid: true}
+
+	eras := []struct {
+		name    string
+		genesis uint32
+		want    []sql.NullBool // P2PKH, OP_FALSE OP_RETURN, bare OP_RETURN, oversized script
+	}{
+		{"created after Genesis", 1, []sql.NullBool{{}, never, eraDependent, eraDependent}},
+		{"created before Genesis", 1500, []sql.NullBool{{}, never, eraDependent, eraDependent}},
+		{"no pre-Genesis era", 0, []sql.NullBool{{}, never, {}, {}}},
+	}
+
+	for _, p := range paths {
+		for _, era := range eras {
+			t.Run(p.name+"/"+era.name, func(t *testing.T) {
+				var (
+					store *Store
+					ctx   context.Context
+				)
+
+				if p.postgres {
+					store, ctx = setupPostgresStore(t)
+					require.NotNil(t, store.createBatcher, "fixture: Postgres opens with a create batcher")
+
+					if !p.batcher {
+						store.createBatcher = nil
+					}
+				} else {
+					ctx = context.Background()
+					store, _ = setup(ctx, t)
+				}
+
+				store.settings.UtxoStore.BatchSQLOperations = p.batchSQL
+				store.settings.ChainCfgParams.GenesisActivationHeight = era.genesis
+
+				tx := bt.NewTx()
+				require.NoError(t, tx.From(tests.ParentTx.TxIDChainHash().String(), 0, "76a914000000000000000000000000000000000000000088ac", 10_000))
+				tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+				require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+				tx.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
+				tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 1, 'x'})})
+				tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes(bytes.Repeat([]byte{bscript.OpTRUE}, 10_001))})
+
+				_, err := store.Create(ctx, tx, 1000)
+				require.NoError(t, err)
+
+				require.Equal(t, era.want, outputsUnspendable(t, ctx, store, tx.TxIDChainHash()))
+			})
+		}
+	}
+}
+
+// A database created before outputs.unspendable and the preserve_until index gets both at the next
+// open, and opening it again changes nothing. A row written before the column existed reads NULL.
+func TestUnspendableColumnAndIndexesAreAddedToAnOldDatabase(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
+		indexes := []string{"px_transactions_preserve_until", "ux_transactions_delete_at_height"}
+
+		hasIndexes := func() bool {
+			for _, name := range indexes {
+				var n int
+
+				q := `SELECT count(*) FROM pg_indexes WHERE indexname = $1`
+				if store.engine != "postgres" {
+					q = `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = $1`
+				}
+
+				require.NoError(t, store.db.QueryRowContext(ctx, q, name).Scan(&n))
+
+				if n != 1 {
+					return false
+				}
+			}
+
+			return true
+		}
+
+		migrate := func() {
+			if store.engine == "postgres" {
+				require.NoError(t, createPostgresSchema(ctx, store.logger, store.db))
+			} else {
+				require.NoError(t, createSqliteSchema(store.db))
+			}
+		}
+
+		require.True(t, hasIndexes(), "a new database has the preserve_until and delete_at_height indexes")
+
+		old := newTwoOutputParent(t, 7)
+		old.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
+		_, err := store.Create(ctx, old, 1000)
+		require.NoError(t, err)
+
+		// The DDL below skips the build lock schema startup takes, so it waits for the open's
+		// background CREATE INDEX CONCURRENTLY: DROP INDEX queued behind it deadlocks on Postgres.
+		require.Eventually(t, store.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
+		for _, name := range indexes {
+			_, err = store.db.ExecContext(ctx, `DROP INDEX `+name)
+			require.NoError(t, err)
+		}
+
+		_, err = store.db.ExecContext(ctx, `ALTER TABLE outputs DROP COLUMN unspendable`)
+		require.NoError(t, err)
+
+		migrate()
+		require.True(t, hasIndexes())
+		require.Equal(t, []sql.NullBool{{}, {}, {}}, outputsUnspendable(t, ctx, store, old.TxIDChainHash()), "rows written before the column read NULL")
+
+		migrate()
+
+		fresh := newTwoOutputParent(t, 8)
+		fresh.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
+		_, err = store.Create(ctx, fresh, 1000)
+		require.NoError(t, err)
+		require.Equal(t, []sql.NullBool{{}, {}, {Bool: true, Valid: true}}, outputsUnspendable(t, ctx, store, fresh.TxIDChainHash()))
+	})
+}
+
+// The pruner runs its DELETE and its check for candidates left every cycle. On SQLite both must
+// find candidates through the delete_at_height index, not by scanning every transaction.
+func TestSQLitePrunerStatementsUseTheDeleteAtHeightIndex(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, _ := setup(ctx, t)
+
+	usesIndex := regexp.MustCompile(`USING (COVERING )?INDEX ux_transactions_delete_at_height\b`)
+	scansTransactions := regexp.MustCompile(`^SCAN (transactions|t)\b`)
+
+	for _, mode := range []struct {
+		name                          string
+		defensive, excludeConflicting bool
+		args                          []interface{}
+	}{
+		{"default", false, false, []interface{}{100}},
+		{"defensive", true, false, []interface{}{100, 10}},
+		{"defensive with the reaper", true, true, []interface{}{100, 10}},
+	} {
+		deleteQuery, remainingQuery := sqlpruner.DeleteStatements(mode.defensive, mode.excludeConflicting)
+
+		for _, stmt := range []struct {
+			name  string
+			query string
+			args  []interface{}
+		}{
+			{"delete", deleteQuery, append(append([]interface{}{}, mode.args...), 2)},
+			{"candidates left", remainingQuery, mode.args},
+		} {
+			t.Run(mode.name+"/"+stmt.name, func(t *testing.T) {
+				rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+stmt.query, stmt.args...)
+				require.NoError(t, err)
+
+				defer rows.Close()
+
+				var plan []string
+
+				for rows.Next() {
+					var id, parent, notUsed int
+					var detail string
+					require.NoError(t, rows.Scan(&id, &parent, &notUsed, &detail))
+					plan = append(plan, detail)
+				}
+
+				require.NoError(t, rows.Err())
+
+				joined := strings.Join(plan, "\n")
+				require.Regexp(t, usesIndex, joined)
+
+				for _, line := range plan {
+					require.NotRegexp(t, scansTransactions, line, joined)
+				}
+			})
+		}
+	}
+}
+
+func outputsUnspendable(t *testing.T, ctx context.Context, store *Store, hash *chainhash.Hash) []sql.NullBool {
+	t.Helper()
+
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT o.unspendable FROM outputs o JOIN transactions t ON t.id = o.transaction_id
+		WHERE t.hash = $1 ORDER BY o.idx`, hash[:])
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var got []sql.NullBool
+
+	for rows.Next() {
+		var v sql.NullBool
+		require.NoError(t, rows.Scan(&v))
+		got = append(got, v)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return got
+}
+
+// transactions.id is a BIGSERIAL and block_ids.block_id a BIGINT. The Postgres bulk spend must
+// pass a row id past the int4 range through its write and its missed-row re-check, and a create
+// must store such a block id.
+func TestPostgresTakesIDsPastInt4(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	store, ctx := setupPostgresStore(t)
+	require.True(t, store.settings.UtxoStore.BatchSQLOperations, "fixture: the bulk spend path")
+
+	_, err := store.db.ExecContext(ctx, `SELECT setval('transactions_id_seq', 3000000000)`)
+	require.NoError(t, err)
+
+	parent := newTwoOutputParent(t, 9)
+	_, err = store.Create(ctx, parent, 1000)
+	require.NoError(t, err)
+
+	var id int64
+	require.NoError(t, store.db.QueryRowContext(ctx, `SELECT id FROM transactions WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&id))
+	require.Greater(t, id, int64(math.MaxInt32))
+
+	t.Run("write", func(t *testing.T) {
+		_, err := store.Spend(ctx, newSpenderOf(t, parent, 1, 0), 1001)
+		require.NoError(t, err)
+		require.NotNil(t, outputSpendingData(t, ctx, store, parent, 0))
+	})
+
+	t.Run("missed-row re-check", func(t *testing.T) {
+		// A freeze between the spend's read and its write makes the write miss the row,
+		// which sends it to the re-check.
+		var freezeErr error
+
+		spendBeforeWrite = func() {
+			_, freezeErr = store.db.ExecContext(ctx, `UPDATE outputs SET frozen = true WHERE transaction_id = $1 AND idx = 1`, id)
+		}
+		t.Cleanup(func() { spendBeforeWrite = nil })
+
+		spends, err := store.Spend(ctx, newSpenderOf(t, parent, 2, 1), 1001)
+		require.NoError(t, freezeErr)
+		require.Error(t, err)
+		require.Len(t, spends, 1)
+		require.ErrorIs(t, spends[0].Err, errors.ErrFrozen)
+	})
+
+	t.Run("block id", func(t *testing.T) {
+		const blockID = uint32(3_000_000_000)
+
+		tx := newTwoOutputParent(t, 10)
+		_, err := store.Create(ctx, tx, 1000, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: 1000, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		var got int64
+		require.NoError(t, store.db.QueryRowContext(ctx, `
+			SELECT b.block_id FROM block_ids b JOIN transactions t ON t.id = b.transaction_id
+			WHERE t.hash = $1`, tx.TxIDChainHash()[:]).Scan(&got))
+		require.Equal(t, int64(blockID), got)
+	})
+}
+
+func readTxDAH(t *testing.T, ctx context.Context, store *Store, hash *chainhash.Hash) *int64 {
+	t.Helper()
+
+	var dah *int64
+
+	require.NoError(t, store.db.QueryRowContext(ctx, "SELECT delete_at_height FROM transactions WHERE hash = $1", hash[:]).Scan(&dah))
+
+	return dah
 }
 
 func TestCreateDuplicate(t *testing.T) {
@@ -317,6 +842,8 @@ func TestSpendBatchRejectsDuplicateDifferentSpendersSQLite(t *testing.T) {
 }
 
 func TestSpendBatchRejectsDuplicateDifferentSpendersPostgresBulk(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -996,6 +1523,7 @@ func Test_SmokeTests(t *testing.T) {
 		require.NoError(t, err)
 
 		tests.SetMined(t, db)
+		tests.SetMinedMissingRecord(t, db)
 	})
 
 	t.Run("sql conflicting tx", func(t *testing.T) {
@@ -1282,7 +1810,7 @@ func TestSetTTL(t *testing.T) {
 
 	// The tx is mined at height 100 while the cached tip is still 0, so the stamp is floored at
 	// the mined height + retention rather than the lagging tip + 1 + retention.
-	retention := store.settings.GetUtxoStoreBlockHeightRetention()
+	retention := store.settings.GetUtxoStoreSpentDeleteRetention()
 	expectedDAH := int64(100 + retention)
 	require.Greater(t, expectedDAH, int64(store.GetBlockHeight()+1+retention), "setup: the mined height must be above the cached tip")
 	require.Equal(t, expectedDAH, *tombstoneMillis, "DAH should be mined height + retention when the cached tip lags")
@@ -1637,7 +2165,7 @@ func TestProcessExpiredPreservations(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, preserveUntil.Valid, "preserve_until must be cleared")
 		require.True(t, dah.Valid, "eligible tx must be stamped for deletion")
-		expectedDAH := int64(currentHeight + store.settings.GetUtxoStoreBlockHeightRetention())
+		expectedDAH := int64(currentHeight + store.settings.GetUtxoStoreSpentDeleteRetention())
 		require.Equal(t, expectedDAH, dah.Int64)
 	})
 
@@ -1666,7 +2194,7 @@ func TestProcessExpiredPreservations(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, preserveUntil.Valid, "preserve_until must be cleared")
 		require.True(t, dah.Valid, "conflicting tx must be stamped for deletion without being mined")
-		expectedDAH := int64(currentHeight + store.settings.GetUtxoStoreBlockHeightRetention())
+		expectedDAH := int64(currentHeight + store.settings.GetUtxoStoreSpentDeleteRetention())
 		require.Equal(t, expectedDAH, dah.Int64)
 	})
 
@@ -3000,9 +3528,11 @@ func TestSetMinedBulkFunctionBoundaryConditions(t *testing.T) {
 			// The key is that we exercise different code paths based on batch size
 			if err != nil {
 				if tc.shouldHitBulk {
-					// Should hit bulk or batched functions with PostgreSQL-specific errors
+					// Should hit bulk or batched functions with PostgreSQL-specific errors, or report
+					// the hashes, none of which has a row, as not found
 					assert.True(t,
-						strings.Contains(err.Error(), "SQL") ||
+						errors.Is(err, errors.ErrTxNotFound) ||
+							strings.Contains(err.Error(), "SQL") ||
 							strings.Contains(err.Error(), "syntax") ||
 							strings.Contains(err.Error(), "pq:"),
 						"Should get PostgreSQL-specific error for bulk operations")
@@ -3877,6 +4407,8 @@ func TestPgCreateError(t *testing.T) {
 // so utxo.SequentialSpendAndCreate keeps the spends, rather than success for a
 // write nothing has confirmed.
 func TestCreateCTE_ConnectionLostAfterRowLeavesOutcomeUnknown(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -3993,4 +4525,585 @@ func (p *cutAfterRowProxy) forwardFromServer(server, client net.Conn) {
 			return
 		}
 	}
+}
+
+func TestSQLStore_CreateFirstNoOps(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.TestLogger{}
+	tSettings := test.CreateBaseTestSettings(t)
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///createfirst_noops")
+	require.NoError(t, err)
+
+	store, err := New(ctx, logger, tSettings, utxoStoreURL)
+	require.NoError(t, err)
+
+	// SQL is spend-first: no create-first support, finalize is a no-op, no stale creating txs.
+	require.False(t, store.SupportsCreateFirst())
+	require.NoError(t, store.FinalizeTransaction(ctx, &bt.Tx{}, nil, nil))
+
+	// Every record is final, so the rollback marker reports false and deletes nothing.
+	_, err = store.Create(ctx, tests.Tx, 100)
+	require.NoError(t, err)
+
+	began, err := store.BeginCreateFirstRollback(ctx, tests.Tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, began)
+	require.NoError(t, store.GetMeta(ctx, tests.Tx.TxIDChainHash(), &meta.Data{}), "a final record must survive")
+
+	took, err := store.TakeRollbackHold(ctx, tests.Tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, took, "no record is rolling back, so no hold can be taken")
+	require.NoError(t, store.ReleaseRollbackHold(ctx, tests.Tx.TxIDChainHash(), nil))
+
+	lease, leased, err := store.TakeSpendLease(ctx, tests.Tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, leased, "no record is creating, so no spend needs a lease")
+	require.Nil(t, lease)
+	require.NoError(t, store.ReleaseSpendLease(ctx, tests.Tx.TxIDChainHash(), nil, []byte{1}))
+
+	live, err := store.SpendLeasesLive(ctx, tests.Tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, live, "the store never holds a lease")
+
+	cleared, err := store.ClearCreateFirstHold(ctx, tests.Tx.TxIDChainHash(), true)
+	require.NoError(t, err)
+	require.False(t, cleared, "the store never leaves a hold")
+	require.NoError(t, store.GetMeta(ctx, tests.Tx.TxIDChainHash(), &meta.Data{}), "a final record must survive")
+
+	hashes, err := store.QueryStaleCreatingTxs(ctx, 100, 0)
+	require.NoError(t, err)
+	require.Nil(t, hashes)
+}
+
+// sweepSeq makes every sweep fixture's transactions distinct, so one store holds many fixtures.
+var sweepSeq atomic.Uint32
+
+// sweepFixture is what one driver-fault run works on, written before the fault is armed: parent is
+// created and unmined, child spends both of parent's outputs and is not created, bare is child with
+// its inputs' previous outputs cleared, fresh spends nothing the store holds, and spends are
+// parent's outputs as child spends them.
+type sweepFixture struct {
+	parent, child, bare, fresh *bt.Tx
+	spends                     []*utxo.Spend
+	id                         chainhash.Hash
+}
+
+func newSweepTx(t *testing.T) *bt.Tx {
+	t.Helper()
+
+	var seed [4]byte
+	binary.BigEndian.PutUint32(seed[:], sweepSeq.Add(1))
+	prev := chainhash.HashH(append([]byte("driver-fault-sweep"), seed[:]...))
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From(prev.String(), 0, "51", 30000))
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+
+	return tx
+}
+
+func newSweepFixture(t *testing.T, ctx context.Context, store *Store) *sweepFixture {
+	t.Helper()
+
+	f := &sweepFixture{parent: newSweepTx(t), fresh: newSweepTx(t)}
+	f.id = chainhash.HashH(f.fresh.Bytes())
+
+	_, err := store.Create(ctx, f.parent, 1)
+	require.NoError(t, err)
+
+	f.child = bt.NewTx()
+	f.bare = bt.NewTx()
+
+	for vout, out := range f.parent.Outputs {
+		require.NoError(t, f.child.From(f.parent.TxID(), uint32(vout), out.LockingScript.String(), out.Satoshis)) //nolint:gosec // two outputs
+		require.NoError(t, f.bare.From(f.parent.TxID(), uint32(vout), out.LockingScript.String(), out.Satoshis))  //nolint:gosec // two outputs
+	}
+
+	for i := range f.child.Inputs {
+		f.child.Inputs[i].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+		f.bare.Inputs[i].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+		f.bare.Inputs[i].PreviousTxScript = nil
+		f.bare.Inputs[i].PreviousTxSatoshis = 0
+	}
+
+	require.NoError(t, f.child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 7000))
+	require.NoError(t, f.bare.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 7000))
+
+	for vout, out := range f.parent.Outputs {
+		utxoHash, err := util.UTXOHashFromOutput(f.parent.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // two outputs
+		require.NoError(t, err)
+
+		f.spends = append(f.spends, &utxo.Spend{
+			TxID:         f.parent.TxIDChainHash(),
+			Vout:         uint32(vout), //nolint:gosec // two outputs
+			UTXOHash:     utxoHash,
+			SpendingData: spendpkg.NewSpendingData(f.child.TxIDChainHash(), vout),
+		})
+	}
+
+	return f
+}
+
+// unspent is spends without their spending data, as the alert system names an output.
+func (f *sweepFixture) unspent() []*utxo.Spend {
+	out := make([]*utxo.Spend, len(f.spends))
+	for i, s := range f.spends {
+		out[i] = &utxo.Spend{TxID: s.TxID, Vout: s.Vout, UTXOHash: s.UTXOHash}
+	}
+
+	return out
+}
+
+// driverFaultRow is one exported store method, called on a fixture with one driver call failed.
+// prepare, when set, runs before the fault is armed.
+type driverFaultRow struct {
+	name    string
+	prepare func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture)
+	run     func(ctx context.Context, store *Store, f *sweepFixture) error
+	// shared is set on a read-only method: one fixture serves every run, so what it reads does not
+	// grow from run to run.
+	shared bool
+	// keepsContext is set on a method that must return a cancellation bare, not inside a storage
+	// error.
+	keepsContext bool
+	// bestEffortCall is the number of a call whose failure the method logs and carries on past by
+	// design; zero means none.
+	bestEffortCall int
+	// skipsBadRows is set on a method that logs a row it cannot scan and reads on, by design.
+	skipsBadRows bool
+}
+
+func drainUnmined(ctx context.Context, it utxo.UnminedTxIterator, err error) error {
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = it.Close() }()
+
+	for {
+		batch, nextErr := it.Next(ctx)
+		if nextErr != nil {
+			return nextErr
+		}
+
+		if len(batch) == 0 {
+			return it.Err()
+		}
+	}
+}
+
+func firstSpendErr(spends []*utxo.Spend, err error) error {
+	if err != nil {
+		return err
+	}
+
+	for _, s := range spends {
+		if s != nil && s.Err != nil {
+			return s.Err
+		}
+	}
+
+	return nil
+}
+
+func driverFaultRows() []driverFaultRow {
+	spendChild := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		_, err := store.Spend(ctx, f.child, 2)
+		require.NoError(t, err)
+	}
+
+	freeze := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		require.NoError(t, store.FreezeUTXOs(ctx, f.unspent(), store.settings))
+	}
+
+	beginIntent := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		require.NoError(t, store.BeginConflictIntent(ctx, sweepIntent(f)))
+	}
+
+	createChild := func(t *testing.T, ctx context.Context, store *Store, f *sweepFixture) {
+		_, _, err := store.SpendAndCreate(ctx, f.child, 2)
+		require.NoError(t, err)
+	}
+
+	return []driverFaultRow{
+		{name: "Create", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.Create(ctx, f.fresh, 1)
+			return err
+		}},
+		{name: "SpendAndCreate", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, _, err := s.SpendAndCreate(ctx, f.child, 2)
+			return err
+		}},
+		{name: "SpendAndCreateMulti", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			results, err := s.SpendAndCreateMulti(ctx, []*bt.Tx{f.child}, 2)
+			if err != nil {
+				return err
+			}
+
+			for _, r := range results {
+				if r.Err != nil {
+					return r.Err
+				}
+			}
+
+			return nil
+		}},
+		{name: "Spend", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return firstSpendErr(s.Spend(ctx, f.child, 2))
+		}},
+		{name: "Unspend", prepare: spendChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.Unspend(ctx, f.spends)
+		}},
+		{name: "Get", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.Get(ctx, f.parent.TxIDChainHash(), fields.Tx, fields.Fee, fields.BlockIDs)
+			return err
+		}},
+		{name: "GetMeta", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.GetMeta(ctx, f.parent.TxIDChainHash(), &meta.Data{})
+		}},
+		{name: "GetSpend", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.GetSpend(ctx, f.spends[0])
+			return err
+		}},
+		{name: "BatchDecorate", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			items := []*utxo.UnresolvedMetaData{{Hash: *f.parent.TxIDChainHash(), Idx: 0}}
+			if err := s.BatchDecorate(ctx, items, fields.Tx, fields.Fee); err != nil {
+				return err
+			}
+
+			return items[0].Err
+		}},
+		{name: "PreviousOutputsDecorate", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.PreviousOutputsDecorate(ctx, f.bare)
+		}},
+		{name: "BatchPreviousOutputsDecorate", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{f.bare})
+		}},
+		{name: "ParentOutputsForValidation", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			outs, err := s.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *f.parent.TxIDChainHash(), Vout: 0}})
+			if err != nil {
+				return err
+			}
+
+			for _, o := range outs {
+				if o.Err != nil {
+					return o.Err
+				}
+			}
+
+			return nil
+		}},
+		{name: "Delete", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.Delete(ctx, f.parent.TxIDChainHash())
+		}},
+		{name: "SetMinedMulti", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{f.parent.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 5, OnLongestChain: true})
+			return err
+		}},
+		{name: "SetConflicting", prepare: createChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, _, err := s.SetConflicting(ctx, []chainhash.Hash{*f.child.TxIDChainHash()}, true)
+			return err
+		}},
+		{name: "SetLocked true", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetLocked(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, true)
+		}},
+		{name: "SetLocked false", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetLocked(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
+		{name: "MarkTransactionsOnLongestChain", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
+		{name: "FreezeUTXOs", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.FreezeUTXOs(ctx, f.unspent(), s.settings)
+		}},
+		{name: "UnFreezeUTXOs", prepare: freeze, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.UnFreezeUTXOs(ctx, f.unspent(), s.settings)
+		}},
+		{name: "ReAssignUTXO", prepare: freeze, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			newHash, err := util.UTXOHashFromOutput(f.fresh.TxIDChainHash(), f.fresh.Outputs[0], 0)
+			if err != nil {
+				return err
+			}
+
+			return s.ReAssignUTXO(ctx, f.unspent()[0], &utxo.Spend{TxID: f.fresh.TxIDChainHash(), Vout: 0, UTXOHash: newHash}, s.settings)
+		}},
+		{name: "GetCounterConflicting", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.GetCounterConflicting(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "GetConflictingChildren", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.GetConflictingChildren(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "RemoveBlockIDs", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.RemoveBlockIDs(ctx, []utxo.BlockIDsRemoval{{TxHash: f.parent.TxIDChainHash(), BlockIDs: []uint32{5}}})
+		}},
+		{name: "RemoveFromConflictingChildren", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.RemoveFromConflictingChildren(ctx, []utxo.ConflictingChildRemoval{{ParentHash: f.parent.TxIDChainHash(), ChildHash: f.child.TxIDChainHash()}})
+		}},
+		{name: "SaveConflictRecovery", prepare: beginIntent, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SaveConflictRecovery(ctx, sweepIntent(f).IntentID(), &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryPlanning})
+		}},
+		{name: "LoadConflictRecovery", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			beginIntent(t, ctx, s, f)
+			require.NoError(t, s.SaveConflictRecovery(ctx, sweepIntent(f).IntentID(), &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryPlanning}))
+		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.LoadConflictRecovery(ctx, sweepIntent(f).IntentID())
+			return err
+		}},
+		{name: "RestoreConflictSpends", prepare: spendChild, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.RestoreConflictSpends(ctx, f.spends, 2)
+		}},
+		{name: "SetConflictLocks", keepsContext: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true)
+		}},
+		{name: "SetConflictLocks unlock", keepsContext: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, false)
+		}},
+		{name: "ReleaseConflictLocks", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			require.NoError(t, s.SetConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()}, true))
+		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.ReleaseConflictLocks(ctx, f.id, []chainhash.Hash{*f.parent.TxIDChainHash()})
+		}},
+		{name: "BeginConflictIntent", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.BeginConflictIntent(ctx, sweepIntent(f))
+		}},
+		{name: "CompleteConflictIntent", prepare: beginIntent, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.CompleteConflictIntent(ctx, sweepIntent(f).IntentID())
+		}},
+		{name: "PendingConflictIntents", shared: true, prepare: beginIntent, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, err := s.PendingConflictIntents(ctx)
+			return err
+		}},
+		{name: "ConflictingTxHashes", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, _, err := s.ConflictingTxHashes(ctx)
+			return err
+		}},
+		{name: "GetConflictingTxIterator", shared: true, prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			createChild(t, ctx, s, f)
+			_, _, err := s.SetConflicting(ctx, []chainhash.Hash{*f.child.TxIDChainHash()}, true)
+			require.NoError(t, err)
+		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.GetConflictingTxIterator()
+			return drainUnmined(ctx, it, err)
+		}},
+		{name: "QueryOldUnminedTransactions", shared: true, skipsBadRows: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, err := s.QueryOldUnminedTransactions(ctx, 10)
+			return err
+		}},
+		{name: "PreserveTransactions", run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			return s.PreserveTransactions(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, 100)
+		}},
+		{name: "ProcessExpiredPreservations", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			require.NoError(t, s.PreserveTransactions(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, 2))
+		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			return s.ProcessExpiredPreservations(ctx, 100)
+		}},
+		{name: "SpendsMadeBy", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.SpendsMadeBy(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "ReadStuckFlags", shared: true, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, err := s.ReadStuckFlags(ctx, *f.parent.TxIDChainHash())
+			return err
+		}},
+		{name: "ClearStuckFlags", prepare: func(t *testing.T, ctx context.Context, s *Store, f *sweepFixture) {
+			require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*f.parent.TxIDChainHash()}, true))
+		}, run: func(ctx context.Context, s *Store, f *sweepFixture) error {
+			_, _, err := s.ClearStuckFlags(ctx, *f.parent.TxIDChainHash(), func(context.Context, *utxo.StuckFlagState) error { return nil })
+			return err
+		}},
+		{name: "GetUnminedTxIterator", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.GetUnminedTxIterator()
+			return drainUnmined(ctx, it, err)
+		}},
+		{name: "GetPrunableUnminedTxIterator", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.GetPrunableUnminedTxIterator(10)
+			return drainUnmined(ctx, it, err)
+		}},
+		{name: "ScanUnminedRecords", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			return s.ScanUnminedRecords(ctx, func(*utxo.UnminedTransaction) error { return nil })
+		}},
+		{name: "ScanInconsistentUnminedTxs", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			it, err := s.ScanInconsistentUnminedTxs()
+			if err != nil || it == nil {
+				return err
+			}
+
+			defer func() { _ = it.Close() }()
+
+			for {
+				batch, nextErr := it.Next(ctx)
+				if nextErr != nil {
+					return nextErr
+				}
+
+				if len(batch) == 0 {
+					return it.Err()
+				}
+			}
+		}},
+		{name: "Health", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			_, _, err := s.Health(ctx, true)
+			return err
+		}},
+		{name: "PrepareLaneSchema", shared: true, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			return s.PrepareLaneSchema(ctx)
+		}},
+		// Call 1 is clearUnminedDeleteAtHeight, housekeeping the delete does not depend on; failing the
+		// prune there would let one slow statement stop every cycle's deletes.
+		{name: "pruner Prune", bestEffortCall: 1, prepare: func(*testing.T, context.Context, *Store, *sweepFixture) {
+			ResetPrunerServiceForTests()
+		}, run: func(ctx context.Context, s *Store, _ *sweepFixture) error {
+			svc, err := s.GetPrunerService()
+			if err != nil {
+				return err
+			}
+
+			_, err = svc.Prune(ctx, 1000, "driver-fault-sweep")
+
+			return err
+		}},
+	}
+}
+
+func sweepIntent(f *sweepFixture) utxo.ConflictIntent {
+	return utxo.ConflictIntent{
+		Kind:        utxo.ConflictIntentReverse,
+		BlockHash:   f.id,
+		BlockHeight: 2,
+		TxHashes:    []chainhash.Hash{*f.parent.TxIDChainHash()},
+		StartedAt:   1,
+		Recovery:    &utxo.ConflictRecovery{Version: 1, Phase: utxo.ConflictRecoveryPlanning},
+	}
+}
+
+// failEachCall runs row once for each of its driver calls, failing that call, and hands check the
+// call's number, whether the method reached that call, and the method's error. It stops after the
+// first run that made fewer calls than the one it failed, so every call the method makes is failed once.
+func failEachCall(t *testing.T, ctx context.Context, store *Store, faults *driverFaults, row driverFaultRow, check func(n int, reached bool, err error)) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	var f *sweepFixture
+
+	for n := 1; ; n++ {
+		require.Less(t, n, 400, "the method must finish within 400 driver calls")
+
+		if f == nil || !row.shared {
+			faults.withPlainPool(store, func() {
+				f = newSweepFixture(t, ctx, store)
+				if row.prepare != nil {
+					row.prepare(t, ctx, store, f)
+				}
+			})
+		}
+
+		faults.arm(n)
+		err := row.run(ctx, store, f)
+		calls := faults.callCount()
+		faults.arm(0)
+
+		require.NoError(t, ctx.Err(), "the run with call %d failed did not finish in time", n)
+		check(n, calls >= n, err)
+
+		if calls < n {
+			return
+		}
+	}
+}
+
+// Fails each driver call of every exported method with a driver fault, a cancellation and a row no
+// Scan accepts. Each must reach the caller as a storage or context error: a swallowed or bare fault
+// becomes a verdict on a good block.
+func TestStoreMethods_ADriverFaultIsAStorageError(t *testing.T) {
+	for _, backend := range faultBackends() {
+		for _, kind := range []struct {
+			name    string
+			err     error
+			corrupt bool
+		}{{name: "fault"}, {name: "cancelled", err: context.Canceled}, {name: "corrupt", corrupt: true}} {
+			t.Run(backend.name+"/"+kind.name, func(t *testing.T) {
+				for _, row := range driverFaultRows() {
+					if !backend.runs(row.name) {
+						continue
+					}
+
+					t.Run(row.name, func(t *testing.T) {
+						store, faults, ctx := backend.open(t)
+						t.Cleanup(ResetPrunerServiceForTests)
+
+						faults.failWith = kind.err
+						faults.corrupt = kind.corrupt
+
+						var leaks []string
+
+						failEachCall(t, ctx, store, faults, row, func(n int, reached bool, err error) {
+							switch {
+							case !reached, n == row.bestEffortCall, kind.corrupt && row.skipsBadRows:
+							case err == nil:
+								leaks = append(leaks, fmt.Sprintf("call %d: swallowed", n))
+							case !errors.IsTransientLocalError(err) && !errors.IsContextError(err):
+								leaks = append(leaks, fmt.Sprintf("call %d: %v", n, err))
+							case kind.err != nil && row.keepsContext && errors.Is(err, errors.ErrStorageError):
+								leaks = append(leaks, fmt.Sprintf("call %d: cancellation became a store fault: %v", n, err))
+							}
+						})
+
+						require.Empty(t, leaks, "a failed call must reach the caller as a storage or context error")
+					})
+				}
+			})
+		}
+	}
+}
+
+// TestWrapDriverFault pins which errors the exported methods' exit wrap turns into a storage error:
+// only uncoded or generic ones. A context error must stay one, so a cancelled caller is not retried.
+func TestWrapDriverFault(t *testing.T) {
+	notFound := errors.NewTxNotFoundError("no such transaction")
+	processing := errors.NewProcessingError("refused")
+	storage := errors.NewStorageError("already a storage error")
+	recoveredPanic := errors.NewUnknownError("panic in Spend: %v", "boom")
+
+	for _, tc := range []struct {
+		name    string
+		in      error
+		wrapped bool
+	}{
+		{name: "nil", in: nil},
+		{name: "context canceled", in: context.Canceled},
+		{name: "context deadline", in: context.DeadlineExceeded},
+		{name: "storage error", in: storage},
+		{name: "specific code", in: notFound},
+		{name: "processing error", in: processing},
+		{name: "recovered panic", in: recoveredPanic},
+		{name: "generic error", in: errors.NewError("generic"), wrapped: true},
+		{name: "bare driver error", in: sql.ErrConnDone, wrapped: true},
+		{name: "open circuit breaker", in: usql.ErrCircuitOpen, wrapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.in
+			wrapDriverFault(&got)
+
+			if !tc.wrapped {
+				require.Equal(t, tc.in, got)
+				return
+			}
+
+			require.True(t, errors.Is(got, errors.ErrStorageError), "got %v", got)
+			require.Contains(t, got.Error(), tc.in.Error())
+		})
+	}
+}
+
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	db, _ := setup(context.Background(), t)
+
+	tests.DeleteCompleteAndUnspendContract(t, db)
 }

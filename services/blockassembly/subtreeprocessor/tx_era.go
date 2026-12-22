@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/txrules"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 )
@@ -87,8 +88,16 @@ func (stp *SubtreeProcessor) recordDroppedLocked(hash chainhash.Hash) {
 }
 
 // filterTxEra removes from the dequeued batches, in queue order, every transaction
-// admitTxLocked refuses. It runs before any of them is added to the tx map.
+// admitTxLocked or the running cap (capAdmitLocked) refuses. It runs before any of them is added
+// to the tx map.
 func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
+	capMode := stp.runningCapMode()
+
+	var capView *laneCapView
+	if capMode != capOff {
+		capView = stp.laneCap.Load()
+	}
+
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
@@ -98,7 +107,20 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			b.validatedHeights = nil
 		}
 
-		if len(stp.droppedTxs) == 0 && stp.allInTxEra(b.validatedHeights) {
+		// one lane position per node, or none
+		if len(b.positions) != len(b.nodes) {
+			b.positions = nil
+		}
+
+		// At shadow before the conversion the cap only counts, which the batch scan does.
+		if capMode == capCount {
+			if over := capView.countOver(b.positions); over > 0 {
+				prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted).Add(float64(over))
+			}
+		}
+
+		if len(stp.droppedTxs) == 0 && stp.allInTxEra(b.validatedHeights) &&
+			(capMode != capAct || stp.capDroppedCount.Load() == 0 && !capView.anyOver(b.positions)) {
 			continue
 		}
 
@@ -114,11 +136,25 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				continue
 			}
 
+			var position uint64
+			if b.positions != nil {
+				position = b.positions[i]
+			}
+
+			if !stp.capAdmitLocked(capMode, capView, b.nodes[i], b.txInpoints[i], position) {
+				continue
+			}
+
 			b.nodes[kept] = b.nodes[i]
 			b.txInpoints[kept] = b.txInpoints[i]
 
 			if b.validatedHeights != nil {
 				b.validatedHeights[kept] = b.validatedHeights[i]
+			}
+
+			// at utxostore_laneMigration shadow each kept tx keeps its own lane position
+			if b.positions != nil {
+				b.positions[kept] = b.positions[i]
 			}
 
 			kept++
@@ -129,6 +165,10 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 
 		if b.validatedHeights != nil {
 			b.validatedHeights = b.validatedHeights[:kept]
+		}
+
+		if b.positions != nil {
+			b.positions = b.positions[:kept]
 		}
 	}
 }
@@ -199,6 +239,16 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	prev := stp.droppedTxs
 	stp.droppedTxs = nil
 	stp.droppedCount.Store(0)
+
+	// The running cap's drops too: the reload skips every capped record and records it again
+	// (RecordReloadCap).
+	prevCap := stp.capDropped
+	stp.capDropped = nil
+	stp.capDroppedCount.Store(0)
+	prometheusRunningCapDroppedSet.Set(0)
+	stp.capPendingLock = 0
+	stp.capReadmitFrom = nil
+	stp.capUnlockPending = nil
 	stp.droppedMu.Unlock()
 
 	return func(reloaded bool) {
@@ -208,6 +258,10 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 
 		stp.droppedMu.Lock()
 		defer stp.droppedMu.Unlock()
+
+		for hash, d := range prevCap {
+			stp.recordCapDropLocked(hash, d)
+		}
 
 		// Not through recordDroppedLocked: these drops were counted when they happened.
 		if stp.droppedTxs == nil {
@@ -304,4 +358,56 @@ func (stp *SubtreeProcessor) keepPreviousNodeFunc(droppedFromBlock bool) func(ha
 
 		return true
 	}
+}
+
+// dropStrandedHeld keeps out of the template the held-back transactions whose parent the move-back
+// did not emit: recorded as dropped, so their descendants follow, and taken out of the tx map.
+func (stp *SubtreeProcessor) dropStrandedHeld(block *model.Block, hashes []chainhash.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	for _, hash := range hashes {
+		stp.recordDroppedLocked(hash)
+		stp.currentTxMap.Delete(hash)
+	}
+
+	stp.strandedHeld = append(stp.strandedHeld, hashes...)
+
+	stp.logger.Warnf("[moveBackBlock:BulkBuild][%s] dropped %d held-back transactions whose parent is not in the template", block.String(), len(hashes))
+}
+
+func (stp *SubtreeProcessor) clearStrandedHeld() {
+	stp.droppedMu.Lock()
+	stp.strandedHeld = nil
+	stp.droppedMu.Unlock()
+}
+
+// strandedHeldHashes returns a copy of the held-back transactions this reorg's move-back dropped.
+func (stp *SubtreeProcessor) strandedHeldHashes() []chainhash.Hash {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	return append([]chainhash.Hash(nil), stp.strandedHeld...)
+}
+
+// strandedHeldNotMined returns the held-back transactions dropped by the reorg's move-backs that no
+// moveForward block mined, so the reorg marks them not on the longest chain like the rest of the
+// moved-back transactions it keeps out of the template.
+func (stp *SubtreeProcessor) strandedHeldNotMined(movedBack map[chainhash.Hash]bool) []chainhash.Hash {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	var out []chainhash.Hash
+
+	for _, hash := range stp.strandedHeld {
+		if minedForward, ok := movedBack[hash]; ok && !minedForward {
+			out = append(out, hash)
+		}
+	}
+
+	return out
 }

@@ -2,10 +2,17 @@ package netsync
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime/debug"
+	"sync/atomic"
+	"syscall"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/go-wire"
@@ -13,6 +20,8 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/util"
 )
 
 // pipelineBlockSink converts a block as it streams off the socket.
@@ -206,15 +215,16 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 	// Every block converts. There is no fallback and nothing writes a whole
 	// block body to one file any more.
 	//
-	// An unknown parent height does not stop it. The height feeds one decision,
-	// the subtree files' delete-at-height, and that has an explicit answer
-	// without it: the committed tip plus the read-ahead depth plus the
-	// retention, which is above any height this block can actually have, so it
-	// gives the same guarantee a known height does. Pruning is driven by the
-	// committed chain, and a block waiting in the park is above it; nothing
-	// else stops a delete computed from height + retention landing far below
-	// the tip. The committer re-derives the height from the store before
-	// committing anything, so a record carrying zero is corrected there.
+	// An unknown parent height does not stop it. Here the height feeds one
+	// decision, the subtree files' delete-at-height. Above the last checkpoint
+	// the header cache holds nothing, so a parent that is not committed yet
+	// (another route still validating it, or this node still converting it) has
+	// no height to find. The block's own coinbase then gives the height
+	// (coinbaseHeightForDAH). Only when that is missing or out of bounds do the
+	// files take the fallback: the committed tip plus the read-ahead depth plus
+	// the retention, above any height this block can have. The record still
+	// carries zero for an unresolved parent, and the committer re-derives the
+	// height from the store before committing anything.
 	//
 	// The subtree structure file type is not a decision this sink makes at all:
 	// it is always .subtreeToCheck, see subtreeWriter.
@@ -251,18 +261,37 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		return false, err
 	}
 
+	dahHeight, dahKnown := height, resolved
+	fallbackDAH := uint32(0)
+
+	if !dahKnown {
+		// One read of the committed tip bounds both answers. Without it a
+		// delete-at-height computed from zero could let the pruner remove the
+		// files while the block waits, so the copy is refused as this node's
+		// fault (isLocalSinkFault) and the block is asked for again.
+		tip, _, ok := sm.committedTip()
+		if !ok {
+			return false, errors.NewServiceError("[pipelineBlockSink][%s] the parent's height is unknown and the committed tip could not be read", hash)
+		}
+
+		dahHeight, dahKnown = sm.coinbaseHeightForDAH(coinbase, tip)
+		if !dahKnown {
+			fallbackDAH = sm.fallbackSubtreeDAH(tip)
+		}
+	}
+
 	var writer *subtreeWriter
-	if resolved {
+	if dahKnown {
 		// The structure files are .subtreeToCheck whatever the header proof and
-		// the route flags say. This sink has checked the merkle root and nothing
+		// the route say. This sink has checked the merkle root and nothing
 		// else, so that is the only claim it can make; block validation promotes
 		// the file to .subtree after it validates the block, on both routes
 		// (quick_validate.go writeSubtreeFilesFromTxs writes it with overwrite
 		// allowed whenever the structure it read was not already a .subtree;
 		// SubtreeValidation.go writes it on the full route). It used to be
 		// stamped .subtree here from the proof alone, and a block that then took
-		// full validation (unified flag off, or a store without outpoint-only
-		// spends) had every subtree skipped by CheckBlockSubtrees' Exists(
+		// full validation (quick validation switched off, or no header proof)
+		// had every subtree skipped by CheckBlockSubtrees' Exists(
 		// FileTypeSubtree) gate, so none of its transactions was ever created.
 		//
 		// On the unified route the .subtreeToCheck written here stays beside the
@@ -275,9 +304,10 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		// promoted .subtree beside it against their key (readSubtreeStructure),
 		// and carries the promoted one so writeSubtreeFilesFromTxs does not write
 		// it a second time. Both carry the same transaction hashes.
-		writer = newSubtreeWriter(sm.logger, sm.settings, sm.subtreeStore, height)
+		writer = newSubtreeWriter(sm.logger, sm.settings, sm.subtreeStore, dahHeight)
 	} else {
-		writer = newSubtreeWriterUnresolvedHeight(sm.logger, sm.settings, sm.subtreeStore, sm.fallbackSubtreeDAH())
+		sm.logger.Infof("[pipelineBlockSink][%s] neither the parent's height nor a usable coinbase height is known, so the subtree files are kept until height %d", hash, fallbackDAH)
+		writer = newSubtreeWriterUnresolvedHeight(sm.logger, sm.settings, sm.subtreeStore, fallbackDAH)
 	}
 
 	// One registry for every conversion, so no block's cleanup removes a file another adopted.
@@ -323,7 +353,22 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		// See newPipelineDedupMap's doc comment for why: that count is the peer's
 		// own declared transaction count, and sizing a map from it without a cap is
 		// what let a peer make this node allocate roughly 19 GB by declaring a number.
-		dedup := newPipelineDedupMap(stream.TxCount())
+		// Past legacy_streamDedupMaxInMemoryEntries it moves to disk, so the
+		// transactions a peer actually sends cannot grow it on the heap either.
+		dedup := newPipelineDedupMap(stream.TxCount(), sm.settings, func(entries int) {
+			sm.logger.Infof("[pipelineBlockSink][%s] block of %d declared transactions passed %d in its duplicate map; the map moved to disk", hash, stream.TxCount(), entries)
+		})
+
+		// Released before a drain as well as on return: draining a duplicate or the rest of a body
+		// that yielded reads up to 4 GB, and the map, perhaps gigabytes of disk table, has no use
+		// by then.
+		releaseDedup := func() {
+			if closeErr := dedup.Close(); closeErr != nil {
+				sm.logger.Warnf("[pipelineBlockSink][%s] failed to close the disk-backed duplicate map: %v", hash, closeErr)
+			}
+		}
+
+		defer releaseDedup()
 
 		builder, buildErr := newBlockStreamBuilder(int(stream.TxCount()), sm.settings.BlockAssembly.MaximumMerkleItemsPerSubtree, coinbase, writer.Emit(sm.ctx), dedup,
 			withSubtreeDataSink(writer.OpenData(sm.ctx)))
@@ -347,11 +392,20 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 			sm.deleteWrittenOnFailure(hash, writer)
 			sm.streams.setStreamPath(r, admitRawDuplicate)
 			sm.logger.Infof("[pipelineBlockSink][%s] another copy is converting this block; draining this one", hash)
+			releaseDedup()
 
 			return sm.drainDuplicate(hash, r)
 		}
 
 		yr.ctl = ctl
+
+		// yield hands the block to a faster copy (conversion_race.go), which drains the rest of
+		// this body, so the map goes first.
+		yield := func() (bool, error) {
+			releaseDedup()
+
+			return sm.yieldToFasterCopy(hash, writer, stream.r, ctl, r)
+		}
 
 		defer sm.endConversion(hash, ctl)
 		// Every failure path below has removed this copy's files before it returns, so a copy that
@@ -371,7 +425,7 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 
 		for {
 			if ctl.yielding() {
-				return sm.yieldToFasterCopy(hash, writer, stream.r, ctl, r)
+				return yield()
 			}
 
 			tx, txHash, size, streamErr := stream.NextStreamed(builder.BeginTx)
@@ -388,7 +442,7 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 				// delivery that converted nothing deletes nothing (pipelineBlockDelete). The test
 				// is the wire layer's own (peer/wire_streaming.go readBlockMessage).
 				if ctl.yielding() && !errors.Is(streamErr, errors.ErrBlockInvalid) && !errors.IsBlockCorrupt(streamErr) {
-					return sm.yieldToFasterCopy(hash, writer, stream.r, ctl, r)
+					return yield()
 				}
 
 				sm.deleteWrittenOnFailure(hash, writer)
@@ -404,7 +458,7 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 		}
 
 		if !ctl.finish() {
-			return sm.yieldToFasterCopy(hash, writer, stream.r, ctl, r)
+			return yield()
 		}
 
 		var finishErr error
@@ -711,18 +765,59 @@ func (sm *SyncManager) pipelineParentHeight(parent chainhash.Hash) (uint32, bool
 	return meta.Height + 1, true
 }
 
+// coinbaseHeightForDAH returns the height a block's coinbase states under BIP34,
+// for the subtree files' delete-at-height when the parent's height is unknown.
+//
+// Until block validation checks it, the height is only the peer's claim, so it
+// is used only when BIP34 applies at that height and the height lies above the
+// committed tip, tip, by at most the read-ahead depth. The upper bound means a forged
+// height cannot keep files longer than fallbackSubtreeDAH would. The lower bound
+// means it cannot stamp a delete below what a real block just above the tip
+// gets. For a valid block the claim is its real height: BIP34 requires that from
+// its activation height, and a block below activation whose coinbase happens to
+// read as a height at or above it only gets a later delete, never an earlier one.
+func (sm *SyncManager) coinbaseHeightForDAH(coinbase *bt.Tx, tip int32) (uint32, bool) {
+	if coinbase == nil || len(coinbase.Inputs) == 0 || coinbase.Inputs[0].UnlockingScript == nil || sm.chainParams == nil {
+		return 0, false
+	}
+
+	claimed, err := util.ExtractCoinbaseHeight(coinbase)
+	if err != nil {
+		return 0, false
+	}
+
+	switch h := int64(claimed); {
+	case h < int64(sm.chainParams.BIP0034Height),
+		h <= int64(tip),
+		h > int64(tip)+int64(sm.readAheadDepth()):
+		return 0, false
+	}
+
+	return claimed, true
+}
+
+// readAheadDepth is legacy_blockDownloadWindow floored at 1: the node-wide
+// ceiling on outstanding block requests and wantedBlocks' own read-ahead depth
+// (wanted_range_assign.go). The floor stops a misconfigured 0 from removing the
+// margin the delete-at-height bounds rely on.
+func (sm *SyncManager) readAheadDepth() int {
+	if sm.settings != nil && sm.settings.Legacy.BlockDownloadWindow > 1 {
+		return sm.settings.Legacy.BlockDownloadWindow
+	}
+
+	return 1
+}
+
 // fallbackSubtreeDAH returns the delete-at-height newSubtreeWriterUnresolvedHeight
 // stamps every artefact with, for a block whose parent height
-// pipelineParentHeight could not resolve.
+// pipelineParentHeight could not resolve and whose coinbase gives no usable
+// height (coinbaseHeightForDAH).
 //
-// committedTip's height is the chain's actual tip right now — never negative
+// tip is the committed tip's height, as the caller read it — never negative
 // in practice, floored at 0 defensively. Added to it is the widest the
-// download walk can read ahead of that tip: legacy_blockDownloadWindow, the
-// node-wide ceiling on outstanding block requests and wantedBlocks' own
-// read-ahead depth (wanted_range_assign.go), floored at 1 so a misconfigured
-// 0 cannot zero the whole sum. No block this node holds — parked,
-// mid-conversion, or committed — can have a
-// height above tip+BlockDownloadWindow, so adding the configured retention on
+// download walk can read ahead of that tip, readAheadDepth. No block this node
+// holds — parked, mid-conversion, or committed — can have a height above
+// tip+BlockDownloadWindow, so adding the configured retention on
 // top gives a delete-at-height strictly above any height this specific block
 // can actually turn out to have, exactly the guarantee height + retention
 // gives when the height is known.
@@ -737,32 +832,25 @@ func (sm *SyncManager) pipelineParentHeight(parent chainhash.Hash) (uint32, bool
 // global_blockHeightRetention (288 by default) plus this service's own
 // adjustment. Nothing here detects or guards against that; it is a known gap,
 // not a bug to fix in this function.
-func (sm *SyncManager) fallbackSubtreeDAH() uint32 {
-	tip, _, _ := sm.committedTip()
+func (sm *SyncManager) fallbackSubtreeDAH(tip int32) uint32 {
 	if tip < 0 {
 		tip = 0
 	}
 
-	depth := 1
-
 	var retention uint32
 
-	// One guard covering both settings reads, not just the first: reading
-	// GetSubtreeValidationBlockHeightRetention through a nil sm.settings is
+	// The guard matters: reading GetSubtreeValidationBlockHeightRetention
+	// through a nil sm.settings is
 	// the same guard-page hazard this package already tests for elsewhere
 	// (settings/legacy_settings.go's fields sit well past the 4096-byte page a
 	// Go process leaves unmapped at low addresses, so a nil-settings read this
 	// far in can fault outside what the runtime turns back into an ordinary,
 	// catchable panic — see TestInstallStreamingBlockPath_NilSettingsDoesNotPanic).
 	if sm.settings != nil {
-		if sm.settings.Legacy.BlockDownloadWindow > depth {
-			depth = sm.settings.Legacy.BlockDownloadWindow
-		}
-
 		retention = sm.settings.GetSubtreeValidationBlockHeightRetention()
 	}
 
-	return uint32(tip) + uint32(depth) + retention
+	return uint32(tip) + uint32(sm.readAheadDepth()) + retention
 }
 
 // dedupInitialCapacity caps the pipeline dedup map's pre-sizing hint, so a
@@ -779,7 +867,7 @@ const dedupInitialCapacity uint32 = 1 << 20
 
 // newPipelineDedupMap returns a fresh duplicate-transaction map for the
 // pipeline sink, pre-sized for the block's declared transaction count but never
-// past dedupInitialCapacity.
+// past dedupInitialCapacity or the in-memory cap.
 //
 // Sizing for the declared count is what keeps an ordinary block cheap. Every
 // block used to get the full dedupInitialCapacity map, about 48 MB: on mainnet
@@ -790,16 +878,261 @@ const dedupInitialCapacity uint32 = 1 << 20
 //
 // The declared count is never trusted beyond the cap because it is checked only
 // against the wire payload ceiling (services/legacy/config.go
-// maxWireBlockPayload, 4,000,000,000 bytes) against a 10-byte minimum
-// transaction size — so a peer may declare up to 400,000,000 transactions in
-// a body it then never sends. txmap.NewSplitSwissMapUint64 pre-sizes all 1024
-// buckets eagerly from whatever length it is given (go-tx-map tx_map.go
-// NewSplitSwissMapUint64), so sizing this map from that declared count would
-// allocate roughly 19 GB before a single transaction byte arrives — gated by
-// nothing but a hash and a proof-of-work check that any sync peer already
-// passes.
-func newPipelineDedupMap(declared uint64) txmap.TxMap {
-	return txmap.NewSplitSwissMapUint64(uint32(min(declared, uint64(dedupInitialCapacity)))) //nolint:gosec // capped at dedupInitialCapacity, which fits uint32
+// maxWireBlockPayload, 4,000,000,000 bytes) against minSerializedTxSize — so a
+// peer may declare tens of millions of transactions in a body it then never
+// sends. txmap.NewSplitSwissMapUint64 pre-sizes all 1024 buckets eagerly from
+// whatever length it is given (go-tx-map tx_map.go NewSplitSwissMapUint64), so
+// sizing this map from that declared count would allocate gigabytes before a
+// single transaction byte arrives — gated by nothing but a hash and a
+// proof-of-work check that any sync peer already passes.
+//
+// The cap on the initial size does not bound what the map grows to, and the
+// transactions the peer does send all go into it before the merkle root can be
+// checked, which needs the whole body. A 4 GB body of 10-byte transactions grew
+// it to about 19 GB. So past maxInMemory entries
+// (legacy_streamDedupMaxInMemoryEntries, see pipelineDedupMap) the map moves to
+// a disk-backed table under <dataFolder>/legacy-dedup. tSettings may be nil, as
+// on struct-literal managers in tests; the map then keeps the default cap and
+// spills under os.TempDir. onSpill, when set, is called once, with the entry
+// count, as the map moves.
+func newPipelineDedupMap(declared uint64, tSettings *settings.Settings, onSpill func(entries int)) *pipelineDedupMap {
+	m := &pipelineDedupMap{
+		maxInMemory: int(dedupInitialCapacity),
+		onSpill:     onSpill,
+	}
+
+	if tSettings != nil {
+		if tSettings.Legacy.StreamDedupMaxInMemoryEntries > 0 {
+			m.maxInMemory = tSettings.Legacy.StreamDedupMaxInMemoryEntries
+		}
+
+		m.dir = filepath.Join(tSettings.DataFolder, "legacy-dedup")
+	}
+
+	m.mem = txmap.NewSplitSwissMapUint64(uint32(min(declared, uint64(dedupInitialCapacity), uint64(m.maxInMemory)))) //nolint:gosec // capped at dedupInitialCapacity, which fits uint32
+
+	return m
+}
+
+const (
+	// dedupSpillGrowAt is the load at which a spilled table grows. The mmaphash default is to grow
+	// only when a segment is full, which suits block validation's tables, sized from the real
+	// transaction count; a spilled table starts at the cap and grows with the body, and probing a
+	// nearly full segment cost about a microsecond a Put on the peer's read loop.
+	dedupSpillGrowAt = 0.75
+
+	// dedupDiskCheckEvery is how many Puts a spilled map makes between checks of the free disk.
+	// Apart from a grow, which the claim of twice the backing files covers, each Put writes at most
+	// one new 4 KiB page, so 16,384 of them write at most 64 MiB beyond the claim.
+	dedupDiskCheckEvery = 1 << 14
+
+	// dedupDiskSpare is the disk a spilled map leaves free beyond what every spilled map has
+	// claimed: room for the pages written between checks, and for everything else on that disk.
+	dedupDiskSpare = 1 << 30
+)
+
+// dedupDiskClaimed is the disk claimed by the spilled duplicate maps of every block converting
+// at once: twice each map's backing files, the size of its next grow. A map refuses to go on when
+// the free disk does not cover all of it, because a write to a sparse mmap file on a full disk is
+// a SIGBUS, which kills the process (stores/mmaphash mapRegion), and the bytes driving the table
+// come from a peer whose body has not yet been checked against its header.
+var dedupDiskClaimed atomic.Int64
+
+// newDedupDiskTable creates a spilled map's disk table. A variable so a test can hand back a table
+// whose Puts fail.
+var newDedupDiskTable = model.NewDiskTxMapUint64
+
+// dedupKeySeeds key diskKey. Drawn once per process, so a peer cannot know them.
+var dedupKeySeeds = [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}
+
+// diskKey is the key a hash is stored under in a spilled map's disk table: the hash with its first
+// 16 bytes, which pick the table's segment and start slot (stores/mmaphash segOf and bucketOf),
+// XORed with a keyed hash of its last 16.
+//
+// The hash is a txid the peer chose before the merkle check. Used as it is, a peer could grind
+// its transactions into one segment, about 256 attempts each, and since a grow doubles every
+// segment, each such entry would add about 14 KB to the table's files instead of about 60 B,
+// driving the disk claim to the free-disk limit with a few hundred MB of body. Under a seed the
+// peer cannot know, its entries spread like any others. The mapping is reversible, since the last
+// 16 bytes pass through unchanged, so two hashes never share a key and the duplicate check stays
+// exact.
+func diskKey(hash chainhash.Hash) chainhash.Hash {
+	key := hash
+	lo := maphash.Bytes(dedupKeySeeds[0], hash[16:])
+	hi := maphash.Bytes(dedupKeySeeds[1], hash[16:])
+
+	binary.LittleEndian.PutUint64(key[0:8], binary.LittleEndian.Uint64(key[0:8])^lo)
+	binary.LittleEndian.PutUint64(key[8:16], binary.LittleEndian.Uint64(key[8:16])^hi)
+
+	return key
+}
+
+// dedupDiskFree reports the bytes of dir's filesystem available to this process. A variable so a
+// test can stand in for a full disk.
+var dedupDiskFree = func(dir string) (uint64, error) {
+	if dir == "" {
+		dir = os.TempDir()
+	}
+
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		return 0, err
+	}
+
+	return uint64(stat.Bavail) * uint64(stat.Bsize), nil //nolint:gosec,unconvert // field types differ by platform; neither is negative
+}
+
+// pipelineDedupMap is the pipeline sink's duplicate-transaction map: in memory up to maxInMemory
+// entries, then a memory-mapped table on disk (model.DiskTxMapUint64) for the rest of the block.
+//
+// Put is its only write, and is also the duplicate check: the in-memory map refuses a repeat with
+// txmap.ErrHashAlreadyExists and the disk table with errors.ErrTxExists, and the builder reads both
+// as a duplicate. It is deliberately not a txmap.TxMap: a write that bypassed Put would bypass the
+// cap, and the disk table does not implement Keys, Iter or Clear.
+//
+// Not safe for concurrent use: one block's builder is its only caller.
+type pipelineDedupMap struct {
+	mem  txmap.TxMap
+	disk *model.DiskTxMapUint64
+
+	// puts is the entries put so far. Counted here rather than read from Length, which on the split
+	// map sums 1,025 bucket counts and would run once per transaction.
+	puts        int
+	maxInMemory int
+	dir         string
+	onSpill     func(entries int)
+
+	// claimed is this map's share of dedupDiskClaimed.
+	claimed int64
+	closed  bool
+}
+
+// Put records hash, moving the map to disk first when it already holds maxInMemory entries. A
+// repeat returns the map's duplicate error. Any other error is this node's fault.
+func (m *pipelineDedupMap) Put(hash chainhash.Hash, value uint64) error {
+	if m.closed {
+		return errors.NewProcessingError("[pipelineDedupMap] Put after Close")
+	}
+
+	if m.disk == nil && m.puts >= m.maxInMemory {
+		if err := m.spill(); err != nil {
+			return err
+		}
+	}
+
+	var err error
+	if m.disk == nil {
+		err = m.mem.Put(hash, value)
+	} else {
+		err = m.disk.Put(diskKey(hash), value)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	m.puts++
+
+	if m.disk != nil && m.puts%dedupDiskCheckEvery == 0 {
+		return m.claimDisk()
+	}
+
+	return nil
+}
+
+// spill copies every entry to a new disk table and makes it the map in use, letting the in-memory
+// one go. A failure is this node's (ERR_STORAGE_ERROR), never the peer's: the block is drained and
+// asked for again, and the peer is kept.
+func (m *pipelineDedupMap) spill() error {
+	disk, err := newDedupDiskTable(model.DiskTxMapUint64Options{
+		BasePaths: []string{m.dir},
+		Prefix:    "legacy-dedup",
+		// Sized for what moves, and grown from there by the entries that arrive; never from the
+		// declared count, which is the peer's to choose.
+		FilterCapacity: uint(m.maxInMemory), //nolint:gosec // maxInMemory is positive
+		GrowAt:         dedupSpillGrowAt,
+	})
+	if err != nil {
+		return errors.NewStorageError("[pipelineDedupMap] failed creating the disk-backed duplicate map in %q", m.dir, err)
+	}
+
+	m.disk = disk
+
+	// On a failure below the table is released here, and a release that fails leaves m.disk set
+	// for the sink's deferred Close to retry and log.
+	if err = m.claimDisk(); err != nil {
+		_ = m.releaseDisk()
+
+		return err
+	}
+
+	var putErr error
+
+	m.mem.Iter(func(hash chainhash.Hash, value uint64) bool {
+		putErr = disk.Put(diskKey(hash), value)
+
+		return putErr != nil
+	})
+
+	if putErr != nil {
+		_ = m.releaseDisk()
+
+		return errors.NewStorageError("[pipelineDedupMap] failed moving the duplicate map to disk", putErr)
+	}
+
+	m.mem = nil
+
+	if m.onSpill != nil {
+		m.onSpill(m.puts)
+	}
+
+	return nil
+}
+
+// claimDisk updates this map's claim on the disk, twice its backing files, and fails with a
+// storage error when the free disk does not cover every spilled map's claim plus dedupDiskSpare.
+func (m *pipelineDedupMap) claimDisk() error {
+	want := 2 * m.disk.FileBytes()
+	total := dedupDiskClaimed.Add(want - m.claimed)
+	m.claimed = want
+
+	free, err := dedupDiskFree(m.dir)
+	if err != nil {
+		return errors.NewStorageError("[pipelineDedupMap] failed reading the free disk in %q", m.dir, err)
+	}
+
+	if free < uint64(total)+dedupDiskSpare { //nolint:gosec // total is a sum of positive claims
+		return errors.NewStorageError("[pipelineDedupMap] %d bytes free in %q, short of the %d the disk-backed duplicate maps claim plus %d spare", free, m.dir, total, dedupDiskSpare)
+	}
+
+	return nil
+}
+
+// Close releases both maps and this map's disk claim. Safe to call more than once; a failed
+// release of the disk table can be retried.
+func (m *pipelineDedupMap) Close() error {
+	m.closed = true
+	m.mem = nil
+
+	return m.releaseDisk()
+}
+
+// releaseDisk closes the disk table, if there is one, and gives up this map's disk claim. The
+// in-memory map, if still held, stays in use.
+func (m *pipelineDedupMap) releaseDisk() error {
+	if m.disk == nil {
+		return nil
+	}
+
+	if err := m.disk.Close(); err != nil {
+		return errors.NewStorageError("[pipelineDedupMap] failed closing the disk-backed duplicate map", err)
+	}
+
+	m.disk = nil
+	dedupDiskClaimed.Add(-m.claimed)
+	m.claimed = 0
+
+	return nil
 }
 
 // deleteWrittenOnFailure calls writer.DeleteAll and, if the delete itself

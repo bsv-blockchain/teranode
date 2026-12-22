@@ -312,6 +312,34 @@ func candidateParentMedianTimePtr(opts *Options) *uint32 {
 	return &opts.CandidateParentMedianTime
 }
 
+// candidateForkStartHeightPtr returns the fork start height only when the request carries
+// fork coin times, so a request without them leaves the field unset.
+func candidateForkStartHeightPtr(opts *Options) *uint32 {
+	if len(opts.CandidateForkMTPs) == 0 {
+		return nil
+	}
+
+	return &opts.CandidateForkStartHeight
+}
+
+// candidateBaseIDPtr returns the base block ID only when the options name one.
+func candidateBaseIDPtr(opts *Options) *uint32 {
+	if !opts.CandidateBaseSet {
+		return nil
+	}
+
+	return &opts.CandidateBaseID
+}
+
+// candidateParentHashBytes returns the candidate's parent hash only when the options name one.
+func candidateParentHashBytes(opts *Options) []byte {
+	if opts.CandidateParent == nil {
+		return nil
+	}
+
+	return opts.CandidateParent.CloneBytes()
+}
+
 // buildValidateTxRequest constructs the gRPC ValidateTransactionRequest from
 // raw transaction bytes, block height, and validation options. Shared by the
 // client's non-batch / batch send paths AND by the server's HTTP /tx, /txs
@@ -332,6 +360,11 @@ func buildValidateTxRequest(transactionData []byte, blockHeight uint32, opts *Op
 		UnconfirmedParentsAtCandidateHeight: unconfirmedParentsAtCandidateHeightPtr(opts),
 		SkipScriptValidation:                &opts.SkipScriptValidation,
 		OutpointOnlySpend:                   &opts.OutpointOnlySpend,
+		IgnoreLocked:                        &opts.IgnoreLocked,
+		CandidateForkStartHeight:            candidateForkStartHeightPtr(opts),
+		CandidateForkMtps:                   opts.CandidateForkMTPs,
+		CandidateBaseId:                     candidateBaseIDPtr(opts),
+		CandidateParentHash:                 candidateParentHashBytes(opts),
 	}
 }
 
@@ -541,7 +574,7 @@ func (c *Client) shouldAttemptHTTPFallback(err error) bool {
 // gRPC message limit in AGGREGATE far more often than any single transaction in it
 // does, and gRPC is the transport that carries every validation option. Going
 // straight to HTTP would not downgrade such an item, it would refuse it outright —
-// the HTTP surface carries transaction bytes only (issue 4840) — so a
+// the HTTP surface carries transaction bytes only — so a
 // block-validation or legacy-sync item, which travels with SkipPolicyChecks,
 // InBlock and the candidate times, would hard-fail even though it fits comfortably
 // in a request of its own.
@@ -742,7 +775,6 @@ func (c *Client) validateTransactionViaHTTP(ctx context.Context, tx *bt.Tx, bloc
 	// runs; it does not make the property hold generally. The guarantee against an
 	// arbitrary HTTP caller lands when the SERVER is upgraded, because an
 	// un-upgraded validator still parses the old query string for anyone who asks.
-	// Issue 4840, finding B-022.
 	if reason := nonDefaultValidationOptions(vreq); reason != "" {
 		return errors.NewServiceError(
 			"[ValidateWithOptions][%s] transaction exceeds the gRPC message limit and %s cannot be sent "+

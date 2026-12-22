@@ -10,13 +10,16 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// TxBodyPartitionBlocks is the width of one tx_body partition. Reclaim drops whole partitions, so
+// TxBodyPartitionBlocks is the width of one tx_body partition at the reference retention of 288;
+// a database's own width scales with the retention it was created at (see PartitionWidths). The
+// reasoning below is at the reference. Reclaim drops whole partitions, so
 // retention is granular to this. It is narrower than the spend journal's 288-block partition
 // (SpendJournalPartitionBlocks), so body retention is granular to 48 blocks and journal retention
 // to 288. The same pruner session reclaims both.
 const TxBodyPartitionBlocks = 48
 
-// DefaultTxBodyRetentionBlocks is how long the serialized bytes are kept.
+// DefaultTxBodyRetentionBlocks is how long the serialized bytes are kept at the reference retention.
+// The store keeps them for the UTXO store retention, whatever it is set to (see deriveHorizons).
 //
 // 288, which is global_blockHeightRetention, and it is not a number this store chose. It is
 // the horizon at which subtree files are deleted, past which the node physically cannot
@@ -34,7 +37,7 @@ const DefaultTxBodyRetentionBlocks = 288
 // pool_max_conns concurrent writers every connection ends up held by a transaction waiting
 // for a connection, and that deadlock has no timeout.
 func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error {
-	window := height / TxBodyPartitionBlocks
+	window := height / s.widths.TxBody
 
 	// Only touch the catalog when the partition actually changes. The cache holds its number plus one, so
 	// its zero value means "nothing cached yet" rather than "partition 0 is already created",
@@ -50,8 +53,23 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 		return nil
 	}
 
-	lo := window * TxBodyPartitionBlocks
-	hi := lo + TxBodyPartitionBlocks
+	if err := s.ensureTxBodyWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	// Only cache once the DDL has actually succeeded, or a transient failure becomes
+	// permanent: every later write would see a hit, skip the retry, and fail on a partition
+	// that was never created.
+	s.bodyWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxBodyWindowPartition creates and attaches the tx_body partition for window, if absent. It
+// touches no cache: the create path's ensure and the pruner's early creation both call it.
+func (s *Store) ensureTxBodyWindowPartition(ctx context.Context, window uint32) error {
+	lo := window * s.widths.TxBody
+	hi := lo + s.widths.TxBody
 
 	// raw_tx is forced out of line on each partition. Keep it for the genuinely large tail,
 	// but NOT for the reason the design doc gave: an inline body is not rewritten by an
@@ -72,11 +90,6 @@ func (s *Store) ensureTxBodyPartition(ctx context.Context, height uint32) error 
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_body partition %d", window, err)
 	}
-
-	// Only cache once the DDL has actually succeeded, or a transient failure becomes
-	// permanent: every later write would see a hit, skip the retry, and fail on a partition
-	// that was never created.
-	s.bodyWindow.Store(window + 1)
 
 	return nil
 }
@@ -138,7 +151,7 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 		return 0, nil
 	}
 
-	cutoff := (height - s.bodyRetention) / TxBodyPartitionBlocks
+	cutoff := (height - s.bodyRetention) / s.widths.TxBody
 
 	rows, err := s.pool.Query(ctx, txBodyWindowSQL)
 	if err != nil {
@@ -196,7 +209,7 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 		// And carry every body whose block is still inside the body horizon of the pruner's
 		// height, on every pass that drops, whatever ran before it. See
 		// carryRecentlyMinedBodySQL.
-		if _, err := s.carryRecentlyMinedBodies(ctx, cutoff*TxBodyPartitionBlocks, height-s.bodyRetention); err != nil {
+		if _, err := s.carryRecentlyMinedBodies(ctx, cutoff*s.widths.TxBody, height-s.bodyRetention); err != nil {
 			return 0, err
 		}
 	}
@@ -231,11 +244,17 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 			// DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, w.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, w.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop tx_body partition %s", w.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues("tx_body").Inc()
 	}
 
 	if err := s.reclaimCarriedBodies(ctx, height); err != nil {
@@ -253,22 +272,23 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 // lost its unmined marker, and this pass sees it while it waits only if the pruner happened to
 // run then. The drop pass carries those by their block instead (carryRecentlyMinedBodySQL).
 //
-// The band is entered once per 48 blocks, and that is the only time the unmined set is read
-// for it; the drop pass reads it a second time (see dropTxBodyWindowsBelow).
+// The band is entered once per body partition (every 48 blocks at retention 288, every 2 at
+// retention 8), and that is the only time the unmined set is read for it; the drop pass reads it
+// a second time (see dropTxBodyWindowsBelow).
 func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool) (bool, error) {
 	tip := max(s.GetBlockHeight(), height)
 
-	if tip+TxBodyPartitionBlocks <= s.bodyRetention {
+	if tip+s.widths.TxBody <= s.bodyRetention {
 		return false, nil
 	}
 
 	// Every partition below bound drops once the tip is one more partition along.
-	bound := (tip + TxBodyPartitionBlocks - s.bodyRetention) / TxBodyPartitionBlocks
+	bound := (tip + s.widths.TxBody - s.bodyRetention) / s.widths.TxBody
 	if bound == 0 || (!force && s.carryBound.Load() == bound+1) {
 		return false, nil
 	}
 
-	if _, err := s.carryUnminedBodies(ctx, bound*TxBodyPartitionBlocks); err != nil {
+	if _, err := s.carryUnminedBodies(ctx, bound*s.widths.TxBody, height); err != nil {
 		return false, err
 	}
 
@@ -309,16 +329,26 @@ SELECT i.txid, b.raw_tx
  WHERE i.off_chain_since IS NOT NULL
    AND i.created_height < $1::int
    AND b.raw_tx IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid)
+   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
-// tx_body_carry, and returns how many it copied. See carryUnminedBodySQL.
-func (s *Store) carryUnminedBodies(ctx context.Context, bound uint32) (int64, error) {
+// tx_body_carry, and returns how many it copied. See carryUnminedBodySQL. At
+// utxostore_laneMigration lanes the same read first retires the identity rows the lane index says
+// are settled at or below height, the pruner's height, and carries only the rest (retireAndCarry).
+func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (int64, error) {
+	if s.laneRuleDecides() {
+		if n, ok, err := s.retireAndCarry(ctx, bound, height); ok || err != nil {
+			return n, err
+		}
+	}
+
 	tag, err := s.pool.Exec(ctx, carryUnminedBodySQL, int32(bound)) //nolint:gosec // a height fits int32
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] carry bodies of unmined transactions below height %d", bound, err)
 	}
+
+	bodiesCarried.WithLabelValues("unmined").Add(float64(tag.RowsAffected()))
 
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d unmined transactions created below height %d past their partition", n, bound)
@@ -380,7 +410,7 @@ SELECT b.txid, b.raw_tx
  WHERE b.created_height < $1::int
    AND b.created_height > $3::int
    AND b.raw_tx IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = b.txid)
+   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = b.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
 // carryRecentlyMinedBodies carries the body of every transaction created below bound and
@@ -392,6 +422,8 @@ func (s *Store) carryRecentlyMinedBodies(ctx context.Context, bound, floor uint3
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] carry bodies of transactions created below height %d and mined above height %d", bound, floor, err)
 	}
+
+	bodiesCarried.WithLabelValues("recently_mined").Add(float64(tag.RowsAffected()))
 
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d transactions created below height %d and mined above height %d past their partition", n, bound, floor)
@@ -437,15 +469,30 @@ const carryFloorSQL = `SELECT reclaimed_below FROM tx_body_carry_floor WHERE id 
 
 // reclaimCarriedBodies applies reclaimCarriedBodySQL at the pruner height.
 func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
+	const reclaimBodiesErr = "[utxoset] reclaim carried bodies at height %d"
 	if height <= s.bodyRetention {
 		return nil
 	}
 
 	var n int64
 
-	if err := s.pool.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
-		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+	// The reclaim reads all of tx_body_carry by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
 	}
+
+	defer rollbackScanTx(dbTx)
+
+	if err := dbTx.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return errors.NewStorageError(reclaimBodiesErr, height, err)
+	}
+
+	carriedBodiesReclaimed.Add(float64(n))
 
 	if n > 0 {
 		s.logger.Infof("[utxoset] dropped %d carried bodies of transactions mined %d or more blocks ago", n, s.bodyRetention)

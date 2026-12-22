@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -21,14 +23,15 @@ import (
 )
 
 func TestMarkTransactionsOnLongestChain(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	defer deferFn()
 
 	// Clean database before starting
-	cleanDB(t, client)
 
 	// Set initial block height
 	const initialBlockHeight = uint32(100)
@@ -42,6 +45,10 @@ func TestMarkTransactionsOnLongestChain(t *testing.T) {
 
 	tx2, err := bt.NewTxFromString("01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff17032dff0c2f71646c6e6b2f5e931c7f7b6199adf35e1300ffffffff01d15fa012000000001976a91417db35d440a673a218e70a5b9d07f895facf50d288ac00000000")
 	require.NoError(t, err)
+
+	// Txids of their own: the server is shared with other tests.
+	uniqueTx(tx1)
+	uniqueTx(tx2)
 
 	tx1Hash := tx1.TxIDChainHash()
 	tx2Hash := tx2.TxIDChainHash()
@@ -203,14 +210,15 @@ func TestMarkTransactionsOnLongestChain(t *testing.T) {
 }
 
 func TestMarkTransactionsOnLongestChain_NonExistentTransactions(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	defer deferFn()
 
 	// Clean database before starting
-	cleanDB(t, client)
 
 	t.Run("MarkTransactionsOnLongestChain - non-existent transactions should not error", func(t *testing.T) {
 		// Create random transaction hashes that don't exist in the store
@@ -239,14 +247,15 @@ func TestMarkTransactionsOnLongestChain_NonExistentTransactions(t *testing.T) {
 }
 
 func TestMarkTransactionsOnLongestChain_Integration(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	defer deferFn()
 
 	// Clean database before starting
-	cleanDB(t, client)
 
 	t.Run("Integration test simulating blockchain reorganization", func(t *testing.T) {
 		// Simulate a blockchain reorganization scenario
@@ -259,6 +268,7 @@ func TestMarkTransactionsOnLongestChain_Integration(t *testing.T) {
 		// Create transactions that were initially mined
 		minedTx, err := bt.NewTxFromString("010000000000000000ef0152a9231baa4e4b05dc30c8fbb7787bab5f460d4d33b039c39dd8cc006f3363e4020000006b483045022100ce3605307dd1633d3c14de4a0cf0df1439f392994e561b648897c4e540baa9ad02207af74878a7575a95c9599e9cdc7e6d73308608ee59abcd90af3ea1a5c0cca41541210275f8390df62d1e951920b623b8ef9c2a67c4d2574d408e422fb334dd1f3ee5b6ffffffff706b9600000000001976a914a32f7eaae3afd5f73a2d6009b93f91aa11d16eef88ac05404b4c00000000001976a914aabb8c2f08567e2d29e3a64f1f833eee85aaf74d88ac80841e00000000001976a914a4aff400bef2fa074169453e703c611c6b9df51588ac204e0000000000001976a9144669d92d46393c38594b2f07587f01b3e5289f6088ac204e0000000000001976a914a461497034343a91683e86b568c8945fb73aca0288ac99fe2a00000000001976a914de7850e419719258077abd37d4fcccdb0a659b9388ac00000000")
 		require.NoError(t, err)
+		uniqueTx(minedTx) // a txid of its own: the server is shared with other tests
 
 		minedTxHash := minedTx.TxIDChainHash()
 
@@ -300,6 +310,8 @@ func TestMarkTransactionsOnLongestChain_Integration(t *testing.T) {
 }
 
 func TestDeleteAtHeight_ForkTransactionNotOnLongestChain(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100 // Set retention period
@@ -308,7 +320,6 @@ func TestDeleteAtHeight_ForkTransactionNotOnLongestChain(t *testing.T) {
 	defer deferFn()
 
 	// Clean database before starting
-	cleanDB(t, client)
 
 	t.Run("Transaction mined on fork should NOT be marked for deletion when fully spent", func(t *testing.T) {
 		// Test that transactions mined on forks (not on longest chain) are NOT marked for deletion
@@ -321,6 +332,7 @@ func TestDeleteAtHeight_ForkTransactionNotOnLongestChain(t *testing.T) {
 		// Create a transaction with 6 outputs
 		forkTx, err := bt.NewTxFromString("010000000000000000ef0152a9231baa4e4b05dc30c8fbb7787bab5f460d4d33b039c39dd8cc006f3363e4020000006b483045022100ce3605307dd1633d3c14de4a0cf0df1439f392994e561b648897c4e540baa9ad02207af74878a7575a95c9599e9cdc7e6d73308608ee59abcd90af3ea1a5c0cca41541210275f8390df62d1e951920b623b8ef9c2a67c4d2574d408e422fb334dd1f3ee5b6ffffffff706b9600000000001976a914a32f7eaae3afd5f73a2d6009b93f91aa11d16eef88ac05404b4c00000000001976a914aabb8c2f08567e2d29e3a64f1f833eee85aaf74d88ac80841e00000000001976a914a4aff400bef2fa074169453e703c611c6b9df51588ac204e0000000000001976a9144669d92d46393c38594b2f07587f01b3e5289f6088ac204e0000000000001976a914a461497034343a91683e86b568c8945fb73aca0288ac99fe2a00000000001976a914de7850e419719258077abd37d4fcccdb0a659b9388ac00000000")
 		require.NoError(t, err)
+		uniqueTx(forkTx) // a txid of its own: the server is shared with other tests
 		forkTxHash := forkTx.TxIDChainHash()
 
 		// Step 1: Create the transaction
@@ -402,13 +414,13 @@ func TestDeleteAtHeight_ForkTransactionNotOnLongestChain(t *testing.T) {
 // re-arms the child's protection clock while the parent's delete clock keeps counting,
 // and a late enough re-stamp lets the parent be deleted before anything protects it.
 func TestMarkTransactionsOnLongestChain_KeepsEarlierUnminedSince(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	defer deferFn()
-
-	cleanDB(t, client)
 
 	const createdAt = uint32(100)
 	const muchLater = uint32(1305)
@@ -418,6 +430,7 @@ func TestMarkTransactionsOnLongestChain_KeepsEarlierUnminedSince(t *testing.T) {
 
 	tx, err := bt.NewTxFromString("010000000000000000ef0152a9231baa4e4b05dc30c8fbb7787bab5f460d4d33b039c39dd8cc006f3363e4020000006b483045022100ce3605307dd1633d3c14de4a0cf0df1439f392994e561b648897c4e540baa9ad02207af74878a7575a95c9599e9cdc7e6d73308608ee59abcd90af3ea1a5c0cca41541210275f8390df62d1e951920b623b8ef9c2a67c4d2574d408e422fb334dd1f3ee5b6ffffffff706b9600000000001976a914a32f7eaae3afd5f73a2d6009b93f91aa11d16eef88ac05404b4c00000000001976a914aabb8c2f08567e2d29e3a64f1f833eee85aaf74d88ac80841e00000000001976a914a4aff400bef2fa074169453e703c611c6b9df51588ac204e0000000000001976a9144669d92d46393c38594b2f07587f01b3e5289f6088ac204e0000000000001976a914a461497034343a91683e86b568c8945fb73aca0288ac99fe2a00000000001976a914de7850e419719258077abd37d4fcccdb0a659b9388ac00000000")
 	require.NoError(t, err)
+	uniqueTx(tx) // a txid of its own: the server is shared with other tests
 
 	txHash := tx.TxIDChainHash()
 
@@ -455,6 +468,81 @@ func TestMarkTransactionsOnLongestChain_KeepsEarlierUnminedSince(t *testing.T) {
 	assert.LessOrEqual(t, meta.UnminedSince, muchLater-tSettings.UtxoStore.UnminedTxRetention, "must satisfy the phase-1 cutoff at this height")
 }
 
+// At utxostore_laneMigration lanes a reorg or reset mark writes no unminedSince, either way: the
+// lane rows say what is mined. At shadow the same calls still write it.
+func TestMarkTransactionsOnLongestChain_AtLanesWritesOnlyTheStamp(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		step   settings.LaneMigration
+		writes bool
+	}{{settings.LaneMigrationShadow, true}, {settings.LaneMigrationLanes, false}} {
+		t.Run(string(tc.step), func(t *testing.T) {
+			logger := ulogger.NewErrorTestLogger(t)
+			tSettings := test.CreateBaseTestSettings(t)
+
+			client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+			defer deferFn()
+
+			const createdAt = uint32(100)
+
+			require.NoError(t, store.SetBlockHeight(createdAt))
+
+			newTx := func() *bt.Tx {
+				tx, err := bt.NewTxFromString("010000000000000000ef0152a9231baa4e4b05dc30c8fbb7787bab5f460d4d33b039c39dd8cc006f3363e4020000006b483045022100ce3605307dd1633d3c14de4a0cf0df1439f392994e561b648897c4e540baa9ad02207af74878a7575a95c9599e9cdc7e6d73308608ee59abcd90af3ea1a5c0cca41541210275f8390df62d1e951920b623b8ef9c2a67c4d2574d408e422fb334dd1f3ee5b6ffffffff706b9600000000001976a914a32f7eaae3afd5f73a2d6009b93f91aa11d16eef88ac05404b4c00000000001976a914aabb8c2f08567e2d29e3a64f1f833eee85aaf74d88ac80841e00000000001976a914a4aff400bef2fa074169453e703c611c6b9df51588ac204e0000000000001976a9144669d92d46393c38594b2f07587f01b3e5289f6088ac204e0000000000001976a914a461497034343a91683e86b568c8945fb73aca0288ac99fe2a00000000001976a914de7850e419719258077abd37d4fcccdb0a659b9388ac00000000")
+				require.NoError(t, err)
+				uniqueTx(tx) // a txid of its own: the server is shared with other tests
+
+				return tx
+			}
+
+			unmined, mined := newTx(), newTx()
+
+			_, err := store.Create(ctx, unmined, createdAt)
+			require.NoError(t, err)
+
+			_, err = store.Create(ctx, mined, createdAt, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: createdAt}))
+			require.NoError(t, err)
+
+			tSettings.UtxoStore.LaneMigration = tc.step
+
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*unmined.TxIDChainHash()}, true))
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*mined.TxIDChainHash()}, false))
+
+			unminedMeta, err := store.Get(ctx, unmined.TxIDChainHash(), fields.UnminedSince)
+			require.NoError(t, err)
+
+			minedMeta, err := store.Get(ctx, mined.TxIDChainHash(), fields.UnminedSince)
+			require.NoError(t, err)
+
+			if tc.writes {
+				require.Zero(t, unminedMeta.UnminedSince, "mark on clears it")
+				require.NotZero(t, minedMeta.UnminedSince, "mark off stamps it")
+			} else {
+				require.Equal(t, createdAt, unminedMeta.UnminedSince, "mark on leaves the create's value")
+				require.Zero(t, minedMeta.UnminedSince, "mark off stamps nothing")
+			}
+
+			// The create-first settle and the markOwed stamp it writes are kept at every step.
+			seed := 8351
+			if tc.writes {
+				seed = 8352
+			}
+
+			paginated, _, _, _ := finalizingRecordThatLostAnInput(t, ctx, client, store, seed, nil)
+			hash := paginated.TxIDChainHash()
+			before := recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()]
+
+			require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+			require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark on settles and stamps the creating record")
+
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
+			require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark off removes the stamp")
+			require.Equal(t, before, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "and keeps the record's unminedSince")
+		})
+	}
+}
+
 // TestIssue1768_ParentPreservedDespiteLateUnminedSince replays the mainnet instance from
 // issue 1768 against a real store and the real phase-1 pruner scan.
 //
@@ -474,11 +562,13 @@ func TestMarkTransactionsOnLongestChain_KeepsEarlierUnminedSince(t *testing.T) {
 // In both cases the scan at the last block before the parent's deleteAtHeight must preserve
 // the parent.
 func TestIssue1768_ParentPreservedDespiteLateUnminedSince(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.UnminedTxRetention = 4
 
-	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	client, store, ctx, deferFn := initAerospikeOwnServer(t, tSettings, logger)
 	defer deferFn()
 
 	cleanDB(t, client)
@@ -487,7 +577,7 @@ func TestIssue1768_ParentPreservedDespiteLateUnminedSince(t *testing.T) {
 	require.NoError(t, store.CreateIndexIfNotExists(ctx, unminedSinceIndexName, fields.UnminedSince.String(), aerospike.NUMERIC))
 	require.NoError(t, store.WaitForIndexReady(ctx, unminedSinceIndexName))
 
-	retention := tSettings.GetUtxoStoreBlockHeightRetention()
+	retention := tSettings.GetUtxoStoreSpentDeleteRetention()
 	unminedRetention := tSettings.UtxoStore.UnminedTxRetention
 	require.Greater(t, retention, unminedRetention, "the race needs a positive margin to outrun")
 
@@ -577,6 +667,8 @@ func TestIssue1768_ParentPreservedDespiteLateUnminedSince(t *testing.T) {
 // last 4, 4 and 1, which goes through the client's single-record path), so a key or batch write that kept
 // the previous batch's transaction writes the wrong record and leaves the right one as it was.
 func TestMarkTransactionsOnLongestChain_ReusedBatchSlots(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.MaxMinedBatchSize = 4
@@ -599,7 +691,7 @@ func TestMarkTransactionsOnLongestChain_ReusedBatchSlots(t *testing.T) {
 		require.True(t, store.UsesNativeMark(), "native ops requested but the mark is not on sub-op 14")
 	}
 
-	retention := int(tSettings.GetUtxoStoreBlockHeightRetention())
+	retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
 	require.NotZero(t, retention)
 
 	dahBin := fields.DeleteAtHeight.String()
@@ -756,7 +848,7 @@ func TestMarkTransactionsOnLongestChain_ReusedBatchSlots(t *testing.T) {
 			tSettings.UtxoStore.BlockHeightRetentionAdjustment = previousAdjustment
 		})
 
-		require.Zero(t, tSettings.GetUtxoStoreBlockHeightRetention())
+		require.Zero(t, tSettings.GetUtxoStoreSpentDeleteRetention())
 
 		txIDs := hashes("on-no-restamp")
 		checkControls := controls(t, "on-no-restamp")
@@ -789,7 +881,7 @@ func TestMarkTransactionsOnLongestChain_ReusedBatchSlots(t *testing.T) {
 	})
 
 	t.Run("on the longest chain restamps the DAH of masters and their pagination records", func(t *testing.T) {
-		require.Equal(t, uint32(retention), tSettings.GetUtxoStoreBlockHeightRetention())
+		require.Equal(t, uint32(retention), tSettings.GetUtxoStoreSpentDeleteRetention())
 
 		txIDs := hashes("on-restamp")
 		checkControls := controls(t, "on-restamp")
@@ -857,6 +949,8 @@ func TestMarkTransactionsOnLongestChain_ReusedBatchSlots(t *testing.T) {
 // before the call returns, leaving the other native ops on. It also checks the native result handling:
 // missing records, failures, and a DAHSET signal that moves the pagination records.
 func TestMarkTransactionsOnLongestChain_NativeResultsAndFallback(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.MaxMinedBatchSize = 4
@@ -870,7 +964,7 @@ func TestMarkTransactionsOnLongestChain_NativeResultsAndFallback(t *testing.T) {
 
 	require.NoError(t, store.SetBlockHeight(height))
 
-	retention := int(tSettings.GetUtxoStoreBlockHeightRetention())
+	retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
 	require.NotZero(t, retention)
 
 	// isNative: a native record carries one TeranodeModifyOp; the restamping expression write carries ten.
@@ -921,17 +1015,52 @@ func TestMarkTransactionsOnLongestChain_NativeResultsAndFallback(t *testing.T) {
 		hashes := seed(t, "per-record", 10)
 		store.SetNativeMarkForTest(true)
 
-		var nativeCalls atomic.Int64
+		var (
+			nativeCalls atomic.Int64
+			rejected    sync.Map // digest of each record a native batch rejected
+		)
+
+		marked := make(map[string]struct{}, len(hashes))
+		for _, h := range hashes {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), h[:])
+			require.NoError(t, err)
+
+			marked[string(key.Digest())] = struct{}{}
+		}
+
+		filtered := func(r aerospike.BatchRecordIfc) bool {
+			bw, ok := r.(*aerospike.BatchWrite)
+			return ok && bw.Policy != nil && bw.Policy.FilterExpression != nil
+		}
 
 		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 			if len(records) > 0 && isNative(records[0]) {
 				nativeCalls.Add(1)
 
 				for _, r := range records {
+					// a mark on the longest chain skips records with no unmined_since, natively too
+					assert.True(t, filtered(r), "a native record is sent without the filter")
+					rejected.Store(string(r.BatchRec().Key.Digest()), true)
 					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.PARAMETER_ERROR}
 				}
 
 				return nil
+			}
+
+			// the resend of a rejected record must reach the server whatever it holds, the rest of the
+			// mark's records not; page writes and the settle's reads are not the mark's writes
+			for _, r := range records {
+				if _, write := r.(*aerospike.BatchWrite); !write {
+					continue // the creating-record settle reads the same keys first
+				}
+
+				digest := string(r.BatchRec().Key.Digest())
+				if _, ok := marked[digest]; !ok {
+					continue
+				}
+
+				_, wasRejected := rejected.Load(digest)
+				assert.Equal(t, !wasRejected, filtered(r), "resent=%t", wasRejected)
 			}
 
 			return client.BatchOperate(policy, records)
@@ -1216,6 +1345,8 @@ func TestMarkTransactionsOnLongestChain_NativeResultsAndFallback(t *testing.T) {
 // TestMarkTransactionsOnLongestChain_NativeProbe runs the sub-op 14 probe against the server the tests
 // start: a stock server rejects the native op, a mod-teranode fork with sub-op 14 serves it.
 func TestMarkTransactionsOnLongestChain_NativeProbe(t *testing.T) {
+	t.Parallel()
+
 	_, store, ctx, deferFn := initAerospike(t, test.CreateBaseTestSettings(t), ulogger.NewErrorTestLogger(t))
 	t.Cleanup(deferFn)
 
@@ -1225,4 +1356,147 @@ func TestMarkTransactionsOnLongestChain_NativeProbe(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	require.False(t, store.DetectNativeMarkForTest(cancelled), "a cancelled context aborts the probe")
+}
+
+// After setMined on the longest chain a record has no unmined_since, and a mark on the longest chain
+// must leave it untouched: a reorg marks hundreds of millions of such records, and a write each is
+// what makes its marks slow.
+func TestMarkOnLongestChain_LeavesARecordSetMinedOnTheLongestChainAlone(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	defer deferFn()
+
+	const height = uint32(2000)
+
+	require.NoError(t, store.SetBlockHeight(height))
+
+	parent := bt.NewTx()
+	require.NoError(t, parent.From("2222222222222222222222222222222222222222222222222222222222222222", 0, "51", 10000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	uniqueTx(parent)
+
+	_, err := store.Create(ctx, parent, height)
+	require.NoError(t, err)
+
+	spent := bt.NewTx()
+	require.NoError(t, spent.From("3333333333333333333333333333333333333333333333333333333333333333", 0, "51", 10000))
+	require.NoError(t, spent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	uniqueTx(spent)
+
+	_, err = store.Create(ctx, spent, height)
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(spent.TxID(), 0, spent.Outputs[0].LockingScript.String(), spent.Outputs[0].Satoshis))
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
+	uniqueTx(child)
+
+	_, _, err = store.SpendAndCreate(ctx, child, height)
+	require.NoError(t, err)
+
+	cases := map[string]*chainhash.Hash{
+		"unspent outputs": parent.TxIDChainHash(),
+		"fully spent":     spent.TxIDChainHash(),
+		"spending child":  child.TxIDChainHash(),
+	}
+
+	for name, hash := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: height, OnLongestChain: true})
+			require.NoError(t, err)
+
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.NoError(t, err)
+
+			read := func() *aerospike.Record {
+				rec, gerr := client.Get(nil, key)
+				require.NoError(t, gerr)
+
+				return rec
+			}
+
+			before := read()
+			require.Nil(t, before.Bins[fields.UnminedSince.String()], "setMined on the longest chain clears unmined_since")
+
+			require.NoError(t, store.SetBlockHeight(height+5))
+			t.Cleanup(func() { _ = store.SetBlockHeight(height) })
+
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+
+			after := read()
+			require.Equal(t, before.Bins, after.Bins, "the mark changed the record")
+			require.Equal(t, before.Generation, after.Generation, "the mark wrote the record")
+		})
+	}
+
+	// The shape of a reorg's mark: one batch, nearly all of it filtered out, beside a missing record.
+	t.Run("in one batch beside a missing record", func(t *testing.T) {
+		hashes := make([]chainhash.Hash, 0, 4) // the fourth is the missing record
+		hashes = append(hashes, *parent.TxIDChainHash(), *spent.TxIDChainHash(), *child.TxIDChainHash())
+
+		generations := make([]uint32, len(hashes))
+		for i := range hashes {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hashes[i][:])
+			require.NoError(t, err)
+
+			rec, err := client.Get(nil, key)
+			require.NoError(t, err)
+
+			generations[i] = rec.Generation
+		}
+
+		missing := chainhash.HashH([]byte("mark-filter-missing"))
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, append(hashes, missing), true))
+
+		for i := range hashes {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hashes[i][:])
+			require.NoError(t, err)
+
+			rec, err := client.Get(nil, key)
+			require.NoError(t, err)
+			require.Equal(t, generations[i], rec.Generation, "the mark wrote record %d", i)
+		}
+	})
+}
+
+// While the running cap runs, a mark on the longest chain unlocks, so a locked record is not
+// filtered out even without unmined_since: the settle can clear it from a locked creating record.
+func TestMarkOnLongestChain_UnlocksALockedRecordWhileTheCapRuns(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	defer deferFn()
+
+	const height = uint32(2000)
+
+	require.NoError(t, store.SetBlockHeight(height))
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.From("4444444444444444444444444444444444444444444444444444444444444444", 0, "51", 10000))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
+	uniqueTx(tx)
+
+	_, err := store.Create(ctx, tx, height)
+	require.NoError(t, err)
+
+	hash := tx.TxIDChainHash()
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 78, BlockHeight: height, OnLongestChain: true})
+	require.NoError(t, err)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+	require.NoError(t, err)
+	require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Locked.String(): true}))
+
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+
+	rec, err := client.Get(nil, key)
+	require.NoError(t, err)
+	require.Nil(t, rec.Bins[fields.UnminedSince.String()])
+	require.Equal(t, false, rec.Bins[fields.Locked.String()], "the mark must unlock")
 }

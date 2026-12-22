@@ -58,6 +58,7 @@ func TestLaneFieldNamesAreDistinct(t *testing.T) {
 	require.Equal(t, LanePosition.String(), all["LanePosition"])
 	require.Equal(t, SpendingLanePositions.String(), all["SpendingLanePositions"])
 	require.Equal(t, ParentLanePositions.String(), all["ParentLanePositions"])
+	require.Equal(t, SlotMovesOwed.String(), all["SlotMovesOwed"])
 
 	byValue := map[string]string{}
 
@@ -66,7 +67,7 @@ func TestLaneFieldNamesAreDistinct(t *testing.T) {
 
 		if other, ok := byValue[v]; ok {
 			// Duplicates that predate the lane fields are not this test's business.
-			for _, laneField := range []string{"LanePosition", "SpendingLanePositions", "ParentLanePositions"} {
+			for _, laneField := range []string{"LanePosition", "SpendingLanePositions", "ParentLanePositions", "SlotMovesOwed"} {
 				require.NotEqual(t, laneField, name, "%s reuses %s's name %q", name, other, v)
 				require.NotEqual(t, laneField, other, "%s reuses %s's name %q", other, name, v)
 			}

@@ -113,7 +113,7 @@ func TestBlessMissingTransactions_FailuresAreSummarisedOncePerSubtree(t *testing
 	missing := []missingTx{{tx: txs[1], idx: 0}, {tx: txs[2], idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, false)
+	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, false)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrSpent, "the first failure is still chained as the cause")
 	require.NotErrorIs(t, err, errors.ErrTxInvalid)
@@ -139,7 +139,7 @@ func TestProcessTransactionsInLevels_FailuresAreSummarisedOncePerBatch(t *testin
 
 	blockHash := chainhash.HashH([]byte("block"))
 
-	err := server.processTransactionsInLevels(context.Background(), []*bt.Tx{txs[1], txs[2]}, blockHash, chainhash.Hash{}, 100, 0, 0, map[uint32]bool{}, true)
+	err := server.processTransactionsInLevels(context.Background(), []*bt.Tx{txs[1], txs[2]}, blockHash, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil, true)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrSpent)
 	require.NotErrorIs(t, err, errors.ErrTxInvalid)
@@ -173,7 +173,7 @@ func TestBlessMissingTransactions_SummaryIsLoggedWhenAnInvalidTxEndsTheSubtree(t
 	missing := []missingTx{{tx: txs[1], idx: 0}, {tx: txs[2], idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, false)
+	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, false)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrTxInvalid, "the invalid transaction still ends the subtree")
 
@@ -200,7 +200,7 @@ func TestBlessMissingTransactions_MixedCausesAreTalliedAgainstAllMissingTxs(t *t
 	missing := []missingTx{{tx: txs[1], idx: 0}, {tx: txs[2], idx: 1}, {tx: child, idx: 2}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, false)
+	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, false)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrServiceUnavailable, "the first failure is chained as the cause")
 	require.True(t, txMetaSlice[0].isSet, "the passing transaction is blessed")
@@ -227,7 +227,7 @@ func TestBlessMissingTransactions_AllMissingParentsIsNotAnError(t *testing.T) {
 	missing := []missingTx{{tx: txs[1], idx: 0}, {tx: txs[2], idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, false)
+	err := server.blessMissingTransactions(context.Background(), subtreeHash, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, false)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrTxMissingParent)
 	require.Contains(t, err.Error(), "found 2 errors while processing subtree: TX_MISSING_PARENT=2 (e.g. "+txs[1].TxIDChainHash().String()+")")
@@ -248,7 +248,7 @@ func TestProcessTransactionsInLevels_SummaryIsLoggedWhenAnInvalidTxEndsTheLevel(
 
 	blockHash := chainhash.HashH([]byte("block"))
 
-	err := server.processTransactionsInLevels(context.Background(), []*bt.Tx{txs[1], txs[2]}, blockHash, chainhash.Hash{}, 100, 0, 0, map[uint32]bool{}, true)
+	err := server.processTransactionsInLevels(context.Background(), []*bt.Tx{txs[1], txs[2]}, blockHash, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil, true)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrTxInvalid)
 
@@ -273,7 +273,7 @@ func TestProcessTransactionsInLevels_MixedCausesAreTalliedAgainstTheBatch(t *tes
 
 	blockHash := chainhash.HashH([]byte("block"))
 
-	err := server.processTransactionsInLevels(context.Background(), []*bt.Tx{txs[1], txs[2], child}, blockHash, chainhash.Hash{}, 100, 0, 0, map[uint32]bool{}, true)
+	err := server.processTransactionsInLevels(context.Background(), []*bt.Tx{txs[1], txs[2], child}, blockHash, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil, true)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrServiceUnavailable)
 	require.Contains(t, err.Error(), "Completed processing with 2 errors (1 missing-parent): ")

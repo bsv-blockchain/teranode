@@ -2,6 +2,7 @@ package netsync
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
@@ -191,18 +192,45 @@ func TestScheduleNoBlockWaitsWhileAPeerHasRoom(t *testing.T) {
 }
 
 // The disk backstop counts the blocks a pass gives at the recent mean size, so one pass cannot
-// ask for far more than the backstop. At 12:26 on 2026-10-08 the node held 136 GB against the
-// 107 GB backstop, which was checked once for each pass.
+// ask for far more than the backstop (136 GB against 107 GB on 2026-10-08). It is
+// legacy_parkBackstopBytes, and a limit below what is already held still fills a hole below it.
 func TestScheduleTheBackstopStopsAPassPartWay(t *testing.T) {
-	sm := schedulerManager(t)
-	p := measuredPeer(t, sm, 1, 16, 50*mb)
+	const configured = int64(40) << 30
 
-	a := deadlineAssigner([]*assignerPeer{p}, nil)
-	a.held = parkBackstopBytes - 900*mb
+	tests := []struct {
+		name        string
+		setting     int64
+		held        int64
+		highestHeld int32
+		want        []int32
+	}{
+		{name: "default", setting: 0, held: defaultParkBackstopBytes - 900*mb, want: []int32{11, 12}},
+		{name: "negative is the default", setting: -1, held: defaultParkBackstopBytes - 900*mb, want: []int32{11, 12}},
+		{name: "configured", setting: configured, held: configured - 900*mb, want: []int32{11, 12}},
+		{name: "configured, under it", setting: configured, held: configured - 2000*mb, want: []int32{11, 12, 13}},
+		{name: "lowered below what is held", setting: configured, held: 2 * configured, highestHeld: 12, want: []int32{11, 12}},
+	}
 
-	sm.requestBlocks(a, []wantedBlock{wantedAt(11), wantedAt(12), wantedAt(13)}, 0)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := schedulerManager(t)
+			sm.settings.Legacy.ParkBackstopBytes = tt.setting
+			p := measuredPeer(t, sm, 1, 16, 50*mb)
 
-	require.Len(t, placed(p), 2, "two blocks at the 500 MB mean reach the backstop")
+			a := deadlineAssigner([]*assignerPeer{p}, nil)
+			a.backstop = sm.parkBackstopBytes()
+			a.held = tt.held
+
+			sm.requestBlocks(a, []wantedBlock{wantedAt(11), wantedAt(12), wantedAt(13)}, tt.highestHeld)
+
+			want := make([]chainhash.Hash, 0, len(tt.want))
+			for _, height := range tt.want {
+				want = append(want, wantedAt(height).hash)
+			}
+
+			require.Equal(t, want, placed(p))
+		})
+	}
 }
 
 // A slow peer holds blocks in proportion to its rate against the fastest peer: 16 x 5 / 50 is 1.6,
@@ -219,9 +247,11 @@ func TestASlowPeerHoldsBlocksInProportionToItsRate(t *testing.T) {
 	slow, _ := schedulerPeer(t, sm, 2, 5000)
 	sm.streams.rates[fast] = 50 * mb
 	sm.streams.rates[slow] = 5 * mb
+	sm.settings.Legacy.ParkBackstopBytes = 40 << 30
 
 	a := sm.newDownloadAssigner()
 	require.NotNil(t, a)
+	require.Equal(t, int64(40)<<30, a.backstop, "the pass brakes at legacy_parkBackstopBytes")
 
 	budgets := map[*peerpkg.Peer]int{}
 	for _, p := range a.peers {
@@ -249,4 +279,72 @@ func TestAFarBlockGivenToAnUnmeasuredPeerIsMarkedAsAProbe(t *testing.T) {
 	require.Contains(t, sm.farProbes.within([]wantedBlock{wantedAt(11), wantedAt(900)}), wantedAt(900).hash)
 	require.Empty(t, sm.farProbes.within([]wantedBlock{wantedAt(11)}), "the block left the window")
 	require.Empty(t, sm.farProbes.within([]wantedBlock{wantedAt(900)}), "and its mark with it")
+}
+
+// Held blocks open the gaps below them only up to the first backstop's worth counted from the tip:
+// a parked block high in the window with no probe mark, as a restart leaves a far probe, must not
+// make every block below it a gap. The block the chain waits on is still asked for.
+func TestHighestHeldOpensGapsOnlyWithinTheBackstop(t *testing.T) {
+	const gb = int64(1) << 30
+
+	window := make([]wantedBlock, 0, 10)
+	for h := int32(11); h <= 20; h++ {
+		window = append(window, wantedAt(h))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		parked   map[int32]int64   // height to wire size, 0 for unknown
+		arriving map[int32][]int64 // height to the declared size of each copy arriving
+		backstop int64
+		asked    []int32
+		want     []int32
+	}{
+		{"a far block parked before a restart opens no gaps over the backstop", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, nil, 5 * gb / 2, []int32{14, 15, 16}, nil},
+		{"under the backstop every gap below the highest held block is asked", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, nil, 10 * gb, []int32{14, 15, 16}, []int32{14, 15, 16}},
+		{"the lowest wanted block is asked when the first held block alone passes the backstop", map[int32]int64{12: 3 * gb}, nil, 2 * gb, []int32{11, 13}, []int32{11}},
+		{"the lowest wanted block is asked when an orphan outside the window passes the backstop", map[int32]int64{900: 3 * gb}, nil, 2 * gb, []int32{11, 12}, []int32{11}},
+		{"two arriving copies count toward the backstop", map[int32]int64{11: gb, 12: gb, 13: gb}, map[int32][]int64{20: {gb, gb}}, 4 * gb, []int32{14, 15, 16}, nil},
+		{"a block still arriving within the backstop opens the gaps below it", map[int32]int64{900: 3 * gb}, map[int32][]int64{16: {gb}}, 2 * gb, []int32{13, 15, 17}, []int32{13, 15}},
+		{"a parked block of unknown size counts at the largest recent block", map[int32]int64{11: 0, 12: 0, 13: 0, 20: 0}, nil, 5 * gb / 2, []int32{14, 15, 16}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := schedulerManager(t)
+			sm.blockPark = newIndexOnlyPark()
+			sm.streams = newStreamRegistry()
+			fast := measuredPeer(t, sm, 1, 16, 50*mb)
+
+			for height, size := range tc.parked {
+				hash := wantedAt(height).hash
+				sm.blockPark.entries[hash] = &parkedBlock{hash: hash, height: height, wireSize: size}
+			}
+
+			copies := uint8(1)
+			for height, sizes := range tc.arriving {
+				for _, size := range sizes {
+					copies++
+					peer, _ := schedulerPeer(t, sm, copies, 5000)
+					sm.streams.start(wantedAt(height).hash, height, peer, size, time.Now())
+				}
+			}
+
+			a := deadlineAssigner([]*assignerPeer{fast}, nil)
+			a.held = sm.bytesAhead(gb)
+			a.backstop = tc.backstop
+
+			asked := make([]wantedBlock, 0, len(tc.asked))
+			for _, h := range tc.asked {
+				asked = append(asked, wantedAt(h))
+			}
+
+			sm.requestBlocks(a, asked, sm.highestHeld(window, a.backstopBytes(), gb))
+
+			want := make([]chainhash.Hash, 0, len(tc.want))
+			for _, h := range tc.want {
+				want = append(want, wantedAt(h).hash)
+			}
+
+			require.ElementsMatch(t, want, placed(fast))
+		})
+	}
 }

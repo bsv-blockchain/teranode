@@ -1,10 +1,13 @@
 package catchup
 
 import (
+	"fmt"
+	"math/rand"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCircuitBreaker_InitialState(t *testing.T) {
@@ -315,5 +318,69 @@ func TestPeerCircuitBreakers_GetPeerState_DataRace(t *testing.T) {
 			// via GetState() which holds breaker.mu
 			_ = pcb.GetPeerState(peerID)
 		}
+	}
+}
+
+// requireRecoversFromAnyState drives a breaker through seeded random runs of failed calls,
+// successful calls and elapsed open timeouts, then lets the peer succeed on every call the
+// breaker admits. The breaker must be closed after a bounded number of open timeouts.
+func requireRecoversFromAnyState(t *testing.T, config CircuitBreakerConfig, seeds int) {
+	t.Helper()
+
+	elapse := func() { time.Sleep(2 * config.Timeout) }
+
+	for seed := int64(1); seed <= int64(seeds); seed++ {
+		rng := rand.New(rand.NewSource(seed)) //nolint:gosec
+		breaker := NewCircuitBreaker(config)
+		var history []string
+
+		for range 30 {
+			switch rng.Intn(3) {
+			case 0:
+				if breaker.CanCall() {
+					breaker.RecordFailure()
+					history = append(history, "fail")
+				}
+			case 1:
+				if breaker.CanCall() {
+					breaker.RecordSuccess()
+					history = append(history, "ok")
+				}
+			case 2:
+				elapse()
+				history = append(history, "wait")
+			}
+		}
+
+		// Recovery: the peer is healthy now, and is called whenever the breaker allows it.
+		for round := 0; round <= config.SuccessThreshold+1 && breaker.GetState() != StateClosed; round++ {
+			elapse()
+
+			for calls := 0; calls < config.SuccessThreshold && breaker.CanCall(); calls++ {
+				breaker.RecordSuccess()
+			}
+		}
+
+		require.Equal(t, StateClosed, breaker.GetState(), fmt.Sprintf("seed %d: a healthy peer never closed the breaker after %v", seed, history))
+	}
+}
+
+// TestCircuitBreaker_RecoversFromAnyState checks liveness: whatever happened before, a run of
+// successes closes the breaker, for configurations that admit as many half-open probes as the
+// success threshold needs (BV-CATCHUP-025).
+func TestCircuitBreaker_RecoversFromAnyState(t *testing.T) {
+	tests := []struct {
+		name   string
+		config CircuitBreakerConfig
+	}{
+		{"as many half-open slots as the threshold", CircuitBreakerConfig{FailureThreshold: 5, SuccessThreshold: 2, Timeout: time.Millisecond, MaxHalfOpenRequests: 2}},
+		{"more half-open slots than the threshold", CircuitBreakerConfig{FailureThreshold: 3, SuccessThreshold: 2, Timeout: time.Millisecond, MaxHalfOpenRequests: 3}},
+		{"one slot and a threshold of one", CircuitBreakerConfig{FailureThreshold: 1, SuccessThreshold: 1, Timeout: time.Millisecond, MaxHalfOpenRequests: 1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requireRecoversFromAnyState(t, tt.config, 50)
+		})
 	}
 }

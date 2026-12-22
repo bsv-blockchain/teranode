@@ -83,6 +83,8 @@ func TestMoveForwardBlock_PanicSurfacesAsError(t *testing.T) {
 // ResetResponse.Err so BlockAssembler.reset() can log and continue.
 func TestReset_PanicSurfacesAsError(t *testing.T) {
 	stp := setupTestSubtreeProcessor(t)
+	logger := &phaseLogger{}
+	stp.logger = logger
 
 	done := make(chan ResetResponse, 1)
 	go func() {
@@ -97,6 +99,8 @@ func TestReset_PanicSurfacesAsError(t *testing.T) {
 			"Reset must return an error when reset()/postProcess panics, not nil")
 		require.Contains(t, resp.Err.Error(), "panicked",
 			"the surfaced error should identify a panic so operators can spot the recovery path firing")
+		require.Contains(t, logger.phases("reset"), "after_last_phase")
+		require.Contains(t, logger.summary("reset"), "after_last_phase=")
 	case <-time.After(5 * time.Second):
 		t.Fatal("Reset hung waiting on responseCh after handler panic")
 	}

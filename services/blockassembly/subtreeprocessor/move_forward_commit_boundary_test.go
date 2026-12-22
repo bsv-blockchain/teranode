@@ -14,31 +14,49 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
+// commitBoundaryStore gives newMoveForwardCommitBoundaryProcessor the caller's settings and UTXO store.
+type commitBoundaryStore struct {
+	settings *settings.Settings
+	store    utxostore.Store
+}
+
 // newMoveForwardCommitBoundaryProcessor builds a DiskTxMap-backed SubtreeProcessor
 // with the same fixture block/subtree used by TestMoveForwardBlock_LeftInQueue and
 // TestMoveForwardBlockDrainLoss_BatchesLostOnPostDrainError, but not started (no
 // dispatcher goroutine), so moveForwardBlock can be called directly and its
 // in-memory state inspected synchronously without racing anything.
-func newMoveForwardCommitBoundaryProcessor(t *testing.T) (*SubtreeProcessor, *model.Block) {
+// With on, the processor uses its settings and UTXO store instead of base settings and SQLite in memory.
+func newMoveForwardCommitBoundaryProcessor(t *testing.T, on ...commitBoundaryStore) (*SubtreeProcessor, *model.Block) {
 	t.Helper()
 
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///test")
-	require.NoError(t, err)
+	tSettings := test.CreateBaseTestSettings(t)
 
-	utxoStore, err := sql.New(ctx, logger, test.CreateBaseTestSettings(t), utxoStoreURL)
-	require.NoError(t, err)
+	var utxoStore utxostore.Store
+
+	if len(on) > 0 {
+		tSettings, utxoStore = on[0].settings, on[0].store
+	} else {
+		utxoStoreURL, err := url.Parse("sqlitememory:///test")
+		require.NoError(t, err)
+
+		utxoStore, err = sql.New(ctx, logger, tSettings, utxoStoreURL)
+		require.NoError(t, err)
+	}
 
 	subtreeStore := blob_memory.New()
 	subtreeHash, _ := chainhash.NewHashFromStr("fd61a79793c4fb02ba14b85df98f5f60f727be359089d8fa125c4ce37945106b")
@@ -46,12 +64,13 @@ func newMoveForwardCommitBoundaryProcessor(t *testing.T) (*SubtreeProcessor, *mo
 	require.NoError(t, err)
 	require.NoError(t, subtreeStore.Set(ctx, subtreeHash.CloneBytes(), fileformat.FileTypeSubtree, subtreeBytes))
 
-	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 32
 
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("SetBlockProcessedAt", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	blockchainClient.On("GetBlockIsMined", mock.Anything, mock.Anything).Return(true, nil)
+	// at utxostore_laneMigration shadow each block reads its running cap; this one caps nothing
+	blockchainClient.On("LaneCap", mock.Anything, mock.Anything, mock.Anything).Return(&lane.Cap{}, nil)
 
 	newSubtreeChan := make(chan NewSubtreeRequest, 16)
 	go func() {

@@ -101,7 +101,7 @@ type LockFreeQueue struct {
 	oldestPendingMillis atomic.Int64            // Timestamp of the oldest pending batch; 0 when the queue is empty
 	clock               clock                   // Source of batch timestamps; replaced in tests
 	maxItems            int64                   // Hard ceiling on published-or-reserved items; <= 0 disables the bound
-	maxHeld             int64                   // Ceiling on transactions held in memory, queued plus already in subtrees; <= 0 disables the bound
+	maxHeld             int64                   // Ceiling on transactions held in memory, queued, in subtrees or dropped by the running cap; <= 0 disables the bound
 	heldBase            func() int64            // Transactions held outside the queue, counted against maxHeld
 	unsettled           atomic.Int64            // Transactions dequeued but not yet counted by heldBase; see settle
 }
@@ -133,7 +133,7 @@ func NewLockFreeQueueWithLimit(maxItems int64) *LockFreeQueue {
 }
 
 // setHeldLimit bounds the transactions held in memory in total: the queued ones
-// plus those heldBase reports as already placed in subtrees. A maxHeld <= 0
+// plus those heldBase reports as placed in subtrees or kept dropped by the running cap. A maxHeld <= 0
 // disables the bound. It must be called before the queue is shared.
 func (q *LockFreeQueue) setHeldLimit(maxHeld int64, heldBase func() int64) {
 	q.maxHeld = maxHeld
@@ -157,7 +157,8 @@ func (q *LockFreeQueue) heldTotal(queued int64) int64 {
 	return q.heldBase() + held
 }
 
-// placedTotal returns the transactions placed in subtrees plus extra, leaving out the queued
+// placedTotal returns heldBase plus extra: the transactions placed in subtrees and those the
+// running cap keeps dropped (at least the limit while an unmined load runs), leaving out the queued
 // and unsettled items that a drain pass is about to place or drop.
 func (q *LockFreeQueue) placedTotal(extra int64) int64 {
 	if q.heldBase == nil {
@@ -216,11 +217,15 @@ func (q *LockFreeQueue) length() int64 {
 //   - nodes: The transaction nodes to add
 //   - txInpoints: Parent transaction references for each node
 //   - validatedHeights: Height each node was validated at, or nil when untagged
-func (q *LockFreeQueue) publish(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, validatedHeights []uint32) {
+//   - positions: Own lane position of each node (util/lane), or nil for none
+//   - checkedSeq: Newest kept block set the batch was checked against (TxBatch.checkedSeq)
+func (q *LockFreeQueue) publish(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, validatedHeights []uint32, positions []uint64, checkedSeq uint64) {
 	batch := &TxBatch{
 		nodes:            nodes,
 		txInpoints:       txInpoints,
 		validatedHeights: validatedHeights,
+		positions:        positions,
+		checkedSeq:       checkedSeq,
 		time:             q.clock.Now().UnixMilli(),
 	}
 	batch.next.Store(nil)
@@ -297,8 +302,14 @@ func (q *LockFreeQueue) publish(nodes []subtree.Node, txInpoints []*subtree.TxIn
 //   - nodes: The transaction nodes to add
 //   - txInpoints: Parent transaction references for each node
 func (q *LockFreeQueue) enqueueBatch(nodes []subtree.Node, txInpoints []*subtree.TxInpoints) {
+	q.enqueueCheckedBatch(nodes, txInpoints, 0)
+}
+
+// enqueueCheckedBatch is enqueueBatch for a batch already checked against the kept block sets up
+// to checkedSeq (TxBatch.checkedSeq).
+func (q *LockFreeQueue) enqueueCheckedBatch(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, checkedSeq uint64) {
 	q.queueLength.Add(int64(len(nodes))) // gosec:nolint  reserve before publishing
-	q.publish(nodes, txInpoints, nil)
+	q.publish(nodes, txInpoints, nil, nil, checkedSeq)
 }
 
 // Admission is the outcome of offering a batch to the bounded queue. A refusal says which bound
@@ -399,11 +410,30 @@ func (a Admission) String() string {
 // Returns:
 //   - Admission: Admitted, or the bound that refused the batch
 func (q *LockFreeQueue) enqueueBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32) Admission {
+	return q.enqueueCheckedBatchBounded(nodes, txInpoints, exemptHeld, validatedHeights, nil, 0)
+}
+
+// enqueuePositionedBatchBounded is enqueueBatchBounded for a batch that carries each node's own
+// lane position (util/lane), in positions, parallel to nodes, or nil for none.
+func (q *LockFreeQueue) enqueuePositionedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32, positions []uint64) Admission {
+	return q.enqueueCheckedBatchBounded(nodes, txInpoints, exemptHeld, validatedHeights, positions, 0)
+}
+
+// enqueueCheckedBatchBounded is enqueueBatchBounded for a batch already checked against the kept
+// block sets up to checkedSeq (TxBatch.checkedSeq), carrying each node's own lane position in
+// positions, or nil for none.
+func (q *LockFreeQueue) enqueueCheckedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32, positions []uint64, checkedSeq uint64) Admission {
+	// One position per node, or none: the drains read positions[i] for nodes[i], so a column of
+	// another length carries no positions, as the gRPC handler treats one.
+	if len(positions) != len(nodes) {
+		positions = nil
+	}
+
 	n := int64(len(nodes)) // gosec:nolint
 
 	if q.maxItems <= 0 && (q.maxHeld <= 0 || exemptHeld) {
 		q.queueLength.Add(n) // reserve before publishing
-		q.publish(nodes, txInpoints, validatedHeights)
+		q.publish(nodes, txInpoints, validatedHeights, positions, checkedSeq)
 
 		return Admitted
 	}
@@ -414,7 +444,7 @@ func (q *LockFreeQueue) enqueueBatchBounded(nodes []subtree.Node, txInpoints []*
 	heldRoom := exemptHeld || q.maxHeld <= 0 || q.heldTotal(after) <= q.maxHeld
 
 	if queueRoom && heldRoom {
-		q.publish(nodes, txInpoints, validatedHeights) // reservation already accounted
+		q.publish(nodes, txInpoints, validatedHeights, positions, checkedSeq) // reservation already accounted
 
 		return Admitted
 	}
@@ -434,7 +464,7 @@ func (q *LockFreeQueue) enqueueBatchBounded(nodes []subtree.Node, txInpoints []*
 			prometheusSubtreeProcessorOversizeBatchAdmitted.Inc()
 		}
 
-		q.publish(nodes, txInpoints, validatedHeights)
+		q.publish(nodes, txInpoints, validatedHeights, positions, checkedSeq)
 
 		return Admitted
 	}
@@ -444,9 +474,10 @@ func (q *LockFreeQueue) enqueueBatchBounded(nodes []subtree.Node, txInpoints []*
 	// The total the reservation read counts every queued item, including reservations that
 	// other producers are about to roll back, and every dequeued item a drain pass has not yet
 	// settled, so it can overstate what the node holds. The held bound is claimed only when this
-	// batch breaks it on top of what is already placed in subtrees, which is the one cause that
-	// outlasts the queue: only a connecting block shrinks it. A refusal whose excess comes from
-	// queued or unsettled items is the queue's and is classified again on a later attempt, when
+	// batch breaks it on top of what is already placed in subtrees or kept dropped by the running
+	// cap, which the queue draining does not shrink: a connecting block, a reset or reload, a drop's
+	// expiry, or a held arrival the store already reports mined does. A refusal whose excess comes
+	// from queued or unsettled items is the queue's and is classified again on a later attempt, when
 	// the dispatcher has placed the real ones or the drain pass has settled.
 	switch {
 	case heldAtLimit, !heldRoom && !heldOversize && q.placedTotal(n) > q.maxHeld:

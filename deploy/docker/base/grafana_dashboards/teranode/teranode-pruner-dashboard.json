@@ -496,7 +496,7 @@
             "uid": "${prometheus}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(pruner_blob_deletion_not_found_total{namespace=~\"$namespace\"}[$grouping_interval])) by (namespace)",
+          "expr": "sum(rate(pruner_blob_deletion_not_found_best_effort_total{namespace=~\"$namespace\"}[$grouping_interval])) by (namespace)",
           "legendFormat": "not-found - {{namespace}}",
           "range": true,
           "refId": "B"

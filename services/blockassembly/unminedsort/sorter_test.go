@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -105,6 +106,36 @@ func drainAll(t *testing.T, s *Sorter, batchSize int) ([]drained, [][]int64) {
 	return out, batches
 }
 
+// requireScansAsDrained scans s twice and requires each scan to give the records in the order, and
+// with the CreatedAt, node and parents, that a drain then gives them in.
+func requireScansAsDrained(t *testing.T, s *Sorter, drainBatch int) ([]drained, [][]int64) {
+	t.Helper()
+
+	var scans [2][]drained
+
+	for i := range scans {
+		require.NoError(t, s.Scan(context.Background(), func(tx *utxo.UnminedTransaction) error {
+			scans[i] = append(scans[i], drained{createdAt: int64(tx.CreatedAt), node: *tx.Node, inpoints: tx.TxInpoints})
+
+			return nil
+		}))
+	}
+
+	out, batches := drainAll(t, s, drainBatch)
+
+	for _, scan := range scans {
+		require.Len(t, scan, len(out))
+
+		for pos := range out {
+			require.Equal(t, out[pos].createdAt, scan[pos].createdAt, "createdAt at %d", pos)
+			require.Equal(t, out[pos].node, scan[pos].node, "node at %d", pos)
+			require.Equal(t, out[pos].inpoints.GetParentTxHashes(), scan[pos].inpoints.GetParentTxHashes(), "parents at %d", pos)
+		}
+	}
+
+	return out, batches
+}
+
 func requireOrder(t *testing.T, in []input, out []drained, withInpoints bool) {
 	t.Helper()
 
@@ -182,7 +213,7 @@ func TestSorter_InMemory(t *testing.T) {
 	addAll(t, s, in, false)
 	require.Equal(t, len(in), s.Len())
 
-	out, batches := drainAll(t, s, 1000)
+	out, batches := requireScansAsDrained(t, s, 1000)
 	requireOrder(t, in, out, false)
 	requireBatchesCutAtGroupBoundaries(t, batches)
 }
@@ -199,7 +230,7 @@ func TestSorter_SpillsAndMerges(t *testing.T) {
 			addAll(t, s, in, withInpoints)
 			require.Positive(t, countRunFiles(t, dir), "expected spilled run files")
 
-			out, batches := drainAll(t, s, 777)
+			out, batches := requireScansAsDrained(t, s, 777)
 			requireOrder(t, in, out, withInpoints)
 			requireBatchesCutAtGroupBoundaries(t, batches)
 
@@ -312,6 +343,15 @@ func TestSorter_CallbackErrorAborts(t *testing.T) {
 	boom := errors.NewProcessingError("boom")
 	calls := 0
 
+	err = s.Scan(context.Background(), func(*utxo.UnminedTransaction) error {
+		calls++
+		return boom
+	})
+	require.ErrorIs(t, err, boom, "a scan stops at its callback's error")
+	require.Equal(t, 1, calls)
+
+	calls = 0
+
 	err = s.Drain(context.Background(), 100, func([]*utxo.UnminedTransaction, []uint32) error {
 		calls++
 		return boom
@@ -321,9 +361,9 @@ func TestSorter_CallbackErrorAborts(t *testing.T) {
 }
 
 func TestSorter_ContextCancelAborts(t *testing.T) {
-	in := makeInputs(10_000, false)
+	in := makeInputs(2*scanCheckEvery, false)
 
-	s, err := New(Options{Dirs: []string{t.TempDir()}, BufferRecords: 1_000})
+	s, err := New(Options{Dirs: []string{t.TempDir()}, BufferRecords: 10_000})
 	require.NoError(t, err)
 
 	defer s.Close()
@@ -332,6 +372,27 @@ func TestSorter_ContextCancelAborts(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+
+	scannedCancelled := 0
+
+	require.ErrorIs(t, s.Scan(ctx, func(*utxo.UnminedTransaction) error { scannedCancelled++; return nil }), context.Canceled)
+	require.Zero(t, scannedCancelled, "a scan with a cancelled context reads nothing")
+
+	// a scan cancelled while it reads stops at its next check
+	scanCtx, scanCancel := context.WithCancel(context.Background())
+	defer scanCancel()
+
+	seen := 0
+
+	err = s.Scan(scanCtx, func(*utxo.UnminedTransaction) error {
+		if seen++; seen == 10 {
+			scanCancel()
+		}
+
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, scanCheckEvery-1, seen)
 
 	err = s.Drain(ctx, 100, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
 	require.ErrorIs(t, err, context.Canceled)
@@ -469,6 +530,44 @@ func TestSorter_DrainReleasesSpareBuffer(t *testing.T) {
 	require.Nil(t, s.spare)
 }
 
+// Drain allocates its batch buffers before it emits anything, so they must be
+// sized by the records held, not by the batch size passed in. Block assembly
+// passes 10M by default, which sized them at about 1.3 GB for a few records.
+// TotalAlloc counts every goroutine in the process, so the bound is loose.
+func TestSorter_DrainSizesBatchBuffersToLen(t *testing.T) {
+	for _, n := range []int{0, 3} {
+		in := makeInputs(n, false)
+		// Distinct CreatedAt values, so a batch size below Len() would split the
+		// output and the one-batch check below can tell.
+		for i := range in {
+			in[i].createdAt += int64(i)
+		}
+
+		s, err := New(Options{BufferRecords: 10})
+		require.NoError(t, err)
+
+		addAll(t, s, in, false)
+
+		var before, after runtime.MemStats
+
+		emitted, batches := 0, 0
+
+		runtime.ReadMemStats(&before)
+		require.NoError(t, s.Drain(context.Background(), 10_000_000, func(batch []*utxo.UnminedTransaction, _ []uint32) error {
+			emitted += len(batch)
+			batches++
+
+			return nil
+		}))
+		runtime.ReadMemStats(&after)
+
+		require.NoError(t, s.Close())
+		require.Equal(t, len(in), emitted)
+		require.Equal(t, min(n, 1), batches, "a batch size above Len() must still emit one batch")
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "Drain of %d records allocated for the 10M batch size", n)
+	}
+}
+
 func TestSorter_InvalidOptions(t *testing.T) {
 	_, err := New(Options{BufferRecords: 0})
 	require.Error(t, err)
@@ -490,6 +589,7 @@ func TestSorter_AddAndDrainAfterDrain(t *testing.T) {
 	require.NoError(t, s.Drain(context.Background(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil }))
 	require.Error(t, s.Add(1, subtreepkg.Node{}, nil, 0), "Add after Drain")
 	require.Error(t, s.Drain(context.Background(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil }), "second Drain")
+	require.Error(t, s.Scan(context.Background(), func(*utxo.UnminedTransaction) error { return nil }), "Scan after Drain")
 }
 
 // A spill that can't be written must fail the sorter, not lose the run.
@@ -572,6 +672,8 @@ func TestSorter_CorruptInpoints(t *testing.T) {
 		s.cur.arena[i] = 0xFF
 	}
 
+	require.Error(t, s.Scan(context.Background(), func(*utxo.UnminedTransaction) error { return nil }), "a scan decodes the inpoints too")
+
 	err = s.Drain(context.Background(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
 	require.Error(t, err)
 }
@@ -620,7 +722,7 @@ func TestFileSource_ChecksHeaderCount(t *testing.T) {
 
 	require.NoError(t, os.Truncate(s.runs[0], runHeaderSize))
 
-	fs, err := openFileSource(s.runs[0], false)
+	fs, err := openFileSource(s.runs[0], false, false)
 	require.NoError(t, err)
 
 	defer fs.close()
@@ -649,7 +751,7 @@ func TestFileSource_RejectsRecordsBeyondHeaderCount(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	fs, err := openFileSource(s.runs[0], false)
+	fs, err := openFileSource(s.runs[0], false, false)
 	require.NoError(t, err)
 
 	defer fs.close()
@@ -713,6 +815,7 @@ func TestSorter_SpillErrorIsSticky(t *testing.T) {
 	}
 
 	require.Error(t, s.Add(in[next].createdAt, in[next].node, nil, 0), "an Add after a failed spill fails too")
+	require.ErrorContains(t, s.Scan(context.Background(), func(*utxo.UnminedTransaction) error { return nil }), "creating run", "a scan returns the failed spill's error")
 	require.Error(t, s.Drain(context.Background(), 100, func([]*utxo.UnminedTransaction, []uint32) error { return nil }))
 }
 
@@ -747,4 +850,116 @@ func TestSorter_SpillsOnBytesWithLargeInpoints(t *testing.T) {
 
 	out, _ := drainAll(t, s, 50)
 	requireOrder(t, in, out, true)
+}
+
+// TestSorter_CarriesLanePositions: WithPositions, each tx comes out with the lane position it went
+// in with, from memory and from spilled runs, and without it every tx comes out with none.
+func TestSorter_CarriesLanePositions(t *testing.T) {
+	positionOf := func(i int) uint64 {
+		if i%5 == 0 {
+			return 0 // a tx without a position
+		}
+
+		return uint64(i)<<8 | 0xff
+	}
+
+	for _, tc := range []struct {
+		name          string
+		dirs          bool
+		withPositions bool
+	}{
+		{"in memory", false, true},
+		{"spilled", true, true},
+		{"without positions", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := makeInputs(20_000, true)
+
+			opts := Options{BufferRecords: 1 << 30, WithInpoints: true, WithPositions: tc.withPositions}
+			if tc.dirs {
+				opts.Dirs = []string{t.TempDir()}
+				opts.BufferRecords = 3_000
+			}
+
+			s, err := New(opts)
+			require.NoError(t, err)
+
+			defer func() { _ = s.Close() }()
+
+			byHash := make(map[chainhash.Hash]uint64, len(in))
+			heightByHash := make(map[chainhash.Hash]uint32, len(in)) // the validated height travels beside the position
+
+			for i := range in {
+				inpoints := in[i].inpoints
+				require.NoError(t, s.AddAt(in[i].createdAt, in[i].node, &inpoints, uint32(i+1), positionOf(i))) //nolint:gosec // small test index
+				byHash[in[i].node.Hash] = positionOf(i)
+				heightByHash[in[i].node.Hash] = uint32(i + 1) //nolint:gosec // small test index
+			}
+
+			scanned := 0
+
+			require.NoError(t, s.Scan(context.Background(), func(tx *utxo.UnminedTransaction) error {
+				want := byHash[tx.Hash]
+				if !tc.withPositions {
+					want = 0
+				}
+
+				require.Equal(t, want, tx.LanePosition, "scanned tx %s", tx.Hash)
+
+				scanned++
+
+				return nil
+			}))
+			require.Equal(t, len(in), scanned)
+
+			drainedCount := 0
+
+			require.NoError(t, s.Drain(context.Background(), 1_000, func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error {
+				for k, tx := range batch {
+					require.Equal(t, heightByHash[tx.Hash], validatedHeights[k], "tx %s", tx.Hash)
+
+					want := byHash[tx.Hash]
+					if !tc.withPositions {
+						want = 0
+					}
+
+					require.Equal(t, want, tx.LanePosition, "tx %s", tx.Hash)
+				}
+
+				drainedCount += len(batch)
+
+				return nil
+			}))
+
+			require.Equal(t, len(in), drainedCount)
+		})
+	}
+}
+
+// A run cut short inside a record's lane position fails the drain, as one cut anywhere else does.
+func TestSorter_TruncatedRunWithPositions(t *testing.T) {
+	dir := t.TempDir()
+	in := makeInputs(3000, false)
+
+	s, err := New(Options{Dirs: []string{dir}, BufferRecords: 1000, WithPositions: true})
+	require.NoError(t, err)
+
+	defer s.Close()
+
+	addAll(t, s, in, false)
+	require.NoError(t, s.waitSpill())
+	require.NotEmpty(t, s.runs)
+
+	info, err := os.Stat(s.runs[0])
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(s.runs[0], info.Size()-5))
+
+	err = s.Drain(context.Background(), 500, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
+	require.Error(t, err)
+}
+
+// The buffer's memory counts 8 bytes for each lane position it holds.
+func TestBatchBufBytesCountsPositions(t *testing.T) {
+	b := &batchBuf{positions: make([]uint64, 3)}
+	require.Equal(t, 24, b.bytes())
 }

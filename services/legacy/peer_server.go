@@ -186,11 +186,6 @@ type updatePeerHeightsMsg struct {
 	originPeer *peer.Peer
 }
 
-type banPeerForDurationMsg struct {
-	peer  *serverPeer
-	until int64
-}
-
 // a custom type for banned peer addresses
 type bannedPeerAddr string
 
@@ -445,7 +440,6 @@ type server struct {
 	newPeers             chan *serverPeer
 	donePeers            chan *serverPeer
 	banPeers             chan *serverPeer
-	banPeerForDuration   chan *banPeerForDurationMsg
 	unbanPeer            chan unbanPeerReq
 	query                chan interface{}
 	relayInv             chan relayMsg
@@ -1027,26 +1021,10 @@ func (sp *serverPeer) openRequiredStreams() {
 		return
 	}
 
-	// Send CREATESTREAM message on the new connection.
-	createMsg := wire.NewMsgCreateStream(assoc.RawID(), wire.StreamTypeData1, wire.BlockPriorityStreamPolicy)
-	if err := wire.WriteMessage(conn, createMsg, wire.ProtocolVersion, sp.server.settings.ChainCfgParams.Net); err != nil {
-		sp.server.logger.Warnf("Failed to send createstream to %s: %v", peerAddr, err)
+	if err := negotiateData1Stream(conn, assoc.RawID(), sp.server.settings.ChainCfgParams.Net, peer.NegotiateTimeout); err != nil {
+		sp.server.logger.Warnf("Failed to open DATA1 stream to %s: %v", peerAddr, err)
 		conn.Close()
-		return
-	}
 
-	// Read STREAMACK response before creating the peer to avoid resource
-	// leaks if the remote side rejects or fails to acknowledge the stream.
-	_, msg, _, err := peer.ReadHandshakeMessage(conn, nil, wire.ProtocolVersion, sp.server.settings.ChainCfgParams.Net, wire.BaseEncoding)
-	if err != nil {
-		sp.server.logger.Warnf("Failed to read streamack from %s: %v", peerAddr, err)
-		conn.Close()
-		return
-	}
-
-	if _, ok := msg.(*wire.MsgStreamAck); !ok {
-		sp.server.logger.Warnf("Expected streamack from %s, got %s", peerAddr, msg.Command())
-		conn.Close()
 		return
 	}
 
@@ -1055,6 +1033,40 @@ func (sp *serverPeer) openRequiredStreams() {
 
 	go sp.server.peerDoneHandler(streamSP)
 	sp.server.logger.Infof("DATA1 stream established to %s for association %s", peerAddr, assoc.ID())
+}
+
+// negotiateData1Stream sends createstream for a DATA1 stream on conn and waits for
+// the remote's streamack, before any peer is built on the connection, so a remote
+// that rejects or never acknowledges the stream leaks nothing.
+//
+// The exchange is bounded by timeout. openRequiredStreams runs inside OnProtoconf,
+// so a remote that accepts the connection and never answers would otherwise hold
+// the primary peer's message handling, and this connection, forever. The deadline
+// is cleared once the ack is in, or it would kill the stream peer built on conn.
+func negotiateData1Stream(conn net.Conn, assocID []byte, bsvnet wire.BitcoinNet, timeout time.Duration) error {
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return errors.NewNetworkError("failed to set the stream handshake deadline", err)
+	}
+
+	createMsg := wire.NewMsgCreateStream(assocID, wire.StreamTypeData1, wire.BlockPriorityStreamPolicy)
+	if err := wire.WriteMessage(conn, createMsg, wire.ProtocolVersion, bsvnet); err != nil {
+		return errors.NewNetworkError("failed to send createstream", err)
+	}
+
+	_, msg, _, err := peer.ReadHandshakeMessage(conn, nil, wire.ProtocolVersion, bsvnet, wire.BaseEncoding)
+	if err != nil {
+		return errors.NewNetworkError("failed to read streamack", err)
+	}
+
+	if _, ok := msg.(*wire.MsgStreamAck); !ok {
+		return errors.NewNetworkInvalidResponseError("expected streamack, got %s", msg.Command())
+	}
+
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return errors.NewNetworkError("failed to clear the stream handshake deadline", err)
+	}
+
+	return nil
 }
 
 // newStreamServerPeer builds the serverPeer for an outbound DATA1 stream to the
@@ -1833,6 +1845,17 @@ func legacyPeerPoolHeaders(tSettings *settings.Settings) map[string]string {
 	return map[string]string{legacyInternalTokenHeader: token}
 }
 
+// warnIfLegacyPeerPoolTokenUnset warns that pushBlockMsg's fetches from Asset are charged to
+// Asset's per-IP heavy rate limit, which only asset_legacyPeerPoolToken exempts them from. It is
+// silent when the token is set or the heavy limit is off.
+func warnIfLegacyPeerPoolTokenUnset(logger ulogger.Logger, tSettings *settings.Settings) {
+	if tSettings.Asset.LegacyPeerPoolToken != "" || tSettings.Asset.HTTPHeavyRateLimit <= 0 {
+		return
+	}
+
+	logger.Warnf("[Legacy Server] asset_legacyPeerPoolToken is not set, so blocks served to legacy peers are fetched from the asset service under its per-IP heavy rate limit (asset_httpHeavyRateLimit=%d req/s); set the token to the same value on the legacy and asset services to exempt them, and consider a finite asset_concurrency_get_legacy_block_reader_peer", tSettings.Asset.HTTPHeavyRateLimit)
+}
+
 // pushBlockMsg sends a block message for the provided block hash to the
 // connected peer.  An error is returned if the block hash is not known.
 func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash, doneChan chan<- struct{},
@@ -1845,7 +1868,11 @@ func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash, doneChan cha
 	url := fmt.Sprintf("%s/block_legacy/%s?wire=1", s.assetHTTPAddress, hash.String())
 	// asset_httpAddress is this node's own asset service, from settings, and is routinely
 	// localhost or a private container address. The peer-URL client refuses both.
-	reader, err := util.DoLocalServiceHTTPRequestBodyReader(s.ctx, url, legacyPeerPoolHeaders(s.settings))
+	//
+	// The asset service's heavy rate limiter can answer 429 here: without
+	// asset_legacyPeerPoolToken this request is limited like any anonymous client. Retry it,
+	// honouring Retry-After, since a failed fetch leaves the SV peer's getdata unanswered.
+	reader, err := util.DoLocalServiceHTTPRequestBodyReaderWithRetry(s.ctx, url, legacyPeerPoolHeaders(s.settings))
 	if err != nil {
 		sp.server.logger.Errorf("Unable to fetch requested block %v: %v", hash, err)
 
@@ -2041,7 +2068,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
-	if banEnd, ok := state.banned.Get(host); ok {
+	if banEnd, ok := state.banned.Get(bannedHostKey(host)); ok {
 		if time.Now().Before(banEnd) {
 			reason := fmt.Sprintf("Peer %s is banned for another %v", host, time.Until(banEnd))
 			sp.DisconnectWithWarning(reason)
@@ -2050,7 +2077,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		}
 
 		s.logger.Infof("Peer %s is no longer banned", host)
-		state.banned.Delete(host)
+		state.banned.Delete(bannedHostKey(host))
 	}
 
 	// check whether we are already connected to this peer
@@ -2229,7 +2256,7 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 
 	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, cfg.BanDuration)
 
-	state.banned.Set(host, time.Now().Add(cfg.BanDuration))
+	state.banned.Set(bannedHostKey(host), time.Now().Add(cfg.BanDuration))
 
 	// banList.Add publishes the ban event itself, without blocking. Never send
 	// one from here as well: this runs on the peer loop, and a blocking send on
@@ -2240,48 +2267,30 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 	}
 }
 
-// handleBanPeerForDurationMsg deals with banning peers for a specific duration.  It is invoked from the
-// peerHandler goroutine.
-func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, banUntil int64) {
-	host, _, err := net.SplitHostPort(sp.Addr())
-	if err != nil {
-		sp.server.logger.Debugf(cantSplitBanPeerMsg, sp.Addr(), err)
-		return
-	}
-
-	direction := directionString(sp.Inbound())
-
-	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, banUntil)
-
-	// convert int64 to time.Time
-	banUntilTime := time.Unix(banUntil, 0)
-
-	state.banned.Set(host, banUntilTime)
-
-	// banList.Add publishes the ban event; see handleBanPeerMsg.
-	err = s.banList.Add(sp.ctx, host, banUntilTime)
-	if err != nil {
-		s.logger.Errorf("Failed to add ban for peer %s: %v", host, err)
-	}
-}
-
-// handleUnbanPeerMsg deals with un-banning peers.  It is invoked from the
-// peerHandler goroutine.
+// handleUnbanPeerMsg lifts a host from the peer loop's own ban list. It is invoked from the
+// peerHandler goroutine. UnbanPeer has already removed the address from the shared ban list.
 func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
-	host, _, err := net.SplitHostPort(string(spAddr))
-	if err != nil {
-		s.logger.Errorf(cantSplitBanPeerMsg, spAddr, err)
-		return
+	// setban sends an IP or a subnet, an IP:port is also accepted; only a bare host has an entry in
+	// state.banned, so deleting a subnet's key does nothing
+	host := string(spAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
 
 	s.logger.Infof("Un-banned peer %s ", host)
 
-	state.banned.Delete(host)
+	state.banned.Delete(bannedHostKey(host))
+}
 
-	err = s.banList.Remove(s.ctx, host)
-	if err != nil {
-		s.logger.Errorf("Failed to remove ban for peer %s: %v", host, err)
+// bannedHostKey is the key state.banned holds a host under: the IP's canonical text, so every
+// spelling of one IP (case, zero compression, an IPv4-mapped IPv6 form) finds the same entry.
+// Anything that is not an IP is used as given.
+func bannedHostKey(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
+
+	return host
 }
 
 // handleRelayInvMsg deals with relaying inventory to peers that are not already
@@ -2584,9 +2593,15 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 	case disconnectNodeMsg:
 		// Check inbound peers. We pass a nil callback since we don't
 		// require any additional actions on disconnect for inbound peers.
+		// Every match goes: a subnet ban covers more than one connection.
 		found := disconnectPeer(state.inboundPeers, msg.cmp, nil)
 		if found {
+			for found {
+				found = disconnectPeer(state.inboundPeers, msg.cmp, nil)
+			}
+
 			msg.reply <- nil
+
 			return
 		}
 
@@ -2599,6 +2614,23 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			for found {
 				found = disconnectPeer(state.outboundPeers, msg.cmp, nil)
 			}
+			msg.reply <- nil
+
+			return
+		}
+
+		// Check persistent (addnode) peers: a ban covers them too. The connection
+		// manager redials a permanent request after its retry delay; the first
+		// redial that connects is refused by outboundPeerConnected, which removes
+		// the request. The peer is not redialled when the ban expires or is
+		// lifted: permanent requests come only from config at startup, so a
+		// banned addnode peer stays dropped until the node restarts.
+		found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+		if found {
+			for found {
+				found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+			}
+
 			msg.reply <- nil
 
 			return
@@ -2949,9 +2981,6 @@ out:
 		// Peer to ban.
 		case p := <-s.banPeers:
 			s.handleBanPeerMsg(state, p)
-		// Peer to ban for duration.
-		case p := <-s.banPeerForDuration:
-			s.handleBanPeerForDurationMsg(state, p.peer, p.until)
 
 		// Peer to unban.
 		case p := <-s.unbanPeer:
@@ -3555,7 +3584,6 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		newPeers:             make(chan *serverPeer, cfg.MaxPeers),
 		donePeers:            make(chan *serverPeer, cfg.MaxPeers),
 		banPeers:             make(chan *serverPeer, cfg.MaxPeers),
-		banPeerForDuration:   make(chan *banPeerForDurationMsg, cfg.MaxPeers),
 		unbanPeer:            make(chan unbanPeerReq, cfg.MaxPeers),
 		query:                make(chan interface{}),
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
@@ -3589,14 +3617,16 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		ctx,
 		logger,
 		tSettings,
-		blockchainClient,
-		validationClient,
-		utxoStore,
-		subtreeStore,
-		tempStore,
-		subtreeValidation,
-		blockValidation,
-		blockAssembly,
+		netsync.Dependencies{
+			BlockchainClient:  blockchainClient,
+			ValidationClient:  validationClient,
+			UtxoStore:         utxoStore,
+			SubtreeStore:      subtreeStore,
+			TempStore:         tempStore,
+			SubtreeValidation: subtreeValidation,
+			BlockValidation:   blockValidation,
+			BlockAssembly:     blockAssembly,
+		},
 		&netsync.Config{
 			PeerNotifier:            &s,
 			ChainParams:             s.settings.ChainCfgParams,
@@ -4162,9 +4192,10 @@ func (s *server) handleBanEvent(ctx context.Context, event p2p.BanEvent) {
 		return s.banList.IsBanned(sp.Addr())
 	}
 
-	// One request disconnects one inbound peer, or every matching outbound
-	// peer, and answers "peer not found" once nothing matches. A subnet ban can
-	// cover several peers, so ask until nothing is left. Most bans cover no
+	// One request disconnects every matching peer in the first of the inbound,
+	// outbound and persistent (addnode) lists that has one, and answers "peer
+	// not found" once nothing matches. A ban can cover peers in more than one
+	// list, so ask until nothing is left. Most bans cover no
 	// connected peer at all (the feeler bans hosts it only probed), so running
 	// out of matches is the normal outcome, not an error. Each round that
 	// matches removes its peers from the lists, so the loop ends.

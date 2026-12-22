@@ -1,0 +1,18 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -9414,13 +9414,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
+ 	}
+ 
+ 	if err := g.Wait(); err != nil {
+ 		return errors.NewProcessingError("error collecting remainder txs", err)
+ 	}
+ 
+-	if len(conflictingHashes) > 0 {
++	if len(conflictingHashes) > 0 && false { // mutant: children of a demoted transaction are not dropped from the remainder
+ 		if err := dropConflictingDescendants(ctx, remainderSubtrees, conflictingHashes, currentTxMap, workers); err != nil {
+ 			return err
+ 		}
+ 
+ 		// dropConflictingDescendants shrank each view in place, leaving a gap
+ 		// after each one. Move the views down, in order, so the remainder is

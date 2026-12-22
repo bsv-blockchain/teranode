@@ -1,11 +1,15 @@
 package ulogger_test
 
 import (
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // MockTestingT implements the TestingT interface for testing
@@ -41,6 +45,49 @@ func (m *MockTestingT) Helper() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.helper = true
+}
+
+// shutdownWaitsForLog reports whether a goroutine is blocked taking ErrorTestLogger's lock in
+// Shutdown, which it may only be while a log is in progress.
+func shutdownWaitsForLog() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(stack, "sync.(*RWMutex).Lock") && strings.Contains(stack, "ulogger.(*ErrorTestLogger).Shutdown") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// mockTWithCleanup is a MockTestingT that registers cleanups, as *testing.T does. With
+// logging set, Logf signals it and then blocks until release is closed.
+type mockTWithCleanup struct {
+	MockTestingT
+	cleanups []func()
+	logging  chan struct{}
+	release  chan struct{}
+}
+
+func (m *mockTWithCleanup) Logf(format string, args ...any) {
+	if m.logging != nil {
+		close(m.logging)
+		<-m.release
+	}
+
+	m.MockTestingT.Logf(format, args...)
+}
+
+func (m *mockTWithCleanup) Cleanup(fn func()) {
+	m.cleanups = append(m.cleanups, fn)
+}
+
+func (m *mockTWithCleanup) runCleanups() {
+	for i := len(m.cleanups) - 1; i >= 0; i-- {
+		m.cleanups[i]()
+	}
 }
 
 // Thread-safe getters for test assertions
@@ -365,6 +412,57 @@ func TestErrorf_CompleteCoverage(t *testing.T) {
 
 		assert.True(t, mockT.logCalled, "Logf should have been called")
 	})
+
+	// A goroutine its test leaves running may log after the test ends, when t.Logf races the
+	// testing package's own state, so the logger stops using t in the test's cleanup.
+	t.Run("after its test's cleanup", func(t *testing.T) {
+		mockT := &mockTWithCleanup{}
+		logger := ulogger.NewErrorTestLogger(mockT)
+
+		mockT.runCleanups()
+		logger.Errorf("error after the test ended")
+		logger.Fatalf("fatal after the test ended")
+
+		require.False(t, mockT.LogCalled(), "Logf must not be called after the test's cleanup")
+	})
+
+	for _, log := range []struct {
+		name string
+		call func(*ulogger.ErrorTestLogger, string, ...interface{})
+	}{
+		{"Errorf", (*ulogger.ErrorTestLogger).Errorf},
+		{"Fatalf", (*ulogger.ErrorTestLogger).Fatalf},
+	} {
+		t.Run("cleanup waits for a log in progress from "+log.name, func(t *testing.T) {
+			mockT := &mockTWithCleanup{logging: make(chan struct{}), release: make(chan struct{})}
+			logger := ulogger.NewErrorTestLogger(mockT)
+
+			go log.call(logger, "logged as the test ends")
+			<-mockT.logging
+
+			cleaned := make(chan struct{})
+
+			go func() {
+				mockT.runCleanups()
+				close(cleaned)
+			}()
+
+			deadline := time.After(10 * time.Second)
+
+			for !shutdownWaitsForLog() {
+				select {
+				case <-cleaned:
+					t.Fatal("the test's cleanup returned while Logf was still running")
+				case <-deadline:
+					t.Fatal("the test's cleanup never reached Shutdown")
+				case <-time.After(time.Millisecond):
+				}
+			}
+
+			close(mockT.release)
+			<-cleaned
+		})
+	}
 
 	t.Run("with formatted arguments", func(t *testing.T) {
 		mockT := &MockTestingT{}

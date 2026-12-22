@@ -76,6 +76,9 @@ func TestFailedBlockMovement_NeverReinstallsAnUnmappedSubtree(t *testing.T) {
 
 	for name := range mmapRestoreCases {
 		t.Run(name, func(t *testing.T) {
+			// each case runs in its own child process and temp dir
+			t.Parallel()
+
 			cmd := exec.Command(os.Args[0], "-test.run=^TestFailedBlockMovement_NeverReinstallsAnUnmappedSubtree$", "-test.v", "-test.count=1")
 			cmd.Env = append(os.Environ(), mmapRestoreChildEnv+"="+name)
 
@@ -232,6 +235,8 @@ func unheldRetiredAtEveryStep(f *stepRestoreFixture, keep []*subtreepkg.Subtree)
 // one step's worth of replaced subtrees and not one per block. A catch-up keeps
 // only the subtrees from before it, which its rollback puts back.
 func TestBlockMovement_ClosesEachStepsReplacedSubtrees(t *testing.T) {
+	t.Parallel()
+
 	t.Run("catch-up", func(t *testing.T) {
 		f := newStepRestoreFixture(t, stepRestoreOptions{opts: []Options{WithMmapDir(t.TempDir())}})
 		require.True(t, f.stp.currentSubtree.Load().IsMmapBacked(), "the fixture must use mmap subtrees")

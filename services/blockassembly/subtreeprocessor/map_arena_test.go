@@ -350,6 +350,8 @@ func TestSplitTxInpointsMap_AppendMetaInpointsRefusesUnsetParents(t *testing.T) 
 }
 
 func TestSplitTxInpointsMap_MoveTo(t *testing.T) {
+	t.Parallel()
+
 	src, dst := NewSplitTxInpointsMap(16), NewSplitTxInpointsMap(64)
 	want := make(map[chainhash.Hash]*subtreepkg.TxInpoints)
 
@@ -434,6 +436,8 @@ func TestSplitTxInpointsMap_MoveBucketFrom(t *testing.T) {
 }
 
 func TestSplitTxInpointsMap_ClearReusesArenaWithoutLeakingOldBytes(t *testing.T) {
+	t.Parallel()
+
 	m := NewSplitTxInpointsMap(4) // few buckets: every bucket sees every generation
 
 	for gen := uint64(0); gen < 6; gen++ {
@@ -474,6 +478,8 @@ func TestSplitTxInpointsMap_ClearReusesArenaWithoutLeakingOldBytes(t *testing.T)
 // the map and a plain Go map holding the same values, and requires the same
 // answer from every operation.
 func TestSplitTxInpointsMap_MatchesReferenceModel(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name    string
 		buckets uint16
@@ -556,6 +562,8 @@ func TestSplitTxInpointsMap_MatchesReferenceModel(t *testing.T) {
 // TestSplitTxInpointsMap_ResultsIndependentOfBucketsAndOrder pins that the
 // observable contents do not depend on the bucket count or the insertion order.
 func TestSplitTxInpointsMap_ResultsIndependentOfBucketsAndOrder(t *testing.T) {
+	t.Parallel()
+
 	const n = 2000
 
 	keys := make([]uint64, n)
@@ -665,6 +673,8 @@ func TestSplitTxInpointsMap_BulkInsertsMatchSetIfNotExists(t *testing.T) {
 // record of the key it asked for, never bytes of another record, a torn mix, or
 // a panic. Run with -race.
 func TestSplitTxInpointsMap_ConcurrentReadersNeverSeeAClearedRecord(t *testing.T) {
+	t.Parallel()
+
 	const (
 		keys        = 4000
 		generations = 40
@@ -1210,6 +1220,8 @@ func TestSplitTxInpointsMap_PanicWhileStoringReleasesTheBucket(t *testing.T) {
 // doubling chunks held up to twice what it used, which at steady state cost more
 // than the pointer map this replaced.
 func TestSplitTxInpointsMap_RefillAfterClearHasLittleSlack(t *testing.T) {
+	t.Parallel()
+
 	m := NewSplitTxInpointsMap(64)
 
 	fill := func() {

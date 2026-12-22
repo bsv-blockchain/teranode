@@ -180,19 +180,20 @@ func (s *SQL) blockIDByHash(ctx context.Context, blockHash *chainhash.Hash) (uin
 //   - The hash has no reservation: the id must not be reserved by another hash,
 //     and the sequence must already have issued it.
 //
-// The last rule exists because sweepStaleReservations deletes reservations older
-// than staleReservationSweepAge, so a caller can hold an id the sequence issued
-// whose reservation row is gone. Quick validation no longer does this: it always
-// takes its id from AssignBlockID.
+// The last rule exists because a caller can hold an id the sequence issued whose
+// reservation row is gone: an older build's sweep deleted reservations older than
+// staleReservationSweepAge, and a rewind or dropBlockIDReservation deletes one. Quick
+// validation no longer does this: it always takes its id from AssignBlockID.
 //
 // The check runs under slowPathMu but outside the INSERT's transaction. That is
 // enough to keep an accepted id free: ids come from a sequence and a reservation
 // never names an id the sequence already issued, so no other block can come to
 // hold the id between the check and the INSERT, and the INSERT's own unique
 // constraints still apply. It does not stop AssignBlockID re-reserving this hash
-// under a new id after the sweep while the check runs; that caller then gets an
-// id the committed row does not carry. That window needs a sweep and a concurrent
-// re-reservation of the same hash, and it existed before this check.
+// under a new id after its reservation is dropped while the check runs; that caller
+// then gets an id the committed row does not carry. That window needs a dropped
+// reservation and a concurrent re-reservation of the same hash, and it existed
+// before this check.
 func (s *SQL) checkCallerSuppliedBlockID(ctx context.Context, blockHash *chainhash.Hash, id uint64) (alreadyStored bool, err error) {
 	facts, err := s.callerSuppliedBlockIDFacts(ctx, blockHash, id)
 	if err != nil {
@@ -295,17 +296,17 @@ func hashString(b []byte) string {
 // durable one for blockHash, but only while either still names id. StoreBlock
 // calls it when it refuses a reserved id that is not above the parent's, so the
 // caller's next AssignBlockID takes a fresh id from the sequence, which is above
-// the parent. Without it every retry gets the same refused id until the age-based
-// sweep removes the row. Only a caller that asks AssignBlockID again benefits:
+// the parent. Without it every retry gets the same refused id, because the sweep
+// keeps a reservation of a block that is not stored. Only a caller that asks AssignBlockID again benefits:
 // block validation keeps block.ID on its *model.Block, so a fallback on the same
 // object resends the refused id, and the fresh one comes when the block is
 // decoded again.
 //
 // Transactions already stamped with the old id keep it, and that id ends with no
-// blocks row: the same outcome as a reservation the sweep removes. Another
-// process's in-memory copy cannot be reached from here and lapses after
-// blockIDReservationTTL. Best-effort: a failure is logged, and the sweep still
-// removes the durable row later.
+// blocks row. Another process's in-memory copy cannot be reached from here and
+// lapses after blockIDReservationTTL. Best-effort: a failure is logged. The sweep does
+// not remove the row; a later drop or a rewind can, and a valid store of the hash
+// without an id stays refused while it remains.
 func (s *SQL) dropBlockIDReservation(ctx context.Context, blockHash *chainhash.Hash, id uint64) {
 	s.blockIDReservationMu.Lock()
 	defer s.blockIDReservationMu.Unlock()
@@ -315,7 +316,7 @@ func (s *SQL) dropBlockIDReservation(ctx context.Context, blockHash *chainhash.H
 	}
 
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1 AND block_id = $2`, blockHash[:], id); err != nil {
-		s.logger.Warnf("[StoreBlock][%s] failed to drop stale block-id reservation %d, the sweep will remove it: %v", blockHash.String(), id, err)
+		s.logger.Warnf("[StoreBlock][%s] failed to drop stale block-id reservation %d; a later drop or a rewind can remove it: %v", blockHash.String(), id, err)
 	}
 }
 

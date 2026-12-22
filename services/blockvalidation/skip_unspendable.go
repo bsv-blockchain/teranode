@@ -10,7 +10,7 @@ import (
 // written to the UTXO store - during quick-validation catchup. It returns true only
 // when the UTXO lock is being skipped for this block (lockUTXOs == false, i.e. the
 // QuickValidateSkipUtxoLock optimization is active and there is therefore no
-// post-AddBlock unlock pass), the SkipUnspendableTxStorageDuringCatchup setting is on,
+// unlock pass before AddBlock), the SkipUnspendableTxStorageDuringCatchup setting is on,
 // and the transaction has no spendable outputs. Gating on lockUTXOs == false is the
 // safety invariant: skipping the create is only safe when the unlock pass is skipped
 // too, otherwise unlockSubtreeTransactions would fail on the missing record.

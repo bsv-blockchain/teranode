@@ -5,7 +5,10 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // BenchmarkAddTxBatchColumnar_Validation measures the overhead of the offset
@@ -108,5 +111,32 @@ func BenchmarkOffsetValidationLoop(b *testing.B) {
 			}
 		}
 		_ = bad
+	}
+}
+
+// BenchmarkRefuseUnpositioned measures the strict lane input check every handoff pays, over a
+// 1000-tx batch whose transactions all carry a valid position, the case that is admitted.
+func BenchmarkRefuseUnpositioned(b *testing.B) {
+	ba, _ := setupServer(&testing.T{})
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ba.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	const batchSize = 1000
+
+	nodes := make([]subtreepkg.Node, batchSize)
+	positions := make([]uint64, batchSize)
+
+	for i := range nodes {
+		nodes[i] = subtreepkg.Node{Hash: chainhash.Hash{byte(i), byte(i >> 8)}}
+		positions[i] = lane.Pack(3, uint64(i+1))
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		if err := ba.refuseUnpositioned("bench", nodes, positions); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -75,8 +75,12 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
-		return errors.NewStorageError("batch-remove from conflictingCs failed", err)
+	// Aerospike refuses a batch over its batch-max-requests, so the parents go in batches of at most
+	// maxBatchKeys, each sent with batchOperateWithin.
+	for start := 0; start < len(batchRecords); start += maxBatchKeys {
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
+			return errors.NewStorageError("batch-remove from conflictingCs failed after %d of %d parents", start, len(batchRecords), err)
+		}
 	}
 
 	// Per-record errors are recorded on each BatchRecordIfc. Missing parent

@@ -168,13 +168,15 @@ This blocking behavior ensures data integrity during startup and prevents race c
 - The Subtree Processor dequeues any transaction request (txReq) received in the previous section, and adds it to the latest (current) subtree.
 - If the current subtree is complete (i.e. if it has reached the target length, say 1M transactions), it sends the subtree to the server through an internal Go channel (newSubtreeChan).
 - The server then checks if the subtree already exists in the Subtree Store. Otherwise, the server persists the new subtree in the store with a specified (and settings-driven) TTL (Time-To-Live).
-- Finally, the server sends a notification to the BlockchainClient to announce the new subtree. This will be propagated to other nodes via the P2P service.
+- Finally, the server sends a notification to the BlockchainClient to announce the new subtree. This will be propagated to other nodes via the P2P service, unless the lag rule below holds it back.
+
+**Lag rule:** block assembly checks its peers' heights at most once a second, and holds each decision for that second. While the latest check found more than half of the node's connected, unbanned teranode peers that have reported a height more than 3 blocks above block assembly's tip, block assembly stores subtrees but announces none, periodic announcements included. BA-SUBTREE-027 in services/blockassembly/spec.md has the exact rule, including the cases where the check is skipped and the node announces anyway.
 
 **Periodic Subtree Announcements:**
 
 To ensure mining candidates remain up-to-date, the Subtree Processor implements a timer-based announcement mechanism:
 
-- Current subtree is announced at a minimum every 10 seconds (configurable)
+- Current subtree is announced at a minimum every 10 seconds (configurable), unless the lag rule above holds it back
 - This ensures miners receive updates even during low transaction periods
 - The timer triggers announcements of the current subtree state, regardless of completion status
 - Prevents stale mining candidates when transaction volume is low
@@ -385,8 +387,9 @@ The Block Assembly service implements real-time fork detection through the follo
 
     - Monitors the size of potential chain reorganizations, by the deeper of the two sides (blocks moved back and blocks moved forward)
     - Triggers a full reset of the block assembler instead of an in-place reorganization when either rule holds:
-        - the depth is at least the effective UTXO store block height retention (`GetUtxoStoreBlockHeightRetention()`: global retention plus the UTXO store adjustment), at any height. Spent transactions of a side chain are deleted at their height plus that retention, so the blocks being moved forward may already have lost them. A retention of 0 (pruning disabled) turns this rule off.
+        - the depth is at least the effective UTXO store block height retention (`GetUtxoStoreBlockHeightRetention()`: global retention plus the UTXO store adjustment), at any height. Spent transactions of a side chain are deleted at their stamp, their height plus that retention plus `utxostore_unminedTxRetention`, so the blocks being moved forward may already have lost them. A retention of 0 (pruning disabled) turns this rule off.
         - the depth is at least the coinbase maturity threshold (typically 100 blocks, `Settings.ChainCfgParams.CoinbaseMaturity`) and the current chain height is greater than 1000 blocks
+    - Halts instead of resetting when the blocks moved back reach the UTXO store retention. The pruner deletes a fully spent record once the tip reaches its stamp, its last spend or mined height plus the retention plus `utxostore_unminedTxRetention`, so a child keeps its parent for at least the retention after its own block, while the pruner runs at every height with parent preservation on (`pruner_skipPreserveParents` off, `utxostore_parentPreservationBlocks` above 0) on the Aerospike, SQL and Pebble stores; the utxoset store keeps its own retention. A reorg that moves back the retention or more may return transactions to the mempool whose parents are gone, and a reset would quietly drop them. While halted, block assembly serves no mining candidates, accepts no mining solutions, follows no further best-block changes and sets `teranode_blockassembly_deep_reorg_halted` to 1. Block validation waits for block assembly to be within `blockvalidation_maxBlocksBehindBlockAssembly` blocks (20 by default) of each block it validates, so once the chain is that far past the halted tip, block validation, legacy sync and the pruner stop too: the node stops following the chain until the operator acts. The halt does not fail the readiness check, because clients, `resetblockassembly` among them, reach block assembly through a Kubernetes Service that sends traffic only to ready pods. The halt is recorded in the blockchain state (`BlockAssemblerDeepReorgHalt`), so a restart stays halted. An operator lifts it with `teranode-cli resetblockassembly`, which reloads the mempool from the store and drops what it cannot find.
 
 The `BlockAssembler` keeps the node synchronized with the network by identifying and switching to the strongest chain (the one with the most accumulated proof of work), ensuring all nodes in the network converge on the same transaction history.
 

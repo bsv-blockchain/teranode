@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/stretchr/testify/require"
@@ -64,5 +65,13 @@ func TestBelowCheckpointCreateWidth(t *testing.T) {
 		}
 
 		require.Equal(t, 50*64, SpendAndCreateMultiWidthsFor(tSettings).Create)
+	})
+
+	t.Run("CallBound adds the spend wait and rollback as the stores resolve them", func(t *testing.T) {
+		tSettings := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{SpendRollbackTimeout: 15 * time.Second}}
+		require.Equal(t, 45*time.Second, SpendAndCreateMultiWidthsFor(tSettings).CallBound, "a zero wait takes its 30 s default")
+
+		tSettings.UtxoStore = settings.UtxoStoreSettings{SpendWaitTimeout: 10 * time.Second}
+		require.Equal(t, 130*time.Second, SpendAndCreateMultiWidthsFor(tSettings).CallBound, "a zero rollback takes its 120 s default")
 	})
 }

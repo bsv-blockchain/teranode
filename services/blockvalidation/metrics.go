@@ -46,11 +46,15 @@ var (
 	prometheusCatchupHeadersFetched *prometheus.CounterVec
 	prometheusCatchupErrors         *prometheus.CounterVec
 	prometheusCatchupActive         prometheus.Gauge
+	prometheusCatchupBlockDataGone  prometheus.Gauge
 	prometheusCatchupPeerHealthGate *prometheus.CounterVec
 
 	// prometheusRecoveredPanics counts the panics that the four BV-STARTUP-007 recovers caught,
 	// by path. The block hash and the stack are in the PANIC log line.
 	prometheusRecoveredPanics *prometheus.CounterVec
+
+	// prometheusBlockValidationQueuedKeeps counts queued blocks' subtree keeps, by result.
+	prometheusBlockValidationQueuedKeeps *prometheus.CounterVec
 
 	// catch-up subtree-data prefetch budget metrics. Aggregate counters with no block-hash
 	// label, for the cardinality reason recorded below; the block hash is in the log line
@@ -99,6 +103,11 @@ var (
 	// below-checkpoint outpoint-only path is active (setting on, height ≤ highest
 	// checkpoint). A rising rate indicates the fast path is in use during IBD.
 	prometheusBlockValidationOutpointOnlyBlocks prometheus.Counter
+
+	// quick-validation lane read-backs, at utxostore_laneMigration shadow: records whose lane
+	// position a batch read back, and transactions skipped as unspendable that it took as having
+	// no record without reading their positions.
+	prometheusBlockValidationQuickLaneRecords *prometheus.CounterVec
 
 	// quick-validation commit tail: per-step timings for commitBlock, the shared
 	// final commit for the quick-validation path.
@@ -271,6 +280,16 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusBlockValidationQuickLaneRecords = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "quick_lane_records_total",
+			Help:      "At utxostore_laneMigration shadow, quick validation's records by what it did for their lane positions after a batch: read_back counts the records of each read of lane positions that quick validation took before its deadline and that the UTXO store answered with no error, for the read or any of its records, a record not found included; these are records the batch found already written, by an earlier attempt or another route; without_record counts transactions skipped as unspendable that it counted as stored without a record, with no read of their positions. A batch that finds no record already written reads nothing back.",
+		},
+		[]string{"outcome"},
+	)
+
 	prometheusBlockValidationOutpointOnlyBlocks = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -370,6 +389,15 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusCatchupBlockDataGone = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "catchup_block_data_gone",
+			Help:      "Set to 1 when catchup stops because every peer it asked answered 404 for the subtree data of a block catchup needs. Set back to 0 when the tip moves past the block's parent, seen after a catchup or on a later catchup request. While it is 1 the node cannot get past that block until a peer serves its data; if none does, it needs a reseed. The block hash is in the logs.",
+		},
+	)
+
 	prometheusCatchupPrefetchBudgetParked = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -412,7 +440,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockvalidation",
 			Name:      "recovered_panics_total",
-			Help:      "Total number of panics recovered in block validation, by path: worker (priority-queue block worker), catchup (catchup consumer), kafka (Kafka block message handler), block_found (blockFoundCh worker), or one of three paths for goroutines that those start: catchup_fetch (catchup fetch and validate pipeline), block_validation (parallel work inside one block validation) or service (service start and startup sweeps). Each one is a bug in this node. The node continues to run, and the block hash and stack are in the PANIC log line.",
+			Help:      "Total number of panics recovered in block validation, by path: worker (priority-queue block worker), catchup (catchup consumer), kafka (Kafka block message handler), block_found (blockFoundCh worker, and the goroutines of a queued block's subtree keep), or one of three paths for goroutines that those start: catchup_fetch (catchup fetch and validate pipeline), block_validation (parallel work inside one block validation) or service (service start and startup sweeps). Each one is a bug in this node. The node continues to run, and the block hash and stack are in the PANIC log line.",
 		},
 		[]string{"path"},
 	)
@@ -420,6 +448,20 @@ func _initPrometheusMetrics() {
 	for _, path := range []string{recoveredPanicPathWorker, recoveredPanicPathCatchup, recoveredPanicPathKafka, recoveredPanicPathBlockFound,
 		recoveredPanicPathCatchupFetch, recoveredPanicPathBlockValidation, recoveredPanicPathService} {
 		prometheusRecoveredPanics.WithLabelValues(path)
+	}
+
+	prometheusBlockValidationQueuedKeeps = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "queued_subtree_keeps_total",
+			Help:      "Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by result: kept, not_checked (the header failed its check: its difficulty, target or timestamp, no more chain work than the best block, or a failed read or the 5 s check deadline), waiting (the parent is neither stored nor checked yet; the block is held, and counted again when its keep runs once the parent passes its check or is validated), dropped (a waiting block pushed out of the full hold, or listing more subtrees than it holds; its files keep their arrival height), not_bound (the first or last subtree file could not be read, or the fetched list failed the header's merkle binding), no_slot (the keep slot, or both binding slots, stayed taken past the 5 s wait), deadline (stopped before every subtree), store_failure or absent (a listed subtree had neither its subtree nor its to-check file in the store yet; files that arrive later keep their arrival height). A block the node does not keep can lose its subtree files to the pruner before it is validated.",
+		},
+		[]string{"result"},
+	)
+
+	for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent, queuedKeepResultWaiting, queuedKeepResultDropped} {
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(result)
 	}
 
 	// Initialize priority queue metrics

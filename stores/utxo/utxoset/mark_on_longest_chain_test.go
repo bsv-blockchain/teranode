@@ -5,7 +5,10 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +19,8 @@ import (
 // mined, and this call is how it fixes them. Until it existed the node could not start
 // at all once any such transaction was in the store.
 func TestMarkOnLongestChainClearsTheMempoolMarker(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	txs := mkStoredTxs(t, s, 700_000, 1_000, 4)
@@ -45,6 +50,8 @@ func TestMarkOnLongestChainClearsTheMempoolMarker(t *testing.T) {
 // un-mine path follows: the clock comes from the CURRENT tip, not from the height the
 // transaction was created at.
 func TestMarkOffLongestChainGivesAFreshClock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	txs := mkStoredTxs(t, s, 100, 1_000, 3)
@@ -74,6 +81,8 @@ func TestMarkOffLongestChainGivesAFreshClock(t *testing.T) {
 // committed, so an error cancels nothing. Marking off still reports it, because block assembly
 // would put that transaction back with no record behind it.
 func TestMarkOnLongestChainSkipsATransactionItDoesNotHold(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	known := mkStoredTxs(t, s, 700_000, 1_000, 1)[0]
@@ -99,6 +108,8 @@ func TestMarkOnLongestChainSkipsATransactionItDoesNotHold(t *testing.T) {
 // TestMarkOnLongestChainOnAnEmptyListIsANoOp, which is how block assembly calls it on the
 // ordinary path where nothing needs repairing.
 func TestMarkOnLongestChainOnAnEmptyListIsANoOp(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, nil, true))
@@ -110,6 +121,8 @@ func TestMarkOnLongestChainOnAnEmptyListIsANoOp(t *testing.T) {
 // writes the marker and nothing else; the rows recording which blocks contain the transaction
 // stay, because a chain switch cannot make "block 42 contains this transaction" false.
 func TestMarkOffLongestChainSetsTheMarkerAndLeavesContainmentAlone(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(700_150))
 
@@ -138,6 +151,8 @@ func TestMarkOffLongestChainSetsTheMarkerAndLeavesContainmentAlone(t *testing.T)
 // integer, whether the transaction is in one block or two. Nothing moves between tables any
 // more, so there is no single-block special case.
 func TestMarkOnLongestChainOnlyClearsTheMarker(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	one := mkTx(t, 1, 5_000)
@@ -170,6 +185,8 @@ func TestMarkOnLongestChainOnlyClearsTheMarker(t *testing.T) {
 // for, so the call must count it as reached rather than report it missing. Without this block
 // assembly's startup repair could not be re-run after an interrupted one.
 func TestMarkOnLongestChainCountsAContainedTransactionWithNoIdentityRowAsReached(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	tx := mkTx(t, 1, 5_000)
@@ -213,4 +230,115 @@ func TestMarkOffLongestChainReportsAndCountsAContainedTransactionWithNoIdentityR
 	require.Equal(t, before+1, testutil.ToFloat64(noIdentityReached.WithLabelValues("mark_off")),
 		"the ordinary transaction is counted, the coinbase is not")
 	require.Equal(t, 1, minedRows(t, s, ctx, tx), "and containment is untouched either way")
+}
+
+// BenchmarkMarkOnLongestChain is a reorg-sized mark: 10,000 unmined transactions, none locked, put
+// on the longest chain, with the running cap off (the marker only) and running (marker and locks).
+func BenchmarkMarkOnLongestChain(b *testing.B) {
+	s, ctx := benchStore(b)
+
+	hashes := make([]chainhash.Hash, 10_000)
+
+	for i := range hashes {
+		tx := benchTx(2)
+		_, err := s.Create(ctx, tx, 700_100)
+		require.NoError(b, err)
+
+		hashes[i] = *tx.TxIDChainHash()
+	}
+
+	for _, c := range []struct {
+		name      string
+		migration settings.LaneMigration
+	}{
+		{"cap off", settings.LaneMigrationOff},
+		{"cap runs", settings.LaneMigrationShadow},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			prev := s.settings.UtxoStore.LaneMigration
+			s.settings.UtxoStore.LaneMigration = c.migration
+
+			b.Cleanup(func() { s.settings.UtxoStore.LaneMigration = prev })
+
+			for range b.N {
+				b.StopTimer()
+				require.NoError(b, s.MarkTransactionsOnLongestChain(ctx, hashes, false))
+				b.StartTimer()
+
+				require.NoError(b, s.MarkTransactionsOnLongestChain(ctx, hashes, true))
+			}
+		})
+	}
+}
+
+// At lanes neither mark-on nor mark-off changes a marker: each keeps the height create gave
+// it, as Aerospike's marker does, and a hash the store does not hold is not reported.
+func TestMarkOnLongestChainKeepsTheMarkerAtLanes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	txs := mkStoredTxs(t, s, 100, 1_000, 2)
+
+	hs := make([]chainhash.Hash, 0, len(txs)+1)
+	for _, h := range txHashes(txs) {
+		hs = append(hs, *h)
+	}
+
+	before := make([]int32, 0, len(txs))
+	for _, tx := range txs {
+		before = append(before, *markerOf(t, s, ctx, tx))
+	}
+
+	// Not stored: mark-off reports it below lanes.
+	hs = append(hs, *mkTx(t, 1, 9_000).TxIDChainHash())
+
+	require.NoError(t, s.SetBlockHeight(5_000))
+	atLanes(t, s)
+
+	for _, on := range []bool{true, false} {
+		require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, hs, on), "on %t", on)
+
+		for i, tx := range txs {
+			got := markerOf(t, s, ctx, tx)
+			require.NotNil(t, got, "on %t", on)
+			require.Equal(t, before[i], *got, "on %t", on)
+		}
+	}
+}
+
+// A cap lock from strict shadow can survive the switch to lanes. Mark-on releases it so a
+// child can spend the transaction once its fork becomes the best chain.
+func TestMarkOnLongestChainAtLanesReleasesPreSwitchCapLock(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+	s.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, 700_100, utxo.WithLanePosition(lane.Pack(7, 1)))
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(parent), utxo.MinedBlockInfo{
+		BlockID: 42, BlockHeight: 700_101, OnLongestChain: false,
+	})
+	require.NoError(t, err)
+
+	locked, forkMined, err := s.LockUnmined(ctx, []chainhash.Hash{*parent.TxIDChainHash()})
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, locked)
+	require.Equal(t, locked, forkMined)
+
+	before := markerOf(t, s, ctx, parent)
+	require.NotNil(t, before)
+	atLanes(t, s)
+	require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, locked, true))
+	require.Equal(t, before, markerOf(t, s, ctx, parent), "lanes keeps the original marker")
+
+	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
+	require.NoError(t, err)
+	require.False(t, got.Locked)
+
+	child := mkSpender(t, parent, 0)
+	_, err = s.Create(ctx, child, 700_102, utxo.WithLanePosition(lane.Pack(7, 2)))
+	require.NoError(t, err)
+	_, err = spendOnly(ctx, s, child, 700_102)
+	require.NoError(t, err, "the best-chain parent's output is spendable")
 }

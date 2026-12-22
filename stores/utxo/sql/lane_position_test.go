@@ -23,42 +23,15 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/modules/postgres"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-// startLanePositionPostgres starts a Postgres container and returns its URL.
+// startLanePositionPostgres returns a fresh database on the shared PostgreSQL server
+// (see postgresTestURL).
 func startLanePositionPostgres(t *testing.T) *url.URL {
 	t.Helper()
 
-	ctx := context.Background()
-
-	pgContainer, err := postgres.Run(ctx,
-		"postgres:13",
-		postgres.WithDatabase("testdb"),
-		postgres.WithUsername("testuser"),
-		postgres.WithPassword("testpass"),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(5*time.Minute),
-		),
-	)
-	test.SkipIfContainerUnavailable(t, err)
-	t.Cleanup(func() {
-		assert.NoError(t, pgContainer.Terminate(ctx))
-	})
-
-	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
-	require.NoError(t, err)
-
-	dbURL, err := url.Parse(connStr)
-	require.NoError(t, err)
-
-	return dbURL
+	return postgresTestURL(t)
 }
 
 func lanePositionSettings(t *testing.T) *settings.Settings {
@@ -105,26 +78,27 @@ func TestLanePositionContractSQLite(t *testing.T) {
 	t.Run("returns", func(t *testing.T) { tests.LanePositionReturns(t, db, "sql", sqlLaneRules, sqlLaneRows(db)) })
 }
 
-// Every Postgres create path writes the lane position: the create batcher's
-// pipelined CTEs, a single CTE, and the plain per-row INSERT.
+// lanePostgresCreateVariants are the Postgres create paths: the create batcher's pipelined CTEs, a
+// single CTE, and the plain per-row INSERT.
+var lanePostgresCreateVariants = []struct {
+	name   string
+	tweaks func(*settings.Settings)
+}{
+	{"create batcher", func(*settings.Settings) {}},
+	{"single CTE", func(s *settings.Settings) { s.UtxoStore.StoreBatcherSize = 1 }},
+	{"plain insert", func(s *settings.Settings) {
+		s.UtxoStore.StoreBatcherSize = 1
+		s.UtxoStore.BatchSQLOperations = false
+	}},
+}
+
+// Every Postgres create path writes the lane position.
 func TestLanePositionContractPostgres(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
 
-	variants := []struct {
-		name   string
-		tweaks func(*settings.Settings)
-	}{
-		{"create batcher", func(*settings.Settings) {}},
-		{"single CTE", func(s *settings.Settings) { s.UtxoStore.StoreBatcherSize = 1 }},
-		{"plain insert", func(s *settings.Settings) {
-			s.UtxoStore.StoreBatcherSize = 1
-			s.UtxoStore.BatchSQLOperations = false
-		}},
-	}
-
-	for _, v := range variants {
+	for _, v := range lanePostgresCreateVariants {
 		t.Run(v.name, func(t *testing.T) {
 			dbURL := startLanePositionPostgres(t)
 
@@ -141,30 +115,79 @@ func TestLanePositionContractPostgres(t *testing.T) {
 	}
 }
 
-// BatchDecorate returns the lane position when the caller names it, and a Get
-// that does not name it leaves the field zero.
+// BatchDecorate and the validator's parent read return the lane position, the parent read says
+// whether the parent is a coinbase, and a Get that does not name the position leaves it zero, on
+// SQLite and on every Postgres create path.
 func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
-	ctx := context.Background()
-	db, _ := setup(ctx, t)
+	type backend struct {
+		name string
+		open func(t *testing.T) *Store
+	}
 
-	w := tests.BuildMultiWorkload(t, 0xe0, 1, 1)
-	w.StoreRoots(t, db, 10)
+	backends := []backend{{"sqlite", func(t *testing.T) *Store {
+		db, _ := setup(context.Background(), t)
 
-	want := lane.Pack(200, 12345)
+		return db
+	}}}
 
-	_, _, err := db.SpendAndCreate(ctx, w.Txs[0], 11, utxostore.WithLanePosition(want))
-	require.NoError(t, err)
+	if !testing.Short() {
+		for _, v := range lanePostgresCreateVariants {
+			backends = append(backends, backend{"postgres/" + v.name, func(t *testing.T) *Store {
+				tSettings := lanePositionSettings(t)
+				v.tweaks(tSettings)
 
-	hash := w.Txs[0].TxIDChainHash()
+				db, err := New(context.Background(), ulogger.TestLogger{}, tSettings, startLanePositionPostgres(t))
+				require.NoError(t, err)
 
-	items := []*utxostore.UnresolvedMetaData{{Hash: *hash, Idx: 0}}
-	require.NoError(t, db.BatchDecorate(ctx, items, fields.LanePosition))
-	require.NoError(t, items[0].Err)
-	require.Equal(t, want, items[0].Data.LanePosition)
+				return db
+			}})
+		}
+	}
 
-	md, err := db.Get(ctx, hash, fields.Fee)
-	require.NoError(t, err)
-	require.Equal(t, lane.None, md.LanePosition, "not read unless named")
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			db := b.open(t)
+
+			w := tests.BuildMultiWorkload(t, 0xe0, 1, 1)
+			w.StoreRoots(t, db, 10)
+
+			want := lane.Pack(200, 12345)
+
+			created, _, err := db.SpendAndCreate(ctx, w.Txs[0], 11, utxostore.WithLanePosition(want))
+			require.NoError(t, err)
+			require.Equal(t, want, created.LanePosition, "the create returns the position it wrote")
+
+			hash := w.Txs[0].TxIDChainHash()
+
+			items := []*utxostore.UnresolvedMetaData{{Hash: *hash, Idx: 0}}
+			require.NoError(t, db.BatchDecorate(ctx, items, fields.LanePosition))
+			require.NoError(t, items[0].Err)
+			require.Equal(t, want, items[0].Data.LanePosition)
+
+			parents, err := db.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *hash, Vout: 0}})
+			require.NoError(t, err)
+			require.NoError(t, parents[0].Err)
+			require.Equal(t, want, parents[0].LanePosition, "strict lane input needs the parent's position from this read")
+
+			// The lanes shadow counts a coinbase parent outside the coinbase lane apart, so the read
+			// must tell one from an ordinary parent.
+			coinbase := tests.BuildMultiWorkload(t, 0xe1, 1, 1).Roots[0]
+			_, err = db.Create(ctx, coinbase, 11, utxostore.WithSetCoinbase(true))
+			require.NoError(t, err)
+
+			parents, err = db.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *coinbase.TxIDChainHash(), Vout: 0}, {TxID: *hash, Vout: 0}})
+			require.NoError(t, err)
+			require.True(t, parents[0].IsCoinbase)
+			require.False(t, parents[1].IsCoinbase)
+
+			md, err := db.Get(ctx, hash, fields.Fee)
+			require.NoError(t, err)
+			require.Equal(t, lane.None, md.LanePosition, "not read unless named")
+		})
+	}
 }
 
 const oldSQLiteTransactionsTable = `
@@ -279,6 +302,8 @@ func TestLanePositionMigrationSQLite(t *testing.T) {
 }
 
 func TestLanePositionMigrationPostgres(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -302,12 +327,9 @@ func TestLanePositionMigrationPostgres(t *testing.T) {
 	require.NoError(t, oldDB.Close())
 }
 
-// On a database from before lane_position, an open transaction on transactions
-// keeps the ADD COLUMN from getting its lock. The store retries within
-// laneColumnMigrationLimit and then refuses to open, rather than waiting with
-// no deadline while every query on transactions queues behind it; a reader on
-// another connection is never held for long. Once the transaction ends, the
-// next attempt adds the column.
+// On a database from before lane_position, an open transaction on transactions keeps the ADD
+// COLUMN from its lock. The open fails at laneColumnMigrationLimit instead of waiting forever, and
+// an open still retrying when the transaction ends adds the column.
 func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
@@ -323,18 +345,29 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	_, err = oldDB.Exec(oldPostgresTransactionsTable)
 	require.NoError(t, err)
 
+	requireColumnMigrationBoundsTheLockWait(t, dbURL, oldDB, sqlLaneColumns[0], "bigint")
+}
+
+// requireColumnMigrationBoundsTheLockWait opens the store on a database missing column c while a
+// transaction holds a read lock on c's table. With a one-second migration limit the open fails within
+// a few seconds and a reader is never queued for long; an open still retrying when the holder ends
+// adds the column with type wantType.
+func requireColumnMigrationBoundsTheLockWait(t *testing.T, dbURL *url.URL, db *sql.DB, c sqlLaneColumn, wantType string) {
+	t.Helper()
+
 	saved := laneColumnMigrationLimit
 	t.Cleanup(func() { laneColumnMigrationLimit = saved })
 
-	holder, err := oldDB.Begin()
+	holder, err := db.Begin()
 	require.NoError(t, err)
 
-	_, err = holder.Exec(`SELECT count(*) FROM transactions`)
+	t.Cleanup(func() { _ = holder.Rollback() })
+
+	_, err = holder.Exec(`SELECT count(*) FROM ` + c.table)
 	require.NoError(t, err)
 
-	// A reader on its own connection, polling while the store retries. Each
-	// read may queue behind one ALTER attempt, so at most about the 200ms
-	// lock_timeout.
+	// A reader on its own connection, polling while the store retries. Each read may queue behind
+	// one ALTER attempt, so at most about the 200ms lock_timeout.
 	readerDone := make(chan time.Duration)
 
 	go func() {
@@ -344,7 +377,7 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 			started := time.Now()
 
 			var n int
-			if err := oldDB.QueryRow(`SELECT count(*) FROM transactions`).Scan(&n); err != nil {
+			if err := db.QueryRow(`SELECT count(*) FROM ` + c.table).Scan(&n); err != nil {
 				worst = time.Hour
 				break
 			}
@@ -358,13 +391,20 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	laneColumnMigrationLimit = time.Second
 	started := time.Now()
 
-	_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	// An open that waits on the holder fails here at the deadline, rather than hanging the run.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err = New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	elapsed := time.Since(started)
+
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "could not add lane_position column")
-	require.Less(t, time.Since(started), 30*time.Second)
+	require.Contains(t, err.Error(), "could not add "+c.column+" column")
+	// The limit, plus at most one 2s backoff and one last 200ms attempt.
+	require.GreaterOrEqual(t, elapsed, time.Second)
+	require.Less(t, elapsed, 5*time.Second)
 	require.Less(t, <-readerDone, time.Second)
 
-	// The holder ends while the store is retrying: the column goes in.
 	laneColumnMigrationLimit = time.Minute
 
 	go func() {
@@ -374,11 +414,11 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 
 	store, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	require.NoError(t, err)
+	require.Eventually(t, store.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
 
-	var columns int
-	require.NoError(t, oldDB.QueryRow(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'transactions' AND column_name = 'lane_position'`).Scan(&columns))
-	require.Equal(t, 1, columns)
-	require.NotNil(t, store)
+	var dataType string
+	require.NoError(t, db.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`, c.table, c.column).Scan(&dataType))
+	require.Equal(t, wantType, dataType)
 }
 
 // A conflicting create on the single-CTE path commits its record, then writes the parent links in a
@@ -452,6 +492,8 @@ func TestMarkRefusedCreate(t *testing.T) {
 // commits, the write TestLanePositionNotReturnedAfterAConflictLinkLockError replaces with a fault.
 // Without it the parent has no link to the child.
 func TestConflictingCreateOnTheSingleCTEPathLinksItsParent(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -483,21 +525,22 @@ func TestConflictingCreateOnTheSingleCTEPathLinksItsParent(t *testing.T) {
 	require.Equal(t, 1, links, "the parent links to its conflicting child")
 }
 
-// Once the lane columns exist, opening the store asks for no ACCESS EXCLUSIVE lock on outputs:
-// the catalog check skips the ALTER of spending_lane_position. A transaction that has only read
-// outputs holds ACCESS SHARE, which conflicts with ACCESS EXCLUSIVE alone. Without the check, the
-// ALTER ... IF NOT EXISTS would still queue for ACCESS EXCLUSIVE before finding the column, time
-// out after 200ms each try, and the open would fail at the one-second limit. (transactions is not
-// held here: an older migration's ALTER of conflict_owner takes it at every open, with no timeout.)
-func TestLaneColumnsOnACurrentSchemaTakeNoOutputsLock(t *testing.T) {
+// On a current schema, opening the store asks for no ACCESS EXCLUSIVE lock on outputs, transactions
+// or conflict_intents, so a transaction that has only read them (ACCESS SHARE) cannot stall the open.
+func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
 
 	dbURL := startLanePositionPostgres(t)
 
-	_, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	first, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	require.NoError(t, err)
+
+	// The first open builds px_transactions_conflicting in the background under the advisory lock
+	// the second open waits for. A concurrent index build waits for the reader's snapshot below, so
+	// a build still running when the reader starts would hold that lock until the test times out.
+	require.Eventually(t, first.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond, "the first open's index build ends before the reader starts")
 
 	reader, err := sql.Open("pgx", dbURL.String())
 	require.NoError(t, err)
@@ -509,7 +552,11 @@ func TestLaneColumnsOnACurrentSchemaTakeNoOutputsLock(t *testing.T) {
 
 	defer func() { _ = holder.Rollback() }()
 
-	_, err = holder.Exec(`SELECT count(*) FROM outputs`)
+	for _, table := range []string{"outputs", "transactions", "conflict_intents"} {
+		_, err = holder.Exec(`SELECT count(*) FROM ` + table)
+		require.NoError(t, err)
+	}
+	_, err = holder.Exec(holderWriteSQL)
 	require.NoError(t, err)
 
 	saved := laneColumnMigrationLimit
@@ -517,9 +564,98 @@ func TestLaneColumnsOnACurrentSchemaTakeNoOutputsLock(t *testing.T) {
 
 	laneColumnMigrationLimit = time.Second
 
-	store, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	// A lock wait on the current schema would exhaust this context.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	store, err := New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	require.NoError(t, err)
-	require.NoError(t, store.PrepareLaneSchema(context.Background()))
+	require.NoError(t, store.PrepareLaneSchema(ctx))
+}
+
+// holderWriteSQL writes a row to transactions and to outputs, so the transaction holding it keeps
+// ROW EXCLUSIVE on both tables, which blocks the SHARE lock a CREATE INDEX asks for.
+const holderWriteSQL = `WITH t AS (INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes) VALUES (decode(repeat('aa', 32), 'hex'), 1, 0, 0, 100) RETURNING id)
+	INSERT INTO outputs (transaction_id, idx, locking_script, satoshis, coinbase_spending_height, utxo_hash) SELECT id, 0, '\x51'::bytea, 1, 0, decode(repeat('bb', 32), 'hex') FROM t`
+
+// On a database missing one of the indexes, a writer on its table keeps CREATE INDEX from its lock:
+// the open fails at laneColumnMigrationLimit, and the next open after the writer ends builds it.
+func TestTransactionsIndexMigrationPostgresBoundsTheLockWait(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	for _, index := range []string{"ux_transactions_hash", "px_unmined_since_transactions", "ux_transactions_delete_at_height", "px_outputs_unspent_by_parent"} {
+		t.Run(index, func(t *testing.T) {
+			dbURL := startLanePositionPostgres(t)
+			first, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			require.NoError(t, err)
+			require.Eventually(t, first.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
+			admin, err := sql.Open("pgx", dbURL.String())
+			require.NoError(t, err)
+			defer func() { require.NoError(t, admin.Close()) }()
+
+			_, err = admin.Exec(`DROP INDEX ` + index)
+			require.NoError(t, err)
+
+			holder, err := admin.Begin()
+			require.NoError(t, err)
+			defer func() { _ = holder.Rollback() }()
+			_, err = holder.Exec(holderWriteSQL)
+			require.NoError(t, err)
+
+			saved := laneColumnMigrationLimit
+			t.Cleanup(func() { laneColumnMigrationLimit = saved })
+			laneColumnMigrationLimit = time.Second
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			started := time.Now()
+			_, err = New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			elapsed := time.Since(started)
+			require.ErrorContains(t, err, "could not create "+index+" index")
+			require.GreaterOrEqual(t, elapsed, time.Second)
+			require.Less(t, elapsed, 5*time.Second)
+
+			require.NoError(t, holder.Rollback())
+			laneColumnMigrationLimit = time.Minute
+			_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			require.NoError(t, err)
+
+			var exists bool
+			require.NoError(t, admin.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, index).Scan(&exists))
+			require.True(t, exists)
+		})
+	}
+}
+
+// On a current schema with conflict_owner or recovery dropped, opening the store bounds its wait for
+// the table lock the same way as for the lane columns.
+func TestConflictColumnsMigrationPostgresBoundsTheLockWait(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	dbURL := startLanePositionPostgres(t)
+
+	first, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	require.NoError(t, err)
+	require.Eventually(t, first.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
+	admin, err := sql.Open("pgx", dbURL.String())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, admin.Close()) }()
+
+	for _, c := range []sqlLaneColumn{conflictOwnerColumn, conflictRecoveryColumn} {
+		t.Run(c.column, func(t *testing.T) {
+			_, err := admin.Exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
+			require.NoError(t, err)
+
+			requireColumnMigrationBoundsTheLockWait(t, dbURL, admin, c, "bytea")
+		})
+	}
 }
 
 // sqlLaneColumnsWant is every lane column of the SQL store, written out here rather than read
@@ -684,6 +820,8 @@ func TestPrepareLaneSchemaRestoresColumnsSQLite(t *testing.T) {
 }
 
 func TestPrepareLaneSchemaRestoresColumnsPostgres(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}

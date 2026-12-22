@@ -62,6 +62,11 @@ type Options struct {
 
 	// SortWorkers bounds the goroutines sorting a buffer; 0 means GOMAXPROCS.
 	SortWorkers int
+	// WithPositions carries each transaction's own lane position (util/lane)
+	// through the sort, at utxostore_laneMigration shadow: 8 bytes more per
+	// buffered record and per record in a run. When false, every drained
+	// transaction gets position 0, and nothing is buffered or written for it.
+	WithPositions bool
 }
 
 // record is one buffered transaction. seq is its position in the buffer at
@@ -82,11 +87,15 @@ type batchBuf struct {
 	recs  []record
 	arena []byte
 	offs  []uint64
+	// positions[seq] is the lane position of the record with seq i, only used
+	// WithPositions.
+	positions []uint64
 }
 
 func (b *batchBuf) reset(withInpoints bool) {
 	b.recs = b.recs[:0]
 	b.arena = b.arena[:0]
+	b.positions = b.positions[:0]
 
 	if withInpoints {
 		b.offs = append(b.offs[:0], 0)
@@ -95,7 +104,17 @@ func (b *batchBuf) reset(withInpoints bool) {
 
 // bytes is the memory the buffered records and their inpoints take.
 func (b *batchBuf) bytes() int {
-	return len(b.recs)*recordSize + len(b.arena) + len(b.offs)*8
+	return len(b.recs)*recordSize + len(b.arena) + len(b.offs)*8 + len(b.positions)*8
+}
+
+// position returns the lane position of the record with seq, or 0 when the
+// buffer keeps none.
+func (b *batchBuf) position(seq uint32) uint64 {
+	if int(seq) >= len(b.positions) {
+		return 0
+	}
+
+	return b.positions[seq]
 }
 
 func (b *batchBuf) inpoints(seq uint32) []byte {
@@ -243,6 +262,12 @@ func (s *Sorter) buffered() int {
 // created WithInpoints; nil means no inpoints. validatedHeight, the height the
 // transaction was validated at (0 when unknown), comes back with it from Drain.
 func (s *Sorter) Add(createdAt int64, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, validatedHeight uint32) error {
+	return s.AddAt(createdAt, node, inpoints, validatedHeight, 0)
+}
+
+// AddAt is Add for a transaction with its own lane position, which is ignored
+// unless the sorter was created WithPositions; 0 means none.
+func (s *Sorter) AddAt(createdAt int64, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, validatedHeight uint32, position uint64) error {
 	if s.drained {
 		return errors.NewProcessingError("unminedsort: Add after Drain")
 	}
@@ -266,6 +291,10 @@ func (s *Sorter) Add(createdAt int64, node subtreepkg.Node, inpoints *subtreepkg
 		}
 
 		b.offs = append(b.offs, uint64(len(b.arena)))
+	}
+
+	if s.opts.WithPositions {
+		b.positions = append(b.positions, position)
 	}
 
 	if len(s.dirs) > 0 && (len(b.recs) >= s.opts.BufferRecords || b.bytes() >= s.bufferBytes) {
@@ -408,6 +437,10 @@ func (s *Sorter) writeRun(b *batchBuf, path string) error {
 			scratch = append(scratch, inp...)
 		}
 
+		if s.opts.WithPositions {
+			scratch = binary.LittleEndian.AppendUint64(scratch, b.position(rec.seq))
+		}
+
 		prev = rec.createdAt
 
 		if _, err = w.Write(scratch); err != nil {
@@ -498,6 +531,7 @@ type entry struct {
 	node            subtreepkg.Node
 	inpoints        []byte
 	validatedHeight uint32
+	position        uint64
 }
 
 type fileSource struct {
@@ -507,19 +541,20 @@ type fileSource struct {
 	prev  int64
 	inp   []byte
 	withI bool
+	withP bool
 
 	// want is the record count from the run's header; read counts the
 	// records read so far.
 	want, read uint64
 }
 
-func openFileSource(path string, withInpoints bool) (*fileSource, error) {
+func openFileSource(path string, withInpoints, withPositions bool) (*fileSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errors.NewStorageError("unminedsort: opening run %s", path, err)
 	}
 
-	fs := &fileSource{f: f, r: bufio.NewReaderSize(f, ioBufferSize), withI: withInpoints}
+	fs := &fileSource{f: f, r: bufio.NewReaderSize(f, ioBufferSize), withI: withInpoints, withP: withPositions}
 
 	var header [runHeaderSize]byte
 	if _, err = io.ReadFull(fs.r, header[:]); err != nil {
@@ -590,6 +625,17 @@ func (fs *fileSource) next() (bool, error) {
 		}
 	}
 
+	fs.cur.position = 0
+
+	if fs.withP {
+		var b [8]byte
+		if _, err = io.ReadFull(fs.r, b[:]); err != nil {
+			return false, fs.readErr(err)
+		}
+
+		fs.cur.position = binary.LittleEndian.Uint64(b[:])
+	}
+
 	fs.read++
 
 	return true, nil
@@ -629,6 +675,8 @@ func (ms *memSource) next() (bool, error) {
 	if ms.withI {
 		ms.cur.inpoints = ms.b.inpoints(rec.seq)
 	}
+
+	ms.cur.position = ms.b.position(rec.seq)
 
 	return true, nil
 }
@@ -696,6 +744,130 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 		batchSize = 1
 	}
 
+	// The batch buffers below are allocated up front, so size them for what
+	// there is to emit. A batch size above Len() gives the same batches either
+	// way, but would allocate for records that do not exist (about 1.3 GB at
+	// the 10M blockassembly_unminedLoadingBatchSize default, even when empty).
+	if n := s.Len(); batchSize > n {
+		batchSize = max(n, 1)
+	}
+
+	pairs := make([]txPair, 0, batchSize)
+	ptrs := make([]*utxo.UnminedTransaction, 0, batchSize)
+	heights := make([]uint32, 0, batchSize)
+
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		ptrs = ptrs[:0]
+		for i := range pairs {
+			pairs[i].tx.Node = &pairs[i].node
+			ptrs = append(ptrs, &pairs[i].tx)
+		}
+
+		err := fn(ptrs, heights)
+		pairs = pairs[:0]
+		heights = heights[:0]
+
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	err := s.merge(func(e *entry) error {
+		if len(pairs) >= batchSize && e.createdAt != int64(pairs[len(pairs)-1].tx.CreatedAt) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+
+		inpoints, err := e.decodeInpoints()
+		if err != nil {
+			return err
+		}
+
+		pairs = append(pairs, txPair{
+			tx: utxo.UnminedTransaction{
+				TxInpoints:   inpoints,
+				CreatedAt:    int(e.createdAt),
+				LanePosition: e.position,
+			},
+			node: e.node,
+		})
+		heights = append(heights, e.validatedHeight)
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(pairs) > 0 {
+		return flush()
+	}
+
+	return nil
+}
+
+// scanCheckEvery is how many records Scan emits between checks of its context.
+const scanCheckEvery = 1 << 16
+
+// Scan calls fn with every added transaction in the order Drain emits them,
+// without consuming them: it may be called any number of times before Drain,
+// and reads the spilled runs again each time. fn must not retain tx or its
+// Node after it returns, as both are reused for the next transaction; its
+// TxInpoints is a fresh allocation and may be retained. Each transaction's
+// CreatedAt and LanePosition are set; its validated height is not passed.
+func (s *Sorter) Scan(ctx context.Context, fn func(tx *utxo.UnminedTransaction) error) error {
+	if s.drained {
+		return errors.NewProcessingError("unminedsort: Scan after Drain")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := s.waitSpill(); err != nil {
+		return err
+	}
+
+	var (
+		pair txPair
+		n    int
+	)
+
+	pair.tx.Node = &pair.node
+
+	return s.merge(func(e *entry) error {
+		if n++; n%scanCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
+		inpoints, err := e.decodeInpoints()
+		if err != nil {
+			return err
+		}
+
+		pair.node = e.node
+		pair.tx.TxInpoints = inpoints
+		pair.tx.CreatedAt = int(e.createdAt)
+		pair.tx.LanePosition = e.position
+
+		return fn(&pair.tx)
+	})
+}
+
+// merge reads every added transaction, from the spilled runs and the buffer
+// being filled, and calls emit with each in (CreatedAt, insertion) order. The
+// entry is reused for the next transaction. It checks that it read every
+// transaction added before it returns.
+func (s *Sorter) merge(emit func(e *entry) error) error {
 	srcs := make([]source, 0, len(s.runs)+1)
 
 	defer func() {
@@ -705,7 +877,7 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 	}()
 
 	for _, path := range s.runs {
-		fs, err := openFileSource(path, s.opts.WithInpoints)
+		fs, err := openFileSource(path, s.opts.WithInpoints, s.opts.WithPositions)
 		if err != nil {
 			return err
 		}
@@ -732,61 +904,16 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 
 	heap.Init(rm)
 
-	pairs := make([]txPair, 0, batchSize)
-	ptrs := make([]*utxo.UnminedTransaction, 0, batchSize)
-	heights := make([]uint32, 0, batchSize)
 	emitted := 0
-
-	flush := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		ptrs = ptrs[:0]
-		for i := range pairs {
-			pairs[i].tx.Node = &pairs[i].node
-			ptrs = append(ptrs, &pairs[i].tx)
-		}
-
-		err := fn(ptrs, heights)
-		pairs = pairs[:0]
-		heights = heights[:0]
-
-		return err
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
 	for rm.Len() > 0 {
 		top := rm.h[0]
-		e := srcs[top].current()
-
-		if len(pairs) >= batchSize && e.createdAt != int64(pairs[len(pairs)-1].tx.CreatedAt) {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-
-		inpoints := &subtreepkg.TxInpoints{}
-		if len(e.inpoints) > 0 {
-			var err error
-			if *inpoints, err = subtreepkg.NewTxInpointsFromBytes(e.inpoints); err != nil {
-				return errors.NewProcessingError("unminedsort: decoding inpoints for %s", e.node.Hash, err)
-			}
-		}
 
 		emitted++
 
-		pairs = append(pairs, txPair{
-			tx: utxo.UnminedTransaction{
-				TxInpoints: inpoints,
-				CreatedAt:  int(e.createdAt),
-			},
-			node: e.node,
-		})
-		heights = append(heights, e.validatedHeight)
+		if err := emit(srcs[top].current()); err != nil {
+			return err
+		}
 
 		ok, err := srcs[top].next()
 		if err != nil {
@@ -801,16 +928,27 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 	}
 
 	// Every source ended cleanly; check nothing went missing between Add and
-	// here before the last batch goes out.
+	// here.
 	if emitted != s.Len() {
 		return errors.NewProcessingError("unminedsort: drained %d of %d transactions", emitted, s.Len())
 	}
 
-	if len(pairs) > 0 {
-		return flush()
+	return nil
+}
+
+// decodeInpoints returns the entry's inpoints as a fresh TxInpoints, empty when
+// it carries none.
+func (e *entry) decodeInpoints() (*subtreepkg.TxInpoints, error) {
+	inpoints := &subtreepkg.TxInpoints{}
+
+	if len(e.inpoints) > 0 {
+		var err error
+		if *inpoints, err = subtreepkg.NewTxInpointsFromBytes(e.inpoints); err != nil {
+			return nil, errors.NewProcessingError("unminedsort: decoding inpoints for %s", e.node.Hash, err)
+		}
 	}
 
-	return nil
+	return inpoints, nil
 }
 
 // Close removes the sorter's run files. It is safe to call more than once.

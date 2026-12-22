@@ -96,7 +96,7 @@ type blockStreamBuilder struct {
 	// c753d2e46 had to add it back (model/check_duplicate_txs.go), so a
 	// constructor that lets an integrator silently skip it reintroduces the same
 	// fault by a different door.
-	dedup txmap.TxMap
+	dedup dedupPutter
 
 	// recentOutputs maps a transaction seen earlier in THIS block to its
 	// outputs, so a child spending one can be extended without a store lookup.
@@ -115,6 +115,10 @@ type blockStreamBuilder struct {
 	recentOrder []chainhash.Hash
 	// recentLimit is how many transactions' outputs are remembered at once.
 	recentLimit int
+	// recentOutputLimit is how many outputs are remembered at once, across those
+	// transactions, and recentOutputCount how many are held now.
+	recentOutputLimit int
+	recentOutputCount int
 }
 
 // streamExtendWindow is how many recent transactions' outputs the builder keeps
@@ -123,15 +127,28 @@ type blockStreamBuilder struct {
 // re-extending, which it does for out-of-block parents anyway.
 const streamExtendWindow = 4096
 
+// streamExtendOutputWindow bounds the same window in outputs. The transaction
+// bound alone let 4,096 fan-out transactions of up to 200,000 outputs each stay
+// live: 4.1 to 4.5 GB across the streams on mainnet-aero on 2026-12-06, which
+// held the heap at the process limit. One such transaction still fits.
+const streamExtendOutputWindow = 1 << 18
+
+// dedupPutter is the one call the builder makes on its duplicate-transaction map. Any txmap.TxMap
+// satisfies it, and so does the pipeline sink's pipelineDedupMap, which is deliberately not a
+// txmap.TxMap (see its doc comment).
+type dedupPutter interface {
+	Put(hash chainhash.Hash, value uint64) error
+}
+
 // newBlockStreamBuilder prepares a builder for a block declaring txCount
 // transactions, including its coinbase, partitioned into subtrees of at most
 // maxItems leaves. dedup rejects a block carrying the same transaction twice; it
-// may be an in-memory map or the disk-backed one, both of which satisfy
-// txmap.TxMap, and the pipeline does not care which is in use. dedup must not be
+// may be an in-memory map, the disk-backed one or the pipeline sink's map that
+// moves from one to the other, and the builder does not care which is in use. dedup must not be
 // nil: a nil map would silently disable the CVE-2012-2459 duplicate-transaction
 // check, so the constructor refuses it outright instead of letting a hurried
 // caller reach for nil.
-func newBlockStreamBuilder(txCount, maxItems int, coinbase *bt.Tx, emit subtreeEmitFunc, dedup txmap.TxMap, opts ...builderOption) (*blockStreamBuilder, error) {
+func newBlockStreamBuilder(txCount, maxItems int, coinbase *bt.Tx, emit subtreeEmitFunc, dedup dedupPutter, opts ...builderOption) (*blockStreamBuilder, error) {
 	if coinbase == nil {
 		return nil, errors.NewProcessingError("[blockStreamBuilder] no coinbase transaction")
 	}
@@ -177,6 +194,8 @@ func newBlockStreamBuilder(txCount, maxItems int, coinbase *bt.Tx, emit subtreeE
 		subtreeHashes: make([]chainhash.Hash, 0, count),
 		dedup:         dedup,
 		recentLimit:   streamExtendWindow,
+
+		recentOutputLimit: streamExtendOutputWindow,
 	}
 
 	for _, opt := range opts {
@@ -506,17 +525,32 @@ func (b *blockStreamBuilder) extendFromBlock(tx *bt.Tx) bool {
 }
 
 // rememberOutputs records this transaction's outputs for the children that
-// follow it in this block, evicting the oldest once the window is full.
+// follow it in this block, evicting the oldest once the window is full in
+// transactions or in outputs. A transaction with more outputs than the whole
+// window is not remembered: its children are extended later, like any child
+// of a parent the window has dropped.
 func (b *blockStreamBuilder) rememberOutputs(txHash chainhash.Hash, tx *bt.Tx) {
+	if len(tx.Outputs) > b.recentOutputLimit {
+		return
+	}
+
 	if b.recentOutputs == nil {
 		b.recentOutputs = make(map[chainhash.Hash][]*bt.Output, b.recentLimit)
 	}
 
+	if previous, ok := b.recentOutputs[txHash]; ok {
+		// Not reachable past the duplicate check, but the count must not drift.
+		b.recentOutputCount -= len(previous)
+	}
+
 	b.recentOutputs[txHash] = spendableOutputs(tx.Outputs)
+	b.recentOutputCount += len(tx.Outputs)
 	b.recentOrder = append(b.recentOrder, txHash)
 
-	for len(b.recentOrder) > b.recentLimit {
-		delete(b.recentOutputs, b.recentOrder[0])
+	for len(b.recentOrder) > b.recentLimit || b.recentOutputCount > b.recentOutputLimit {
+		oldest := b.recentOrder[0]
+		b.recentOutputCount -= len(b.recentOutputs[oldest])
+		delete(b.recentOutputs, oldest)
 		b.recentOrder = b.recentOrder[1:]
 	}
 }

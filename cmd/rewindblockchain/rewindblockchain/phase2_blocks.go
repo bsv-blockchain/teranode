@@ -44,7 +44,7 @@ type blockIDReservationClearer interface {
 //
 // A block whose transactions were already stamped with a cleared reservation gets
 // a fresh id when it is validated again, which leaves the old id with no blocks
-// row: the same outcome as a reservation swept by age.
+// row, as any dropped reservation does.
 func (e *env) clearBlockIDReservations(ctx context.Context) error {
 	clearer, ok := e.blockchainStore.(blockIDReservationClearer)
 	if !ok {
@@ -76,31 +76,25 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("GetSubtrees", err)
 	}
 
+	// The block's proof file is its own, whichever of its subtrees another block shares. It goes
+	// before anything else of the block's, at every utxostore_laneMigration setting, since a node set
+	// back to off can still hold one. From shadow on a failed delete stops the rewind, so it changes
+	// nothing and a rerun starts again; at off it is logged, as a lane bitmaps file's is.
+	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+		if e.settings != nil && e.settings.UtxoStore.LaneMigration.Stamps() {
+			return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
+		}
+
+		e.logger.Warnf("deleting the proof file of block %s failed, the rewind goes on with lanes off: %v", bl.hash.String(), delErr)
+	}
+
 	collector := newRemovalCollector()
 
-	// Iterate subtrees in REVERSE, nodes in REVERSE. Skip the coinbase
-	// placeholder at subtree 0 index 0 (handled separately via block.CoinbaseTx).
-	for si := len(subtrees) - 1; si >= 0; si-- {
-		st := subtrees[si]
-		if st == nil {
-			continue
-		}
-
-		for ni := len(st.Nodes) - 1; ni >= 0; ni-- {
-			node := st.Nodes[ni]
-
-			if si == 0 && ni == 0 {
-				continue
-			}
-			if node.Hash.Equal(subtree.CoinbasePlaceholderHashValue) {
-				continue
-			}
-
-			hash := node.Hash
-			if _, err = e.deleteTxWithParents(ctx, &hash, pf, collector); err != nil {
-				return err
-			}
-		}
+	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
+		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector)
+		return delErr
+	}); err != nil {
+		return err
 	}
 
 	if block.CoinbaseTx != nil {
@@ -121,6 +115,36 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("DeleteBlock", err)
 	}
 	e.stats.BlocksDeleted++
+
+	return nil
+}
+
+// forEachBlockTx calls fn for every transaction of a block's subtrees except the coinbase, in the
+// order rewindOneBlock deletes them: subtrees in reverse, nodes in reverse. The coinbase placeholder
+// at subtree 0 index 0 is skipped; the coinbase itself is handled through block.CoinbaseTx.
+func forEachBlockTx(subtrees []*subtree.Subtree, fn func(hash *chainhash.Hash) error) error {
+	for si := len(subtrees) - 1; si >= 0; si-- {
+		st := subtrees[si]
+		if st == nil {
+			continue
+		}
+
+		for ni := len(st.Nodes) - 1; ni >= 0; ni-- {
+			node := st.Nodes[ni]
+
+			if si == 0 && ni == 0 {
+				continue
+			}
+			if node.Hash.Equal(subtree.CoinbasePlaceholderHashValue) {
+				continue
+			}
+
+			hash := node.Hash
+			if err := fn(&hash); err != nil {
+				return err
+			}
+		}
+	}
 
 	return nil
 }

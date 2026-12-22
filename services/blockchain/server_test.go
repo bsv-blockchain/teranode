@@ -30,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
@@ -3764,4 +3765,72 @@ func TestResolvePeerRegistryTTL_LeavesValidValueAlone(t *testing.T) {
 
 	require.Equal(t, 7*time.Minute, got)
 	require.Empty(t, logger.warnings)
+}
+
+// deadlineRecordingStore records whether each blob-deletion call reached the store with a deadline.
+type deadlineRecordingStore struct {
+	*blockchain_store.MockStore
+
+	scheduleDeadline, extendDeadline bool
+	scheduleBy, extendBy             time.Time
+}
+
+func (s *deadlineRecordingStore) ScheduleBlobDeletion(ctx context.Context, _ *sql.ScheduleRequest) (int64, error) {
+	s.scheduleBy, s.scheduleDeadline = ctx.Deadline()
+
+	return 1, nil
+}
+
+func (s *deadlineRecordingStore) ExtendBlobDeletion(ctx context.Context, _ []byte, _ string, _ int32, _ uint32) (bool, error) {
+	s.extendBy, s.extendDeadline = ctx.Deadline()
+
+	return true, nil
+}
+
+// TestBlobDeletionKeepLaterCallsAreBounded pins that the server bounds a keep-later schedule and an
+// extension, so a caller with no deadline cannot wait on a row lock for ever; a plain schedule is
+// left as it was.
+func TestBlobDeletionKeepLaterCallsAreBounded(t *testing.T) {
+	ctx := context.Background()
+	store := &deadlineRecordingStore{MockStore: &blockchain_store.MockStore{}}
+	server := &Blockchain{store: store}
+
+	_, err := server.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10})
+	require.NoError(t, err)
+	require.False(t, store.scheduleDeadline, "a plain schedule is unchanged")
+
+	before := time.Now()
+
+	_, err = server.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10, KeepLater: true})
+	require.NoError(t, err)
+	require.True(t, store.scheduleDeadline, "a keep-later schedule is bounded")
+	require.WithinRange(t, store.scheduleBy, before.Add(extendBlobDeletionTimeout), time.Now().Add(extendBlobDeletionTimeout), "bounded at extendBlobDeletionTimeout")
+
+	before = time.Now()
+
+	_, err = server.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10})
+	require.NoError(t, err)
+	require.True(t, store.extendDeadline, "an extension is bounded")
+	require.WithinRange(t, store.extendBy, before.Add(extendBlobDeletionTimeout), time.Now().Add(extendBlobDeletionTimeout), "bounded at extendBlobDeletionTimeout")
+	require.Equal(t, 30*time.Second, extendBlobDeletionTimeout)
+}
+
+// TestStartHTTPRejectsInvalidTrustedProxies: a typo in http_trustedProxies must
+// stop the HTTP server rather than fall back to some other trust rule, and must
+// leave no listener bound.
+func TestStartHTTPRejectsInvalidTrustedProxies(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.Context = t.Name() // util.GetListener caches listeners per settings context
+	tSettings.BlockChain.HTTPListenAddress = "127.0.0.1:0"
+	tSettings.HTTPTrustedProxies = "not-a-cidr"
+
+	t.Cleanup(func() { util.CleanupListeners(tSettings.Context) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	b := &Blockchain{logger: ulogger.TestLogger{}, settings: tSettings}
+
+	require.ErrorContains(t, b.startHTTP(ctx), "http_trustedProxies")
+	require.Empty(t, util.CleanupListeners(tSettings.Context), "a failed start must leave no listener bound")
 }
