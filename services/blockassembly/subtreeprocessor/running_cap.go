@@ -916,11 +916,11 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, nod
 
 // HoldChildrenOfCappedParents keeps out of the pool, where the cap acts, each arriving
 // transaction with a parent still unmined on the longest chain whose lane position is over the cap.
-// unminedParents holds, per transaction, those parents' positions (zero for its other parents), or
-// nil for none; txInpoints and positions hold each transaction's own parents and position (nil for
-// none), kept with a held one so it can rejoin the pool (readmitCapDrops). Such a parent is dropped
-// at the next block, or was dropped and has left the dropped set, which a fork block's mine can then
-// have unlocked.
+// unminedParents holds, per transaction, the positions of the parents the caller names (zero for its
+// other parents), or nil for none; at lanes one named may already be mined. txInpoints and positions
+// hold each transaction's own parents and position (nil for none), kept with a held one so it can
+// rejoin the pool (readmitCapDrops). Such a parent is dropped at the next block, or was dropped and
+// has left the dropped set, which a fork block's mine can then have unlocked.
 //
 // admit is called once with which transactions are held (nil for none) and queues the rest. Only if
 // it reports them queued does each held one join the dropped set, unlocked until the dequeue loop
@@ -932,9 +932,9 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 		return admit(nil), nil
 	}
 
-	// At lanes the caller's unmined parents are those its own lane judgment does not find mined; a
-	// parent over the cap holds the child only if the lane index does not find it mined on block
-	// assembly's chain either. One the index cannot judge holds it, as the caller says.
+	// At lanes the caller names the parents its own lane judgment does not find mined, or, from the
+	// pruner's creating sweep, every parent with a record; a parent over the cap holds the child only
+	// if the lane index does not find it mined on block assembly's chain. One it cannot judge holds it.
 	// The judge is made at the first parent over the cap, so most batches never look at the index.
 	var (
 		judge      *capLaneJudge

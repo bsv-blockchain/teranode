@@ -844,13 +844,15 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	return true
 }
 
-// unminedParentLanePositions is what the validator hands block assembly for its running cap
+// unminedParentLanePositions is what the sweep hands block assembly for its running cap
 // (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents that
-// is unmined, in TxInpoints parent order, zero for the others, or nil when there is none. Unmined is
-// the record's unmined mark below lanes, and at lanes, where the mark does not say, what the lane index
-// says of the parent's position (unminedByLaneIndex). Without it block assembly cannot hold a child of
-// a parent that is over the cap. A parent that is gone counts as mined; a parent that cannot be read
-// or judged, or is unmined with no valid lane position, fails the call.
+// block assembly is to judge, in TxInpoints parent order, zero for the others, or nil when there is
+// none. Below lanes those are the parents whose records carry the unmined mark. At lanes the mark does
+// not say what is mined, so they are all the parents that still have a record, mined or not, but a
+// coinbase outside the coinbase lane: the mined step lists none, so block assembly would hold the
+// child of a mined one. It holds a child only of a parent over the cap that it does not find mined on
+// its own chain, and cannot without the list. A parent that is gone counts as mined; a parent that
+// cannot be read, or is named with no valid lane position, fails the call.
 func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtree.TxInpoints) ([]uint64, error) {
 	if s.settings == nil || !s.settings.UtxoStore.LaneStrict() || len(inpoints.ParentTxHashes) == 0 {
 		return nil, nil
@@ -892,21 +894,14 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 			return nil, errors.NewProcessingError("parent %s read returned no record", r.Hash)
 		}
 
-		unmined := r.Data.UnminedSince != 0
-
-		if atLanes {
-			var err error
-			if unmined, err = unminedByLaneIndex(r.Data); err != nil {
-				return nil, errors.NewProcessingError("parent %s", r.Hash, err)
-			}
-		}
-
 		switch {
-		case !unmined:
+		case !atLanes && r.Data.UnminedSince == 0:
+			continue
+		case atLanes && lanereader.UnjudgedCoinbase(r.Data.IsCoinbase, r.Data.LanePosition):
 			continue
 		case !lane.Valid(r.Data.LanePosition):
 			// strict lane input: block assembly could not hold a child of this parent without it
-			return nil, errors.NewProcessingError("parent %s is unmined with no valid lane position", r.Hash)
+			return nil, errors.NewProcessingError("parent %s has no valid lane position", r.Hash)
 		}
 
 		if positions == nil {
@@ -917,22 +912,6 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 	}
 
 	return positions, nil
-}
-
-// unminedByLaneIndex reports whether the main chain has not mined parent, by its lane position in the
-// process's lane index. A coinbase outside the coinbase lane is mined, as validator.LaneParentHeight
-// takes it. A position the index cannot judge is an error.
-func unminedByLaneIndex(parent *meta.Data) (bool, error) {
-	if lanereader.UnjudgedCoinbase(parent.IsCoinbase, parent.LanePosition) {
-		return false, nil
-	}
-
-	placement := lanereader.Current().PlaceOnMain(parent.LanePosition)
-	if placement.Unjudged != "" {
-		return false, errors.NewProcessingError("the lane index cannot say whether it is mined (%s)", placement.Unjudged)
-	}
-
-	return !placement.Mined, nil
 }
 
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged
