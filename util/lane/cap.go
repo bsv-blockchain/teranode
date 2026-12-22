@@ -58,8 +58,8 @@ type CapGrant struct {
 	// restart window does not start from it.
 	Height uint32
 	// HandedAt is the earliest time the blockchain service recorded on the grants Height is from, on
-	// the database's clock, and zero when the lane is capped whole. No record at or above First was
-	// written before it, so Aerospike's window starts at the earliest HandedAt of the cap grants.
+	// the database's clock, and zero when the lane is capped whole. When it is not zero, no record at
+	// or above First was written before it. Cap.Time says how Aerospike's window starts from it.
 	HandedAt time.Time
 }
 
