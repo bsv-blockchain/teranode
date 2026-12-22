@@ -336,9 +336,10 @@ func (s *SQL) readLaneCapBlocks(ctx context.Context, blocks map[int64]laneCapBlo
 // that row or an older one was taken below the cap height. The cap then starts at the first of the
 // row above, the oldest of a newer lease. When the lease is the lane's newest, the lane is capped
 // whole: First is one above the last position the lease can have given out, which is its newest row's
-// last when it lapsed or reported a position out of range, its reported last taken position when it
-// released, and one below its oldest row's first when it released having taken none; never above
-// lane.MaxPosition. The lane's next lease starts at or above First (handoverFrom).
+// last when it lapsed or reported a position not in 1 to that last, its reported last taken position
+// when it released, and one below its oldest row's first when it released having taken none; never
+// above lane.MaxPosition. A lane that gave out lane.MaxPosition keeps that one position, so it is not
+// capped whole. The lane's next lease starts at or above First (handoverFrom).
 //
 // Height and HandedAt are the lowest of the rows the cap starts in and above: those read, less the
 // closed lease's row the walk stopped at and any below it. A lane capped whole has no such row: its
@@ -410,6 +411,11 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lan
 					}
 
 					g.First, g.Height, done = uint64(min(taken+1, int64(lane.MaxPosition))), uint32(h), true
+
+					if taken == int64(lane.MaxPosition) {
+						// no First is above the lane's last position, so the cap keeps it and the window must read it
+						g.HandedAt = handedAt
+					}
 				}
 			default:
 				g.Height = min(g.Height, uint32(h))

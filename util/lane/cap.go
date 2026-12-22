@@ -35,7 +35,8 @@ type Cap struct {
 // before the lease closes, and a lane's leases never overlap, so everything taken under that lease's
 // rows and older ones was taken below the cap height. The cap then starts at the first position of
 // the lane's newer leases, or, when that lease is the lane's newest, one above the last position it
-// can have given out, and the lane is capped whole.
+// can have given out, and the lane is capped whole. First is never above MaxPosition, so a lane that
+// gave out MaxPosition keeps that one position and is not capped whole.
 //
 // The rule it rests on is stated on a row's effective range, its first position to one below the
 // next row's first. A lane's rows rise by first in the order they were recorded, and every position

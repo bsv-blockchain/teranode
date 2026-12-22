@@ -496,7 +496,7 @@ func TestLaneCap(t *testing.T) {
 			handedAt time.Time // zero when the lane is capped whole
 		}{
 			lapsedLane:   {why: "lapsed: above its newest grant", first: 30_001, height: 95},
-			top.Lane:     {why: "no higher than the lane's last position", first: lane.MaxPosition, height: 90},
+			top.Lane:     {why: "no higher than the lane's last position, which is kept", first: lane.MaxPosition, height: 90, handedAt: capAt(1)},
 			handover:     {why: "a handover: above the last position taken, inside its grant", first: 15_001, height: 95},
 			empty.Lane:   {why: "took nothing: its own first position", first: 5_001, height: 85},
 			atLane:       {why: "closed at the cap time", first: 10_001, height: 90, handedAt: capAt(2)},

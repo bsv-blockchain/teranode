@@ -751,9 +751,9 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 }
 
-// The window starts at the cap time and the cap's scan height, whatever the heights on the lanes'
-// grants; Aerospike's starts later only when every grant was handed out after the cap time. Unread transactions in a lane that caps nothing count as capped only if created
-// before the cap time.
+// Aerospike's window starts at the earliest hand-out of the cap grants, before the cap time too, and
+// at the cap time when a lane is unknown or no grant has a hand-out time. An unread transaction counts
+// as capped by its position alone, not its age.
 func TestLaneRestartWindowStart(t *testing.T) {
 	idx := laneTestIndex(t)
 	now := time.Now()
@@ -840,10 +840,11 @@ func TestLaneRestartWindowStart(t *testing.T) {
 		},
 		{
 			// A lane capped whole has no hand-out time and gives the window no start.
-			name: "a zero hand-out beside one before the cap time",
+			name: "a zero hand-out on each side of one before the cap time",
 			grants: []lane.CapGrant{
 				{Lane: 1, First: 5, Height: 950},
 				{Lane: 2, First: 30, Height: 990, HandedAt: capAt.Add(-time.Hour)},
+				{Lane: 3, First: 5, Height: 950},
 			},
 			from:       capAt.Add(-time.Hour),
 			fromHeight: 1010 - 144,
