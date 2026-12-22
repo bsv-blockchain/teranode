@@ -445,6 +445,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
 	}
 
+	// Expression spends (useExpressionSpend) record no spender lane position in the parent's slot,
+	// which lanes needs, so a store that would send them does not open there.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && tSettings.Aerospike.EnableSpendFilterExpressions && tSettings.UtxoStore.UtxoBatchSize == 1 {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes cannot run with aerospike_enable_spend_filter_expressions on and utxostore_utxoBatchSize 1: those spends record no lane position. Turn aerospike_enable_spend_filter_expressions off")
+	}
+
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
@@ -477,12 +483,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	utxoBatchSize := tSettings.UtxoStore.UtxoBatchSize
 	if utxoBatchSize < 1 || utxoBatchSize > math.MaxUint32 {
 		return nil, errors.NewInvalidArgumentError("utxoBatchSize must be between 1 and %d", math.MaxUint32)
-	}
-
-	// Expression spends (useExpressionSpend) record no spender lane position in the parent's slot,
-	// which lanes needs, so a store that would send them does not open there.
-	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && tSettings.Aerospike.EnableSpendFilterExpressions && utxoBatchSize == 1 {
-		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes cannot run with aerospike_enable_spend_filter_expressions on and utxostore_utxoBatchSize 1: those spends record no lane position. Turn aerospike_enable_spend_filter_expressions off")
 	}
 
 	// the external tx cache is used to cache externally stored transactions for a short time after being read from

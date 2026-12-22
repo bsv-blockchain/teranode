@@ -79,22 +79,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Expression spends record no spender lane position, so at lanes a store that would send them
-// does not open. Off the lanes step, or with more than one utxo per record, it opens.
+// Expression spends record no spender lane position, so at lanes a store that would send them does
+// not open. Off the lanes step, with more than one utxo per record, or with them off, it opens.
 func TestNewRefusesExpressionSpendsAtLanes(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		step      settings.LaneMigration
-		batchSize int
-		refused   bool
+		name           string
+		step           settings.LaneMigration
+		batchSize      int
+		expressionsOff bool
+		refused        bool
 	}{
 		{name: "lanes, one utxo per record", step: settings.LaneMigrationLanes, batchSize: 1, refused: true},
 		{name: "lanes, two utxos per record", step: settings.LaneMigrationLanes, batchSize: 2},
+		{name: "lanes, one utxo per record, expressions off", step: settings.LaneMigrationLanes, batchSize: 1, expressionsOff: true},
 		{name: "shadow, one utxo per record", step: settings.LaneMigrationShadow, batchSize: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
-			tSettings.Aerospike.EnableSpendFilterExpressions = true
+			tSettings.Aerospike.EnableSpendFilterExpressions = !tc.expressionsOff
 			tSettings.UtxoStore.UtxoBatchSize = tc.batchSize
 			tSettings.UtxoStore.LaneMigration = tc.step
 

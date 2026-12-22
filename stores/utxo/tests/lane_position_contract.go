@@ -1473,7 +1473,7 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		child := multiSpend(t, 17, parents, []uint32{0, 0}, 1)
 		position := utxostore.WithLanePosition(lane.Pack(5, 61_032))
 
-		for name, list := range map[string][]uint64{"an entry that is none": {first, lane.None}, "too short": {first}} {
+		for name, list := range map[string][]uint64{"an entry that is none": {first, lane.None}, "too short": {first}, "too long": {first, second, first}} {
 			t.Run(name, func(t *testing.T) {
 				copied := utxostore.WithParentLanePositions(list)
 				requireRefused(t, child, position, copied)

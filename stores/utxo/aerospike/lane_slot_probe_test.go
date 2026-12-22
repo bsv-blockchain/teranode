@@ -1,6 +1,7 @@
 package aerospike
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -26,50 +27,72 @@ const (
 )
 
 // The start-up probe needs a record on every node, so it tries probe records until each node is
-// partition master of one, and gives up on a node that is master of none.
+// partition master of one, and leaves a node out only once every partition's master was seen.
 func TestChooseLaneProbes(t *testing.T) {
 	nodes := []string{"A", "B", "C"}
+	noMap := errors.NewStorageError("no partition map")
 
 	for _, tc := range []struct {
-		name   string
-		nodes  []string
-		owner  func(try int) (string, error)
-		want   map[string]int
-		failed bool
+		name     string
+		nodes    []string
+		owner    func(try int) (string, int, error)
+		want     map[string]int
+		unprobed []string
+		tried    int
+		failed   bool
 	}{
 		{name: "every node is covered", nodes: nodes,
-			owner: func(try int) (string, error) { return []string{"A", "A", "B", "A", "C"}[try%5], nil },
-			want:  map[string]int{"A": 0, "B": 2, "C": 4}},
-		{name: "a node that masters no key is left out", nodes: nodes,
-			owner: func(try int) (string, error) { return []string{"A", "C"}[try%2], nil },
-			want:  map[string]int{"A": 0, "C": 1}},
-		{name: "a lookup that fails on some tries", nodes: []string{"A"},
-			owner: func(try int) (string, error) {
-				if try == 0 {
-					return "", errors.NewStorageError("no partition map")
+			owner: func(try int) (string, int, error) {
+				return []string{"A", "A", "B", "A", "C"}[try%5], try % laneProbePartitions, nil
+			},
+			want: map[string]int{"A": 0, "B": 2, "C": 4}, tried: 5},
+		{name: "a node that masters no partition is left out", nodes: nodes,
+			owner: func(try int) (string, int, error) { return []string{"A", "C"}[try%2], try % laneProbePartitions, nil },
+			want:  map[string]int{"A": 0, "C": 1}, tried: laneProbePartitions},
+		{name: "a node is unprobed while a partition has no known master", nodes: nodes,
+			owner: func(try int) (string, int, error) {
+				if try%laneProbePartitions == 7 {
+					return "", 7, noMap
 				}
 
-				return "A", nil
+				return []string{"A", "C"}[try%2], try % laneProbePartitions, nil
 			},
-			want: map[string]int{"A": 1}},
+			want: map[string]int{"A": 0, "C": 1}, unprobed: []string{"B"}, tried: laneProbeMaxTries},
+		{name: "a node that masters one partition is found late", nodes: nodes,
+			owner: func(try int) (string, int, error) {
+				if try == 5000 {
+					return "C", laneProbePartitions - 1, nil
+				}
+
+				return nodes[try%2], try % (laneProbePartitions - 1), nil
+			},
+			want: map[string]int{"A": 0, "B": 1, "C": 5000}, tried: 5001},
+		{name: "a lookup that fails on some tries", nodes: []string{"A"},
+			owner: func(try int) (string, int, error) {
+				if try == 0 {
+					return "", 0, noMap
+				}
+
+				return "A", 0, nil
+			},
+			want: map[string]int{"A": 1}, tried: 2},
 		{name: "a lookup that always fails", nodes: nodes,
-			owner:  func(int) (string, error) { return "", errors.NewStorageError("no partition map") },
+			owner:  func(int) (string, int, error) { return "", 0, noMap },
 			failed: true},
 		{name: "no key has one of the nodes as master", nodes: nodes,
-			owner:  func(int) (string, error) { return "D", nil },
+			owner:  func(try int) (string, int, error) { return "D", try % laneProbePartitions, nil },
 			failed: true},
 		{name: "no node", nodes: nil,
-			owner:  func(int) (string, error) { return "A", nil },
+			owner:  func(int) (string, int, error) { return "A", 0, nil },
 			failed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tried := 0
 
-			got, err := chooseLaneProbes(tc.nodes, 20, func(try int) (string, error) {
+			got, unprobed, err := chooseLaneProbes(tc.nodes, laneProbeMaxTries, func(try int) (string, int, error) {
 				tried++
 				return tc.owner(try)
 			})
-			require.LessOrEqual(t, tried, 20)
 
 			if tc.failed {
 				require.ErrorIs(t, err, errors.ErrStorageError)
@@ -78,6 +101,8 @@ func TestChooseLaneProbes(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.unprobed, unprobed)
+			require.Equal(t, tc.tried, tried)
 		})
 	}
 }
@@ -85,7 +110,8 @@ func TestChooseLaneProbes(t *testing.T) {
 // At lanes a store does not open on a server that fails a slot check. Every later open probes again,
 // so it keeps refusing. At shadow it opens and only warns.
 func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
-	server := acquireOwnTestServerForInternalTests(t)
+	// The stock image on the Lua path: the fork image's compiled module ignores teranodeLUA.
+	server := AcquireOwnTestServer(t, "", "")
 
 	aeroURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/test?set=test&externalStore=file://%s", server.Host, server.Port, t.TempDir()))
 	require.NoError(t, err)
@@ -100,6 +126,7 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 
 		tSettings := test.CreateBaseTestSettings(t)
 		tSettings.UtxoStore.LaneMigration = step
+		tSettings.Aerospike.UseNativeTeranodeOps = false
 
 		return New(t.Context(), ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
 	}
@@ -137,6 +164,35 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 		require.True(t, store.LaneSlotPositionsReported())
 		require.True(t, store.laneParentReplies.Load())
 		require.True(t, store.lanesDAHProven.Load())
+
+		// A start that is stopped is reported as that, not as a server that failed a check.
+		requireStopped := func(t *testing.T, ctx context.Context) {
+			t.Helper()
+
+			err := store.requireLaneSlotsOnEveryNode(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotContains(t, err.Error(), "did not pass")
+		}
+
+		t.Run("cancelled before a node's probe", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			requireStopped(t, ctx)
+		})
+
+		t.Run("cancelled during a node's probe", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			store.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+				cancel()
+				return aerospike.ErrNetwork
+			}
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			requireStopped(t, ctx)
+		})
 	})
 }
 

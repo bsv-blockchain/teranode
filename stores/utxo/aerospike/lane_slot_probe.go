@@ -28,15 +28,22 @@ var probeLaneSlotPosition = lane.Pack(200, 1)
 // spent record's position echoes in the spend reply. Lane 201 also sets the top bit.
 var probeLaneRecordPosition = lane.Pack(201, 1)
 
-// laneProbeTriesPerNode bounds the probe records tried, per node of the cluster, until each node is
-// partition master of one.
-const laneProbeTriesPerNode = 64
+// laneProbePartitions is the number of partitions of an Aerospike namespace, which the client does
+// not export.
+const laneProbePartitions = 4096
+
+// laneProbeMaxTries bounds the probe keys tried while choosing a record for each node. About 36,000
+// random keys reach every partition, so the bound is not expected to be reached on a cluster whose
+// partition map names every master.
+const laneProbeMaxTries = 32 * laneProbePartitions
 
 // requireLaneSlotsOnEveryNode is the start-up probe at utxostore_laneMigration lanes: it probes
 // with a record on every node that is partition master of one, and fails unless each of those
-// passed all three checks of probeLaneSlotWrites, a probe that could not finish included. The verdicts the
-// store keeps (laneSlotWrites, laneParentReplies, laneSlotReplies, lanesDAHProven) are true only
-// when every probed node proved them; lanesDAHProven is only logged.
+// passed all three checks of probeLaneSlotWrites, a probe that could not finish included. A node is
+// skipped only when every partition's master was seen and it was none of them; a node no probe
+// record was found for while a partition's master stayed unknown fails the call, and so does a ctx
+// that ends. The verdicts the store keeps (laneSlotWrites, laneParentReplies, laneSlotReplies,
+// lanesDAHProven) are true only when every probed node proved them; lanesDAHProven is only logged.
 func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 	nodes := s.client.GetNodes()
 
@@ -47,11 +54,15 @@ func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 
 	base := laneProbeSatoshis()
 
-	chosen, err := chooseLaneProbes(names, laneProbeTriesPerNode*len(names), func(try int) (string, error) {
+	chosen, unprobed, err := chooseLaneProbes(names, laneProbeMaxTries, func(try int) (string, int, error) {
 		return s.laneProbeMaster(base + uint64(try)) //nolint:gosec // try is bounded by the tries above
 	})
 	if err != nil {
 		return errors.NewStorageError("[lane] slot position probe: no node could be probed", err)
+	}
+
+	if len(unprobed) > 0 {
+		return errors.NewStorageError("[lane] slot position probe: node %s could not be probed, as some partitions had no known master after %d probe keys. At utxostore_laneMigration=lanes every Aerospike server that is master of a partition must be probed", strings.Join(unprobed, ", "), laneProbeMaxTries)
 	}
 
 	writes, parentReplies, slotReplies, dah := true, true, true, true
@@ -61,14 +72,23 @@ func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 	for _, name := range names {
 		try, ok := chosen[name]
 		if !ok {
-			s.logger.Warnf("[lane] slot position probe: node %s is partition master of none of the probe keys, so it is not probed", name)
+			s.logger.Warnf("[lane] slot position probe: node %s is master of no partition, so it is not probed", name)
 			continue
+		}
+
+		if ctx.Err() != nil {
+			return errors.NewContextCanceledError("[lane] slot position probe: stopped before node %s was probed", name, ctx.Err())
 		}
 
 		s.lanesDAHProven.Store(false)
 
 		nodeWrites := s.probeLaneSlotRecord(ctx, base+uint64(try), name) //nolint:gosec // try is bounded by the tries above
 		nodeParent, nodeSlot := s.laneParentReplies.Load(), s.laneSlotReplies.Load()
+
+		// A probe cut short by ctx answers false, which says nothing about the node's server.
+		if ctx.Err() != nil {
+			return errors.NewContextCanceledError("[lane] slot position probe: stopped while node %s was probed", name, ctx.Err())
+		}
 
 		writes, parentReplies, slotReplies = writes && nodeWrites, parentReplies && nodeParent, slotReplies && nodeSlot
 		dah = dah && s.lanesDAHProven.Load()
@@ -104,11 +124,13 @@ func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 }
 
 // chooseLaneProbes chooses, for each of nodes, the first try whose probe record owner answers that
-// node as partition master of, over at most tries tries. A node no try reaches is left out. It
-// fails when there is no node, or no try reaches any of them.
-func chooseLaneProbes(nodes []string, tries int, owner func(try int) (string, error)) (map[string]int, error) {
+// node as partition master of. owner also answers the partition of that record's key. It stops when
+// every node has a try, when every partition has been answered with its master, or after tries. A
+// node without a try is master of no partition in the second case; otherwise it is returned in
+// unprobed. It fails when there is no node, or no try reaches any of them.
+func chooseLaneProbes(nodes []string, tries int, owner func(try int) (string, int, error)) (chosen map[string]int, unprobed []string, err error) {
 	if len(nodes) == 0 {
-		return nil, errors.NewStorageError("the cluster reports no node")
+		return nil, nil, errors.NewStorageError("the cluster reports no node")
 	}
 
 	wanted := make(map[string]bool, len(nodes))
@@ -116,16 +138,19 @@ func chooseLaneProbes(nodes []string, tries int, owner func(try int) (string, er
 		wanted[node] = true
 	}
 
-	chosen := make(map[string]int, len(nodes))
+	chosen = make(map[string]int, len(nodes))
+	seen := make(map[int]bool, laneProbePartitions)
 
 	var lastErr error
 
-	for try := 0; try < tries && len(chosen) < len(wanted); try++ {
-		name, err := owner(try)
+	for try := 0; try < tries && len(chosen) < len(wanted) && len(seen) < laneProbePartitions; try++ {
+		name, partition, err := owner(try)
 		if err != nil {
 			lastErr = err
 			continue
 		}
+
+		seen[partition] = true
 
 		if _, done := chosen[name]; wanted[name] && !done {
 			chosen[name] = try
@@ -134,13 +159,21 @@ func chooseLaneProbes(nodes []string, tries int, owner func(try int) (string, er
 
 	if len(chosen) == 0 {
 		if lastErr != nil {
-			return nil, errors.NewStorageError("the partition master of no probe key could be found", lastErr)
+			return nil, nil, errors.NewStorageError("the partition master of no probe key could be found", lastErr)
 		}
 
-		return nil, errors.NewStorageError("no node is partition master of a probe key")
+		return nil, nil, errors.NewStorageError("no node is partition master of a probe key")
 	}
 
-	return chosen, nil
+	if len(seen) < laneProbePartitions {
+		for _, node := range nodes {
+			if _, ok := chosen[node]; !ok {
+				unprobed = append(unprobed, node)
+			}
+		}
+	}
+
+	return chosen, unprobed, nil
 }
 
 // laneProbeSatoshis is a probe output's amount, never zero. Per-process entropy gives a unique
@@ -168,16 +201,16 @@ func (s *Store) laneProbeKey(txHash *chainhash.Hash) (*aerospike.Key, error) {
 }
 
 // laneProbeMaster is the name of the node that is partition master of the probe record with that
-// amount.
-func (s *Store) laneProbeMaster(satoshis uint64) (string, error) {
+// amount, and the partition of the record's key.
+func (s *Store) laneProbeMaster(satoshis uint64) (string, int, error) {
 	tx, err := laneProbeTx(satoshis)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	key, err := s.laneProbeKey(tx.TxIDChainHash())
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	policy := aerospike.NewPolicy()
@@ -185,15 +218,15 @@ func (s *Store) laneProbeMaster(satoshis uint64) (string, error) {
 
 	partition, aErr := aerospike.PartitionForWrite(s.client.Cluster(), policy, key)
 	if aErr != nil {
-		return "", aErr
+		return "", 0, aErr
 	}
 
 	node, aErr := partition.GetNodeWrite(s.client.Cluster())
 	if aErr != nil {
-		return "", aErr
+		return "", 0, aErr
 	}
 
-	return node.GetName(), nil
+	return node.GetName(), key.PartitionId(), nil
 }
 
 // probeLaneSlotWrites probes with one record, on whichever node is its partition master.

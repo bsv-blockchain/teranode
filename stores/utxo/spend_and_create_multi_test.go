@@ -832,6 +832,46 @@ func TestBelowCheckpointGroupedWaveChecksParentLanes(t *testing.T) {
 	}
 }
 
+// Under strict lane input a list of parents' positions must be one valid position per distinct
+// parent; a store would otherwise drop it and write the record without it.
+func TestCheckParentLanePositionList(t *testing.T) {
+	// Three inputs from two parents, so that a count of inputs is not a count of parents.
+	tx := bt.NewTx()
+	for _, in := range []struct {
+		parent byte
+		vout   uint32
+	}{{1, 0}, {1, 1}, {2, 0}} {
+		require.NoError(t, tx.From(chainhash.Hash{in.parent}.String(), in.vout, "76a914000000000000000000000000000000000000000088ac", 1000))
+	}
+
+	first, second := lane.Pack(5, 1), lane.Pack(5, 2)
+
+	for _, tc := range []struct {
+		name      string
+		lenient   bool
+		positions []uint64
+		refused   bool
+	}{
+		{name: "no list"},
+		{name: "an empty list", positions: []uint64{}},
+		{name: "one valid position per parent", positions: []uint64{first, second}},
+		{name: "too short", positions: []uint64{first}, refused: true},
+		{name: "too long", positions: []uint64{first, second, first}, refused: true},
+		{name: "an entry that is none", positions: []uint64{first, lane.None}, refused: true},
+		{name: "lenient, a bad list", lenient: true, positions: []uint64{lane.None}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckParentLanePositionList(!tc.lenient, tx, tc.positions)
+			if !tc.refused {
+				require.NoError(t, err)
+				return
+			}
+
+			require.True(t, IsLaneParentMissing(err), "%v", err)
+		})
+	}
+}
+
 // readinessStore answers OutpointOnlySpendReady with ready.
 type readinessStore struct {
 	MockUtxostore
