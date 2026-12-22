@@ -1489,6 +1489,52 @@ func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtree(t *testing.T) {
 	}
 }
 
+// At lanes a stored subtree whose positions or meta file cannot be checked, or whose delete-at
+// update is refused twice, is a failed result: neither file is reported stored.
+func TestSubtreeStoreResult_ReorgFilesOfAStoredSubtreeThatCannotBeKept(t *testing.T) {
+	const positionsType, metaType = fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta
+
+	for _, tc := range []struct {
+		name      string
+		fileType  fileformat.FileType
+		file      string
+		existsErr bool // Exists errors; otherwise the delete-at update and its retry are refused
+	}{
+		{name: "the positions cannot be checked", fileType: positionsType, file: lane.ReorgFilePositions, existsErr: true},
+		{name: "the meta cannot be checked", fileType: metaType, file: lane.ReorgFileMeta, existsErr: true},
+		{name: "the positions delete-at update refused for good", fileType: positionsType, file: lane.ReorgFilePositions},
+		{name: "the meta delete-at update refused for good", fileType: metaType, file: lane.ReorgFileMeta},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, faults, store := reorgFileServer(t, settings.LaneMigrationLanes)
+			subtree, txMap, _ := positionedSubtree(t, 5)
+
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, positionsType, metaType} {
+				require.NoError(t, faults.Set(t.Context(), subtree.RootHash()[:], fileType, []byte{1}))
+			}
+
+			if tc.existsErr {
+				server.subtreeStore = &existsFaultStore{Store: store, failType: tc.fileType, err: errors.NewStorageError("head object failed")}
+			} else {
+				store.refuseDAH[tc.fileType] = 1 << 30
+			}
+
+			p := startStorePipeline(t, server)
+			before := reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed)
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			require.ErrorIs(t, result.Err, errors.ErrStorageError, "%+v", result)
+			require.False(t, result.OK())
+			require.False(t, result.MetaStored)
+			require.True(t, result.ExistedAlready)
+
+			if !tc.existsErr {
+				require.Greater(t, reorgFileFailures(t, tc.file, lane.ReorgFileWriteFailed), before)
+			}
+		})
+	}
+}
+
 // A reset clears the tx map that the store requests of the state it retires were built from. A meta
 // build of such a request that finds no parent is the reset's own side effect: it is cancelled, not
 // failed (issue 2269, PR 4a).

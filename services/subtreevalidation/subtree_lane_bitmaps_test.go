@@ -205,19 +205,24 @@ func TestStoreSubtreeFiles_WaitsForTheLaneFilesOnAnEarlyReturn(t *testing.T) {
 	}
 }
 
-// A lane positions file the store refuses fails the call, so the subtree is not stored. Positions
-// that cannot be encoded leave the subtree stored without the file. Each counts once.
+// A positions or meta file the store refuses fails the call, so the subtree is not stored. Positions
+// that cannot be encoded leave it stored without the file. Each counts once, and none below lanes.
 func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtreeOnlyWhenTheStoreRefusesIt(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		refuse      fileformat.FileType
-		positions   []uint64
-		reason      string
-		wantStopped bool
+		name          string
+		refuse        fileformat.FileType
+		positions     []uint64
+		file          string
+		reason        string
+		wantStopped   bool
+		wantCounted   float64
+		wantPositions bool // the positions file is in the store afterwards
 	}{
-		{"the store refuses it", fileformat.FileTypeSubtreeLanePositions, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFileWriteFailed, true},
-		{"a later node has no position", "", []uint64{lane.Pack(7, 1), 0}, lane.ReorgFileBuildFailed, false},
-		{"a first node that is not the placeholder has no position", "", []uint64{0, lane.Pack(7, 2)}, lane.ReorgFileBuildFailed, false},
+		{"the store refuses it", fileformat.FileTypeSubtreeLanePositions, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFilePositions, lane.ReorgFileWriteFailed, true, 1, false},
+		{"the store refuses the meta", fileformat.FileTypeSubtreeMeta, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFileMeta, lane.ReorgFileWriteFailed, true, 1, true},
+		{"the store refuses the meta below lanes", fileformat.FileTypeSubtreeMeta, nil, lane.ReorgFileMeta, lane.ReorgFileWriteFailed, true, 0, false},
+		{"a later node has no position", "", []uint64{lane.Pack(7, 1), 0}, lane.ReorgFilePositions, lane.ReorgFileBuildFailed, false, 1, false},
+		{"a first node that is not the placeholder has no position", "", []uint64{0, lane.Pack(7, 2)}, lane.ReorgFilePositions, lane.ReorgFileBuildFailed, false, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -228,7 +233,7 @@ func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtreeOnlyWhenTheStoreR
 			store := &recordingStore{Store: blobmemory.New(), refuse: tc.refuse}
 			server := &Server{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), subtreeStore: store, utxoStore: laneHeightUtxoStore(t, 100)}
 
-			before := laneReorgFileFailures(t, lane.ReorgFilePositions, tc.reason)
+			before := laneReorgFileFailures(t, tc.file, tc.reason)
 
 			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, nil, tc.positions)
 			if tc.wantStopped {
@@ -243,9 +248,9 @@ func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtreeOnlyWhenTheStoreR
 
 			exists, err = store.Exists(ctx, root[:], fileformat.FileTypeSubtreeLanePositions)
 			require.NoError(t, err)
-			require.False(t, exists)
+			require.Equal(t, tc.wantPositions, exists)
 
-			require.Equal(t, before+1, laneReorgFileFailures(t, lane.ReorgFilePositions, tc.reason))
+			require.Equal(t, before+tc.wantCounted, laneReorgFileFailures(t, tc.file, tc.reason))
 		})
 	}
 }
