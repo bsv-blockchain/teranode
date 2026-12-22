@@ -977,7 +977,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 }
 
 // The rows a reload waits for reach down to the lane depth, stop above a floor anchor that answers for
-// the blocks below it, and never start above the cap.
+// the blocks below it, even when the cap is lower, and never start above the target.
 func TestLaneRowsFrom(t *testing.T) {
 	viewFrom := func(low uint32) *lane.ChainView {
 		ids := map[uint32]bool{}
