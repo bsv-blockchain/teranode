@@ -1285,6 +1285,11 @@ func (p *Peer) PushRejectMsg(command string, code wire.RejectCode, reason string
 // netsync's parkRejectWriteBound bounds the park's reject.
 const rejectWriteBound = 2 * time.Second
 
+// malformedRejectReason is the reason of the reject sent for a message that
+// cannot be read: bitcoin-sv's text for the same case, fixed so that no error
+// text reaches the peer.
+const malformedRejectReason = "error parsing message"
+
 // pushRejectWithin queues a reject and waits at most bound for it to be written. It reports
 // whether the write finished, or will never happen, within the bound. The connection has no
 // write deadline, so a remote that has stopped reading holds an unbounded wait until the socket
@@ -2589,7 +2594,12 @@ out:
 				// at least that much of the message was valid, but that is not
 				// currently exposed by wire, so just used malformed for the
 				// command.
-				p.PushRejectMsg("malformed", wire.RejectMalformed, errMsg, nil, true)
+				//
+				// The reason is the fixed text bitcoin-sv sends for a message it
+				// cannot parse (net_processing.cpp, REJECT_MALFORMED). errMsg names
+				// this node and carries the whole error chain, so it is logged and
+				// never sent.
+				p.PushRejectMsg("malformed", wire.RejectMalformed, malformedRejectReason, nil, true)
 
 				p.DisconnectWithWarning("malformed message")
 			} else {
