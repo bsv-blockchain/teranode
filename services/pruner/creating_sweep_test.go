@@ -2776,6 +2776,24 @@ func TestSweepCreatingTxsNoBlockAssemblyClientQueuesNothing(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
 	require.Empty(t, s.handOffs)
 	require.Empty(t, store.unlocked)
+
+	t.Run("at lanes a record mined while it is rolled forward is unlocked", func(t *testing.T) {
+		server, store, _, hashA := handOffSweep(t, 0)
+		server.blockAssemblyClient = nil
+		server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		earlier, later := lane.Pack(7, 1), lane.Pack(7, 2)
+		installSweepRows(t, earlier)
+
+		store.getResp[hashA].LanePosition = later
+		store.onSpend = func() { installSweepRows(t, earlier, later) }
+
+		server.sweepCreatingTxs(context.Background(), 100)
+
+		require.Equal(t, []chainhash.Hash{hashA}, store.finalized)
+		require.Equal(t, []chainhash.Hash{hashA}, store.unlocked, "no block assembly client is needed to unlock it")
+		require.Empty(t, server.handOffs)
+	})
 }
 
 func TestSweepCreatingTxsRetryHonoursTheContext(t *testing.T) {

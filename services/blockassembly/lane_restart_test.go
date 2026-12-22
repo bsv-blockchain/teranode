@@ -89,7 +89,8 @@ func openLaneUtxosetStore(t *testing.T, prepare bool) laneTestStore {
 	return s
 }
 
-func newLaneAerospikeStore(t *testing.T) laneTestStore {
+// laneAerospikeURL starts an Aerospike container for the test and returns its store URL.
+func laneAerospikeURL(t *testing.T) *url.URL {
 	t.Helper()
 
 	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
@@ -97,10 +98,16 @@ func newLaneAerospikeStore(t *testing.T) laneTestStore {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cleanup() })
 
-	u, err := url.Parse(aerospikeURL)
+	storeURL, err := url.Parse(aerospikeURL)
 	require.NoError(t, err)
 
-	s, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), u)
+	return storeURL
+}
+
+func newLaneAerospikeStore(t *testing.T) laneTestStore {
+	t.Helper()
+
+	s, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), laneAerospikeURL(t))
 	require.NoError(t, err)
 
 	return s

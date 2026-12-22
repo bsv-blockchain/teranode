@@ -384,7 +384,8 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		if s.blockAssemblyClient == nil {
+		// A record that a block may have mined since the check above owes no announce, so it goes on.
+		if s.blockAssemblyClient == nil && !s.mayBeMined(md.LanePosition) {
 			if !warnedNoBlockAssembly {
 				s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; rolled-forward txs are not announced and stay locked", blockHeight)
 

@@ -3,7 +3,6 @@ package blockassembly
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"testing"
 	"time"
 
@@ -21,7 +20,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -1054,16 +1052,10 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 func openLaneAerospikeStores(t *testing.T, steps ...settings.LaneMigration) []*utxoaerospike.Store {
 	t.Helper()
 
-	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
-	test.SkipIfContainerUnavailable(t, err)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cleanup() })
+	storeURL := laneAerospikeURL(t)
 
 	stores := make([]*utxoaerospike.Store, 0, len(steps))
 	for _, step := range steps {
-		storeURL, err := url.Parse(aerospikeURL)
-		require.NoError(t, err)
-
 		tSettings := test.CreateBaseTestSettings(t)
 		tSettings.UtxoStore.LaneMigration = step
 
