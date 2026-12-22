@@ -74,7 +74,8 @@ func (s *Store) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fie
 // getDirect is the unbatched read: the shared read order, asked about one transaction.
 //
 // It is a lookupMany of one rather than a statement of its own. The order identity and
-// containment -> preserved parent -> UTXO -> undo copy is a correctness rule (see lookup.go),
+// containment -> UTXO -> undo copy -> second containment tier -> preserved parent is a
+// correctness rule (see lookup.go),
 // and a second copy of it here is a defect waiting for one copy to be fixed and the other
 // forgotten.
 func (s *Store) getDirect(ctx context.Context, hash *chainhash.Hash,

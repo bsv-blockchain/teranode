@@ -1274,7 +1274,7 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 //
 // At utxostore_laneMigration lanes I1 does not hold, and a UTXO at (0,0) answers, with no block.
 // Nothing writes a block onto the UTXOs of a transaction mined above the checkpoint there, so once
-// the pruner deletes a settled transaction's identity row by the lane rule (a change still to come),
+// the pruner deletes a settled transaction's identity row by the lane rule (retireAndCarry),
 // its UTXOs stay at (0,0) with no identity row. The lane rows say which block mined it.
 // The statement checks for the identity row itself (heldCoin), so a create that commits after
 // the identity read is returned for the second tier instead of answering.
