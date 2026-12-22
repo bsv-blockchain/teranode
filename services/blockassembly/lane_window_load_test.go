@@ -964,81 +964,93 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 		{"utxoset", newLaneUtxosetCopyStore, false},
 		{"aerospike", newLaneAerospikeStore, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := tc.store(t)
+		// at lanes the pool keeps each tx's parents' positions, from either load
+		for _, load := range []struct {
+			step settings.LaneMigration
+			disk bool
+		}{{settings.LaneMigrationRows, false}, {settings.LaneMigrationLanes, false}, {settings.LaneMigrationLanes, true}} {
+			t.Run(fmt.Sprintf("%s at %s, disk sort %t", tc.name, load.step, load.disk), func(t *testing.T) {
+				store := tc.store(t)
 
-			create := func(seed uint32, height uint32, pos uint64, opts ...utxo.CreateOption) *bt.Tx {
-				tx := laneTestTx(t, seed)
-				opts = append(opts, utxo.WithCreateOnly(), utxo.WithLanePosition(pos), utxo.WithParentLanePositions([]uint64{laneWindowParentPos}))
+				create := func(seed uint32, height uint32, pos uint64, opts ...utxo.CreateOption) *bt.Tx {
+					tx := laneTestTx(t, seed)
+					opts = append(opts, utxo.WithCreateOnly(), utxo.WithLanePosition(pos), utxo.WithParentLanePositions([]uint64{laneWindowParentPos}))
 
-				_, _, err := store.SpendAndCreate(t.Context(), tx, height, opts...)
+					_, _, err := store.SpendAndCreate(t.Context(), tx, height, opts...)
+					require.NoError(t, err)
+
+					return tx
+				}
+
+				// Before the window: an old parent block 1003 took.
+				p := create(1, 900, lane.Pack(1, 20))
+
+				capTime := time.Now().Add(time.Second)
+
+				time.Sleep(2 * time.Second)
+
+				lost := create(3, 1000, lane.Pack(1, 30), utxo.WithLocked(true)) // a lost handoff: loaded, unlocked
+				mined := create(4, 1000, lane.Pack(1, 61))                       // block 1004 took it
+				idle := create(5, 1000, lane.Pack(2, 500))                       // an idle grant older than the cap
+				loser := create(6, 1000, lane.Pack(1, 40))                       // a double-spend's loser
+				child := laneTestChild(t, p)
+				_, _, err := store.SpendAndCreate(t.Context(), child, 1000, utxo.WithLanePosition(lane.Pack(1, 45)), utxo.WithParentLanePositions([]uint64{lane.Pack(1, 20)}))
 				require.NoError(t, err)
 
-				return tx
-			}
+				_, _, err = store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
+				require.NoError(t, err)
 
-			// Before the window: an old parent block 1003 took.
-			p := create(1, 900, lane.Pack(1, 20))
+				idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}, 1004: {1: {61}}})
 
-			capTime := time.Now().Add(time.Second)
+				ba, _, cleanup := setupDiskSortTest(t)
+				t.Cleanup(cleanup)
 
-			time.Sleep(2 * time.Second)
+				ba.utxoStore = store
+				ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = load.disk
+				ba.settings.UtxoStore.LaneMigration = load.step
+				ba.settings.UtxoStore.UnminedTxRetention = 10
+				ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(900, 1005), cap: &lane.Cap{
+					Time: capTime, ScanHeight: 995, Grants: []lane.CapGrant{{Lane: 1, First: 15, HandedAt: capTime.Add(-time.Hour)}, {Lane: 2, First: 1_000, HandedAt: capTime.Add(-time.Hour)}},
+				}}
 
-			lost := create(3, 1000, lane.Pack(1, 30), utxo.WithLocked(true)) // a lost handoff: loaded, unlocked
-			mined := create(4, 1000, lane.Pack(1, 61))                       // block 1004 took it
-			idle := create(5, 1000, lane.Pack(2, 500))                       // an idle grant older than the cap
-			loser := create(6, 1000, lane.Pack(1, 40))                       // a double-spend's loser
-			child := laneTestChild(t, p)
-			_, _, err := store.SpendAndCreate(t.Context(), child, 1000, utxo.WithLanePosition(lane.Pack(1, 45)), utxo.WithParentLanePositions([]uint64{lane.Pack(1, 20)}))
-			require.NoError(t, err)
+				header, _ := ba.CurrentBlock()
+				ba.setBestBlockHeader(header, 1005)
 
-			_, _, err = store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
-			require.NoError(t, err)
+				view := laneReloadIndexView
+				laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
 
-			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}, 1004: {1: {61}}})
+				t.Cleanup(func() { laneReloadIndexView = view })
 
-			ba, _, cleanup := setupDiskSortTest(t)
-			t.Cleanup(cleanup)
+				require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
-			ba.utxoStore = store
-			ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
-			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
-			ba.settings.UtxoStore.UnminedTxRetention = 10
-			ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(900, 1005), cap: &lane.Cap{
-				Time: capTime, ScanHeight: 995, Grants: []lane.CapGrant{{Lane: 1, First: 15, HandedAt: capTime.Add(-time.Hour)}, {Lane: 2, First: 1_000, HandedAt: capTime.Add(-time.Hour)}},
-			}}
+				pool := ba.subtreeProcessor.GetCurrentTxMap()
+				require.True(t, pool.Exists(*lost.TxIDChainHash()))
+				require.True(t, pool.Exists(*child.TxIDChainHash()))
 
-			header, _ := ba.CurrentBlock()
-			ba.setBestBlockHeader(header, 1005)
+				if load.step == settings.LaneMigrationLanes {
+					require.Equal(t, []uint64{laneWindowParentPos}, pool.Positions(*lost.TxIDChainHash()).Parents)
+					require.Equal(t, []uint64{lane.Pack(1, 20)}, pool.Positions(*child.TxIDChainHash()).Parents)
+				}
 
-			view := laneReloadIndexView
-			laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
+				for _, tx := range []*bt.Tx{p, mined, idle, loser} {
+					require.False(t, pool.Exists(*tx.TxIDChainHash()), "%s is not loaded", tx.TxIDChainHash())
+				}
 
-			t.Cleanup(func() { laneReloadIndexView = view })
+				require.False(t, laneWindowLocked(t, store, *lost.TxIDChainHash()), "a lost handoff is unlocked")
+				require.True(t, laneWindowLocked(t, store, *idle.TxIDChainHash()), "a capped record is locked")
 
-			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+				// at lanes nothing clears an unmined mark
+				if tc.readsOldParent && load.step == settings.LaneMigrationRows {
+					require.Zero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "the old parent rows call mined is repaired")
+				} else {
+					require.NotZero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "the old parent is not repaired")
+				}
 
-			pool := ba.subtreeProcessor.GetCurrentTxMap()
-			require.True(t, pool.Exists(*lost.TxIDChainHash()))
-			require.True(t, pool.Exists(*child.TxIDChainHash()))
-
-			for _, tx := range []*bt.Tx{p, mined, idle, loser} {
-				require.False(t, pool.Exists(*tx.TxIDChainHash()), "%s is not loaded", tx.TxIDChainHash())
-			}
-
-			require.False(t, laneWindowLocked(t, store, *lost.TxIDChainHash()), "a lost handoff is unlocked")
-			require.True(t, laneWindowLocked(t, store, *idle.TxIDChainHash()), "a capped record is locked")
-
-			if tc.readsOldParent {
-				require.Zero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "the old parent rows call mined is repaired")
-			} else {
-				require.NotZero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "utxoset does not read the old parent")
-			}
-
-			// A record stored without its parent's lane position fails the next reload.
-			_, _, err = store.SpendAndCreate(t.Context(), laneTestTx(t, 7), 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(1, 50)))
-			require.NoError(t, err)
-			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "carries 0 lane positions for its 1 parents")
-		})
+				// A record stored without its parent's lane position fails the next reload.
+				_, _, err = store.SpendAndCreate(t.Context(), laneTestTx(t, 7), 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(1, 50)))
+				require.NoError(t, err)
+				require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "carries 0 lane positions for its 1 parents")
+			})
+		}
 	}
 }

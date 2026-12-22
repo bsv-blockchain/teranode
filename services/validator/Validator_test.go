@@ -1110,6 +1110,8 @@ type txFeeSize struct {
 	txInpoints      subtree.TxInpoints
 	validatedHeight uint32
 	lanePosition    uint64
+	// parentPositions is the parents' lane positions the validator handed over
+	parentPositions []uint64
 	// unminedParents is the unmined parent lane positions the validator handed over
 	unminedParents []uint64
 }
@@ -1122,7 +1124,7 @@ type MockBlockAssemblyStore struct {
 	removedTxs   []chainhash.Hash
 }
 
-func (s *MockBlockAssemblyStore) Store(_ context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
+func (s *MockBlockAssemblyStore) Store(_ context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, parentPositions, unminedParents []uint64) (bool, error) {
 	if s.panicOnStore {
 		// Simulates a nil/misconfigured block-assembly client panicking mid-delivery,
 		// e.g. inside the real gRPC client's Store() call.
@@ -1144,6 +1146,7 @@ func (s *MockBlockAssemblyStore) Store(_ context.Context, hash *chainhash.Hash, 
 		txInpoints:      txInpoints,
 		validatedHeight: validatedHeight,
 		lanePosition:    lanePosition,
+		parentPositions: parentPositions,
 		unminedParents:  unminedParents,
 	})
 
@@ -4054,11 +4057,8 @@ func TestValidateCreatesTheChildAfterItsParents(t *testing.T) {
 	require.Equal(t, int64(1_797_423_572_366), store.created.CreatedAfter)
 }
 
-// TestValidateHandsTheLanePositionToBlockAssembly: at shadow the validator hands block assembly
-// the lane position the create returned, and 0 for a record without one; at off it hands over 0
-// even when the store returns a position. The store under laneCaptureStore is SQL, which returns
-// no position from its create (lanes Phase 1 leaves it out), so laneCaptureStore sets the returned
-// position as utxoset and Aerospike do; the test pins the validator's copy, not a store.
+// TestValidateHandsTheLanePositionToBlockAssembly: the validator hands block assembly the position
+// the create returned at shadow and lanes, and the parents' positions at lanes only.
 func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
@@ -4067,19 +4067,21 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	base := parentOutputsStore(t)
 
 	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
-	parent := storedParent(t, base, 0x72, 150, s0, s0, s0, s0, s0, s0)
+	parent := storedParent(t, base, 0x72, 150, s0, s0, s0, s0, s0, s0, s0)
 	store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
 
 	for _, tc := range []struct {
 		name   string
 		shadow bool
 		strict bool
+		lanes  bool
 		// unmined is whether the parent read reports the parent unmined on the longest chain
 		unmined       bool
 		vout          uint32
 		own           uint64
 		handed        uint64
 		handedParents []uint64
+		handedCopy    []uint64
 	}{
 		{name: "shadow", shadow: true, vout: 0, own: lane.Pack(14, 3), handed: lane.Pack(14, 3)},
 		{name: "shadow, a record without a position", shadow: true, vout: 1, own: lane.None, handed: lane.None},
@@ -4088,12 +4090,23 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 		{name: "strict, a mined parent", shadow: true, strict: true, vout: 4, own: lane.Pack(14, 6), handed: lane.Pack(14, 6)},
 		{name: "strict, an unmined parent", shadow: true, strict: true, unmined: true, vout: 5, own: lane.Pack(14, 7), handed: lane.Pack(14, 7),
 			handedParents: []uint64{lane.Pack(14, 1)}},
+		{name: "lanes, a mined parent", shadow: true, lanes: true, vout: 6, own: lane.Pack(14, 8), handed: lane.Pack(14, 8),
+			handedCopy: []uint64{lanetest.RowPos}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := parentOutputsValidator(t, store)
 			if tc.shadow {
 				v = laneShadowValidator(t, store)
 				v.settings.UtxoStore.SetLaneConversionFinished(tc.strict)
+			}
+
+			store.parentPositions[*parent.TxIDChainHash()] = lane.Pack(14, 1)
+
+			// at lanes the lane index says whether the parent is mined, by the parent's position
+			if tc.lanes {
+				v.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				lanetest.Install(t, lanetest.Options{})
+				store.parentPositions[*parent.TxIDChainHash()] = lanetest.RowPos
 			}
 
 			store.parentsUnmined = tc.unmined
@@ -4113,6 +4126,7 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 
 			require.Len(t, blockAssembly.storedTxs, 1)
 			require.Equal(t, tc.handed, blockAssembly.storedTxs[0].lanePosition)
+			require.Equal(t, tc.handedCopy, blockAssembly.storedTxs[0].parentPositions, "all parents' positions, at lanes only")
 			require.Equal(t, tc.handedParents, blockAssembly.storedTxs[0].unminedParents, "unmined parents' positions, under strict lane input only")
 		})
 	}

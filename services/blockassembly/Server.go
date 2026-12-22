@@ -1357,9 +1357,9 @@ func (ba *BlockAssembly) buildSubtreeMeta(subtreeRequest subtreeprocessor.NewSub
 
 // buildSubtreeMetaReportingReadError is buildSubtreeMeta; it sets *readErr, when readErr is not nil,
 // if a read error of the parent tx map was met, the one failure that can clear on its own. When
-// positions is not nil it has one element per node and receives each node's lane position, as
-// buildSubtreeMetaBytes fills it, and a node without a valid one fails the build.
-func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtreeprocessor.NewSubtreeRequest, positions []uint64, readErr *bool) ([]byte, bool) {
+// lanes is not nil it receives each node's lane positions, as buildSubtreeMetaBytes fills it, and a
+// node without them fails the build.
+func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtreeprocessor.NewSubtreeRequest, lanes *subtreeLanes, readErr *bool) ([]byte, bool) {
 	subtree := subtreeRequest.Subtree
 
 	readFailed := func(node chainhash.Hash, err error) {
@@ -1373,7 +1373,7 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 	// Both pool maps keep the inpoints serialized, so the meta is put together from those bytes
 	// without decoding and encoding every tx's inpoints.
 	if serialized, ok := subtreeRequest.ParentTxMap.(serializedInpointsMap); ok {
-		subtreeMetaBytes, err := buildSubtreeMetaBytes(subtree, serialized, subtreeRequest.DeletedTxs, positions, readFailed)
+		subtreeMetaBytes, err := buildSubtreeMetaBytes(subtree, serialized, subtreeRequest.DeletedTxs, lanes, readFailed)
 		if err != nil {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to build subtree meta: %s", subtree.RootHash().String(), err)
 			return nil, false
@@ -1383,6 +1383,10 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 	}
 
 	subtreeMeta := subtreepkg.NewSubtreeMeta(subtreeRequest.Subtree)
+
+	if lanes != nil {
+		lanes.reset(len(subtree.Nodes))
+	}
 
 	// A map that returns its read errors is read that way, so the error reaches us
 	// instead of being recorded on the map, where it would be
@@ -1411,10 +1415,10 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 				txInpoints, found = subtreeRequest.ParentTxMap.Get(node.Hash)
 			}
 
-			var position uint64
+			var positions lane.TxPositions
 
-			if found && positions != nil {
-				position = subtreeRequest.ParentTxMap.Position(node.Hash)
+			if found && lanes != nil {
+				positions = subtreeRequest.ParentTxMap.Positions(node.Hash)
 			}
 
 			if !found && subtreeRequest.DeletedTxs != nil {
@@ -1423,7 +1427,7 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 				deletedTx, found = subtreeRequest.DeletedTxs.Get(node.Hash)
 				if found {
 					txInpoints = &deletedTx.Inpoints
-					position = deletedTx.LanePosition
+					positions = deletedTx.Positions
 				}
 			}
 			if !found {
@@ -1436,16 +1440,17 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 				return nil, false
 			}
 
-			if positions != nil {
-				if !lane.Valid(position) {
-					ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] node %s has no valid lane position", subtreeRequest.Subtree.RootHash().String(), node.Hash.String())
+			if lanes != nil {
+				from := len(lanes.parents)
+				lanes.parents = append(lanes.parents, positions.Parents...)
+
+				if err := lanes.set(idx, node.Hash, positions.Own, from, uint32(len(txInpoints.ParentTxHashes))); err != nil { //nolint:gosec // a parent count
+					ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to build subtree meta: %s", subtreeRequest.Subtree.RootHash().String(), err)
 					return nil, false
 				}
-
-				positions[idx] = position
 			}
-		} else if positions != nil {
-			positions[idx] = lane.None
+		} else if lanes != nil {
+			lanes.own[idx] = lane.None
 		}
 	}
 
@@ -1705,15 +1710,15 @@ func (ba *BlockAssembly) storeReorgFiles(ctx context.Context, subtreeRequest sub
 	}
 
 	buildStart := time.Now()
-	positions := make([]uint64, len(subtree.Nodes))
+	lanes := &subtreeLanes{}
 
 	var positionsBytes []byte
 
-	metaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest, positions)
+	metaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest, lanes)
 	if ok {
 		var err error
 
-		if positionsBytes, err = lane.EncodeSubtreePositionsFor(subtree, positions); err != nil {
+		if positionsBytes, err = lane.EncodeSubtreeLanes(subtree, lanes.own, lanes.parents, lanes.parentCount); err != nil {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to encode subtree lane positions: %s", root.String(), err)
 
 			ok = false
@@ -2362,18 +2367,17 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 	}
 
 	if !ba.settings.BlockAssembly.Disabled {
-		var positions []uint64
+		var positions []lane.TxPositions
 		if ba.keepsLanePositions() && req.GetLanePosition() != 0 {
-			positions = []uint64{req.GetLanePosition()}
+			positions = []lane.TxPositions{ba.txLanePositions(req)}
 		}
 
 		nodes := []subtreepkg.Node{{Hash: chainhash.Hash(req.Txid), Fee: req.Fee, SizeInBytes: req.Size}}
+		inpointsList, heights := []*subtreepkg.TxInpoints{&txInpoints}, []uint32{req.ValidatedHeight}
 
-		if err = ba.refuseUnpositioned("AddTx", nodes, positions); err != nil {
+		if err = ba.refuseUnpositioned("AddTx", nodes, inpointsList, positions); err != nil {
 			return nil, err
 		}
-
-		inpointsList, heights := []*subtreepkg.TxInpoints{&txInpoints}, []uint32{req.ValidatedHeight}
 
 		var unminedParents [][]uint64
 		if list := req.GetUnminedParentLanePositions(); len(list) != 0 {
@@ -2480,7 +2484,7 @@ const queueFullPollInterval = 5 * time.Millisecond
 //
 // The wait is strictly bounded so it can never wedge the validator, whose
 // block-assembly client honours the caller's context (group.Wait(ctx, 0)).
-func (ba *BlockAssembly) addTxBatchWithBackpressure(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) error {
+func (ba *BlockAssembly) addTxBatchWithBackpressure(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []lane.TxPositions) error {
 	return ba.admitWithBackpressure(ctx, func(time.Duration) (subtreeprocessor.Admission, error) {
 		return ba.blockAssembler.AddPositionedTxBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions), nil
 	})
@@ -2681,8 +2685,9 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 	txInpointsList := make([]*subtreepkg.TxInpoints, len(requests))
 	validatedHeights := make([]uint32, len(requests))
 
-	// Allocated only when a transaction carries a lane position, at utxostore_laneMigration shadow.
-	var positions []uint64
+	// Allocated only when a transaction carries a lane position, at utxostore_laneMigration shadow
+	// and lanes.
+	var positions []lane.TxPositions
 
 	// Allocated only when a transaction carries unmined parent positions, under strict lane input.
 	var unminedParents [][]uint64
@@ -2704,10 +2709,10 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 
 		if keepPositions && req.GetLanePosition() != 0 {
 			if positions == nil {
-				positions = make([]uint64, len(requests))
+				positions = make([]lane.TxPositions, len(requests))
 			}
 
-			positions[i] = req.GetLanePosition()
+			positions[i] = ba.txLanePositions(req)
 		}
 
 		nodes[i] = subtreepkg.Node{
@@ -2730,7 +2735,7 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 
 	// Add entire batch in one call
 	if !ba.settings.BlockAssembly.Disabled {
-		if err := ba.refuseUnpositioned("AddTxBatch", nodes, positions); err != nil {
+		if err := ba.refuseUnpositioned("AddTxBatch", nodes, txInpointsList, positions); err != nil {
 			return nil, err
 		}
 
@@ -2916,11 +2921,15 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 		txInpointsList[i] = &txInpointsArr[i]
 	}
 
-	if err := ba.refuseUnpositioned("AddTxBatchColumnar", nodes, req.GetLanePositions()); err != nil {
+	if err := ba.refuseMalformedPositions("AddTxBatchColumnar", txCount, totalParents, req.GetLanePositions(), req.GetParentLanePositions()); err != nil {
 		return nil, err
 	}
 
-	validatedHeights, positions := req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)
+	validatedHeights, positions := req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), req.GetParentLanePositions(), req.ParentTxOffsets, txCount)
+
+	if err := ba.refuseUnpositioned("AddTxBatchColumnar", nodes, txInpointsList, positions); err != nil {
+		return nil, err
+	}
 
 	added, err := ba.addTxBatchHoldingCappedChildren(ctx, nodes, txInpointsList, req.GetInBlock(), validatedHeights, positions,
 		columnarUnminedParents(req.GetUnminedParentLanePositions(), req.ParentTxOffsets, txCount))
@@ -2962,7 +2971,7 @@ func columnarUnminedParents(column []uint64, parentTxOffsets []uint32, txCount i
 // reaches every validator in the batch, as on a batch with no holds. The attempts, and any wait for
 // a dequeue round in them, share the one blockassembly_queueFullWaitTimeout wait.
 func (ba *BlockAssembly) addTxBatchHoldingCappedChildren(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool,
-	validatedHeights []uint32, positions []uint64, unminedParents [][]uint64) (int, error) {
+	validatedHeights []uint32, positions []lane.TxPositions, unminedParents [][]uint64) (int, error) {
 	if unminedParents == nil || len(unminedParents) != len(nodes) {
 		if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpoints, inBlock, validatedHeights, positions); err != nil {
 			return 0, err
@@ -3004,7 +3013,7 @@ func (ba *BlockAssembly) addTxBatchHoldingCappedChildren(ctx context.Context, no
 
 // keepUnheld returns a batch without the transactions held marks, or as it is when held is nil.
 func keepUnheld(held []bool, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32,
-	positions []uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64) {
+	positions []lane.TxPositions) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []lane.TxPositions) {
 	if held == nil {
 		return nodes, txInpoints, validatedHeights, positions
 	}
@@ -3017,9 +3026,9 @@ func keepUnheld(held []bool, nodes []subtreepkg.Node, txInpoints []*subtreepkg.T
 		keptHeights = make([]uint32, 0, len(nodes))
 	}
 
-	var keptPositions []uint64
+	var keptPositions []lane.TxPositions
 	if len(positions) == len(nodes) {
-		keptPositions = make([]uint64, 0, len(nodes))
+		keptPositions = make([]lane.TxPositions, 0, len(nodes))
 	}
 
 	for i := range nodes {
@@ -3067,31 +3076,93 @@ func (ba *BlockAssembly) laneStrict() bool {
 	return ba.settings != nil && ba.settings.UtxoStore.LaneStrict()
 }
 
+// txLanePositions returns the lane positions of req that block assembly keeps: its own, and at
+// utxostore_laneMigration lanes its parents'.
+func (ba *BlockAssembly) txLanePositions(req *blockassembly_api.AddTxRequest) lane.TxPositions {
+	positions := lane.TxPositions{Own: req.GetLanePosition()}
+	if ba.storesReorgFiles() {
+		positions.Parents = req.GetParentLanePositions()
+	}
+
+	return positions
+}
+
+// refuseMalformedPositions refuses a columnar batch under strict lane input when its own-position
+// column does not have one entry per transaction, or, at utxostore_laneMigration lanes, when a
+// parent-position column that was sent does not have one per parent.
+func (ba *BlockAssembly) refuseMalformedPositions(handler string, txCount, totalParents int, own, parents []uint64) error {
+	if !ba.laneStrict() {
+		return nil
+	}
+
+	if len(own) != 0 && len(own) != txCount {
+		lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed, txCount)
+		ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions carrying %d lane positions", handler, txCount, len(own))
+
+		return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: a batch of %d transactions carries %d lane positions", handler, txCount, len(own)))
+	}
+
+	if ba.storesReorgFiles() && len(parents) != 0 && len(parents) != totalParents {
+		lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed, txCount)
+		ba.logger.Errorf("[%s] strict lane input refused a batch with %d parents carrying %d parent lane positions", handler, totalParents, len(parents))
+
+		return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: a batch with %d parents carries %d parent lane positions", handler, totalParents, len(parents)))
+	}
+
+	return nil
+}
+
 // refuseUnpositioned refuses a handed-over batch under strict lane input when any of its
-// transactions lacks a valid own lane position, or when positions, one per node or nil for none,
-// does not have one per transaction. A transaction without one would leave the lane bitmaps of the
+// transactions lacks a valid own lane position, or, at utxostore_laneMigration lanes, a valid one
+// for each of its parents. positions holds one entry per node, or is nil for none. A transaction
+// without its own would leave the lane bitmaps of the
 // subtree it lands in short, and the mined step refuses a block whose rows miss a member, so our
 // own block would never be marked mined. The whole batch is refused, since a batch has one answer:
 // the validator leaves each of its records locked, as for any failed handoff. Nothing requests a
 // reload here: the next unmined reload, at a restart or a reset, reads them again, and under strict
 // it fails while the record without a position is still unrepaired. Below strict it refuses nothing.
-func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.Node, positions []uint64) error {
+func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, positions []lane.TxPositions) error {
 	if !ba.laneStrict() || len(nodes) == 0 {
 		return nil
-	}
-
-	if positions != nil && len(positions) != len(nodes) {
-		lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed, len(nodes))
-		ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions carrying %d lane positions", handler, len(nodes), len(positions))
-
-		return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: a batch of %d transactions carries %d lane positions", handler, len(nodes), len(positions)))
 	}
 
 	missing := 0
 	first := -1
 
 	for i := range nodes {
-		if positions != nil && lane.Valid(positions[i]) {
+		if positions != nil && lane.Valid(positions[i].Own) {
+			continue
+		}
+
+		missing++
+
+		if first < 0 {
+			first = i
+		}
+	}
+
+	if missing == 0 {
+		return ba.refuseMissingParentPositions(handler, nodes, txInpoints, positions)
+	}
+
+	lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing, missing)
+	ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions: %d have no valid lane position, the first %s", handler, len(nodes), missing, nodes[first].Hash.String())
+
+	return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: %d of %d transactions have no valid lane position, the first %s", handler, missing, len(nodes), nodes[first].Hash.String()))
+}
+
+// refuseMissingParentPositions is refuseUnpositioned's check of the parents' positions, which
+// every transaction with a valid own position must also carry at utxostore_laneMigration lanes.
+func (ba *BlockAssembly) refuseMissingParentPositions(handler string, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, positions []lane.TxPositions) error {
+	if !ba.storesReorgFiles() {
+		return nil
+	}
+
+	missing := 0
+	first := -1
+
+	for i := range nodes {
+		if positions[i].HasParents(len(txInpoints[i].ParentTxHashes)) {
 			continue
 		}
 
@@ -3106,10 +3177,10 @@ func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.N
 		return nil
 	}
 
-	lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing, missing)
-	ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions: %d have no valid lane position, the first %s", handler, len(nodes), missing, nodes[first].Hash.String())
+	lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonParentMissing, missing)
+	ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions: %d have no valid lane position for each parent, the first %s", handler, len(nodes), missing, nodes[first].Hash.String())
 
-	return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: %d of %d transactions have no valid lane position, the first %s", handler, missing, len(nodes), nodes[first].Hash.String()))
+	return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: %d of %d transactions have no valid lane position for each parent, the first %s", handler, missing, len(nodes), nodes[first].Hash.String()))
 }
 
 // columnarLanePositions returns a columnar batch's lane positions, or nil when block assembly
@@ -3117,14 +3188,28 @@ func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.N
 // is dropped with a warning: below strict lane input nothing about lanes refuses a transaction, so
 // the batch is admitted without positions, and its transactions are counted as without position
 // when their subtree is sealed. Under strict lane input refuseUnpositioned has refused it already.
-func (ba *BlockAssembly) columnarLanePositions(positions []uint64, txCount int) []uint64 {
-	if len(positions) == 0 || !ba.keepsLanePositions() {
+func (ba *BlockAssembly) columnarLanePositions(own, parents []uint64, parentTxOffsets []uint32, txCount int) []lane.TxPositions {
+	if len(own) == 0 || !ba.keepsLanePositions() {
 		return nil
 	}
 
-	if len(positions) != txCount {
-		ba.logger.Warnf("[AddTxBatchColumnar] dropping the lane positions of a batch of %d transactions, which carries %d", txCount, len(positions))
+	if len(own) != txCount {
+		ba.logger.Warnf("[AddTxBatchColumnar] dropping the lane positions of a batch of %d transactions, which carries %d", txCount, len(own))
 		return nil
+	}
+
+	positions := make([]lane.TxPositions, txCount)
+	for i := range positions {
+		positions[i].Own = own[i]
+	}
+
+	// one per parent hash, or none; each tx's are a slice of the request's column, which the queue
+	// holds until the batch is placed and the pool copies
+	if ba.storesReorgFiles() && len(parents) == int(parentTxOffsets[txCount]) {
+		for i := range positions {
+			from, to := parentTxOffsets[i], parentTxOffsets[i+1]
+			positions[i].Parents = parents[from:to:to]
+		}
 	}
 
 	return positions

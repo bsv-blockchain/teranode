@@ -194,6 +194,7 @@ type AddTxRequest struct {
 	ValidatedHeight            uint32                 `protobuf:"varint,8,opt,name=validated_height,json=validatedHeight,proto3" json:"validated_height,omitempty"`                                               // the block height the transaction was validated at; 0 = untagged. Block assembly drops a tagged transaction whose height falls under other consensus rules than its next block's. An older sender leaves it 0 and its transactions are admitted as before.
 	LanePosition               uint64                 `protobuf:"fixed64,9,opt,name=lane_position,json=lanePosition,proto3" json:"lane_position,omitempty"`                                                       // the transaction's own lane position (util/lane), sent only at utxostore_laneMigration shadow; 0, never sent, means none
 	UnminedParentLanePositions []uint64               `protobuf:"fixed64,10,rep,packed,name=unmined_parent_lane_positions,json=unminedParentLanePositions,proto3" json:"unmined_parent_lane_positions,omitempty"` // the lane position of each distinct parent still unmined on the longest chain, in txInpoints parent order, 0 for the other parents; sent only under strict lane input and only when one parent is unmined. Where the running cap acts block assembly holds the transaction when such a parent is over the cap. A list of the wrong length is ignored
+	ParentLanePositions        []uint64               `protobuf:"fixed64,11,rep,packed,name=parent_lane_positions,json=parentLanePositions,proto3" json:"parent_lane_positions,omitempty"`                        // the lane position of each distinct parent, in txInpoints parent order; sent only at utxostore_laneMigration lanes, where block assembly refuses a transaction without one valid position per parent
 	unknownFields              protoimpl.UnknownFields
 	sizeCache                  protoimpl.SizeCache
 }
@@ -294,6 +295,13 @@ func (x *AddTxRequest) GetLanePosition() uint64 {
 func (x *AddTxRequest) GetUnminedParentLanePositions() []uint64 {
 	if x != nil {
 		return x.UnminedParentLanePositions
+	}
+	return nil
+}
+
+func (x *AddTxRequest) GetParentLanePositions() []uint64 {
+	if x != nil {
+		return x.ParentLanePositions
 	}
 	return nil
 }
@@ -429,8 +437,13 @@ type AddTxBatchColumnarRequest struct {
 	// strict lane input and only when at least one transaction has one. A column of the wrong length
 	// is ignored, and the batch is admitted as it would be without it.
 	UnminedParentLanePositions []uint64 `protobuf:"fixed64,15,rep,packed,name=unmined_parent_lane_positions,json=unminedParentLanePositions,proto3" json:"unmined_parent_lane_positions,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// AddTxRequest.parent_lane_positions for the whole batch: one entry per parent hash in
+	// parent_tx_hashes_packed order. Sent only at utxostore_laneMigration lanes and only when at
+	// least one transaction has one; 0 fills the entries of a transaction without one per parent.
+	// Block assembly at lanes refuses the batch over a missing entry, or a column of the wrong length.
+	ParentLanePositions []uint64 `protobuf:"fixed64,16,rep,packed,name=parent_lane_positions,json=parentLanePositions,proto3" json:"parent_lane_positions,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *AddTxBatchColumnarRequest) Reset() {
@@ -536,6 +549,13 @@ func (x *AddTxBatchColumnarRequest) GetLanePositions() []uint64 {
 func (x *AddTxBatchColumnarRequest) GetUnminedParentLanePositions() []uint64 {
 	if x != nil {
 		return x.UnminedParentLanePositions
+	}
+	return nil
+}
+
+func (x *AddTxBatchColumnarRequest) GetParentLanePositions() []uint64 {
+	if x != nil {
+		return x.ParentLanePositions
 	}
 	return nil
 }
@@ -1490,7 +1510,7 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\"Q\n" +
 	"\x1bNewChaintipAndHeightRequest\x12\x1a\n" +
 	"\bchaintip\x18\x01 \x01(\fR\bchaintip\x12\x16\n" +
-	"\x06height\x18\x02 \x01(\rR\x06height\"\xc7\x02\n" +
+	"\x06height\x18\x02 \x01(\rR\x06height\"\xfb\x02\n" +
 	"\fAddTxRequest\x12\x12\n" +
 	"\x04txid\x18\x01 \x01(\fR\x04txid\x12\x10\n" +
 	"\x03fee\x18\x03 \x01(\x04R\x03fee\x12\x12\n" +
@@ -1504,12 +1524,13 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\x10validated_height\x18\b \x01(\rR\x0fvalidatedHeight\x12#\n" +
 	"\rlane_position\x18\t \x01(\x06R\flanePosition\x12A\n" +
 	"\x1dunmined_parent_lane_positions\x18\n" +
-	" \x03(\x06R\x1aunminedParentLanePositions\"n\n" +
+	" \x03(\x06R\x1aunminedParentLanePositions\x122\n" +
+	"\x15parent_lane_positions\x18\v \x03(\x06R\x13parentLanePositions\"n\n" +
 	"\x11AddTxBatchRequest\x12?\n" +
 	"\n" +
 	"txRequests\x18\x01 \x03(\v2\x1f.blockassembly_api.AddTxRequestR\n" +
 	"txRequests\x12\x18\n" +
-	"\ainBlock\x18\x02 \x01(\bR\ainBlock\"\x8b\x04\n" +
+	"\ainBlock\x18\x02 \x01(\bR\ainBlock\"\xbf\x04\n" +
 	"\x19AddTxBatchColumnarRequest\x12!\n" +
 	"\ftxids_packed\x18\x01 \x01(\fR\vtxidsPacked\x12\x12\n" +
 	"\x04fees\x18\x02 \x03(\x04R\x04fees\x12\x14\n" +
@@ -1522,7 +1543,8 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\bin_block\x18\f \x01(\bR\ainBlock\x12+\n" +
 	"\x11validated_heights\x18\r \x03(\rR\x10validatedHeights\x12%\n" +
 	"\x0elane_positions\x18\x0e \x03(\x06R\rlanePositions\x12A\n" +
-	"\x1dunmined_parent_lane_positions\x18\x0f \x03(\x06R\x1aunminedParentLanePositionsJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
+	"\x1dunmined_parent_lane_positions\x18\x0f \x03(\x06R\x1aunminedParentLanePositions\x122\n" +
+	"\x15parent_lane_positions\x18\x10 \x03(\x06R\x13parentLanePositionsJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"R\x13parent_vout_indicesR\x10vout_idx_offsets\"E\n" +
 	"\x19GetMiningCandidateRequest\x12(\n" +
 	"\x0fincludeSubtrees\x18\x01 \x01(\bR\x0fincludeSubtrees\"%\n" +

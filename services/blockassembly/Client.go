@@ -349,7 +349,7 @@ func (s *Client) Health(ctx context.Context, checkLiveness bool) (int, string, e
 // Returns:
 //   - bool: True if storage was successful
 //   - error: Any error encountered during storage
-func (s *Client) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error) {
+func (s *Client) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, parentLanePositions, unminedParentLanePositions []uint64) (bool, error) {
 	txInpointsBytes, err := txInpoints.Serialize()
 	if err != nil {
 		return false, err
@@ -367,6 +367,9 @@ func (s *Client) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint
 		// Zero, which proto3 does not send, unless the validator runs at utxostore_laneMigration
 		// shadow, so at off the request is the same on the wire.
 		LanePosition: lanePosition,
+		// Nil, which proto3 does not send, unless the validator runs at utxostore_laneMigration
+		// lanes.
+		ParentLanePositions: parentLanePositions,
 		// Nil, which proto3 does not send, unless the validator runs under strict lane input and
 		// the transaction has a parent still unmined on the longest chain.
 		UnminedParentLanePositions: unminedParentLanePositions,
@@ -773,6 +776,8 @@ func (s *Client) convertToColumnarFormat(batch []*batchItem) (*blockassembly_api
 		ValidatedHeights:     validatedHeights,
 		LanePositions:        batchLanePositions(batch),
 		// Nil, which is not sent, unless a transaction in the batch carries the column.
+		ParentLanePositions: batchParentColumn(batch, parentTxOffsets, (*blockassembly_api.AddTxRequest).GetParentLanePositions),
+		// Nil, which is not sent, unless a transaction in the batch carries the column.
 		UnminedParentLanePositions: batchUnminedParentLanePositions(batch, parentTxOffsets),
 	}, nil
 }
@@ -782,10 +787,17 @@ func (s *Client) convertToColumnarFormat(batch []*batchItem) (*blockassembly_api
 // batch below strict lane input. A transaction whose list does not have one entry per parent sends
 // zeros for its parents.
 func batchUnminedParentLanePositions(batch []*batchItem, parentTxOffsets []uint32) []uint64 {
+	return batchParentColumn(batch, parentTxOffsets, (*blockassembly_api.AddTxRequest).GetUnminedParentLanePositions)
+}
+
+// batchParentColumn returns the batch's column of one value per parent hash, in
+// parent_tx_hashes_packed order, from each request's list, or nil when no request has one. A list
+// that does not have one entry per parent sends zeros for its parents.
+func batchParentColumn(batch []*batchItem, parentTxOffsets []uint32, column func(*blockassembly_api.AddTxRequest) []uint64) []uint64 {
 	var positions []uint64
 
 	for i, item := range batch {
-		list := item.req.UnminedParentLanePositions
+		list := column(item.req)
 		from, to := parentTxOffsets[i], parentTxOffsets[i+1]
 
 		if len(list) == 0 || uint32(len(list)) != to-from { //nolint:gosec // a parent count

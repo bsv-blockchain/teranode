@@ -254,6 +254,10 @@ func (f *fakeSweepStore) Get(_ context.Context, hash *chainhash.Hash, requested 
 
 	if md, ok := f.getResp[*hash]; ok {
 		snapshot := *md
+		// as a store does, the parents' positions come only to a read that names them
+		if !slices.Contains(requested, fields.ParentLanePositions) {
+			snapshot.ParentLanePositions = nil
+		}
 
 		if f.onGet != nil {
 			f.onGet()
@@ -1953,11 +1957,11 @@ type heightRecordingBlockAssembly struct {
 	lanePositions []uint64
 }
 
-func (h *heightRecordingBlockAssembly) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error) {
+func (h *heightRecordingBlockAssembly) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, parentLanePositions, unminedParentLanePositions []uint64) (bool, error) {
 	h.heights = append(h.heights, validatedHeight)
 	h.lanePositions = append(h.lanePositions, lanePosition)
 
-	return h.Mock.Store(ctx, hash, fee, size, txInpoints, validatedHeight, lanePosition, unminedParentLanePositions)
+	return h.Mock.Store(ctx, hash, fee, size, txInpoints, validatedHeight, lanePosition, parentLanePositions, unminedParentLanePositions)
 }
 
 // The sweep tells block assembly the height the transaction was validated at, by the rule that block
@@ -2006,15 +2010,24 @@ func TestSweepCreatingTxsAnnouncesTheHeightTheTransactionWasValidatedAt(t *testi
 	}
 }
 
-// The sweep tells block assembly the lane position the record carries, as the validator does for a
-// record it creates, and a retry of the announce carries the same value. A record with none says 0.
+// The sweep tells block assembly the lane position the record carries, and at lanes its copy of its
+// parents' positions, as the validator does. A retry carries the same values.
 func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
 
-	for name, position := range map[string]uint64{
-		"a record that carries a position": lane.Pack(210, 3),
-		"a record that carries none":       0,
+	parent := chainhash.Hash{0xd2}
+	copied := []uint64{lane.Pack(210, 1)}
+
+	for name, tc := range map[string]struct {
+		migration settings.LaneMigration
+		position  uint64
+		wantCopy  []uint64
+	}{
+		"a record that carries a position": {position: lane.Pack(210, 3)},
+		"a record that carries none":       {},
+		"at shadow no copy is sent":        {migration: settings.LaneMigrationShadow, position: lane.Pack(210, 3)},
+		"at lanes, the record's copy":      {migration: settings.LaneMigrationLanes, position: lane.Pack(210, 3), wantCopy: copied},
 	} {
 		t.Run(name, func(t *testing.T) {
 			txA := oneOutputTx(1)
@@ -2023,19 +2036,25 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 			store := &fakeSweepStore{
 				NullStore: ns,
 				stale:     []chainhash.Hash{hashA},
-				getResp:   map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, LanePosition: position}},
+				getResp: map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, LanePosition: tc.position,
+					TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}, ParentLanePositions: copied}},
+				parentReads: map[chainhash.Hash]*meta.Data{parent: {LanePosition: lane.Pack(9, 9)}},
 			}
 
 			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: 1}
 
-			s := newSweepServer(t, store)
+			// at lanes the pass lists from the window, and reads the parents through it
+			store.getResp[parent] = store.parentReads[parent]
+			s := newSweepServer(t, &windowStore{fakeSweepStore: store, filed: map[chainhash.Hash]uint32{hashA: 490}})
+			s.settings.UtxoStore.LaneMigration = tc.migration
 			s.blockAssemblyClient = ba
 			s.sweepCreatingTxs(context.Background(), 500)
 
 			require.NotEmpty(t, ba.lanes, "the sweep announced the record")
 
-			for _, got := range ba.lanes {
-				require.Equal(t, position, got, "every attempt, the retry too, carries the record's position")
+			for i, got := range ba.lanes {
+				require.Equal(t, tc.position, got, "every attempt, the retry too, carries the record's position")
+				require.Equal(t, tc.wantCopy, ba.copies[i])
 			}
 		})
 	}
@@ -2058,17 +2077,27 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
+	// the record's copy of its parents' positions, and the parents themselves with every one of them
+	copied := []uint64{lane.Pack(6, 1), lane.Pack(6, 2), lane.Pack(6, 3), lane.Pack(6, 4)}
+	all := []uint64{posA, posB, posC, lane.Pack(3, 14)}
+	present := map[chainhash.Hash]*meta.Data{p1: unmined[p1], p2: unmined[p2], p3: unmined[p3], p4: {LanePosition: all[3]}}
+
 	cases := map[string]struct {
 		migration   settings.LaneMigration
 		reads       map[chainhash.Hash]*meta.Data
 		readErrs    map[chainhash.Hash]error
 		decorateErr error
+		copied      []uint64
 		want        []uint64
+		wantCopy    []uint64
 		announced   bool
 	}{
-		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
+		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, copied: copied, want: []uint64{posA, 0, posC, 0}, wantCopy: copied, announced: true},
+		"at lanes, no copy":                      {migration: settings.LaneMigrationLanes, reads: present, want: []uint64{posA, 0, posC, 0}, wantCopy: all, announced: true},
+		"at lanes, a short copy":                 {migration: settings.LaneMigrationLanes, reads: present, copied: copied[:3]},
+		"at lanes, no copy and a parent is gone": {migration: settings.LaneMigrationLanes, reads: unmined},
+		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, copied: copied, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, copied: copied, wantCopy: copied, announced: true},
 		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
 		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
 		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
@@ -2085,7 +2114,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			s.settings.UtxoStore.LaneMigration = tc.migration
 			s.blockAssemblyClient = ba
 
-			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}}
+			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}, parentLanePositions: tc.copied}
 			done := s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second})
 
 			if !tc.announced {
@@ -2100,8 +2129,9 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			require.True(t, done)
 			require.Len(t, ba.parents, 2, "the announce and its retry")
 
-			for _, got := range ba.parents {
+			for i, got := range ba.parents {
 				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.wantCopy, ba.copies[i])
 			}
 		})
 	}
@@ -2112,11 +2142,20 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
 		}
 
-		first, last := parents[0], parents[len(parents)-1]
-		store := &fakeSweepStore{NullStore: ns, parentReads: map[chainhash.Hash]*meta.Data{
-			first: {UnminedSince: 90, LanePosition: posA},
-			last:  {UnminedSince: 90, LanePosition: posC},
-		}}
+		// the record has no copy of this many, so the announce takes each parent's from the read
+		reads := make(map[chainhash.Hash]*meta.Data, len(parents))
+		all := make([]uint64, len(parents))
+
+		for i, parent := range parents {
+			all[i] = lane.Pack(8, uint64(i+1))
+			reads[parent] = &meta.Data{LanePosition: all[i]}
+		}
+
+		all[0], all[len(all)-1] = posA, posC
+		reads[parents[0]] = &meta.Data{UnminedSince: 90, LanePosition: posA}
+		reads[parents[len(parents)-1]] = &meta.Data{UnminedSince: 90, LanePosition: posC}
+
+		store := &fakeSweepStore{NullStore: ns, parentReads: reads}
 		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
 
 		s := newSweepServer(t, store)
@@ -2132,11 +2171,12 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		want := make([]uint64, len(parents))
 		want[0], want[len(want)-1] = posA, posC
 		require.Equal(t, [][]uint64{want}, ba.parents, "each parent keeps its place across the batches")
+		require.Equal(t, [][]uint64{all}, ba.copies)
 
 		cancelled, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		_, err := s.unminedParentLanePositions(cancelled, entry.inpoints)
+		_, _, err := s.parentLanePositions(cancelled, entry.inpoints)
 		require.ErrorIs(t, err, context.Canceled, "a cancelled sweep stops between batches")
 	})
 }
@@ -2204,14 +2244,16 @@ type flakyBlockAssembly struct {
 	heights  []uint32
 	lanes    []uint64
 	parents  [][]uint64
+	copies   [][]uint64
 	onStore  func()
 }
 
-func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
+func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, parentPositions, unminedParents []uint64) (bool, error) {
 	f.calls++
 	f.heights = append(f.heights, validatedHeight)
 	f.lanes = append(f.lanes, lanePosition)
 	f.parents = append(f.parents, unminedParents)
+	f.copies = append(f.copies, parentPositions)
 
 	if f.onStore != nil {
 		f.onStore()

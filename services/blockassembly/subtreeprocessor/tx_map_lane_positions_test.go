@@ -45,18 +45,51 @@ func TestTxMapKeepsLanePositionWithInpoints(t *testing.T) {
 			with, without, setAt := arenaHash(1), arenaHash(2), arenaHash(3)
 			inpoints := laneTestInpoints(1)
 
-			_, inserted := m.SetIfNotExistsAt(with, inpoints, lanePositionSample)
+			_, inserted := m.SetIfNotExistsAt(with, inpoints, lane.TxPositions{Own: lanePositionSample})
 			require.True(t, inserted)
 
-			_, inserted = m.SetIfNotExistsAt(without, inpoints, 0)
+			_, inserted = m.SetIfNotExistsAt(without, inpoints, lane.TxPositions{Own: 0})
 			require.True(t, inserted)
 
-			m.SetAt(setAt, inpoints, lane.Pack(255, lane.MaxPosition))
+			m.SetAt(setAt, inpoints, lane.TxPositions{Own: lane.Pack(255, lane.MaxPosition)})
 
 			require.Equal(t, lanePositionSample, m.Position(with))
 			require.Zero(t, m.Position(without), "a tx kept without a position has none")
 			require.Equal(t, lane.Pack(255, lane.MaxPosition), m.Position(setAt), "every bit of the position comes back")
 			require.Zero(t, m.Position(arenaHash(99)), "a tx the map does not hold has none")
+
+			// the parents' positions come back with the tx's own, from a record built either way, and
+			// only when there is one for each parent
+			full := lane.TxPositions{Own: lane.Pack(9, 2), Parents: []uint64{lane.Pack(9, 3), lane.Pack(9, 4)}}
+			fromSet, fromSetIfNotExists, short, ownless := arenaHash(4), arenaHash(5), arenaHash(6), arenaHash(7)
+
+			m.SetAt(fromSet, inpoints, full)
+			_, inserted = m.SetIfNotExistsAt(fromSetIfNotExists, inpoints, full)
+			require.True(t, inserted)
+			m.SetAt(short, inpoints, lane.TxPositions{Own: full.Own, Parents: full.Parents[:1]})
+			m.SetAt(ownless, inpoints, lane.TxPositions{Parents: full.Parents})
+
+			for _, hash := range []chainhash.Hash{fromSet, fromSetIfNotExists} {
+				require.Equal(t, full, m.Positions(hash))
+				require.Equal(t, full.Own, m.Position(hash))
+
+				got, found := m.Get(hash)
+				require.True(t, found)
+				require.Equal(t, inpoints.ParentTxHashes, got.ParentTxHashes)
+
+				appended := []uint64{1}
+				_, own, found, err := m.(interface {
+					AppendMetaInpoints(dst []byte, hash chainhash.Hash, parents *[]uint64) ([]byte, uint64, bool, error)
+				}).AppendMetaInpoints(nil, hash, &appended)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, full.Own, own)
+				require.Equal(t, append([]uint64{1}, full.Parents...), appended, "appended to what the caller holds")
+			}
+
+			require.Equal(t, lane.TxPositions{Own: full.Own}, m.Positions(short))
+			require.Equal(t, lane.TxPositions{}, m.Positions(ownless))
+			require.Equal(t, lane.TxPositions{Own: lanePositionSample}, m.Positions(with))
 
 			for _, hash := range []chainhash.Hash{with, without, setAt} {
 				got, found := m.Get(hash)
@@ -71,7 +104,7 @@ func TestTxMapKeepsLanePositionWithInpoints(t *testing.T) {
 				require.Equal(t, want, gotBytes)
 			}
 
-			_, inserted = m.SetIfNotExistsAt(with, inpoints, lane.Pack(9, 1))
+			_, inserted = m.SetIfNotExistsAt(with, inpoints, lane.TxPositions{Own: lane.Pack(9, 1)})
 			require.False(t, inserted, "a duplicate is not inserted")
 			require.Equal(t, lanePositionSample, m.Position(with), "a duplicate keeps the position the tx has")
 		})
@@ -86,7 +119,7 @@ func TestSplitTxInpointsMapRecordWithoutPositionIsUnchanged(t *testing.T) {
 	inpoints := laneTestInpoints(5)
 
 	plain.SetIfNotExists(hash, inpoints)
-	positioned.SetIfNotExistsAt(hash, inpoints, 0)
+	positioned.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{Own: 0})
 
 	plainRec, ok := plain.bucket(hash).copyRecord(nil, hash)
 	require.True(t, ok)
@@ -96,23 +129,31 @@ func TestSplitTxInpointsMapRecordWithoutPositionIsUnchanged(t *testing.T) {
 	require.Equal(t, plainRec, zeroRec)
 
 	withPosition := NewSplitTxInpointsMap(1)
-	withPosition.SetIfNotExistsAt(hash, inpoints, lanePositionSample)
+	withPosition.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{Own: lanePositionSample})
 
 	rec, ok := withPosition.bucket(hash).copyRecord(nil, hash)
 	require.True(t, ok)
 	require.Len(t, rec, len(plainRec)+txInpointsPositionSize, "a position costs eight bytes")
 	require.Equal(t, plainRec[3:], rec[3:len(plainRec)], "the payload and its length are as without lanes")
 
-	plainMeta, _, found, err := plain.AppendMetaInpoints(nil, hash)
+	withParents := NewSplitTxInpointsMap(1)
+	withParents.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{Own: lanePositionSample, Parents: []uint64{lane.Pack(1, 2), lane.Pack(1, 3)}})
+
+	parentsRec, ok := withParents.bucket(hash).copyRecord(nil, hash)
+	require.True(t, ok)
+	require.Len(t, parentsRec, len(rec)+2*txInpointsPositionSize, "eight bytes a parent")
+	require.Equal(t, plainRec[3:], parentsRec[3:len(plainRec)])
+
+	plainMeta, _, found, err := plain.AppendMetaInpoints(nil, hash, nil)
 	require.NoError(t, err)
 	require.True(t, found)
 
-	meta, _, found, err := withPosition.AppendMetaInpoints(nil, hash)
+	meta, _, found, err := withPosition.AppendMetaInpoints(nil, hash, nil)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, plainMeta, meta, "the subtree meta bytes leave the position out")
 
-	serialized, _, found, err := withPosition.AppendSerialized(nil, hash)
+	serialized, _, found, err := withPosition.AppendSerialized(nil, hash, nil)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, plainMeta, serialized)
@@ -126,16 +167,17 @@ func TestDiskTxMapRecordWithoutPositionIsUnchanged(t *testing.T) {
 
 	defer func() { _ = m.Close() }()
 
-	plain, positioned := arenaHash(6), arenaHash(7)
+	plain, positioned, withParents := arenaHash(6), arenaHash(7), arenaHash(8)
 	inpoints := laneTestInpoints(6)
 
 	m.SetIfNotExists(plain, inpoints)
-	m.SetIfNotExistsAt(positioned, inpoints, lanePositionSample)
+	m.SetIfNotExistsAt(positioned, inpoints, lane.TxPositions{Own: lanePositionSample})
+	m.SetIfNotExistsAt(withParents, inpoints, lane.TxPositions{Own: lanePositionSample, Parents: []uint64{lane.Pack(1, 2), lane.Pack(1, 3)}})
 
 	want, err := inpoints.Serialize()
 	require.NoError(t, err)
 
-	for hash, magic := range map[chainhash.Hash]byte{plain: recordMagic, positioned: recordMagicPositioned} {
+	for hash, magic := range map[chainhash.Hash]byte{plain: recordMagic, positioned: recordMagicPositioned, withParents: recordMagicParents} {
 		s, g, entry, ok := m.pinEntry(hash)
 		require.True(t, ok)
 
@@ -144,14 +186,14 @@ func TestDiskTxMapRecordWithoutPositionIsUnchanged(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, magic, gotMagic)
 
-		serialized, _ := splitPositioned(payload, gotMagic)
+		serialized, _, _ := splitPositioned(payload, gotMagic)
 		require.Equal(t, want, serialized)
 	}
 
 	got, position, found, err := m.GetAtWithErr(positioned)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, lanePositionSample, position)
+	require.Equal(t, lane.TxPositions{Own: lanePositionSample}, position)
 	require.Equal(t, inpoints.ParentTxHashes, got.ParentTxHashes)
 
 	_, position, found, err = m.GetAtWithErr(plain)
@@ -164,7 +206,11 @@ func TestDiskTxMapRecordWithoutPositionIsUnchanged(t *testing.T) {
 // move every pooled tx after a block, keep each tx's position.
 func TestTxMapCopiesCarryLanePosition(t *testing.T) {
 	hashes := []chainhash.Hash{arenaHash(10), arenaHash(11), arenaHash(12)}
-	positions := []uint64{lane.Pack(3, 1), 0, lane.Pack(200, 77)}
+	positions := []lane.TxPositions{
+		{Own: lane.Pack(3, 1), Parents: []uint64{lane.Pack(3, 2), lane.Pack(3, 3)}},
+		{},
+		{Own: lane.Pack(200, 77)},
+	}
 
 	t.Run("split MoveTo and MoveBucketFrom", func(t *testing.T) {
 		src := NewSplitTxInpointsMap(4)
@@ -176,14 +222,14 @@ func TestTxMapCopiesCarryLanePosition(t *testing.T) {
 		moved, found := src.MoveTo(dst, hashes[0])
 		require.True(t, moved)
 		require.True(t, found)
-		require.Equal(t, positions[0], dst.Position(hashes[0]))
+		require.Equal(t, positions[0], dst.Positions(hashes[0]))
 
 		for i, hash := range hashes[1:] {
 			bucketDst := NewSplitTxInpointsMap(4)
 			inserted := make([]bool, 1)
 			require.Equal(t, -1, bucketDst.MoveBucketFrom(src, bucketDst.BucketFor(hash), []chainhash.Hash{hash}, inserted))
 			require.True(t, inserted[0])
-			require.Equal(t, positions[i+1], bucketDst.Position(hash))
+			require.Equal(t, positions[i+1], bucketDst.Positions(hash))
 		}
 	})
 
@@ -196,7 +242,7 @@ func TestTxMapCopiesCarryLanePosition(t *testing.T) {
 
 		for i, hash := range hashes {
 			require.True(t, wasSet[i])
-			require.Equal(t, positions[i], bulk.Position(hash))
+			require.Equal(t, positions[i], bulk.Positions(hash))
 		}
 
 		bucketed := NewSplitTxInpointsMap(1)
@@ -204,7 +250,7 @@ func TestTxMapCopiesCarryLanePosition(t *testing.T) {
 
 		for i, hash := range hashes {
 			require.True(t, inserted[i])
-			require.Equal(t, positions[i], bucketed.Position(hash))
+			require.Equal(t, positions[i], bucketed.Positions(hash))
 		}
 	})
 
@@ -230,7 +276,7 @@ func TestTxMapCopiesCarryLanePosition(t *testing.T) {
 
 		for i, hash := range hashes {
 			require.True(t, wasSet[i])
-			require.Equal(t, positions[i], dst.Position(hash))
+			require.Equal(t, positions[i], dst.Positions(hash))
 
 			got, found := dst.Get(hash)
 			require.True(t, found)
@@ -281,7 +327,7 @@ func BenchmarkTxMapLanePositionFootprint(b *testing.B) {
 						}
 
 						fill = func(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) {
-							m.SetIfNotExistsAt(hash, inpoints, position)
+							m.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{Own: position})
 						}
 
 						for j := 0; j < total; j++ {
@@ -322,7 +368,7 @@ func TestDiskTxMapPositionWithErrLeavesNoErrorOnTheMap(t *testing.T) {
 	m := newErrTestDiskTxMap(t)
 
 	hash := batchTestHash(1)
-	m.SetAt(hash, laneTestInpoints(1), lanePositionSample)
+	m.SetAt(hash, laneTestInpoints(1), lane.TxPositions{Own: lanePositionSample})
 	require.NoError(t, m.Flush())
 	require.NoError(t, m.TakeErr())
 
@@ -355,7 +401,7 @@ func TestLookupPositionSaysWhetherTheMapHoldsTheTx(t *testing.T) {
 			plain := chainhash.HashH([]byte("lookup-plain-" + name))
 			missing := chainhash.HashH([]byte("lookup-missing-" + name))
 
-			m.SetAt(positioned, laneTestInpoints(1), lane.Pack(6, 9))
+			m.SetAt(positioned, laneTestInpoints(1), lane.TxPositions{Own: lane.Pack(6, 9)})
 			m.Set(plain, laneTestInpoints(2))
 
 			position, found, err := lookup.LookupPosition(positioned)

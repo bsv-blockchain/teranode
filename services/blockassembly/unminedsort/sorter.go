@@ -23,6 +23,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 const (
@@ -67,6 +68,11 @@ type Options struct {
 	// buffered record and per record in a run. When false, every drained
 	// transaction gets position 0, and nothing is buffered or written for it.
 	WithPositions bool
+
+	// WithParentPositions carries each transaction's parents' lane positions too, at
+	// utxostore_laneMigration lanes: 8 bytes a parent. When false, every drained transaction gets
+	// none, and nothing is buffered or written for them.
+	WithParentPositions bool
 }
 
 // record is one buffered transaction. seq is its position in the buffer at
@@ -90,21 +96,40 @@ type batchBuf struct {
 	// positions[seq] is the lane position of the record with seq i, only used
 	// WithPositions.
 	positions []uint64
+	// parents holds the parents' lane positions, 8 bytes each; those of the record with seq i are
+	// parents[parentOffs[i]:parentOffs[i+1]]. Both are only used WithParentPositions.
+	parents    []byte
+	parentOffs []uint64
 }
 
-func (b *batchBuf) reset(withInpoints bool) {
+func (b *batchBuf) reset(opts Options) {
 	b.recs = b.recs[:0]
 	b.arena = b.arena[:0]
 	b.positions = b.positions[:0]
+	b.parents = b.parents[:0]
 
-	if withInpoints {
+	if opts.WithInpoints {
 		b.offs = append(b.offs[:0], 0)
+	}
+
+	if opts.WithParentPositions {
+		b.parentOffs = append(b.parentOffs[:0], 0)
 	}
 }
 
 // bytes is the memory the buffered records and their inpoints take.
 func (b *batchBuf) bytes() int {
-	return len(b.recs)*recordSize + len(b.arena) + len(b.offs)*8 + len(b.positions)*8
+	return len(b.recs)*recordSize + len(b.arena) + len(b.offs)*8 + len(b.positions)*8 + len(b.parents) + len(b.parentOffs)*8
+}
+
+// parentPositions returns the parents' lane positions of the record with seq, 8 bytes each, or nil
+// when the buffer keeps none.
+func (b *batchBuf) parentPositions(seq uint32) []byte {
+	if int(seq)+1 >= len(b.parentOffs) {
+		return nil
+	}
+
+	return b.parents[b.parentOffs[seq]:b.parentOffs[seq+1]]
 }
 
 // position returns the lane position of the record with seq, or 0 when the
@@ -187,7 +212,7 @@ func New(opts Options) (*Sorter, error) {
 		s.dirs = append(s.dirs, dir)
 	}
 
-	s.cur.reset(opts.WithInpoints)
+	s.cur.reset(opts)
 
 	return s, nil
 }
@@ -262,12 +287,12 @@ func (s *Sorter) buffered() int {
 // created WithInpoints; nil means no inpoints. validatedHeight, the height the
 // transaction was validated at (0 when unknown), comes back with it from Drain.
 func (s *Sorter) Add(createdAt int64, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, validatedHeight uint32) error {
-	return s.AddAt(createdAt, node, inpoints, validatedHeight, 0)
+	return s.AddAt(createdAt, node, inpoints, validatedHeight, lane.TxPositions{})
 }
 
-// AddAt is Add for a transaction with its own lane position, which is ignored
-// unless the sorter was created WithPositions; 0 means none.
-func (s *Sorter) AddAt(createdAt int64, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, validatedHeight uint32, position uint64) error {
+// AddAt is Add for a transaction with lane positions. Its own is ignored unless the sorter was
+// created WithPositions, 0 meaning none, and its parents' unless created WithParentPositions.
+func (s *Sorter) AddAt(createdAt int64, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, validatedHeight uint32, positions lane.TxPositions) error {
 	if s.drained {
 		return errors.NewProcessingError("unminedsort: Add after Drain")
 	}
@@ -294,7 +319,15 @@ func (s *Sorter) AddAt(createdAt int64, node subtreepkg.Node, inpoints *subtreep
 	}
 
 	if s.opts.WithPositions {
-		b.positions = append(b.positions, position)
+		b.positions = append(b.positions, positions.Own)
+	}
+
+	if s.opts.WithParentPositions {
+		for _, position := range positions.Parents {
+			b.parents = binary.LittleEndian.AppendUint64(b.parents, position)
+		}
+
+		b.parentOffs = append(b.parentOffs, uint64(len(b.parents)))
 	}
 
 	if len(s.dirs) > 0 && (len(b.recs) >= s.opts.BufferRecords || b.bytes() >= s.bufferBytes) {
@@ -322,7 +355,7 @@ func (s *Sorter) startSpill() error {
 	}
 
 	s.cur, s.spare = s.spare, nil
-	s.cur.reset(s.opts.WithInpoints)
+	s.cur.reset(s.opts)
 
 	done := make(chan struct{})
 	s.spillDone = done
@@ -441,6 +474,12 @@ func (s *Sorter) writeRun(b *batchBuf, path string) error {
 			scratch = binary.LittleEndian.AppendUint64(scratch, b.position(rec.seq))
 		}
 
+		if s.opts.WithParentPositions {
+			parents := b.parentPositions(rec.seq)
+			scratch = binary.AppendUvarint(scratch, uint64(len(parents)))
+			scratch = append(scratch, parents...)
+		}
+
 		prev = rec.createdAt
 
 		if _, err = w.Write(scratch); err != nil {
@@ -532,29 +571,33 @@ type entry struct {
 	inpoints        []byte
 	validatedHeight uint32
 	position        uint64
+	// parents are the parents' lane positions, 8 bytes each
+	parents []byte
 }
 
 type fileSource struct {
-	f     *os.File
-	r     *bufio.Reader
-	cur   entry
-	prev  int64
-	inp   []byte
-	withI bool
-	withP bool
+	f       *os.File
+	r       *bufio.Reader
+	cur     entry
+	prev    int64
+	inp     []byte
+	par     []byte
+	withI   bool
+	withP   bool
+	withPar bool
 
 	// want is the record count from the run's header; read counts the
 	// records read so far.
 	want, read uint64
 }
 
-func openFileSource(path string, withInpoints, withPositions bool) (*fileSource, error) {
+func openFileSource(path string, opts Options) (*fileSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errors.NewStorageError("unminedsort: opening run %s", path, err)
 	}
 
-	fs := &fileSource{f: f, r: bufio.NewReaderSize(f, ioBufferSize), withI: withInpoints, withP: withPositions}
+	fs := &fileSource{f: f, r: bufio.NewReaderSize(f, ioBufferSize), withI: opts.WithInpoints, withP: opts.WithPositions, withPar: opts.WithParentPositions}
 
 	var header [runHeaderSize]byte
 	if _, err = io.ReadFull(fs.r, header[:]); err != nil {
@@ -636,6 +679,24 @@ func (fs *fileSource) next() (bool, error) {
 		fs.cur.position = binary.LittleEndian.Uint64(b[:])
 	}
 
+	fs.cur.parents = nil
+
+	if fs.withPar {
+		n, err := binary.ReadUvarint(fs.r)
+		if err != nil {
+			return false, fs.readErr(err)
+		}
+
+		if n > 0 {
+			fs.par = slices.Grow(fs.par[:0], int(n))[:n] //nolint:gosec // length written by this package
+			if _, err = io.ReadFull(fs.r, fs.par); err != nil {
+				return false, fs.readErr(err)
+			}
+
+			fs.cur.parents = fs.par
+		}
+	}
+
 	fs.read++
 
 	return true, nil
@@ -677,6 +738,7 @@ func (ms *memSource) next() (bool, error) {
 	}
 
 	ms.cur.position = ms.b.position(rec.seq)
+	ms.cur.parents = ms.b.parentPositions(rec.seq)
 
 	return true, nil
 }
@@ -724,8 +786,8 @@ type txPair struct {
 //
 // fn must not retain the batch slice, the heights slice, the
 // *UnminedTransaction or its *Node after it returns: they are reused for the
-// next batch. Each TxInpoints is a fresh allocation and may be retained. Drain
-// may be called once.
+// next batch. Each TxInpoints and ParentLanePositions is a fresh allocation and
+// may be retained. Drain may be called once.
 func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error) error {
 	if s.drained {
 		return errors.NewProcessingError("unminedsort: Drain called twice")
@@ -792,9 +854,10 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 
 		pairs = append(pairs, txPair{
 			tx: utxo.UnminedTransaction{
-				TxInpoints:   inpoints,
-				CreatedAt:    int(e.createdAt),
-				LanePosition: e.position,
+				TxInpoints:          inpoints,
+				CreatedAt:           int(e.createdAt),
+				LanePosition:        e.position,
+				ParentLanePositions: e.decodeParentPositions(),
 			},
 			node: e.node,
 		})
@@ -820,8 +883,9 @@ const scanCheckEvery = 1 << 16
 // without consuming them: it may be called any number of times before Drain,
 // and reads the spilled runs again each time. fn must not retain tx or its
 // Node after it returns, as both are reused for the next transaction; its
-// TxInpoints is a fresh allocation and may be retained. Each transaction's
-// CreatedAt and LanePosition are set; its validated height is not passed.
+// TxInpoints and ParentLanePositions are fresh allocations and may be retained.
+// Each transaction's CreatedAt and LanePosition are set too; its validated
+// height is not passed.
 func (s *Sorter) Scan(ctx context.Context, fn func(tx *utxo.UnminedTransaction) error) error {
 	if s.drained {
 		return errors.NewProcessingError("unminedsort: Scan after Drain")
@@ -858,6 +922,7 @@ func (s *Sorter) Scan(ctx context.Context, fn func(tx *utxo.UnminedTransaction) 
 		pair.tx.TxInpoints = inpoints
 		pair.tx.CreatedAt = int(e.createdAt)
 		pair.tx.LanePosition = e.position
+		pair.tx.ParentLanePositions = e.decodeParentPositions()
 
 		return fn(&pair.tx)
 	})
@@ -877,7 +942,7 @@ func (s *Sorter) merge(emit func(e *entry) error) error {
 	}()
 
 	for _, path := range s.runs {
-		fs, err := openFileSource(path, s.opts.WithInpoints, s.opts.WithPositions)
+		fs, err := openFileSource(path, s.opts)
 		if err != nil {
 			return err
 		}
@@ -934,6 +999,21 @@ func (s *Sorter) merge(emit func(e *entry) error) error {
 	}
 
 	return nil
+}
+
+// decodeParentPositions returns the entry's parents' lane positions in a slice of their own, or nil
+// when it carries none.
+func (e *entry) decodeParentPositions() []uint64 {
+	if len(e.parents) == 0 {
+		return nil
+	}
+
+	positions := make([]uint64, len(e.parents)/8)
+	for i := range positions {
+		positions[i] = binary.LittleEndian.Uint64(e.parents[8*i:])
+	}
+
+	return positions
 }
 
 // decodeInpoints returns the entry's inpoints as a fresh TxInpoints, empty when

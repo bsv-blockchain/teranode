@@ -15,6 +15,7 @@ import (
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -283,10 +284,10 @@ func (m *heldProbeTxMap) SetIfNotExists(hash chainhash.Hash, inpoints *subtreepk
 }
 
 // SetIfNotExistsAt is the insert the drain makes, keeping the tx's lane position; it probes too.
-func (m *heldProbeTxMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool) {
+func (m *heldProbeTxMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) (*subtreepkg.TxInpoints, bool) {
 	m.probe()
 
-	return m.TxInpointsMap.SetIfNotExistsAt(hash, inpoints, position)
+	return m.TxInpointsMap.SetIfNotExistsAt(hash, inpoints, positions)
 }
 
 func TestReorgBlocks_CatchUp_DrainKeepsTheHeldTotalAtEveryChunkBoundary(t *testing.T) {

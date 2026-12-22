@@ -1,6 +1,7 @@
 package blockassembly
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -3110,9 +3111,9 @@ func TestIngestKeepsParentLinksWithSubtreeMetaOff(t *testing.T) {
 	})
 }
 
-// At shadow every ingest path hands the subtree processor each tx's own lane position; at off, or
-// for a columnar column without one per tx, the batch goes as without lanes. Under strict lane
-// input a batch with a tx lacking a valid position is refused whole and nothing is handed on.
+// Every ingest path hands the subtree processor each tx's own lane position at shadow and lanes,
+// its parents' at lanes only. Under strict lane input a batch with a tx lacking a valid position,
+// its own or at lanes a parent's, is refused whole and nothing is handed on.
 func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 	parentHash := chainhash.Hash{0x06}
 	parentLinks := inpointsForParents(t, []chainhash.Hash{parentHash}, [][]uint32{{0}})
@@ -3122,14 +3123,14 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 
 	position := lane.Pack(5, 77)
 
-	// ingest runs add on block assembly at off, shadow or strict (shadow after the conversion) and
-	// returns the positions the subtree processor got, nil when the batch went without any, whether
-	// the processor was handed the batch at all, and add's error.
-	ingest := func(t *testing.T, shadow, strict bool, add func(ba *BlockAssembly) error) ([]uint64, bool, error) {
+	// ingestAt runs add on block assembly at step, after the conversion when strict, and returns the
+	// positions the subtree processor got, nil when the batch went without any, whether the
+	// processor was handed the batch at all, and add's error.
+	ingestAt := func(t *testing.T, step settings.LaneMigration, strict bool, add func(ba *BlockAssembly) error) ([]lane.TxPositions, bool, error) {
 		t.Helper()
 
 		var (
-			handed []uint64
+			handed []lane.TxPositions
 			called bool
 		)
 
@@ -3139,12 +3140,12 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 		}).Return(subtreeprocessor.Admitted).Maybe()
 		stp.On("AddPositionedBatchBounded", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 			called = true
-			handed = args.Get(2).([]uint64)
+			handed = args.Get(2).([]lane.TxPositions)
 		}).Return(subtreeprocessor.Admitted).Maybe()
 
 		ba := baWithProcessor(t, func(s *settings.Settings) {
-			if shadow {
-				s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			if step != settings.LaneMigrationOff {
+				s.UtxoStore.LaneMigration = step
 				s.UtxoStore.SetLaneConversionFinished(strict)
 			}
 		}, stp)
@@ -3154,7 +3155,18 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 		return handed, called, err
 	}
 
-	handedPositions := func(t *testing.T, shadow bool, add func(ba *BlockAssembly) error) []uint64 {
+	ingest := func(t *testing.T, shadow, strict bool, add func(ba *BlockAssembly) error) ([]lane.TxPositions, bool, error) {
+		t.Helper()
+
+		step := settings.LaneMigrationOff
+		if shadow {
+			step = settings.LaneMigrationShadow
+		}
+
+		return ingestAt(t, step, strict, add)
+	}
+
+	handedPositions := func(t *testing.T, shadow bool, add func(ba *BlockAssembly) error) []lane.TxPositions {
 		t.Helper()
 
 		handed, _, err := ingest(t, shadow, false, add)
@@ -3163,7 +3175,7 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 		return handed
 	}
 
-	columnar := func(positions []uint64) func(ba *BlockAssembly) error {
+	columnar := func(positions []uint64, parents ...uint64) func(ba *BlockAssembly) error {
 		return func(ba *BlockAssembly) error {
 			_, err := ba.AddTxBatchColumnar(context.Background(), &blockassembly_api.AddTxBatchColumnarRequest{
 				TxidsPacked:          txid,
@@ -3174,47 +3186,73 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 				VoutIdxsPacked:       []uint32{1, 0},
 				VoutIdxsTxOffsets:    []uint32{0, 2},
 				LanePositions:        positions,
+				ParentLanePositions:  parents,
 			})
 
 			return err
 		}
 	}
 
-	unaryAt := func(p uint64) func(ba *BlockAssembly) error {
+	unaryAt := func(p uint64, parents ...uint64) func(ba *BlockAssembly) error {
 		return func(ba *BlockAssembly) error {
-			_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p})
+			_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p, ParentLanePositions: parents})
 			return err
 		}
 	}
 
-	batchAt := func(p uint64) func(ba *BlockAssembly) error {
+	batchAt := func(p uint64, parents ...uint64) func(ba *BlockAssembly) error {
 		return func(ba *BlockAssembly) error {
 			_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{
-				TxRequests: []*blockassembly_api.AddTxRequest{{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p}},
+				TxRequests: []*blockassembly_api.AddTxRequest{{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p, ParentLanePositions: parents}},
 			})
 
 			return err
 		}
 	}
 
-	columnarAt := func(p uint64) func(ba *BlockAssembly) error {
+	columnarAt := func(p uint64, parents ...uint64) func(ba *BlockAssembly) error {
 		if p == lane.None {
-			return columnar(nil)
+			return columnar(nil, parents...)
 		}
 
-		return columnar([]uint64{p})
+		return columnar([]uint64{p}, parents...)
 	}
 
-	handlers := map[string]func(p uint64) func(ba *BlockAssembly) error{"AddTx": unaryAt, "AddTxBatch": batchAt, "AddTxBatchColumnar": columnarAt}
+	handlers := map[string]func(p uint64, parents ...uint64) func(ba *BlockAssembly) error{"AddTx": unaryAt, "AddTxBatch": batchAt, "AddTxBatchColumnar": columnarAt}
+	own := []lane.TxPositions{{Own: position}}
+	parentPosition := lane.Pack(5, 78)
 
 	for name, at := range handlers {
 		t.Run(name, func(t *testing.T) {
-			require.Equal(t, []uint64{position}, handedPositions(t, true, at(position)), "at shadow")
-			require.Nil(t, handedPositions(t, false, at(position)), "at off")
+			require.Equal(t, own, handedPositions(t, true, at(position, parentPosition)), "at shadow, parents' positions are not kept")
+			require.Nil(t, handedPositions(t, false, at(position, parentPosition)), "at off")
 
 			handed, _, err := ingest(t, true, true, at(position))
 			require.NoError(t, err)
-			require.Equal(t, []uint64{position}, handed, "strict hands a valid position on")
+			require.Equal(t, own, handed, "strict hands a valid position on")
+
+			handed, _, err = ingestAt(t, settings.LaneMigrationLanes, false, at(position, parentPosition))
+			require.NoError(t, err)
+			require.Equal(t, []lane.TxPositions{{Own: position, Parents: []uint64{parentPosition}}}, handed, "lanes hands the parents' positions on")
+
+			for bad, parents := range map[string][]uint64{
+				"none":            nil,
+				"zero":            {lane.None},
+				"checkpoint mark": {lane.CheckpointSpender},
+				"too many":        {parentPosition, parentPosition},
+			} {
+				refusedBefore := lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonParentMissing) +
+					lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed)
+
+				_, called, err := ingestAt(t, settings.LaneMigrationLanes, false, at(position, parents...))
+				require.Error(t, err, bad)
+				require.False(t, called, "%s: a refused batch never reaches the subtree processor", bad)
+				require.Equal(t, float64(1), lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonParentMissing)+
+					lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed)-refusedBefore, bad)
+
+				_, _, err = ingest(t, true, true, at(position, parents...))
+				require.NoError(t, err, "%s: shadow admits it", bad)
+			}
 
 			for _, bad := range []uint64{lane.None, lane.CheckpointSpender} {
 				refusedBefore := lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing)
@@ -3281,8 +3319,138 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 			return err
 		}
 
-		require.Equal(t, []uint64{0, second, third}, handedPositions(t, true, several))
+		require.Equal(t, []lane.TxPositions{{}, {Own: second}, {Own: third}}, handedPositions(t, true, several))
 	})
+}
+
+// At lanes a transaction from any ingest handler is stored with its parents' lane positions in its
+// subtree's positions file, on both tx maps.
+func TestIngestedParentLanePositionsReachTheStoredFile(t *testing.T) {
+	parentHash := func(i byte) chainhash.Hash { return chainhash.HashH([]byte{0x6e, i}) }
+
+	// 7 txs: three in the block's first subtree with the coinbase placeholder, four in the second,
+	// whose first tx has no parents
+	parentCounts := []int{3, 2, 1, 0, 1, 2, 1}
+	txParents := make([][]chainhash.Hash, len(parentCounts))
+	parentPositions := make([][]uint64, len(parentCounts))
+
+	for i, count := range parentCounts {
+		for j := range count {
+			txParents[i] = append(txParents[i], parentHash(byte(10*i+j)))
+			parentPositions[i] = append(parentPositions[i], lane.Pack(uint8(2+j%3), uint64(100+10*i+j)))
+		}
+	}
+
+	requests := func(t *testing.T) []*blockassembly_api.AddTxRequest {
+		t.Helper()
+
+		reqs := make([]*blockassembly_api.AddTxRequest, len(txParents))
+		for i, parents := range txParents {
+			vouts := make([][]uint32, len(parents))
+			for j := range vouts {
+				vouts[j] = []uint32{0}
+			}
+
+			hash := chainhash.HashH([]byte{0x7d, byte(i)})
+			reqs[i] = &blockassembly_api.AddTxRequest{
+				Txid: hash[:], Fee: 1, Size: 100, TxInpoints: inpointsForParents(t, parents, vouts),
+				LanePosition: lane.Pack(1, uint64(10+i)), ParentLanePositions: parentPositions[i],
+			}
+		}
+
+		return reqs
+	}
+
+	handlers := map[string]func(t *testing.T, ba *BlockAssembly, reqs []*blockassembly_api.AddTxRequest){
+		"AddTx": func(t *testing.T, ba *BlockAssembly, reqs []*blockassembly_api.AddTxRequest) {
+			for _, req := range reqs {
+				_, err := ba.AddTx(t.Context(), req)
+				require.NoError(t, err)
+			}
+		},
+		"AddTxBatch": func(t *testing.T, ba *BlockAssembly, reqs []*blockassembly_api.AddTxRequest) {
+			_, err := ba.AddTxBatch(t.Context(), &blockassembly_api.AddTxBatchRequest{TxRequests: reqs})
+			require.NoError(t, err)
+		},
+		"AddTxBatchColumnar": func(t *testing.T, ba *BlockAssembly, reqs []*blockassembly_api.AddTxRequest) {
+			batch := make([]*batchItem, len(reqs))
+			for i, req := range reqs {
+				batch[i] = &batchItem{req: req}
+			}
+
+			columnar, err := (&Client{logger: ba.logger, settings: ba.settings}).convertToColumnarFormat(batch)
+			require.NoError(t, err)
+
+			_, err = ba.AddTxBatchColumnar(t.Context(), columnar)
+			require.NoError(t, err)
+		},
+	}
+
+	for name, add := range handlers {
+		for _, disk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, disk tx map %t", name, disk), func(t *testing.T) {
+				server, store := setupServerWithSettings(t, func(s *settings.Settings) {
+					s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+					s.BlockAssembly.InitialMerkleItemsPerSubtree = 4
+					s.BlockAssembly.UseDynamicSubtreeSize = false
+
+					if disk {
+						s.BlockAssembly.TxMapDirs = []string{t.TempDir()}
+					}
+				})
+				server.blockAssembler.subtreeProcessor.Start(t.Context())
+
+				reqs := requests(t)
+				add(t, server, reqs)
+
+				for _, nodes := range [][]int{{0, 1, 2}, {3, 4, 5, 6}} {
+					st, err := subtreepkg.NewTreeByLeafCount(4)
+					require.NoError(t, err)
+
+					var own []uint64
+
+					var txs []int
+
+					if nodes[0] == 0 {
+						require.NoError(t, st.AddCoinbaseNode())
+
+						own, txs = []uint64{lane.None}, []int{-1}
+					}
+
+					for _, i := range nodes {
+						require.NoError(t, st.AddNode(chainhash.Hash(reqs[i].Txid), reqs[i].Fee, reqs[i].Size))
+						own, txs = append(own, reqs[i].LanePosition), append(txs, i)
+					}
+
+					var data []byte
+
+					require.Eventually(t, func() bool {
+						data, err = store.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
+						return err == nil
+					}, 10*time.Second, 10*time.Millisecond, "the subtree's positions file is stored")
+
+					gotOwn, err := lane.SubtreeOwnPositionsFor(data, st)
+					require.NoError(t, err)
+					require.Equal(t, own, gotOwn)
+
+					got, err := lane.ReadSubtreeParentPositions(bytes.NewReader(data), st, func(node int) int {
+						if txs[node] < 0 {
+							return 0
+						}
+
+						return parentCounts[txs[node]]
+					})
+					require.NoError(t, err)
+
+					for node, i := range txs {
+						if i >= 0 {
+							require.Equal(t, parentPositions[i], got.Of(node), "tx %d", i)
+						}
+					}
+				}
+			})
+		}
+	}
 }
 
 // Issue 2269, plan PR W: with blockassembly_storedPrefixTemplate on, the meta builds of the store

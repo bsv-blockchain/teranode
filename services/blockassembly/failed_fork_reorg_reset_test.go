@@ -1,6 +1,7 @@
 package blockassembly
 
 import (
+	"bytes"
 	"context"
 	"net/url"
 	"slices"
@@ -133,20 +134,49 @@ func newTestCoinbase(t *testing.T, tag byte) *bt.Tx {
 }
 
 // storeLanePositions stores the lane positions file of the subtree of txs that storeSubtreeWithMeta
-// stored under key.
+// stored under key, its parents' positions taken from positionOf too.
 func storeLanePositions(t *testing.T, blob *blob_memory.Memory, key *chainhash.Hash, positionOf map[chainhash.Hash]uint64, txs ...*bt.Tx) {
 	t.Helper()
+
+	stored, err := blob.Get(t.Context(), key[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+
+	st, err := subtreepkg.NewSubtreeFromBytes(stored)
+	require.NoError(t, err)
 
 	positions := make([]uint64, 0, 1+len(txs))
 	positions = append(positions, lane.None)
 
+	var parents []uint64
+
+	counts := make([]int, 0, 1+len(txs))
+	counts = append(counts, 0)
+
 	for _, tx := range txs {
 		positions = append(positions, positionOf[*tx.TxIDChainHash()])
+
+		inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
+		require.NoError(t, err)
+
+		for _, parent := range inpoints.ParentTxHashes {
+			parents = append(parents, fileParentPosition(positionOf, parent))
+		}
+
+		counts = append(counts, len(inpoints.ParentTxHashes))
 	}
 
-	data, err := lane.EncodeSubtreePositions(*key, positions)
+	data, err := lane.EncodeSubtreeLanes(st, positions, parents, func(node int) int { return counts[node] })
 	require.NoError(t, err)
 	require.NoError(t, blob.Set(t.Context(), key[:], fileformat.FileTypeSubtreeLanePositions, data))
+}
+
+// fileParentPosition is the position the fixture's subtree files hold for parent.
+func fileParentPosition(positionOf map[chainhash.Hash]uint64, parent chainhash.Hash) uint64 {
+	if position, ok := positionOf[parent]; ok {
+		return position
+	}
+
+	return lane.Pack(7, 1_000_000)
 }
 
 // storeSubtreeWithMeta stores a subtree of the given transactions, and its meta,
@@ -810,7 +840,23 @@ func TestForkReorgAtLanes_StoresTheRebuiltSubtreesWithEachTxsPosition(t *testing
 					return err == nil
 				}, 10*time.Second, 10*time.Millisecond, "the positions file of subtree %s", st.RootHash())
 
-				positions, err := lane.SubtreePositionsFor(data, st)
+				positions, err := lane.SubtreeOwnPositionsFor(data, st)
+				require.NoError(t, err)
+
+				var meta *subtreepkg.Meta
+
+				require.Eventually(t, func() bool {
+					metaData, err := f.blob.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeMeta)
+					if err != nil {
+						return false
+					}
+
+					meta, err = subtreepkg.NewSubtreeMetaFromBytes(st, metaData)
+
+					return err == nil
+				}, 10*time.Second, 10*time.Millisecond, "the meta of subtree %s", st.RootHash())
+
+				parents, err := lane.ReadSubtreeParentPositions(bytes.NewReader(data), st, func(node int) int { return len(meta.TxInpoints[node].ParentTxHashes) })
 				require.NoError(t, err)
 
 				for i, node := range st.Nodes {
@@ -819,6 +865,13 @@ func TestForkReorgAtLanes_StoresTheRebuiltSubtreesWithEachTxsPosition(t *testing
 					}
 
 					require.Equal(t, f.positionOf[node.Hash], positions[i], "tx %s", node.Hash)
+
+					var wantParents []uint64
+					for _, parent := range meta.TxInpoints[i].ParentTxHashes {
+						wantParents = append(wantParents, fileParentPosition(f.positionOf, parent))
+					}
+
+					require.Equal(t, wantParents, parents.Of(i), "the parents of tx %s", node.Hash)
 
 					stored++
 				}

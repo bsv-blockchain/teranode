@@ -1,6 +1,7 @@
 package blockassembly
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -499,20 +500,20 @@ type flakySerializedReads struct {
 	flaky *flakyReads
 }
 
-func (m *flakySerializedReads) AppendSerialized(dst []byte, hash chainhash.Hash) ([]byte, uint64, bool, error) {
+func (m *flakySerializedReads) AppendSerialized(dst []byte, hash chainhash.Hash, parents *[]uint64) ([]byte, uint64, bool, error) {
 	if m.flaky.fail() {
 		return dst, 0, false, errors.NewStorageError("disk tx map read failed")
 	}
 
-	return m.SplitTxInpointsMap.AppendSerialized(dst, hash)
+	return m.SplitTxInpointsMap.AppendSerialized(dst, hash, parents)
 }
 
-func (m *flakySerializedReads) AppendMetaInpoints(dst []byte, hash chainhash.Hash) ([]byte, uint64, bool, error) {
+func (m *flakySerializedReads) AppendMetaInpoints(dst []byte, hash chainhash.Hash, parents *[]uint64) ([]byte, uint64, bool, error) {
 	if m.flaky.fail() {
 		return dst, 0, false, errors.NewStorageError("disk tx map read failed")
 	}
 
-	return m.SplitTxInpointsMap.AppendMetaInpoints(dst, hash)
+	return m.SplitTxInpointsMap.AppendMetaInpoints(dst, hash, parents)
 }
 
 // noParents is a ParentTxMap that finds no parent, and counts the reads.
@@ -1154,8 +1155,12 @@ func reorgFileServer(t *testing.T, migration settings.LaneMigration) (*BlockAsse
 	return server, faults, store
 }
 
+// positionedParent is the lane position of the parent of the positionedSubtree tx at own.
+func positionedParent(own uint64) uint64 { return own + 1<<20 }
+
 // positionedSubtree is a block's first subtree, the coinbase placeholder and 7 txs that depend on
-// seed, with the inpoints and lane position of each tx in the map, and the positions in node order.
+// seed, with the inpoints and lane positions of each tx in the map, and the own positions in node
+// order. Each tx has one parent, at positionedParent of its own position.
 func positionedSubtree(t *testing.T, seed int) (*subtreepkg.Subtree, *subtreeprocessor.SplitTxInpointsMap, []uint64) {
 	t.Helper()
 
@@ -1173,7 +1178,7 @@ func positionedSubtree(t *testing.T, seed int) (*subtreepkg.Subtree, *subtreepro
 		inpoints := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{chainhash.HashH(txHash[:])}, []uint32{1, 0})
 		position := lane.Pack(2, uint64(seed*100+i)) //nolint:gosec // small test values
 
-		txMap.SetAt(txHash, &inpoints, position)
+		txMap.SetAt(txHash, &inpoints, lane.TxPositions{Own: position, Parents: []uint64{positionedParent(position)}})
 		positions = append(positions, position)
 	}
 
@@ -1242,7 +1247,7 @@ func TestStoreSubtreeData_ReorgFiles(t *testing.T) {
 				for i, node := range subtree.Nodes[1:] {
 					inpoints, ok := held.Get(node.Hash)
 					require.True(t, ok)
-					disk.SetAt(node.Hash, inpoints, positions[i+1])
+					disk.SetAt(node.Hash, inpoints, lane.TxPositions{Own: positions[i+1], Parents: []uint64{positionedParent(positions[i+1])}})
 				}
 
 				txMap = disk
@@ -1254,7 +1259,7 @@ func TestStoreSubtreeData_ReorgFiles(t *testing.T) {
 			require.True(t, ok)
 
 			deleted := txmap.NewSyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx]()
-			deleted.Set(removed, subtreeprocessor.DeletedTx{Inpoints: *removedInpoints, LanePosition: positions[3]})
+			deleted.Set(removed, subtreeprocessor.DeletedTx{Inpoints: *removedInpoints, Positions: lane.TxPositions{Own: positions[3], Parents: []uint64{positionedParent(positions[3])}}})
 			txMap.Delete(removed)
 
 			p := startStorePipeline(t, server)
@@ -1277,16 +1282,24 @@ func TestStoreSubtreeData_ReorgFiles(t *testing.T) {
 			data, err := store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
 			require.NoError(t, err)
 
-			got, err := lane.SubtreePositionsFor(data, subtree)
+			got, err := lane.SubtreeOwnPositionsFor(data, subtree)
 			require.NoError(t, err)
 			require.Equal(t, positions, got)
 
-			data, err = store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta)
+			metaData, err := store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta)
 			require.NoError(t, err)
 
-			meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, data)
+			meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, metaData)
 			require.NoError(t, err)
 			require.Equal(t, removedInpoints.ParentTxHashes, meta.TxInpoints[3].ParentTxHashes)
+
+			parents, err := lane.ReadSubtreeParentPositions(bytes.NewReader(data), subtree, func(node int) int { return len(meta.TxInpoints[node].ParentTxHashes) })
+			require.NoError(t, err)
+			require.Empty(t, parents.Of(0), "the coinbase placeholder has no parents")
+
+			for i := 1; i < len(subtree.Nodes); i++ {
+				require.Equal(t, []uint64{positionedParent(positions[i])}, parents.Of(i), "node %d", i)
+			}
 
 			store.requireReorgFilesFirst(t)
 			require.Equal(t, store.dah(fileformat.FileTypeSubtree), store.dah(fileformat.FileTypeSubtreeLanePositions))
@@ -1532,9 +1545,9 @@ func (h *supersedeHarness) complete(t *testing.T) subtreeprocessor.NewSubtreeReq
 		inpoints = append(inpoints, &subtreepkg.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}})
 	}
 
-	positions := make([]uint64, len(nodes))
+	positions := make([]lane.TxPositions, len(nodes))
 	for i := range positions {
-		positions[i] = lane.Pack(1, uint64(h.seq+i)) //nolint:gosec // small test values
+		positions[i] = lane.TxPositions{Own: lane.Pack(1, uint64(h.seq+i)), Parents: []uint64{lane.Pack(1, 1<<20)}} //nolint:gosec // small test values
 	}
 
 	h.stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, positions)

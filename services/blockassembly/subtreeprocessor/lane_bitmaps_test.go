@@ -99,7 +99,7 @@ func keptLanePoolProcessor(t *testing.T, disk bool) (*SubtreeProcessor, *recordi
 func addPositioned(t *testing.T, stp *SubtreeProcessor, i int, position uint64) {
 	t.Helper()
 
-	require.NoError(t, stp.addNodeAt(subtreepkg.Node{Hash: lanePoolTxHash(i), Fee: 1, SizeInBytes: 1}, lanePoolInpoints(i), position, true))
+	require.NoError(t, stp.addNodeAt(subtreepkg.Node{Hash: lanePoolTxHash(i), Fee: 1, SizeInBytes: 1}, lanePoolInpoints(i), lane.TxPositions{Own: position}, true))
 }
 
 // A subtree's lane bitmaps are kept when it is sealed, before it is chained, from the positions
@@ -203,12 +203,12 @@ type deletedTxSpy struct {
 	backedUp map[chainhash.Hash]uint64
 }
 
-func (s *deletedTxSpy) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool) {
+func (s *deletedTxSpy) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) (*subtreepkg.TxInpoints, bool) {
 	if deleted, ok := s.stp.deletedTxs.Get(hash); ok {
-		s.backedUp[hash] = deleted.LanePosition
+		s.backedUp[hash] = deleted.Positions.Own
 	}
 
-	return s.TxInpointsMap.SetIfNotExistsAt(hash, inpoints, position)
+	return s.TxInpointsMap.SetIfNotExistsAt(hash, inpoints, positions)
 }
 
 // The deleted-tx backup keeps a tx's lane position, which a subtree still being stored writes to
@@ -228,7 +228,7 @@ func TestTheDeletedTxBackupKeepsTheLanePosition(t *testing.T) {
 
 				deleted, ok := stp.deletedTxs.Get(lanePoolTxHash(i))
 				require.True(t, ok, "tx %d is backed up", i)
-				require.Equal(t, lane.Pack(6, uint64(i)), deleted.LanePosition, "tx %d", i) //nolint:gosec // small test index
+				require.Equal(t, lane.Pack(6, uint64(i)), deleted.Positions.Own, "tx %d", i) //nolint:gosec // small test index
 				require.Equal(t, lanePoolInpoints(i).ParentTxHashes, deleted.Inpoints.ParentTxHashes, "tx %d", i)
 			}
 
@@ -359,7 +359,7 @@ func TestParallelRebuildKeepsAnUnrecordedChunkBeforeItIsChained(t *testing.T) {
 	stp, keeper := keptLanePoolProcessor(t, false)
 
 	// the open subtree holds one member its record does not cover
-	stp.currentTxMap.SetAt(lanePoolTxHash(400), lanePoolInpoints(400), lane.Pack(6, 1))
+	stp.currentTxMap.SetAt(lanePoolTxHash(400), lanePoolInpoints(400), lane.TxPositions{Own: lane.Pack(6, 1)})
 	require.NoError(t, stp.addNodePreValidated(subtreepkg.Node{Hash: lanePoolTxHash(400), Fee: 1, SizeInBytes: 1}, lane.Pack(6, 1), true))
 	stp.laneFill = laneFill{}
 
@@ -368,7 +368,7 @@ func TestParallelRebuildKeepsAnUnrecordedChunkBeforeItIsChained(t *testing.T) {
 
 	for i := 1; i <= 2; i++ {
 		hash := lanePoolTxHash(400 + i)
-		stp.currentTxMap.SetAt(hash, lanePoolInpoints(400+i), lane.Pack(6, uint64(1+i))) //nolint:gosec // small test index
+		stp.currentTxMap.SetAt(hash, lanePoolInpoints(400+i), lane.TxPositions{Own: lane.Pack(6, uint64(1+i))}) //nolint:gosec // small test index
 		kept = append(kept, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
 		positions = append(positions, lane.Pack(6, uint64(1+i))) //nolint:gosec // small test index
 	}
@@ -419,7 +419,7 @@ func TestPoolCopyHandsBackEachTxsPosition(t *testing.T) {
 					position = 0
 				}
 
-				src.SetAt(hash, lanePoolInpoints(i), position)
+				src.SetAt(hash, lanePoolInpoints(i), lane.TxPositions{Own: position})
 				nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
 				want = append(want, position)
 			}
@@ -459,7 +459,7 @@ func TestOwnBlockPathRecordsTheCopiedPositions(t *testing.T) {
 
 			for i := 1; i <= 3; i++ {
 				hash := lanePoolTxHash(600 + i)
-				src.SetAt(hash, lanePoolInpoints(i), lane.Pack(14, uint64(i))) //nolint:gosec // small test index
+				src.SetAt(hash, lanePoolInpoints(i), lane.TxPositions{Own: lane.Pack(14, uint64(i))}) //nolint:gosec // small test index
 				nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
 			}
 
@@ -481,7 +481,7 @@ func TestBulkRebuiltSubtreesGetBitmapsBeforeACandidateListsThem(t *testing.T) {
 
 	for i := 1; i <= 7; i++ {
 		hash := lanePoolTxHash(200 + i)
-		stp.currentTxMap.SetAt(hash, lanePoolInpoints(i), lane.Pack(9, uint64(i))) //nolint:gosec // small test index
+		stp.currentTxMap.SetAt(hash, lanePoolInpoints(i), lane.TxPositions{Own: lane.Pack(9, uint64(i))}) //nolint:gosec // small test index
 		nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
 	}
 
@@ -511,7 +511,7 @@ func TestASubtreeThePoolCannotGiveBitmapsForIsTriedOnce(t *testing.T) {
 	require.Contains(t, stp.laneUnbuilt, *st.RootHash())
 
 	// the pool now holds it, but the subtree is not built again while it stays chained
-	stp.currentTxMap.SetAt(lanePoolTxHash(300), lanePoolInpoints(300), lane.Pack(1, 1))
+	stp.currentTxMap.SetAt(lanePoolTxHash(300), lanePoolInpoints(300), lane.TxPositions{Own: lane.Pack(1, 1)})
 	stp.ensureLaneBitmaps([]*subtreepkg.Subtree{st})
 	require.False(t, keeper.HasLaneBitmaps(*st.RootHash()))
 
@@ -525,7 +525,7 @@ func TestASubtreeThePoolCannotGiveBitmapsForIsTriedOnce(t *testing.T) {
 	require.NoError(t, other.AddCoinbaseNode())
 	require.NoError(t, other.AddNode(lanePoolTxHash(300), 1, 1))
 	require.NoError(t, other.AddNode(lanePoolTxHash(301), 1, 1))
-	stp.currentTxMap.SetAt(lanePoolTxHash(301), lanePoolInpoints(301), lane.Pack(1, 2))
+	stp.currentTxMap.SetAt(lanePoolTxHash(301), lanePoolInpoints(301), lane.TxPositions{Own: lane.Pack(1, 2)})
 
 	stp.ensureLaneBitmaps([]*subtreepkg.Subtree{other})
 	require.NotContains(t, stp.laneUnbuilt, *st.RootHash())
@@ -769,7 +769,7 @@ func TestACandidatesSubtreesHaveTheirBitmapsWhenServed(t *testing.T) {
 
 	for i := 1; i <= 7; i++ {
 		hash := lanePoolTxHash(700 + i)
-		stp.currentTxMap.SetAt(hash, lanePoolInpoints(i), lane.Pack(15, uint64(i))) //nolint:gosec // small test index
+		stp.currentTxMap.SetAt(hash, lanePoolInpoints(i), lane.TxPositions{Own: lane.Pack(15, uint64(i))}) //nolint:gosec // small test index
 		nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
 	}
 
@@ -805,7 +805,7 @@ func TestDequeuedTxsKeepTheirPositionsForALaterReChain(t *testing.T) {
 
 			startedLanePool(t, stp)
 
-			require.Equal(t, Admitted, stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, positions))
+			require.Equal(t, Admitted, stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, ownOnly(positions)))
 			require.Eventually(t, func() bool { return stp.TxCount() >= 8 }, 5*time.Second, time.Millisecond, "the coinbase placeholder and 7 txs placed")
 
 			// the processing loop removes the tx and re-chains the subtrees from the pool
@@ -845,7 +845,7 @@ func TestRemainderRebuildCarriesThePositions(t *testing.T) {
 
 			for i := 1; i <= 7; i++ {
 				hash := lanePoolTxHash(900 + i)
-				old.SetAt(hash, lanePoolInpoints(900+i), lane.Pack(17, uint64(i))) //nolint:gosec // small test index
+				old.SetAt(hash, lanePoolInpoints(900+i), lane.TxPositions{Own: lane.Pack(17, uint64(i))}) //nolint:gosec // small test index
 
 				if st.IsComplete() {
 					st, err = subtreepkg.NewTreeByLeafCount(4)

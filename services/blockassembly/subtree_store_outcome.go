@@ -295,13 +295,13 @@ func (ba *BlockAssembly) announceLate(ctx context.Context, subtreeRetry *subtree
 // through the retry channel, because that carries bytes, not the request, whose subtree and map must
 // not be read long after the caller was answered. A read error that does not clear delays ErrChan by
 // the sum of the pauses (about 0.7 s).
-func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request subtreeprocessor.NewSubtreeRequest, positions []uint64) ([]byte, bool) {
+func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request subtreeprocessor.NewSubtreeRequest, lanes *subtreeLanes) ([]byte, bool) {
 	backoff := metaBuildBackoff
 
 	for attempt := 0; ; attempt++ {
 		var readErr bool
 
-		if metaBytes, ok := ba.buildSubtreeMetaReportingReadError(request, positions, &readErr); ok {
+		if metaBytes, ok := ba.buildSubtreeMetaReportingReadError(request, lanes, &readErr); ok {
 			return metaBytes, true
 		}
 

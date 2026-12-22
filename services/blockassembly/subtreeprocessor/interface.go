@@ -65,10 +65,10 @@ type Interface interface {
 	//   - Admission: Admitted, or the bound that refused the batch
 	AddBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32) Admission
 
-	// AddPositionedBatchBounded is AddBatchBounded for a batch that carries each transaction's own
-	// lane position (util/lane), positions[i] for nodes[i] and 0 for none, at
+	// AddPositionedBatchBounded is AddBatchBounded for a batch that carries each transaction's
+	// lane positions (util/lane), positions[i] for nodes[i] and the zero value for none, at
 	// utxostore_laneMigration shadow. A nil positions is AddBatchBounded.
-	AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) Admission
+	AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []lane.TxPositions) Admission
 
 	// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted,
 	// already in subtrees, and kept dropped by the running cap.
@@ -122,7 +122,7 @@ type Interface interface {
 	// HoldChildrenOfCappedParents keeps out of the pool, where the cap acts, each arriving
 	// transaction with a parent still unmined on the longest chain whose lane position is over the
 	// running cap, recording the holds only when admit queued the rest. See running_cap.go.
-	HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, positions []uint64,
+	HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, positions []lane.TxPositions,
 		unminedParents [][]uint64, admit func(held []bool) bool) (bool, error)
 
 	// Start starts the main processing goroutine for the SubtreeProcessor.
@@ -157,9 +157,9 @@ type Interface interface {
 	AddDirectlyReportOnly(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, skipNotification bool) error
 
 	// AddDirectlyAt is AddDirectly, or with reportOnly AddDirectlyReportOnly, keeping the
-	// transaction's own lane position (util/lane) with its inpoints, at utxostore_laneMigration
+	// transaction's lane positions (util/lane) with its inpoints, at utxostore_laneMigration
 	// shadow. Position 0 keeps none.
-	AddDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, position uint64, skipNotification, reportOnly bool) error
+	AddDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, positions lane.TxPositions, skipNotification, reportOnly bool) error
 
 	// AddNodesDirectly adds a batch of unmined transactions directly to the processor without going through the queue.
 	// It performs parallel filtering/insertion into currentTxMap and sequential insertion into subtrees.
@@ -612,17 +612,22 @@ type TxInpointsMap interface {
 	// Clear removes all entries from the map.
 	Clear()
 
-	// SetAt is Set keeping the transaction's own lane position (util/lane) with its inpoints, at
-	// utxostore_laneMigration shadow. Position 0 keeps none and is exactly Set.
-	SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64)
+	// SetAt is Set keeping the transaction's lane positions (util/lane) with its inpoints: its own at
+	// utxostore_laneMigration shadow and lanes, and its parents' at lanes. The zero value keeps none
+	// and is exactly Set.
+	SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions)
 
-	// SetIfNotExistsAt is SetIfNotExists keeping the transaction's own lane position with its
-	// inpoints. Position 0 keeps none and is exactly SetIfNotExists. A hash already in the map
-	// keeps the position it has.
-	SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool)
+	// SetIfNotExistsAt is SetIfNotExists keeping the transaction's lane positions with its
+	// inpoints. The zero value keeps none and is exactly SetIfNotExists. A hash already in the map
+	// keeps the positions it has.
+	SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) (*subtreepkg.TxInpoints, bool)
 
-	// Position returns the lane position kept with hash, or 0 when the map does not hold hash or
+	// Position returns the own lane position kept with hash, or 0 when the map does not hold hash or
 	// keeps no position for it. The lane bitmaps of a subtree block assembly seals are built from
 	// these positions, and a transaction whose subtree is rebuilt keeps its position through them.
 	Position(hash chainhash.Hash) uint64
+
+	// Positions returns every lane position kept with hash, its own and its parents', or the zero
+	// value when the map does not hold hash or keeps none.
+	Positions(hash chainhash.Hash) lane.TxPositions
 }

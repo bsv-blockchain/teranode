@@ -87,9 +87,19 @@ func packedInpoints(r *rand.Rand, seed int) *subtreepkg.TxInpoints {
 	return &p
 }
 
-// TestBuildSubtreeMetaBytes_MatchesSubtreeMeta pins that the meta built from the
-// serialized records is byte-identical to the Meta.Serialize output, and fails
-// exactly when that fails, on both pool maps, with each node's lane position in node order.
+// metaParentPositions is the parents' lane positions of node i with n parents.
+func metaParentPositions(i, n int) []uint64 {
+	positions := make([]uint64, n)
+	for k := range positions {
+		positions[k] = lane.Pack(2, uint64(i*8+k+1)) //nolint:gosec // small test index
+	}
+
+	return positions
+}
+
+// TestBuildSubtreeMetaBytes_MatchesSubtreeMeta pins that the meta built from the serialized records
+// is byte-identical to the Meta.Serialize output, and fails exactly when that fails, on both pool
+// maps, with each node's own and parents' lane positions in node order on both build paths.
 func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 	type tc struct {
 		name         string
@@ -99,6 +109,7 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 		mutate       func(i int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints // nil result: leave the node out of the map
 		deletedExtra func(i int) bool                                             // nodes served from DeletedTxs only
 		unpositioned func(i int) bool                                             // nodes kept without a lane position
+		badParents   func(i int, parents []uint64) []uint64                       // nil: each node's parents as they are
 		diskSkip     string                                                       // why a disk map cannot hold the row
 	}
 
@@ -165,6 +176,35 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 			unpositioned: func(i int) bool { return i == 3 }},
 		{name: "a first node without a lane position fails when positions are wanted", nodes: 8, size: 16, mutate: keep,
 			unpositioned: func(i int) bool { return i == 0 }},
+		{name: "a node with a parent position short fails when positions are wanted", placeholder: true, nodes: 8, size: 16, mutate: keep,
+			badParents: func(i int, parents []uint64) []uint64 {
+				if i == 3 {
+					return parents[1:]
+				}
+
+				return parents
+			}},
+		{name: "a node with an invalid parent position fails when positions are wanted", placeholder: true, nodes: 8, size: 16, mutate: keep,
+			badParents: func(i int, parents []uint64) []uint64 {
+				if i == 3 {
+					parents[0] = lane.None
+				}
+
+				return parents
+			}},
+		{name: "a node served by DeletedTxs without parent positions fails", placeholder: true, nodes: 8, size: 16, mutate: func(i int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints {
+			if i == 5 {
+				return nil
+			}
+
+			return p
+		}, deletedExtra: func(i int) bool { return i == 5 }, badParents: func(i int, parents []uint64) []uint64 {
+			if i == 5 {
+				return nil
+			}
+
+			return parents
+		}},
 	} {
 		for _, kind := range []string{"memory", "disk flushed", "disk unflushed"} {
 			t.Run(c.name+"/"+kind, func(t *testing.T) {
@@ -200,6 +240,21 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 				}
 
 				positioned := true
+
+				parentsOf := func(i int, p *subtreepkg.TxInpoints) []uint64 {
+					positions := metaParentPositions(i, len(p.ParentTxHashes))
+					if c.badParents != nil {
+						bad := c.badParents(i, slices.Clone(positions))
+						if !slices.Equal(bad, positions) {
+							positioned = false
+						}
+
+						positions = bad
+					}
+
+					return positions
+				}
+
 				deleted := txmap.NewSyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx]()
 
 				for i := 0; i < c.nodes; i++ {
@@ -218,15 +273,16 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 						continue
 					}
 
-					m.SetAt(h, p, position)
+					m.SetAt(h, p, lane.TxPositions{Own: position, Parents: parentsOf(i, p)})
 				}
 
 				// the deleted-tx backup holds what the processor saved when it removed the tx
 				for i := 0; i < c.nodes; i++ {
 					if c.deletedExtra != nil && c.deletedExtra(i) {
+						inpoints := packedInpoints(rand.New(rand.NewSource(int64(i))), i)
 						deleted.Set(metaTestHash(i), subtreeprocessor.DeletedTx{
-							Inpoints:     *packedInpoints(rand.New(rand.NewSource(int64(i))), i),
-							LanePosition: lane.Pack(1, uint64(i+1)), //nolint:gosec // small test index
+							Inpoints:  *inpoints,
+							Positions: lane.TxPositions{Own: lane.Pack(1, uint64(i+1)), Parents: parentsOf(i, inpoints)}, //nolint:gosec // small test index
 						})
 					}
 				}
@@ -241,21 +297,57 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 				want, wantOK := legacyMetaBytes(subtree, m, deleted)
 				got, err := buildSubtreeMetaBytes(subtree, serialized, deleted, nil, nil)
 
-				positions := make([]uint64, len(subtree.Nodes))
-				withPositions, positionsErr := buildSubtreeMetaBytes(subtree, serialized, deleted, positions, nil)
+				lanes := &subtreeLanes{}
+				withPositions, positionsErr := buildSubtreeMetaBytes(subtree, serialized, deleted, lanes, nil)
+
+				// the same build over a map that does not keep the inpoints serialized
+				ba := &BlockAssembly{logger: ulogger.TestLogger{}}
+				slow := &subtreeLanes{}
+				slowBytes, slowOK := ba.buildSubtreeMetaReportingReadError(subtreeprocessor.NewSubtreeRequest{
+					Subtree: subtree, ParentTxMap: struct{ subtreeprocessor.TxInpointsMap }{m}, DeletedTxs: deleted,
+				}, slow, nil)
 
 				if !wantOK {
 					require.Error(t, err)
 					require.Error(t, positionsErr)
+					require.False(t, slowOK)
 					return
 				}
 
 				if positioned {
 					require.NoError(t, positionsErr)
 					require.Equal(t, want, withPositions)
-					require.Equal(t, wantPositions, positions)
+					require.Equal(t, wantPositions, lanes.own)
+					require.True(t, slowOK)
+					require.Equal(t, want, slowBytes)
+					require.Equal(t, lanes, slow)
+
+					meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, withPositions)
+					require.NoError(t, err)
+
+					var wantParents []uint64
+
+					for i, node := range subtree.Nodes {
+						n := len(meta.TxInpoints[i].ParentTxHashes)
+						if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+							n = 0
+						}
+
+						require.Equal(t, n, lanes.parentCount(i), "node %d", i)
+
+						// the fixture numbers its txs without the placeholder
+						tx := i
+						if c.placeholder {
+							tx--
+						}
+
+						wantParents = append(wantParents, metaParentPositions(tx, n)...)
+					}
+
+					require.Equal(t, wantParents, lanes.parents)
 				} else {
 					require.Error(t, positionsErr)
+					require.False(t, slowOK)
 				}
 
 				require.NoError(t, err)
@@ -332,7 +424,7 @@ func diskBenchInsert(diskMap *subtreeprocessor.DiskTxMap, inpoints *subtreepkg.T
 	hash := diskBenchHash(i)
 	inpoints.ParentTxHashes[0] = diskBenchParent(hash)
 
-	_, wasSet := diskMap.SetIfNotExistsAt(hash, inpoints, diskBenchPosition(i))
+	_, wasSet := diskMap.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{Own: diskBenchPosition(i)})
 
 	return wasSet
 }
@@ -364,7 +456,7 @@ func diskPositionsAndInpoints(diskMap *subtreeprocessor.DiskTxMap, subtree *subt
 			err      error
 		)
 
-		inpointsBytes, position, found, err = diskMap.AppendMetaInpoints(inpointsBytes, node.Hash)
+		inpointsBytes, position, found, err = diskMap.AppendMetaInpoints(inpointsBytes, node.Hash, nil)
 		if err != nil || !found || !lane.Valid(position) {
 			return nil, nil, false
 		}

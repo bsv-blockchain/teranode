@@ -14,13 +14,50 @@ import (
 // serializedInpointsMap is a parent tx map that keeps inpoints serialized (SplitTxInpointsMap in
 // memory, DiskTxMap on disk). It copies a record into dst before it releases the record, so the
 // bytes stay valid whatever the owner does to the map next, and returns the lane position that
-// record keeps, 0 for none.
+// record keeps, 0 for none. A non-nil parents also gets the parents' lane positions of the same
+// record appended.
 type serializedInpointsMap interface {
 	// AppendSerialized appends TxInpoints.Serialize's output for hash.
-	AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error)
+	AppendSerialized(dst []byte, hash chainhash.Hash, parents *[]uint64) (out []byte, position uint64, found bool, err error)
 	// AppendMetaInpoints is AppendSerialized, refusing inpoints whose parent
 	// hashes were never set, as Meta.Serialize does for every node but the first.
-	AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error)
+	AppendMetaInpoints(dst []byte, hash chainhash.Hash, parents *[]uint64) (out []byte, position uint64, found bool, err error)
+}
+
+// subtreeLanes is what the lane positions file of a subtree holds, collected by the pass that
+// builds its meta.
+type subtreeLanes struct {
+	own     []uint64 // one per node, lane.None for the coinbase placeholder
+	parents []uint64 // the parents' positions, node by node in the order of the node's parents
+	counts  []uint32 // the number of parents of each node
+}
+
+// reset empties l for a build over nodes nodes, so a retried build starts again.
+func (l *subtreeLanes) reset(nodes int) {
+	l.own = make([]uint64, nodes)
+	l.counts = make([]uint32, nodes)
+	l.parents = l.parents[:0]
+}
+
+// set keeps the positions of node idx, whose parents' positions are the ones appended to l.parents
+// since it held from of them. It fails unless the node has a valid own position and one for each
+// of its count parents.
+func (l *subtreeLanes) set(idx int, node chainhash.Hash, own uint64, from int, count uint32) error {
+	if !lane.Valid(own) {
+		return errors.NewProcessingError("node %s has no valid lane position", node.String())
+	}
+
+	if !(lane.TxPositions{Parents: l.parents[from:]}).HasParents(int(count)) {
+		return errors.NewProcessingError("node %s has no valid lane position for each of its %d parents", node.String(), count)
+	}
+
+	l.own[idx], l.counts[idx] = own, count
+
+	return nil
+}
+
+func (l *subtreeLanes) parentCount(node int) int {
+	return int(l.counts[node])
 }
 
 var (
@@ -44,11 +81,18 @@ var emptyInpointsWire = [4]byte{} // TxInpoints.Serialize of inpoints without pa
 // but the first.
 //
 // A node whose record cannot be read, a storage error, is reported to readFailed, when not nil, and
-// then looked up in deletedTxs as a node the map does not have is. When positions is not nil it
-// has one element per node and receives each node's lane position from the same read, 0 for the
-// coinbase placeholder, and a node without a valid one fails the build.
-func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpointsMap, deletedTxs *txmap.SyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx], positions []uint64, readFailed func(node chainhash.Hash, err error)) ([]byte, error) {
+// then looked up in deletedTxs as a node the map does not have is. When lanes is not nil it
+// receives each node's lane positions, its own and its parents', from the same read, and a node
+// without a valid own position and one for each parent fails the build.
+func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpointsMap, deletedTxs *txmap.SyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx], lanes *subtreeLanes, readFailed func(node chainhash.Hash, err error)) ([]byte, error) {
 	nodes := subtree.Nodes
+
+	var parentPositions *[]uint64
+
+	if lanes != nil {
+		lanes.reset(len(nodes))
+		parentPositions = &lanes.parents
+	}
 
 	// root hash, node count, and for a typical tx one parent with a vout or two
 	out := make([]byte, 0, chainhash.HashSize+4+len(nodes)*(4+chainhash.HashSize+8))
@@ -63,8 +107,8 @@ func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpoin
 
 			out = append(out, emptyInpointsWire[:]...)
 
-			if positions != nil {
-				positions[idx] = lane.None
+			if lanes != nil {
+				lanes.own[idx] = lane.None
 			}
 
 			continue
@@ -76,10 +120,16 @@ func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpoin
 			err      error
 		)
 
+		// where the node's inpoints and its parents' positions start
+		at, from := len(out), 0
+		if lanes != nil {
+			from = len(lanes.parents)
+		}
+
 		if idx == 0 {
-			out, position, found, err = parents.AppendSerialized(out, node.Hash)
+			out, position, found, err = parents.AppendSerialized(out, node.Hash, parentPositions)
 		} else {
-			out, position, found, err = parents.AppendMetaInpoints(out, node.Hash)
+			out, position, found, err = parents.AppendMetaInpoints(out, node.Hash, parentPositions)
 		}
 
 		if err != nil {
@@ -113,15 +163,18 @@ func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpoin
 				return nil, errors.NewProcessingError("inpoints of node %s cannot be serialized", node.Hash.String(), err)
 			}
 
-			position = deleted.LanePosition
+			position = deleted.Positions.Own
+
+			if lanes != nil {
+				lanes.parents = append(lanes.parents, deleted.Positions.Parents...)
+			}
 		}
 
-		if positions != nil {
-			if !lane.Valid(position) {
-				return nil, errors.NewProcessingError("node %s has no valid lane position", node.Hash.String())
+		if lanes != nil {
+			// the serialized inpoints start with their parent count
+			if err := lanes.set(idx, node.Hash, position, from, binary.LittleEndian.Uint32(out[at:])); err != nil {
+				return nil, err
 			}
-
-			positions[idx] = position
 		}
 	}
 

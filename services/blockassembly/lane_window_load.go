@@ -367,6 +367,8 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				// The cap skips and locks it without its parents, so a record whose parents could not
 				// be read (a Skip record) goes to the cap too, rather than being dropped unlocked.
 				rec.Tx.Skip = false
+				// kept with the record the cap drops, so it can be put back with them
+				rec.Tx.ParentLanePositions = rec.ParentLanePositions
 				out = append(out, rec.Tx)
 
 				break

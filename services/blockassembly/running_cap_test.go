@@ -568,7 +568,7 @@ func TestRunningCapReloadClosesSkippedOverTheSort(t *testing.T) {
 		add := func(createdAt int64, name string, parent chainhash.Hash) chainhash.Hash {
 			hash := chainhash.HashH([]byte(name))
 			inpoints := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{parent}, []uint32{1, 0})
-			require.NoError(t, s.AddAt(createdAt, subtreepkg.Node{Hash: hash, Fee: 1}, &inpoints, 0, lane.Pack(3, 150)))
+			require.NoError(t, s.AddAt(createdAt, subtreepkg.Node{Hash: hash, Fee: 1}, &inpoints, 0, lane.TxPositions{Own: lane.Pack(3, 150)}))
 
 			return hash
 		}

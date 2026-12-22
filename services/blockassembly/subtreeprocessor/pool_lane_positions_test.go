@@ -3,10 +3,12 @@ package subtreeprocessor
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
@@ -37,6 +39,53 @@ import (
 // assembly's pool keeps its own lane position with it, so the lane bitmaps of the subtrees built
 // from the pool hold it: the dequeue and drain paths, the re-chain after a conflict removal, a
 // block moved back in a reorg, and the restart reload. At off none is kept.
+
+// ownOnly is a positions column of own positions alone, as at shadow.
+func ownOnly(own []uint64) []lane.TxPositions {
+	positions := make([]lane.TxPositions, len(own))
+	for i := range own {
+		positions[i] = lane.TxPositions{Own: own[i]}
+	}
+
+	return positions
+}
+
+// testFileParents are the positions a test's subtree file gives a tx's count parents, told apart
+// from every other tx's.
+func testFileParents(hash chainhash.Hash, count int) []uint64 {
+	positions := make([]uint64, 0, count)
+
+	for i := range count {
+		positions = append(positions, lane.Pack(6, uint64(binary.LittleEndian.Uint32(hash[:4]))+uint64(i)+1))
+	}
+
+	return positions
+}
+
+// encodeTestLanes is the lane positions file of st with own, giving each parent meta lists a
+// position. A nil meta lists none.
+func encodeTestLanes(t testing.TB, st *subtreepkg.Subtree, own []uint64, meta *subtreepkg.Meta) []byte {
+	t.Helper()
+
+	parents := make([]uint64, 0, len(st.Nodes))
+
+	parentsOf := func(node int) int {
+		if meta == nil || st.Nodes[node].Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			return 0
+		}
+
+		return len(meta.TxInpoints[node].ParentTxHashes)
+	}
+
+	for node := range st.Nodes {
+		parents = append(parents, testFileParents(st.Nodes[node].Hash, parentsOf(node))...)
+	}
+
+	data, err := lane.EncodeSubtreeLanes(st, own, parents, parentsOf)
+	require.NoError(t, err)
+
+	return data
+}
 
 // lanePoolProcessor is a subtree processor of 4-node subtrees, its UTXO store an in-memory SQLite,
 // on the disk tx map or the in-memory one, at shadow or off. Start is not called, so the test
@@ -110,6 +159,33 @@ func lanePoolInpoints(i int) *subtreepkg.TxInpoints {
 	return &p
 }
 
+// lanePoolSteps are the steps whose pool keeps lane positions; only lanes keeps the parents' too.
+var lanePoolSteps = []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationLanes}
+
+// lanePoolPositions is what a caller hands stp for a tx with one parent, as lanePoolInpoints gives
+// it, the parent's position only at lanes; nothing for a tx without a position.
+func lanePoolPositions(stp *SubtreeProcessor, own uint64) lane.TxPositions {
+	if own == 0 {
+		return lane.TxPositions{}
+	}
+
+	positions := lane.TxPositions{Own: own}
+	if stp.keepsParentPositions() {
+		positions.Parents = []uint64{own + 1<<20}
+	}
+
+	return positions
+}
+
+// requirePoolParents checks the parents' positions the pool keeps beside each tx's own.
+func requirePoolParents(t *testing.T, stp *SubtreeProcessor, want map[chainhash.Hash]uint64) {
+	t.Helper()
+
+	for hash, position := range want {
+		require.Equal(t, lanePoolPositions(stp, position).Parents, stp.currentTxMap.Positions(hash).Parents, "parents of tx %s", hash)
+	}
+}
+
 // requirePoolPositions checks the lane position the pool keeps for each tx.
 func requirePoolPositions(t *testing.T, stp *SubtreeProcessor, want map[chainhash.Hash]uint64) {
 	t.Helper()
@@ -122,117 +198,145 @@ func requirePoolPositions(t *testing.T, stp *SubtreeProcessor, want map[chainhas
 
 func TestPoolKeepsLanePositionThroughConflictRemoval(t *testing.T) {
 	for _, disk := range []bool{false, true} {
-		t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk], func(t *testing.T) {
-			stp, _ := lanePoolProcessor(t, disk, true)
+		for _, step := range lanePoolSteps {
+			t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk]+", "+string(step), func(t *testing.T) {
+				stp, _ := lanePoolProcessor(t, disk, true)
+				stp.settings.UtxoStore.LaneMigration = step
 
-			want := make(map[chainhash.Hash]uint64)
+				want := make(map[chainhash.Hash]uint64)
 
-			// two chained subtrees and a current one: coinbase plus three, four, then two
-			for i := 0; i < 9; i++ {
-				hash := lanePoolTxHash(i)
-				position := lane.Pack(uint8(3+i%2), uint64(100+i))
+				// two chained subtrees and a current one: coinbase plus three, four, then two
+				for i := 0; i < 9; i++ {
+					hash := lanePoolTxHash(i)
+					position := lane.Pack(uint8(3+i%2), uint64(100+i))
 
-				if i == 4 {
-					position = 0 // a tx that reached block assembly without one
+					if i == 4 {
+						position = 0 // a tx that reached block assembly without one
+					}
+
+					require.NoError(t, stp.addNodeAt(subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}, lanePoolInpoints(i), lanePoolPositions(stp, position), true))
+					want[hash] = position
 				}
 
-				require.NoError(t, stp.addNodeAt(subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}, lanePoolInpoints(i), position, true))
-				want[hash] = position
-			}
+				require.Len(t, stp.chainedSubtrees, 2)
 
-			require.Len(t, stp.chainedSubtrees, 2)
+				// Removing a tx from the first chained subtree re-chains every subtree after it.
+				removed := lanePoolTxHash(1)
+				removedPositions := lanePoolPositions(stp, want[removed])
+				require.NoError(t, stp.removeTxFromSubtrees(context.Background(), removed))
 
-			// Removing a tx from the first chained subtree re-chains every subtree after it.
-			removed := lanePoolTxHash(1)
-			require.NoError(t, stp.removeTxFromSubtrees(context.Background(), removed))
-			delete(want, removed)
+				// the store workers read a removed tx from here
+				deleted, ok := stp.deletedTxs.Get(removed)
+				require.True(t, ok)
+				require.Equal(t, removedPositions, deleted.Positions)
+				delete(want, removed)
 
-			require.False(t, stp.currentTxMap.Exists(removed))
-			requirePoolPositions(t, stp, want)
-		})
+				require.False(t, stp.currentTxMap.Exists(removed))
+				requirePoolPositions(t, stp, want)
+				requirePoolParents(t, stp, want)
+			})
+		}
 	}
 }
 
 func TestPoolKeepsLanePositionThroughReload(t *testing.T) {
 	for _, disk := range []bool{false, true} {
-		t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk], func(t *testing.T) {
-			stp, _ := lanePoolProcessor(t, disk, true)
+		for _, step := range lanePoolSteps {
+			t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk]+", "+string(step), func(t *testing.T) {
+				stp, _ := lanePoolProcessor(t, disk, true)
+				stp.settings.UtxoStore.LaneMigration = step
 
-			want := make(map[chainhash.Hash]uint64)
-			txs := make([]*utxo.UnminedTransaction, 0, 6)
+				want := make(map[chainhash.Hash]uint64)
+				txs := make([]*utxo.UnminedTransaction, 0, 6)
 
-			for i := 0; i < 6; i++ {
-				hash := lanePoolTxHash(100 + i)
-				position := lane.Pack(9, uint64(5_000+i))
+				for i := 0; i < 6; i++ {
+					hash := lanePoolTxHash(100 + i)
+					position := lane.Pack(9, uint64(5_000+i))
 
-				if i == 2 {
-					position = 0
+					if i == 2 {
+						position = 0
+					}
+
+					txs = append(txs, &utxo.UnminedTransaction{
+						Node:                &subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1},
+						TxInpoints:          lanePoolInpoints(i),
+						LanePosition:        position,
+						ParentLanePositions: lanePoolPositions(stp, position).Parents,
+					})
+					want[hash] = position
 				}
 
-				txs = append(txs, &utxo.UnminedTransaction{
-					Node:         &subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1},
-					TxInpoints:   lanePoolInpoints(i),
-					LanePosition: position,
-				})
-				want[hash] = position
-			}
+				require.NoError(t, stp.AddNodesDirectly(txs[:4], true))
 
-			require.NoError(t, stp.AddNodesDirectly(txs[:4], true))
+				// the reload's one-at-a-time path
+				for _, tx := range txs[4:] {
+					require.NoError(t, stp.AddDirectlyAt(tx.Node, tx.TxInpoints, lane.TxPositions{Own: tx.LanePosition, Parents: tx.ParentLanePositions}, true, false))
+				}
 
-			// the reload's one-at-a-time path
-			for _, tx := range txs[4:] {
-				require.NoError(t, stp.AddDirectlyAt(tx.Node, tx.TxInpoints, tx.LanePosition, true, false))
-			}
-
-			requirePoolPositions(t, stp, want)
-		})
+				requirePoolPositions(t, stp, want)
+				requirePoolParents(t, stp, want)
+			})
+		}
 	}
 }
 
 func TestPoolKeepsLanePositionThroughBlockMovementDequeue(t *testing.T) {
 	for _, disk := range []bool{false, true} {
-		t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk], func(t *testing.T) {
-			stp, _ := lanePoolProcessor(t, disk, true)
+		for _, step := range lanePoolSteps {
+			t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk]+", "+string(step), func(t *testing.T) {
+				stp, _ := lanePoolProcessor(t, disk, true)
+				stp.settings.UtxoStore.LaneMigration = step
 
-			want := make(map[chainhash.Hash]uint64)
+				want := make(map[chainhash.Hash]uint64)
 
-			batch := func(start int) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint64) {
-				nodes := make([]subtreepkg.Node, 3)
-				inpoints := make([]*subtreepkg.TxInpoints, 3)
-				positions := make([]uint64, 3)
+				batch := func(start int) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint64) {
+					nodes := make([]subtreepkg.Node, 3)
+					inpoints := make([]*subtreepkg.TxInpoints, 3)
+					positions := make([]uint64, 3)
 
-				for i := range nodes {
-					hash := lanePoolTxHash(start + i)
-					nodes[i] = subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}
-					inpoints[i] = lanePoolInpoints(start + i)
-					positions[i] = lane.Pack(4, uint64(start+i+1))
-					want[hash] = positions[i]
+					for i := range nodes {
+						hash := lanePoolTxHash(start + i)
+						nodes[i] = subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}
+						inpoints[i] = lanePoolInpoints(start + i)
+						positions[i] = lane.Pack(4, uint64(start+i+1))
+						want[hash] = positions[i]
+					}
+
+					return nodes, inpoints, positions
 				}
 
-				return nodes, inpoints, positions
-			}
+				// the sequential drain during a block movement
+				withParents := func(own []uint64) []lane.TxPositions {
+					out := make([]lane.TxPositions, len(own))
+					for i := range own {
+						out[i] = lanePoolPositions(stp, own[i])
+					}
 
-			// the sequential drain during a block movement
-			nodes, inpoints, positions := batch(200)
-			require.Equal(t, Admitted, stp.queue.enqueuePositionedBatchBounded(nodes, inpoints, false, nil, positions))
-			require.NoError(t, stp.dequeueDuringBlockMovement(nil, nil, nil, true))
+					return out
+				}
 
-			// the parallel drain after a block, with one batch without positions
-			nodes, inpoints, positions = batch(300)
-			plainNodes, plainInpoints, _ := batch(400)
+				nodes, inpoints, positions := batch(200)
+				require.Equal(t, Admitted, stp.queue.enqueuePositionedBatchBounded(nodes, inpoints, false, nil, withParents(positions)))
+				require.NoError(t, stp.dequeueDuringBlockMovement(nil, nil, nil, true))
 
-			for _, node := range plainNodes {
-				want[node.Hash] = 0
-			}
+				// the parallel drain after a block, with one batch without positions
+				nodes, inpoints, positions = batch(300)
+				plainNodes, plainInpoints, _ := batch(400)
 
-			_, err := stp.addDrainedBatches(context.Background(), []*TxBatch{
-				{nodes: nodes, txInpoints: inpoints, positions: positions},
-				{nodes: plainNodes, txInpoints: plainInpoints},
-			}, &deferredBlockDrain{})
-			require.NoError(t, err)
+				for _, node := range plainNodes {
+					want[node.Hash] = 0
+				}
 
-			requirePoolPositions(t, stp, want)
-		})
+				_, err := stp.addDrainedBatches(context.Background(), []*TxBatch{
+					{nodes: nodes, txInpoints: inpoints, positions: withParents(positions)},
+					{nodes: plainNodes, txInpoints: plainInpoints},
+				}, &deferredBlockDrain{})
+				require.NoError(t, err)
+
+				requirePoolPositions(t, stp, want)
+				requirePoolParents(t, stp, want)
+			})
+		}
 	}
 }
 
@@ -328,21 +432,35 @@ func TestPoolKeepsNoLanePositionAtOff(t *testing.T) {
 	require.Empty(t, recording.reads, "at off a move-back reads nothing from the UTXO store for lanes")
 }
 
-// TestPoolKeepsLanePositionThroughTheSequentialCopyAfterABlock: after a block, fewer pool txs than
-// blockassembly_parallelSetIfNotExistsThreshold are copied into the new half of the double buffer
-// one at a time, on our own block's path and on the remainder path of a peer's block. Each keeps
-// its lane position, on both maps; at off none is copied.
-func TestPoolKeepsLanePositionThroughTheSequentialCopyAfterABlock(t *testing.T) {
+// After a block the pool is copied into the other half of the double buffer, one at a time below
+// blockassembly_parallelSetIfNotExistsThreshold and in parallel above it, on our own block's path
+// and a peer's. Each tx keeps its positions, on both maps; at off none is copied.
+func TestPoolKeepsLanePositionThroughTheCopyAfterABlock(t *testing.T) {
 	t.Parallel()
 
 	for _, disk := range []bool{false, true} {
-		for _, shadow := range []bool{true, false} {
-			name := map[bool]string{false: "in-memory map", true: "disk map"}[disk] + map[bool]string{true: ", shadow", false: ", off"}[shadow]
+		for _, step := range append([]settings.LaneMigration{settings.LaneMigrationOff}, lanePoolSteps...) {
+			shadow := step != settings.LaneMigrationOff
+			name := map[bool]string{false: "in-memory map", true: "disk map"}[disk] + ", " + map[bool]string{true: string(step), false: "off"}[shadow]
 
 			t.Run(name, func(t *testing.T) {
-				for _, path := range []string{"own block", "peer block remainder"} {
+				paths := []string{"own block", "peer block remainder"}
+				// the parallel copy moves whole records, and at off none holds a position
+				if shadow {
+					paths = append(paths, "own block, parallel", "peer block remainder, parallel")
+				}
+
+				for _, path := range paths {
 					stp, _ := lanePoolProcessor(t, disk, shadow)
+					if step == settings.LaneMigrationLanes {
+						stp.settings.UtxoStore.LaneMigration = step
+					}
+
 					require.Greater(t, stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold, 3)
+
+					if strings.HasSuffix(path, ", parallel") {
+						stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 1
+					}
 
 					// the half the block found the pool in, holding three txs with positions
 					var old TxInpointsMap = NewSplitTxInpointsMap(16)
@@ -365,7 +483,7 @@ func TestPoolKeepsLanePositionThroughTheSequentialCopyAfterABlock(t *testing.T) 
 						position := lane.Pack(11, uint64(70+i))
 
 						require.NoError(t, st.AddNode(hash, 1, 1))
-						old.SetAt(hash, lanePoolInpoints(i), position)
+						old.SetAt(hash, lanePoolInpoints(i), lanePoolPositions(stp, position))
 
 						want[hash] = position
 						if !shadow {
@@ -375,13 +493,14 @@ func TestPoolKeepsLanePositionThroughTheSequentialCopyAfterABlock(t *testing.T) 
 
 					block := &model.Block{Header: prevBlockHeader}
 
-					if path == "own block" {
+					if strings.HasPrefix(path, "own block") {
 						require.NoError(t, stp.processOwnBlockSubtreeNodes(block, st.Nodes, old, 0, nil, true))
 					} else {
 						require.NoError(t, stp.processRemainderTxHashes(context.Background(), []*subtreepkg.Subtree{st}, frozenEmptyHashSet(), nil, nil, old, true))
 					}
 
 					requirePoolPositions(t, stp, want)
+					requirePoolParents(t, stp, want)
 				}
 			})
 		}
@@ -403,40 +522,44 @@ func frozenEmptyHashSet() *SortedHashSet {
 // position at shadow if one ever does.
 func TestPoolKeepsLanePositionAcrossMapKinds(t *testing.T) {
 	for _, toDisk := range []bool{false, true} {
-		t.Run(map[bool]string{false: "disk to in-memory", true: "in-memory to disk"}[toDisk], func(t *testing.T) {
-			stp, _ := lanePoolProcessor(t, toDisk, true)
+		for _, step := range lanePoolSteps {
+			t.Run(map[bool]string{false: "disk to in-memory", true: "in-memory to disk"}[toDisk]+", "+string(step), func(t *testing.T) {
+				stp, _ := lanePoolProcessor(t, toDisk, true)
+				stp.settings.UtxoStore.LaneMigration = step
 
-			var src TxInpointsMap = NewSplitTxInpointsMap(16)
+				var src TxInpointsMap = NewSplitTxInpointsMap(16)
 
-			if !toDisk {
-				m, err := NewDiskTxMap(DiskTxMapOptions{BasePaths: []string{t.TempDir()}})
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = m.Close() })
+				if !toDisk {
+					m, err := NewDiskTxMap(DiskTxMapOptions{BasePaths: []string{t.TempDir()}})
+					require.NoError(t, err)
+					t.Cleanup(func() { _ = m.Close() })
 
-				src = m
-			}
+					src = m
+				}
 
-			nodes := make([]subtreepkg.Node, 0, 4)
-			want := make(map[chainhash.Hash]uint64)
+				nodes := make([]subtreepkg.Node, 0, 4)
+				want := make(map[chainhash.Hash]uint64)
 
-			for i := 0; i < 4; i++ {
-				hash := lanePoolTxHash(700 + i)
-				position := lane.Pack(12, uint64(300+i))
+				for i := 0; i < 4; i++ {
+					hash := lanePoolTxHash(700 + i)
+					position := lane.Pack(12, uint64(300+i))
 
-				src.SetAt(hash, lanePoolInpoints(i), position)
-				nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
-				want[hash] = position
-			}
+					src.SetAt(hash, lanePoolInpoints(i), lanePoolPositions(stp, position))
+					nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1})
+					want[hash] = position
+				}
 
-			wasInserted := make([]bool, len(nodes))
-			require.NoError(t, stp.parallelGetAndSetIfNotExists(nodes, src, 0, 2, wasInserted))
+				wasInserted := make([]bool, len(nodes))
+				require.NoError(t, stp.parallelGetAndSetIfNotExists(nodes, src, 0, 2, wasInserted))
 
-			for i := range wasInserted {
-				require.True(t, wasInserted[i])
-			}
+				for i := range wasInserted {
+					require.True(t, wasInserted[i])
+				}
 
-			requirePoolPositions(t, stp, want)
-		})
+				requirePoolPositions(t, stp, want)
+				requirePoolParents(t, stp, want)
+			})
+		}
 	}
 }
 
@@ -515,7 +638,7 @@ func TestMoveBackReadsLanePositionsInConcurrentBatches(t *testing.T) {
 
 	got, err := stp.lanePositionsFromUtxoStore(context.Background(), &model.Block{Header: prevBlockHeader}, hashes)
 	require.NoError(t, err)
-	require.Equal(t, want, got)
+	require.Equal(t, ownOnly(want), got)
 	require.False(t, probe.timedOut, "the first batches ran at the same time")
 	require.Equal(t, limit, probe.maxSeen, "no more batches at once than the limit")
 }
@@ -537,14 +660,14 @@ func TestTxEraFilterKeepsEachTxsLanePosition(t *testing.T) {
 		nodes:            nodes,
 		txInpoints:       []*subtreepkg.TxInpoints{{}, {}, {}},
 		validatedHeights: []uint32{150, 250, 150},
-		positions:        []uint64{lane.Pack(3, 1), lane.Pack(3, 2), lane.Pack(3, 3)},
+		positions:        ownOnly([]uint64{lane.Pack(3, 1), lane.Pack(3, 2), lane.Pack(3, 3)}),
 	}
 
 	stp.filterTxEra([]*TxBatch{batch})
 
 	require.Equal(t, []chainhash.Hash{nodes[0].Hash, nodes[2].Hash}, []chainhash.Hash{batch.nodes[0].Hash, batch.nodes[1].Hash})
 	require.Len(t, batch.nodes, 2)
-	require.Equal(t, []uint64{lane.Pack(3, 1), lane.Pack(3, 3)}, batch.positions)
+	require.Equal(t, ownOnly([]uint64{lane.Pack(3, 1), lane.Pack(3, 3)}), batch.positions)
 }
 
 // TestPositionsOfTheWrongLengthAreDropped: a batch whose positions column does not have one entry
@@ -559,7 +682,7 @@ func TestPositionsOfTheWrongLengthAreDropped(t *testing.T) {
 	}
 	inpoints := []*subtreepkg.TxInpoints{lanePoolInpoints(500), lanePoolInpoints(501)}
 
-	require.Equal(t, Admitted, stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, []uint64{lane.Pack(4, 1)}))
+	require.Equal(t, Admitted, stp.AddPositionedBatchBounded(nodes, inpoints, false, nil, ownOnly([]uint64{lane.Pack(4, 1)})))
 	require.NoError(t, stp.dequeueDuringBlockMovement(nil, nil, nil, true))
 
 	requirePoolPositions(t, stp, map[chainhash.Hash]uint64{nodes[0].Hash: 0, nodes[1].Hash: 0})
@@ -675,7 +798,7 @@ func TestMoveBackLanePositionReads(t *testing.T) {
 				}
 			}
 
-			require.Equal(t, want, got)
+			require.Equal(t, ownOnly(want), got)
 		})
 	}
 }
@@ -684,12 +807,12 @@ func TestMoveBackLanePositionReads(t *testing.T) {
 // batch's own offset, and a batch without positions leaves its slots 0.
 func TestDrainedPositionsKeepsEachBatchsOffset(t *testing.T) {
 	batches := []*TxBatch{
-		{nodes: make([]subtreepkg.Node, 2), positions: []uint64{11, 12}},
+		{nodes: make([]subtreepkg.Node, 2), positions: ownOnly([]uint64{11, 12})},
 		{nodes: make([]subtreepkg.Node, 1)},
-		{nodes: make([]subtreepkg.Node, 2), positions: []uint64{31, 32}},
+		{nodes: make([]subtreepkg.Node, 2), positions: ownOnly([]uint64{31, 32})},
 	}
 
-	require.Equal(t, []uint64{11, 12, 0, 31, 32}, drainedPositions(batches, 5))
+	require.Equal(t, ownOnly([]uint64{11, 12, 0, 31, 32}), drainedPositions(batches, 5))
 	require.Nil(t, drainedPositions([]*TxBatch{{nodes: make([]subtreepkg.Node, 3)}}, 3), "no batch with positions, no positions")
 }
 
@@ -705,12 +828,12 @@ func TestPositionedHandOffDropsAMinedTxWithItsPosition(t *testing.T) {
 	in := batchOf(a, b, c)
 	positions := []uint64{lane.Pack(1, 11), lane.Pack(1, 12), lane.Pack(1, 13)}
 
-	require.Equal(t, Admitted, stp.AddPositionedBatchBounded(in.nodes, in.txInpoints, false, in.validatedHeights, positions))
+	require.Equal(t, Admitted, stp.AddPositionedBatchBounded(in.nodes, in.txInpoints, false, in.validatedHeights, ownOnly(positions)))
 
 	queued := stp.queue.head.next.Load()
 	require.NotNil(t, queued)
 	require.Equal(t, []chainhash.Hash{a, c}, batchHashes(queued))
-	require.Equal(t, []uint64{lane.Pack(1, 11), lane.Pack(1, 13)}, queued.positions)
+	require.Equal(t, ownOnly([]uint64{lane.Pack(1, 11), lane.Pack(1, 13)}), queued.positions)
 	require.Equal(t, uint64(1), queued.checkedSeq)
 	require.Equal(t, []uint64{lane.Pack(1, 11), lane.Pack(1, 12), lane.Pack(1, 13)}, positions, "the caller's positions are left as they were")
 }
@@ -724,12 +847,12 @@ func TestPlacementDropsAMinedTxWithItsPosition(t *testing.T) {
 	stp.keepMinedSet(minedSetBlock(1), frozenHashSet(t, b))
 
 	batch := batchOf(a, b, c)
-	batch.positions = []uint64{lane.Pack(2, 21), lane.Pack(2, 22), lane.Pack(2, 23)}
+	batch.positions = ownOnly([]uint64{lane.Pack(2, 21), lane.Pack(2, 22), lane.Pack(2, 23)})
 
 	stp.filterRecentlyMined([]*TxBatch{batch}, nil)
 
 	require.Equal(t, []chainhash.Hash{a, c}, batchHashes(batch))
-	require.Equal(t, []uint64{lane.Pack(2, 21), lane.Pack(2, 23)}, batch.positions)
+	require.Equal(t, ownOnly([]uint64{lane.Pack(2, 21), lane.Pack(2, 23)}), batch.positions)
 }
 
 // startedReorg starts sc's processor and reorgs it from the lost block to the winning blocks
@@ -872,11 +995,14 @@ func TestReorgReturnsEachTxWithTheParentsAndPositionOfItsSubtreeFiles(t *testing
 
 			var lost, returned []chainhash.Hash
 
+			parentCounts := make(map[chainhash.Hash]int)
+
 			for _, id := range sc.lostIDs {
 				lost = append(lost, sc.hash(id))
 
 				if id.kind() == kindRawD1 {
 					returned = append(returned, sc.hash(id))
+					parentCounts[sc.hash(id)] = len(sc.tx(t, id).inpoints.ParentTxHashes)
 				}
 			}
 
@@ -943,6 +1069,14 @@ func TestReorgReturnsEachTxWithTheParentsAndPositionOfItsSubtreeFiles(t *testing
 				require.True(t, sc.stp.currentTxMap.Exists(hash), "tx %s is back in the pool", hash)
 				require.Equal(t, want, sc.stp.currentTxMap.Position(hash), "tx %s", hash)
 
+				// only a tx put back from the subtree files has its parents' positions here
+				var wantParents []uint64
+				if _, ok := pending[hash]; !ok && tc.step == lanes {
+					wantParents = testFileParents(hash, parentCounts[hash])
+				}
+
+				require.Equal(t, wantParents, sc.stp.currentTxMap.Positions(hash).Parents, "the parents of tx %s", hash)
+
 				distinct[want] = struct{}{}
 			}
 
@@ -969,35 +1103,55 @@ func TestReorgReturnsEachTxWithTheParentsAndPositionOfItsSubtreeFiles(t *testing
 }
 
 // At lanes the pending txs that spent the lost block's coinbase are saved, and on the return to
-// that block restored with the position their live record holds: the one read lanes still makes.
+// that block restored with the positions their live record holds: the one read lanes still makes.
+// A record with no copy of its parents' positions fails the reorg.
 func TestReorgBackToABlockReadsItsRestoredCoinbaseSpendersFromTheStore(t *testing.T) {
-	cfg := reorgFilesScenarioConfig(settings.LaneMigrationLanes)
-	cfg.coinbaseChildren = 2
+	for _, hasCopy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("records with a copy %t", hasCopy), func(t *testing.T) {
+			cfg := reorgFilesScenarioConfig(settings.LaneMigrationLanes)
+			cfg.coinbaseChildren = 2
 
-	sc := newReorgScenario(t, cfg)
+			sc := newReorgScenario(t, cfg)
 
-	spenders := make([]chainhash.Hash, len(sc.cbChildTxs))
-	for i, tx := range sc.cbChildTxs {
-		spenders[i] = *tx.TxIDChainHash()
-	}
+			copies := make(map[chainhash.Hash][]uint64)
+			spenders := make([]chainhash.Hash, len(sc.cbChildTxs))
 
-	require.NoError(t, startedReorg(t, sc, false))
+			for i, tx := range sc.cbChildTxs {
+				spenders[i] = *tx.TxIDChainHash()
+				copies[spenders[i]] = []uint64{lane.Pack(6, uint64(i+1))}
+			}
 
-	for _, hash := range spenders {
-		require.False(t, sc.stp.currentTxMap.Exists(hash), "spender %s left with the coinbase", hash)
-	}
+			require.NoError(t, startedReorg(t, sc, false))
 
-	back := slices.Clone(sc.forward)
-	slices.Reverse(back)
-	sc.reads.forget()
+			for _, hash := range spenders {
+				require.False(t, sc.stp.currentTxMap.Exists(hash), "spender %s left with the coinbase", hash)
+			}
 
-	require.NoError(t, sc.stp.Reorg(back, []*model.Block{sc.lost}))
-	require.NotEmpty(t, sc.stp.GetTransactionHashes(t.Context()))
+			back := slices.Clone(sc.forward)
+			slices.Reverse(back)
+			sc.reads.forget()
 
-	require.ElementsMatch(t, spenders, sc.reads.readOf(fields.LanePosition, spenders))
+			if hasCopy {
+				sc.reads.parentCopies = copies
+			}
 
-	for _, hash := range spenders {
-		require.Equal(t, scenarioLanePosition(hash), sc.stp.currentTxMap.Position(hash), "spender %s", hash)
+			err := sc.stp.Reorg(back, []*model.Block{sc.lost})
+			if !hasCopy {
+				require.ErrorContains(t, err, "no valid lane position for each of its parents")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotEmpty(t, sc.stp.GetTransactionHashes(t.Context()))
+
+			require.ElementsMatch(t, spenders, sc.reads.readOf(fields.LanePosition, spenders))
+			require.ElementsMatch(t, spenders, sc.reads.readOf(fields.ParentLanePositions, spenders))
+
+			for _, hash := range spenders {
+				require.Equal(t, lane.TxPositions{Own: scenarioLanePosition(hash), Parents: copies[hash]}, sc.stp.currentTxMap.Positions(hash), "spender %s", hash)
+			}
+		})
 	}
 }
 

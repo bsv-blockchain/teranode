@@ -1091,7 +1091,7 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 		}
 
 		if sc.cfg.laneStep != "" {
-			sc.storePositions(t, st)
+			sc.storePositions(t, st, stMeta)
 		}
 
 		block.Subtrees = append(block.Subtrees, st.RootHash())
@@ -1103,7 +1103,7 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 
 // storePositions stores st's lane positions file, giving each of its txs a position no other tx of
 // the scenario's blocks has, and records it in filePositions.
-func (sc *reorgScenario) storePositions(t testing.TB, st *subtreepkg.Subtree) {
+func (sc *reorgScenario) storePositions(t testing.TB, st *subtreepkg.Subtree, meta *subtreepkg.Meta) {
 	t.Helper()
 
 	if sc.filePositions == nil {
@@ -1125,9 +1125,7 @@ func (sc *reorgScenario) storePositions(t testing.TB, st *subtreepkg.Subtree) {
 		positions[i] = sc.filePositions[node.Hash]
 	}
 
-	data, err := lane.EncodeSubtreePositionsFor(st, positions)
-	require.NoError(t, err)
-	require.NoError(t, sc.blobStore.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, data))
+	require.NoError(t, sc.blobStore.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, encodeTestLanes(t, st, positions, meta)))
 }
 
 // buildProcessor starts block assembly on the lost block with the pending set loaded in order.
@@ -1713,6 +1711,9 @@ type fieldReadStore struct {
 
 	mu    sync.Mutex
 	reads map[fields.FieldName]map[chainhash.Hash]struct{}
+	// parentCopies are the parents' lane positions a read that names them finds on a record: the
+	// SQL store underneath writes no such copy.
+	parentCopies map[chainhash.Hash][]uint64
 }
 
 // Unwrap lets utxo.As reach the wrapped store's optional methods.
@@ -1745,7 +1746,19 @@ func (s *fieldReadStore) BatchDecorate(ctx context.Context, items []*utxo.Unreso
 		s.record(item.Hash, fieldNames)
 	}
 
-	return s.Store.BatchDecorate(ctx, items, fieldNames...)
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	if slices.Contains(fieldNames, fields.ParentLanePositions) {
+		for _, item := range items {
+			if item.Data != nil && s.parentCopies[item.Hash] != nil {
+				item.Data.ParentLanePositions = s.parentCopies[item.Hash]
+			}
+		}
+	}
+
+	return nil
 }
 
 func (s *fieldReadStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fields.FieldName) (*meta.Data, error) {

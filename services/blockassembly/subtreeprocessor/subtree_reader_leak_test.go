@@ -153,7 +153,12 @@ func TestSubtreeProcessor_moveBackBlockGetSubtrees_closesSubtreeMetaReader(t *te
 				require.NoError(t, err)
 				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
 
-				metaBytes, err := createSubtreeMeta(t, st).Serialize()
+				meta := createSubtreeMeta(t, st)
+				if st.Nodes[0].Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+					require.NoError(t, meta.SetTxInpoints(0, subtreepkg.NewTxInpoints()))
+				}
+
+				metaBytes, err := meta.Serialize()
 				require.NoError(t, err)
 				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeMeta, metaBytes))
 
@@ -164,9 +169,7 @@ func TestSubtreeProcessor_moveBackBlockGetSubtrees_closesSubtreeMetaReader(t *te
 					}
 				}
 
-				positionsBytes, err := lane.EncodeSubtreePositionsFor(st, positions)
-				require.NoError(t, err)
-				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, positionsBytes))
+				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, encodeTestLanes(t, st, positions, meta)))
 
 				block.Subtrees = append(block.Subtrees, st.RootHash())
 			}

@@ -650,7 +650,8 @@ func TestNewHeldLimitShedError(t *testing.T) {
 // A batch the queue admits only on a retry keeps its lane positions: each attempt offers the same
 // positions, at utxostore_laneMigration shadow.
 func TestAddTxBatch_RetryKeepsLanePositions(t *testing.T) {
-	positions := []uint64{lane.Pack(1, 5), lane.Pack(1, 6)}
+	column := []uint64{lane.Pack(1, 5), lane.Pack(1, 6)}
+	positions := []lane.TxPositions{{Own: column[0]}, {Own: column[1]}}
 
 	stp := &subtreeprocessor.MockSubtreeProcessor{}
 	stp.On("AddPositionedBatchBounded", mock.Anything, mock.Anything, positions, false).Return(subtreeprocessor.RefusedQueue).Once()
@@ -665,7 +666,7 @@ func TestAddTxBatch_RetryKeepsLanePositions(t *testing.T) {
 	}, stp)
 
 	req := columnarReq(2)
-	req.LanePositions = positions
+	req.LanePositions = column
 
 	resp, err := ba.AddTxBatchColumnar(context.Background(), req)
 	require.NoError(t, err)

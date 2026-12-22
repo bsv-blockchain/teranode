@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,14 +23,14 @@ func TestCountingTxMap_CountsEachOperation(t *testing.T) {
 
 	var asInterface TxInpointsMap = m
 	q := voutZeroInpoints(chainhash.Hash{8})
-	got, inserted := asInterface.SetIfNotExistsAt(h3, &q, 7)
+	got, inserted := asInterface.SetIfNotExistsAt(h3, &q, lane.TxPositions{Own: 7})
 	require.True(t, inserted)
 	require.Same(t, &q, got)
-	got, inserted = asInterface.SetIfNotExistsAt(h3, &p, 8)
+	got, inserted = asInterface.SetIfNotExistsAt(h3, &p, lane.TxPositions{Own: 8})
 	require.False(t, inserted)
 	require.Equal(t, q, *got)
 	require.Equal(t, uint64(7), m.Position(h3))
-	asInterface.SetAt(h2, &q, 5)
+	asInterface.SetAt(h2, &q, lane.TxPositions{Own: 5})
 	require.Equal(t, uint64(5), asInterface.Position(h2))
 	require.True(t, m.Exists(h1))
 	_, ok := m.Get(h2)

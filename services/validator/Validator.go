@@ -1805,6 +1805,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			blockAssemblyData.LanePosition = txMetaData.LanePosition
 		}
 
+		// At lanes block assembly keeps each parent's position with the transaction, for the subtree's
+		// positions file, and refuses the handoff when one is missing.
+		if v.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
+			blockAssemblyData.ParentLanePositions = parentLanes
+		}
+
 		blockAssemblyData.UnminedParentLanePositions = unminedParentLanes
 
 		// On the Kafka ingest path a queue-full shed is worth waiting out rather
@@ -3897,7 +3903,7 @@ func (v *Validator) sendToBlockAssembler(ctx context.Context, bData *blockassemb
 	v.logger.Debugf("[Validator] sending tx %s to block assembler", bData.TxIDChainHash.String())
 	// }
 
-	if _, err := v.blockAssembler.Store(ctx, &bData.TxIDChainHash, bData.Fee, bData.Size, bData.TxInpoints, bData.ValidatedHeight, bData.LanePosition, bData.UnminedParentLanePositions); err != nil {
+	if _, err := v.blockAssembler.Store(ctx, &bData.TxIDChainHash, bData.Fee, bData.Size, bData.TxInpoints, bData.ValidatedHeight, bData.LanePosition, bData.ParentLanePositions, bData.UnminedParentLanePositions); err != nil {
 		// A queue-full shed must keep its resource-exhausted classification so it
 		// surfaces as ResourceExhausted (retry gate skips it) rather than being
 		// masked as a generic service fault (Internal). Every other failure is a

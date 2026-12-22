@@ -89,10 +89,11 @@ type Job struct {
 }
 
 // DeletedTx is what is kept of a transaction taken out of the pool's map while a subtree that holds
-// it may still be being stored: its parents and its own lane position, 0 when the pool keeps none.
+// it may still be being stored: its parents and its lane positions, the zero value when the pool
+// keeps none.
 type DeletedTx struct {
-	Inpoints     subtreepkg.TxInpoints
-	LanePosition uint64
+	Inpoints  subtreepkg.TxInpoints
+	Positions lane.TxPositions
 }
 
 // NewSubtreeRequest encapsulates a request to process a new subtree.
@@ -1574,10 +1575,10 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 								hash := b.nodes[i].Hash
 								inpoints := b.txInpoints[i]
 
-								// The tx's lane position, kept with its inpoints at utxostore_laneMigration shadow
-								var position uint64
+								// The tx's lane positions, kept with its inpoints at utxostore_laneMigration shadow and lanes
+								var positions lane.TxPositions
 								if b.positions != nil {
-									position = b.positions[i]
+									positions = b.positions[i]
 								}
 
 								// Fast reject path first (most common in practice)
@@ -1588,7 +1589,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 								}
 
 								// Check for duplicates and insert into txMap
-								if _, wasSet := currentTxMap.SetIfNotExistsAt(hash, inpoints, position); !wasSet {
+								if _, wasSet := currentTxMap.SetIfNotExistsAt(hash, inpoints, positions); !wasSet {
 									b.nodes[i].Hash = zeroHash // Mark as duplicate
 									continue
 								}
@@ -1625,7 +1626,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 								if recordPositions {
 									var position uint64
 									if positioned {
-										position = batch.positions[i]
+										position = batch.positions[i].Own
 									}
 
 									stp.recordLanePosition(currentSubtree, position)
@@ -3547,14 +3548,15 @@ func (stp *SubtreeProcessor) InitCurrentBlockHeader(blockHeader *model.BlockHead
 // Returns:
 //   - error: Any error encountered during addition
 func (stp *SubtreeProcessor) addNode(node subtreepkg.Node, parents *subtreepkg.TxInpoints, skipNotification bool) (err error) {
-	_, err = stp.placeNodeAt(node, parents, 0, skipNotification)
+	_, err = stp.placeNodeAt(node, parents, lane.TxPositions{}, skipNotification)
 
 	return err
 }
 
-// addNodeAt is addNode keeping the tx's lane position (util/lane) with its parents; 0 keeps none.
-func (stp *SubtreeProcessor) addNodeAt(node subtreepkg.Node, parents *subtreepkg.TxInpoints, position uint64, skipNotification bool) (err error) {
-	_, err = stp.placeNodeAt(node, parents, position, skipNotification)
+// addNodeAt is addNode keeping the tx's lane positions (util/lane) with its parents; the zero
+// value keeps none.
+func (stp *SubtreeProcessor) addNodeAt(node subtreepkg.Node, parents *subtreepkg.TxInpoints, positions lane.TxPositions, skipNotification bool) (err error) {
+	_, err = stp.placeNodeAt(node, parents, positions, skipNotification)
 
 	return err
 }
@@ -3572,13 +3574,13 @@ func (stp *SubtreeProcessor) addNodeAt(node subtreepkg.Node, parents *subtreepkg
 //   - bool: True if the node was added to a subtree
 //   - error: Any error encountered during addition
 func (stp *SubtreeProcessor) placeNode(node subtreepkg.Node, parents *subtreepkg.TxInpoints, skipNotification bool) (placed bool, err error) {
-	return stp.placeNodeAt(node, parents, 0, skipNotification)
+	return stp.placeNodeAt(node, parents, lane.TxPositions{}, skipNotification)
 }
 
-// placeNodeAt is placeNode keeping the tx's lane position (util/lane) with its parents in
-// currentTxMap; 0 keeps none. A position is ignored when parents is nil: the map already holds
-// the tx, with whatever position it was given.
-func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreepkg.TxInpoints, position uint64, skipNotification bool) (placed bool, err error) {
+// placeNodeAt is placeNode keeping the tx's lane positions (util/lane) with its parents in
+// currentTxMap; the zero value keeps none. Positions are ignored when parents is nil: the map
+// already holds the tx, with whatever positions it was given.
+func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreepkg.TxInpoints, positions lane.TxPositions, skipNotification bool) (placed bool, err error) {
 	// parents can only be set to nil, when they are already in the map
 	if parents == nil {
 		var held bool
@@ -3594,7 +3596,7 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
 		}
 	} else {
 		// SetIfNotExists returns (value, wasSet) where wasSet is true if the key was newly inserted
-		if _, wasSet := stp.currentTxMap.SetIfNotExistsAt(node.Hash, parents, position); !wasSet {
+		if _, wasSet := stp.currentTxMap.SetIfNotExistsAt(node.Hash, parents, positions); !wasSet {
 			// Key already existed, this is a duplicate
 			stp.logger.Debugf("[addNode] duplicate transaction ignored %s", node.Hash.String())
 
@@ -3633,6 +3635,8 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
 	}
 
 	if stp.laneKeeper != nil {
+		position := positions.Own
+
 		// a tx re-added from the map (parents nil) keeps the position the map holds for it
 		if parents == nil {
 			position, _ = stp.poolLanePosition(node.Hash)
@@ -4094,11 +4098,12 @@ func (stp *SubtreeProcessor) AddBatchBounded(nodes []subtreepkg.Node, txInpoints
 	return stp.AddPositionedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, nil)
 }
 
-// AddPositionedBatchBounded is AddBatchBounded for a batch whose transactions carry their own lane
-// positions (util/lane), positions[i] for nodes[i] and 0 for none, at utxostore_laneMigration
-// shadow. The positions travel with the transactions into the pool, where the lane bitmaps a
-// sealed subtree is stored with are built from them. A nil positions is AddBatchBounded.
-func (stp *SubtreeProcessor) AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) Admission {
+// AddPositionedBatchBounded is AddBatchBounded for a batch whose transactions carry their lane
+// positions (util/lane), positions[i] for nodes[i] and the zero value for none, at
+// utxostore_laneMigration shadow and lanes. The positions travel with the transactions into the
+// pool, where the lane bitmaps and, at lanes, the positions files of the sealed subtrees are built
+// from them. A nil positions is AddBatchBounded.
+func (stp *SubtreeProcessor) AddPositionedBatchBounded(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []lane.TxPositions) Admission {
 	// A transaction a recently applied block mined stays out (recent_mined_sets.go), with its
 	// position. A batch left empty is admitted: block assembly has nothing to hold for it.
 	nodes, txInpoints, validatedHeights, positions, checkedSeq := stp.filterHandOff(nodes, txInpoints, validatedHeights, positions)
@@ -4201,17 +4206,17 @@ func (stp *SubtreeProcessor) AddDirectlyReportOnly(node *subtreepkg.Node, txInpo
 	return stp.addDirectly(node, txInpoints, skipNotification, false)
 }
 
-// AddDirectlyAt is AddDirectly, or with reportOnly AddDirectlyReportOnly, keeping the tx's own lane
-// position (util/lane) with its inpoints; 0 keeps none.
-func (stp *SubtreeProcessor) AddDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, position uint64, skipNotification, reportOnly bool) error {
-	return stp.addDirectlyAt(node, txInpoints, position, skipNotification, !reportOnly)
+// AddDirectlyAt is AddDirectly, or with reportOnly AddDirectlyReportOnly, keeping the tx's lane
+// positions (util/lane) with its inpoints; the zero value keeps none.
+func (stp *SubtreeProcessor) AddDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, positions lane.TxPositions, skipNotification, reportOnly bool) error {
+	return stp.addDirectlyAt(node, txInpoints, positions, skipNotification, !reportOnly)
 }
 
 func (stp *SubtreeProcessor) addDirectly(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, skipNotification bool, failOnMapErr bool) (err error) {
-	return stp.addDirectlyAt(node, txInpoints, 0, skipNotification, failOnMapErr)
+	return stp.addDirectlyAt(node, txInpoints, lane.TxPositions{}, skipNotification, failOnMapErr)
 }
 
-func (stp *SubtreeProcessor) addDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, position uint64, skipNotification bool, failOnMapErr bool) (err error) {
+func (stp *SubtreeProcessor) addDirectlyAt(node *subtreepkg.Node, txInpoints *subtreepkg.TxInpoints, positions lane.TxPositions, skipNotification bool, failOnMapErr bool) (err error) {
 	// Same load-path boundary as AddNodesDirectly (both add directly to the
 	// processor, bypassing the queue): report tx map storage errors once the
 	// node is placed, so a stale error never leaks to a later call, and a
@@ -4222,7 +4227,7 @@ func (stp *SubtreeProcessor) addDirectlyAt(node *subtreepkg.Node, txInpoints *su
 		defer stp.reportOrJoinDiskTxMapErr("AddDirectlyReportOnly", &err)
 	}
 
-	if err = stp.addNodeAt(*node, txInpoints, position, skipNotification); err != nil {
+	if err = stp.addNodeAt(*node, txInpoints, positions, skipNotification); err != nil {
 		return errors.NewProcessingError("error adding node directly to subtree", err)
 	}
 
@@ -4340,8 +4345,8 @@ func (stp *SubtreeProcessor) addNodesDirectly(txs []*utxostore.UnminedTransactio
 
 				for i := startIdx; i < endIdx; i++ {
 					// LanePosition is 0, kept as nothing, unless the reload ran at
-					// utxostore_laneMigration shadow.
-					currentTxMap.SetAt(txs[i].Hash, txs[i].TxInpoints, txs[i].LanePosition)
+					// utxostore_laneMigration shadow or lanes, and ParentLanePositions is set only at lanes.
+					currentTxMap.SetAt(txs[i].Hash, txs[i].TxInpoints, lane.TxPositions{Own: txs[i].LanePosition, Parents: txs[i].ParentLanePositions})
 				}
 			}(start, end)
 		}
@@ -4686,15 +4691,15 @@ func (stp *SubtreeProcessor) Remove(ctx context.Context, hash chainhash.Hash) er
 // so >0 means assigned) gives an O(1) shortcut straight to the chained subtree
 // that holds the hash, avoiding a linear scan across every chained subtree.
 // Otherwise, or if that lookup misses, it falls back to scanning them all.
-func (stp *SubtreeProcessor) locateTxInSubtrees(hash chainhash.Hash) (foundIndex, foundSubtreeIndex int, inpoints *subtreepkg.TxInpoints, position uint64) {
+func (stp *SubtreeProcessor) locateTxInSubtrees(hash chainhash.Hash) (foundIndex, foundSubtreeIndex int, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) {
 	foundIndex = stp.currentSubtree.Load().NodeIndex(hash)
 	foundSubtreeIndex = -1
 
 	if foundIndex == -1 {
 		if stp.diskTxMap != nil && !stp.disableSubtreeIndexShortcut {
-			if fetched, fetchedPosition, found := stp.getWithLanePosition(hash); found {
+			if fetched, fetchedPositions, found := stp.getWithLanePosition(hash); found {
 				inpoints = fetched
-				position = fetchedPosition
+				positions = fetchedPositions
 
 				if fetched.SubtreeIndex > 0 {
 					chainedIdx := int(fetched.SubtreeIndex - 1)
@@ -4725,7 +4730,7 @@ func (stp *SubtreeProcessor) locateTxInSubtrees(hash chainhash.Hash) (foundIndex
 		}
 	}
 
-	return foundIndex, foundSubtreeIndex, inpoints, position
+	return foundIndex, foundSubtreeIndex, inpoints, positions
 }
 
 func (stp *SubtreeProcessor) removeTxFromSubtrees(ctx context.Context, hash chainhash.Hash) error {
@@ -4738,18 +4743,18 @@ func (stp *SubtreeProcessor) removeTxFromSubtrees(ctx context.Context, hash chai
 	defer deferFn()
 
 	// find the transaction in the current and all chained subtrees
-	foundIndex, foundSubtreeIndex, txInpoints, position := stp.locateTxInSubtrees(hash)
+	foundIndex, foundSubtreeIndex, txInpoints, positions := stp.locateTxInSubtrees(hash)
 
 	if foundIndex >= 0 {
 		// Save to deleted backup map before removing (for Server fallback during async storage).
 		// locateTxInSubtrees already fetched this from currentTxMap when the shortcut ran;
 		// only fetch it again if it didn't (in-memory map, or found in the current subtree).
 		if txInpoints == nil {
-			txInpoints, position, _ = stp.getWithLanePosition(hash)
+			txInpoints, positions, _ = stp.getWithLanePosition(hash)
 		}
 
 		if txInpoints != nil {
-			stp.deletedTxs.Set(hash, DeletedTx{Inpoints: *txInpoints, LanePosition: position})
+			stp.deletedTxs.Set(hash, DeletedTx{Inpoints: *txInpoints, Positions: positions})
 		}
 
 		// the open subtree's recorded lane positions lose the removed tx's (lane_bitmaps.go)
@@ -4845,7 +4850,7 @@ func (stp *SubtreeProcessor) removeTxsFromSubtrees(ctx context.Context, hashes [
 
 	for _, hash := range hashes {
 		// find the transaction in the current and all chained subtrees
-		foundIndex, foundSubtreeIndex, txInpoints, position := stp.locateTxInSubtrees(hash)
+		foundIndex, foundSubtreeIndex, txInpoints, positions := stp.locateTxInSubtrees(hash)
 		if foundIndex < 0 {
 			continue
 		}
@@ -4854,11 +4859,11 @@ func (stp *SubtreeProcessor) removeTxsFromSubtrees(ctx context.Context, hashes [
 		// locateTxInSubtrees already fetched this from currentTxMap when the shortcut ran;
 		// only fetch it again if it didn't (in-memory map, or found in the current subtree).
 		if txInpoints == nil {
-			txInpoints, position, _ = stp.getWithLanePosition(hash)
+			txInpoints, positions, _ = stp.getWithLanePosition(hash)
 		}
 
 		if txInpoints != nil {
-			stp.deletedTxs.Set(hash, DeletedTx{Inpoints: *txInpoints, LanePosition: position})
+			stp.deletedTxs.Set(hash, DeletedTx{Inpoints: *txInpoints, Positions: positions})
 		}
 		stp.currentTxMap.Delete(hash)
 
@@ -5017,26 +5022,26 @@ func (stp *SubtreeProcessor) reChainSubtrees(fromIndex int) error {
 				continue
 			}
 
-			// The tx's lane position goes back with it, so the re-chained subtrees' lane bitmaps
+			// The tx's lane positions go back with it, so the re-chained subtrees' lane bitmaps
 			// still hold it, read with its inpoints. Without lanes nothing more is read.
-			var position uint64
+			var positions lane.TxPositions
 
-			parents, position, found = stp.getWithLanePosition(node.Hash)
+			parents, positions, found = stp.getWithLanePosition(node.Hash)
 			if !found {
 				// this should not happen, but if it does, we need to add the txInpoints to the currentTxMap
 				return errors.NewProcessingError("error getting txInpoints from currentTxMap for %s", node.Hash.String())
 			}
 
 			// Save to deleted backup before removing (protects brief window during delete-and-readd)
-			stp.deletedTxs.Set(node.Hash, DeletedTx{Inpoints: *parents, LanePosition: position})
+			stp.deletedTxs.Set(node.Hash, DeletedTx{Inpoints: *parents, Positions: positions})
 
 			// Delete from currentTxMap so addNode won't skip it as a duplicate
 			stp.currentTxMap.Delete(node.Hash)
 
 			// Re-add the node (adds back to currentTxMap)
-			if err = stp.addNodeAt(node, parents, position, true); err != nil {
+			if err = stp.addNodeAt(node, parents, positions, true); err != nil {
 				// Restore to currentTxMap to avoid inconsistent state
-				stp.currentTxMap.SetAt(node.Hash, parents, position)
+				stp.currentTxMap.SetAt(node.Hash, parents, positions)
 				stp.deletedTxs.Delete(node.Hash)
 				return errors.NewProcessingError(errAddingNodeToSubtree, err)
 			}
@@ -7571,7 +7576,7 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	previousCurrentSubtree *subtreepkg.Subtree,
 	subtreesNodes [][]subtreepkg.Node,
 	subtreeMetaTxInpoints [][]subtreepkg.TxInpoints,
-	subtreePositions [][]uint64,
+	subtreePositions [][]lane.TxPositions,
 	conflictingHashes []chainhash.Hash) ([][]subtreepkg.Node, []chainhash.Hash, error) {
 
 	_, _, deferFn := tracing.Tracer("subtreeprocessor").Start(ctx, "moveBackBlockBulkBuild",
@@ -7606,11 +7611,11 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	flatInpoints := make([]*subtreepkg.TxInpoints, 0, blockNodeCount)
 
 	// At utxostore_laneMigration lanes, each tx's position from its subtree's file.
-	var flatPositions []uint64
+	var flatPositions []lane.TxPositions
 
 	atLanes := stp.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 	if atLanes {
-		flatPositions = make([]uint64, 0, blockNodeCount)
+		flatPositions = make([]lane.TxPositions, 0, blockNodeCount)
 	}
 
 	// The block's transactions were validated at its height: keep out the ones under other
@@ -7690,12 +7695,12 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			splitMap.ParallelBulkSetIfNotExistsAt(flatHashes, flatInpoints, positions, wasSet)
 		} else {
 			for i, hash := range flatHashes {
-				var position uint64
+				var held lane.TxPositions
 				if positions != nil {
-					position = positions[i]
+					held = positions[i]
 				}
 
-				_, wasSet[i] = stp.currentTxMap.SetIfNotExistsAt(hash, flatInpoints[i], position)
+				_, wasSet[i] = stp.currentTxMap.SetIfNotExistsAt(hash, flatInpoints[i], held)
 			}
 		}
 		streamed = streamed && !slices.Contains(wasSet, false)
@@ -7898,7 +7903,8 @@ func (stp *SubtreeProcessor) applyCoinbaseUtxos(ctx context.Context, block *mode
 
 	// At utxostore_laneMigration shadow a restored tx goes back into block assembly with the lane
 	// position its recreated record holds, so the subtree it lands in keeps complete lane bitmaps.
-	var positions []uint64
+	// At lanes it takes the record's copy of its parents' positions too.
+	var positions []lane.TxPositions
 
 	if stp.keepsLanePositions() && len(restored) > 0 {
 		hashes := make([]chainhash.Hash, len(restored))
@@ -7927,12 +7933,21 @@ func (stp *SubtreeProcessor) applyCoinbaseUtxos(ctx context.Context, block *mode
 
 		node := subtreepkg.Node{Hash: hash, Fee: tx.TotalInputSatoshis() - tx.TotalOutputSatoshis(), SizeInBytes: uint64(tx.Size())} //nolint:gosec // size is non-negative
 
-		var position uint64
+		var held lane.TxPositions
 		if positions != nil {
-			position = positions[i]
+			held = positions[i]
 		}
 
-		if err = stp.addNodeAt(node, &inpoints, position, skipNotification); err != nil {
+		// the recreated record's copy must have one position for each parent
+		if stp.keepsParentPositions() && !held.HasParents(len(inpoints.ParentTxHashes)) {
+			stp.requestLaneReset(block)
+
+			lane.CountStrictRefusal(laneStrictService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+			return errors.NewProcessingError("[applyCoinbaseUtxos][%s] strict lane input: restored tx %s has no valid lane position for each of its parents", block.String(), hash.String())
+		}
+
+		if err = stp.addNodeAt(node, &inpoints, held, skipNotification); err != nil {
 			return errors.NewProcessingError("[applyCoinbaseUtxos][%s] error adding restored tx %s to block assembly", block.String(), hash.String(), err)
 		}
 	}
@@ -8189,9 +8204,11 @@ func (stp *SubtreeProcessor) txInpointsFromUtxoStore(ctx context.Context, nodes 
 	return txInpoints, nil
 }
 
-// lanePositionsFromUtxoStore returns the lane position (util/lane) each of hashes, txs that a
-// move-back of block returns to block assembly, has in the UTXO store, 0 for one it has none for, or
-// nil when the pool keeps no positions (utxostore_laneMigration off). Below lanes this is where a
+// lanePositionsFromUtxoStore returns the lane positions (util/lane) each of hashes, txs that a
+// move-back of block returns to block assembly, has in the UTXO store, the zero value for one it has
+// none for, or nil when the pool keeps no positions (utxostore_laneMigration off). At lanes it reads
+// each record's copy of its parents' positions with its own, in the same read; a record without a
+// copy has none, which the caller judges. Below lanes this is where a
 // moved-back block's txs get their positions. At lanes they come from the block's lane positions
 // files, and this reads only for the txs a move-back restores that are in none of them: the saved
 // descendants of an orphaned coinbase. It makes one read per tx, in the
@@ -8205,14 +8222,19 @@ func (stp *SubtreeProcessor) txInpointsFromUtxoStore(ctx context.Context, nodes 
 // (settings.UtxoStoreSettings.LaneStrict) any of these, or a record without a valid position, is
 // an error, as a failed parent-link read is, so no tx returns to the pool without its position: our
 // next block's rows would miss it and the mined step would refuse that block.
-func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, block *model.Block, hashes []chainhash.Hash) ([]uint64, error) {
+func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, block *model.Block, hashes []chainhash.Hash) ([]lane.TxPositions, error) {
 	if !stp.keepsLanePositions() || stp.utxoStore == nil || len(hashes) == 0 {
 		return nil, nil
 	}
 
 	strict := stp.laneStrict()
 
-	positions := make([]uint64, len(hashes))
+	positions := make([]lane.TxPositions, len(hashes))
+
+	readFields := []fields.FieldName{fields.LanePosition}
+	if stp.keepsParentPositions() {
+		readFields = append(readFields, fields.ParentLanePositions)
+	}
 
 	// the batches run concurrently, bounded as the subtree reads of a move-back are
 	g := errgroup.Group{}
@@ -8227,7 +8249,7 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 				unresolved[i] = &utxostore.UnresolvedMetaData{Hash: hashes[start+i], Idx: start + i}
 			}
 
-			if err := stp.utxoStore.BatchDecorate(ctx, unresolved, fields.LanePosition); err != nil {
+			if err := stp.utxoStore.BatchDecorate(ctx, unresolved, readFields...); err != nil {
 				if strict {
 					return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: the lane positions of %d txs could not be read", block.String(), end-start, err)
 				}
@@ -8240,10 +8262,10 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 			// each batch writes its own range of positions
 			for _, item := range unresolved {
 				if item.Err == nil && item.Data != nil {
-					positions[item.Idx] = item.Data.LanePosition
+					positions[item.Idx] = lane.TxPositions{Own: item.Data.LanePosition, Parents: item.Data.ParentLanePositions}
 				}
 
-				if !strict || lane.Valid(positions[item.Idx]) {
+				if !strict || lane.Valid(positions[item.Idx].Own) {
 					continue
 				}
 
@@ -8268,9 +8290,10 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 }
 
 // moveBackBlockGetSubtrees reads the block's subtrees, the parent links of their nodes and their
-// conflicting txs. At utxostore_laneMigration lanes it also reads each node's lane position, from the
-// subtree's lane positions file; below lanes the positions returned are nil.
-func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block *model.Block) ([][]subtreepkg.Node, [][]subtreepkg.TxInpoints, [][]uint64, []chainhash.Hash, error) {
+// conflicting txs. At utxostore_laneMigration lanes it also reads each node's lane positions, its
+// own and its parents', from the subtree's lane positions file; below lanes the positions returned
+// are nil.
+func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block *model.Block) ([][]subtreepkg.Node, [][]subtreepkg.TxInpoints, [][]lane.TxPositions, []chainhash.Hash, error) {
 	_, _, deferFn := tracing.Tracer("subtreeprocessor").Start(ctx, "moveBackBlockGetSubtrees",
 		tracing.WithLogMessage(stp.logger, "[moveBackBlock:GetSubtrees][%s] with %d subtrees: get subtrees", block.String(), len(block.Subtrees)),
 	)
@@ -8285,11 +8308,11 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 	conflictingHashes := make([]chainhash.Hash, 0, 1024) // preallocate some space
 	conflictingHashesMu := sync.Mutex{}
 
-	var subtreePositions [][]uint64
+	var subtreePositions [][]lane.TxPositions
 
 	atLanes := stp.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 	if atLanes {
-		subtreePositions = make([][]uint64, len(block.Subtrees))
+		subtreePositions = make([][]lane.TxPositions, len(block.Subtrees))
 	}
 
 	for idx, subtreeHash := range block.Subtrees {
@@ -8334,16 +8357,10 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 				stp.logger.Debugf("[moveBackBlock:GetSubtrees][%s] skipping coinbase placeholder subtree %s", block.String(), subtreeHash.String())
 				subtreeMetaTxInpoints[idx] = make([]subtreepkg.TxInpoints, len(subtree.Nodes))
 				if atLanes {
-					subtreePositions[idx] = make([]uint64, len(subtree.Nodes))
+					subtreePositions[idx] = make([]lane.TxPositions, len(subtree.Nodes))
 				}
 
 				return nil
-			}
-
-			if atLanes {
-				if subtreePositions[idx], err = stp.readSubtreeLanePositions(gCtx, block, subtree, subtreeHash); err != nil {
-					return err
-				}
 			}
 
 			if stp.settings.SubtreeMetaStored() {
@@ -8388,6 +8405,13 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 				}
 			}
 
+			// after the parent links: the positions file does not say which node a parent belongs to
+			if atLanes {
+				if subtreePositions[idx], err = stp.readSubtreeLanePositions(gCtx, block, subtree, subtreeHash, subtreeMetaTxInpoints[idx]); err != nil {
+					return err
+				}
+			}
+
 			// process conflicting hashes
 			if len(subtree.ConflictingNodes) > 0 {
 				conflictingHashesMu.Lock()
@@ -8406,10 +8430,12 @@ func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block
 	return subtreesNodes, subtreeMetaTxInpoints, subtreePositions, conflictingHashes, nil
 }
 
-// readSubtreeLanePositions returns the lane position of each node of subtree, read from the lane
-// positions file stored under subtreeHash. A file that is not there, cannot be read or does not
-// match the subtree is an error.
-func (stp *SubtreeProcessor) readSubtreeLanePositions(ctx context.Context, block *model.Block, subtree *subtreepkg.Subtree, subtreeHash *chainhash.Hash) ([]uint64, error) {
+// readSubtreeLanePositions returns the lane positions of each node of subtree, its own and its
+// parents', read from the lane positions file stored under subtreeHash. txInpoints are the parent
+// links of its nodes, whose counts say how the file's parent positions divide between them. A file
+// that is not there, cannot be read or does not match the subtree is an error.
+func (stp *SubtreeProcessor) readSubtreeLanePositions(ctx context.Context, block *model.Block, subtree *subtreepkg.Subtree, subtreeHash *chainhash.Hash,
+	txInpoints []subtreepkg.TxInpoints) ([]lane.TxPositions, error) {
 	reader, err := stp.subtreeStore.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLanePositions)
 	if err != nil {
 		stp.reorgFileFailed(ctx, block, subtreeHash, lane.ReorgFilePositions, reorgFileOpenFailure(err), err)
@@ -8428,11 +8454,29 @@ func (stp *SubtreeProcessor) readSubtreeLanePositions(ctx context.Context, block
 		return nil, errors.NewServiceError("[moveBackBlock:GetSubtrees][%s] error reading subtree lane positions %s", block.String(), subtreeHash.String(), err)
 	}
 
-	positions, err := lane.SubtreePositionsFor(data, subtree)
+	own, err := lane.SubtreeOwnPositionsFor(data, subtree)
 	if err != nil {
 		stp.reorgFileFailed(ctx, block, subtreeHash, lane.ReorgFilePositions, lane.ReorgFileDamaged, err)
 
 		return nil, errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s] invalid subtree lane positions %s", block.String(), subtreeHash.String(), err)
+	}
+
+	parents, err := lane.ReadSubtreeParentPositions(bytes.NewReader(data), subtree, func(node int) int {
+		if node >= len(txInpoints) {
+			return 0
+		}
+
+		return len(txInpoints[node].ParentTxHashes)
+	})
+	if err != nil {
+		stp.reorgFileFailed(ctx, block, subtreeHash, lane.ReorgFilePositions, lane.ReorgFileDamaged, err)
+
+		return nil, errors.NewProcessingError("[moveBackBlock:GetSubtrees][%s] invalid subtree lane positions %s", block.String(), subtreeHash.String(), err)
+	}
+
+	positions := make([]lane.TxPositions, len(own))
+	for i := range positions {
+		positions[i] = lane.TxPositions{Own: own[i], Parents: parents.Of(i)}
 	}
 
 	return positions, nil
@@ -9125,13 +9169,13 @@ func (stp *SubtreeProcessor) processOwnBlockSubtreeNodes(block *model.Block, nod
 					return errors.NewProcessingError("[moveForwardBlock][%s] error getting node txInpoints from currentTxMap for %s", block.String(), node.Hash.String())
 				}
 
-				// the tx's lane position goes into the new map with it, at utxostore_laneMigration shadow
-				position := stp.lanePositionIn(currentTxMap, node.Hash)
-				if err := stp.addNodeAt(node, nodeParents, position, skipNotification); err != nil {
+				// the tx's lane positions go into the new map with it, at utxostore_laneMigration shadow and lanes
+				positions := stp.lanePositionsIn(currentTxMap, node.Hash)
+				if err := stp.addNodeAt(node, nodeParents, positions, skipNotification); err != nil {
 					return errors.NewProcessingError("[moveForwardBlock][%s] error adding node %s to subtree", block.String(), node.Hash.String(), err)
 				}
 
-				stp.noteCapWalk(capView, node.Hash, position)
+				stp.noteCapWalk(capView, node.Hash, positions.Own)
 			}
 		}
 	}
@@ -9708,9 +9752,9 @@ func (stp *SubtreeProcessor) dequeueDuringBlockMovementWithCutoff(transactionMap
 			for i, node := range batch.nodes {
 				txInpoints := batch.txInpoints[i]
 
-				var position uint64
+				var held lane.TxPositions
 				if batch.positions != nil {
-					position = batch.positions[i]
+					held = batch.positions[i]
 				}
 
 				if transactionMap != nil && transactionMap.Exists(node.Hash) {
@@ -9724,7 +9768,7 @@ func (stp *SubtreeProcessor) dequeueDuringBlockMovementWithCutoff(transactionMap
 					continue
 				}
 
-				wasPlaced, addErr := stp.placeNodeAt(node, txInpoints, position, skipNotification)
+				wasPlaced, addErr := stp.placeNodeAt(node, txInpoints, held, skipNotification)
 				if addErr != nil {
 					stp.logger.Errorf("[SubtreeProcessor] error adding node %s during sequential remainder processing: %v", node.Hash.String(), addErr)
 				}
@@ -10375,13 +10419,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 					return errors.NewProcessingError("[processRemainderTxHashes] error getting node txInpoints from currentTxMap for %s", node.Hash.String())
 				}
 
-				// the tx's lane position goes into the new map with it, at utxostore_laneMigration shadow
-				position := stp.lanePositionIn(currentTxMap, node.Hash)
-				if addErr := stp.addNodeAt(node, parents, position, skipNotification); addErr != nil {
+				// the tx's lane positions go into the new map with it, at utxostore_laneMigration shadow and lanes
+				positions := stp.lanePositionsIn(currentTxMap, node.Hash)
+				if addErr := stp.addNodeAt(node, parents, positions, skipNotification); addErr != nil {
 					stp.logger.Errorf("[processRemainderTxHashes] error adding node %s: %v", node.Hash.String(), addErr)
 				}
 
-				stp.noteCapWalk(capView, node.Hash, position)
+				stp.noteCapWalk(capView, node.Hash, positions.Own)
 			}
 		}
 
@@ -10901,10 +10945,10 @@ func (stp *SubtreeProcessor) bucketShardedGetAndSetIfNotExists(
 			keys := make([]chainhash.Hash, len(indices))
 			vals := make([]*subtreepkg.TxInpoints, len(indices))
 
-			// The lane positions go with the inpoints at utxostore_laneMigration shadow.
-			var positions []uint64
+			// The lane positions go with the inpoints at utxostore_laneMigration shadow and lanes.
+			var positions []lane.TxPositions
 			if stp.keepsLanePositions() {
-				positions = make([]uint64, len(indices))
+				positions = make([]lane.TxPositions, len(indices))
 			}
 
 			for j, origIdx := range indices {
@@ -10919,7 +10963,7 @@ func (stp *SubtreeProcessor) bucketShardedGetAndSetIfNotExists(
 				vals[j] = parents
 
 				if positions != nil {
-					positions[j] = currentTxMap.Position(hash)
+					positions[j] = currentTxMap.Positions(hash)
 				}
 			}
 
@@ -10929,7 +10973,7 @@ func (stp *SubtreeProcessor) bucketShardedGetAndSetIfNotExists(
 				wasInserted[origIdx] = results[j]
 
 				if outPositions != nil && positions != nil {
-					outPositions[origIdx] = positions[j]
+					outPositions[origIdx] = positions[j].Own
 				}
 			}
 
@@ -11013,17 +11057,14 @@ func (stp *SubtreeProcessor) legacyParallelGetAndSetIfNotExists(
 					return errors.NewProcessingError("node %s not found in currentTxMap", node.Hash.String())
 				}
 
-				// The lane position goes with the inpoints at utxostore_laneMigration shadow.
-				var position uint64
-				if stp.keepsLanePositions() {
-					position = currentTxMap.Position(node.Hash)
-				}
+				// The lane positions go with the inpoints at utxostore_laneMigration shadow and lanes.
+				position := stp.lanePositionsIn(currentTxMap, node.Hash)
 
 				_, wasSet := stp.currentTxMap.SetIfNotExistsAt(node.Hash, nodeParents, position)
 				wasInserted[idx] = wasSet
 
 				if outPositions != nil {
-					outPositions[idx] = position
+					outPositions[idx] = position.Own
 				}
 
 				if !wasSet {
@@ -11987,30 +12028,40 @@ func (stp *SubtreeProcessor) lanePositionIn(m TxInpointsMap, hash chainhash.Hash
 	return m.Position(hash)
 }
 
-// getWithLanePosition is currentTxMap.Get that also returns the tx's lane position when the pool
-// keeps positions, read with its inpoints from one disk-map record, or 0. A disk-map read error is
-// recorded on the map, as Get records it.
-func (stp *SubtreeProcessor) getWithLanePosition(hash chainhash.Hash) (*subtreepkg.TxInpoints, uint64, bool) {
+// lanePositionsIn is lanePositionIn with the parents' positions too, for a copy of a tx that
+// re-encodes its record.
+func (stp *SubtreeProcessor) lanePositionsIn(m TxInpointsMap, hash chainhash.Hash) lane.TxPositions {
+	if !stp.keepsLanePositions() {
+		return lane.TxPositions{}
+	}
+
+	return m.Positions(hash)
+}
+
+// getWithLanePosition is currentTxMap.Get that also returns the tx's lane positions when the pool
+// keeps positions, read with its inpoints from one disk-map record, or the zero value. A disk-map
+// read error is recorded on the map, as Get records it.
+func (stp *SubtreeProcessor) getWithLanePosition(hash chainhash.Hash) (*subtreepkg.TxInpoints, lane.TxPositions, bool) {
 	if !stp.keepsLanePositions() {
 		parents, found := stp.currentTxMap.Get(hash)
 
-		return parents, 0, found
+		return parents, lane.TxPositions{}, found
 	}
 
 	if disk, ok := stp.currentTxMap.(*DiskTxMap); ok {
-		parents, position, found, err := disk.GetAtWithErr(hash)
+		parents, positions, found, err := disk.GetAtWithErr(hash)
 		if err != nil {
 			disk.recordErr(err)
 
-			return nil, 0, false
+			return nil, lane.TxPositions{}, false
 		}
 
-		return parents, position, found
+		return parents, positions, found
 	}
 
 	parents, found := stp.currentTxMap.Get(hash)
 
-	return parents, stp.currentTxMap.Position(hash), found
+	return parents, stp.currentTxMap.Positions(hash), found
 }
 
 // requestLaneReset asks block assembly for a reset after the strict lane position read of a
@@ -12038,6 +12089,12 @@ func (stp *SubtreeProcessor) laneStrict() bool {
 // assembly seals, and of every subtree it rebuilds, hold its members' positions.
 func (stp *SubtreeProcessor) keepsLanePositions() bool {
 	return stp.settings != nil && stp.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// keepsParentPositions reports whether the pool keeps each tx's parents' lane positions too, which
+// it does at utxostore_laneMigration lanes.
+func (stp *SubtreeProcessor) keepsParentPositions() bool {
+	return stp.settings != nil && stp.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 }
 
 // AncestryGuard builds conflict resolution's ancestry guard. At utxostore_laneMigration lanes, where

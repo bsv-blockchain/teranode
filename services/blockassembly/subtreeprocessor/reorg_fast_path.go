@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -79,11 +80,11 @@ type fastReorgPlan struct {
 	delta   *reorgDelta
 
 	// d1Nodes and d1Inpoints are effective D1: raw D1 without the transactions the tx map holds, in
-	// the lost block's order. d1Positions is each one's lane position from the lost block's files, at
-	// utxostore_laneMigration lanes, and nil below.
+	// the lost block's order. d1Positions is each one's lane positions, its own and its parents',
+	// from the lost block's files, at utxostore_laneMigration lanes, and nil below.
 	d1Nodes     []subtreepkg.Node
 	d1Inpoints  []subtreepkg.TxInpoints
-	d1Positions []uint64
+	d1Positions []lane.TxPositions
 
 	subtrees  []*subtreepkg.Subtree // the installed subtrees: chained, then current
 	flags     [][]byte              // per installed node, zero when it stays
@@ -534,9 +535,9 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 
 	// Effective D1 goes into the map before the subtrees are built and sent: the meta of a subtree
 	// that holds one reads its inpoints from the map.
-	// Each goes in with its lane position, as in a move-back, so the subtrees built from it keep
-	// complete lane bitmaps: at utxostore_laneMigration lanes the one its subtree's positions file
-	// holds, below lanes, at shadow, the one the UTXO store holds.
+	// Each goes in with its lane positions, as in a move-back, so the subtrees built from it keep
+	// complete lane bitmaps and files: at utxostore_laneMigration lanes the ones its subtree's
+	// positions file holds, below lanes, at shadow, the own one the UTXO store holds.
 	d1Positions := plan.d1Positions
 
 	if !stp.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
@@ -548,12 +549,12 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	}
 
 	for i := range plan.d1Nodes {
-		var d1Position uint64
+		var held lane.TxPositions
 		if d1Positions != nil {
-			d1Position = d1Positions[i]
+			held = d1Positions[i]
 		}
 
-		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position); !inserted {
+		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], held); !inserted {
 			return nil, errors.NewProcessingError("[reorgInPlace][%s] effective D1 transaction %s is already in the tx map", lost.String(), plan.d1Nodes[i].Hash.String())
 		}
 	}

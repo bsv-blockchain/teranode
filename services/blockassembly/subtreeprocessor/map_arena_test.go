@@ -303,7 +303,7 @@ func TestSplitTxInpointsMap_AppendSerializedMatchesSerialize(t *testing.T) {
 		h := arenaHash(uint64(shape))
 		m.Set(h, p)
 
-		got, _, found, err := m.AppendSerialized([]byte{0xEE}, h)
+		got, _, found, err := m.AppendSerialized([]byte{0xEE}, h, nil)
 		require.True(t, found, "shape %d", shape)
 
 		if !serializable(p) {
@@ -320,7 +320,7 @@ func TestSplitTxInpointsMap_AppendSerializedMatchesSerialize(t *testing.T) {
 		require.Equal(t, append([]byte{0xEE}, want...), got, "shape %d", shape)
 	}
 
-	got, _, found, err := m.AppendSerialized([]byte{1}, arenaHash(1<<50))
+	got, _, found, err := m.AppendSerialized([]byte{1}, arenaHash(1<<50), nil)
 	require.False(t, found)
 	require.NoError(t, err)
 	require.Equal(t, []byte{1}, got)
@@ -337,7 +337,7 @@ func TestSplitTxInpointsMap_AppendMetaInpointsRefusesUnsetParents(t *testing.T) 
 		h := arenaHash(uint64(shape))
 		m.Set(h, p)
 
-		_, _, found, err := m.AppendMetaInpoints(nil, h)
+		_, _, found, err := m.AppendMetaInpoints(nil, h, nil)
 		require.True(t, found)
 
 		wantErr := p == nil || p.ParentTxHashes == nil || !serializable(p)
@@ -469,7 +469,7 @@ func TestSplitTxInpointsMap_ClearReusesArenaWithoutLeakingOldBytes(t *testing.T)
 		_, ok := m.Get(arenaHash(1))
 		require.False(t, ok, "a cleared record is gone")
 
-		_, _, found, _ := m.AppendSerialized(nil, arenaHash(1))
+		_, _, found, _ := m.AppendSerialized(nil, arenaHash(1), nil)
 		require.False(t, found)
 	}
 }
@@ -587,7 +587,7 @@ func TestSplitTxInpointsMap_ResultsIndependentOfBucketsAndOrder(t *testing.T) {
 			got := make(map[chainhash.Hash][]byte, n)
 
 			for k := uint64(0); k < n; k++ {
-				b, _, found, err := m.AppendSerialized(nil, arenaHash(k))
+				b, _, found, err := m.AppendSerialized(nil, arenaHash(k), nil)
 				require.True(t, found)
 				require.NoError(t, err)
 
@@ -734,7 +734,7 @@ func TestSplitTxInpointsMap_ConcurrentReadersNeverSeeAClearedRecord(t *testing.T
 						}
 					}
 				case 1:
-					if b, _, found, err := m.AppendMetaInpoints(nil, arenaHash(i)); found {
+					if b, _, found, err := m.AppendMetaInpoints(nil, arenaHash(i), nil); found {
 						reads.Add(1)
 
 						if err != nil || string(b) != string(wire(i)) {
@@ -912,7 +912,7 @@ func TestSplitTxInpointsMap_EncodingMatchesSerializeOnMalformedPackedVouts(t *te
 			m.Set(h, p)
 
 			want, serErr := p.Serialize()
-			got, _, found, err := m.AppendSerialized(nil, h)
+			got, _, found, err := m.AppendSerialized(nil, h, nil)
 			require.True(t, found)
 
 			if serErr != nil {
@@ -942,12 +942,12 @@ func TestSplitTxInpointsMap_SharedBufferNeighbourDoesNotLeak(t *testing.T) {
 
 	m.Set(arenaHash(0), &p)
 
-	before, _, _, err := m.AppendSerialized(nil, arenaHash(0))
+	before, _, _, err := m.AppendSerialized(nil, arenaHash(0), nil)
 	require.NoError(t, err)
 
 	buf[2], buf[3] = 99, 98
 
-	after, _, _, err := m.AppendSerialized(nil, arenaHash(0))
+	after, _, _, err := m.AppendSerialized(nil, arenaHash(0), nil)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
 
@@ -983,7 +983,7 @@ func TestSplitTxInpointsMap_SetEncodesInPlace(t *testing.T) {
 		want, err := p.Serialize()
 		require.NoError(t, err)
 
-		got, _, found, err := m.AppendSerialized(nil, h)
+		got, _, found, err := m.AppendSerialized(nil, h, nil)
 		require.True(t, found)
 		require.NoError(t, err)
 		require.Equal(t, want, got, "parents %d", parents)
