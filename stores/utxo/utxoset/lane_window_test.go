@@ -77,6 +77,10 @@ func TestReadLaneWindowReadsTheRowsCreatedInsideIt(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `INSERT INTO tx_body_carry (txid, raw_tx) VALUES ($1, $2)`, hashBytes(carried), carried.Bytes())
 	require.NoError(t, err)
 
+	// Carried ahead of its partition's drop, so its body is in both tables until then.
+	_, err = s.pool.Exec(ctx, `INSERT INTO tx_body_carry (txid, raw_tx) VALUES ($1, $2)`, hashBytes(inside), inside.Bytes())
+	require.NoError(t, err)
+
 	got, st := readWindow(t, s, ctx, 200)
 
 	want := []*bt.Tx{inside, later, noPosition, gone, loser, coinbase, child, carried}
@@ -102,6 +106,12 @@ func TestReadLaneWindowReadsTheRowsCreatedInsideIt(t *testing.T) {
 	require.True(t, got[*coinbase.TxIDChainHash()].Coinbase)
 	require.False(t, got[*inside.TxIDChainHash()].Coinbase)
 	require.Positive(t, st.Bytes)
+
+	// From height 0, as the reload reads it: every body still on disk.
+	got, _ = readWindow(t, s, ctx, 0)
+	require.Len(t, got, len(want)+2)
+	require.Contains(t, got, *old.TxIDChainHash())
+	require.Contains(t, got, *below.TxIDChainHash())
 }
 
 // A window bigger than one page is read in pages, each row once.

@@ -19,10 +19,8 @@ type LaneWindow struct {
 	// later and no lane is unknown. Aerospike reads every record last updated at or after From.
 	From time.Time
 
-	// FromHeight is the window's start as a height: the cap's scan height, the lower of the cap
-	// height and one above the lowest fork point of a block at or above it off the target's chain
-	// (lane.Cap.ScanHeight). utxoset reads every tx_body row created at or above FromHeight, and
-	// every row of tx_body_carry.
+	// FromHeight is the window's start as a height: utxoset reads every tx_body row created at or
+	// above it, and every row of tx_body_carry. Block assembly leaves it 0, every body still on disk.
 	FromHeight uint32
 
 	// Wants reports, from a record's own lane position, whether the reload may load it, so the store
