@@ -317,6 +317,9 @@ var seededOrdinaryHeights = []uint32{2, 2, 3, 7, 8, 10, 11, 12, 12}
 // claims three transactions.
 const seededCoinbaseOnlyHeight = uint32(6)
 
+// seededSpentHeight has a header but no surviving record in the snapshot.
+const seededSpentHeight = uint32(14)
+
 type seededSnapshot struct {
 	dir, name string
 	tip       chainhash.Hash
@@ -409,7 +412,11 @@ func writeSeededSnapshot(t *testing.T, dir string, key *bec.PrivateKey, compress
 
 		prev = block.Header.Hash()
 
-		// The set holds every coinbase output unspent.
+		if height == seededSpentHeight {
+			continue
+		}
+
+		// The set holds every other coinbase output unspent.
 		snapshot.coinbases[height] = coinbase
 
 		wrapper := &utxopersister.UTXOWrapper{TxID: *coinbase.TxIDChainHash(), Height: height, Coinbase: true}
