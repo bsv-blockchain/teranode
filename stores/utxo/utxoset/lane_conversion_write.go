@@ -408,7 +408,7 @@ func writeLanePositionBatch(ctx context.Context, pool *pgxpool.Pool, items []Lan
 // parents' positions and stores its inpoints.
 type ParentCopyFill struct {
 	Written          int64 // rows whose copy was written
-	Marked           int64 // rows, counted per table, whose copy was written with lane 255 position 1 for a parent with no rows
+	Marked           int64 // transactions, once per table they were written in, whose copy holds lane 255 position 1 for a parent with no rows
 	ParentNoPosition int64 // a parent has rows but none holds a position, so no copy
 	ParentsDiffer    int64 // a parent's rows hold different positions, so no copy; the next audit counts the record as missing one
 	InpointsFaulty   int64 // the inpoints do not decode, so no copy; the next audit counts the record as missing one
