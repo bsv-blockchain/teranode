@@ -508,7 +508,10 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 	capFrom := min(capHeight, c.ScanHeight)
 	res.capBlocks = uint64(t.targetHeight-capFrom) + 1
 	// Depth 0: only the cap blocks count here, not the deeper ones the reload also waits for.
-	_, res.capBlocksWithoutRows, _ = laneCapCoverage(j.view, t.ids, laneRowsFrom(j.view, capFrom, t.targetHeight, 0), t.targetHeight)
+	rowsFrom := laneRowsFrom(j.view, capFrom, t.targetHeight, 0)
+	_, res.capBlocksWithoutRows, _ = laneCapCoverage(j.view, t.ids, rowsFrom, t.targetHeight)
+	// The floors lack the positions of a cap block folded before its rows came.
+	res.capBlocksWithoutRows += j.view.RowsPendingBelow(rowsFrom) - j.view.RowsPendingBelow(capFrom)
 
 	// The read is the reload's at rows: a record that would be loaded comes with its parents, an
 	// external one's from its file, so the run costs what that reload would.
