@@ -1269,15 +1269,15 @@ func (r *Reader) rereadRows(ctx context.Context) {
 // finds none after the block's mined step finished: mined_set set, by the same write, both before and
 // after the read, as for a block quick validation took at shadow. A block idx no longer holds is
 // dropped too. A read that fails, or finds no rows while the mined step may still insert some, keeps
-// the block for the next poll, however long that takes. It reports whether idx took any rows, and
-// publishes them. The caller holds the load token.
+// the block for the next poll, however long that takes. It publishes and reports whether idx took any
+// rows or a block stopped waiting for them. The caller holds the load token.
 func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32]chainhash.Hash) bool {
 	if len(due) == 0 {
 		return false
 	}
 
 	s := idx.Snapshot()
-	filled := false
+	changed := false
 
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -1327,6 +1327,7 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 
 			idx.FinishRowsWithoutRows(id)
 			delete(due, id)
+			changed = true
 			prometheusLaneReaderLoads.WithLabelValues("mined_without_rows").Inc()
 
 			continue
@@ -1342,17 +1343,17 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 		}
 
 		if got {
-			filled = true
+			changed = true
 
 			prometheusLaneReaderLateRows.Inc()
 		}
 	}
 
-	if filled {
+	if changed {
 		idx.Publish()
 	}
 
-	return filled
+	return changed
 }
 
 // sideIndex is an index built for a chain the main index's floors do not hold, the main tip's height
