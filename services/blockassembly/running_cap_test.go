@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/unminedsort"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -545,6 +546,84 @@ func TestRunningCapReloadKeepsItsOwnCopyOfASkippedDescendant(t *testing.T) {
 	require.Equal(t, child, r.skipped[child].Node.Hash)
 	require.Equal(t, uint64(7), r.skipped[child].Node.Fee)
 	require.Equal(t, lane.Pack(3, 150), r.skipped[child].LanePosition)
+}
+
+// The disk-sorted reload finds every descendant of a skipped record before the drain, each stamped
+// before its parent here, by reading the sort until a read skips nothing new; it beats as it reads.
+// Where the cap only counts it reads nothing, and a read that fails fails the reload.
+func TestRunningCapReloadClosesSkippedOverTheSort(t *testing.T) {
+	old := reloadCloseBeatEvery
+	reloadCloseBeatEvery = 3
+
+	t.Cleanup(func() { reloadCloseBeatEvery = old })
+
+	root := chainhash.HashH([]byte("root"))
+
+	sorted := func(t *testing.T) (*unminedsort.Sorter, []chainhash.Hash) {
+		s, err := unminedsort.New(unminedsort.Options{BufferRecords: 1 << 20, WithInpoints: true, WithPositions: true})
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = s.Close() })
+
+		add := func(createdAt int64, name string, parent chainhash.Hash) chainhash.Hash {
+			hash := chainhash.HashH([]byte(name))
+			inpoints := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{parent}, []uint32{1, 0})
+			require.NoError(t, s.AddAt(createdAt, subtreepkg.Node{Hash: hash, Fee: 1}, &inpoints, 0, lane.Pack(3, 150)))
+
+			return hash
+		}
+
+		child := add(3, "child", root)
+		grandchild := add(2, "grandchild", child)
+		greatGrandchild := add(1, "great-grandchild", grandchild)
+		add(0, "sibling", chainhash.HashH([]byte("other")))
+
+		return s, []chainhash.Hash{child, grandchild, greatGrandchild}
+	}
+
+	t.Run("the cap acts", func(t *testing.T) {
+		s, descendants := sorted(t)
+		r := &reloadCap{acts: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+		beats := 0
+
+		reads, err := r.closeSkippedOver(t.Context(), s, func() { beats++ })
+		require.NoError(t, err)
+		require.Equal(t, 4, reads, "one read per inverted link, and one that finds nothing new")
+		require.Equal(t, 4+16/3, beats, "a beat at each read, and every 3 records counted across the reads")
+		require.Len(t, r.skipped, 4)
+		require.Equal(t, descendants, r.toLock, "each descendant is locked once")
+		require.Equal(t, 3, r.descendants)
+
+		for _, hash := range descendants {
+			require.Equal(t, hash, r.skipped[hash].Node.Hash, "kept as its own copy")
+		}
+	})
+
+	// where the cap only counts, or acts and skipped nothing, nothing is read
+	for name, r := range map[string]*reloadCap{
+		"the cap only counts":           {skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}},
+		"the cap acts and skipped none": {acts: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := sorted(t)
+			skipped := len(r.skipped)
+
+			reads, err := r.closeSkippedOver(t.Context(), s, func() { require.Fail(t, "nothing is read") })
+			require.NoError(t, err)
+			require.Zero(t, reads)
+			require.Len(t, r.skipped, skipped)
+		})
+	}
+
+	t.Run("a failed read fails the reload", func(t *testing.T) {
+		s, _ := sorted(t)
+		require.NoError(t, s.Drain(t.Context(), 10, func([]*utxo.UnminedTransaction, []uint32) error { return nil }))
+
+		r := &reloadCap{acts: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+
+		_, err := r.closeSkippedOver(t.Context(), s, func() {})
+		require.ErrorContains(t, err, "reading the sorted records")
+	})
 }
 
 // The reload caps a position below its lane's cap grant, not one at it.

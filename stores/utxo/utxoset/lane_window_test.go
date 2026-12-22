@@ -112,6 +112,30 @@ func TestReadLaneWindowReadsTheRowsCreatedInsideIt(t *testing.T) {
 	require.Len(t, got, len(want)+2)
 	require.Contains(t, got, *old.TxIDChainHash())
 	require.Contains(t, got, *below.TxIDChainHash())
+
+	// The partition of inside drops between the body read and the carry read: inside comes twice, and
+	// the caller skips the repeat.
+	copies, dropped := map[chainhash.Hash]int{}, false
+
+	_, err = s.ReadLaneWindow(ctx, utxo.LaneWindow{}, func(batch []utxo.LaneWindowRecord) error {
+		for _, r := range batch {
+			copies[r.Hash]++
+		}
+
+		if dropped {
+			return nil
+		}
+
+		dropped = true
+		_, dropErr := s.pool.Exec(ctx, `DROP TABLE tx_body_w`+itoa(200/TxBodyPartitionBlocks))
+
+		return dropErr
+	})
+	require.NoError(t, err)
+	require.Len(t, copies, len(want)+2)
+	require.Equal(t, 2, copies[*inside.TxIDChainHash()])
+	require.Equal(t, 1, copies[*carried.TxIDChainHash()])
+	require.Equal(t, 1, copies[*later.TxIDChainHash()])
 }
 
 // A window bigger than one page is read in pages, each row once.
