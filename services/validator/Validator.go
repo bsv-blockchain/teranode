@@ -1197,9 +1197,10 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,
 		// read with the parents at utxostore_laneMigration shadow; nil otherwise.
 		parentLanes []uint64
-		// unminedParentLanes is parentLanes for the parents still unmined on the longest chain, zero
-		// for the others, under strict lane input and when there is one; nil otherwise. Block
-		// assembly's running cap holds a child whose such parent is over it.
+		// unminedParentLanes is parentLanes for the parents block assembly is to judge (those still
+		// unmined on the longest chain; at lanes mined ones too, see resolveParentOutputs), zero for
+		// the others, under strict lane input and when there is one; nil otherwise. Block assembly's
+		// running cap holds a child whose such parent is over it.
 		unminedParentLanes []uint64
 		// createdAfter is the latest createdAt among the parents read, for the create; see
 		// utxo.WithCreatedAfter.
@@ -2899,9 +2900,10 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 // inputLanes, when not nil, has one entry per input and receives each input's
 // parent's lane position from the same answers. No read is added for it.
 // unminedLanes, set only with inputLanes, receives the position of each input's
-// parent that is unmined: below lanes one the store reports unmined on the longest
-// chain (ParentOutput.Unmined), at lanes one LaneParentHeight's placement says is
-// not mined, since a store's marker does not say it there.
+// parent block assembly is to judge: below lanes one the store reports unmined on the
+// longest chain (ParentOutput.Unmined). At lanes that marker does not say, and block
+// assembly can be behind the main chain, so it is every parent but a coinbase outside
+// the coinbase lane, whose position no row takes.
 func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64, candidate *chainhash.Hash, createdAfter *int64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
@@ -2991,16 +2993,16 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
-		unmined := answer.Unmined
+		toJudge := answer.Unmined
 
 		if v.stopsMinedWrites() {
-			height, notMined, err := laneParentPlacement(v.settings, txID, parentTxHash, answer, judge)
+			height, err := v.laneParentHeight(txID, parentTxHash, answer, judge)
 			if err != nil && laneUnjudged == nil {
 				laneUnjudged = err
 			}
 
 			utxoHeights[inputIdx] = height
-			unmined = notMined
+			toJudge = !lanereader.UnjudgedCoinbase(answer.IsCoinbase, answer.LanePosition)
 		}
 
 		input.PreviousTxSatoshis = answer.Satoshis
@@ -3022,7 +3024,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 
 			inputLanes[inputIdx] = answer.LanePosition
 
-			if unminedLanes != nil && unmined {
+			if unminedLanes != nil && toJudge {
 				unminedLanes[inputIdx] = answer.LanePosition
 			}
 
@@ -3065,22 +3067,13 @@ func (v *Validator) stopsMinedWrites() bool {
 // subtree validation's batch path, which reads the same answers itself and checks with
 // CheckExtendedTransaction.
 func LaneParentHeight(tSettings *settings.Settings, txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
-	height, _, err := laneParentPlacement(tSettings, txID, parent, answer, judge)
-
-	return height, err
-}
-
-// laneParentPlacement is LaneParentHeight that also reports whether the placement it took says the
-// chain has not mined the parent. It is false with an error, and for a coinbase left unjudged, which
-// counts as mined.
-func laneParentPlacement(tSettings *settings.Settings, txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, bool, error) {
 	recorded := unconfirmedParentHeight
 	if answer.Status == utxo.ParentOutputMined {
 		recorded = answer.Height
 	}
 
 	if lanereader.UnjudgedCoinbase(answer.IsCoinbase, answer.LanePosition) {
-		return recorded, false, nil
+		return recorded, nil
 	}
 
 	var p lanereader.Placement
@@ -3092,18 +3085,23 @@ func laneParentPlacement(tSettings *settings.Settings, txID string, parent chain
 
 	switch {
 	case p.Unjudged != "":
-		return recorded, false, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined (%s)", txID, parent, p.Unjudged)
+		return recorded, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined (%s)", txID, parent, p.Unjudged)
 	case !p.Mined:
-		return recorded, true, nil
+		return recorded, nil
 	case !p.Settled:
-		return min(p.Height, recorded), false, nil
+		return min(p.Height, recorded), nil
 	case recorded != unconfirmedParentHeight:
-		return recorded, false, nil
+		return recorded, nil
 	case p.AnchorHeight < tSettings.ChainCfgParams.GenesisActivationHeight:
-		return recorded, false, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, before Genesis, where its exact height is needed and no record holds it", txID, parent, p.AnchorHeight)
+		return recorded, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, before Genesis, where its exact height is needed and no record holds it", txID, parent, p.AnchorHeight)
 	}
 
-	return p.AnchorHeight, false, nil
+	return p.AnchorHeight, nil
+}
+
+// laneParentHeight is LaneParentHeight with this validator's settings.
+func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
+	return LaneParentHeight(v.settings, txID, parent, answer, judge)
 }
 
 // dropLaneJudge forgets judge, whose load failed, so the next validation against candidate builds a

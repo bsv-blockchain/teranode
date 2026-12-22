@@ -932,10 +932,9 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 		return admit(nil), nil
 	}
 
-	// At lanes the caller names the parents its own lane judgment does not find mined, or, from the
-	// pruner's creating sweep, every parent with a record; a parent over the cap holds the child only
-	// if the lane index does not find it mined on block assembly's chain. One it cannot judge holds it.
-	// The judge is made at the first parent over the cap, so most batches never look at the index.
+	// At lanes the caller names mined parents too; a parent over the cap holds the child only if the
+	// lane index does not find it mined on block assembly's chain. One it cannot judge holds it. The
+	// judge is made at the first parent over the cap.
 	var (
 		judge      *capLaneJudge
 		judgeReady bool
@@ -961,7 +960,7 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 		}
 	}
 
-	// Most arrivals spend no parent over the cap, and take no lock.
+	// Most arrivals spend no unmined parent over the cap, and take no lock.
 	if view := stp.laneCap.Load(); view == nil || !slices.ContainsFunc(unminedParents, overUnmined(view)) {
 		return admit(nil), nil
 	}

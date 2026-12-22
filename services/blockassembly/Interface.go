@@ -118,8 +118,8 @@ type ClientI interface {
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
 	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
-	//     strict or no parent is named. At utxostore_laneMigration lanes the list of the pruner's
-	//     creating sweep also names parents already mined. Where the running cap acts block assembly
+	//     strict or no parent is named. At utxostore_laneMigration lanes it also names
+	//     parents already mined. Where the running cap acts block assembly
 	//     holds the transaction if a named parent is over the cap and, at lanes, not found mined on
 	//     block assembly's chain
 	//
@@ -287,8 +287,8 @@ type Store interface {
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
 	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
-	//     strict or no parent is named. At utxostore_laneMigration lanes the list of the pruner's
-	//     creating sweep also names parents already mined. Where the running cap acts block assembly
+	//     strict or no parent is named. At utxostore_laneMigration lanes it also names
+	//     parents already mined. Where the running cap acts block assembly
 	//     holds the transaction if a named parent is over the cap and, at lanes, not found mined on
 	//     block assembly's chain
 	//

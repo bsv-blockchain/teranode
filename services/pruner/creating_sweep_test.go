@@ -3070,6 +3070,7 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 				md := &meta.Data{}
 				require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
 				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
+				require.False(t, md.Locked, "tx %d is spendable once block assembly has it", i+1)
 			}
 
 			ba.AssertNumberOfCalls(t, "Store", len(tentative))

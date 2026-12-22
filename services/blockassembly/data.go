@@ -36,9 +36,8 @@ type Data struct {
 
 	// UnminedParentLanePositions is the lane position of each distinct parent still unmined on the
 	// longest chain, in TxInpoints parent order, zero for the other parents, or nil when there is
-	// none. Only the validator's handoff under strict lane input sets it, for the running cap. The
-	// pruner's creating sweep passes Store a list of its own, which at lanes also names parents already
-	// mined. Bytes and NewFromBytes do not carry it.
+	// none. At lanes it also names parents already mined. Only the validator's handoff under strict lane
+	// input sets it, for the running cap. Bytes and NewFromBytes do not carry it.
 	UnminedParentLanePositions []uint64
 }
 
