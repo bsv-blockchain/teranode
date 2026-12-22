@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -128,7 +130,12 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 		tSettings.UtxoStore.LaneMigration = step
 		tSettings.Aerospike.UseNativeTeranodeOps = false
 
-		return New(t.Context(), ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
+		store, err := New(t.Context(), ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
+		if err == nil {
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+		}
+
+		return store, err
 	}
 
 	for _, tc := range []struct {
@@ -144,12 +151,17 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 			require.Contains(t, string(teranodeLUA), tc.removed)
 			script := []byte(strings.Replace(string(teranodeLUA), tc.removed, "", 1))
 
+			before := runtime.NumGoroutine()
+
 			for range 2 {
 				_, err := open(t, settings.LaneMigrationLanes, script)
 				require.ErrorIs(t, err, errors.ErrStorageError)
 				require.ErrorContains(t, err, tc.check)
 				require.ErrorContains(t, err, "node ")
 			}
+
+			require.Eventually(t, func() bool { return runtime.NumGoroutine() < before+20 }, 10*time.Second, 10*time.Millisecond,
+				"a refused open left its batchers and client running")
 
 			store, err := open(t, settings.LaneMigrationShadow, script)
 			require.NoError(t, err)

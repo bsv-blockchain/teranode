@@ -247,8 +247,9 @@ func (s *Store) laneProbeMaster(satoshis uint64) (string, int, error) {
 //
 // The same spend also checks the reply: the probe record carries its own lane position, and a
 // server that reports the spent record's position echoes it (laneParentReplies). A server that does
-// not leaves every spend on that route without the parent's position, which only means the child
-// gets no copy of it; countLaneParentPositions counts those spends under reason server.
+// not leaves every spend on that route without the parent's position, which below
+// lanes only means the child gets no copy of it; countLaneParentPositions counts those spends under
+// reason server.
 //
 // At utxostore_laneMigration lanes the same spend also carries lanesDAH, with a block height
 // retention of 1, and the probe reads back whether the fully spent, unmined record got a

@@ -131,8 +131,9 @@ func checkParentLanes(ctx context.Context, s any, tx *bt.Tx, options *CreateOpti
 		return nil, nil
 	}
 
-	// Counted before the parents are listed, so a full copy costs no list of them.
-	if len(options.ParentLanePositions) == distinctParentCount(tx) && allValid(options.ParentLanePositions) {
+	// The caller of this has refused a bad list (CheckParentLanePositionList), so one that is here is
+	// full, and the parents are not counted again.
+	if len(options.ParentLanePositions) > 0 {
 		return nil, nil
 	}
 

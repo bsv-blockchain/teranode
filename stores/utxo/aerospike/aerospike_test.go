@@ -100,7 +100,8 @@ func TestNewRefusesExpressionSpendsAtLanes(t *testing.T) {
 			tSettings.UtxoStore.UtxoBatchSize = tc.batchSize
 			tSettings.UtxoStore.LaneMigration = tc.step
 
-			server := AcquireSharedTestServer(t, "", "", tc.batchSize)
+			// A server of its own, as closing the store closes the client every store on the host shares.
+			server := AcquireOwnTestServer(t, "", "")
 			aeroURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/test?set=test&externalStore=file://%s", server.Host, server.Port, t.TempDir()))
 			require.NoError(t, err)
 
@@ -115,6 +116,7 @@ func TestNewRefusesExpressionSpendsAtLanes(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NotNil(t, store)
+			require.NoError(t, store.Close(context.Background()))
 		})
 	}
 }

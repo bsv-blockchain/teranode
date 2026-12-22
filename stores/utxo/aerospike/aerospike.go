@@ -698,6 +698,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	switch {
 	case tSettings.UtxoStore.LaneMigration.StopsMinedWrites():
 		if err = s.requireLaneSlotsOnEveryNode(ctx); err != nil {
+			_ = s.Close(ctx)
+
 			return nil, err
 		}
 	case s.laneShadow():

@@ -1224,8 +1224,8 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 
 	// The lane position goes on the master record here. A page record gets it later, in the write
-	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the
-	// master, so a page never holds a position other than the master's. lane.None writes no bin,
+	// that clears its creating bin (clearCreatingFlag, clearStuckRecord), and always the master's,
+	// so a page never holds another position. lane.None writes no bin,
 	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
@@ -2081,7 +2081,7 @@ func (s *Store) ensureCreatingBin(bins []*aerospike.Bin, creating bool) []*aeros
 //
 // A pageLanePosition other than lane.None is written onto each page record in the same write, so
 // a page holds the master's position before it can be spent. A create that wrote the master passes
-// its own position, and a finalize reads the position from the master.
+// its own position; the recovery of a duplicate create and a finalize read it from the master.
 func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, numRecords int, pageLanePosition uint64, attempt, lease []byte) error {
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
