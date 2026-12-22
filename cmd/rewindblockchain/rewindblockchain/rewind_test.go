@@ -2444,8 +2444,8 @@ func (c *callOrder) RemoveFromConflictingChildren(ctx context.Context, removals 
 // The lane reader rewindblockchain builds reads the SQL store itself, not a blockchain client.
 var _ lanereader.Source = (*blockchainsql.SQL)(nil)
 
-// At lanes no mined write runs, so a rewind keeps a transaction only if the chain ending at the
-// target lists its lane position, and unspends and deletes the rest.
+// At lanes no mined write runs, so a rewind keeps a transaction only if the lane rows of a chain it
+// keeps list its position, the target's or a surviving valid fork's, and unspends the rest.
 func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 	for _, backend := range []struct {
 		name string
@@ -2454,23 +2454,21 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		{"utxoset", openLanesUtxosetStore},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
 
-				var noRowsAt uint32
-				if tc == "no lane rows at the target" {
-					noRowsAt = 2
-				}
+				noRows := map[string]string{"no lane rows at the target": "A", "no lane rows at a fork tip": "F"}[tc]
 
-				f := newLanesRewindFixture(t, ctx, backend.open, noRowsAt)
+				f := newLanesRewindFixture(t, ctx, backend.open, noRows)
 
 				// Every record is present and spends its output, as before the rewind.
 				untouched := map[string]string{
 					"A": "present, spends its output", "B": "present, spends its output",
 					"C": "present, spends its output", "D": "present, spends its output",
-					"E": "present, spends its output",
+					"E": "present, spends its output", "F": "present, spends its output",
+					"G": "present, spends its output",
 				}
 
 				switch tc {
@@ -2479,7 +2477,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 
 					stats, err := f.rewind(t, ctx, f.chain, handsOutCoinbases{Store: f.store, coinbases: coinbases})
 					require.NoError(t, err)
-					require.Equal(t, 3, stats.UnminedPurged, "phase 1 purges B, C and E and leaves the coinbases to phase 2")
+					require.Equal(t, 4, stats.UnminedPurged, "phase 1 purges B, C, E and G and leaves the coinbases to phase 2")
 
 				case "cut after the first block":
 					stats, err := f.rewind(t, ctx, &cutAfterFirstDelete{SQL: f.chain}, f.store)
@@ -2516,13 +2514,20 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 
 					return
 
-				case "no lane rows at the target":
+				case "no lane rows at the target", "no lane rows at a fork tip":
 					// No checkpoint, so only the lane index's own check can stop the run in preflight.
 					f.settings.ChainCfgParams.Checkpoints = nil
 
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.ErrorContains(t, err, "nothing was changed")
 					require.ErrorContains(t, err, lanereader.KindNoRows)
+
+					refusedAt := "at the target block"
+					if tc == "no lane rows at a fork tip" {
+						refusedAt = "at the fork block " + f.forkTip.String()
+					}
+
+					require.ErrorContains(t, err, refusedAt)
 
 					require.Equal(t, uint32(10), f.store.GetBlockHeight(), "phase 0 did not run")
 					require.Equal(t, untouched, f.state(t, ctx))
@@ -2540,6 +2545,8 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					"C": "gone, output unspent",       // never mined
 					"D": "present, spends its output", // mined at the target and in a fork block above it
 					"E": "gone, output unspent",       // mined only above the target
+					"F": "present, spends its output", // mined only in a fork block at the target
+					"G": "gone, output unspent",       // mined only in an invalid fork block at the target
 				}, f.state(t, ctx))
 
 				for _, coinbase := range f.keptCoinbases {
@@ -2560,7 +2567,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 	}
 }
 
-// lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to E,
+// lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to G,
 // each spending the output of its letter's index.
 type lanesRewindFixture struct {
 	settings         *settings.Settings
@@ -2573,6 +2580,8 @@ type lanesRewindFixture struct {
 	txs              map[string]*bt.Tx
 	keptCoinbases    []*chainhash.Hash
 	rewoundCoinbases []*chainhash.Hash
+	// forkTip is the valid fork block at height 2, off the target's chain.
+	forkTip *chainhash.Hash
 }
 
 // openChain opens the blockchain store on the fixture's database file.
@@ -2595,9 +2604,10 @@ func (f *lanesRewindFixture) openChain(t *testing.T) {
 	f.chain = chain
 }
 
-// newLanesRewindFixture stores no lane rows for the main block at height noRowsAt, 0 for none.
+// newLanesRewindFixture stores no lane rows for the block whose first transaction is noRows, "" for
+// none.
 func newLanesRewindFixture(t *testing.T, ctx context.Context,
-	open func(t *testing.T, tSettings *settings.Settings) utxo.Store, noRowsAt uint32) *lanesRewindFixture {
+	open func(t *testing.T, tSettings *settings.Settings) utxo.Store, noRows string) *lanesRewindFixture {
 	t.Helper()
 
 	off := test.CreateBaseTestSettings(t)
@@ -2638,9 +2648,9 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		return tx
 	}
 
-	f.funding = coinbase(1, 5)
+	f.funding = coinbase(1, 7)
 
-	for vout, name := range []string{"A", "B", "C", "D", "E"} {
+	for vout, name := range []string{"A", "B", "C", "D", "E", "F", "G"} {
 		tx := bt.NewTx()
 		require.NoError(t, tx.FromUTXOs(&bt.UTXO{
 			TxIDHash:      f.funding.TxIDChainHash(),
@@ -2652,7 +2662,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		f.txs[name] = tx
 	}
 
-	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
+	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7}
 
 	bits, err := model.NewNBitFromString("207fffff")
 	require.NoError(t, err)
@@ -2700,7 +2710,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 			rows = append(txRows, rows...)
 		}
 
-		if height != noRowsAt {
+		if len(names) == 0 || names[0] != noRows {
 			require.NoError(t, f.chain.InsertLaneMapRows(ctx, uint32(id), rows))
 		}
 
@@ -2723,7 +2733,13 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	block(block3.Hash(), 4, cb4, "B")
 	block(block2.Hash(), 3, cbFork, "D")
 
-	f.keptCoinbases = []*chainhash.Hash{f.funding.TxIDChainHash(), cb2.TxIDChainHash()}
+	cbF, cbG := coinbase(6, 1), coinbase(7, 1)
+	f.forkTip = block(block1.Hash(), 2, cbF, "F").Hash()
+
+	_, err = f.chain.InvalidateBlock(ctx, block(block1.Hash(), 2, cbG, "G").Hash())
+	require.NoError(t, err)
+
+	f.keptCoinbases = []*chainhash.Hash{f.funding.TxIDChainHash(), cb2.TxIDChainHash(), cbF.TxIDChainHash(), cbG.TxIDChainHash()}
 	f.rewoundCoinbases = []*chainhash.Hash{cb3.TxIDChainHash(), cb4.TxIDChainHash(), cbFork.TxIDChainHash()}
 
 	require.NoError(t, f.store.SetBlockHeight(10))
@@ -2769,13 +2785,13 @@ func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blo
 	return stats, err
 }
 
-// state is each of A to D's record and what holds the output it spends.
+// state is each of A to G's record and what holds the output it spends.
 func (f *lanesRewindFixture) state(t *testing.T, ctx context.Context) map[string]string {
 	t.Helper()
 
 	state := map[string]string{}
 
-	for vout, name := range []string{"A", "B", "C", "D", "E"} {
+	for vout, name := range []string{"A", "B", "C", "D", "E", "F", "G"} {
 		hash := f.txs[name].TxIDChainHash()
 
 		record := "present"
@@ -2892,12 +2908,23 @@ func (s noLanePosition) Get(ctx context.Context, hash *chainhash.Hash, fields ..
 	return data, err
 }
 
-// handsOutCoinbases is a store whose unmined iterator returns the coinbases too, as utxoset's does
-// at lanes, where no mined write clears their marker. Aerospike's iterator skips them.
+// handsOutCoinbases is a store whose unmined iterator returns the coinbases too, and which reads
+// them without their body, so only the record's coinbase flag says what they are.
 type handsOutCoinbases struct {
 	utxo.Store
 
 	coinbases []*chainhash.Hash
+}
+
+func (s handsOutCoinbases) Get(ctx context.Context, hash *chainhash.Hash, fields ...utxofields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, fields...)
+	if err == nil && data != nil && data.Tx != nil && data.Tx.IsCoinbase() {
+		copied := *data
+		copied.Tx = nil
+		data = &copied
+	}
+
+	return data, err
 }
 
 func (s handsOutCoinbases) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {

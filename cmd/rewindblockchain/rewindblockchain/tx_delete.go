@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 // isNotFound returns true if err is a NotFound-family error that repair
@@ -71,8 +72,8 @@ func (pf *preflightResult) judgedField() fields.FieldName {
 
 // survivesRewind reports whether a chain the rewind keeps mined the transaction. Below lanes a block
 // ID the rewind does not delete says so, and trims are the IDs it does delete. At lanes a record
-// mined since the switch lists no block, so the lane rows of the chain ending at the target say, and
-// a position they cannot judge is an error.
+// mined since the switch lists no block, so the lane rows of the target's chain and of the surviving
+// forks say. When none of them takes the position and one cannot judge it, that is an error.
 func (e *env) survivesRewind(ctx context.Context, txHash *chainhash.Hash, data *meta.Data, pf *preflightResult) (survives bool, trims []uint32, err error) {
 	if pf.judge == nil {
 		deleted, surviving := pf.partitionBlockIDs(data.BlockIDs)
@@ -80,18 +81,26 @@ func (e *env) survivesRewind(ctx context.Context, txHash *chainhash.Hash, data *
 		return len(surviving) > 0, deleted, nil
 	}
 
-	place := pf.judge.PlaceWait(ctx, data.LanePosition)
-	if place.Mined {
-		return true, nil, nil
-	}
+	var reason string
 
-	reason := place.Unjudged
-	if place.Rowless {
-		reason = "a block of the chain has no lane rows"
+	// The target's judge first: a position it takes needs no fork's answer.
+	for _, judge := range append([]*lanereader.ParentJudge{pf.judge}, pf.forkJudges...) {
+		place := judge.PlaceWait(ctx, data.LanePosition)
+		if place.Mined {
+			return true, nil, nil
+		}
+
+		switch {
+		case reason != "":
+		case place.Unjudged != "":
+			reason = place.Unjudged
+		case place.Rowless:
+			reason = "a block of the chain has no lane rows"
+		}
 	}
 
 	if reason != "" {
-		return false, nil, errors.NewProcessingError("the lane index cannot tell whether transaction %s at lane position %d is mined on the chain the rewind keeps (%s); the rewind stops rather than guess, and a rerun after the cause is fixed finishes it",
+		return false, nil, errors.NewProcessingError("the lane index cannot tell whether transaction %s at lane position %d is mined on a chain the rewind keeps (%s); the rewind stops rather than guess, and a rerun after the cause is fixed finishes it",
 			txHash.String(), data.LanePosition, reason)
 	}
 
@@ -176,18 +185,20 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 //   - If the tx is still referenced by a surviving block, trims only the
 //     deleted block IDs (queued onto the collector). At lanes a surviving tx
 //     is left as it is.
-//   - At lanes a coinbase is left to phase 2 (deleteCoinbase).
+//   - At lanes a coinbase is left as it is; phase 2 (deleteCoinbase) deletes
+//     those of the blocks it rewinds.
 //   - Otherwise: unspends its inputs and removes it from its parents'
 //     conflictingChildren lists (utxo.ClearParentRefsOf), then deletes it.
 //
 // Returns (acted, err) where `acted` is true iff the tx was deleted or,
 // below lanes, kept for a surviving block.
 func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector) (bool, error) {
-	data, err := e.utxoStore.Get(ctx, txHash,
-		fields.Tx,
-		pf.judgedField(),
-		fields.Conflicting,
-	)
+	want := []fields.FieldName{fields.Tx, pf.judgedField(), fields.Conflicting}
+	if pf.judge != nil {
+		want = append(want, fields.IsCoinbase)
+	}
+
+	data, err := e.utxoStore.Get(ctx, txHash, want...)
 	if err != nil {
 		if isNotFound(err) {
 			// Already gone — idempotent.
@@ -196,9 +207,8 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		return false, errors.NewStorageError("failed to Get tx %s", txHash.String(), err)
 	}
 
-	// At lanes no mined write clears a coinbase's unmined marker, so utxoset's iterator hands phase 1
-	// coinbases. Phase 2's deleteCoinbase deletes those of the blocks it rewinds.
-	if pf.judge != nil && data.Tx != nil && data.Tx.IsCoinbase() {
+	// The record's own flag covers a coinbase stored without its body.
+	if pf.judge != nil && (data.IsCoinbase || (data.Tx != nil && data.Tx.IsCoinbase())) {
 		return false, nil
 	}
 

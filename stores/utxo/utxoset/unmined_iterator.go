@@ -36,6 +36,10 @@ const unminedBatchSize = 1_000
 // transactions and is therefore tiny: 524,288 bytes against a 43 million row table, which is
 // 0.0122 bytes per row.
 //
+// Coinbases are left out, by the flag mask the callers bind as $1: a coinbase is mined by its own
+// block and is no transaction for block assembly to mine, though its marker can be set, as at
+// utxostore_laneMigration lanes, where no mined write clears it.
+//
 // There is deliberately no ORDER BY on the rows. The consumer sorts on creation time in Go, so
 // ordering here would be work thrown away.
 const unminedSQL = `
@@ -170,9 +174,9 @@ func (it *unminedIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction
 			u.BlockIDs = append(u.BlockIDs, uint32(id)) //nolint:gosec // a block id is never negative
 		}
 
-		// A transaction with no stored inputs is a coinbase, which has none to store. Any
-		// other empty value would be a store defect, and handing back a nil here would make
-		// block assembly dereference it, so give it an empty set either way.
+		// A coinbase has no stored inputs, and every query here leaves coinbases out. An empty
+		// value would be a store defect, and handing back a nil here would make block assembly
+		// dereference it, so give it an empty set.
 		ip := subtree.TxInpoints{}
 
 		if len(inpoints) > 0 {
@@ -257,7 +261,7 @@ func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 		query = unminedLaneSQL
 	}
 
-	rows, err := s.pool.Query(context.Background(), query, FlagConflicting)
+	rows, err := s.pool.Query(context.Background(), query, FlagConflicting|FlagCoinbase)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][GetUnminedTxIterator]", err)
 	}
@@ -273,7 +277,7 @@ func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 // spend.
 func (s *Store) GetPrunableUnminedTxIterator(cutoffHeight uint32) (utxo.UnminedTxIterator, error) {
 	rows, err := s.pool.Query(context.Background(), unminedBelowSQL,
-		FlagConflicting, int32(cutoffHeight)) //nolint:gosec // a chain height fits int32
+		FlagConflicting|FlagCoinbase, int32(cutoffHeight)) //nolint:gosec // a chain height fits int32
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][GetPrunableUnminedTxIterator]", err)
 	}
@@ -294,8 +298,7 @@ func (s *Store) GetPrunableUnminedTxIterator(cutoffHeight uint32) (utxo.UnminedT
 // exists to purge, and neither reference store filters on it either.
 //
 // Coinbases are excluded here rather than emitted and skipped later. A coinbase spends nothing,
-// so it can never lose a race for a UTXO, and excluding it in the statement keeps the shared
-// Next free of a branch only this caller would use.
+// so it can never lose a race for a UTXO.
 //
 // No index serves this predicate and none is added. It is a sequential scan of every partition,
 // which is what the aerospike store does too, and the only caller is an offline repair tool run

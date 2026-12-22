@@ -10,6 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
@@ -35,6 +36,8 @@ type preflightResult struct {
 	// judge answers, at utxostore_laneMigration lanes, whether the chain ending at the target mined
 	// a lane position; nil below lanes.
 	judge *lanereader.ParentJudge
+	// forkJudges answer the same for the fork chains the rewind keeps (loadForkJudges).
+	forkJudges []*lanereader.ParentJudge
 }
 
 // blockToDelete is one row from the enumeration query, preserving processing
@@ -161,9 +164,9 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	return res, nil
 }
 
-// loadLaneJudge sets pf.judge at utxostore_laneMigration lanes, on the chain ending at the target:
-// on the tip's chain a transaction mined only in a rewound block would read as mined. The lane
-// reader it starts follows the chain until ctx ends.
+// loadLaneJudge sets pf.judge and pf.forkJudges at utxostore_laneMigration lanes, on the chain
+// ending at the target and on the surviving forks: on the tip's chain a transaction mined only in a
+// rewound block would read as mined. The lane reader it starts follows the chain until ctx ends.
 func (e *env) loadLaneJudge(ctx context.Context, pf *preflightResult) error {
 	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return nil
@@ -191,6 +194,70 @@ func (e *env) loadLaneJudge(ctx context.Context, pf *preflightResult) error {
 	}
 
 	pf.judge = judge
+
+	return e.loadForkJudges(ctx, pf, reader)
+}
+
+// loadForkJudges adds a judge for the chain of each valid fork block the rewind keeps that no other
+// such block builds on. A reorg deeper than the lane depth fails, so only fork blocks less than that
+// depth below the target are read.
+func (e *env) loadForkJudges(ctx context.Context, pf *preflightResult, reader *lanereader.Reader) error {
+	var low uint32
+	if depth := e.settings.LaneDepth(); pf.target > depth {
+		low = pf.target - depth
+	}
+
+	refs, err := e.blockchainStore.ListBlockRefsAboveHeight(ctx, low)
+	if err != nil {
+		return errors.NewStorageError("could not list the blocks above height %d; nothing was changed", low, err)
+	}
+
+	headers, _, err := e.blockchainStore.GetBlockHeaders(ctx, pf.targetHash, uint64(pf.target-low))
+	if err != nil {
+		return errors.NewStorageError("could not read the target's chain; nothing was changed", err)
+	}
+
+	onTargetChain := make(map[chainhash.Hash]bool, len(headers))
+	for _, header := range headers {
+		onTargetChain[*header.Hash()] = true
+	}
+
+	var forks []model.BlockRef
+
+	builtOn := make(map[chainhash.Hash]bool)
+
+	for _, ref := range refs {
+		if ref.Height > pf.target || onTargetChain[*ref.Hash] {
+			continue
+		}
+
+		header, headerMeta, err := e.blockchainStore.GetBlockHeader(ctx, ref.Hash)
+		if err != nil {
+			return errors.NewStorageError("could not read the header of block %s; nothing was changed", ref.Hash.String(), err)
+		}
+
+		// An invalid block's transactions get no mined write below lanes either.
+		if headerMeta.Invalid {
+			continue
+		}
+
+		forks = append(forks, ref)
+		builtOn[*header.HashPrevBlock] = true
+	}
+
+	for _, fork := range forks {
+		if builtOn[*fork.Hash] {
+			continue
+		}
+
+		judge := reader.ParentJudge(ctx, *fork.Hash)
+		if reason := judge.Unjudgeable(); reason != "" {
+			return errors.NewProcessingError("the lane index cannot tell what the chain ending at the fork block %s (height %d), which the rewind keeps, did not mine (%s); nothing was changed",
+				fork.Hash.String(), fork.Height, reason)
+		}
+
+		pf.forkJudges = append(pf.forkJudges, judge)
+	}
 
 	return nil
 }
