@@ -37,7 +37,7 @@ import (
 // seed's and none is unknown, no record can be kept, and the run reads nothing. Otherwise Aerospike's
 // window starts at the earliest hand-out of the cap grants, before or after the cap time, since a
 // record at a position its cap grant does not cap was written after that hand-out; it starts at the
-// cap time when a lane is unknown or every lane is capped whole. utxoset's is every record whose body is still on disk, since one created
+// cap time when a lane is unknown or every lane is capped whole, and no later than that when one is. utxoset's is every record whose body is still on disk, since one created
 // below the cap height at a position its cap grant does not cap can still be waiting. A sampled
 // transaction of today's pool the window did not read counts as no position when it has none; as
 // capped when its position is below its lane's cap grant; and as not read otherwise.
@@ -566,8 +566,9 @@ func runOutcome(ctx context.Context, otherwise string) string {
 // before or after the cap time. A record at a position its lane's cap grant does not cap holds a
 // position handed out at or after that grant's HandedAt, so it was written after it, however long it
 // has waited; a record below its lane's cap grant is capped wherever the window starts. A lane capped
-// whole has a zero HandedAt and gives no start: its next lease's records are written after the cap
-// was read. With a lane unknown, or no grant to start from, the window starts at the cap time. On a
+// whole has a zero HandedAt. Its next lease can open after the cap read passed the lane and write
+// before a hand-out the read then found in a later lane, so with such a lane the window starts no
+// later than the cap time. With a lane unknown, or no hand-out time, it starts at the cap time. On a
 // freshly seeded node the earliest hand-out is after the seed's records were last updated, so the
 // window skips them. Both times are the blockchain database's clock, compared with the Aerospike
 // server's.
@@ -576,15 +577,24 @@ func laneWindowStart(c *lane.Cap) time.Time {
 		return c.Time
 	}
 
-	var earliest time.Time
+	var (
+		earliest    time.Time
+		cappedWhole bool
+	)
 
 	for _, g := range c.Grants {
-		if !g.HandedAt.IsZero() && (earliest.IsZero() || g.HandedAt.Before(earliest)) {
+		if g.HandedAt.IsZero() {
+			cappedWhole = true
+
+			continue
+		}
+
+		if earliest.IsZero() || g.HandedAt.Before(earliest) {
 			earliest = g.HandedAt
 		}
 	}
 
-	if earliest.IsZero() {
+	if earliest.IsZero() || (cappedWhole && earliest.After(c.Time)) {
 		return c.Time
 	}
 

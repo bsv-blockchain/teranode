@@ -868,12 +868,14 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			sample:     map[string]uint64{},
 		},
 		{
+			// The lane capped whole can take a new lease, and write, before a hand-out the cap read found
+			// after passing it, so the window starts no later than the cap time.
 			name: "a zero hand-out beside one after the cap time",
 			grants: []lane.CapGrant{
 				{Lane: 1, First: 5, Height: 950},
 				{Lane: 2, First: 30, Height: 990, HandedAt: capAt.Add(time.Hour)},
 			},
-			from:       capAt.Add(time.Hour),
+			from:       capAt,
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{},
 			sample:     map[string]uint64{},

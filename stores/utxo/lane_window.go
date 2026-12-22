@@ -17,7 +17,7 @@ type LaneWindow struct {
 	// From is the window's start: the cap grants' earliest hand-out (lane.CapGrant.HandedAt), before
 	// or after the cap time, or the cap time (lane.Cap.Time), when the blockchain database first
 	// stored a block at or above the cap height, when a lane is unknown or no grant has a hand-out
-	// time. Aerospike reads every record last updated at or after From.
+	// time. It is no later than the cap time when a lane is capped whole. Aerospike reads every record last updated at or after From.
 	From time.Time
 
 	// FromHeight is the window's start as a height: utxoset reads every tx_body row created at or

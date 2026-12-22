@@ -15,7 +15,8 @@ type Cap struct {
 	// Time is the cap time: when the blockchain database first stored a block at or above Height, on
 	// any chain, invalid blocks included, on the database's clock. Before it the tip was below
 	// Height. Aerospike's window starts at the earliest non-zero HandedAt of Grants, before or after
-	// this time, and here when there is none or Unknown is not empty.
+	// this time, but no later than this time when a HandedAt is zero, and here when there is none or
+	// Unknown is not empty.
 	Time time.Time
 	// ScanHeight is the lower of Height and one above the lowest fork point between the target's chain
 	// and any stored block at or above Height that is off it. The reload needs the lane rows of the
