@@ -590,6 +590,9 @@ func (l *laneJournalJudge) positions(ctx context.Context, want map[string]struct
 // stay, its body carried if the row is marked. A row only a fork block took, no block took, the
 // index cannot judge, or with no position stays too.
 //
+// A row with no marker whose position the index says only a fork block took, or no block took, is
+// marked unmined again by the same read (retireBatch), which puts it back in the waiting set.
+//
 // The rest follows without a rule of its own. The copy-forward carries the spends of every waiting
 // identity row, so a retired spender's spends drop with their journal partition, and carried bodies
 // are reclaimed by reclaimCarriedBodySQL as today. A surviving row with no marker has its body
@@ -675,6 +678,37 @@ func laneRetireCall(leaf int16, txids [][]byte, pos []int64) (string, []any) {
 	return laneRetireStatement(leaf), []any{txids, pos, FlagLocked}
 }
 
+// laneMarkUnminedSQL sets the unmined marker ($4, the pruner height) on the identity rows of leaf $1
+// that have none and whose transaction the lane index says is not on the main chain, each restated
+// as it was judged: the txid ($2) at the position ($3). Its shape is laneRetireSQL's.
+const laneMarkUnminedSQL = `
+UPDATE tx_ident i
+   SET off_chain_since = $4::int
+ WHERE i.leaf = $1::smallint
+   AND i.txid = ANY (ARRAY(
+         SELECT x.txid
+           FROM unnest($2::bytea[], $3::bigint[]) AS k(txid, pos)
+          CROSS JOIN LATERAL (
+            SELECT x.txid
+              FROM tx_ident x
+             WHERE x.leaf = $1::smallint
+               AND x.txid = k.txid
+               AND x.lane_position = k.pos
+               AND x.off_chain_since IS NULL
+            OFFSET 0
+          ) AS x))
+   AND i.off_chain_since IS NULL`
+
+// laneMarkUnminedQuery is the statement the marking runs, laneMarkUnminedSQL; a test swaps it to
+// make the marking fail.
+var laneMarkUnminedQuery = laneMarkUnminedSQL
+
+// laneMarkUnminedCall is the marking of leaf's rows as it runs: laneMarkUnminedQuery with leaf
+// written in, and its arguments. The pinned-plan test plans the same text.
+func laneMarkUnminedCall(leaf int16, txids [][]byte, pos []int64, height uint32) (string, []any) {
+	return inline(laneMarkUnminedQuery, lit{1, int64(leaf)}), []any{txids, pos, int32(height)} //nolint:gosec // a height fits int32
+}
+
 // laneCarrySQL is carryUnminedBodySQL for the named transactions, the survivors of one batch: $1
 // the txids, $2 their created heights. The body is read by its primary key, and NOT EXISTS and ON
 // CONFLICT make a rerun copy nothing twice.
@@ -720,6 +754,8 @@ type laneIdentRow struct {
 // laneRetirement is what one carry's retirement did, for the log.
 type laneRetirement struct {
 	read, retired, carried int64
+	// marked is how many rows had their unmined marker set again (laneMarkUnminedSQL).
+	marked int64
 	// young is how many settled rows stayed because they, or a spend they made, are not yet a full
 	// retention old, or because the read of their spends failed.
 	young int64
@@ -763,9 +799,10 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	err = s.readLaneIdents(ctx, bound, func(batch []laneIdentRow) error {
 		j.Reads("identity_row", len(batch))
 
-		retired, young, n, err := s.retireBatch(ctx, j, batch, height)
+		retired, marked, young, n, err := s.retireBatch(ctx, j, batch, height)
 		r.read += int64(len(batch))
 		r.retired += retired
+		r.marked += marked
 		r.young += young
 		r.carried += n
 
@@ -780,8 +817,8 @@ func (s *Store) retireAndCarry(ctx context.Context, bound, height uint32) (carri
 	}
 
 	if r.read > 0 {
-		s.logger.Infof("[utxoset] lane rule: read %d identity rows created below height %d, retired %d settled at or below height %d, kept %d settled that are younger than the retention, made a spend that is, or whose spends could not be read, carried the bodies of %d still waiting",
-			r.read, bound, r.retired, height, r.young, r.carried)
+		s.logger.Infof("[utxoset] lane rule: read %d identity rows created below height %d, retired %d settled at or below height %d, kept %d settled that are younger than the retention, made a spend that is, or whose spends could not be read, marked %d not on the main chain as unmined, carried the bodies of %d still waiting",
+			r.read, bound, r.retired, height, r.young, r.marked, r.carried)
 	}
 
 	return r.carried, true, nil
@@ -866,8 +903,17 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 
 // retireBatch judges one batch of identity rows, deletes the retired ones leaf by leaf, each leaf's
 // delete its own commit, and carries the bodies of the waiting rows left. A delete that reports an
-// error is logged and its rows are treated as survivors; only a failed carry fails the batch, as a
-// failed carry fails the pass today.
+// error is logged and its rows are treated as survivors; a failed carry fails the batch, as it fails
+// the pass today, and so does a failed marking (below).
+//
+// A row with no marker was mined with the marker cleared, and at lanes the longest-chain mark does
+// not set it again. When the index says no main-chain block took it (parent_unmined or
+// parent_off_chain), it is marked unmined before the carry, so its body and spends are carried.
+// parent_unmined near the index's start can be a load artefact (lanereader's prune rule), and marks
+// the row all the same. Setting the marker when a block has just taken the transaction is harmless,
+// since a row mined at lanes keeps its marker until it retires. A marking that fails fails the batch,
+// so no body partition drops and the next pass tries again: reclaimCarriedBodySQL would delete the
+// carried copy of a row still unmarked whose containment is old.
 //
 // A settled row is retired only once it was created, and every spend of it is, a full retention below
 // height (youngSpenders reads the spends), the journal's recorded height being the clock. Aerospike and Sql count from the
@@ -884,10 +930,10 @@ func (s *Store) readLaneIdentPage(ctx context.Context, leaf int16, after []byte,
 // ErrSpent, when its parent keeps live outputs. A coinbase has no spends to replay, so any create
 // writes a retired coinbase again once its outputs are all spent, its outputs unspent. young counts
 // the settled rows kept so, and those kept because the read of their spends failed.
-func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, young, carried int64, err error) {
+func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch []laneIdentRow, height uint32) (retired, marked, young, carried int64, err error) {
 	start := time.Now()
 
-	var byLeaf [8]laneLeafKeys
+	var byLeaf, offChain [8]laneLeafKeys
 
 	keep := make([]bool, len(batch))
 
@@ -895,8 +941,16 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 	wait := retention
 
 	for i, r := range batch {
-		if j.Retire(r.pos, r.coinbase, height).Lanes != lanereader.PruneDelete {
+		if v := j.Retire(r.pos, r.coinbase, height); v.Lanes != lanereader.PruneDelete {
 			keep[i] = true
+
+			if !r.waiting && v.Lanes == lanereader.PruneKeep &&
+				(v.Reason == lanereader.ReasonParentUnmined || v.Reason == lanereader.ReasonParentOffChain) {
+				k := &offChain[r.leaf&7]
+				k.txids = append(k.txids, r.txid)
+				k.pos = append(k.pos, lane.ToSigned(r.pos))
+				k.rows = append(k.rows, i)
+			}
 
 			continue
 		}
@@ -965,6 +1019,25 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 		retired += int64(len(gone))
 	}
 
+	// Before the carry, which copies the bodies of marked rows only.
+	for leaf := range offChain {
+		k := &offChain[leaf]
+		if len(k.txids) == 0 {
+			continue
+		}
+
+		n, err := s.markLeafUnmined(ctx, int16(leaf), k.txids, k.pos, height) //nolint:gosec // leaf is 0 to 7
+		if err != nil {
+			return retired, marked, young, 0, err
+		}
+
+		marked += n
+
+		for _, i := range k.rows {
+			batch[i].waiting = true
+		}
+	}
+
 	var (
 		txids   [][]byte
 		heights []int32
@@ -978,15 +1051,15 @@ func (s *Store) retireBatch(ctx context.Context, j *lanereader.PruneJudge, batch
 	}
 
 	if len(txids) == 0 {
-		return retired, young, 0, nil
+		return retired, marked, young, 0, nil
 	}
 
 	tag, err := s.pool.Exec(ctx, laneCarryQuery, txids, heights)
 	if err != nil {
-		return retired, young, 0, errors.NewStorageError("[utxoset] carry the bodies of %d waiting transactions", len(txids), err)
+		return retired, marked, young, 0, errors.NewStorageError("[utxoset] carry the bodies of %d waiting transactions", len(txids), err)
 	}
 
-	return retired, young, tag.RowsAffected(), nil
+	return retired, marked, young, tag.RowsAffected(), nil
 }
 
 // laneInpointsSQL reads the inputs of the named identity rows of leaf $1 (inlined), each a fenced
@@ -1180,18 +1253,15 @@ type laneLeafKeys struct {
 	inputs []int64
 }
 
-// laneRetireLockTimeout bounds how long a retirement delete waits for an identity row another
-// writer holds. A delete that times out keeps its rows, and their bodies are carried; a test lowers it.
+// laneRetireLockTimeout bounds how long a retirement delete, or a marking, waits for an identity row
+// another writer holds. A delete that times out keeps its rows, and their bodies are carried; a test
+// lowers it.
 var laneRetireLockTimeout = time.Second
 
-// retireLeaf deletes the named identity rows of one leaf, as laneRetireSQL restates them, and
-// returns the txids it deleted. A deadlock with a reader that locks identity rows runs it again.
-func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos []int64) (map[string]struct{}, error) {
-	var gone map[string]struct{}
-
-	err := withDeadlockRetry(ctx, "lane_retire", func() error {
-		gone = make(map[string]struct{}, len(txids))
-
+// laneWriteTx runs fn in a transaction of its own under laneRetireLockTimeout and commits it. A
+// deadlock with a reader that locks identity rows runs it again.
+func (s *Store) laneWriteTx(ctx context.Context, site string, fn func(pgx.Tx) error) error {
+	return withDeadlockRetry(ctx, site, func() error {
 		dbTx, err := s.pool.Begin(ctx)
 		if err != nil {
 			return err
@@ -1202,6 +1272,42 @@ func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos 
 		if _, err := dbTx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, laneRetireLockTimeout.Milliseconds())); err != nil {
 			return err
 		}
+
+		if err := fn(dbTx); err != nil {
+			return err
+		}
+
+		return dbTx.Commit(ctx)
+	})
+}
+
+// markLeafUnmined sets the unmined marker on the named identity rows of one leaf, as
+// laneMarkUnminedSQL restates them, and returns how many it set.
+func (s *Store) markLeafUnmined(ctx context.Context, leaf int16, txids [][]byte, pos []int64, height uint32) (int64, error) {
+	var n int64
+
+	err := s.laneWriteTx(ctx, "lane_mark_unmined", func(dbTx pgx.Tx) error {
+		sql, args := laneMarkUnminedCall(leaf, txids, pos, height)
+
+		tag, err := dbTx.Exec(ctx, sql, args...)
+		n = tag.RowsAffected()
+
+		return err
+	})
+	if err != nil {
+		return 0, errors.NewStorageError("[utxoset] lane rule: mark %d identity rows of leaf %d as unmined", len(txids), leaf, err)
+	}
+
+	return n, nil
+}
+
+// retireLeaf deletes the named identity rows of one leaf, as laneRetireSQL restates them, and
+// returns the txids it deleted.
+func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos []int64) (map[string]struct{}, error) {
+	var gone map[string]struct{}
+
+	err := s.laneWriteTx(ctx, "lane_retire", func(dbTx pgx.Tx) error {
+		gone = make(map[string]struct{}, len(txids))
 
 		sql, args := laneRetireCall(leaf, txids, pos)
 
@@ -1223,11 +1329,7 @@ func (s *Store) retireLeaf(ctx context.Context, leaf int16, txids [][]byte, pos 
 
 		q.Close()
 
-		if err := q.Err(); err != nil {
-			return err
-		}
-
-		return dbTx.Commit(ctx)
+		return q.Err()
 	})
 	if err != nil {
 		return map[string]struct{}{}, errors.NewStorageError("[utxoset] lane rule: delete %d identity rows of leaf %d", len(txids), leaf, err)

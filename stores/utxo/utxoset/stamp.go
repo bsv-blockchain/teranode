@@ -1005,7 +1005,12 @@ func (d *stampDrain) CompleteWindow(ctx context.Context, wLo uint32, anc *chaina
 	s.logger.Infof("[utxoset][stamp] partition %d-%d complete at tip %d, stamped_at %d", wLo, wHi-1, tip, stampedAt)
 
 	if statisticsDue(wLo, wHi) || s.statisticsPending.Load() {
-		s.statisticsPending.Store(!s.refreshStatistics(ctx, wLo))
+		ran, err := s.refreshStatistics(ctx, wLo)
+		if err != nil {
+			s.logger.Warnf("%v", err)
+		}
+
+		s.statisticsPending.Store(!ran)
 	}
 
 	return nil
@@ -1020,8 +1025,9 @@ func statisticsDue(wLo, wHi uint32) bool {
 }
 
 // refreshStatistics analyzes tx_ident and utxo, after a stamped partition or, at
-// utxostore_laneMigration lanes, from the prune pass, and reports whether the analyze ran and
-// succeeded. height only names the run in the log. Stale statistics flipped the UTXO probe to a
+// utxostore_laneMigration lanes, from the prune pass. ran is true when the analyze ran and
+// succeeded, err is why it failed, which the caller logs, and a skip is neither. height only names
+// the run. Stale statistics flipped the UTXO probe to a
 // bitmap plan 5.7x slower in the bench. ANALYZE samples, so it is cheap on any size.
 //
 // It is skipped while the pruner is rebuilding a UTXO index. Run alongside that rebuild it
@@ -1031,22 +1037,20 @@ func statisticsDue(wLo, wHi uint32) bool {
 // partition, or at lanes each later prune pass, tries it again until one succeeds. A restart
 // forgets it; the next partition to reach a multiple of 288 blocks, or at lanes the first prune
 // pass, refreshes anyway.
-func (s *Store) refreshStatistics(ctx context.Context, height uint32) bool {
+func (s *Store) refreshStatistics(ctx context.Context, height uint32) (ran bool, err error) {
 	if !s.indexMaintenance.TryLock() {
 		s.logger.Infof("[utxoset] statistics refresh for height %d skipped: a UTXO index rebuild is running", height)
 
-		return false
+		return false, nil
 	}
 
 	defer s.indexMaintenance.Unlock()
 
 	if _, err := s.pool.Exec(ctx, `ANALYZE tx_ident; ANALYZE utxo`); err != nil {
-		s.logger.Warnf("[utxoset] statistics refresh for height %d: %v", height, err)
-
-		return false
+		return false, errors.NewStorageError("[utxoset] statistics refresh for height %d", height, err)
 	}
 
-	return true
+	return true, nil
 }
 
 // auditSampleSQL reads a short run of the partition's primary key from a random starting txid.

@@ -470,6 +470,61 @@ func TestPrunePassRefreshesStatisticsAtLanes(t *testing.T) {
 	require.Equal(t, start+4, timed(), "a skipped refresh is tried on the next pass")
 	prune(1_442)
 	require.Equal(t, start+4, timed())
+
+	// An ANALYZE that fails is a failed step, tried again on the next pass. The lock holds it on utxo
+	// until its backend is cancelled.
+	blocker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = blocker.Rollback(ctx) }()
+
+	_, err = blocker.Exec(ctx, `LOCK TABLE utxo IN SHARE UPDATE EXCLUSIVE MODE`)
+	require.NoError(t, err)
+
+	failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("statistics"))
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := svc.Prune(ctx, 1_728, "test")
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		var cancelled int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'ANALYZE%') AS c`).Scan(&cancelled))
+
+		return cancelled > 0
+	}, 15*time.Second, 10*time.Millisecond, "the analyze waits for the lock")
+
+	require.ErrorContains(t, <-done, "statistics refresh")
+	require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("statistics")))
+	require.Equal(t, start+5, timed())
+
+	require.NoError(t, blocker.Rollback(ctx))
+	prune(1_729)
+	require.Equal(t, start+6, timed(), "a failed refresh is tried on the next pass")
+
+	// The cadence is 288 blocks whatever the width of the tx_mined partitions.
+	narrow, narrowCtx := newTestStoreWith(t, func(ts *settings.Settings) {
+		withCheckpoints(ts, nil)
+		ts.GlobalBlockHeightRetention = 8
+		ts.UtxoStore.AllowRetentionBelowReorgDepth = true
+	})
+	require.Equal(t, uint32(8), narrow.widths.TxMined)
+	moveToLanes(narrow)
+
+	narrowSvc, err := narrow.GetPrunerService()
+	require.NoError(t, err)
+
+	for _, c := range []struct {
+		height    uint32
+		refreshes uint64
+	}{{1_000, 7}, {1_008, 7}, {1_152, 8}} {
+		_, err = narrowSvc.Prune(narrowCtx, c.height, "test")
+		require.NoError(t, err)
+		require.Equal(t, start+c.refreshes, timed(), "at height %d", c.height)
+	}
 }
 
 // At lanes a partition with no completion record is overdue from the height it would have dropped.

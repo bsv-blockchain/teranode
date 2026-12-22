@@ -386,6 +386,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "laneParentCopyRowsSQL", sql: fmt.Sprintf(laneParentCopyRowsSQL, "preserved_parent"), scanByDesign: true},
 		{name: "laneParentPositionsSQL", sql: laneParentPositionsSQL},
 		{name: "laneRetireSQL", sql: first(laneRetireCall(int16(pinLeaf), nil, nil)), leaf: true},
+		{name: "laneMarkUnminedSQL", sql: first(laneMarkUnminedCall(int16(pinLeaf), nil, nil, 0)), leaf: true},
 		{name: "laneJournalKeptSQL", sql: fmt.Sprintf(laneJournalKeptSQL, ", lane_position", parts.journal)},
 		{name: "laneJournalRowsSQL", sql: laneJournalRowsSQL},
 		{name: "laneJournalScanSQL", sql: fmt.Sprintf(laneJournalScanSQL, ", lane_position", parts.journal), scanByDesign: true},

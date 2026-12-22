@@ -119,8 +119,8 @@ func (journalPruner) Start(_ context.Context) {
 
 // Prune keeps the next range's partitions one range ahead (createPartitionsAhead), drops
 // the bodies, undo partitions and tx_mined partitions that are due at this height, at
-// utxostore_laneMigration lanes refreshes the planner statistics once per tx_mined range, then
-// rebuilds at most one bloated UTXO index.
+// utxostore_laneMigration lanes refreshes the planner statistics once every 288 blocks
+// (TxMinedPartitionBlocks), then rebuilds at most one bloated UTXO index.
 //
 // The height is the tip, not a retention-adjusted one, so the retention is applied here.
 //
@@ -230,14 +230,18 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	}
 
 	// At lanes no stamp refreshes the statistics of tx_ident and utxo, so the pass does: on its first
-	// run in a process, then once for each new tx_mined range of heights. A skipped or failed refresh
-	// is tried again on the next pass.
+	// run in a process, then once every 288 blocks (TxMinedPartitionBlocks). A skipped or failed
+	// refresh is tried again on the next pass.
 	if due := uint64(height/TxMinedPartitionBlocks) + 1; p.store.stopsMinedWrites() && p.store.prunedStatistics.Load() != due {
 		started = time.Now()
-		if p.store.refreshStatistics(ctx, height) {
+		ran, err := p.store.refreshStatistics(ctx, height)
+		timed("statistics", started)
+
+		if err != nil {
+			fail("statistics", err)
+		} else if ran {
 			p.store.prunedStatistics.Store(due)
 		}
-		timed("statistics", started)
 	}
 
 	// LAST, and unconditional: every session reaches this, regardless of height or

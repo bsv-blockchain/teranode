@@ -1832,7 +1832,7 @@ func TestUtxosetRunsAtLanes(t *testing.T) {
 }
 
 // mineAtShadow creates tx at height 140 with a lane position and, unless left waiting, marks it mined
-// in block 150 as a shadow run does: containment written, marker clear, coins still at (0,0).
+// in block 915 at height 150 as a shadow run does: containment written, marker clear, coins still at (0,0).
 func mineAtShadow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, position uint64, mine bool) {
 	t.Helper()
 
@@ -1843,7 +1843,7 @@ func mineAtShadow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, positi
 		return
 	}
 
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 150, BlockHeight: 150, OnLongestChain: true})
+	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 915, BlockHeight: 150, OnLongestChain: true})
 	require.NoError(t, err)
 	require.Nil(t, markerOf(t, s, ctx, tx))
 }
@@ -1856,15 +1856,15 @@ func TestLanesRetireTransactionsMinedAtShadow(t *testing.T) {
 
 	settled, unsettled, waiting := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
 	mineAtShadow(t, s, ctx, settled, retireSettledPos, true)
-	mineAtShadow(t, s, ctx, unsettled, retireUnminedPos, true)
-	mineAtShadow(t, s, ctx, waiting, retireShallowPos, false)
+	mineAtShadow(t, s, ctx, unsettled, retireShallowPos, true)
+	mineAtShadow(t, s, ctx, waiting, retireUnminedPos, false)
 
 	moveToLanes(s)
 	require.NoError(t, s.SetBlockHeight(1_728))
 
 	got, err := s.Get(ctx, settled.TxIDChainHash(), fields.BlockIDs)
 	require.NoError(t, err)
-	require.Equal(t, []uint32{150}, got.BlockIDs)
+	require.Equal(t, []uint32{915}, got.BlockIDs)
 
 	// The pass reclaims a mined transaction's carried copy at once, so the count of copies made as
 	// waiting is what shows which survivors were carried.
@@ -1903,6 +1903,133 @@ func TestLanesRetireTransactionsMinedAtShadow(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.Unspend(ctx, spends))
 	require.Equal(t, 2, utxoCount(t, s, ctx, settled))
+}
+
+// A transaction mined at shadow whose block is not on the chain at lanes gets its marker back, so its
+// body and the undo copies of its spends are carried past their partitions.
+func TestLanesMarkAShadowMinedTransactionWhoseBlockLeftTheChain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		marked   bool
+	}{
+		{"only a fork block took it", retireForkPos, true},
+		{"no block took it", retireUnminedPos, true},
+		{"a shallow main-chain block took it", retireShallowPos, false},
+		{"it has no position", lane.None, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedLaneCopyStore(t)
+			installRetireLaneIndex(t)
+
+			parent := mkTx(t, 1, 5_000)
+			mineAtShadow(t, s, ctx, parent, retireParentPos, true)
+
+			var opts []utxo.CreateOption
+			if tc.position != lane.None {
+				opts = append(opts, utxo.WithLanePosition(tc.position))
+			}
+
+			child := childOf(t, parent, 0)
+			_, err := s.Create(ctx, child, 140, opts...)
+			require.NoError(t, err)
+			_, err = spendOnly(ctx, s, child, 140)
+			require.NoError(t, err)
+			_, err = s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: 915, BlockHeight: 150, OnLongestChain: true})
+			require.NoError(t, err)
+			require.Nil(t, markerOf(t, s, ctx, child))
+
+			moveToLanes(s)
+
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
+
+			// The second pass reclaims again, now that the body's partition is gone.
+			for _, height := range []uint32{1_728, 1_776} {
+				require.NoError(t, s.SetBlockHeight(height))
+				_, err = svc.Prune(ctx, height, "test")
+				require.NoError(t, err)
+			}
+
+			require.False(t, tableExists(t, s, ctx, "tx_body_w2"))
+
+			marker := markerOf(t, s, ctx, child)
+			got, err := s.Get(ctx, child.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			_, carriedForward := journalLane(t, s, ctx, parent, 0)
+
+			if !tc.marked {
+				require.Nil(t, marker)
+				require.Nil(t, got.Tx)
+				require.False(t, carriedForward)
+
+				return
+			}
+
+			require.NotNil(t, marker)
+			require.Equal(t, int32(1_728), *marker)
+			require.NotNil(t, got.Tx, "the body can still be read")
+			require.True(t, carriedForward, "the spend's undo copy is carried forward")
+		})
+	}
+}
+
+// A failed marking stops the pass before a body partition drops, and the next pass marks the row. The
+// marking restates the position and a clear marker.
+func TestLanesKeepTheBodyWhenTheUnminedMarkingFails(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	tx := mkTx(t, 1, 5_000)
+	mineAtShadow(t, s, ctx, tx, retireForkPos, true)
+	moveToLanes(s)
+
+	mark := laneMarkUnminedQuery
+	t.Cleanup(func() { laneMarkUnminedQuery = mark })
+
+	laneMarkUnminedQuery = "SELECT broken WHERE $1::smallint IS NULL"
+
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	// The fault lasts for two passes.
+	for range 2 {
+		_, err = svc.Prune(ctx, 1_728, "test")
+		require.ErrorContains(t, err, "as unmined")
+		require.Nil(t, markerOf(t, s, ctx, tx))
+		require.True(t, tableExists(t, s, ctx, "tx_body_w2"), "the body's partition stays")
+	}
+
+	laneMarkUnminedQuery = mark
+
+	// The statement restates what was judged: a row at another position is left.
+	leaf, txids := LeafFor(hashBytes(tx)), [][]byte{hashBytes(tx)}
+	n, err := s.markLeafUnmined(ctx, leaf, txids, []int64{lane.ToSigned(retireUnminedPos)}, 1_728)
+	require.NoError(t, err)
+	require.Zero(t, n)
+
+	_, err = svc.Prune(ctx, 1_728, "test")
+	require.NoError(t, err)
+	require.Equal(t, int32(1_728), *markerOf(t, s, ctx, tx))
+	require.False(t, tableExists(t, s, ctx, "tx_body_w2"))
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx))
+
+	// A waiting row the index says is off the chain runs no marking.
+	laneMarkUnminedQuery = "SELECT broken WHERE $1::smallint IS NULL"
+
+	_, ok, err := s.retireAndCarry(ctx, 1_728, 1_728)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	laneMarkUnminedQuery = mark
+
+	// And a row already marked keeps its height.
+	n, err = s.markLeafUnmined(ctx, leaf, txids, []int64{lane.ToSigned(retireForkPos)}, 1_900)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Equal(t, int32(1_728), *markerOf(t, s, ctx, tx))
 }
 
 // A retirement between a lookup's identity read and its second tier leaves containment and a (0,0)
@@ -1947,7 +2074,7 @@ func TestLookupCountsNoViolationForARetirementAtLanes(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, s.lookupStepHook)
 			require.Contains(t, res.found, h)
-			require.Equal(t, []uint32{150}, res.found[h].BlockIDs)
+			require.Equal(t, []uint32{915}, res.found[h].BlockIDs)
 			require.Equal(t, violations+tc.counted, testutil.ToFloat64(lookupI1Violations))
 		})
 	}
