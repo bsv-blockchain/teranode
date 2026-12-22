@@ -337,9 +337,10 @@ type BlockAssembler struct {
 	// are owned by the block-processing loop, and by Start before it. skippedForkUnjudged holds, of
 	// a fork block kept for the lane index after its other transactions were marked, the ones the
 	// index could not judge, so a later run looks up only those; it is in memory only.
-	// skippedForkPoolable holds, at lanes, the transactions a run marked off the longest chain that
-	// the pool lacked, until a successful pool reload has read them (skippedForkPoolableLoaded): the
-	// lane window does not return every record, so the reload reads these by hash as well. It is in
+	// skippedForkPoolable holds, at lanes, the transactions a run marked off the longest chain, and
+	// before a load those it could not judge, whether the pool holds them or not, until a successful
+	// pool reload has read them (skippedForkPoolableLoaded): a reload rebuilds the pool from the lane
+	// window, which does not return every record, so it reads these by hash as well. It is in
 	// memory only; while it holds any, the mark's record stays pending, so a start marks the fork
 	// blocks again and rebuilds it.
 	skippedForkBlocksMarked map[chainhash.Hash]uint32

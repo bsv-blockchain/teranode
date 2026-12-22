@@ -459,7 +459,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		toMark := make([]chainhash.Hash, 0, len(branchOnly))
 		poolable := make(map[chainhash.Hash]struct{})
 
-		var onBest []chainhash.Hash
+		var onBest, byHash []chainhash.Hash
 
 		for _, u := range branchOnly {
 			// Still stamped unmined: no block marked it mined on the longest chain, as for one
@@ -474,8 +474,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 			toMark = append(toMark, u.Hash)
 
-			if !u.Data.Conflicting && !txMap.Exists(u.Hash) {
-				poolable[u.Hash] = struct{}{}
+			if !u.Data.Conflicting {
+				if !txMap.Exists(u.Hash) {
+					poolable[u.Hash] = struct{}{}
+				}
+
+				if atLanes {
+					byHash = append(byHash, u.Hash)
+				}
 			}
 		}
 
@@ -487,17 +493,10 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 				b.skippedForkReloadPending = true
 			}
 
-			// At lanes the pool reload reads them by hash too, as the lane window may not hold their
-			// records (a mark off writes nothing on utxoset).
-			if atLanes && len(poolable) > 0 {
-				if b.skippedForkPoolable == nil {
-					b.skippedForkPoolable = make(map[chainhash.Hash]struct{}, len(poolable))
-				}
-
-				for txHash := range poolable {
-					b.skippedForkPoolable[txHash] = struct{}{}
-				}
-			}
+			// At lanes the next pool reload reads them by hash too, those the pool holds included: a
+			// reload rebuilds the pool from the lane window, which may not hold their records (a mark
+			// off writes nothing on utxoset).
+			b.addSkippedForkPoolable(byHash)
 
 			b.heartbeat.BeatIfStarted()
 
@@ -526,16 +525,13 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			for _, txHash := range unjudgedHashes {
 				if !txMap.Exists(txHash) {
 					b.skippedForkReloadPending = true
-
-					// The load reads it by hash too (skippedForkPoolable), and judges it by the rows.
-					if atLanes {
-						if b.skippedForkPoolable == nil {
-							b.skippedForkPoolable = make(map[chainhash.Hash]struct{})
-						}
-
-						b.skippedForkPoolable[txHash] = struct{}{}
-					}
 				}
+			}
+
+			// The load reads them by hash too, those the pool holds included, and judges them by
+			// the rows.
+			if atLanes {
+				b.addSkippedForkPoolable(unjudgedHashes)
 			}
 		}
 
@@ -604,6 +600,22 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	}
 
 	return nil
+}
+
+// addSkippedForkPoolable adds hashes to skippedForkPoolable, the transactions the next pool reload
+// reads by hash.
+func (b *BlockAssembler) addSkippedForkPoolable(hashes []chainhash.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+
+	if b.skippedForkPoolable == nil {
+		b.skippedForkPoolable = make(map[chainhash.Hash]struct{}, len(hashes))
+	}
+
+	for _, txHash := range hashes {
+		b.skippedForkPoolable[txHash] = struct{}{}
+	}
 }
 
 // clearSkippedForkReload ends the pool reload a mark of skipped fork transactions owes, once a load

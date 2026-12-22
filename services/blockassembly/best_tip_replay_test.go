@@ -4629,6 +4629,16 @@ func (proof *laneProof) addFillerTxs(t *testing.T, count int) {
 	}, 5*time.Second, 10*time.Millisecond, "the pool holds the filler txs")
 }
 
+// addToPool puts tx in block assembly's pool at its lane position and waits until the pool holds it.
+func (proof *laneProof) addToPool(t *testing.T, tx *bt.Tx) {
+	t.Helper()
+
+	inpoints, err := subtree.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+	require.Equal(t, subtreeprocessor.Admitted, proof.stp.AddPositionedBatchBounded([]subtree.Node{{Hash: *tx.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(len(tx.Bytes()))}}, []*subtree.TxInpoints{&inpoints}, false, nil, []uint64{proof.positions[*tx.TxIDChainHash()]}))
+	require.Eventually(t, func() bool { return proof.inPool(tx) }, 5*time.Second, 10*time.Millisecond, "precondition: block assembly holds the tx")
+}
+
 // inPool reports whether block assembly's pool holds tx.
 func (proof *laneProof) inPool(tx *bt.Tx) bool {
 	return proof.items.blockAssembler.subtreeProcessor.GetCurrentTxMap().Exists(*tx.TxIDChainHash())
@@ -5240,27 +5250,49 @@ func TestMarkSkippedForkTxs_AtLanesRunEndedBeforeItsLoadIsRepeatedByARestart(t *
 	require.Equal(t, []byte{0}, state, "the mark's record is written as finished after the load")
 }
 
-// A tx the lane index cannot judge when a run before a reload ends is read by hash by that reload,
-// which judges it by the rows once they land, although the window does not hold its record.
-func TestMarkSkippedForkTxs_AtLanesUnjudgedTxBeforeAReloadIsReadByHash(t *testing.T) {
+// A tx a run before a reload marked off the longest chain, or could not judge yet, is read by hash by
+// that reload and judged by the rows, whether or not the pool holds it: the window lacks its record.
+func TestMarkSkippedForkTxs_AtLanesTxBeforeAReloadIsReadByHashWhetherOrNotThePoolHoldsIt(t *testing.T) {
 	aero := newLaneAerospike(t)
-	fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
-	ba := fork.items.blockAssembler
-	ctx := t.Context()
 
-	ba.blockchainClient = &noBestTipOrderClient{ClientI: fork.items.blockchainClient}
-	fork.markWritesNothing()
+	for _, tc := range []struct {
+		name string
+		// held puts Y in the pool before the run: a reload rebuilds the pool from the window, so it
+		// reads Y by hash although the pool holds it.
+		held bool
+		// judged leaves Y judged by the lane index at the run, as against not yet.
+		judged bool
+	}{
+		{name: "the pool lacks Y"},
+		{name: "the pool holds Y", held: true},
+		{name: "the pool holds Y, judged at the run", held: true, judged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: !tc.judged})
+			ba := fork.items.blockAssembler
+			ctx := t.Context()
 
-	require.NoError(t, ba.markSkippedForkTxs(ctx, true))
+			ba.blockchainClient = &noBestTipOrderClient{ClientI: fork.items.blockchainClient}
+			fork.markWritesNothing()
 
-	fork.landRows(t)
+			if tc.held {
+				fork.addToPool(t, fork.y)
+			}
 
-	answer := make(chan error, 1)
-	ba.handleResetRequests(ctx, resetRequest{ErrCh: answer})
-	require.NoError(t, <-answer)
+			require.NoError(t, ba.markSkippedForkTxs(ctx, true))
 
-	require.True(t, fork.inPool(fork.y), "the pool holds Y")
-	require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+			if !tc.judged {
+				fork.landRows(t)
+			}
+
+			answer := make(chan error, 1)
+			ba.handleResetRequests(ctx, resetRequest{ErrCh: answer})
+			require.NoError(t, <-answer)
+
+			require.True(t, fork.inPool(fork.y), "the pool holds Y")
+			require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+		})
+	}
 }
 
 // A reload owed for a tx the index cannot judge yet survives a reset that fails before it rotates the
@@ -5291,10 +5323,7 @@ func TestFollowBestHeader_AtLanesIndexBehindReloadSurvivesAFailedReset(t *testin
 			require.False(t, fork.inPool(fork.y), "precondition: Y waits for the index")
 
 			if tc.held {
-				inpoints, err := subtree.NewTxInpointsFromTx(fork.y)
-				require.NoError(t, err)
-				require.Equal(t, subtreeprocessor.Admitted, fork.stp.AddPositionedBatchBounded([]subtree.Node{{Hash: *fork.y.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(len(fork.y.Bytes()))}}, []*subtree.TxInpoints{&inpoints}, false, nil, []uint64{fork.positions[*fork.y.TxIDChainHash()]}))
-				require.Eventually(t, func() bool { return fork.inPool(fork.y) }, 5*time.Second, 10*time.Millisecond, "precondition: block assembly holds Y")
+				fork.addToPool(t, fork.y)
 			}
 
 			// The reset's own read of the best header fails, before it rotates the pool.
