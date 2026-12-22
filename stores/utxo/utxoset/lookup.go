@@ -1767,9 +1767,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 
 	lookupTier2Answered.Inc()
 
-	if !hasIdent && first.utxoZero {
+	if !hasIdent && first.utxoZero && !s.stopsMinedWrites() {
 		// Containment exists, so the transaction answers, and the UTXO at (0,0) with no
-		// identity row is a real break of invariant I1, counted.
+		// identity row is a real break of invariant I1, counted. At utxostore_laneMigration lanes
+		// it is how a retired transaction looks until its partition drops, so nothing is counted.
 		lookupI1Violations.Inc()
 	}
 

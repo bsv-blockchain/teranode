@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -420,6 +421,79 @@ func oldestPartition(t *testing.T, s *Store, ctx context.Context, pattern string
 	return uint32(oldest) //nolint:gosec // a partition number is never negative
 }
 
+// At lanes no stamp refreshes the statistics, so the pass does: on its first run, then once per 288
+// blocks, again on the next pass after a skip. Below lanes it never does.
+func TestPrunePassRefreshesStatisticsAtLanes(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	timed := func() uint64 { return histogramCount(t, pruneStepSeconds.WithLabelValues("statistics")) }
+	prune := func(height uint32) {
+		_, err := svc.Prune(ctx, height, "test")
+		require.NoError(t, err)
+	}
+	analyzed := func() int64 {
+		_, err := s.pool.Exec(ctx, `SELECT pg_stat_clear_snapshot()`)
+		require.NoError(t, err)
+
+		var n int64
+		require.NoError(t, s.pool.QueryRow(ctx, `
+			SELECT coalesce(sum(st.analyze_count), 0)::bigint
+			  FROM pg_stat_all_tables st JOIN pg_inherits i ON i.inhrelid = st.relid
+			 WHERE i.inhparent = 'utxo'::regclass`).Scan(&n))
+
+		return n
+	}
+
+	start, before := timed(), analyzed()
+	prune(1_000)
+	require.Equal(t, start, timed(), "below lanes the stamp refreshes them")
+
+	moveToLanes(s)
+	prune(1_000)
+	require.Equal(t, start+1, timed(), "the first pass at lanes")
+	require.Eventually(t, func() bool { return analyzed() > before }, 15*time.Second, 200*time.Millisecond)
+
+	prune(1_151)
+	require.Equal(t, start+1, timed(), "once per 288 blocks")
+	prune(1_152)
+	require.Equal(t, start+2, timed())
+
+	s.indexMaintenance.Lock()
+	prune(1_440)
+	s.indexMaintenance.Unlock()
+	require.Equal(t, start+3, timed())
+
+	prune(1_441)
+	require.Equal(t, start+4, timed(), "a skipped refresh is tried on the next pass")
+	prune(1_442)
+	require.Equal(t, start+4, timed())
+}
+
+// At lanes a partition with no completion record is overdue from the height it would have dropped.
+// The pass is cancelled, so the drop cannot run and the backlog shows. Sequential: reads metrics.
+func TestPrunePassReportsAnOverdueUnstampedPartitionAtLanes(t *testing.T) {
+	s, ctx := newTestStore(t)
+	plantMined(t, s, ctx, idBytes(0x33), 5, 100, 0)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = svc.Prune(cancelled, 1_448, "test")
+	require.Error(t, err)
+	require.Zero(t, testutil.ToFloat64(reclaimOverdue.WithLabelValues("tx_mined")), "below lanes it waits for its stamp")
+
+	moveToLanes(s)
+	_, err = svc.Prune(cancelled, 1_448, "test")
+	require.Error(t, err)
+	require.Equal(t, float64(10), testutil.ToFloat64(reclaimOverdue.WithLabelValues("tx_mined")))
+}
+
 // histogramCount is how many observations one histogram series holds.
 func histogramCount(t *testing.T, o prometheus.Observer) uint64 {
 	t.Helper()
@@ -436,6 +510,8 @@ func histogramCount(t *testing.T, o prometheus.Observer) uint64 {
 func TestReclaimStanding(t *testing.T) {
 	s := &Store{bodyRetention: 288, journalRetention: 288, widths: ReferenceWidths}
 	keeping := &Store{bodyRetention: 288, journalRetention: 288, widths: ReferenceWidths, retainIndefinitely: true}
+	lanes := &Store{bodyRetention: 288, journalRetention: 288, widths: ReferenceWidths, stampDepth: 288,
+		settings: &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationLanes}}}
 	stamped := tableHorizon{oldest: 3, stamped: true, stampedAt: 1_200} // due at 1,200 + 576
 
 	for _, c := range []struct {
@@ -459,6 +535,11 @@ func TestReclaimStanding(t *testing.T) {
 		{"containment due this block", s, "tx_mined", stamped, 1_776, 864, 1},
 		{"containment ten blocks late", s, "tx_mined", stamped, 1_785, 864, 10},
 		{"containment kept on request", keeping, "tx_mined", stamped, 5_000, 864, 0},
+		// At lanes partition 3 is due as if stamped at 1,151 + 288 + 288 = 1,727.
+		{"unstamped at lanes, not yet due", lanes, "tx_mined", tableHorizon{oldest: 3}, 2_302, 864, 0},
+		{"unstamped at lanes, due this block", lanes, "tx_mined", tableHorizon{oldest: 3}, 2_303, 864, 1},
+		{"unstamped at lanes, ten blocks late", lanes, "tx_mined", tableHorizon{oldest: 3}, 2_312, 864, 10},
+		{"stamped at lanes goes by its record", lanes, "tx_mined", stamped, 1_776, 864, 1},
 	} {
 		from, overdue := c.store.reclaimStanding(c.table, c.h, c.height)
 		require.Equal(t, c.from, from, c.name)
@@ -481,8 +562,8 @@ func init() {
 func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
 	require.GreaterOrEqual(t, testutil.CollectAndCount(partitionsDropped), 4)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(bodiesCarried), 2)
-	require.Equal(t, 6, stepErrorSeriesAtStart, "the range-ahead step, the four reclaim steps and the horizon read")
-	require.Equal(t, 6, stepSecondsSeriesAtStart, "the range-ahead step, the four reclaim steps and the horizon read")
+	require.Equal(t, 7, stepErrorSeriesAtStart, "the range-ahead step, the four reclaim steps, the statistics refresh and the horizon read")
+	require.Equal(t, 7, stepSecondsSeriesAtStart, "the range-ahead step, the four reclaim steps, the statistics refresh and the horizon read")
 	require.GreaterOrEqual(t, testutil.CollectAndCount(stampNoWinner), 2)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(noIdentityReached), 2)
 	require.Equal(t, 1, stampSkipSeriesAtStart, "the held-lock skip")

@@ -70,6 +70,13 @@ func (s *Store) undoMaxLife() uint32 {
 	return s.journalKeep() + s.widths.SpendJournal
 }
 
+// lanesStampedAt is the stamped_at that utxostore_laneMigration lanes gives a tx_mined partition
+// with no completion record: the one a stamp completing it on time would have written, the
+// partition's last height plus the stamp depth and margin.
+func (s *Store) lanesStampedAt(window uint32) uint32 {
+	return (window+1)*s.widths.TxMined - 1 + s.stampDepth + s.stampMargin()
+}
+
 // journalKeep is how far back the pruner keeps undo copies: the journal retention, raised at lanes to
 // the retention when it is below it. At lanes a settled row retires only once every undo copy of it
 // is a retention old (retireBatch), and each journal drop restamps a waiting row's copies to the
@@ -1012,19 +1019,21 @@ func statisticsDue(wLo, wHi uint32) bool {
 	return wHi/TxMinedPartitionBlocks > wLo/TxMinedPartitionBlocks
 }
 
-// refreshStatistics analyzes tx_ident and utxo after a stamped partition, and reports whether
-// the analyze ran and succeeded. Stale statistics flipped the UTXO probe to a bitmap plan 5.7x slower in the bench.
-// ANALYZE samples, so it is cheap on any size.
+// refreshStatistics analyzes tx_ident and utxo, after a stamped partition or, at
+// utxostore_laneMigration lanes, from the prune pass, and reports whether the analyze ran and
+// succeeded. height only names the run in the log. Stale statistics flipped the UTXO probe to a
+// bitmap plan 5.7x slower in the bench. ANALYZE samples, so it is cheap on any size.
 //
 // It is skipped while the pruner is rebuilding a UTXO index. Run alongside that rebuild it
 // deadlocks, and PostgreSQL kills the rebuild: five times in three hours on mainnet on
-// 2026-09-26. Waiting instead would hold the stamp worker for the rebuild's fifteen
-// minutes. A skipped or failed refresh stays pending in this process, and each later stamped
-// partition tries it again until one succeeds. A restart forgets it, and the next partition to reach a multiple
-// of 288 blocks refreshes anyway.
-func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
+// 2026-09-26. Waiting instead would hold the caller for the rebuild's fifteen
+// minutes. A skipped or failed refresh stays pending in this process: each later stamped
+// partition, or at lanes each later prune pass, tries it again until one succeeds. A restart
+// forgets it; the next partition to reach a multiple of 288 blocks, or at lanes the first prune
+// pass, refreshes anyway.
+func (s *Store) refreshStatistics(ctx context.Context, height uint32) bool {
 	if !s.indexMaintenance.TryLock() {
-		s.logger.Infof("[utxoset][stamp] statistics refresh after partition %d skipped: a UTXO index rebuild is running", window)
+		s.logger.Infof("[utxoset] statistics refresh for height %d skipped: a UTXO index rebuild is running", height)
 
 		return false
 	}
@@ -1032,7 +1041,7 @@ func (s *Store) refreshStatistics(ctx context.Context, window uint32) bool {
 	defer s.indexMaintenance.Unlock()
 
 	if _, err := s.pool.Exec(ctx, `ANALYZE tx_ident; ANALYZE utxo`); err != nil {
-		s.logger.Warnf("[utxoset][stamp] analyze after partition %d: %v", window, err)
+		s.logger.Warnf("[utxoset] statistics refresh for height %d: %v", height, err)
 
 		return false
 	}

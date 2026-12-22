@@ -125,8 +125,8 @@ type Store struct {
 	// minedDDL serialises tx_mined partition creation within this process.
 	minedDDL sync.Mutex
 
-	// indexMaintenance keeps the pruner's REINDEX CONCURRENTLY and the stamp worker's
-	// statistics refresh from running against the database at the same time, which
+	// indexMaintenance keeps the pruner's REINDEX CONCURRENTLY and the statistics refresh, of the
+	// stamp worker or at lanes of the prune pass, from running against the database at the same time, which
 	// deadlocks: the rebuild waits for the ANALYZE's transaction and the ANALYZE waits for
 	// the partition lock the rebuild holds. See rebuildOneBloatedUTXOIndex and
 	// refreshStatistics.
@@ -135,6 +135,10 @@ type Store struct {
 	// statisticsPending is set when a due statistics refresh was skipped for an index rebuild or
 	// failed, so each later stamped partition tries it again until one succeeds. It is not kept across a restart.
 	statisticsPending atomic.Bool
+
+	// prunedStatistics is one more than the tx_mined range, by height, the prune pass last refreshed
+	// the statistics for at utxostore_laneMigration lanes, or zero before its first refresh.
+	prunedStatistics atomic.Uint64
 
 	// bodyRetention is how long the serialized transaction bytes are kept, in blocks.
 	bodyRetention uint32

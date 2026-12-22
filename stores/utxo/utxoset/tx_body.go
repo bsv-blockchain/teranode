@@ -335,7 +335,8 @@ ON CONFLICT (txid) DO NOTHING`
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
 // tx_body_carry, and returns how many it copied. See carryUnminedBodySQL. At
 // utxostore_laneMigration lanes the same read first retires the identity rows the lane index says
-// are settled at or below height, the pruner's height, and carries only the rest (retireAndCarry).
+// are settled at or below height, the pruner's height, and carries only the waiting rows left
+// (retireAndCarry).
 func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (int64, error) {
 	if s.laneRuleDecides() {
 		if n, ok, err := s.retireAndCarry(ctx, bound, height); ok || err != nil {
