@@ -937,3 +937,14 @@ func TestSyncManager_ARejectedParkedBlockTellsThePeerWhy(t *testing.T) {
 		})
 	}
 }
+
+// A disposition with no reason set sends the generic reason; one with a reason sends it as is.
+func TestParkDisposition_WireRejectReason(t *testing.T) {
+	require.Equal(t, defaultBlockRejectReason, parkDisposition{}.wireRejectReason())
+	require.Equal(t, defaultBlockRejectReason, parkDispositionBlockInvalid.wireRejectReason(),
+		"a table row carries no reason of its own")
+
+	d := parkDispositionBlockInvalid
+	d.rejectReason = "bad-cb-amount"
+	require.Equal(t, "bad-cb-amount", d.wireRejectReason())
+}
