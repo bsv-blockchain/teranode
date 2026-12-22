@@ -471,8 +471,8 @@ func TestPrunePassRefreshesStatisticsAtLanes(t *testing.T) {
 	prune(1_442)
 	require.Equal(t, start+4, timed())
 
-	// An ANALYZE that fails is a failed step, tried again on the next pass. The lock holds it on utxo
-	// until its backend is cancelled.
+	// A refresh that waits too long for another session's lock is a failed step, tried again on the
+	// next pass.
 	blocker, err := s.pool.Begin(ctx)
 	require.NoError(t, err)
 
@@ -482,22 +482,12 @@ func TestPrunePassRefreshesStatisticsAtLanes(t *testing.T) {
 	require.NoError(t, err)
 
 	failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("statistics"))
-	done := make(chan error, 1)
+	bounded, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 
-	go func() {
-		_, err := svc.Prune(ctx, 1_728, "test")
-		done <- err
-	}()
-
-	require.Eventually(t, func() bool {
-		var cancelled int
-		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'ANALYZE%') AS c`).Scan(&cancelled))
-
-		return cancelled > 0
-	}, 15*time.Second, 10*time.Millisecond, "the analyze waits for the lock")
-
-	require.ErrorContains(t, <-done, "statistics refresh")
+	_, err = svc.Prune(bounded, 1_728, "test")
+	require.ErrorContains(t, err, "statistics refresh")
+	require.NoError(t, bounded.Err(), "the lock timeout ends the wait, not the caller")
 	require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("statistics")))
 	require.Equal(t, start+5, timed())
 

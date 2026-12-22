@@ -1024,6 +1024,11 @@ func statisticsDue(wLo, wHi uint32) bool {
 	return wHi/TxMinedPartitionBlocks > wLo/TxMinedPartitionBlocks
 }
 
+// statisticsLockTimeout bounds each wait of the statistics refresh for a table lock another session
+// holds, since the caller and any index rebuild wait behind it. It is above PostgreSQL's default
+// deadlock_timeout of a second, after which autovacuum gives way to a waiter. A judgement, not a measurement.
+const statisticsLockTimeout = 5 * time.Second
+
 // refreshStatistics analyzes tx_ident and utxo, after a stamped partition or, at
 // utxostore_laneMigration lanes, from the prune pass. ran is true when the analyze ran and
 // succeeded, err is why it failed, which the caller logs, and a skip is neither. height only names
@@ -1046,7 +1051,9 @@ func (s *Store) refreshStatistics(ctx context.Context, height uint32) (ran bool,
 
 	defer s.indexMaintenance.Unlock()
 
-	if _, err := s.pool.Exec(ctx, `ANALYZE tx_ident; ANALYZE utxo`); err != nil {
+	// One multi-statement call is one transaction, so SET LOCAL covers both.
+	if _, err := s.pool.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'; `,
+		statisticsLockTimeout.Milliseconds())+`ANALYZE tx_ident; ANALYZE utxo`); err != nil {
 		return false, errors.NewStorageError("[utxoset] statistics refresh for height %d", height, err)
 	}
 
