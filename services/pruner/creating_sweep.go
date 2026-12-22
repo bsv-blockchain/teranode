@@ -384,8 +384,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		// A record that the lane index says is mined, or cannot judge, goes on to the hand-off, which
-		// unlocks a mined one without an announce and holds the other.
+		// A record that may be mined may owe no announce, so completeHandOff decides.
 		if s.blockAssemblyClient == nil && !s.mayBeMined(md.LanePosition) {
 			if !warnedNoBlockAssembly {
 				s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; rolled-forward txs are not announced and stay locked", blockHeight)
@@ -934,7 +933,7 @@ func (s *Server) minedByRow(position uint64) (mined, judged bool) {
 }
 
 // mayBeMined reports whether the main chain may have mined position: the lane index says that it
-// did, or cannot say for a position a record carries. Below lanes it is false.
+// did, or cannot say and position is a valid lane position. Below lanes it is false.
 func (s *Server) mayBeMined(position uint64) bool {
 	mined, judged := s.minedByRow(position)
 
