@@ -537,6 +537,22 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{laneSampleLanesOnly: 1},
 		},
 		{
+			// utxoset returns a carried record again when its body partition drops during the read.
+			name: "a waiting record the store returns twice",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 12), CreatedAt: 1},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 12), CreatedAt: 1},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
+			}},
+			grants:              grants,
+			view:                view,
+			outcome:             laneRunDone,
+			records:             map[string]uint64{laneRecKeep: 1, laneRecCapped: 1},
+			sample:              map[string]uint64{laneSampleLanesOnly: 1},
+			keptWithoutCapGrant: 1,
+		},
+		{
 			// Without a view of the target's chain nothing could be judged, so nothing is read.
 			name:    "no view",
 			window:  &fakeLaneWindow{records: []utxo.LaneWindowRecord{{Hash: laneTestHash(1), LanePosition: lane.Pack(1, 30), CreatedAt: 1}}},
