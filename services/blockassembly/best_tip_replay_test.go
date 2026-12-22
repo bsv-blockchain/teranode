@@ -5233,6 +5233,11 @@ func TestMarkSkippedForkTxs_AtLanesRunEndedBeforeItsLoadIsRepeatedByARestart(t *
 
 	require.True(t, restarted.subtreeProcessor.GetCurrentTxMap().Exists(*fork.y.TxIDChainHash()), "the restarted pool holds Y")
 	require.False(t, restarted.skippedForkWorkOwed(), "nothing is owed")
+
+	// The start load read Y, so the record says finished and a further restart marks nothing again.
+	state, err := fork.items.blockchainClient.GetState(t.Context(), SkippedForkMarkStateKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, state, "the mark's record is written as finished after the load")
 }
 
 // A tx the lane index cannot judge when a run before a reload ends is read by hash by that reload,

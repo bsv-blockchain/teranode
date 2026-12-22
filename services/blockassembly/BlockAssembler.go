@@ -983,7 +983,7 @@ drain:
 		refused := errors.NewProcessingError("[BlockAssembler] reset refused: the mark of skipped fork transactions it would owe cannot be recorded", err)
 		b.logger.Errorf("%v", refused)
 
-		b.onResetDone(storageTriggered, subtreeprocessor.ResetResponse{}, refused)
+		b.onResetDone(ctx, storageTriggered, subtreeprocessor.ResetResponse{}, refused)
 
 		b.resetOwed = owed
 
@@ -1081,7 +1081,7 @@ drain:
 	}
 	// Judge the storage outcome of this reset before replay can return an
 	// unrelated history error. A clean rotation still cured its disk fault.
-	b.onResetDone(storageTriggered, resp, err)
+	b.onResetDone(ctx, storageTriggered, resp, err)
 	// The senders get the reset's own outcome. A failed replay afterwards is not a failed reset:
 	// the pending history stays set, and the next pass replays it from the saved position
 	// without resetting again.
@@ -2211,7 +2211,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	}
 
 	// That load is the pool reload a mark of skipped fork transactions at start-up may owe.
-	b.clearSkippedForkReload()
+	b.clearSkippedForkReload(ctx)
 
 	recoveredIDs, recoveryErr := b.prepareRecoveredConflictUpdates(ctx)
 	if recoveryErr != nil {
@@ -3241,7 +3241,7 @@ func (b *BlockAssembler) storageResetInterval() time.Duration {
 // fallbacks) and records its outcome like the resetCh handler does.
 func (b *BlockAssembler) resetAndRecord(ctx context.Context, validateInputs bool) error {
 	resp, err := b.resetWithResponse(ctx, validateInputs)
-	b.onResetDone(false, resp, err)
+	b.onResetDone(ctx, false, resp, err)
 
 	return err
 }
@@ -3249,7 +3249,7 @@ func (b *BlockAssembler) resetAndRecord(ctx context.Context, validateInputs bool
 // resetToBlockAndRecord preserves the movement target when a reorg needs a reset.
 func (b *BlockAssembler) resetToBlockAndRecord(ctx context.Context, header *model.BlockHeader, height uint32, validateInputs bool) error {
 	resp, err := b.resetToBlockWithResponse(ctx, header, height, validateInputs)
-	b.onResetDone(false, resp, err)
+	b.onResetDone(ctx, false, resp, err)
 
 	return err
 }
@@ -3265,7 +3265,7 @@ func (b *BlockAssembler) resetToBlockAndRecord(ctx context.Context, header *mode
 //   - anything else (a non-storage failure after the rotation, which
 //     discarded the phantom, or a manual/reorg reset whose reload left one,
 //     which raises its own request): unchanged.
-func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocessor.ResetResponse, resetErr error) {
+func (b *BlockAssembler) onResetDone(ctx context.Context, storageTriggered bool, resp subtreeprocessor.ResetResponse, resetErr error) {
 	if storageTriggered {
 		b.lastStorageResetDone = time.Now()
 	}
@@ -3278,7 +3278,7 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 	// A reset that finished reloaded every unmined transaction, which is the pool reload a
 	// mark of skipped fork transactions may still owe.
 	if resetErr == nil {
-		b.clearSkippedForkReload()
+		b.clearSkippedForkReload(ctx)
 	}
 
 	switch {

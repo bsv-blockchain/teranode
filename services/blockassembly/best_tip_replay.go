@@ -608,13 +608,24 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 // clearSkippedForkReload ends the pool reload a mark of skipped fork transactions owes, once a load
 // has succeeded. The transactions that load's lane window read by hash leave skippedForkPoolable;
-// those added since stay, and a failed load keeps them all.
-func (b *BlockAssembler) clearSkippedForkReload() {
+// those added since stay, and a failed load keeps them all. When that empties the set and no run is
+// owed, the mark's record is written as finished, so a restart does not mark the fork blocks again;
+// a write that fails only leaves that repeat.
+func (b *BlockAssembler) clearSkippedForkReload(ctx context.Context) {
 	b.skippedForkReloadPending = false
 
-	if loaded := b.skippedForkPoolableLoaded.Swap(nil); loaded != nil {
-		for hash := range *loaded {
-			delete(b.skippedForkPoolable, hash)
+	loaded := b.skippedForkPoolableLoaded.Swap(nil)
+	if loaded == nil {
+		return
+	}
+
+	for hash := range *loaded {
+		delete(b.skippedForkPoolable, hash)
+	}
+
+	if len(b.skippedForkPoolable) == 0 && !b.skippedForkMarkPending && len(b.skippedForkHeldRepair) == 0 {
+		if err := b.saveSkippedForkMark(ctx, false); err != nil {
+			b.logger.Warnf("[BlockAssembler] the pool reload read the skipped fork transactions, but the mark's record could not be written as finished, so a restart marks the fork blocks again: %v", err)
 		}
 	}
 }
