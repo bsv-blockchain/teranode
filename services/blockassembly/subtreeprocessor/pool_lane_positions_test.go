@@ -968,6 +968,27 @@ func TestReorgReturnsEachTxWithTheParentsAndPositionOfItsSubtreeFiles(t *testing
 	}
 }
 
+// At lanes a moved-back tx takes the position at its own place in the files, and positions that do
+// not match the txs one for one fail the move-back rather than shift onto other txs.
+func TestMovedBackLanePositionsMatchTheTxsOneForOne(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	stp := &SubtreeProcessor{settings: tSettings}
+
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}}
+	files := [][]uint64{{0, 11, 12}, {13, 14}} // the first is the coinbase's
+	dropped := map[int]struct{}{1: {}}         // the tx at 12
+
+	got, err := stp.movedBackLanePositions(t.Context(), block, make([]chainhash.Hash, 3), files, dropped)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{11, 13, 14}, got)
+
+	for _, txs := range []int{2, 4} {
+		_, err = stp.movedBackLanePositions(t.Context(), block, make([]chainhash.Hash, txs), files, dropped)
+		require.ErrorContains(t, err, "lane positions for")
+	}
+}
+
 // At lanes the pending txs that spent the lost block's coinbase are saved, and on the return to
 // that block restored with the position their live record holds: the one read lanes still makes.
 func TestReorgBackToABlockReadsItsRestoredCoinbaseSpendersFromTheStore(t *testing.T) {
