@@ -1464,7 +1464,7 @@ type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`
 	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, were taken below the height; 1, the lowest position, caps nothing
-	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs from first's up, never a seed's or one of a lease closed before the cap time or older; a lane capped whole has its newest hand-out's
+	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs from first's up, never a seed's or one of a lease closed before the cap time or older; a lane whose newest lease closed before the cap time has its newest hand-out's
 	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock; 0 when the lane is capped whole
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

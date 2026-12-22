@@ -342,8 +342,9 @@ func (s *SQL) readLaneCapBlocks(ctx context.Context, blocks map[int64]laneCapBlo
 // capped whole. The lane's next lease starts at or above First (handoverFrom).
 //
 // Height and HandedAt are the lowest of the rows the cap starts in and above: those read, less the
-// closed lease's row the walk stopped at and any below it. A lane capped whole has no such row: its
-// HandedAt is zero and its Height its newest row's. The walk never reads a seed's grant
+// closed lease's row the walk stopped at and any below it. When the lane's newest lease closed before
+// capTime there is no such row: Height is the newest row's, and HandedAt is zero, or the newest row's
+// when the lane gave out lane.MaxPosition. The walk never reads a seed's grant
 // (laneCapGrantSQL), so it returns false for a lane with no other hand-out.
 func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lane.CapGrant, bool, error) {
 	var (

@@ -52,12 +52,13 @@ type CapGrant struct {
 	// height. FirstPosition, which no position is below, when no grant or closed lease puts it higher,
 	// so the lane caps nothing.
 	First uint64
-	// Height is the lowest chain tip the blockchain service recorded on the grants from First's up. It
-	// never counts a seed's grant, or a grant of a lease closed before the cap time or one older. A lane
-	// capped whole has its newest grant's. The restart window does not start from it.
+	// Height is the lowest chain tip the blockchain service recorded on the grants from First's up,
+	// never counting a seed's grant, or a grant of a lease closed before the cap time or one older. When
+	// the lane's newest lease closed before the cap time, it is the lane's newest grant's instead. The
+	// restart window does not start from it.
 	Height uint32
-	// HandedAt is the earliest time the blockchain service recorded on the same grants, on the
-	// database's clock, and zero when the lane is capped whole. No record at or above First was
+	// HandedAt is the earliest time the blockchain service recorded on the grants Height is from, on
+	// the database's clock, and zero when the lane is capped whole. No record at or above First was
 	// written before it, so Aerospike's window starts at the earliest HandedAt of the cap grants.
 	HandedAt time.Time
 }

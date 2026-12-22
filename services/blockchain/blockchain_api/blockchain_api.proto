@@ -451,7 +451,7 @@ message GetLaneCapGrantsRequest {
 message LaneCapGrant {
   uint32 lane = 1;
   uint64 first = 2;          // positions below it, unpacked, were taken below the height; 1, the lowest position, caps nothing
-  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs from first's up, never a seed's or one of a lease closed before the cap time or older; a lane capped whole has its newest hand-out's
+  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs from first's up, never a seed's or one of a lease closed before the cap time or older; a lane whose newest lease closed before the cap time has its newest hand-out's
   int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock; 0 when the lane is capped whole
 }
 
