@@ -234,14 +234,19 @@ func (o *subtreeStoreOutcome) cancel(err error) {
 	})
 }
 
-// cancelled settles every part the entry holds as cancelled, for an entry that never reached the
-// retry processor.
+// holdsMeta reports whether the entry holds the request's meta part: the meta or the lane positions
+// file, still to be written.
+func (r *subtreeRetrySend) holdsMeta() bool {
+	return len(r.subtreeMetaBytes) > 0 || len(r.subtreePositionsBytes) > 0
+}
+
+// cancelled settles every part the entry holds as cancelled, for an entry that will not be written.
 func (r *subtreeRetrySend) cancelled(err error) {
 	if len(r.subtreeBytes) > 0 {
 		r.outcome.cancel(err)
 	}
 
-	if len(r.subtreeMetaBytes) > 0 {
+	if r.holdsMeta() {
 		r.outcome.cancel(err)
 	}
 }
@@ -257,7 +262,7 @@ func (r *subtreeRetrySend) exhausted() {
 		r.outcome.fail(err)
 	}
 
-	if len(r.subtreeMetaBytes) > 0 {
+	if r.holdsMeta() {
 		r.outcome.fail(err)
 	}
 }
@@ -290,13 +295,13 @@ func (ba *BlockAssembly) announceLate(ctx context.Context, subtreeRetry *subtree
 // through the retry channel, because that carries bytes, not the request, whose subtree and map must
 // not be read long after the caller was answered. A read error that does not clear delays ErrChan by
 // the sum of the pauses (about 0.7 s).
-func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request subtreeprocessor.NewSubtreeRequest) ([]byte, bool) {
+func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request subtreeprocessor.NewSubtreeRequest, positions []uint64) ([]byte, bool) {
 	backoff := metaBuildBackoff
 
 	for attempt := 0; ; attempt++ {
 		var readErr bool
 
-		if metaBytes, ok := ba.buildSubtreeMetaReportingReadError(request, &readErr); ok {
+		if metaBytes, ok := ba.buildSubtreeMetaReportingReadError(request, positions, &readErr); ok {
 			return metaBytes, true
 		}
 

@@ -105,20 +105,26 @@ func TestStoreSubtreeFiles_WritesLaneBitmapsBeforeTheSubtree(t *testing.T) {
 	ctx := context.Background()
 
 	for _, tc := range []struct {
-		name    string
-		bitmaps *lane.SubtreeBitmaps
-		want    []fileformat.FileType
+		name      string
+		bitmaps   *lane.SubtreeBitmaps
+		positions []uint64
+		slow      fileformat.FileType
+		want      []fileformat.FileType
 	}{
-		{"off", nil, []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree}},
+		{name: "off", want: []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree}},
 		// The bitmaps write is held back, so it finishes after the meta, which does not wait for
 		// it, and before the subtree, which does.
-		{"shadow", &lane.SubtreeBitmaps{}, []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeSubtree}},
+		{name: "shadow", bitmaps: &lane.SubtreeBitmaps{}, slow: fileformat.FileTypeSubtreeLaneBitmaps,
+			want: []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeSubtree}},
+		// The positions write is held back the same way.
+		{name: "lane positions", positions: []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, slow: fileformat.FileTypeSubtreeLanePositions,
+			want: []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtree}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, m := laneBitmapsSubtree(t)
 			root := st.RootHash()
 
-			store := &recordingStore{Store: blobmemory.New(), slow: fileformat.FileTypeSubtreeLaneBitmaps, slowFor: 100 * time.Millisecond}
+			store := &recordingStore{Store: blobmemory.New(), slow: tc.slow, slowFor: 100 * time.Millisecond}
 
 			utxoStore := &utxo.MockUtxostore{}
 			utxoStore.On("GetBlockHeight").Return(uint32(100)).Maybe()
@@ -130,7 +136,7 @@ func TestStoreSubtreeFiles_WritesLaneBitmapsBeforeTheSubtree(t *testing.T) {
 				bitmaps = &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: lane.LaneBitmaps{7: bitmapOfPositions(1, 2)}}
 			}
 
-			require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps))
+			require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, tc.positions))
 
 			types := make([]fileformat.FileType, 0, len(store.writes))
 			for _, w := range store.writes {
@@ -149,31 +155,126 @@ func TestStoreSubtreeFiles_WritesLaneBitmapsBeforeTheSubtree(t *testing.T) {
 				require.Equal(t, *root, got.SubtreeHash)
 				require.Equal(t, []uint64{1, 2}, got.Lanes[7].ToArray())
 			}
+
+			if tc.positions != nil {
+				data, err := store.Get(ctx, root[:], fileformat.FileTypeSubtreeLanePositions)
+				require.NoError(t, err)
+
+				got, err := lane.SubtreePositionsFor(data, st)
+				require.NoError(t, err)
+				require.Equal(t, tc.positions, got)
+			}
 		})
 	}
 }
 
-// A call that fails on its meta write returns only once the bitmaps write beside it has finished,
-// so no write outlives the call.
-func TestStoreSubtreeFiles_WaitsForTheBitmapsOnAnEarlyReturn(t *testing.T) {
-	st, m := laneBitmapsSubtree(t)
-	root := st.RootHash()
+// A call that fails on its meta write returns only once the lane file write beside it has
+// finished, so no write outlives the call.
+func TestStoreSubtreeFiles_WaitsForTheLaneFilesOnAnEarlyReturn(t *testing.T) {
+	for _, slow := range []fileformat.FileType{fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeSubtreeLanePositions} {
+		t.Run(slow.String(), func(t *testing.T) {
+			st, m := laneBitmapsSubtree(t)
+			root := st.RootHash()
 
-	store := &recordingStore{Store: blobmemory.New(), refuse: fileformat.FileTypeSubtreeMeta, slow: fileformat.FileTypeSubtreeLaneBitmaps, slowFor: 100 * time.Millisecond}
+			store := &recordingStore{Store: blobmemory.New(), refuse: fileformat.FileTypeSubtreeMeta, slow: slow, slowFor: 100 * time.Millisecond}
 
-	utxoStore := &utxo.MockUtxostore{}
-	utxoStore.On("GetBlockHeight").Return(uint32(100)).Maybe()
+			utxoStore := &utxo.MockUtxostore{}
+			utxoStore.On("GetBlockHeight").Return(uint32(100)).Maybe()
 
-	server := &Server{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), subtreeStore: store, utxoStore: utxoStore}
+			server := &Server{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), subtreeStore: store, utxoStore: utxoStore}
 
-	bitmaps := &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: lane.LaneBitmaps{7: bitmapOfPositions(1)}}
-	require.Error(t, server.storeSubtreeFiles(context.Background(), gocore.NewStat("test"), root, st, m, bitmaps))
+			var (
+				bitmaps   *lane.SubtreeBitmaps
+				positions []uint64
+			)
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
+			if slow == fileformat.FileTypeSubtreeLaneBitmaps {
+				bitmaps = &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: lane.LaneBitmaps{7: bitmapOfPositions(1)}}
+			} else {
+				positions = []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}
+			}
 
-	require.Len(t, store.writes, 1, "the bitmaps write had finished when the call returned")
-	require.Equal(t, fileformat.FileTypeSubtreeLaneBitmaps, store.writes[0].fileType)
+			require.Error(t, server.storeSubtreeFiles(context.Background(), gocore.NewStat("test"), root, st, m, bitmaps, positions))
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+
+			require.Len(t, store.writes, 1, "the lane file write had finished when the call returned")
+			require.Equal(t, slow, store.writes[0].fileType)
+		})
+	}
+}
+
+// A lane positions file the store refuses fails the call, so the subtree is not stored. Positions
+// that cannot be encoded leave the subtree stored without the file. Each counts once.
+func TestStoreSubtreeFiles_ALanePositionsFailureStopsTheSubtreeOnlyWhenTheStoreRefusesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		refuse      fileformat.FileType
+		positions   []uint64
+		reason      string
+		wantStopped bool
+	}{
+		{"the store refuses it", fileformat.FileTypeSubtreeLanePositions, []uint64{lane.Pack(7, 1), lane.Pack(7, 2)}, lane.ReorgFileWriteFailed, true},
+		{"a later node has no position", "", []uint64{lane.Pack(7, 1), 0}, lane.ReorgFileBuildFailed, false},
+		{"a first node that is not the placeholder has no position", "", []uint64{0, lane.Pack(7, 2)}, lane.ReorgFileBuildFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			st, m := laneBitmapsSubtree(t)
+			root := st.RootHash()
+
+			store := &recordingStore{Store: blobmemory.New(), refuse: tc.refuse}
+			server := &Server{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), subtreeStore: store, utxoStore: laneHeightUtxoStore(t, 100)}
+
+			before := laneReorgFileFailures(t, lane.ReorgFilePositions, tc.reason)
+
+			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, nil, tc.positions)
+			if tc.wantStopped {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+			} else {
+				require.NoError(t, err)
+			}
+
+			exists, err := store.Exists(ctx, root[:], fileformat.FileTypeSubtree)
+			require.NoError(t, err)
+			require.Equal(t, !tc.wantStopped, exists, "the subtree is stored only when the file could not be built")
+
+			exists, err = store.Exists(ctx, root[:], fileformat.FileTypeSubtreeLanePositions)
+			require.NoError(t, err)
+			require.False(t, exists)
+
+			require.Equal(t, before+1, laneReorgFileFailures(t, lane.ReorgFilePositions, tc.reason))
+		})
+	}
+}
+
+// laneReorgFileFailures reads teranode_lane_reorg_file_failures_total.
+func laneReorgFileFailures(t *testing.T, file, reason string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		if f.GetName() != "teranode_lane_reorg_file_failures_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["file"] == file && labels["reason"] == reason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
 }
 
 // A lane bitmaps file already there, from an earlier validation of the same subtree, is kept.
@@ -198,7 +299,7 @@ func TestStoreSubtreeFiles_KeepsLaneBitmapsAlreadyThere(t *testing.T) {
 
 	writeFailed := laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed)
 
-	require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps))
+	require.NoError(t, server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil))
 
 	got, err := store.Get(ctx, root[:], fileformat.FileTypeSubtreeLaneBitmaps)
 	require.NoError(t, err)
@@ -594,7 +695,7 @@ func TestStoreSubtreeFiles_ALaneBitmapsFailureStopsTheSubtreeOnlyWhenTheStoreRef
 
 			writeFailed := laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed)
 
-			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: tc.lanes})
+			err := server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, &lane.SubtreeBitmaps{SubtreeHash: *root, Lanes: tc.lanes}, nil)
 			if tc.wantStopped {
 				require.ErrorIs(t, err, errors.ErrStorageError)
 			} else {
@@ -754,7 +855,7 @@ func TestStoreSubtreeFiles_ADatabaseRestartMidSubtreeFailsItUntilTheNextValidati
 	writeFailed := laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed)
 
 	// the bitmaps write fails while the database is down, so the subtree is not stored
-	err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps)
+	err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil)
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.Equal(t, writeFailed+1, laneMissingBitmaps(t, lane.MissingBitmapsWriteFailed))
 
@@ -771,7 +872,7 @@ func TestStoreSubtreeFiles_ADatabaseRestartMidSubtreeFailsItUntilTheNextValidati
 	// A later validation, once the database is back, stores both. One that meets a connection
 	// the restart broke fails as the first did, and is followed by another, as in service.
 	for attempt := 1; ; attempt++ {
-		if err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps); err == nil || attempt == 5 {
+		if err = server.storeSubtreeFiles(ctx, gocore.NewStat("test"), root, st, m, bitmaps, nil); err == nil || attempt == 5 {
 			break
 		}
 
@@ -821,6 +922,8 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 		// holes is the rows' holes per lane.
 		holes        map[uint8]uint64
 		unpositioned float64
+		// wantFile is the lane positions file, nil for none.
+		wantFile []uint64
 	}{
 		{name: "off", mode: settings.LaneMigrationOff, positions: map[*bt.Tx]uint64{tx1: lane.Pack(7, 10), tx2: lane.Pack(7, 12), tx3: lane.Pack(3, 1)}},
 		{name: "shadow", mode: settings.LaneMigrationShadow, positions: map[*bt.Tx]uint64{tx1: lane.Pack(7, 10), tx2: lane.Pack(7, 12), tx3: lane.Pack(3, 1)},
@@ -828,6 +931,10 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 		{name: "shadow, positions that interleave lanes and run backwards", mode: settings.LaneMigrationShadow,
 			positions: map[*bt.Tx]uint64{tx1: lane.Pack(9, 40), tx2: lane.Pack(3, 20), tx3: lane.Pack(7, 12), tx4: lane.Pack(9, 37)},
 			want:      map[uint8][]uint64{9: {37, 40}, 3: {20}, 7: {12}}, holes: map[uint8]uint64{3: 0, 7: 0, 9: 2}},
+		{name: "lanes", mode: settings.LaneMigrationLanes,
+			positions: map[*bt.Tx]uint64{tx1: lane.Pack(9, 40), tx2: lane.Pack(3, 20), tx3: lane.Pack(7, 12), tx4: lane.Pack(9, 37)},
+			want:      map[uint8][]uint64{9: {37, 40}, 3: {20}, 7: {12}}, holes: map[uint8]uint64{3: 0, 7: 0, 9: 2},
+			wantFile: []uint64{0, lane.Pack(9, 40), lane.Pack(3, 20), lane.Pack(7, 12), lane.Pack(9, 37)}},
 	}
 
 	for _, c := range cases {
@@ -880,6 +987,17 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 				FromBlock:   true,
 			}, chaincfg.GenesisActivationHeight, nil, nil)
 			require.NoError(t, err)
+
+			positionsData, err := subtreeStore.Get(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
+			if c.wantFile == nil {
+				require.ErrorIs(t, err, errors.ErrNotFound, "no positions file below lanes")
+			} else {
+				require.NoError(t, err)
+
+				positions, err := lane.SubtreePositionsFor(positionsData, st)
+				require.NoError(t, err)
+				require.Equal(t, c.wantFile, positions, "the members' positions in node order")
+			}
 
 			data, err := subtreeStore.Get(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
 

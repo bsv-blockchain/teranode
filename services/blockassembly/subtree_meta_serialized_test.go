@@ -19,7 +19,7 @@ import (
 
 // legacyMetaBytes is what storeSubtreeData built before the serialized path
 // existed: decode every node's inpoints, put them in a subtreepkg.Meta, serialize it.
-func legacyMetaBytes(subtree *subtreepkg.Subtree, m subtreeprocessor.TxInpointsMap, deleted *txmap.SyncedMap[chainhash.Hash, subtreepkg.TxInpoints]) ([]byte, bool) {
+func legacyMetaBytes(subtree *subtreepkg.Subtree, m subtreeprocessor.TxInpointsMap, deleted *txmap.SyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx]) ([]byte, bool) {
 	meta := subtreepkg.NewSubtreeMeta(subtree)
 
 	for idx, node := range subtree.Nodes {
@@ -30,10 +30,10 @@ func legacyMetaBytes(subtree *subtreepkg.Subtree, m subtreeprocessor.TxInpointsM
 		inpoints, found := m.Get(node.Hash)
 
 		if !found && deleted != nil {
-			var d subtreepkg.TxInpoints
+			var d subtreeprocessor.DeletedTx
 
 			if d, found = deleted.Get(node.Hash); found {
-				inpoints = &d
+				inpoints = &d.Inpoints
 			}
 		}
 
@@ -81,7 +81,7 @@ func packedInpoints(r *rand.Rand, seed int) *subtreepkg.TxInpoints {
 
 // TestBuildSubtreeMetaBytes_MatchesSubtreeMeta pins that the meta built from the
 // serialized records is byte-identical to the Meta.Serialize output, and fails
-// exactly when that fails, over every case the old loop distinguished.
+// exactly when that fails, on both pool maps, with each node's lane position in node order.
 func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 	type tc struct {
 		name         string
@@ -90,6 +90,8 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 		size         int
 		mutate       func(i int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints // nil result: leave the node out of the map
 		deletedExtra func(i int) bool                                             // nodes served from DeletedTxs only
+		unpositioned func(i int) bool                                             // nodes kept without a lane position
+		diskSkip     string                                                       // why a disk map cannot hold the row
 	}
 
 	keep := func(_ int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints { return p }
@@ -100,7 +102,7 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 		{name: "partly filled subtree", placeholder: true, nodes: 5, size: 16, mutate: keep},
 		{name: "single node", nodes: 1, size: 4, mutate: keep},
 		{name: "only the placeholder", placeholder: true, nodes: 0, size: 4, mutate: keep},
-		{name: "empty non-nil parents are fine", placeholder: true, nodes: 8, size: 16, mutate: func(i int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints {
+		{name: "empty non-nil parents are fine", placeholder: true, nodes: 8, size: 16, diskSkip: "a disk map reads inpoints without parents back as never set", mutate: func(i int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints {
 			if i == 3 {
 				e := subtreepkg.NewTxInpoints()
 				return &e
@@ -143,55 +145,120 @@ func TestBuildSubtreeMetaBytes_MatchesSubtreeMeta(t *testing.T) {
 
 			return p
 		}, deletedExtra: func(i int) bool { return i == 5 || i == 6 }},
+		// the in-memory map holds the record and cannot write it; the disk map cannot read it back
+		{name: "a record that cannot be read, also in DeletedTxs", placeholder: true, nodes: 8, size: 16, mutate: func(i int, p *subtreepkg.TxInpoints) *subtreepkg.TxInpoints {
+			if i == 4 {
+				return &subtreepkg.TxInpoints{ParentTxHashes: []chainhash.Hash{{1}}}
+			}
+
+			return p
+		}, deletedExtra: func(i int) bool { return i == 4 }},
+		{name: "a node without a lane position fails when positions are wanted", placeholder: true, nodes: 8, size: 16, mutate: keep,
+			unpositioned: func(i int) bool { return i == 3 }},
+		{name: "a first node without a lane position fails when positions are wanted", nodes: 8, size: 16, mutate: keep,
+			unpositioned: func(i int) bool { return i == 0 }},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			r := rand.New(rand.NewSource(1))
-
-			subtree, err := subtreepkg.NewTreeByLeafCount(c.size)
-			require.NoError(t, err)
-
-			if c.placeholder {
-				require.NoError(t, subtree.AddCoinbaseNode())
-			}
-
-			m := subtreeprocessor.NewSplitTxInpointsMap(16)
-			deleted := txmap.NewSyncedMap[chainhash.Hash, subtreepkg.TxInpoints]()
-
-			for i := 0; i < c.nodes; i++ {
-				h := metaTestHash(i)
-				require.NoError(t, subtree.AddNode(h, uint64(i), uint64(i)))
-
-				p := c.mutate(i, packedInpoints(r, i))
-				if p == nil {
-					continue
+		for _, kind := range []string{"memory", "disk flushed", "disk unflushed"} {
+			t.Run(c.name+"/"+kind, func(t *testing.T) {
+				if kind != "memory" && c.diskSkip != "" {
+					t.Skip(c.diskSkip)
 				}
 
-				m.Set(h, p)
-			}
+				r := rand.New(rand.NewSource(1))
 
-			// the deleted-tx backup holds what the processor saved when it removed the tx
-			for i := 0; i < c.nodes; i++ {
-				if c.deletedExtra != nil && c.deletedExtra(i) {
-					deleted.Set(metaTestHash(i), *packedInpoints(rand.New(rand.NewSource(int64(i))), i))
+				subtree, err := subtreepkg.NewTreeByLeafCount(c.size)
+				require.NoError(t, err)
+
+				if c.placeholder {
+					require.NoError(t, subtree.AddCoinbaseNode())
 				}
-			}
 
-			want, wantOK := legacyMetaBytes(subtree, m, deleted)
-			got, err := buildSubtreeMetaBytes(subtree, m, deleted)
+				var (
+					m    subtreeprocessor.TxInpointsMap = subtreeprocessor.NewSplitTxInpointsMap(16)
+					disk *subtreeprocessor.DiskTxMap
+				)
 
-			if !wantOK {
-				require.Error(t, err)
-				return
-			}
+				if kind != "memory" {
+					disk, err = subtreeprocessor.NewDiskTxMap(subtreeprocessor.DiskTxMapOptions{BasePaths: []string{t.TempDir()}})
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, disk.Close()) })
 
-			require.NoError(t, err)
-			require.Equal(t, want, got)
+					m = disk
+				}
 
-			// and the result reads back as a Meta
-			meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, got)
-			require.NoError(t, err)
-			require.NotNil(t, meta)
-		})
+				wantPositions := make([]uint64, 0, c.size)
+				if c.placeholder {
+					wantPositions = append(wantPositions, lane.None)
+				}
+
+				positioned := true
+				deleted := txmap.NewSyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx]()
+
+				for i := 0; i < c.nodes; i++ {
+					h := metaTestHash(i)
+					require.NoError(t, subtree.AddNode(h, uint64(i), uint64(i)))
+
+					position := lane.Pack(1, uint64(i+1)) //nolint:gosec // small test index
+					if c.unpositioned != nil && c.unpositioned(i) {
+						position, positioned = lane.None, false
+					}
+
+					wantPositions = append(wantPositions, position)
+
+					p := c.mutate(i, packedInpoints(r, i))
+					if p == nil {
+						continue
+					}
+
+					m.SetAt(h, p, position)
+				}
+
+				// the deleted-tx backup holds what the processor saved when it removed the tx
+				for i := 0; i < c.nodes; i++ {
+					if c.deletedExtra != nil && c.deletedExtra(i) {
+						deleted.Set(metaTestHash(i), subtreeprocessor.DeletedTx{
+							Inpoints:     *packedInpoints(rand.New(rand.NewSource(int64(i))), i),
+							LanePosition: lane.Pack(1, uint64(i+1)), //nolint:gosec // small test index
+						})
+					}
+				}
+
+				if kind == "disk flushed" {
+					require.NoError(t, disk.Flush())
+				}
+
+				serialized, ok := m.(serializedInpointsMap)
+				require.True(t, ok)
+
+				want, wantOK := legacyMetaBytes(subtree, m, deleted)
+				got, err := buildSubtreeMetaBytes(subtree, serialized, deleted, nil, nil)
+
+				positions := make([]uint64, len(subtree.Nodes))
+				withPositions, positionsErr := buildSubtreeMetaBytes(subtree, serialized, deleted, positions, nil)
+
+				if !wantOK {
+					require.Error(t, err)
+					require.Error(t, positionsErr)
+					return
+				}
+
+				if positioned {
+					require.NoError(t, positionsErr)
+					require.Equal(t, want, withPositions)
+					require.Equal(t, wantPositions, positions)
+				} else {
+					require.Error(t, positionsErr)
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+
+				// and the result reads back as a Meta
+				meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, got)
+				require.NoError(t, err)
+				require.NotNil(t, meta)
+			})
+		}
 	}
 }
 
@@ -283,12 +350,14 @@ func diskPositionsAndInpoints(diskMap *subtreeprocessor.DiskTxMap, subtree *subt
 	positions := make([]byte, 0, len(subtree.Nodes)*8)
 
 	for _, node := range subtree.Nodes {
-		inpoints, position, found, err := diskMap.GetAtWithErr(node.Hash)
-		if err != nil || !found || !lane.Valid(position) {
-			return nil, nil, false
-		}
+		var (
+			position uint64
+			found    bool
+			err      error
+		)
 
-		if inpointsBytes, err = inpoints.AppendSerialized(inpointsBytes); err != nil {
+		inpointsBytes, position, found, err = diskMap.AppendMetaInpoints(inpointsBytes, node.Hash)
+		if err != nil || !found || !lane.Valid(position) {
 			return nil, nil, false
 		}
 
@@ -520,7 +589,7 @@ func BenchmarkBuildSubtreeMeta(b *testing.B) {
 		b.ReportAllocs()
 
 		for i := 0; i < b.N; i++ {
-			if _, err := buildSubtreeMetaBytes(subtree, m, nil); err != nil {
+			if _, err := buildSubtreeMetaBytes(subtree, m, nil, nil, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

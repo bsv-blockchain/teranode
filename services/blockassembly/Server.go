@@ -236,6 +236,11 @@ type subtreeRetrySend struct {
 	// subtreeMetaBytes contains the serialized subtree meta data to be stored
 	subtreeMetaBytes []byte
 
+	// subtreePositionsBytes is the subtree lane positions file to be stored, at
+	// utxostore_laneMigration lanes. It and subtreeMetaBytes are the request's meta part, settled
+	// once, when both are written.
+	subtreePositionsBytes []byte
+
 	// laneBitmaps are the subtree's kept lane bitmaps when it was queued, written as its lane
 	// bitmaps file before the subtree file, so the retry does not depend on them still being kept
 	laneBitmaps    lane.LaneBitmaps
@@ -249,9 +254,10 @@ type subtreeRetrySend struct {
 	// made without a request, which announces on success and reports nothing
 	outcome *subtreeStoreOutcome
 
-	// silent is set on an entry that must not announce when it succeeds: a meta-only entry, whose
-	// subtree was announced when its own write succeeded, and a retry that found the subtree
-	// already stored, which main does not announce either
+	// silent is set on an entry that must not announce when it succeeds: one of only the meta, or
+	// only the positions and meta files, whose subtree is announced when its own write succeeds or
+	// when it is found stored, and a retry that found the subtree already stored, which main does
+	// not announce either
 	silent bool
 
 	// existed records that the subtree write found the file already there
@@ -451,6 +457,10 @@ func (ba *BlockAssembly) Init(ctx context.Context) (err error) {
 		}
 
 		assemblerOpts = append(assemblerOpts, WithLaneBitmapsKeeper(&ba.ownLaneBitmaps))
+	}
+
+	if ba.settings.UtxoStore.LaneMigration.StoresReorgFiles() && !ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta {
+		ba.logger.Infof("[BlockAssembly:Init] blockassembly_storeTxInpointsForSubtreeMeta is off, subtree meta is stored anyway at utxostore_laneMigration lanes because a reorg reads it")
 	}
 
 	ba.blockAssembler, err = NewBlockAssembler(ctx, ba.logger, ba.settings, ba.stats, ba.utxoStore, ba.subtreeStore, ba.blockchainClient, newSubtreeChan,
@@ -899,7 +909,7 @@ func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, next func() (
 // cancelUnstored settles a request whose store never started as cancelled: its result is posted and
 // the store queue stops charging its bytes.
 func (ba *BlockAssembly) cancelUnstored(request subtreeprocessor.NewSubtreeRequest, err error) {
-	metaApplicable := request.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
+	metaApplicable := request.ParentTxMap != nil && ba.settings.SubtreeMetaStored()
 	newSubtreeStoreOutcome(request, metaApplicable, nil).abortCancelled(err)
 }
 
@@ -1008,13 +1018,26 @@ func (ba *BlockAssembly) runBlockSubmissionListener(ctx context.Context, done ch
 func (ba *BlockAssembly) processSubtreeRetry(ctx context.Context, subtreeRetry *subtreeRetrySend, subtreeRetryChan chan *subtreeRetrySend) {
 	dah := ba.blockAssembler.utxoStore.GetBlockHeight() + ba.settings.GlobalBlockHeightRetention
 
-	// Store subtree meta if present
-	if len(subtreeRetry.subtreeMetaBytes) > 0 {
-		if err := ba.storeSubtreeMetaWithRetry(ctx, subtreeRetry, subtreeRetryChan, dah); err != nil {
-			return
+	// Store the meta part if present: the lane positions file, then the subtree meta
+	if subtreeRetry.holdsMeta() {
+		if len(subtreeRetry.subtreePositionsBytes) > 0 {
+			if err := ba.storeSubtreePositionsWithRetry(ctx, subtreeRetry, subtreeRetryChan, dah); err != nil {
+				ba.countReorgFileWriteFailed(ctx, lane.ReorgFilePositions)
+				return
+			}
+
+			subtreeRetry.subtreePositionsBytes = nil
 		}
 
-		subtreeRetry.subtreeMetaBytes = nil
+		if len(subtreeRetry.subtreeMetaBytes) > 0 {
+			if err := ba.storeSubtreeMetaWithRetry(ctx, subtreeRetry, subtreeRetryChan, dah); err != nil {
+				ba.countReorgFileWriteFailed(ctx, lane.ReorgFileMeta)
+				return
+			}
+
+			subtreeRetry.subtreeMetaBytes = nil
+		}
+
 		subtreeRetry.outcome.metaStored()
 	}
 
@@ -1033,6 +1056,29 @@ func (ba *BlockAssembly) processSubtreeRetry(ctx context.Context, subtreeRetry *
 	}
 
 	ba.announceLate(ctx, subtreeRetry)
+}
+
+// storeSubtreePositionsWithRetry attempts to store a subtree's lane positions file, or to update
+// the delete-at height of one already there, with retry logic.
+func (ba *BlockAssembly) storeSubtreePositionsWithRetry(ctx context.Context, subtreeRetry *subtreeRetrySend, subtreeRetryChan chan *subtreeRetrySend, dah uint32) error {
+	err := ba.subtreeStore.Set(ctx,
+		subtreeRetry.subtreeHash[:],
+		fileformat.FileTypeSubtreeLanePositions,
+		subtreeRetry.subtreePositionsBytes,
+		options.WithDeleteAt(dah),
+	)
+
+	if errors.Is(err, errors.ErrBlobAlreadyExists) {
+		err = ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeLanePositions, dah)
+	}
+
+	if err != nil {
+		ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: failed to retry store subtree lane positions: %s", subtreeRetry.subtreeHash.String(), err)
+		subtreeRetry.lastErr = err
+		ba.handleRetryLogic(ctx, subtreeRetry, subtreeRetryChan, "subtree lane positions")
+	}
+
+	return err
 }
 
 // storeSubtreeMetaWithRetry attempts to store subtree metadata with retry logic.
@@ -1134,12 +1180,13 @@ func (ba *BlockAssembly) handleRetryLogic(ctx context.Context, subtreeRetry *sub
 
 	subtreeRetry.retries++
 	unit := subtreeRetryBackoffUnit // read here, on the retry processor, not in the goroutine
+	held := *subtreeRetry           // the parts held now, to settle if the backoff is cut short
 
 	go func() {
 		// backoff and wait before re-adding to retry queue
 		if err := retry.BackoffAndSleep(ctx, subtreeRetry.retries, 2, unit); err != nil {
 			ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: context cancelled", subtreeRetry.subtreeHash.String())
-			subtreeRetry.outcome.cancel(err)
+			held.cancelled(err)
 
 			return
 		}
@@ -1305,18 +1352,28 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 // buildSubtreeMeta returns the serialized subtree meta of the subtree in the
 // request, or false, after logging why, when it cannot be built.
 func (ba *BlockAssembly) buildSubtreeMeta(subtreeRequest subtreeprocessor.NewSubtreeRequest) ([]byte, bool) {
-	return ba.buildSubtreeMetaReportingReadError(subtreeRequest, nil)
+	return ba.buildSubtreeMetaReportingReadError(subtreeRequest, nil, nil)
 }
 
 // buildSubtreeMetaReportingReadError is buildSubtreeMeta; it sets *readErr, when readErr is not nil,
-// if a read error of the parent tx map was met, the one failure that can clear on its own.
-func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtreeprocessor.NewSubtreeRequest, readErr *bool) ([]byte, bool) {
+// if a read error of the parent tx map was met, the one failure that can clear on its own. When
+// positions is not nil it has one element per node and receives each node's lane position, as
+// buildSubtreeMetaBytes fills it, and a node without a valid one fails the build.
+func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtreeprocessor.NewSubtreeRequest, positions []uint64, readErr *bool) ([]byte, bool) {
 	subtree := subtreeRequest.Subtree
 
-	// An in-memory tx map keeps the inpoints serialized, so the meta is put
-	// together from those bytes without decoding and encoding every tx's inpoints.
+	readFailed := func(node chainhash.Hash, err error) {
+		if readErr != nil {
+			*readErr = true
+		}
+
+		ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] error reading parent tx hashes for node %s: %s", subtree.RootHash().String(), node.String(), err)
+	}
+
+	// Both pool maps keep the inpoints serialized, so the meta is put together from those bytes
+	// without decoding and encoding every tx's inpoints.
 	if serialized, ok := subtreeRequest.ParentTxMap.(serializedInpointsMap); ok {
-		subtreeMetaBytes, err := buildSubtreeMetaBytes(subtree, serialized, subtreeRequest.DeletedTxs)
+		subtreeMetaBytes, err := buildSubtreeMetaBytes(subtree, serialized, subtreeRequest.DeletedTxs, positions, readFailed)
 		if err != nil {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to build subtree meta: %s", subtree.RootHash().String(), err)
 			return nil, false
@@ -1327,7 +1384,7 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 
 	subtreeMeta := subtreepkg.NewSubtreeMeta(subtreeRequest.Subtree)
 
-	// DiskTxMap satisfies this so a read error here is returned to us
+	// A map that returns its read errors is read that way, so the error reaches us
 	// instead of being recorded on the map, where it would be
 	// misattributed to whichever subtree processor operation happens to
 	// check the map's pending error next (this runs in a background
@@ -1348,22 +1405,25 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 
 				txInpoints, found, getErr = parentTxMapWithErr.GetWithErr(node.Hash)
 				if getErr != nil {
-					if readErr != nil {
-						*readErr = true
-					}
-
-					ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] error reading parent tx hashes for node %s: %s", subtreeRequest.Subtree.RootHash().String(), node.Hash.String(), getErr)
+					readFailed(node.Hash, getErr)
 				}
 			} else {
 				txInpoints, found = subtreeRequest.ParentTxMap.Get(node.Hash)
 			}
 
+			var position uint64
+
+			if found && positions != nil {
+				position = subtreeRequest.ParentTxMap.Position(node.Hash)
+			}
+
 			if !found && subtreeRequest.DeletedTxs != nil {
 				// Fallback: check if transaction was deleted during async storage
-				var deletedTxInpoints subtreepkg.TxInpoints
-				deletedTxInpoints, found = subtreeRequest.DeletedTxs.Get(node.Hash)
+				var deletedTx subtreeprocessor.DeletedTx
+				deletedTx, found = subtreeRequest.DeletedTxs.Get(node.Hash)
 				if found {
-					txInpoints = &deletedTxInpoints
+					txInpoints = &deletedTx.Inpoints
+					position = deletedTx.LanePosition
 				}
 			}
 			if !found {
@@ -1375,6 +1435,17 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to set parent tx hashes: %s", node.Hash.String(), err)
 				return nil, false
 			}
+
+			if positions != nil {
+				if !lane.Valid(position) {
+					ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] node %s has no valid lane position", subtreeRequest.Subtree.RootHash().String(), node.Hash.String())
+					return nil, false
+				}
+
+				positions[idx] = position
+			}
+		} else if positions != nil {
+			positions[idx] = lane.None
 		}
 	}
 
@@ -1529,7 +1600,7 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 
 	buildStart := time.Now()
 
-	subtreeMetaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest)
+	subtreeMetaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest, nil)
 	releaseBuild()
 
 	if !ok {
@@ -1600,6 +1671,171 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 	}
 
 	outcome.metaStored()
+}
+
+// storeReorgFiles builds a subtree's lane positions file and meta from one pass over its nodes and
+// writes them, positions first, at utxostore_laneMigration lanes, where a reorg reads both. It
+// settles the request's meta part: stored when both are written, failed when they cannot be built,
+// which leaves both unwritten, or cancelled when the build was superseded or the context ended.
+// When the store does not take a write or a delete-at update, it leaves the part open and returns a
+// retry entry holding both files, for the caller to queue.
+func (ba *BlockAssembly) storeReorgFiles(ctx context.Context, subtreeRequest subtreeprocessor.NewSubtreeRequest, dah uint32, outcome *subtreeStoreOutcome) *subtreeRetrySend {
+	subtree := subtreeRequest.Subtree
+	root := subtree.RootHash()
+
+	metaStage, writeStage := ba.stagesFor(subtreeRequest)
+
+	// the slot is taken before the timer starts, as in storeSubtreeMeta
+	releaseBuild, acquireErr := acquireStage(ctx, metaStage)
+	if acquireErr != nil {
+		outcome.cancel(errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] subtree lane positions and meta not built: %s", root.String(), acquireErr.Error()))
+
+		return nil
+	}
+
+	buildStart := time.Now()
+	positions := make([]uint64, len(subtree.Nodes))
+
+	var positionsBytes []byte
+
+	metaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest, positions)
+	if ok {
+		var err error
+
+		if positionsBytes, err = lane.EncodeSubtreePositionsFor(subtree, positions); err != nil {
+			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to encode subtree lane positions: %s", root.String(), err)
+
+			ok = false
+		}
+	}
+
+	releaseBuild()
+
+	if !ok {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			outcome.cancel(ctxErr)
+
+			return nil
+		}
+
+		err := errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] failed to build subtree lane positions and meta", root.String())
+
+		// a reset cleared the map they are built from: its own side effect, not a store failure
+		if subtreeRequest.Superseded() {
+			outcome.cancel(err)
+		} else {
+			lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileBuildFailed)
+			lane.CountReorgFileFailure(lane.ReorgFileMeta, lane.ReorgFileBuildFailed)
+			outcome.fail(err)
+		}
+
+		return nil
+	}
+
+	prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_build").Observe(time.Since(buildStart).Seconds())
+
+	for _, file := range []struct {
+		name     string
+		step     string
+		fileType fileformat.FileType
+		data     []byte
+	}{
+		{lane.ReorgFilePositions, "positions_write", fileformat.FileTypeSubtreeLanePositions, positionsBytes},
+		{lane.ReorgFileMeta, "meta_write", fileformat.FileTypeSubtreeMeta, metaBytes},
+	} {
+		err := ba.setStaged(ctx, writeStage, file.step, root[:], file.fileType, file.data, dah)
+		if errors.Is(err, errors.ErrBlobAlreadyExists) {
+			err = ba.setDAHStaged(ctx, writeStage, root[:], file.fileType, dah)
+		}
+
+		if err != nil {
+			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree %s file: %s", root.String(), file.name, err)
+			ba.countReorgFileWriteFailed(ctx, file.name)
+
+			return &subtreeRetrySend{
+				subtreeHash:           *root,
+				subtreePositionsBytes: positionsBytes,
+				subtreeMetaBytes:      metaBytes,
+				outcome:               outcome,
+				lastErr:               err,
+			}
+		}
+	}
+
+	outcome.metaStored()
+
+	return nil
+}
+
+// keepExistingReorgFiles is the positions and meta half of storing, at utxostore_laneMigration
+// lanes, a subtree the store already has. Both files are checked for, and when either is missing
+// both are built and written from the request's maps; a write the store does not take is queued as
+// an entry of the two files alone. positionsDAHErr and metaDAHErr are what the first delete-at
+// updates returned: with both files there, a failed one is tried once more.
+func (ba *BlockAssembly) keepExistingReorgFiles(ctx context.Context, subtreeRequest subtreeprocessor.NewSubtreeRequest, dah uint32, outcome *subtreeStoreOutcome, subtreeRetryChan chan *subtreeRetrySend, positionsDAHErr, metaDAHErr error) {
+	root := subtreeRequest.Subtree.RootHash()
+	_, writeStage := ba.stagesFor(subtreeRequest)
+
+	files := []struct {
+		name     string
+		fileType fileformat.FileType
+		dahErr   error
+	}{
+		{lane.ReorgFilePositions, fileformat.FileTypeSubtreeLanePositions, positionsDAHErr},
+		{lane.ReorgFileMeta, fileformat.FileTypeSubtreeMeta, metaDAHErr},
+	}
+
+	for _, file := range files {
+		found, err := ba.subtreeStore.Exists(ctx, root[:], file.fileType)
+		if err != nil {
+			ba.logger.Warnf("[BlockAssembly:storeSubtreeData][%s] could not check the subtree %s file: %s", root.String(), file.name, err)
+			outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not check the subtree %s file", root.String(), file.name, err))
+
+			return
+		}
+
+		if !found {
+			if entry := ba.storeReorgFiles(ctx, subtreeRequest, dah, outcome); entry != nil {
+				entry.silent = true
+
+				outcome.toRetry()
+				ba.sendRetry(ctx, subtreeRetryChan, entry)
+			}
+
+			return
+		}
+	}
+
+	for _, file := range files {
+		if file.dahErr == nil {
+			continue
+		}
+
+		if err := ba.setDAHStaged(ctx, writeStage, root[:], file.fileType, dah); err != nil {
+			if ctx.Err() != nil {
+				outcome.cancel(ctx.Err())
+
+				return
+			}
+
+			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to update the DAH of an existing subtree %s file: %s", root.String(), file.name, err)
+			ba.countReorgFileWriteFailed(ctx, file.name)
+			outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not update the subtree %s file DAH", root.String(), file.name, err))
+
+			return
+		}
+	}
+
+	outcome.metaStored()
+}
+
+// countReorgFileWriteFailed counts, at utxostore_laneMigration lanes, a lane positions or meta
+// write, or its delete-at update, that the subtree store did not take. One a shutdown cut short is
+// not counted.
+func (ba *BlockAssembly) countReorgFileWriteFailed(ctx context.Context, file string) {
+	if ba.storesReorgFiles() && ctx.Err() == nil {
+		lane.CountReorgFileFailure(file, lane.ReorgFileWriteFailed)
+	}
 }
 
 // retainedSubtrees lists the subtrees the subtree processor must not unmap yet: those of
@@ -1686,7 +1922,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	defer deferFn()
 
 	// The typed result of this request, posted to subtreeRequest.Result once its store is settled
-	metaApplicable := subtreeRequest.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
+	metaApplicable := subtreeRequest.ParentTxMap != nil && ba.settings.SubtreeMetaStored()
 	outcome := newSubtreeStoreOutcome(subtreeRequest, metaApplicable, ba.lateAnnounce)
 	outcome.logger = ba.logger
 	if ba.storedSet != nil {
@@ -1694,6 +1930,10 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	}
 
 	_, writeStage := ba.stagesFor(subtreeRequest)
+
+	// At utxostore_laneMigration lanes a reorg undoes a block from each subtree's meta and lane
+	// positions file, so both are stored before the subtree file.
+	reorgFiles := metaApplicable && ba.storesReorgFiles()
 
 	// At utxostore_laneMigration shadow the subtree's lane bitmaps, kept when the subtree processor
 	// chained it, are written before the subtree file (lane_rows.go).
@@ -1729,13 +1969,32 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] could not update subtree meta DAH (meta may not exist): %s", subtree.RootHash().String(), err)
 			metaDAHErr = err
 		}
+
+		var positionsDAHErr error
+
+		if ba.storesReorgFiles() {
+			if err := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, dah); err != nil {
+				if ctx.Err() != nil {
+					err = errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] failed to update subtree lane positions DAH", subtree.RootHash().String(), err)
+					outcome.abortCancelled(err)
+
+					return nil, nil, err
+				}
+
+				ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] could not update subtree lane positions DAH (the file may not exist): %s", subtree.RootHash().String(), err)
+				positionsDAHErr = err
+			}
+		}
+
 		if lanes {
 			ba.keepExistingSubtreeLaneBitmaps(ctx, *subtree.RootHash(), height, dah)
 		}
 
 		outcome.subtreeStored(true)
 
-		if metaApplicable {
+		if reorgFiles {
+			ba.keepExistingReorgFiles(ctx, subtreeRequest, dah, outcome, subtreeRetryChan, positionsDAHErr, metaDAHErr)
+		} else if metaApplicable {
 			// Stored means both files: report whether the meta is there, checked only for a caller
 			// that reads the result or the stored set. A missing one is not rebuilt, unless the stored
 			// set needs it: a subtree whose file landed and whose meta failed is sent again by the
@@ -1820,14 +2079,26 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 		close(laneBitmapsDone)
 	}
 
-	// Build, serialize, and store subtree meta in background
-	if metaApplicable {
+	// reorgEntry is what the store did not take of the lane positions file and meta, set before
+	// metaDoneCh is closed.
+	var reorgEntry *subtreeRetrySend
+
+	// Build, serialize, and store the subtree meta, at lanes with the lane positions file, in
+	// background
+	switch {
+	case reorgFiles:
+		go func() {
+			defer close(metaDoneCh)
+
+			reorgEntry = ba.storeReorgFiles(ctx, subtreeRequest, dah, outcome)
+		}()
+	case metaApplicable:
 		go func() {
 			defer close(metaDoneCh)
 
 			ba.storeSubtreeMeta(ctx, subtreeRequest, dah, outcome, subtreeRetryChan)
 		}()
-	} else {
+	default:
 		close(metaDoneCh)
 	}
 
@@ -1838,20 +2109,29 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 		// at shadow, after the subtree's lane bitmaps
 		<-laneBitmapsDone
 
-		if laneBitmapsErr != nil {
-			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), laneBitmapsErr)
+		// at lanes, after the lane positions file and the meta, holding no writer slot meanwhile
+		if reorgFiles {
+			<-metaDoneCh
+		}
+
+		if laneBitmapsErr != nil || reorgEntry != nil {
+			// one entry carries the subtree file with whatever goes before it
+			entry := reorgEntry
+			if entry == nil {
+				entry = &subtreeRetrySend{subtreeHash: *subtree.RootHash(), outcome: outcome}
+			}
+
+			entry.subtreeBytes, entry.laneBitmaps, entry.hasLaneBitmaps = subtreeBytes, laneBitmaps, hasLaneBitmaps
+
+			if laneBitmapsErr != nil {
+				entry.lastErr = laneBitmapsErr
+			}
+
+			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), entry.lastErr)
 			// settled by the retry, as a failed subtree file write is, or cancelled if the shutdown
 			// keeps it from being queued
 			outcome.toRetry()
-			ba.sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
-				subtreeHash:    *subtree.RootHash(),
-				subtreeBytes:   subtreeBytes,
-				laneBitmaps:    laneBitmaps,
-				hasLaneBitmaps: hasLaneBitmaps,
-				retries:        0,
-				outcome:        outcome,
-				lastErr:        laneBitmapsErr,
-			})
+			ba.sendRetry(ctx, subtreeRetryChan, entry)
 			subtreeDoneCh <- false
 			close(subtreeDoneCh)
 
@@ -2749,6 +3029,12 @@ func keepUnheld(held []bool, nodes []subtreepkg.Node, txInpoints []*subtreepkg.T
 	}
 
 	return keptNodes, keptInpoints, keptHeights, keptPositions
+}
+
+// storesReorgFiles reports whether each subtree is stored with the lane positions file and meta a
+// reorg reads, at utxostore_laneMigration lanes.
+func (ba *BlockAssembly) storesReorgFiles() bool {
+	return ba.settings != nil && ba.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 }
 
 // keepsLanePositions reports whether block assembly keeps the lane positions (util/lane) the

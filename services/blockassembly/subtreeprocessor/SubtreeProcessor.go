@@ -88,21 +88,28 @@ type Job struct {
 	MiningCandidate *model.MiningCandidate // Mining candidate information
 }
 
+// DeletedTx is what is kept of a transaction taken out of the pool's map while a subtree that holds
+// it may still be being stored: its parents and its own lane position, 0 when the pool keeps none.
+type DeletedTx struct {
+	Inpoints     subtreepkg.TxInpoints
+	LanePosition uint64
+}
+
 // NewSubtreeRequest encapsulates a request to process a new subtree.
 // This structure is used to communicate new subtrees between the block assembly service
 // and the subtree processor, including an error channel for asynchronous result reporting.
 
 type NewSubtreeRequest struct {
-	Subtree           *subtreepkg.Subtree                                     // The subtree to process
-	ParentTxMap       TxInpointsMap                                           // Map of parent transactions
-	DeletedTxs        *txmap.SyncedMap[chainhash.Hash, subtreepkg.TxInpoints] // Backup map for deleted transactions
-	SkipNotification  bool                                                    // Whether to skip notification to the network
-	ErrChan           chan error                                              // Channel for error reporting
-	OnStorageComplete func()                                                  // Called when storage completes to trigger cleanup
-	Result            chan StoreResult                                        // Optional: receives the final outcome of the store, once; the caller makes it buffered (capacity 1)
-	Class             StoreClass                                              // Chain (default) or Snapshot; only with a StoreQueue
-	AnnounceOnly      bool                                                    // Announce an already stored subtree without storing it; only with a StoreQueue
-	Release           func()                                                  // Called once the request's work has ended; requests still queued when the context ends are not released, and Stop closes their subtrees; nil when nothing is held
+	Subtree           *subtreepkg.Subtree                         // The subtree to process
+	ParentTxMap       TxInpointsMap                               // Map of parent transactions
+	DeletedTxs        *txmap.SyncedMap[chainhash.Hash, DeletedTx] // Backup map for deleted transactions
+	SkipNotification  bool                                        // Whether to skip notification to the network
+	ErrChan           chan error                                  // Channel for error reporting
+	OnStorageComplete func()                                      // Called when storage completes to trigger cleanup
+	Result            chan StoreResult                            // Optional: receives the final outcome of the store, once; the caller makes it buffered (capacity 1)
+	Class             StoreClass                                  // Chain (default) or Snapshot; only with a StoreQueue
+	AnnounceOnly      bool                                        // Announce an already stored subtree without storing it; only with a StoreQueue
+	Release           func()                                      // Called once the request's work has ended; requests still queued when the context ends are not released, and Stop closes their subtrees; nil when nothing is held
 
 	superseded *atomic.Bool // set by reset() when the state this request was built from is retired; see Superseded
 
@@ -478,7 +485,7 @@ type SubtreeProcessor struct {
 
 	// deletedTxs stores transaction parent info for recently deleted transactions
 	// This provides a backup/fallback for Server when transactions are deleted during async storage
-	deletedTxs *txmap.SyncedMap[chainhash.Hash, subtreepkg.TxInpoints]
+	deletedTxs *txmap.SyncedMap[chainhash.Hash, DeletedTx]
 
 	// laneKeeper receives the lane bitmaps of each subtree the processor chains, at
 	// utxostore_laneMigration shadow (lane_bitmaps.go). Nil at off: no position is recorded.
@@ -982,7 +989,7 @@ func NewSubtreeProcessor(_ context.Context, logger ulogger.Logger, tSettings *se
 		queue:                        queue,
 		currentTxMap:                 NewSplitTxInpointsMap(splitBuckets),
 		splitMapBuckets:              splitBuckets,
-		deletedTxs:                   txmap.NewSyncedMap[chainhash.Hash, subtreepkg.TxInpoints](),
+		deletedTxs:                   txmap.NewSyncedMap[chainhash.Hash, DeletedTx](),
 		removeMap:                    txmap.NewSplitSwissMap(256, 16),
 		blockchainClient:             blockchainClient,
 		subtreeStore:                 subtreeStore,
@@ -4679,14 +4686,15 @@ func (stp *SubtreeProcessor) Remove(ctx context.Context, hash chainhash.Hash) er
 // so >0 means assigned) gives an O(1) shortcut straight to the chained subtree
 // that holds the hash, avoiding a linear scan across every chained subtree.
 // Otherwise, or if that lookup misses, it falls back to scanning them all.
-func (stp *SubtreeProcessor) locateTxInSubtrees(hash chainhash.Hash) (foundIndex, foundSubtreeIndex int, inpoints *subtreepkg.TxInpoints) {
+func (stp *SubtreeProcessor) locateTxInSubtrees(hash chainhash.Hash) (foundIndex, foundSubtreeIndex int, inpoints *subtreepkg.TxInpoints, position uint64) {
 	foundIndex = stp.currentSubtree.Load().NodeIndex(hash)
 	foundSubtreeIndex = -1
 
 	if foundIndex == -1 {
 		if stp.diskTxMap != nil && !stp.disableSubtreeIndexShortcut {
-			if fetched, found := stp.currentTxMap.Get(hash); found {
+			if fetched, fetchedPosition, found := stp.getWithLanePosition(hash); found {
 				inpoints = fetched
+				position = fetchedPosition
 
 				if fetched.SubtreeIndex > 0 {
 					chainedIdx := int(fetched.SubtreeIndex - 1)
@@ -4717,7 +4725,7 @@ func (stp *SubtreeProcessor) locateTxInSubtrees(hash chainhash.Hash) (foundIndex
 		}
 	}
 
-	return foundIndex, foundSubtreeIndex, inpoints
+	return foundIndex, foundSubtreeIndex, inpoints, position
 }
 
 func (stp *SubtreeProcessor) removeTxFromSubtrees(ctx context.Context, hash chainhash.Hash) error {
@@ -4730,18 +4738,18 @@ func (stp *SubtreeProcessor) removeTxFromSubtrees(ctx context.Context, hash chai
 	defer deferFn()
 
 	// find the transaction in the current and all chained subtrees
-	foundIndex, foundSubtreeIndex, txInpoints := stp.locateTxInSubtrees(hash)
+	foundIndex, foundSubtreeIndex, txInpoints, position := stp.locateTxInSubtrees(hash)
 
 	if foundIndex >= 0 {
 		// Save to deleted backup map before removing (for Server fallback during async storage).
 		// locateTxInSubtrees already fetched this from currentTxMap when the shortcut ran;
 		// only fetch it again if it didn't (in-memory map, or found in the current subtree).
 		if txInpoints == nil {
-			txInpoints, _ = stp.currentTxMap.Get(hash)
+			txInpoints, position, _ = stp.getWithLanePosition(hash)
 		}
 
 		if txInpoints != nil {
-			stp.deletedTxs.Set(hash, *txInpoints)
+			stp.deletedTxs.Set(hash, DeletedTx{Inpoints: *txInpoints, LanePosition: position})
 		}
 
 		// the open subtree's recorded lane positions lose the removed tx's (lane_bitmaps.go)
@@ -4837,7 +4845,7 @@ func (stp *SubtreeProcessor) removeTxsFromSubtrees(ctx context.Context, hashes [
 
 	for _, hash := range hashes {
 		// find the transaction in the current and all chained subtrees
-		foundIndex, foundSubtreeIndex, txInpoints := stp.locateTxInSubtrees(hash)
+		foundIndex, foundSubtreeIndex, txInpoints, position := stp.locateTxInSubtrees(hash)
 		if foundIndex < 0 {
 			continue
 		}
@@ -4846,11 +4854,11 @@ func (stp *SubtreeProcessor) removeTxsFromSubtrees(ctx context.Context, hashes [
 		// locateTxInSubtrees already fetched this from currentTxMap when the shortcut ran;
 		// only fetch it again if it didn't (in-memory map, or found in the current subtree).
 		if txInpoints == nil {
-			txInpoints, _ = stp.currentTxMap.Get(hash)
+			txInpoints, position, _ = stp.getWithLanePosition(hash)
 		}
 
 		if txInpoints != nil {
-			stp.deletedTxs.Set(hash, *txInpoints)
+			stp.deletedTxs.Set(hash, DeletedTx{Inpoints: *txInpoints, LanePosition: position})
 		}
 		stp.currentTxMap.Delete(hash)
 
@@ -5020,7 +5028,7 @@ func (stp *SubtreeProcessor) reChainSubtrees(fromIndex int) error {
 			}
 
 			// Save to deleted backup before removing (protects brief window during delete-and-readd)
-			stp.deletedTxs.Set(node.Hash, *parents)
+			stp.deletedTxs.Set(node.Hash, DeletedTx{Inpoints: *parents, LanePosition: position})
 
 			// Delete from currentTxMap so addNode won't skip it as a duplicate
 			stp.currentTxMap.Delete(node.Hash)

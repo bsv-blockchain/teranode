@@ -69,6 +69,25 @@ func EncodeSubtreePositions(root chainhash.Hash, positions []uint64) ([]byte, er
 	return binary.LittleEndian.AppendUint32(buf, crc32.Checksum(buf, subtreePositionsCRC)), nil
 }
 
+// EncodeSubtreePositionsFor is EncodeSubtreePositions for st, applying SubtreePositionsFor's rules
+// to what it writes: one position per node, and none at node 0 if and only if node 0 is the
+// coinbase placeholder.
+func EncodeSubtreePositionsFor(st *subtreepkg.Subtree, positions []uint64) ([]byte, error) {
+	if st == nil || st.RootHash() == nil {
+		return nil, errors.NewProcessingError("subtree lane positions: a subtree with a root hash is required")
+	}
+
+	if len(positions) != st.Length() {
+		return nil, errors.NewProcessingError("subtree lane positions hold %d nodes, the subtree %d", len(positions), st.Length())
+	}
+
+	if len(positions) > 0 && (st.Nodes[0].Hash == subtreepkg.CoinbasePlaceholderHashValue) != (positions[0] == None) {
+		return nil, errors.NewProcessingError("subtree node 0: only the coinbase placeholder has no lane position, and it has none")
+	}
+
+	return EncodeSubtreePositions(*st.RootHash(), positions)
+}
+
 // DecodeSubtreePositions parses a subtree lane positions file and returns its root hash and its
 // positions in node order. It allocates the positions only once the file's length is exactly what
 // its node count needs and its checksum matches. It does not compare the result with a subtree;

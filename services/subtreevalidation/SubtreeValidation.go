@@ -1147,12 +1147,22 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 		laneBits = lane.NewBitmapsBuilder()
 	}
 
+	// At lanes, the subtree's lane positions file: each node's own position, in node order.
+	var lanePositions []uint64
+	if u.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
+		lanePositions = make([]uint64, 0, len(txHashes))
+	}
+
 	for idx, txHash := range txHashes {
 		// if placeholder just add it and continue
 		if idx == 0 && txHash.Equal(*subtreepkg.CoinbasePlaceholderHash) {
 			err = subtree.AddCoinbaseNode()
 			if err != nil {
 				return nil, errors.NewProcessingError("[ValidateSubtreeInternal][%s] failed to add coinbase placeholder node to subtree", v.SubtreeHash.String(), err)
+			}
+
+			if lanePositions != nil {
+				lanePositions = append(lanePositions, lane.None)
 			}
 
 			continue
@@ -1188,6 +1198,10 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 			laneBits.Add(txMetaSlice[idx].lanePosition)
 		}
 
+		if lanePositions != nil {
+			lanePositions = append(lanePositions, txMetaSlice[idx].lanePosition)
+		}
+
 		// add the txMeta data we need for block validation
 		subtreeIdx := subtree.Length() - 1
 
@@ -1212,7 +1226,7 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 		laneBitmaps = &bitmaps
 	}
 
-	if err = u.storeSubtreeFiles(ctx, stat, &v.SubtreeHash, subtree, subtreeMeta, laneBitmaps); err != nil {
+	if err = u.storeSubtreeFiles(ctx, stat, &v.SubtreeHash, subtree, subtreeMeta, laneBitmaps, lanePositions); err != nil {
 		return nil, err
 	}
 
@@ -1259,7 +1273,7 @@ func (u *Server) waitForRetryOrPriority(ctx context.Context, subtreeHash string,
 // its lane bitmaps when laneBitmaps is not nil (utxostore_laneMigration shadow), then the subtree
 // file once both are written. A failed lane bitmaps write fails the call as a failed meta write
 // does, so the subtree is not stored and its next validation writes both again.
-func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, subtreeMeta *subtreepkg.Meta, laneBitmaps *lane.SubtreeBitmaps) error {
+func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, subtreeMeta *subtreepkg.Meta, laneBitmaps *lane.SubtreeBitmaps, lanePositions []uint64) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "storeSubtreeFiles",
 		tracing.WithParentStat(stat),
 		tracing.WithDebugLogMessage(u.logger, "[storeSubtreeFiles][%s] called", subtreeHash.String()),
@@ -1274,30 +1288,27 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 
 	dah := u.utxoStore.GetBlockHeight() + u.settings.GetSubtreeValidationBlockHeightRetention()
 
-	// The lane bitmaps file only has to exist before the subtree file, which the block gate reads
-	// as "this subtree is done", so it is written beside the meta rather than before it: at
-	// shadow a subtree waits for no extra write in turn. Every return waits for it, so no write
-	// outlives the call.
+	// The lane bitmaps file and the lane positions file only have to exist before the subtree
+	// file, which is read as "this subtree is done", so they are written beside the meta rather
+	// than before it: a subtree waits for no extra write in turn. Every return waits for them, so
+	// no write outlives the call.
 	waitForBitmaps := func() error { return nil }
+	waitForPositions := func() error { return nil }
 
 	if laneBitmaps != nil {
-		bitmapsWritten := make(chan struct{})
+		waitForBitmaps = writeBeside(func() error {
+			return u.storeSubtreeLaneBitmaps(ctx, subtreeHash, *laneBitmaps, dah)
+		})
 
-		var bitmapsErr error
+		defer func() { _ = waitForBitmaps() }()
+	}
 
-		go func() {
-			defer close(bitmapsWritten)
+	if lanePositions != nil {
+		waitForPositions = writeBeside(func() error {
+			return u.storeSubtreeLanePositions(ctx, subtreeHash, subtree, lanePositions, dah)
+		})
 
-			bitmapsErr = u.storeSubtreeLaneBitmaps(ctx, subtreeHash, *laneBitmaps, dah)
-		}()
-
-		defer func() { <-bitmapsWritten }()
-
-		waitForBitmaps = func() error {
-			<-bitmapsWritten
-
-			return bitmapsErr
-		}
+		defer func() { _ = waitForPositions() }()
 	}
 
 	// The meta is written before the subtree, not beside it. The .subtree file is what
@@ -1341,6 +1352,10 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 		return err
 	}
 
+	if err = waitForPositions(); err != nil {
+		return err
+	}
+
 	u.logger.Debugf("[ValidateSubtreeInternal][%s] store subtree", subtreeHash.String())
 
 	if err = u.subtreeStore.Set(ctx,
@@ -1359,6 +1374,26 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 	_ = u.SetSubtreeExists(subtreeHash)
 
 	return nil
+}
+
+// writeBeside runs write on its own goroutine. The function returned waits for it to finish and
+// returns its error.
+func writeBeside(write func() error) (wait func() error) {
+	done := make(chan struct{})
+
+	var writeErr error
+
+	go func() {
+		defer close(done)
+
+		writeErr = write()
+	}()
+
+	return func() error {
+		<-done
+
+		return writeErr
+	}
 }
 
 // laneBitmapsService labels the transactions this service leaves out of a subtree's lane bitmaps.
@@ -1390,6 +1425,29 @@ func (u *Server) storeSubtreeLaneBitmaps(ctx context.Context, subtreeHash *chain
 	lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
 
 	return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree lane bitmaps", subtreeHash.String(), err)
+}
+
+// storeSubtreeLanePositions writes a subtree's lane positions file, before its subtree file and
+// with its expiry. A write the store refuses returns a storage error, so the subtree is not stored
+// without the file. Positions that cannot make a file, such as a node without one, do not stop the
+// subtree: they are logged and counted. A file already there is kept.
+func (u *Server) storeSubtreeLanePositions(ctx context.Context, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, positions []uint64, dah uint32) error {
+	data, err := lane.EncodeSubtreePositionsFor(subtree, positions)
+	if err != nil {
+		lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileBuildFailed)
+		u.logger.Warnf("[ValidateSubtreeInternal][%s] storing the subtree without its lane positions file, which could not be built: %v", subtreeHash.String(), err)
+
+		return nil
+	}
+
+	err = u.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLanePositions, data, options.WithDeleteAt(dah))
+	if err == nil || errors.Is(err, errors.ErrBlobAlreadyExists) {
+		return nil
+	}
+
+	lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileWriteFailed)
+
+	return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree lane positions", subtreeHash.String(), err)
 }
 
 // getSubtreeTxHashes retrieves transaction hashes for a subtree from a remote source.

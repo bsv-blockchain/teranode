@@ -58,6 +58,24 @@ func TestCheckLaneMigrationAcceptsOffShadowAndLanes(t *testing.T) {
 	// writes nothing for a typo.
 	require.False(t, LaneMigration("on").Stamps())
 	require.False(t, LaneMigration("").Stamps())
+
+	// Subtree meta is stored when its setting is on, and at lanes with it off.
+	for _, tc := range []struct {
+		setting   bool
+		migration LaneMigration
+		want      bool
+	}{
+		{false, LaneMigrationOff, false},
+		{false, LaneMigrationShadow, false},
+		{false, LaneMigrationLanes, true},
+		{true, LaneMigrationOff, true},
+		{true, LaneMigrationLanes, true},
+	} {
+		s := &Settings{}
+		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = tc.setting
+		s.UtxoStore.LaneMigration = tc.migration
+		require.Equal(t, tc.want, s.SubtreeMetaStored(), "setting %t at %q", tc.setting, tc.migration)
+	}
 }
 
 // The running cap must be below the retention at rows and lanes, where it acts; off and shadow refuse

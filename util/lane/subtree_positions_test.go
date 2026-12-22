@@ -102,6 +102,10 @@ func TestSubtreePositionsRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, positions, got)
 
+	encoded, err := EncodeSubtreePositionsFor(st, positions)
+	require.NoError(t, err)
+	require.Equal(t, b, encoded)
+
 	// A subtree with no placeholder has a position at node 0.
 	plain := plainSubtree(t)
 	plainPositions := []uint64{Pack(0, 1), Pack(254, 9)}
@@ -217,6 +221,25 @@ func TestSubtreePositionsForRefusesAnotherSubtree(t *testing.T) {
 			positions, err := SubtreePositionsFor(tt.file, tt.subtree)
 			require.ErrorContains(t, err, tt.wantErr)
 			require.Nil(t, positions)
+		})
+	}
+
+	// The writer for a subtree refuses what the reader for it would.
+	for _, tt := range []struct {
+		name      string
+		subtree   *subtreepkg.Subtree
+		positions []uint64
+		wantErr   string
+	}{
+		{"no subtree", nil, samplePositions(), "root hash is required"},
+		{"one position too few", first, samplePositions()[:2], "hold 2 nodes"},
+		{"no position at a transaction's node 0", plain, []uint64{None, Pack(1, 2)}, "node 0"},
+		{"a position at the placeholder", first, []uint64{Pack(254, 9), Pack(7, 100), Pack(255, 2)}, "node 0"},
+	} {
+		t.Run("encode "+tt.name, func(t *testing.T) {
+			b, err := EncodeSubtreePositionsFor(tt.subtree, tt.positions)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Nil(t, b)
 		})
 	}
 }

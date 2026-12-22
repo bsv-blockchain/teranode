@@ -129,6 +129,13 @@ func (s *Settings) CheckLaneCap() error {
 	return nil
 }
 
+// SubtreeMetaStored reports whether subtrees are stored with their meta file: when
+// blockassembly_storeTxInpointsForSubtreeMeta is on, and at utxostore_laneMigration lanes with it
+// off, where a reorg reads it.
+func (s *Settings) SubtreeMetaStored() bool {
+	return s.BlockAssembly.StoreTxInpointsForSubtreeMeta || s.UtxoStore.LaneMigration.StoresReorgFiles()
+}
+
 // CheckLaneLease refuses lease timings that would let two processes hand out positions in one lane
 // at once. A process stops handing out positions LaneLeaseStopAfter after its last successful
 // renewal was sent, and the blockchain service closes the lease LaneLeaseCloseAfter after it

@@ -1559,14 +1559,14 @@ func TestRemoveCoinbaseUtxosSkipsADescendantWhoseRecordIsGone(t *testing.T) {
 	require.False(t, stp.currentTxMap.Exists(*gone.TxIDChainHash()), "the missing tx must be taken out of block assembly")
 	require.True(t, stp.removeMap.Exists(*gone.TxIDChainHash()), "the missing tx must be in the remove map")
 
-	foundIndex, _, _ := stp.locateTxInSubtrees(*gone.TxIDChainHash())
+	foundIndex, _, _, _ := stp.locateTxInSubtrees(*gone.TxIDChainHash())
 	require.Equal(t, -1, foundIndex, "the missing tx must not be in any subtree")
 
 	for name, tx := range map[string]*bt.Tx{"only": only, "grand": grand} {
 		require.False(t, stp.currentTxMap.Exists(*tx.TxIDChainHash()), "%s descends from the missing tx and must be taken out of block assembly", name)
 		require.True(t, stp.removeMap.Exists(*tx.TxIDChainHash()), "%s must be in the remove map", name)
 
-		foundIndex, _, _ = stp.locateTxInSubtrees(*tx.TxIDChainHash())
+		foundIndex, _, _, _ = stp.locateTxInSubtrees(*tx.TxIDChainHash())
 		require.Equal(t, -1, foundIndex, "%s must not be in any subtree", name)
 
 		// the walk cannot reach it in the store, so its record stays
@@ -1577,13 +1577,13 @@ func TestRemoveCoinbaseUtxosSkipsADescendantWhoseRecordIsGone(t *testing.T) {
 	require.False(t, stp.currentTxMap.Exists(*lateSpender.TxIDChainHash()), "a spender of a saved tx must not stay in block assembly with its parent deleted")
 	require.True(t, stp.removeMap.Exists(*lateSpender.TxIDChainHash()), "the spender of a saved tx must be in the remove map")
 
-	foundIndex, _, _ = stp.locateTxInSubtrees(*lateSpender.TxIDChainHash())
+	foundIndex, _, _, _ = stp.locateTxInSubtrees(*lateSpender.TxIDChainHash())
 	require.Equal(t, -1, foundIndex, "the spender of a saved tx must not be in any subtree")
 
 	require.True(t, stp.currentTxMap.Exists(*unrelated.TxIDChainHash()), "an unrelated tx stays in block assembly")
 	require.False(t, stp.removeMap.Exists(*unrelated.TxIDChainHash()), "an unrelated tx is not marked for removal")
 
-	foundIndex, _, _ = stp.locateTxInSubtrees(*unrelated.TxIDChainHash())
+	foundIndex, _, _, _ = stp.locateTxInSubtrees(*unrelated.TxIDChainHash())
 	require.GreaterOrEqual(t, foundIndex, 0, "an unrelated tx stays in the subtrees")
 
 	saved, err := stp.readReorgDeletedTxs(ctx, block.Header.Hash())
@@ -1720,7 +1720,7 @@ func TestRemoveCoinbaseUtxosTakesAVanishedChildOfTheCoinbaseOutOfBlockAssembly(t
 		require.False(t, stp.currentTxMap.Exists(*tx.TxIDChainHash()), "%s must be taken out of block assembly", name)
 		require.True(t, stp.removeMap.Exists(*tx.TxIDChainHash()), "%s must be in the remove map", name)
 
-		foundIndex, _, _ := stp.locateTxInSubtrees(*tx.TxIDChainHash())
+		foundIndex, _, _, _ := stp.locateTxInSubtrees(*tx.TxIDChainHash())
 		require.Equal(t, -1, foundIndex, "%s must not be in any subtree", name)
 	}
 }
@@ -1754,7 +1754,7 @@ func TestRemoveCoinbaseUtxosTakesAVanishedTxOutOfBlockAssembly(t *testing.T) {
 		require.False(t, stp.currentTxMap.Exists(*tx.TxIDChainHash()), "%s must be taken out of block assembly", name)
 		require.True(t, stp.removeMap.Exists(*tx.TxIDChainHash()), "%s must be in the remove map", name)
 
-		foundIndex, _, _ := stp.locateTxInSubtrees(*tx.TxIDChainHash())
+		foundIndex, _, _, _ := stp.locateTxInSubtrees(*tx.TxIDChainHash())
 		require.Equal(t, -1, foundIndex, "%s must not be in any subtree", name)
 	}
 }

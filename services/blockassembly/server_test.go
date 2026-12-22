@@ -1546,7 +1546,7 @@ func TestStoreSubtree_RaceConditionFix(t *testing.T) {
 		subtreeRetryChan := make(chan *subtreeRetrySend, 1000)
 
 		// Start with a full txMap (from setup) then simulate race condition
-		deletedTxsMap := txmap.NewSyncedMap[chainhash.Hash, subtreepkg.TxInpoints]()
+		deletedTxsMap := txmap.NewSyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx]()
 
 		// Simulate race: One transaction is deleted from ParentTxMap during async storage
 		// but saved to deletedTxsMap (this is what the fix does)
@@ -1555,7 +1555,7 @@ func TestStoreSubtree_RaceConditionFix(t *testing.T) {
 		require.True(t, found, "transaction should exist in txMap from setup")
 
 		// Move transaction from ParentTxMap to DeletedTxs (simulating deletion during storage)
-		deletedTxsMap.Set(tx1Hash, *tx1Inpoints)
+		deletedTxsMap.Set(tx1Hash, subtreeprocessor.DeletedTx{Inpoints: *tx1Inpoints})
 		txMap.Delete(tx1Hash)
 
 		// Now tx1 is NOT in ParentTxMap but IS in DeletedTxs
