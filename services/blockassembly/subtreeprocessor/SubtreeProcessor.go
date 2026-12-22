@@ -8467,9 +8467,14 @@ func (stp *SubtreeProcessor) reorgFileFailed(ctx context.Context, block *model.B
 	stp.logger.Errorf("[moveBackBlock:GetSubtrees][%s] the %s file of subtree %s is %s: %v", block.String(), file, subtreeHash.String(), reason, err)
 }
 
-// reorgFileOpenFailure is the reason a subtree store file could not be opened. A storage error is the
-// store failing while it looked, whatever it wraps, so it is not a missing file.
+// reorgFileOpenFailure is the reason a subtree store file could not be opened. A corrupt blob, such
+// as a file with a bad or cut header, is damaged. Any other storage error is the store failing while
+// it looked, whatever it wraps, so it is not a missing file.
 func reorgFileOpenFailure(err error) string {
+	if errors.Is(err, errors.ErrBlobCorrupt) {
+		return lane.ReorgFileDamaged
+	}
+
 	if errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrStorageError) {
 		return lane.ReorgFileMissing
 	}

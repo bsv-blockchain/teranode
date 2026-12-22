@@ -2554,7 +2554,7 @@ func TestMinedStepAtLanesPassesOverMissingReorgFiles(t *testing.T) {
 		// goneAfterExists is a file that goes between Exists and SetDAH, on a store whose SetDAH
 		// says so; the other rows' store accepts a missing file, as the memory and S3 stores do.
 		goneAfterExists bool
-		// belowCheckpoint is where quick validation stores neither file: nothing is counted.
+		// belowCheckpoint is where quick validation stores no positions file: nothing is counted.
 		belowCheckpoint bool
 	}{
 		{name: "no lane positions file", meta: true},
