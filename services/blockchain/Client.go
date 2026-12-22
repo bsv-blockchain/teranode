@@ -749,11 +749,17 @@ func (c *Client) LaneCap(ctx context.Context, target *chainhash.Hash, height uin
 			return nil, errors.NewProcessingError("lane cap grant lane %d first %d is out of range", g.GetLane(), g.GetFirst())
 		}
 
+		// 0 is no hand-out time, not 1970
+		var handedAt time.Time
+		if nanos := g.GetHandedAtNanos(); nanos != 0 {
+			handedAt = time.Unix(0, nanos)
+		}
+
 		grants = append(grants, lane.CapGrant{
 			Lane:     uint8(g.GetLane()),
 			First:    g.GetFirst(),
 			Height:   g.GetHeight(),
-			HandedAt: time.Unix(0, g.GetHandedAtNanos()),
+			HandedAt: handedAt,
 		})
 	}
 

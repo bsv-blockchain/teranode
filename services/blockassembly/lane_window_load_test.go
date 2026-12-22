@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,12 +19,15 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
@@ -1202,11 +1206,9 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		store func(t *testing.T) laneTestStore
-		// readsUntouched: the store reads a record nothing wrote since the cap.
-		readsUntouched bool
 	}{
-		{"utxoset", newLaneUtxosetCopyStore, true},
-		{"aerospike", newLaneAerospikeStore, false},
+		{"utxoset", newLaneUtxosetCopyStore},
+		{"aerospike", newLaneAerospikeStore},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := tc.store(t)
@@ -1276,7 +1278,7 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 			require.True(t, pool.Exists(*child.TxIDChainHash()))
 			require.True(t, pool.Exists(*waitingChild.TxIDChainHash()))
 			require.True(t, pool.Exists(*waiting.TxIDChainHash()), "a child is never loaded without its waiting parent")
-			require.Equal(t, tc.readsUntouched, pool.Exists(*untouched.TxIDChainHash()))
+			require.True(t, pool.Exists(*untouched.TxIDChainHash()), "a waiting record its cap grant does not cap is loaded, however old")
 
 			for _, tx := range []*bt.Tx{p, mined, idle, loser} {
 				require.False(t, pool.Exists(*tx.TxIDChainHash()), "%s is not loaded", tx.TxIDChainHash())
@@ -1510,4 +1512,199 @@ func TestLaneWindowReloadDatesTheEraByLanePosition(t *testing.T) {
 		}, map[uint32]uint32{}, nil)
 		require.ErrorContains(t, err, "lane index cannot read")
 	})
+}
+
+// laneStoreCapClient is laneWindowClient with the cap read from a blockchain store's own leases.
+type laneStoreCapClient struct {
+	laneWindowClient
+	store blockchain_store.Store
+}
+
+func (c laneStoreCapClient) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	return c.store.LaneCap(ctx, target, height)
+}
+
+// A reload at lanes on Aerospike, under the cap of real leases, loads every waiting transaction its
+// lane's cap grant does not cap, however long ago it was written, and no child without its parent.
+func TestLaneWindowReloadUnderARealCap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs an Aerospike container")
+	}
+
+	for _, check := range []bool{true, false} {
+		t.Run(fmt.Sprintf("parent check %v", check), func(t *testing.T) {
+			ctx := t.Context()
+			store := newLaneAerospikeStore(t)
+
+			bcURL, err := url.Parse("sqlitememory://")
+			require.NoError(t, err)
+
+			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, bcURL, laneShadowSettings(t))
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = bc.Close(context.Background()) })
+
+			withDB, ok := bc.(interface{ GetDB() *usql.DB })
+			require.True(t, ok)
+
+			sqlExec := func(query string, args ...any) {
+				_, execErr := withDB.GetDB().ExecContext(ctx, query, args...)
+				require.NoError(t, execErr)
+			}
+			sqlTime := func(at time.Time) string { return at.UTC().Format("2006-01-02 15:04:05.000") }
+
+			target := storeLaneTestChain(t, bc, 100, time.Now().Add(time.Hour))
+
+			open := func(holder string) (lane.LeaseID, lane.Grant) {
+				id, g, _, openErr := bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: holder, Height: 49, GrantMin: 10, CloseAfter: time.Minute})
+				require.NoError(t, openErr)
+
+				return id, g
+			}
+
+			// A process that is gone before the cap time, and the one still running.
+			goneID, gone := open("gone@test")
+			id, g := open("validator@test")
+			last := g.Last
+
+			renew := func(height uint32) {
+				next, granted, _, closed, renewErr := bc.RenewLaneLease(ctx, blockchainoptions.LaneLeaseRenew{Lease: id, Lane: g.Lane, WantGrant: true, GrantMin: 10, Height: height, CurrentLast: last})
+				require.NoError(t, renewErr)
+				require.True(t, granted)
+				require.False(t, closed)
+
+				last = next.Last
+			}
+			renew(49)
+			renew(49)
+
+			// Well apart from the records' update times, which the Aerospike server's clock stamps.
+			handedAt := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+			sqlExec(`UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, sqlTime(handedAt), int(g.Lane))
+			sqlExec(`UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, sqlTime(handedAt.Add(-2*time.Hour)), int(gone.Lane))
+
+			// at is the live lane's position n places into its first grant of 10.
+			at := func(n uint64) uint64 { return lane.Pack(g.Lane, g.First+n) }
+			put := func(tx *bt.Tx, height uint32, pos, parent uint64) *bt.Tx {
+				_, _, putErr := store.SpendAndCreate(ctx, tx, height, utxo.WithLanePosition(pos), utxo.WithParentLanePositions([]uint64{parent}))
+				require.NoError(t, putErr)
+
+				return tx
+			}
+			spend := func(parent *bt.Tx, vout uint32) *bt.Tx {
+				tx := bt.NewTx()
+				require.NoError(t, tx.From(parent.TxID(), vout, parent.Outputs[vout].LockingScript.String(), parent.Outputs[vout].Satoshis))
+				require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", parent.Outputs[vout].Satoshis/2))
+
+				return tx
+			}
+
+			// Block 40 took root, whose outputs the transactions below spend.
+			root := laneTestTx(t, 400)
+			for range 8 {
+				require.NoError(t, root.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 100_000))
+			}
+
+			_, _, err = store.SpendAndCreate(ctx, root, 40, utxo.WithCreateOnly(), utxo.WithLanePosition(at(1)), utxo.WithParentLanePositions([]uint64{laneWindowParentPos}))
+			require.NoError(t, err)
+
+			// Before the cap time. The lane's cap grant is its second, so position 4 is capped.
+			capped := put(spend(root, 2), 50, at(4), at(1))
+			untouched := put(spend(root, 3), 50, at(14), at(1))
+			parent := put(spend(root, 4), 50, at(15), at(1))
+
+			// More outputs than one Aerospike record holds, so a spend of output 200 writes another
+			// record and leaves the main one's update time.
+			big := spend(root, 5)
+			for range 299 {
+				require.NoError(t, big.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 100))
+			}
+
+			put(big, 50, at(16), at(1))
+
+			// Written after the live lane's cap grant was handed out, so inside the window.
+			abandoned := put(spend(root, 6), 50, lane.Pack(gone.Lane, gone.First), at(1))
+
+			_, err = bc.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: goneID, Lane: gone.Lane, LastTaken: gone.First, Handover: true})
+			require.NoError(t, err)
+
+			capTime := time.Now().Add(time.Second)
+			sqlExec(`UPDATE blocks SET inserted_at = $1`, sqlTime(capTime))
+			time.Sleep(time.Until(capTime) + time.Second)
+
+			renew(95)
+
+			fresh := put(spend(root, 7), 55, at(24), at(1))
+			child := put(spend(parent, 0), 55, at(25), at(15))
+			bigChild := put(spend(big, 200), 55, at(26), at(16))
+
+			// The spend of output 200 left big's main record as old as the untouched one's; the spend of
+			// parent's output 0 wrote parent again.
+			lastUpdate, ok := utxo.As[utxo.LaneLastUpdateReader](store)
+			require.True(t, ok)
+
+			for name, old := range map[string]struct {
+				tx     *bt.Tx
+				before bool
+			}{"untouched": {untouched, true}, "big": {big, true}, "parent": {parent, false}} {
+				at, lutErr := lastUpdate.LaneLastUpdate(ctx, *old.tx.TxIDChainHash())
+				require.NoError(t, lutErr)
+				require.Equal(t, old.before, at.Before(capTime), "%s was last updated at %s, cap time %s", name, at, capTime)
+			}
+
+			c, err := bc.LaneCap(ctx, target, 60)
+			require.NoError(t, err)
+
+			caps := laneCapGrants(c)
+			require.Len(t, caps, 2)
+			require.Equal(t, g.First+10, caps[g.Lane].First)
+			require.Equal(t, gone.First+1, caps[gone.Lane].First, "a lane whose only lease closed before the cap time is capped whole")
+			require.True(t, caps[gone.Lane].HandedAt.IsZero(), "it gives the window no start: %s", caps[gone.Lane].HandedAt)
+			require.True(t, handedAt.Equal(laneWindowStart(c)), "the window starts at the live lane's cap grant, %s, not %s", handedAt, laneWindowStart(c))
+
+			idx := lane.NewIndex(lanetest.Depth)
+			for h := uint32(1); h <= 100; h++ {
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)},
+					laneWindowRows(t, h, map[uint32]map[uint8][]uint64{40: {g.Lane: {g.First + 1}}})))
+			}
+
+			require.NoError(t, idx.SetTip(laneTestHash(100)))
+
+			ba, _, cleanup := setupDiskSortTest(t)
+			t.Cleanup(cleanup)
+
+			ba.utxoStore = store
+			ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
+			ba.settings.BlockAssembly.OnRestartValidateParentChain = check
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			ba.settings.UtxoStore.UnminedTxRetention = 40
+			ba.blockchainClient = laneStoreCapClient{laneWindowClient: laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(1, 100)}, store: bc}
+
+			header, _, err := bc.GetBlockHeader(ctx, target)
+			require.NoError(t, err)
+			ba.setBestBlockHeader(header, 100)
+
+			view := laneReloadIndexView
+			laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
+
+			t.Cleanup(func() { laneReloadIndexView = view })
+
+			for reload := 1; reload <= 2; reload++ {
+				require.NoError(t, ba.loadUnminedTransactions(ctx, false))
+
+				pool := ba.subtreeProcessor.GetCurrentTxMap()
+
+				for name, tx := range map[string]*bt.Tx{"untouched": untouched, "parent": parent, "child": child, "big": big, "bigChild": bigChild, "fresh": fresh} {
+					require.True(t, pool.Exists(*tx.TxIDChainHash()), "reload %d: %s is loaded", reload, name)
+				}
+
+				for name, tx := range map[string]*bt.Tx{"root": root, "capped": capped, "abandoned": abandoned} {
+					require.False(t, pool.Exists(*tx.TxIDChainHash()), "reload %d: %s is not loaded", reload, name)
+				}
+
+				require.True(t, laneWindowLocked(t, store, *capped.TxIDChainHash()), "a capped record is locked")
+				require.True(t, laneWindowLocked(t, store, *abandoned.TxIDChainHash()), "a record of the abandoned lane is capped, so locked")
+			}
+		})
+	}
 }

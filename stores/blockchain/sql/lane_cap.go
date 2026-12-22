@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -17,11 +18,11 @@ import (
 const capGrantPage = 256
 
 // laneCapGrantSQL reads a lane's hand-out rows below a position, newest first, through the
-// primary key (lane, first). lane_handout has no index on time, so the walk goes down the key and
-// stops one row past the first row handed out before the cap time: it reads the grants newer than
-// that row, and at most one page of capGrantPage rows past them. It skips a seed's grant: a row at
-// height 0 whose holder starts with lane.SeedHolderPrefix, compared case for case on both engines.
-var laneCapGrantSQL = fmt.Sprintf(`SELECT first, height, handed_at FROM lane_handout WHERE lane = $1 AND first < $2 AND NOT (height = 0 AND substr(holder, 1, %d) = $4) ORDER BY first DESC LIMIT $3`, len(lane.SeedHolderPrefix))
+// primary key (lane, first), each with the close of its lease when it has one. lane_handout has no
+// index on time, so the walk goes down the key and stops where laneCapGrant finds the cap, reading
+// at most one page of capGrantPage rows past that row. It skips a seed's grant: a row at height 0
+// whose holder starts with lane.SeedHolderPrefix, compared case for case on both engines.
+var laneCapGrantSQL = fmt.Sprintf(`SELECT h.first, h.last, h.height, h.handed_at, h.lease_id, c.kind, c.last, c.closed_at FROM lane_handout h LEFT JOIN lane_close c ON c.lease_id = h.lease_id WHERE h.lane = $1 AND h.first < $2 AND NOT (h.height = 0 AND substr(h.holder, 1, %d) = $4) ORDER BY h.first DESC LIMIT $3`, len(lane.SeedHolderPrefix))
 
 // laneGrantAtOrAboveSQL finds any one hand-out row at or above a height.
 const laneGrantAtOrAboveSQL = `SELECT lane, first, height FROM lane_handout WHERE height >= $1 LIMIT 1`
@@ -329,21 +330,37 @@ func (s *SQL) readLaneCapBlocks(ctx context.Context, blocks map[int64]laneCapBlo
 // capTime, when no block at or above the cap height was stored, so the tip was below it. So every
 // position below G_{j-2} was taken below the cap height, whatever the tip did after. The cap grant
 // is G_{j-2}; a lane with no G_{j-2} gets First lane.FirstPosition, which caps nothing. Rows are
-// recorded by rising first, so the walk stops at the second row handed out before capTime. Its
-// Height and HandedAt are the lowest of every row the walk read, from G_{j-2}, or the lane's first
-// grant when there is none, up to the newest. The walk never reads a seed's grant
+// recorded by rising first, so the walk stops at the second row handed out before capTime.
+//
+// It stops sooner at a row whose lease closed before capTime. A process stops taking a lease's
+// positions before the lease closes, and a lane's leases never overlap, so everything taken under
+// that row or an older one was taken below the cap height. The cap then starts at the first of the
+// row above, the oldest of a newer lease. When the lease is the lane's newest, the lane is capped
+// whole: First is one above the last position the lease can have given out, which is its newest row's
+// last when it lapsed or reported a position not in 1 to that last, its reported last taken position
+// when it released, and one below its oldest row's first when it released having taken none; never
+// above lane.MaxPosition. A lane that gave out lane.MaxPosition keeps that one position, so it is not
+// capped whole. The lane's next lease starts at or above First (handoverFrom).
+//
+// Height and HandedAt are the lowest of the rows the cap starts in and above: those read, less the
+// closed lease's row the walk stopped at and any below it. When the lane's newest lease closed before
+// capTime there is no such row: Height is the newest row's, and HandedAt is zero, or the newest row's
+// when the lane gave out lane.MaxPosition. The walk never reads a seed's grant
 // (laneCapGrantSQL), so it returns false for a lane with no other hand-out.
 func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lane.CapGrant, bool, error) {
 	var (
 		g = lane.CapGrant{Lane: l, First: lane.FirstPosition, Height: math.MaxUint32}
-		// belowRead and cutRead are set once the walk has read G_{j-1} and G_{j-2}.
-		belowRead, cutRead bool
-		read               int
+		// belowRead is set once the walk has read G_{j-1}, and done once it has the cap.
+		belowRead, done bool
+		// emptyLease is set while the walk goes down the rows of the lane's newest lease, which closed
+		// before capTime having taken nothing, to its oldest.
+		emptyLease []byte
+		read       int
 	)
 
 	before := int64(math.MaxInt64)
 
-	for !cutRead {
+	for !done {
 		rows, err := s.db.QueryContext(ctx, laneCapGrantSQL, int(l), before, capGrantPage, lane.SeedHolderPrefix)
 		if err != nil {
 			return g, false, errors.NewStorageError("read lane %d hand-outs", l, err)
@@ -351,44 +368,75 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lan
 
 		n := 0
 
-		for rows.Next() {
+		for !done && rows.Next() {
 			var (
-				first, h int64
-				handedAt time.Time
+				first, last, h int64
+				handedAt       time.Time
+				leaseID        []byte
+				kind           sql.NullString
+				closeLast      sql.NullInt64
+				closedAt       sql.NullTime
 			)
 
-			if err = rows.Scan(&first, &h, &handedAt); err != nil {
+			if err = rows.Scan(&first, &last, &h, &handedAt, &leaseID, &kind, &closeLast, &closedAt); err != nil {
 				_ = rows.Close()
 
 				return g, false, errors.NewStorageError("scan lane %d hand-out", l, err)
 			}
 
-			if first <= 0 || first > int64(lane.MaxPosition) || h < 0 || h > math.MaxUint32 {
+			if first <= 0 || first > int64(lane.MaxPosition) || last <= 0 || last > int64(lane.MaxPosition) || h < 0 || h > math.MaxUint32 {
 				_ = rows.Close()
 
-				return g, false, errors.NewProcessingError("lane %d hand-out at height %d holds out-of-range values (first position %d)", l, h, first)
+				return g, false, errors.NewProcessingError("lane %d hand-out at height %d holds out-of-range values (first position %d, last %d)", l, h, first, last)
 			}
 
 			n++
-			read++
-			before = first
-			g.Height = min(g.Height, uint32(h))
-
-			if g.HandedAt.IsZero() || handedAt.Before(g.HandedAt) {
-				g.HandedAt = handedAt
-			}
 
 			switch {
-			case !belowRead && !handedAt.Before(capTime):
-			case !belowRead:
-				belowRead = true
+			case emptyLease != nil:
+				if done = !bytes.Equal(leaseID, emptyLease); !done {
+					g.First = uint64(first)
+				}
+			case closedAt.Valid && closedAt.Time.Before(capTime):
+				switch {
+				case read > 0:
+					// the rows read are newer leases': the cap starts at the oldest of them
+					g.First, done = uint64(before), true
+				case kind.String == closeClean && closeLast.Int64 == 0:
+					g.First, g.Height, emptyLease = uint64(first), uint32(h), leaseID
+				default:
+					// a lapsed lease, or a release reporting a position its newest grant does not reach, can
+					// have given out every position of that grant
+					taken := last
+					if kind.String == closeClean && closeLast.Int64 > 0 && closeLast.Int64 < last {
+						taken = closeLast.Int64
+					}
+
+					g.First, g.Height, done = uint64(min(taken+1, int64(lane.MaxPosition))), uint32(h), true
+
+					if taken == int64(lane.MaxPosition) {
+						// no First is above the lane's last position, so the cap keeps it and the window must read it
+						g.HandedAt = handedAt
+					}
+				}
 			default:
-				g.First, cutRead = uint64(first), true
+				g.Height = min(g.Height, uint32(h))
+
+				if g.HandedAt.IsZero() || handedAt.Before(g.HandedAt) {
+					g.HandedAt = handedAt
+				}
+
+				switch {
+				case !belowRead && !handedAt.Before(capTime):
+				case !belowRead:
+					belowRead = true
+				default:
+					g.First, done = uint64(first), true
+				}
 			}
 
-			if cutRead {
-				break
-			}
+			read++
+			before = first
 		}
 
 		closeErr := rows.Close()
