@@ -837,9 +837,11 @@ func TestReorgReturnsEachTxWithTheParentsAndPositionOfItsSubtreeFiles(t *testing
 		fast      bool
 		ownBlock  bool
 		refuseOne bool // one tx in the middle of the block has a parent already kept out
+		toCheck   bool // the lost block's subtrees are stored only as FileTypeSubtreeToCheck
 		tweak     func(cfg *reorgScenarioConfig)
 	}{
 		{name: "slow path, a peer's block", step: lanes},
+		{name: "slow path, the lost block's subtrees stored only as to-check", step: lanes, toCheck: true},
 		{name: "slow path, our own block", step: lanes, ownBlock: true},
 		{name: "fast path, a peer's block", step: lanes, fast: true, tweak: laterSubtrees},
 		{name: "fast path, our own block", step: lanes, fast: true, ownBlock: true, tweak: laterSubtrees},
@@ -855,6 +857,15 @@ func TestReorgReturnsEachTxWithTheParentsAndPositionOfItsSubtreeFiles(t *testing
 			}
 
 			sc := newReorgScenario(t, cfg)
+
+			if tc.toCheck {
+				for _, root := range sc.lost.Subtrees {
+					data, err := sc.blobStore.Get(t.Context(), root[:], fileformat.FileTypeSubtree)
+					require.NoError(t, err)
+					require.NoError(t, sc.blobStore.Set(t.Context(), root[:], fileformat.FileTypeSubtreeToCheck, data))
+					require.NoError(t, sc.blobStore.Del(t.Context(), root[:], fileformat.FileTypeSubtree))
+				}
+			}
 
 			// the pool keeps the position it has for a tx already pending
 			pending := sc.hashSet(sc.pendingIDs)

@@ -32,6 +32,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,9 +87,11 @@ type failedForkReorgBA struct {
 
 // atLanes puts the fixture at utxostore_laneMigration lanes with
 // blockassembly_storeTxInpointsForSubtreeMeta off and block assembly's subtrees 4 nodes long. Each
-// record has a lane position, A holds moreInA more txs beside a1, and a reset can reload.
+// record has a lane position, A holds moreInA more txs beside a1, and a reset can reload. fastPath
+// is blockassembly_reorgFastPath.
 type atLanes struct {
-	moreInA int
+	moreInA  int
+	fastPath bool
 }
 
 // newTestTx builds a record-ready transaction, distinct per tag.
@@ -197,6 +200,7 @@ func newFailedForkReorgBA(t *testing.T, lanes ...atLanes) *failedForkReorgBA {
 		tSettings.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
 		tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
 		tSettings.BlockAssembly.UseDynamicSubtreeSize = false
+		tSettings.BlockAssembly.ReorgFastPath = lanes[0].fastPath
 	}
 
 	utxoStoreURL, err := url.Parse("sqlitememory:///test")
@@ -734,58 +738,93 @@ func TestForkReorgAtLanes_AFaultySubtreeFileEndsInAResetThatRecoversThePool(t *t
 	}
 }
 
+// fastPathApplied reads teranode_subtreeprocessor_reorg_fast_path_applied_total.
+func fastPathApplied(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_subtreeprocessor_reorg_fast_path_applied_total" {
+			return family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+
+	require.FailNow(t, "the fast path counter is not registered")
+
+	return 0
+}
+
 // At lanes the subtrees a fork reorg rebuilds from the moved-back block's files are stored with
 // each tx's own lane position, which is what the next reorg reads.
 func TestForkReorgAtLanes_StoresTheRebuiltSubtreesWithEachTxsPosition(t *testing.T) {
-	f := newFailedForkReorgBA(t, atLanes{moreInA: 6})
+	for _, tc := range []struct {
+		name string
+		fast bool
+	}{{"slow path", false}, {"fast path", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFailedForkReorgBA(t, atLanes{moreInA: 6, fastPath: tc.fast})
 
-	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
-		s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
-	})
-	server.subtreeStore = f.blob
-	retries := make(chan *subtreeRetrySend, 100)
+			server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
+				s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+				s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
+			})
+			server.subtreeStore = f.blob
+			retries := make(chan *subtreeRetrySend, 100)
 
-	store := func(req subtreeprocessor.NewSubtreeRequest) {
-		if _, done, err := server.storeSubtreeData(context.Background(), req, retries); err == nil {
-			<-done
-		}
-	}
-	f.onRequest.Store(&store)
+			store := func(req subtreeprocessor.NewSubtreeRequest) {
+				if _, done, err := server.storeSubtreeData(context.Background(), req, retries); err == nil {
+					<-done
+				}
+			}
+			f.onRequest.Store(&store)
 
-	require.NoError(t, f.ba.moveToBlock(t.Context(), f.forkF2, f.meta(t, f.forkF2)))
-
-	chained := f.stp.GetChainedSubtrees()
-	require.NotEmpty(t, chained)
-
-	stored := 0
-
-	for _, st := range chained {
-		require.NotEqual(t, *f.aSubtreeKey, *st.RootHash(), "not the file the fixture wrote")
-
-		var data []byte
-
-		require.Eventually(t, func() bool {
-			var err error
-
-			data, err = f.blob.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
-
-			return err == nil
-		}, 10*time.Second, 10*time.Millisecond, "the positions file of subtree %s", st.RootHash())
-
-		positions, err := lane.SubtreePositionsFor(data, st)
-		require.NoError(t, err)
-
-		for i, node := range st.Nodes {
-			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
-				continue
+			// the fast path declines a winning block with no subtrees, as F2 is, so its row stops at F
+			target, want := f.forkF2, 0.0
+			if tc.fast {
+				target, want = f.forkF, 1
 			}
 
-			require.Equal(t, f.positionOf[node.Hash], positions[i], "tx %s", node.Hash)
+			applied := fastPathApplied(t)
 
-			stored++
-		}
+			require.NoError(t, f.ba.moveToBlock(t.Context(), target, f.meta(t, target)))
+
+			require.Equal(t, want, fastPathApplied(t)-applied, "fork reorgs applied by the fast path")
+
+			chained := f.stp.GetChainedSubtrees()
+			require.NotEmpty(t, chained)
+
+			stored := 0
+
+			for _, st := range chained {
+				require.NotEqual(t, *f.aSubtreeKey, *st.RootHash(), "not the file the fixture wrote")
+
+				var data []byte
+
+				require.Eventually(t, func() bool {
+					var err error
+
+					data, err = f.blob.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions)
+
+					return err == nil
+				}, 10*time.Second, 10*time.Millisecond, "the positions file of subtree %s", st.RootHash())
+
+				positions, err := lane.SubtreePositionsFor(data, st)
+				require.NoError(t, err)
+
+				for i, node := range st.Nodes {
+					if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+						continue
+					}
+
+					require.Equal(t, f.positionOf[node.Hash], positions[i], "tx %s", node.Hash)
+
+					stored++
+				}
+			}
+
+			require.GreaterOrEqual(t, stored, 3)
+		})
 	}
-
-	require.GreaterOrEqual(t, stored, 3)
 }

@@ -1,19 +1,27 @@
 package blockassembly
 
 import (
+	"context"
 	"encoding/binary"
 	"math/rand"
+	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -367,12 +375,9 @@ func diskPositionsAndInpoints(diskMap *subtreeprocessor.DiskTxMap, subtree *subt
 	return inpointsBytes, positions, true
 }
 
-// benchmarkDiskSubtreeMeta measures building a subtree's meta from the on-disk
-// tx map, reading the oldest records, which Flush has written to the log files.
-func benchmarkDiskSubtreeMeta(b *testing.B) {
-	dir := b.TempDir()
-
-	diskMap, err := subtreeprocessor.NewDiskTxMap(subtreeprocessor.DiskTxMapOptions{BasePaths: []string{dir}})
+// newDiskBenchMap returns an on-disk tx map of diskBenchTxs transactions, flushed to its log files.
+func newDiskBenchMap(b *testing.B) *subtreeprocessor.DiskTxMap {
+	diskMap, err := subtreeprocessor.NewDiskTxMap(subtreeprocessor.DiskTxMapOptions{BasePaths: []string{b.TempDir()}})
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, diskMap.Close()) })
 
@@ -386,6 +391,14 @@ func benchmarkDiskSubtreeMeta(b *testing.B) {
 
 	require.NoError(b, diskMap.Flush())
 	require.NoError(b, diskMap.TakeErr())
+
+	return diskMap
+}
+
+// benchmarkDiskSubtreeMeta measures building a subtree's meta from the on-disk
+// tx map, reading the oldest records, which Flush has written to the log files.
+func benchmarkDiskSubtreeMeta(b *testing.B) {
+	diskMap := newDiskBenchMap(b)
 
 	ba := &BlockAssembly{logger: ulogger.TestLogger{}}
 	build := func(subtree *subtreepkg.Subtree) bool {
@@ -616,4 +629,194 @@ func BenchmarkBuildSubtreeMeta(b *testing.B) {
 
 		benchmarkDiskSubtreeMeta(b)
 	})
+}
+
+type storeStepTotals struct {
+	count uint64
+	sum   float64
+}
+
+// storeStepTimes reads teranode_blockassembly_subtree_store_step_seconds by step.
+func storeStepTimes(tb testing.TB) map[string]storeStepTotals {
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(tb, err)
+
+	steps := make(map[string]storeStepTotals)
+
+	for _, family := range families {
+		if family.GetName() != "teranode_blockassembly_subtree_store_step_seconds" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			for _, label := range m.GetLabel() {
+				if label.GetName() == "step" {
+					steps[label.GetValue()] = storeStepTotals{m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()}
+				}
+			}
+		}
+	}
+
+	return steps
+}
+
+// BenchmarkStoreSubtree times storeSubtreeData, from the call until the subtree file is stored, with
+// the on-disk tx map and a file blob store. ns/op and stored_max_ms end at a row's last subtree,
+// stored_mean_ms is per subtree, all_done_ms includes the meta, <step>_ms is from the step histogram.
+func BenchmarkStoreSubtree(b *testing.B) {
+	if testing.Short() {
+		b.Skip("8M transactions on disk and 1M-node subtrees; skipped in -short")
+	}
+
+	diskMap := newDiskBenchMap(b)
+
+	subtrees := make([]*subtreepkg.Subtree, 4)
+	bitmaps := make([]lane.SubtreeBitmaps, len(subtrees))
+
+	for k := range subtrees {
+		first := k * diskBenchLeaves
+		subtrees[k] = diskBenchSubtree(b, first, diskBenchLeaves)
+
+		builder := lane.NewBitmapsBuilder()
+		for i := first; i < first+diskBenchLeaves; i++ {
+			builder.Add(diskBenchPosition(i))
+		}
+
+		bitmaps[k] = builder.Subtree(*subtrees[k].RootHash())
+	}
+
+	const (
+		off   = settings.LaneMigrationOff
+		lanes = settings.LaneMigrationLanes
+	)
+
+	subtreeOnly := []fileformat.FileType{fileformat.FileTypeSubtree}
+	withMeta := []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree}
+	laneFiles := []fileformat.FileType{fileformat.FileTypeSubtreeLanePositions, fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeSubtree}
+
+	for _, c := range []struct {
+		name        string
+		migration   settings.LaneMigration
+		metaSetting bool // blockassembly_storeTxInpointsForSubtreeMeta
+		atOnce      int
+		files       []fileformat.FileType
+	}{
+		{"off_meta_off", off, false, 1, subtreeOnly},
+		{"lanes", lanes, false, 1, laneFiles},
+		{"off_meta_on", off, true, 1, withMeta},
+		{"lanes_four_at_once", lanes, false, 4, laneFiles},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			ctx, cancel := context.WithCancel(context.Background())
+
+			// setupServerWithContext wants a *testing.T, whose cleanups never run here, as in
+			// BenchmarkReorgStoreStage
+			server, _ := setupServerWithContext(&testing.T{}, ctx, func(s *settings.Settings) {
+				s.UtxoStore.LaneMigration = c.migration
+				s.BlockAssembly.StoreTxInpointsForSubtreeMeta = c.metaSetting
+			})
+
+			defer func() {
+				cancel()
+				_ = server.Stop(context.Background())
+				server.blockAssembler.Wait()
+			}()
+
+			// checksum=false as in settings.conf's subtreestore
+			storeURL, err := url.Parse("file://" + b.TempDir() + "?checksum=false")
+			require.NoError(b, err)
+
+			store, err := blob.NewStore(server.logger, storeURL, options.WithBlobDeletionScheduler(noDeletionScheduler{}))
+			require.NoError(b, err)
+
+			server.subtreeStore = store
+
+			// as the subtree processor does when it seals a subtree
+			if c.migration == lanes {
+				for k := range c.atOnce {
+					server.ownLaneBitmaps.KeepLaneBitmaps(bitmaps[k], 0)
+				}
+			}
+
+			var (
+				retries                  = make(chan *subtreeRetrySend, len(subtrees))
+				stored                   = make([]time.Duration, c.atOnce)
+				storedOK                 = make([]bool, c.atOnce)
+				storeErrs                = make([]error, c.atOnce)
+				allDone                  = make([]<-chan struct{}, c.atOnce)
+				storedSum, slowest, done time.Duration
+				before                   = storeStepTimes(b)
+			)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.StopTimer()
+
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+
+				b.StartTimer()
+
+				start := time.Now()
+
+				for k := range c.atOnce {
+					wg.Go(func() {
+						subtreeDone, all, err := server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: subtrees[k], ParentTxMap: diskMap}, retries)
+						if storeErrs[k], allDone[k] = err, all; err != nil {
+							return
+						}
+
+						storedOK[k] = <-subtreeDone
+						stored[k] = time.Since(start)
+					})
+				}
+
+				wg.Wait()
+				b.StopTimer()
+
+				for k := range c.atOnce {
+					require.NoError(b, storeErrs[k])
+					require.True(b, storedOK[k])
+					<-allDone[k]
+
+					storedSum += stored[k]
+				}
+
+				done += time.Since(start)
+				slowest += slices.Max(stored)
+
+				require.Empty(b, retries)
+
+				for _, subtree := range subtrees[:c.atOnce] {
+					root := subtree.RootHash()[:]
+
+					for _, fileType := range laneFiles {
+						exists, err := store.Exists(ctx, root, fileType)
+						require.NoError(b, err)
+						require.Equal(b, slices.Contains(c.files, fileType), exists, "file %s", fileType)
+					}
+
+					for _, fileType := range c.files {
+						require.NoError(b, store.Del(ctx, root, fileType))
+					}
+				}
+			}
+
+			require.NoError(b, diskMap.TakeErr())
+
+			perOp := func(total time.Duration, ops int) float64 {
+				return total.Seconds() * 1e3 / float64(ops)
+			}
+
+			b.ReportMetric(perOp(storedSum, b.N*c.atOnce), "stored_mean_ms")
+			b.ReportMetric(perOp(slowest, b.N), "stored_max_ms")
+			b.ReportMetric(perOp(done, b.N), "all_done_ms")
+
+			for step, after := range storeStepTimes(b) {
+				if count := after.count - before[step].count; count > 0 {
+					b.ReportMetric((after.sum-before[step].sum)*1e3/float64(count), step+"_ms")
+				}
+			}
+		})
+	}
 }
