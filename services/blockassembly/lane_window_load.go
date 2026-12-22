@@ -337,7 +337,7 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 		// utxoset, one created below the scan height and not carried), so those it did not return are
 		// read by hash.
 		if unseen := l.unseenPoolable(); l.err == nil && len(unseen) > 0 {
-			b.logger.Infof("[loadUnminedTransactions] the lane window did not return %d of the transactions of skipped fork blocks the pool lacks, reading them by hash", len(unseen))
+			b.logger.Infof("[loadUnminedTransactions] the lane window did not return %d transactions of skipped fork blocks, reading them by hash", len(unseen))
 
 			var only utxo.LaneWindowStats
 

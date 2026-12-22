@@ -4889,7 +4889,7 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 				require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
 
 				if tc.markWritesNothing {
-					require.Equal(t, 1, fork.log.count("the lane window did not return 1 of the transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
+					require.Equal(t, 1, fork.log.count("the lane window did not return 1 transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
 					require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 					require.Empty(t, ba.skippedForkPoolable, "the load that read Y by hash cleared it")
 				}
