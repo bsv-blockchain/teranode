@@ -2554,11 +2554,14 @@ func TestMinedStepAtLanesPassesOverMissingReorgFiles(t *testing.T) {
 		// goneAfterExists is a file that goes between Exists and SetDAH, on a store whose SetDAH
 		// says so; the other rows' store accepts a missing file, as the memory and S3 stores do.
 		goneAfterExists bool
+		// belowCheckpoint is where quick validation stores neither file: nothing is counted.
+		belowCheckpoint bool
 	}{
 		{name: "no lane positions file", meta: true},
 		{name: "no meta file", positions: true},
 		{name: "neither"},
 		{name: "gone between Exists and SetDAH", meta: true, goneAfterExists: true},
+		{name: "below the checkpoint", meta: true, belowCheckpoint: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newReorgFilesBlock(t, "REORG_MISSING_"+c.name)
@@ -2582,6 +2585,10 @@ func TestMinedStepAtLanesPassesOverMissingReorgFiles(t *testing.T) {
 			f.retentions(5, 5, 0)
 			f.atLanes(t)
 
+			if c.belowCheckpoint {
+				f.bv.settings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{0x01}}}
+			}
+
 			if c.goneAfterExists {
 				store := &reorgFileCallStore{Store: f.bv.subtreeStore}
 				store.claimExists.Store(true)
@@ -2596,12 +2603,18 @@ func TestMinedStepAtLanesPassesOverMissingReorgFiles(t *testing.T) {
 
 			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
 			require.True(t, f.minedSet(t))
+
+			wantWarnings := 1
+			if c.belowCheckpoint {
+				wantWarnings = 0
+			}
+
 			require.Len(t, slices.DeleteFunc(slices.Clone(warns.warnings), func(w string) bool {
 				return !strings.Contains(w, "files a reorg needs are missing")
-			}), 1, "one warning for the block")
+			}), wantWarnings, "at most one warning for the block")
 
 			missing := func(there bool) float64 {
-				if there {
+				if there || c.belowCheckpoint {
 					return 0
 				}
 
@@ -2619,8 +2632,8 @@ func TestMinedStepAtLanesPassesOverMissingReorgFiles(t *testing.T) {
 	}
 }
 
-// Only a block a reorg can undo at lanes has its reorg files looked at: not one at or below the
-// highest checkpoint, an invalid one, a run that unmarks it, or a step below lanes.
+// Only a block a reorg can undo at lanes has its reorg files looked at: not an invalid one, a run
+// that unmarks it, or a step below lanes. A block below the checkpoint can be undone while syncing.
 func TestMinedStepLeavesReorgFilesAlone(t *testing.T) {
 	ctx := context.Background()
 
@@ -2631,7 +2644,7 @@ func TestMinedStepLeavesReorgFilesAlone(t *testing.T) {
 		run       func(t *testing.T, f reorgFilesBlock) error
 	}{
 		{name: "lanes, the control", migration: settings.LaneMigrationLanes, looks: true},
-		{name: "below the checkpoint", migration: settings.LaneMigrationLanes, run: func(t *testing.T, f reorgFilesBlock) error {
+		{name: "below the checkpoint", migration: settings.LaneMigrationLanes, looks: true, run: func(t *testing.T, f reorgFilesBlock) error {
 			params := *f.bv.settings.ChainCfgParams
 			params.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{0x01}}}
 			f.bv.settings.ChainCfgParams = &params

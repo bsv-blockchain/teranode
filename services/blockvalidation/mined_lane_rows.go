@@ -602,16 +602,12 @@ var reorgFiles = [...]struct {
 // keepReorgFiles moves the deletion of the reorgFiles of block's subtrees to reorgFileKeepHeight.
 // Their first deletion height is counted from when the subtree was stored, which can be many blocks
 // before a block takes it. The move is extend-only, so a later deletion or a permanent file is left
-// alone. An invalid block, a run that unmarks the block, and a block at or below the highest
-// checkpoint, which no reorg undoes, are passed over. A missing file is allowed, since subtrees
-// stored before the upgrade have none: it is counted, and warned about once for the block. Any
-// other failure is returned, so mined_set stays unset and the retry runs the step again.
+// alone. An invalid block and a run that unmarks the block are passed over. A missing file is allowed,
+// since subtrees stored before the upgrade have none: it is counted, and warned about once for the
+// block, except at or below the highest checkpoint, where quick validation stores none. Any other
+// failure is returned, so mined_set stays unset and the retry runs the step again.
 func (u *BlockValidation) keepReorgFiles(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool) error {
 	if unsetMined || meta.Invalid {
-		return nil
-	}
-
-	if u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
 		return nil
 	}
 
@@ -663,6 +659,10 @@ func (u *BlockValidation) keepReorgFiles(ctx context.Context, block *model.Block
 
 	if err := group.Wait(); err != nil {
 		return err
+	}
+
+	if u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
+		return nil
 	}
 
 	// Counted only when no file failed, so an attempt that fails here counts nothing.
