@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"maps"
+	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -16,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"golang.org/x/sync/errgroup"
 )
 
 // storeMinedLaneRows is the mined step's lane part, at utxostore_laneMigration shadow: it inserts the
@@ -584,4 +587,113 @@ func (u *BlockValidation) subtreeFilePermanent(ctx context.Context, hash *chainh
 	}
 
 	return !scheduled, nil
+}
+
+// reorgFiles are the files of a subtree a reorg undoes a block from at utxostore_laneMigration
+// lanes, with the file label each is counted under.
+var reorgFiles = [...]struct {
+	fileType fileformat.FileType
+	label    string
+}{
+	{fileformat.FileTypeSubtreeLanePositions, lane.ReorgFilePositions},
+	{fileformat.FileTypeSubtreeMeta, lane.ReorgFileMeta},
+}
+
+// keepReorgFiles moves the deletion of the reorgFiles of block's subtrees to reorgFileKeepHeight.
+// Their first deletion height is counted from when the subtree was stored, which can be many blocks
+// before a block takes it. The move is extend-only, so a later deletion or a permanent file is left
+// alone. An invalid block, a run that unmarks the block, and a block at or below the highest
+// checkpoint, which no reorg undoes, are passed over. A missing file is allowed, since subtrees
+// stored before the upgrade have none: it is counted, and warned about once for the block. Any
+// other failure is returned, so mined_set stays unset and the retry runs the step again.
+func (u *BlockValidation) keepReorgFiles(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool) error {
+	if unsetMined || meta.Invalid {
+		return nil
+	}
+
+	if u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
+		return nil
+	}
+
+	dah := u.reorgFileKeepHeight(block.Height)
+
+	var missing [len(reorgFiles)]atomic.Int64
+
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(queuedSubtreeKeepConcurrency)
+
+	seen := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
+
+	for _, subtreeHash := range block.Subtrees {
+		if subtreeHash == nil || *subtreeHash == subtreepkg.CoinbasePlaceholderHashValue {
+			continue
+		}
+
+		if _, ok := seen[*subtreeHash]; ok {
+			continue
+		}
+
+		seen[*subtreeHash] = struct{}{}
+
+		group.Go(func() (err error) {
+			defer recoverChildPanic(u.logger, recoveredPanicPathBlockValidation, &err, nil, "[setTxMined][%s] keeping the reorg files of subtree %s", block.Hash().String(), subtreeHash.String())
+
+			for i, file := range reorgFiles {
+				// Some stores' SetDAH accepts a missing file, so presence is asked first.
+				exists, err := u.subtreeStore.Exists(groupCtx, subtreeHash[:], file.fileType)
+				if err == nil && exists {
+					err = u.subtreeStore.SetDAH(groupCtx, subtreeHash[:], file.fileType, dah, bloboptions.WithExtendOnly())
+					if subtreeAbsent(err) {
+						exists, err = false, nil
+					}
+				}
+
+				if err != nil {
+					return errors.NewStorageError("[setTxMined][%s] keeping the %s file of subtree %s until height %d", block.Hash().String(), file.label, subtreeHash.String(), dah, err)
+				}
+
+				if !exists {
+					missing[i].Add(1)
+				}
+			}
+
+			return nil
+		})
+	}
+
+	if err := group.Wait(); err != nil {
+		return err
+	}
+
+	// Counted only when no file failed, so an attempt that fails here counts nothing.
+	var total int64
+
+	for i, file := range reorgFiles {
+		for range missing[i].Load() {
+			lane.CountReorgFileFailure(file.label, lane.ReorgFileNotExtended)
+		}
+
+		total += missing[i].Load()
+	}
+
+	if total > 0 {
+		u.logger.Warnf("[setTxMined][%s] files a reorg needs are missing, so they were not kept until height %d: %d subtrees without a %s file, %d without a %s file", block.Hash().String(), dah, missing[0].Load(), reorgFiles[0].label, missing[1].Load(), reorgFiles[1].label)
+	}
+
+	return nil
+}
+
+// reorgFileKeepHeight is the height the reorgFiles of a block at height are kept until: height plus
+// the longest of the subtree retention, the global retention and the reorg depth, capped at the
+// largest height. The reorg depth mirrors block assembly's reorgNeedsReset: the UTXO store
+// retention, or the coinbase maturity when that is 0.
+func (u *BlockValidation) reorgFileKeepHeight(height uint32) uint32 {
+	reorgDepth := u.settings.GetUtxoStoreBlockHeightRetention()
+	if reorgDepth == 0 && u.settings.ChainCfgParams != nil {
+		reorgDepth = uint32(u.settings.ChainCfgParams.CoinbaseMaturity)
+	}
+
+	keep := max(u.settings.GetSubtreeValidationBlockHeightRetention(), u.settings.GlobalBlockHeightRetention, reorgDepth)
+
+	return uint32(min(uint64(height)+uint64(keep), math.MaxUint32)) // #nosec G115 -- capped to the uint32 range
 }

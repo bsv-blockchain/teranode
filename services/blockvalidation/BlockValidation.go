@@ -2276,8 +2276,9 @@ func (u *BlockValidation) setBlockMinedSetAt(ctx context.Context, blockHash *cha
 // stopped: no record is marked or unmarked, so the block's subtrees are not loaded, and the heal,
 // which finishes records a mined write could not mark, has nothing to run on. The block's lane map
 // rows are built from its lane bitmaps files and checked against its chain for transactions already
-// mined there before they go in (storeMinedLaneRows), then mined_set is set. A repeat invalidates the
-// block, as the mined write's did; an invalid block takes no rows.
+// mined there before they go in (storeMinedLaneRows). The files a reorg undoes the block from are
+// then kept as long as a reorg can need them (keepReorgFiles), and mined_set is set. A repeat
+// invalidates the block, as the mined write's did; an invalid block takes no rows.
 func (u *BlockValidation) setLaneMinedStatus(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, generation uint64, unsetMined bool) error {
 	// A block taken from lastValidatedBlocks may hold mmap-backed subtrees, which have no finalizer.
 	if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
@@ -2289,6 +2290,11 @@ func (u *BlockValidation) setLaneMinedStatus(ctx context.Context, block *model.B
 			return u.markBlockAsInvalid(ctx, block, "contains transactions already on our chain: "+err.Error(), "", "")
 		}
 
+		return err
+	}
+
+	// On every run, one whose rows an earlier run stored included: that run may have stopped before this.
+	if err := u.keepReorgFiles(ctx, block, meta, unsetMined); err != nil {
 		return err
 	}
 

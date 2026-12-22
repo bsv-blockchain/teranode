@@ -27,7 +27,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
@@ -457,6 +459,12 @@ func failSetMinedOnce(rewrite, permanent bool) deleteSafetyRow {
 			contents[fileType] = data
 		}
 
+		// The files a reorg undoes the block from, which setMined does not read.
+		reorgTypes := []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLanePositions}
+		for _, fileType := range reorgTypes {
+			require.NoError(t, h.Store.Set(ctx, subtreeHash[:], fileType, []byte("reorg file"), options.WithDeleteAt(arrivalDAH)))
+		}
+
 		if permanent {
 			require.NoError(t, h.Store.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, 0))
 			h.Permanent(subtreeHash[:], fileformat.FileTypeSubtreeData)
@@ -482,6 +490,7 @@ func failSetMinedOnce(rewrite, permanent bool) deleteSafetyRow {
 			h.Need(subtreeHash[:], fileformat.FileTypeSubtreeData)
 		} else {
 			h.Need(subtreeHash[:], files...)
+			h.Need(subtreeHash[:], reorgTypes...)
 		}
 
 		return pruneAt, func() {
@@ -493,6 +502,53 @@ func failSetMinedOnce(rewrite, permanent bool) deleteSafetyRow {
 			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()), "the retry finds the block's subtree files")
 		}
 	}
+}
+
+// deletionsClient answers ExtendBlobDeletion from the store the subtree files' deletions are in, as
+// the one blockchain service does for both.
+type deletionsClient struct {
+	blockchain.ClientI
+	deletions *blockchainsql.SQL
+}
+
+func (c deletionsClient) ExtendBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (bool, error) {
+	return c.deletions.ExtendBlobDeletion(ctx, key, fileType, int32(storeType), dah)
+}
+
+// minedStepKeepsReorgFiles runs the lanes mined step on a block whose meta and lane positions files
+// are due just after its height, as for a subtree stored long before it, and prunes past that.
+func minedStepKeepsReorgFiles(t *testing.T, h *deletesafety.Harness) (uint32, func()) {
+	ctx := t.Context()
+	f := reorgFilesBlock{quickLaneCommitFixture: newQuickLaneCommitFixture(t, "DELETE_SAFETY_REORG_FILES"), deletions: h.Deletions}
+	withSubtreeFiles(t, f.quickLaneCommitFixture)
+
+	early := f.block.Height + 1
+	memory := f.bv.subtreeStore
+	f.bv.subtreeStore = h.Store
+
+	for _, hash := range f.block.Subtrees {
+		for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData} {
+			data, err := memory.Get(ctx, hash[:], fileType)
+			require.NoError(t, err)
+			require.NoError(t, h.Store.Set(ctx, hash[:], fileType, data, options.WithDeleteAt(early+1000)))
+		}
+	}
+
+	storeWithBitmaps(t, f.quickLaneCommitFixture)
+	f.bv.blockchainClient = deletionsClient{ClientI: f.bv.blockchainClient, deletions: h.Deletions}
+
+	f.write(t, fileformat.FileTypeSubtreeMeta, early)
+	f.write(t, fileformat.FileTypeSubtreeLanePositions, early)
+	f.retentions(5, 5, 0)
+	f.atLanes(t)
+
+	require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+
+	for _, hash := range f.block.Subtrees {
+		h.Need(hash[:], fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLanePositions)
+	}
+
+	return early + 1, nil
 }
 
 // catchupWritesStoredBlockBody has catch-up's block worker fetch the subtree data body of a block
