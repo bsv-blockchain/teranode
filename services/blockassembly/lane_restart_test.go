@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,13 +105,32 @@ func laneAerospikeURL(t *testing.T) *url.URL {
 	return storeURL
 }
 
+// openLaneAerospikeStore is utxoaerospike.New, repeated for up to 30s while it times out: its first
+// command on a just-started server has a 1s limit that no setting lengthens.
+func openLaneAerospikeStore(t *testing.T, tSettings *settings.Settings, storeURL *url.URL) *utxoaerospike.Store {
+	t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+
+	for {
+		store, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+		// New keeps only the text of the client's error, so errors.Is cannot find it.
+		if err != nil && strings.Contains(err.Error(), "command execution timed out on client") && time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+
+			continue
+		}
+
+		require.NoError(t, err)
+
+		return store
+	}
+}
+
 func newLaneAerospikeStore(t *testing.T) laneTestStore {
 	t.Helper()
 
-	s, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), laneAerospikeURL(t))
-	require.NoError(t, err)
-
-	return s
+	return openLaneAerospikeStore(t, laneShadowSettings(t), laneAerospikeURL(t))
 }
 
 // laneTestTx is a distinct transaction with two outputs.

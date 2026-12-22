@@ -1059,8 +1059,7 @@ func openLaneAerospikeStores(t *testing.T, steps ...settings.LaneMigration) []*u
 		tSettings := test.CreateBaseTestSettings(t)
 		tSettings.UtxoStore.LaneMigration = step
 
-		store, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
-		require.NoError(t, err)
+		store := openLaneAerospikeStore(t, tSettings, storeURL)
 		require.NoError(t, store.SetBlockHeight(1005))
 		t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 
