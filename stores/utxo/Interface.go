@@ -754,8 +754,8 @@ type ParentOutput struct {
 	IsCoinbase bool
 	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
 	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
-	// on; it is false otherwise. Aerospike at lanes keeps no such marker and leaves it false: the
-	// caller judges the parent by LanePosition in the lane index.
+	// on; it is false otherwise. At lanes it does not say that: the caller judges the parent by
+	// LanePosition in the lane index.
 	Unmined bool
 	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
 	// store did not read it.
@@ -1117,7 +1117,7 @@ type Store interface {
 	// Uses the unmined_since secondary index to query only transactions with unmined_since set,
 	// and does NOT scan all records. For full consistency checking that scans all records
 	// regardless of unmined_since, see ScanInconsistentUnminedTxs.
-	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
+	// Aerospike and utxoset at utxostore_laneMigration=lanes return a configuration error.
 	GetUnminedTxIterator() (UnminedTxIterator, error)
 
 	// ScanInconsistentUnminedTxs returns a lightweight iterator that scans all records
@@ -1130,7 +1130,7 @@ type Store interface {
 	// - Filters server-side for only unmined transactions with unminedSince <= cutoffBlockHeight
 	// - Fetches only the bins needed by the pruner (txID, unminedSince, external, inputs)
 	// This reduces bandwidth by 90-99%+ compared to the full iterator when the mempool is large.
-	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
+	// Aerospike and utxoset at utxostore_laneMigration=lanes return a configuration error.
 	GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (UnminedTxIterator, error)
 
 	// QueryOldUnminedTransactions returns transaction hashes for unmined transactions older than the cutoff height.

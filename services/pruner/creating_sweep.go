@@ -847,7 +847,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 // unminedParentLanePositions is what the validator hands block assembly for its running cap
 // (blockassembly.Store): under strict lane input, the lane position of each of inpoints' parents that
 // is unmined, in TxInpoints parent order, zero for the others, or nil when there is none. Unmined is
-// the record's unmined mark below lanes, and at lanes, where no parent carries it, what the lane index
+// the record's unmined mark below lanes, and at lanes, where the mark does not say, what the lane index
 // says of the parent's position (unminedByLaneIndex). Without it block assembly cannot hold a child of
 // a parent that is over the cap. A parent that is gone counts as mined; a parent that cannot be read
 // or judged, or is unmined with no valid lane position, fails the call.

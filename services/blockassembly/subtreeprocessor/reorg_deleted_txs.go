@@ -358,7 +358,7 @@ func (stp *SubtreeProcessor) repairExistingTx(ctx context.Context, txHash chainh
 			return true, nil
 		}
 
-		// writes no mark at lanes; it completes a record left creating
+		// writes no mark at lanes; it completes a record left creating (utxoset releases its lock)
 		if err = stp.utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{txHash}, true); err != nil {
 			return false, errors.NewStorageError("error marking tx %s as on the longest chain", txHash.String(), err)
 		}
@@ -484,7 +484,7 @@ const (
 )
 
 // newReorgDeletedTx is the entry saved for txMeta. Its unmined flag is what the record said when it was
-// saved. At lanes no ordinary record says, so the flag means nothing there;
+// saved. At lanes the record's mark does not say, so the flag means nothing there;
 // restoreReorgDeletedTxs does not read it.
 func newReorgDeletedTx(txMeta *meta.Data) (*reorgDeletedTx, error) {
 	if len(txMeta.BlockHeights) != len(txMeta.BlockIDs) || len(txMeta.SubtreeIdxs) != len(txMeta.BlockIDs) {

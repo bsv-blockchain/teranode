@@ -488,7 +488,7 @@ The UTXO Store tracks unmined transactions to support transaction recovery and c
 - **`createdAt` Field**: Timestamp tracking when the unmined transaction was added, used for ordering during recovery
 - **`preserveUntil` Field**: Protects parent transactions from deletion when they have unmined children
 
-At `utxostore_laneMigration=lanes` (Aerospike only) the store keeps `unminedSince` only on half-written records, ones still being created. Whether a transaction is mined is answered by its lane position looked up in the lane index, the `UnminedTxIterator` and `QueryOldUnminedTransactions` return a configuration error, block assembly reloads from the lane window, and the pruner does not run parent preservation. The points below describe `off`, `shadow` and `rows`.
+At `utxostore_laneMigration=lanes` `unminedSince` does not say whether a transaction is mined: Aerospike keeps it only on half-written records, ones still being created, and utxoset leaves it as the create wrote it. Whether a transaction is mined is answered by its lane position looked up in the lane index, the unmined iterators return a configuration error (on Aerospike `QueryOldUnminedTransactions` too), block assembly reloads from the lane window, and the pruner does not run parent preservation. The points below describe `off`, `shadow` and `rows`.
 
 **Functionality:**
 

@@ -1779,6 +1779,24 @@ func TestUtxosetRunsAtLanes(t *testing.T) {
 	unmined := spendWith(t, s, ctx, parent, 1, 1_010, utxo.WithLanePosition(retireUnminedPos))
 	shallow := spendWith(t, s, ctx, parent, 2, 1_010, utxo.WithLanePosition(retireShallowPos))
 
+	// The unmined marker does not say what is mined at lanes, so the listings refuse; shadow lists.
+	for _, list := range []func(*Store) (utxo.UnminedTxIterator, error){
+		(*Store).GetUnminedTxIterator,
+		func(st *Store) (utxo.UnminedTxIterator, error) { return st.GetPrunableUnminedTxIterator(1_728) },
+	} {
+		// closed before the assertion: a store does not close while a listing holds its connection
+		refused, rerr := list(s)
+		if rerr == nil {
+			require.NoError(t, refused.Close())
+		}
+
+		require.ErrorIs(t, rerr, errors.ErrConfiguration)
+
+		it, lerr := list(shadow)
+		require.NoError(t, lerr)
+		require.Contains(t, hashesOf(drain(t, it, ctx)), unmined.TxID())
+	}
+
 	_, err = s.SetMinedMulti(ctx, hashes(settled), utxo.MinedBlockInfo{BlockID: 150, BlockHeight: 150, OnLongestChain: true})
 	require.Error(t, err, "lanes stops the mined write")
 	require.Zero(t, rowCount(t, s, ctx, "tx_mined", settled))

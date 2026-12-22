@@ -80,7 +80,8 @@ func (stp *SubtreeProcessor) runningCapMode() capMode {
 
 // capStoreTimeout bounds each store call of a lock or unlock the running cap makes from the
 // processor goroutine, where a row another open transaction holds on utxoset would otherwise hold
-// block assembly until that transaction ends. A call cut short fails as a refused one does.
+// block assembly until that transaction ends, and each cap grant read a re-admission makes there
+// (capReadmittable). A call cut short fails as a refused one does.
 var capStoreTimeout = 10 * time.Second
 
 // capLockChunk is the most hashes one of those store calls sends. On utxoset each call is one
@@ -1762,7 +1763,7 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 		}
 	}
 
-	// At lanes no ordinary record carries the unmined mark, so mined state comes from the lane index, by each
+	// At lanes the unmined mark does not say what is mined, so mined state comes from the lane index, by each
 	// record's own lane position (capLaneJudge).
 	judge := stp.newCapLaneJudge()
 
@@ -1780,10 +1781,21 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, or
 	era := stp.txEra.Load()
 	blockHeights := make(map[uint32]uint32)
 
-	// at lanes no ordinary record carries unminedSince, so one in no block is dated by its lane position
+	// at lanes unminedSince does not date a record, so one in no block is dated by its lane position
 	var dates *LaneEraDates
 	if era != nil && judge != nil {
-		dates = NewLaneEraDates(era.lo, era.hi, tip, stp.settings.UtxoStore.UnminedTxRetention, judge.offChainHeight, stp.laneCapRead)
+		read := stp.laneCapRead
+		if read != nil {
+			// this is the processor goroutine, so a read that hangs would hold block assembly
+			read = func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+				ctx, cancel := context.WithTimeout(ctx, capStoreTimeout)
+				defer cancel()
+
+				return stp.laneCapRead(ctx, target, height)
+			}
+		}
+
+		dates = NewLaneEraDates(era.lo, era.hi, tip, stp.settings.UtxoStore.UnminedTxRetention, judge.offChainHeight, read)
 	}
 
 	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 3 for

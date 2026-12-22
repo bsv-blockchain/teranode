@@ -172,7 +172,7 @@ This prevents pruning during blockchain reorganizations when transaction states 
 
 **Purpose**: Protect parent transactions of old unmined transactions from deletion
 
-At `utxostore_laneMigration=lanes` this phase does not run: only half-written records carry `unminedSince` there, and the lane rule keeps parents instead.
+At `utxostore_laneMigration=lanes` this phase does not run: `unminedSince` does not say what is mined there, and the lane rule keeps parents instead.
 
 **Why This is Critical:**
 
@@ -425,7 +425,7 @@ type UTXO struct {
 - **Set By**: UTXO Store when transaction added
 - **Queried By**: Pruner to find old unmined transactions
 - **Used In**: Phase 1 to identify transactions needing parent preservation
-- **At `utxostore_laneMigration=lanes`**: Kept only on half-written records, which the creating sweep finds by it
+- **At `utxostore_laneMigration=lanes`**: Does not say what is mined. Aerospike keeps it only on half-written records, which the creating sweep finds by it; utxoset leaves it as the create wrote it
 
 ### External Transaction Data
 

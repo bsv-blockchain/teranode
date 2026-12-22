@@ -210,8 +210,8 @@ type laneWindowLoad struct {
 	judge  laneWindowJudge
 	window utxo.LaneWindow
 	// repairsUnminedSince: a record the rows call mined that still has unmined_since set goes to the
-	// reload's repair. Not at lanes, where no mined write runs and unmined_since is not kept on an
-	// ordinary record.
+	// reload's repair. Not at lanes, where no mined write runs and unmined_since does not say what is
+	// mined.
 	repairsUnminedSince bool
 	// capActs is reloadCap.acts: the cap skips and locks what is over it, and does not only count it.
 	capActs bool
@@ -474,7 +474,7 @@ func (l *laneWindowLoad) parentsNotCarried(rec *utxo.LaneWindowRecord) (string, 
 }
 
 // parentRows is the view the reload's parent check judges parents by: the target's chain at lanes,
-// where a parent's record has neither unmined_since nor block IDs to say whether it is mined; nil
+// where neither unmined_since nor block IDs on a parent's record say whether it is mined; nil
 // otherwise, for the check's own reading of those fields.
 func (l *laneWindowLoad) parentRows() *lane.ChainView {
 	if l.repairsUnminedSince {

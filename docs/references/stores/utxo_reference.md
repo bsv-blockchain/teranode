@@ -300,8 +300,8 @@ type Store interface {
 
     // GetUnminedTxIterator returns an iterator for unmined transactions in the store.
     // Uses the unmined_since index to efficiently query only unmined transactions.
-    // Aerospike at utxostore_laneMigration=lanes keeps unminedSince only on half-written records, so
-    // this, GetPrunableUnminedTxIterator and QueryOldUnminedTransactions return a configuration error.
+    // At utxostore_laneMigration=lanes unminedSince does not say what is mined, so this and
+    // GetPrunableUnminedTxIterator return a configuration error (on Aerospike QueryOldUnminedTransactions too).
     GetUnminedTxIterator() (UnminedTxIterator, error)
 
     // ScanInconsistentUnminedTxs returns a lightweight iterator that scans all records

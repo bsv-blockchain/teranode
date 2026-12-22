@@ -173,13 +173,13 @@ func repairUnminedExecute(logger ulogger.Logger, tSettings *settings.Settings, f
 
 		// Marking is the mined write, which stops at lanes, where block validation's parent and
 		// duplicate checks answer from the block's lane rows instead. The unmined mark --list and
-		// --apply read is then only on half-written records.
+		// --apply read does not say what is mined there.
 		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
 			if *f.apply != "" {
 				return errors.NewConfigurationError("--apply marks records mined, which utxostore_laneMigration=lanes does not do")
 			}
 
-			return errors.NewConfigurationError("--list lists records by their unmined mark, which utxostore_laneMigration=lanes keeps only on half-written records")
+			return errors.NewConfigurationError("--list lists records by their unmined mark, which does not say what is mined at utxostore_laneMigration=lanes")
 		}
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

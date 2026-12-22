@@ -52,7 +52,7 @@ func (stp *SubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
 const lastEraHi = math.MaxInt32 - 1
 
 // LaneEraDates dates, at utxostore_laneMigration lanes, a record in no block for the transaction
-// era. No unminedSince dates a record there (only a half-written one carries it), so the date comes
+// era. unminedSince is not read to date a record there, so the date comes
 // from its lane position: the height of a block off the chain the caller dates against that took it,
 // else which side of the era's upper bound it was handed out on, from the blockchain database's cap
 // grants (lane.CapGrant). No grant dates a record above the lower bound: a grant records the tip the
@@ -89,13 +89,9 @@ func NewLaneEraDates(lo, hi, tip, retention uint32,
 
 // ValidatedHeight answers for the record at lane position pos, which is in no block the record
 // names. judged is false, with no height, when offChain cannot judge the position yet. It fails
-// rather than guess: on a position that is not valid, a failed read of the cap grants, and a lane
-// whose grants could not be read at the upper bound when it has to ask.
+// rather than guess: on a failed read of the cap grants, and on a lane whose grants could not be read
+// at the upper bound when it has to ask. The caller has refused a position that is not valid.
 func (d *LaneEraDates) ValidatedHeight(ctx context.Context, pos uint64) (height uint32, judged bool, err error) {
-	if !lane.Valid(pos) {
-		return 0, false, errors.NewProcessingError("no valid lane position to date the transaction by")
-	}
-
 	forkHeight, taken, judged := d.offChain(ctx, pos)
 	if !judged {
 		return 0, false, nil

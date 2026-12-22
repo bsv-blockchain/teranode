@@ -2901,7 +2901,7 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 // unminedLanes, set only with inputLanes, receives the position of each input's
 // parent that is unmined: below lanes one the store reports unmined on the longest
 // chain (ParentOutput.Unmined), at lanes one LaneParentHeight's placement says is
-// not mined, since no store reports it there.
+// not mined, since a store's marker does not say it there.
 func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64, candidate *chainhash.Hash, createdAfter *int64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))

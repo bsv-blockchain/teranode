@@ -2685,7 +2685,7 @@ func TestFixUnminedSinceInconsistencies(t *testing.T) {
 		require.Contains(t, err.Error(), "no utxostore")
 	})
 
-	// At utxostore_laneMigration lanes no ordinary record carries unminedSince, so there is nothing to
+	// At utxostore_laneMigration lanes unminedSince does not say what is mined, so there is nothing to
 	// make consistent and the whole-store scan does not run.
 	t.Run("at lanes nothing is scanned", func(t *testing.T) {
 		mockStore := new(utxoStore.MockUtxostore)

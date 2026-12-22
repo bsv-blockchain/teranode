@@ -5024,7 +5024,7 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		require.Equal(t, []uint32{tc.want}, heights)
 	}
 
-	// At lanes no parent answer carries the unmined mark: a parent is unmined for block assembly's
+	// At lanes a parent answer's unmined mark does not say: a parent is unmined for block assembly's
 	// running cap when its lanes did not take its position. A coinbase left unjudged counts as mined.
 	spender := parentOutputsChild(t, []chainhash.Hash{{0xc1}, {0xc2}, {0xc3}}, []uint32{0, 0, 0})
 	coinbase := mined(lanetest.UnminedPos, 9)

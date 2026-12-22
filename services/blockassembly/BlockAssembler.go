@@ -1978,8 +1978,8 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 // invalidation moved it back: then unmined_since is backdated to the tip less the unmined
 // retention, or 1 (utxo.BackdatedUnminedSince), and says nothing about the rules it was
 // validated under. Such a value, 1 or at least the retention below the tip, is unknown; a
-// transaction created that long ago is due for pruning anyway. At lanes no ordinary record has an
-// unmined_since, and one in no block is dated by its lane position instead (newLaneEraDates).
+// transaction created that long ago is due for pruning anyway. At lanes unmined_since does not say
+// what is mined, and one in no block is dated by its lane position instead (newLaneEraDates).
 func (b *BlockAssembler) reloadValidatedHeights(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32,
 	targetRows *lane.ChainView) ([]uint32, error) {
 	heights := make([]uint32, len(txs))
@@ -4809,8 +4809,8 @@ func (b *BlockAssembler) fixUnminedSinceInconsistencies(ctx context.Context) err
 		return errors.NewServiceError("[BlockAssembler] no utxostore")
 	}
 
-	// At utxostore_laneMigration lanes no ordinary record carries unminedSince and the lane rows say
-	// what is mined, so there is nothing to make consistent.
+	// At utxostore_laneMigration lanes unminedSince does not say what is mined, the lane rows do, so
+	// there is nothing to make consistent.
 	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
 		b.logger.Infof("[fixUnminedSinceInconsistencies] not run at utxostore_laneMigration=lanes")
 

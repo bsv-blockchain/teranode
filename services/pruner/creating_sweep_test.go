@@ -2077,7 +2077,7 @@ func installSweepLaneIndex(t *testing.T, mined ...uint64) {
 }
 
 // Under strict lane input the sweep's announce tells block assembly the lane position of each unmined
-// parent (by its mark below lanes, by the lane index at lanes, where no parent carries one), so the
+// parent (by its mark below lanes, by the lane index at lanes, where the mark does not say), so the
 // running cap can hold a child of a capped parent. A parent that cannot be judged leaves it owed.
 func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
@@ -2093,7 +2093,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
-	// no ordinary record at lanes carries the unmined mark, and a mined one may still carry an older one
+	// at lanes the unmined mark does not say what is mined, and a mined record may still carry an older one
 	atLanes := map[chainhash.Hash]*meta.Data{
 		p1: {LanePosition: posA},
 		p2: {LanePosition: posB, UnminedSince: 90},
