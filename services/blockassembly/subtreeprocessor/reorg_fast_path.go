@@ -103,7 +103,21 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 
 			return nil, err
 		}
+	}
 
+	if plan != nil {
+		oldTip := stp.currentBlockHeader.Load()
+		if oldTip == nil {
+			plan, reason = nil, "tip_changed"
+		} else {
+			defer stp.finishPreparedReorg()
+			if !stp.retirePreparedForReorg(ctx, oldTip.Hash()) {
+				plan, reason = nil, "prepared_build_running"
+			}
+		}
+	}
+
+	if plan != nil {
 		// The gate sampled the heap before that wait, which on a large network lasts minutes while the
 		// intake queue grows by hundreds of millions of transactions. The sets the plan built are in the
 		// heap by now; what the apply has yet to allocate is checked against it again.

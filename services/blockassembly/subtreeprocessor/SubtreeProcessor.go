@@ -526,6 +526,13 @@ type SubtreeProcessor struct {
 	// validated (PrepareBlock), for moveForwardBlock to take once the block is added.
 	preparedMu sync.Mutex
 	prepared   *preparedTxMap
+	// Cancelled preparations can still be building after another hint replaces their slot.
+	// A fast reorg waits for them before copying the pending set.
+	retiredPrepared []*preparedTxMap
+	// blockedPreparedTip is the losing tip while a fast reorg applies. A child hint must not
+	// install a map for it after the old preparation has been cancelled.
+	blockedPreparedTip chainhash.Hash
+	blockPrepared      bool
 
 	// preparedFork holds the sets of the blocks that would win a one-back fork reorg (a
 	// competitor of the tip, and the competitor with its child), guarded by preparedMu

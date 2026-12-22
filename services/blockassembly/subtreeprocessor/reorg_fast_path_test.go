@@ -1286,6 +1286,54 @@ func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
 	}
 }
 
+func TestReorgScenario_FastPathDiscardsChildPreparedDuringWait(t *testing.T) {
+	cfg := smallScenarioConfig()
+	cfg.lostBlocks = 2
+	sc := newReorgScenario(t, cfg)
+	f := &forkFixture{prepareFixture: &prepareFixture{store: sc.blobStore, block: sc.lost}}
+	child := f.child(t, sc.lost.Hash())
+	client := &pendingSetMinedClient{ClientI: sc.stp.blockchainClient, sc: sc, deadline: time.Now().Add(5 * time.Second)}
+	var prepared atomic.Bool
+	client.onRelease = func() {
+		sc.stp.PrepareBlock(child)
+		sc.stp.preparedMu.Lock()
+		p := sc.stp.prepared
+		sc.stp.preparedMu.Unlock()
+		if p != nil {
+			select {
+			case <-p.done:
+				prepared.Store(p.err == nil && p.txMap != nil)
+			case <-time.After(4 * time.Second):
+			}
+		}
+	}
+	sc.stp.blockchainClient = client
+
+	var rec fastPathRun
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.True(t, rec.applied)
+	require.True(t, prepared.Load(), "the child map was built during setMined")
+	require.True(t, sc.stp.tipMovedPast(child))
+	require.Nil(t, waitPrepared(t, sc.stp, child.Hash()), "the losing child must not keep its map after fast apply")
+}
+
+func TestReorgScenario_FastPathDeclinesWhileReplacedChildBuilderRuns(t *testing.T) {
+	oldWait := retiredBuildWait
+	retiredBuildWait = 10 * time.Millisecond
+	defer func() { retiredBuildWait = oldWait }()
+	sc := newReorgScenario(t, smallScenarioConfig())
+	stalled := &preparedTxMap{cancel: func() {}, done: make(chan struct{})}
+	sc.stp.preparedMu.Lock()
+	sc.stp.retiredPrepared = append(sc.stp.retiredPrepared, stalled)
+	sc.stp.preparedMu.Unlock()
+	defer close(stalled.done)
+
+	var rec fastPathRun
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.False(t, rec.applied)
+	require.Equal(t, []string{"prepared_build_running"}, rec.reasons)
+}
+
 // A retired builder that does not end within retiredBuildWait makes the reorg decline the fast path, not
 // wait for it; its charge stays for the gates after. One that ends within the bound costs no decline.
 func TestReorgFastPath_RetiredBuilderBoundsTheWait(t *testing.T) {
