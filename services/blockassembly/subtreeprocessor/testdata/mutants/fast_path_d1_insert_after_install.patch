@@ -1,8 +1,7 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -530,44 +530,12 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
- 		stp.logger.Errorf("[reorgInPlace][%s] error clearing block processed_at timestamp: %v", lost.String(), err)
+@@ -531,42 +531,10 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
  	}
 
  	stp.phases.done("fast_remove_coinbase")
@@ -45,9 +44,7 @@ diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/servic
 
  	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
 
- 	kept := stp.copySurvivors(plan, workers)
-@@ -636,12 +604,43 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
-
+@@ -637,10 +605,41 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
  	stp.phases.done("fast_build")
  	stp.reportProgressUnlessDone(ctx)
 
