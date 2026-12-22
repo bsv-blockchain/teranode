@@ -1848,7 +1848,7 @@ func mineAtShadow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, positi
 }
 
 // A transaction mined at shadow has no marker and, at lanes, no stamp to delete its identity row, so
-// the lane rule retires it once settled. Only a waiting survivor's body is carried.
+// the lane rule retires it once settled. The bodies of both rows it keeps are carried.
 func TestLanesRetireTransactionsMinedAtShadow(t *testing.T) {
 	s, ctx := newUncheckpointedLaneCopyStore(t)
 	installRetireLaneIndex(t)
