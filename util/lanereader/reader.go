@@ -1325,9 +1325,13 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 				continue
 			}
 
-			idx.FinishRowsWithoutRows(id)
+			// A block already finished is read again by each view that meets it (rereadDue), and changes
+			// nothing.
+			if idx.FinishRowsWithoutRows(id) {
+				changed = true
+			}
+
 			delete(due, id)
-			changed = true
 			prometheusLaneReaderLoads.WithLabelValues("mined_without_rows").Inc()
 
 			continue
