@@ -463,7 +463,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, errors.NewStorageError("[utxoset] create schema", err)
 	}
 
-	laneColumn, err := openLaneColumns(ctx, pool, tSettings.UtxoStore.LaneMigration.Stamps())
+	// At lanes it only looks: prepare-lane-schema has added every column by then, or the store refuses below.
+	laneColumn, err := openLaneColumns(ctx, pool, tSettings.UtxoStore.LaneMigration.Stamps() && !tSettings.UtxoStore.LaneMigration.StopsMinedWrites())
 	if err != nil {
 		pool.Close()
 		return nil, errors.NewStorageError("[utxoset] lane position columns", err)
@@ -479,8 +480,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 	// Lane input is strict at lanes: without lane_position on utxo and spend_journal, every spend of a
 	// stored output would be refused, and without parent_lane_positions new records would keep no copy
-	// of their parents' positions. So the store refuses to open, after openLaneColumns has added the
-	// identity columns, as shadow would.
+	// of their parents' positions. So the store refuses to open. A database missing an identity column is
+	// refused too: openLaneCopyColumns then reports neither copy.
 	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && (!s.laneParentColumn || !s.laneCoinColumn) {
 		pool.Close()
 

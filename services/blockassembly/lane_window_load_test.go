@@ -999,13 +999,39 @@ func TestLaneRowsFrom(t *testing.T) {
 	}{
 		{"the lane depth", anchored, 995, 1005, 20, 985},
 		{"the floor anchor above the lane depth", anchored, 995, 1005, 288, 911},
-		{"a cap below the floor anchor", anchored, 905, 1005, 288, 905},
+		{"a cap below the floor anchor", anchored, 905, 1005, 288, 911},
+		{"the target at the floor anchor", anchored, 900, 910, 288, 910},
 		{"a cap below the lane depth", anchored, 950, 1005, 20, 950},
 		{"floors the chain does not hold", fork, 995, 1005, 288, 717},
 		{"a chain shorter than the lane depth", fork, 60, 100, 288, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.wantRowsFrom, laneRowsFrom(tc.view, tc.capFrom, tc.target, tc.depth))
+		})
+	}
+}
+
+// An index built from stored floors never loads the blocks well below its anchor, so a reload whose
+// cap starts below it takes the floors' word for them instead of waiting for rows that never come.
+func TestLaneWindowReloadWithACapBelowTheFloorAnchor(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		target, scanHeight uint32
+	}{
+		{"a target above the anchor", 1005, 905},
+		{"a target at the anchor", 910, 900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := laneWindowIndex(t, 909, nil) // blocks 909 to 1010, the floor anchor at 910
+			ba, store := setupLaneWindowReload(t, false, idx, tc.target, laneWindowIDs(900, tc.target))
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			ba.settings.GlobalBlockHeightRetention = 288
+			ba.blockchainClient.(laneWindowClient).cap.ScanHeight = tc.scanHeight
+
+			waiting := store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(waiting))
 		})
 	}
 }

@@ -680,7 +680,7 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 	const tipHeight = KeepFoldedBlocks + 3
 	keepFrom := uint32(tipHeight - KeepFoldedBlocks)
 
-	pending := IndexBlock{ID: 1, Height: 1, Hash: blockHash(1), TxCount: 2, RowsPending: true}
+	pending := IndexBlock{ID: 17, Height: 1, Hash: blockHash(1), TxCount: 2, RowsPending: true}
 	anchor := IndexBlock{ID: 2, Height: keepFrom, Hash: blockHash(2), Parent: blockHash(99), TxCount: 1}
 	require.NoError(t, idx.FoldSettled([]IndexBlock{pending, anchor}, [][]MapRow{nil, nil}, keepFrom))
 	require.NoError(t, idx.AddBlock(IndexBlock{ID: 3, Height: tipHeight, Hash: blockHash(3), Parent: anchor.Hash, TxCount: 2}, rowsOf(t, 3, 3)))

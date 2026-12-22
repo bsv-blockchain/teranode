@@ -1261,8 +1261,7 @@ func TestLanesUnspendAfterARetirement(t *testing.T) {
 }
 
 // A coinbase has no spends to replay, so at lanes a retired coinbase whose outputs are all spent is
-// created again; the PR states this as a limit. This pins that behaviour, so a change to it is a
-// deliberate one.
+// created again. This pins that behaviour, so a change to it is a deliberate one.
 func TestLanesRetiredFullySpentCoinbaseIsCreatedAgain(t *testing.T) {
 	s, ctx, _ := newLanesRetireStore(t)
 
@@ -1285,7 +1284,7 @@ func TestLanesRetiredFullySpentCoinbaseIsCreatedAgain(t *testing.T) {
 	other := childOf(t, cb, 0)
 	other.Outputs[0].Satoshis-- // not the retired spender: a transaction the store never saw
 	_, _, err = s.SpendAndCreate(ctx, other, 1_827, utxo.WithLanePosition(lane.Pack(7, 409)))
-	require.ErrorIs(t, err, errors.ErrTxCoinbaseImmature, "the re-created output matures 100 blocks after the re-create")
+	require.ErrorIs(t, err, errors.ErrTxCoinbaseImmature, "the re-created output matures 100 blocks after the height passed to the create")
 	_, _, err = s.SpendAndCreate(ctx, other, 1_828, utxo.WithLanePosition(lane.Pack(7, 409)))
 	require.NoError(t, err, "then a new transaction spends it")
 	require.Zero(t, rowCount(t, s, ctx, "utxo", cb))
