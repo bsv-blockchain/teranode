@@ -194,8 +194,9 @@ func TestPrunerDeletesConflictingLoserWithReleasedUncontestedInput(t *testing.T)
 }
 
 // installSettledLaneIndex installs a lane reader over a main chain of heights 1 to 30 with settle
-// depth 10, block 5 taking the given positions, so they are settled. Each block takes a filler too.
-func installSettledLaneIndex(t *testing.T, settled ...uint64) {
+// depth 10, block 5 taking the given positions, so they are settled. Each block takes a filler too. It
+// returns the tip's hash.
+func installSettledLaneIndex(t *testing.T, settled ...uint64) chainhash.Hash {
 	t.Helper()
 
 	hash := func(height uint32) chainhash.Hash {
@@ -238,6 +239,8 @@ func installSettledLaneIndex(t *testing.T, settled ...uint64) {
 
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	return hash(30)
 }
 
 // prunerLosersCleared reads the pruner's count of records whose delete height it cleared for losers.
@@ -327,7 +330,17 @@ func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
 
 			require.NotNil(t, binOf(control, fields.DeleteAtHeight), "fixture: the control is due")
 
-			installSettledLaneIndex(t, controlPos, controlSpenderPos)
+			tip := installSettledLaneIndex(t, controlPos, controlSpenderPos)
+
+			// parentPlacement is block validation's answer, on the chain ending at tip, for the parent
+			// position the child's record holds.
+			parentPlacement := func(tip chainhash.Hash) lanereader.Placement {
+				copied, ok := binOf(child, fields.ParentLanePositions).([]interface{})
+				require.True(t, ok)
+				require.Len(t, copied, 1)
+
+				return lanereader.Current().ParentJudge(ctx, tip).Place(lane.FromSigned(int64(copied[0].(int))))
+			}
 
 			svc := startPrunerService(t, ctx, store)
 
@@ -365,6 +378,7 @@ func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
 			require.Equal(t, []interface{}{int(lane.ToSigned(loserPos))}, binOf(child, fields.ParentLanePositions))
 			require.Equal(t, wantCleared, firstCleared)
 			require.Zero(t, prune(6000), "nothing is left to clear")
+			require.False(t, parentPlacement(tip).Mined, "no block holds the loser yet")
 
 			// A later block mines the loser.
 			winDoubleSpend(t, ctx, store, loser, utxo.MinedBlockInfo{BlockID: 83, BlockHeight: 1002, OnLongestChain: true})
@@ -374,6 +388,8 @@ func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
 			require.Equal(t, []interface{}{1002}, binOf(loser, fields.BlockHeights))
 			require.Equal(t, int(lane.ToSigned(loserPos)), binOf(loser, fields.LanePosition))
 			require.Nil(t, binOf(loser, fields.DeleteAtHeight), "unspent outputs give no delete-at height")
+			require.True(t, parentPlacement(installSettledLaneIndex(t, lane.FromSigned(int64(binOf(loser, fields.LanePosition).(int))))).Mined,
+				"a block holding the position on the loser's record answers for the child's copy")
 		})
 	}
 }
