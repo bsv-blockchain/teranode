@@ -3048,8 +3048,8 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		return winner
 	}
 
-	createLoser := func(c *rewindChain, loser *bt.Tx) {
-		c.create(loser, 2_000, utxo.WithCreateOnly(), utxo.WithConflicting(true))
+	createLoser := func(c *rewindChain, loser *bt.Tx, opts ...utxo.CreateOption) {
+		c.create(loser, 2_000, append(opts, utxo.WithCreateOnly(), utxo.WithConflicting(true))...)
 	}
 
 	shortfall := &utxo.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}
@@ -3156,6 +3156,14 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
 		}},
+		{name: "a loser mined in a rewound block", kept: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, loser)
+			createLoser(c, loser, c.minedIn(id2, 2))
+
+			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
+		}},
 		{name: "a loser with a conflicting child, reached from the transaction it spends", kept: 1, deleted: 2, purged: 2, setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
 			parent := spender(c.t, 2, outpoint{c.root, 1})
@@ -3230,9 +3238,10 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 					c.requireStored(want.stored...)
 					c.requireGone(want.gone...)
 
-					data, getErr := c.utxoStore.Get(c.ctx, want.stored[0].TxIDChainHash(), utxofields.Conflicting)
+					data, getErr := c.utxoStore.Get(c.ctx, want.stored[0].TxIDChainHash(), utxofields.Conflicting, utxofields.BlockIDs)
 					require.NoError(t, getErr)
 					require.True(t, data.Conflicting, "the kept transaction stays conflicting")
+					require.Empty(t, data.BlockIDs, "the kept transaction must not name a deleted block")
 
 					_, _, spendErr := c.utxoStore.SpendAndCreate(c.ctx, spender(t, 3, outpoint{c.root, 0}), 2_000)
 					require.Error(t, spendErr, "the coin another transaction took must not be live")

@@ -141,12 +141,13 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 //
 // On a store with utxo.ParentRefsDeleter the transactions that spend it are deleted first. Delete
 // removes the undo rows of the deleted transaction's outputs, so a child deleted later could not be
-// told from one whose undo rows expired. A conflicting spender whose spent coin cannot be accounted
-// for stays stored. keepShortLoser does the same for a conflicting txHash, rather than stopping.
+// told from one whose undo rows expired. A conflicting transaction, txHash or one that spends it,
+// whose spent coin cannot be accounted for stays stored. For txHash the deleted block IDs are
+// trimmed from it, and countKept adds it to ConflictingKept.
 //
 // It returns how many transactions it deleted or trimmed, which counts the ones it deleted before
 // an error.
-func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector, keepShortLoser bool) (int, error) {
+func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector, countKept bool) (int, error) {
 	meta, err := e.utxoStore.Get(ctx, txHash,
 		fields.Tx,
 		fields.BlockIDs,
@@ -207,9 +208,16 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	}
 
 	if err = e.deleteAndClearParents(ctx, txHash, meta.Tx, meta.Conflicting); err != nil {
-		if keepShortLoser && shortLoser(meta.Conflicting, err) {
+		if shortLoser(meta.Conflicting, err) {
 			e.logger.Warnf("keeping conflicting tx %s, a coin it wanted to spend is not accounted for: %v", txHash.String(), err)
-			e.stats.ConflictingKept++
+
+			if len(deletedHits) > 0 {
+				c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: txHash, BlockIDs: deletedHits})
+			}
+
+			if countKept {
+				e.stats.ConflictingKept++
+			}
 
 			return deleted, nil
 		}
