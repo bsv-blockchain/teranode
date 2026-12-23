@@ -350,10 +350,21 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		inRun[*fb.header.Hash()] = struct{}{}
 	}
 
-	for hash := range b.skippedForkUnjudged {
-		if _, listed := inRun[hash]; !listed {
-			b.endSkippedForkRun(hash, 0, false)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+
+	for hash, wait := range b.skippedForkUnjudged {
+		if _, listed := inRun[hash]; listed {
+			continue
 		}
+
+		// A block that fell below the floor is read no more, so what the index could not judge of it
+		// is left to the next pool reload, as before a load. One that joined the best chain has its
+		// transactions mined.
+		if wait.height < floor {
+			b.owePoolReloadFor(wait.hashes, b.subtreeProcessor.GetCurrentTxMap().Exists, atLanes)
+		}
+
+		b.endSkippedForkRun(hash, 0, false)
 	}
 
 	// The held transactions of fork blocks whose subtree is gone are repaired, or at least
@@ -381,7 +392,6 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 
 	txMap := b.subtreeProcessor.GetCurrentTxMap()
 	unread, unprocessed, unjudged := 0, 0, 0
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 
 	var lateGone []blockHeaderWithMeta
 
@@ -413,7 +423,8 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		}
 
 		// A block kept for the lane index is looked up again by its unjudged transactions alone.
-		hashes, kept := b.skippedForkUnjudged[hash]
+		wait, kept := b.skippedForkUnjudged[hash]
+		hashes := wait.hashes
 
 		var err error
 		if !kept {
@@ -516,17 +527,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		// it does not run if the reset that comes next fails first: the reload stays owed until a
 		// load succeeds, for those the pool lacks.
 		if beforeReload {
-			for _, txHash := range unjudgedHashes {
-				if !txMap.Exists(txHash) {
-					b.skippedForkReloadPending = true
-				}
-			}
-
-			// The load reads them by hash too, those the pool holds included, and judges them by
-			// the rows.
-			if atLanes {
-				b.addSkippedForkPoolable(unjudgedHashes)
-			}
+			b.owePoolReloadFor(unjudgedHashes, txMap.Exists, atLanes)
 		}
 
 		waiting := len(unjudgedHashes) > 0 && !beforeReload
@@ -547,10 +548,10 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 			b.logger.Infof("[BlockAssembler] the lane index cannot judge %d transactions of fork block %s yet, looking them up again on a later run", len(unjudgedHashes), hash)
 
 			if b.skippedForkUnjudged == nil {
-				b.skippedForkUnjudged = make(map[chainhash.Hash][]chainhash.Hash)
+				b.skippedForkUnjudged = make(map[chainhash.Hash]skippedForkWait)
 			}
 
-			b.skippedForkUnjudged[hash] = unjudgedHashes
+			b.skippedForkUnjudged[hash] = skippedForkWait{height: fb.meta.Height, hashes: unjudgedHashes}
 			unjudged++
 
 			continue
@@ -596,6 +597,28 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	return nil
 }
 
+// skippedForkWait is what a fork block kept for the lane index waits for: the transactions the index
+// could not judge, and the block's height, to tell a block that fell below the floor from one that left the run.
+type skippedForkWait struct {
+	height uint32
+	hashes []chainhash.Hash
+}
+
+// owePoolReloadFor owes the next pool reload the transactions of a fork block that the lane index
+// could not judge: the reload is owed for those the pool lacks, and at lanes it reads all
+// of them by hash, those the pool holds included, and judges them by the rows.
+func (b *BlockAssembler) owePoolReloadFor(hashes []chainhash.Hash, inPool func(chainhash.Hash) bool, atLanes bool) {
+	for _, txHash := range hashes {
+		if !inPool(txHash) {
+			b.skippedForkReloadPending = true
+		}
+	}
+
+	if atLanes {
+		b.addSkippedForkPoolable(hashes)
+	}
+}
+
 // addSkippedForkPoolable adds hashes to skippedForkPoolable, the transactions the next pool reload
 // reads by hash.
 func (b *BlockAssembler) addSkippedForkPoolable(hashes []chainhash.Hash) {
@@ -637,8 +660,9 @@ func (b *BlockAssembler) clearSkippedForkReload(ctx context.Context) {
 }
 
 // endSkippedForkRun ends fork block hash's run of the mark. Its list of transactions waiting for the
-// lane index is dropped, so a later run that meets the block reads it in full; done also records the
-// block as marked (skippedForkBlocksMarked).
+// lane index is dropped, so a later run that meets the block reads it in full (a caller that leaves
+// the block for good owes those transactions the pool reload first); done also records the block as
+// marked (skippedForkBlocksMarked).
 func (b *BlockAssembler) endSkippedForkRun(hash chainhash.Hash, height uint32, done bool) {
 	delete(b.skippedForkUnjudged, hash)
 
