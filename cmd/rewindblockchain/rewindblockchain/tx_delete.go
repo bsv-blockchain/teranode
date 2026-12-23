@@ -193,8 +193,8 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 //
 // On a store with utxo.ParentRefsDeleter the transactions that spend it are deleted first. Delete
 // removes the undo rows of the deleted transaction's outputs, so a child deleted later could not be
-// told from one whose undo rows expired. keepShortLoser keeps a conflicting transaction whose spent
-// coin cannot be accounted for, rather than stopping.
+// told from one whose undo rows expired. A conflicting spender whose spent coin cannot be accounted
+// for stays stored. keepShortLoser does the same for a conflicting txHash, rather than stopping.
 //
 // It returns how many transactions it deleted or, below lanes, trimmed, which counts the ones it
 // deleted before an error.
@@ -258,6 +258,12 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 			}
 
 			if err = e.deleteAndClearParents(ctx, &spenders[i], spender.Tx, spender.Conflicting); err != nil {
+				if shortLoser(spender.Conflicting, err) {
+					e.logger.Warnf("keeping conflicting tx %s, which spends tx %s, a coin it wanted to spend is not accounted for: %v", spenders[i].String(), txHash.String(), err)
+
+					continue
+				}
+
 				return deleted, errors.NewProcessingError("deleting tx %s, which spends tx %s", spenders[i].String(), txHash.String(), err)
 			}
 
@@ -266,9 +272,7 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	}
 
 	if err = e.deleteAndClearParents(ctx, txHash, data.Tx, data.Conflicting); err != nil {
-		var shortfall *utxo.SpendRestoreShortfallError
-
-		if keepShortLoser && data.Conflicting && errors.As(err, &shortfall) {
+		if keepShortLoser && shortLoser(data.Conflicting, err) {
 			e.logger.Warnf("keeping conflicting tx %s, a coin it wanted to spend is not accounted for: %v", txHash.String(), err)
 			e.stats.ConflictingKept++
 
@@ -279,6 +283,14 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	}
 
 	return deleted + 1, nil
+}
+
+// shortLoser reports whether err is a conflicting transaction's delete failing because a coin it
+// spent cannot be accounted for.
+func shortLoser(conflicting bool, err error) bool {
+	var shortfall *utxo.SpendRestoreShortfallError
+
+	return conflicting && errors.As(err, &shortfall)
 }
 
 // deleteAndClearParents deletes one transaction that no surviving block holds. A conflictingChildren

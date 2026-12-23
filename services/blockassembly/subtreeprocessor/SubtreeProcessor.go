@@ -7958,13 +7958,10 @@ func (stp *SubtreeProcessor) removeCoinbaseUtxos(ctx context.Context, block *mod
 		stp.logger.Errorf("[removeCoinbaseUtxos][%s] skipping tx %s, a descendant of coinbase tx %s named by its parent's spending data but not in the utxo store", block.String(), missingHashes[i].String(), block.CoinbaseTx.TxIDChainHash().String())
 	}
 
-	// save the txs first: if a reorg returns to this block, they are recreated from this copy. The
-	// saved file also lists the txs an earlier attempt already cleared from their parents, which the
-	// walk above no longer finds, so it decides what is deleted.
-	savedHashes, err := stp.keepReorgDeletedTxs(ctx, block, childSpendHashes)
-	if err != nil {
-		unlockHashes := make([]chainhash.Hash, 0, len(childSpendHashes)+1)
-		unlockHashes = append(unlockHashes, childSpendHashes...)
+	// unlock releases the coinbase and the given descendants, which the walk of this or an earlier attempt locked
+	unlock := func(hashes []chainhash.Hash) {
+		unlockHashes := make([]chainhash.Hash, 0, len(hashes)+1)
+		unlockHashes = append(unlockHashes, hashes...)
 		unlockHashes = append(unlockHashes, *block.CoinbaseTx.TxIDChainHash())
 
 		unlockCtx, cancelUnlock := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
@@ -7975,6 +7972,14 @@ func (stp *SubtreeProcessor) removeCoinbaseUtxos(ctx context.Context, block *mod
 		if unlockErr != nil {
 			stp.logger.Errorf("[removeCoinbaseUtxos][%s] error unlocking the txs of coinbase tx %s: %v", block.String(), block.CoinbaseTx.String(), unlockErr)
 		}
+	}
+
+	// save the txs first: if a reorg returns to this block, they are recreated from this copy. The
+	// saved file also lists the txs an earlier attempt already cleared from their parents, which the
+	// walk above no longer finds, so it decides what is deleted.
+	savedHashes, err := stp.keepReorgDeletedTxs(ctx, block, childSpendHashes)
+	if err != nil {
+		unlock(childSpendHashes)
 
 		return errors.NewProcessingError("[removeCoinbaseUtxos][%s] error saving child spends of coinbase tx %s", block.String(), block.CoinbaseTx.String(), err)
 	}
@@ -7987,6 +7992,12 @@ func (stp *SubtreeProcessor) removeCoinbaseUtxos(ctx context.Context, block *mod
 	// what spent its outputs, so a child deleted after its parent may have no coin left to give back
 	for _, childSpendHash := range slices.Backward(savedHashes) {
 		if err = utxostore.DeleteWithParents(ctx, stp.utxoStore, &childSpendHash); err != nil {
+			// a shortfall means this delete changed nothing and a retry can fail the same way, so release the locks
+			var shortfall *utxostore.SpendRestoreShortfallError
+			if errors.As(err, &shortfall) {
+				unlock(savedHashes)
+			}
+
 			return errors.NewProcessingError("[removeCoinbaseUtxos][%s] error deleting child spend utxo for tx %s", block.String(), childSpendHash.String(), err)
 		}
 
