@@ -140,7 +140,7 @@ Usage: teranode-cli <command> [options]
 |                      | blobs to Block Assembly's persisted height     | `--dry-run` - Report the plan without modifying any store        |
 |                      | (DESTRUCTIVE - node must be stopped)           | `--assume-yes` - Skip the interactive confirmation               |
 |                      |                                                | `--force-not-idle` - Proceed when FSM is not IDLE (DANGEROUS)    |
-|                      |                                                | `--force-deep` - Allow a rewind deeper than 100 blocks. At `utxostore_laneMigration` lanes the tool refuses a rewind deeper than the lower of the lane depth and 99 blocks, counted from the highest height the node has reached, and this does not lift it |
+|                      |                                                | `--force-deep` - Allow a rewind deeper than 100 blocks. At `utxostore_laneMigration` lanes the tool refuses a rewind deeper than the lower of the lane depth and 99 blocks below the highest stored block, or below the newest lane floor the pruner stored, and this does not lift it |
 |                      |                                                | `--verify` - Run post-rewind consistency checks                  |
 |                      |                                                | `--concurrency` - Subtree-load concurrency (default: 0 = auto)   |
 | `rewrite-body-records`| Rewrite Aerospike records mined below the     | `--dry-run` - Print the saving, write nothing                    |
@@ -382,7 +382,7 @@ Options:
 - `--dry-run`: Report the current tip, target, and block count without modifying any store
 - `--assume-yes`: Skip the interactive confirmation prompt (required when there is no TTY)
 - `--force-not-idle`: Proceed even when the FSM state is not `IDLE` (DANGEROUS — only to recover from a crashed partial run)
-- `--force-deep`: Allow a rewind deeper than 100 blocks, past coinbase maturity (DANGEROUS). At `utxostore_laneMigration` lanes the tool refuses a rewind deeper than the lower of the lane depth and 99 blocks, counted from the highest height the node has reached (so two short rewinds in a row count as one long one), and `--force-deep` does not lift it
+- `--force-deep`: Allow a rewind deeper than 100 blocks, past coinbase maturity (DANGEROUS). At `utxostore_laneMigration` lanes the tool refuses a rewind deeper than the lower of the lane depth and 99 blocks below the highest stored block, and a target below the newest lane floor the pruner stored (below it the pruner may already have deleted spent transactions), and `--force-deep` does not lift it. The floor check is only as recent as the newest floor, so it can let through a target just below what the pruner has deleted
 - `--verify`: Run post-rewind consistency checks
 - `--concurrency`: Subtree-load concurrency (default: `0`, meaning use `blockassembly_moveBackBlockConcurrency`, which defaults to 375)
 

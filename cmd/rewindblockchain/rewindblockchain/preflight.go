@@ -170,18 +170,13 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	return res, nil
 }
 
-// refuseBeyondLaneRewindDepth refuses, at utxostore_laneMigration lanes, a rewind of more blocks
-// than the lower of the lane depth and 99. --force-deep does not lift it. A coinbase can be spent
-// only coinbaseMaturity blocks above its own, so within 99 blocks nothing the tool keeps can have
-// spent a coinbase it removes. Below the lane depth the pruner may already have deleted a spent
-// transaction.
-//
-// The blocks are counted from the highest block stored on any branch, or, when that is higher, from
-// the newest stored lane floor's anchor plus the lane depth: the pruner anchors its floors the lane
-// depth below its tip, a rewind within the limit keeps their anchor blocks, and the highest stored
-// block falls with each rewind. This is a lower bound on the highest tip the pruner worked at: a
-// run's floors can land after its deletes, a failed run stores none, and a late lane row deletes its
-// lane's floors at and above its block.
+// refuseBeyondLaneRewindDepth refuses, at utxostore_laneMigration lanes and with no override, a
+// rewind of more blocks below the highest stored one than the lower of the lane depth and 99 (within
+// 99 nothing kept can have spent a removed coinbase), and a target below the newest stored lane
+// floor's anchor: the pruner deletes a spent record only once its spender is the lane depth deep,
+// where the floors are anchored. The anchor check is only as recent as the newest floor: a run's
+// floors can land after its deletes, a failed run stores none, and a late lane row deletes floors at
+// and above its block.
 func (e *env) refuseBeyondLaneRewindDepth(ctx context.Context, pf *preflightResult) error {
 	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return nil
@@ -192,33 +187,30 @@ func (e *env) refuseBeyondLaneRewindDepth(ctx context.Context, pf *preflightResu
 		highest = max(highest, block.height)
 	}
 
+	laneDepth := e.settings.LaneDepth()
+	limit := min(laneDepth, coinbaseMaturity-1)
+
+	if depth := highest - pf.target; depth > limit {
+		return errors.NewProcessingError("rewind depth %d (highest stored block %d, target %d) exceeds the limit of %d blocks at utxostore_laneMigration lanes, the lower of the lane depth %d and %d; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
+			depth, highest, pf.target, limit, laneDepth, coinbaseMaturity-1)
+	}
+
 	floors, err := e.blockchainStore.NewestLaneFloors(ctx, highest+1)
 	if err != nil {
 		return errors.NewStorageError("could not read the newest lane floors; nothing was changed", err)
 	}
 
-	laneDepth := e.settings.LaneDepth()
-	from, floorNote := highest, "no lane floor stored"
-
-	if len(floors) > 0 {
-		var anchor uint32
-		for _, floor := range floors {
-			anchor = max(anchor, floor.AnchorHeight)
-		}
-
-		from = max(from, anchor+laneDepth)
-		floorNote = fmt.Sprintf("newest lane floor anchor %d + lane depth %d", anchor, laneDepth)
+	var anchor uint32
+	for _, floor := range floors {
+		anchor = max(anchor, floor.AnchorHeight)
 	}
 
-	limit := min(laneDepth, coinbaseMaturity-1)
-
-	depth := from - pf.target
-	if depth <= limit {
-		return nil
+	if pf.target < anchor {
+		return errors.NewProcessingError("target %d is below the newest lane floor anchor %d at utxostore_laneMigration lanes: the pruner may already have deleted spent transactions in the blocks above it; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
+			pf.target, anchor)
 	}
 
-	return errors.NewProcessingError("rewind depth %d (target %d, counted from height %d: highest stored block %d, %s) exceeds the limit of %d blocks at utxostore_laneMigration lanes, the lower of the lane depth %d and %d; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
-		depth, pf.target, from, highest, floorNote, limit, laneDepth, coinbaseMaturity-1)
+	return nil
 }
 
 // targetSource is a blockchain store that answers header and meta, the target block's, as the best

@@ -2559,7 +2559,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		}},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction", "a second rewind cannot reach below what the pruner worked at", "a floor on a kept block still counts", "a floor behind the highest block does not lower the count", "an unreadable lane floor stops the rewind"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction", "a second rewind cannot reach below what the pruner worked at", "a target below the newest floor anchor is refused", "a floor less than the lane depth below the tip does not refuse", "an unreadable lane floor stops the rewind"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
@@ -2586,16 +2586,15 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 				// The retention, and so the lane depth, the rewind runs with where the store's 10 would
 				// not do. At 288 the lane depth is above 99.
 				if retention, ok := map[string]uint32{
-					"99 blocks below the highest block is accepted":                288,
-					"deeper than 99 blocks is refused":                             288,
-					"deeper than 100 blocks gets the lanes refusal":                288,
-					"the lane depth is accepted":                                   2,
-					"past the lane depth is refused":                               1,
-					"a block above the tip counts towards the depth":               2,
-					"a fork that joins below the window":                           1,
-					"a second rewind cannot reach below what the pruner worked at": 1,
-					"a floor on a kept block still counts":                         288,
-					"a floor behind the highest block does not lower the count":    1,
+					"99 blocks below the highest block is accepted":                  288,
+					"deeper than 99 blocks is refused":                               288,
+					"deeper than 100 blocks gets the lanes refusal":                  288,
+					"the lane depth is accepted":                                     2,
+					"past the lane depth is refused":                                 1,
+					"a block above the tip counts towards the depth":                 2,
+					"a fork that joins below the window":                             1,
+					"a second rewind cannot reach below what the pruner worked at":   1,
+					"a floor less than the lane depth below the tip does not refuse": 288,
 				}[tc]; ok {
 					f.settings.GlobalBlockHeightRetention = retention
 					require.Equal(t, retention, f.settings.LaneDepth())
@@ -2684,6 +2683,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					f.storeFloor(t, ctx, lane.CoinbaseLane, 3)
 					f.storeFloor(t, ctx, 1, 3)
 
+					// A target at the anchor is allowed.
 					f.target = 3
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.NoError(t, err)
@@ -2698,7 +2698,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 							f.dryRun, f.forceDeep = dryRun, forceDeep
 
 							_, err = f.rewind(t, ctx, f.chain, f.store)
-							require.ErrorContains(t, err, "rewind depth 2 (target 2, counted from height 4: highest stored block 3, newest lane floor anchor 3 + lane depth 1) exceeds the limit of 1 blocks",
+							require.ErrorContains(t, err, "target 2 is below the newest lane floor anchor 3 at utxostore_laneMigration lanes",
 								"dry run %t, force deep %t", dryRun, forceDeep)
 							require.ErrorContains(t, err, "nothing was changed")
 						}
@@ -2721,26 +2721,22 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 
 					return
 
-				case "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "past the lane depth is refused", "a block above the tip counts towards the depth", "a floor on a kept block still counts", "a floor behind the highest block does not lower the count":
+				case "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "past the lane depth is refused", "a block above the tip counts towards the depth", "a target below the newest floor anchor is refused":
 					want := map[string]struct {
 						refusal string
 						tip     uint32
 					}{
-						"deeper than 99 blocks is refused":               {"rewind depth 100 (target 2, counted from height 102: highest stored block 102, no lane floor stored) exceeds the limit of 99 blocks", 102},
-						"deeper than 100 blocks gets the lanes refusal":  {"rewind depth 101 (target 2, counted from height 103: highest stored block 103, no lane floor stored) exceeds the limit of 99 blocks", 103},
-						"past the lane depth is refused":                 {"rewind depth 2 (target 2, counted from height 4: highest stored block 4, no lane floor stored) exceeds the limit of 1 blocks", 4},
-						"a block above the tip counts towards the depth": {"rewind depth 3 (target 2, counted from height 5: highest stored block 5, no lane floor stored) exceeds the limit of 2 blocks", 4},
-						// Blocks 1 and 2 stay, and their floors still say the pruner worked at height 290.
-						"a floor on a kept block still counts":                      {"rewind depth 288 (target 2, counted from height 290: highest stored block 4, newest lane floor anchor 2 + lane depth 288) exceeds the limit of 99 blocks", 4},
-						"a floor behind the highest block does not lower the count": {"rewind depth 2 (target 2, counted from height 4: highest stored block 4, newest lane floor anchor 1 + lane depth 1) exceeds the limit of 1 blocks", 4},
+						"deeper than 99 blocks is refused":               {"rewind depth 100 (highest stored block 102, target 2) exceeds the limit of 99 blocks", 102},
+						"deeper than 100 blocks gets the lanes refusal":  {"rewind depth 101 (highest stored block 103, target 2) exceeds the limit of 99 blocks", 103},
+						"past the lane depth is refused":                 {"rewind depth 2 (highest stored block 4, target 2) exceeds the limit of 1 blocks", 4},
+						"a block above the tip counts towards the depth": {"rewind depth 3 (highest stored block 5, target 2) exceeds the limit of 2 blocks", 4},
+						// Within the depth limit: only the floor anchored at height 3 refuses it.
+						"a target below the newest floor anchor is refused": {"target 2 is below the newest lane floor anchor 3 at utxostore_laneMigration lanes", 4},
 					}[tc]
 
-					switch tc {
-					case "a floor on a kept block still counts":
+					if tc == "a target below the newest floor anchor is refused" {
 						f.storeFloor(t, ctx, lane.CoinbaseLane, 1)
-						f.storeFloor(t, ctx, 1, 2)
-					case "a floor behind the highest block does not lower the count":
-						f.storeFloor(t, ctx, 1, 1)
+						f.storeFloor(t, ctx, 1, 3)
 					}
 
 					// No --force-deep lifts it, and a dry run is refused too.
@@ -2759,6 +2755,15 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					return
 
 				case "99 blocks below the highest block is accepted", "the lane depth is accepted":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a floor less than the lane depth below the tip does not refuse":
+					// As a floor writer that anchored closer to the tip than the lane depth leaves it: the
+					// anchor plus the lane depth is above every stored block. A target at the anchor is allowed.
+					f.storeFloor(t, ctx, lane.CoinbaseLane, 1)
+					f.storeFloor(t, ctx, 1, 2)
+
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.NoError(t, err)
 
