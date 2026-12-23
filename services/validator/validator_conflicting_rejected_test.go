@@ -703,6 +703,7 @@ func TestBlockPathConflictingLoserCarriesItsParentsLanePositions(t *testing.T) {
 
 			store, err := teranode_aerospike.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, aeroURL)
 			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close(ctx) })
 
 			client, err := uaerospike.NewClient(host, port)
 			require.NoError(t, err)

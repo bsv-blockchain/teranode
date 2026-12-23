@@ -175,10 +175,18 @@ func TestClearStuckFlags(t *testing.T) {
 				require.ErrorIs(t, spend(t, f, 9, true), errors.ErrTxCreating, "a block spend of page 2")
 				require.ErrorIs(t, spend(t, f, 0, true), errors.ErrTxCreating, "a block spend of the master")
 
+				master, err := f.client.Get(nil, recordKey(t, f.store, &f.hash, 0), fields.LanePosition.String())
+				require.NoError(t, err)
+				require.NotContains(t, master.Bins, fields.LanePosition.String(), "the master holds no lane position")
+
 				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
 				require.Empty(t, res.Refusal)
 				require.Equal(t, []uint32{2, 0}, indexes(res.Cleared), "pages first, the master last")
 				require.True(t, res.Cleared[0].Creating)
+
+				page, err := f.client.Get(nil, recordKey(t, f.store, &f.hash, 2), fields.LanePosition.String())
+				require.NoError(t, err)
+				require.NotContains(t, page.Bins, fields.LanePosition.String(), "the cleared page takes no lane position")
 
 				require.NoError(t, spend(t, f, 9, false), "the mempool spends page 2")
 				require.NoError(t, spend(t, f, 0, true), "a block spends the master")
