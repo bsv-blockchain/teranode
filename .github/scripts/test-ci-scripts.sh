@@ -402,7 +402,11 @@ UNWANTED=pkg/testdata/mutants/b.patch patch_check "two stale patches beside a go
   "STALE pkg/testdata/mutants/a.patch" "STALE pkg/testdata/mutants/c.patch" "patch failed: pkg/a.go:"
 mutant_repo
 patch_check "no patches" 1 "no mutant patches found"
-mutant_repo a b
+# Here a's patch is tracked, b's is not, and c's is tracked but deleted from the working tree.
+mutant_repo a b c
+git add pkg/testdata/mutants/a.patch pkg/testdata/mutants/c.patch
+git -c user.name=t -c user.email=t@t commit -qm patches
+rm pkg/testdata/mutants/c.patch
 move_code a b
 git add pkg/b.go
 patch_check "changes that are staged or only in the working tree" 0 "all 2 mutant patches apply"
