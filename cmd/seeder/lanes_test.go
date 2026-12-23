@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math/rand"
@@ -2993,6 +2995,60 @@ func requireSideBySideLayout(t *testing.T, path string, records, again int) {
 	require.Equal(t, serial, got)
 	require.Empty(t, logger.warns)
 	require.Len(t, logger.infos, 2)
+
+	// With the sidecar of the set, the same count, its hash read beside it.
+	sum := setSHA256(t, path)
+	hashed := &recordingLogger{}
+
+	layout, taken, err = countSeedLayoutParallel(ctx, hashed, path, sum)
+	require.NoError(t, err, "a set with a sidecar is counted side by side")
+	require.True(t, taken)
+	require.Equal(t, serial, layout)
+	require.Len(t, hashed.infos, 2)
+	require.Contains(t, hashed.infos[1], "checked the checksum of")
+
+	got, err = countSeedLayoutWithChecksum(ctx, hashed, path, sum)
+	require.NoError(t, err)
+	require.Equal(t, serial, got)
+	require.Empty(t, hashed.warns)
+
+	// With another, the damage is the answer: the one pass would read the set to refuse it again.
+	wrong := strings.Repeat("0", len(sum))
+	refused := &recordingLogger{}
+
+	layout, taken, err = countSeedLayoutParallel(ctx, refused, path, wrong)
+	require.ErrorContains(t, err, "checksum mismatch")
+	require.True(t, taken)
+	require.Nil(t, layout)
+
+	got, err = countSeedLayoutWithChecksum(ctx, refused, path, wrong)
+	require.ErrorContains(t, err, "checksum mismatch")
+	require.Nil(t, got)
+	require.Empty(t, refused.warns, "a set known to be damaged is not counted again in one pass")
+}
+
+// setSHA256 is the hex SHA-256 of the uncompressed stream of the pieces at path.
+func setSHA256(t *testing.T, path string) string {
+	t.Helper()
+
+	dec, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+
+	defer dec.Close()
+
+	sum := sha256.New()
+
+	for _, piece := range mustPieces(t, path) {
+		compressed, readErr := os.ReadFile(piece)
+		require.NoError(t, readErr)
+
+		plain, decodeErr := dec.DecodeAll(compressed, nil)
+		require.NoError(t, decodeErr)
+
+		_, _ = sum.Write(plain)
+	}
+
+	return hex.EncodeToString(sum.Sum(nil))
 }
 
 // Pieces counted side by side give the layout the count in one pass gives, wherever the pieces are cut
@@ -3517,6 +3573,15 @@ func TestCountSeedLayoutParallelRefusesWhatSerialRefuses(t *testing.T) {
 		{"a last record cut short", func() string {
 			return writeSnapshotPieces(t, s.data[:len(s.data)-utxopersister.FooterSize-5], cuts(s)...)
 		}, "the set ends inside the script of a record"},
+		// With no sidecar only the decoder's end shows this damage, in the last piece.
+		{"a next frame header cut short after the last piece's data", func() string {
+			dir := writeSnapshotPieces(t, s.data, cuts(s)...)
+			last, err := os.ReadFile(piece(dir, 3))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(piece(dir, 3), append(last, 0x28, 0xb5, 0x2f, 0xfd), 0o600))
+
+			return dir
+		}, "reading the"},
 		{"a footer cut short", func() string {
 			return writeSnapshotPieces(t, s.data[:len(s.data)-5], cuts(s)...)
 		}, "the set ends inside the txid of a record"},
@@ -3708,6 +3773,99 @@ func TestCountSeedLayoutParallelStops(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, logger.warns, "a cancelled count does not fall back")
 	requireNoneLeft()
+
+	// With a sidecar, the hash beside the count stops with it.
+	sum := setSHA256(t, path)
+
+	_, taken, err = countSeedLayoutParallel(cancelled, ulogger.TestLogger{}, path, sum)
+	require.False(t, taken)
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = countSeedLayoutWithChecksum(cancelled, logger, path, sum)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, logger.warns, "a cancelled count does not fall back")
+
+	for range 20 {
+		running, stop := context.WithCancel(context.Background())
+		timer := time.AfterFunc(time.Millisecond, stop)
+		_, taken, err = countSeedLayoutParallel(running, ulogger.TestLogger{}, path, sum)
+
+		if err != nil {
+			require.False(t, taken, "a hash that was cancelled says nothing of the set")
+			require.ErrorIs(t, err, context.Canceled)
+		}
+
+		timer.Stop()
+		stop()
+	}
+
+	requireNoneLeft()
+
+	// The hash beside the count is waited for on every way out. Here it ends 100 ms after its context is
+	// cancelled, or after the count's answer, so a call that returned without waiting would show it.
+	var returned atomic.Bool
+
+	defer func(verify func(context.Context, string, string) (*utxoSetTip, error)) { verifySetBesideCount = verify }(verifySetBesideCount)
+
+	verifySetBesideCount = func(ctx context.Context, _, _ string) (*utxoSetTip, error) {
+		defer returned.Store(true)
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		time.Sleep(100 * time.Millisecond)
+
+		return nil, nil //nolint:nilnil // a check that found nothing wrong
+	}
+
+	for name, set := range map[string]string{"a count that fails": damaged, "a count that answers": path} {
+		returned.Store(false)
+
+		_, _, _ = countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, set, sum)
+		require.True(t, returned.Load(), "the call returned before the hash ended after %s", name)
+	}
+
+	// A hash the caller's cancellation stops after the count has answered says nothing of the set.
+	verifySetBesideCount = func(ctx context.Context, _, _ string) (*utxoSetTip, error) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	var (
+		counted  = &recordingLogger{}
+		finished = make(chan struct{})
+		gotTaken bool
+		gotErr   error
+	)
+
+	running, stopRunning := context.WithCancel(context.Background())
+	defer stopRunning()
+
+	go func() {
+		defer close(finished)
+
+		_, gotTaken, gotErr = countSeedLayoutParallel(running, counted, path, sum)
+	}()
+
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		counted.mu.Lock()
+		answered := len(counted.infos) > 0
+		counted.mu.Unlock()
+
+		if answered {
+			break
+		}
+
+		require.True(t, time.Now().Before(deadline), "the count did not answer")
+	}
+
+	stopRunning()
+	<-finished
+	require.False(t, gotTaken)
+	require.ErrorIs(t, gotErr, context.Canceled)
 
 	// A count cancelled while the workers run.
 	for range 20 {

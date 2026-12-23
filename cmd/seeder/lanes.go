@@ -137,13 +137,16 @@ const maxSeedTipHeight = 1 << 24
 // match what it read. A compressed set in two or more pieces is first counted piece by piece side
 // by side (countSeedLayoutParallel); when that cannot give the answer for any reason but a
 // cancelled context, it warns why and counts the whole set in one pass (countSeedLayoutSerial),
-// which gives the answer or the error.
+// which gives the answer or the error. A set the side-by-side count found damaged by its checksum
+// is refused as it is, without that pass.
 func countSeedLayout(ctx context.Context, logger ulogger.Logger, utxoFile string) (*seedLayout, error) {
 	return countSeedLayoutWithChecksum(ctx, logger, utxoFile, "")
 }
 
 // countSeedLayoutWithChecksum is countSeedLayout that also checks the set against expectedSHA256,
-// when that is not empty, so that a damaged set is refused before the seed records a grant.
+// when that is not empty, so that a damaged set is refused before the seed records a grant. A
+// compressed set in several pieces has its checksum read in one pass beside the count of its pieces
+// (countSeedLayoutParallel), and any set whose checksum fails there is refused with that error.
 func countSeedLayoutWithChecksum(ctx context.Context, logger ulogger.Logger, utxoFile, expectedSHA256 string) (*seedLayout, error) {
 	// A pipe can be read once, and a seed at shadow reads the file to count it, again to check the
 	// store, and again to import it.
@@ -151,9 +154,10 @@ func countSeedLayoutWithChecksum(ctx context.Context, logger ulogger.Logger, utx
 		return nil, errors.NewConfigurationError("%s is a named pipe, but a seed at utxostore_laneMigration shadow reads the snapshot more than once: unpack it to disk", utxoFile)
 	}
 
+	// A set the side-by-side count took is answered: with its layout, or with the damage it found.
 	layout, taken, err := countSeedLayoutParallel(ctx, logger, utxoFile, expectedSHA256)
 	if taken {
-		return layout, nil
+		return layout, err
 	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -295,6 +299,17 @@ var countCounterBytesMax uint64 = 1 << 30
 // above maxSeedTipHeight, or so many pieces for the tip that their counters would hold more than
 // countCounterBytesMax), and the caller counts in one pass.
 //
+// With expectedSHA256 the set is also checked against it, as the count in one pass does. A SHA-256
+// cannot be split across pieces, so once the set is known to take this count, readAndVerifyUTXOSetFile
+// reads the whole set in one pass on a goroutine of its own, beside the count: this step then takes
+// as long as the slower of the two, and at least one decompression and hash of the whole set. A hash
+// that fails (a mismatch, a read error, a stream that does not end cleanly) means the set is damaged,
+// and counting it again in one pass would read it only to refuse it again, so the call returns taken
+// true with that error, and the caller returns it. A taken call with an error is therefore the
+// answer; a call that is not taken still leaves the caller to count in one pass, which hashes
+// itself. The hash goroutine is cancelled and waited for whenever the count does not give the
+// answer, and none outlives the call.
+//
 // Each piece is a stretch of the set compressed on its own, so pieces can be read at once, but a
 // record may run from one piece into the next, and be of any size. Piece 0 starts with the file header,
 // so its first record starts where the header ends. For any other piece, a worker guesses where its
@@ -313,9 +328,15 @@ var countCounterBytesMax uint64 = 1 << 30
 // damaged zstd frame), a fault of the records from a true start, or a footer that does not match
 // stops the count, and the caller then reads the whole set in one pass, which gives the answer or its
 // own error.
+//
+// What a call holds is that of countSeedPieces and, with expectedSHA256, one more stream: one zstd
+// decoder with the window of the frames it reads (at most 512 MiB, as for the import) on
+// zstdDecoderConcurrency goroutines, two read-ahead stages of readAheadBlocks blocks of
+// readAheadBlockSize bytes each (8 MiB), and the 1 MiB buffer readAndVerifyUTXOSetFile reads
+// through; with the decode, the hash and the read, three goroutines, and a fourth to start them.
 func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFile, expectedSHA256 string) (*seedLayout, bool, error) {
 	pieces := piecesForParallelCount(utxoFile)
-	if pieces == nil || expectedSHA256 != "" {
+	if pieces == nil {
 		return nil, false, nil
 	}
 
@@ -330,6 +351,14 @@ func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFil
 
 	if tipHeight > maxSeedTipHeight || uint64(len(pieces))*seedCounterBytesPerHeight*(uint64(tipHeight)+1) > countCounterBytesMax {
 		return nil, false, nil
+	}
+
+	var hash *besideHash
+
+	if expectedSHA256 != "" {
+		hash = startBesideHash(ctx, utxoFile, expectedSHA256)
+
+		defer hash.stop()
 	}
 
 	workers := min(countWorkers, len(pieces))
@@ -348,7 +377,64 @@ func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFil
 
 	logger.Infof("[seeder lanes] counted %d records of %s in %d pieces with %d workers in %.1f seconds (%d counted again from the previous piece's end)", total.layout.total(), utxoFile, len(pieces), workers, time.Since(started).Seconds(), again)
 
+	if hash == nil {
+		return total.layout, true, nil
+	}
+
+	if err = hash.wait(); err != nil {
+		// A hash the caller's own cancellation stopped says nothing of the set.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+
+		return nil, true, err
+	}
+
+	logger.Infof("[seeder lanes] checked the checksum of %s beside the count in %.1f seconds", utxoFile, hash.took.Seconds())
+
 	return total.layout, true, nil
+}
+
+// verifySetBesideCount reads a set through its hash and checks it against the expected checksum. A
+// variable so that a test can slow it.
+var verifySetBesideCount = readAndVerifyUTXOSetFile
+
+// besideHash is the check of a set's checksum that countSeedLayoutParallel runs beside its count, on a
+// goroutine of its own.
+type besideHash struct {
+	cancel context.CancelFunc
+	done   chan struct{} // closed once the goroutine has ended
+	err    error         // set before done is closed
+	took   time.Duration // set before done is closed
+}
+
+// startBesideHash starts reading the set at path through its hash, until it ends or ctx is cancelled.
+func startBesideHash(ctx context.Context, path, expected string) *besideHash {
+	hashCtx, cancel := context.WithCancel(ctx)
+	h := &besideHash{cancel: cancel, done: make(chan struct{})}
+
+	go func() {
+		defer close(h.done)
+
+		started := time.Now()
+		_, h.err = verifySetBesideCount(hashCtx, path, expected)
+		h.took = time.Since(started)
+	}()
+
+	return h
+}
+
+// wait returns the result of the check once it has ended.
+func (h *besideHash) wait() error {
+	<-h.done
+
+	return h.err
+}
+
+// stop cancels the check and waits for its goroutine to end; it does nothing more once it has.
+func (h *besideHash) stop() {
+	h.cancel()
+	<-h.done
 }
 
 // piecesForParallelCount returns the pieces of utxoFile when it is a compressed set in a directory

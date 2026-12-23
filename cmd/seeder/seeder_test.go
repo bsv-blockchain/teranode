@@ -873,7 +873,13 @@ func TestSeeder_CompressedInput_Checksum(t *testing.T) {
 
 		f.records[1].Coinbase = false
 		f.writeSet()
-		f.compress(1024)
+		f.compress(128)
+		require.Greater(t, len(mustPieces(t, f.utxoFile())), 1)
+
+		// The refusal is the side-by-side count's own, whose hash reads the set beside it.
+		_, taken, parErr := countSeedLayoutParallel(context.Background(), ulogger.TestLogger{}, f.utxoFile(), hex.EncodeToString(sum[:]))
+		require.True(t, taken, "%v", parErr)
+		require.ErrorContains(t, parErr, "checksum mismatch")
 
 		seed := func(force bool) error {
 			return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, force, false, false)
@@ -887,7 +893,7 @@ func TestSeeder_CompressedInput_Checksum(t *testing.T) {
 		require.NoError(t, os.RemoveAll(f.utxoFile()))
 		f.compressed = false
 		require.NoError(t, os.WriteFile(plain, good, 0o600))
-		f.compress(1024)
+		f.compress(128)
 		require.NoError(t, seed(true), "the corrected set reuses the blockchain database")
 	})
 

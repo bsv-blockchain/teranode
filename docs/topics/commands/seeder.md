@@ -91,7 +91,7 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    take one run of positions. A second coinbase record at one height is
    refused. A compressed set with a checksum sidecar is checked against it
    here, so a damaged set is refused before a grant is recorded. A compressed
-   set in a directory of two or more pieces and no sidecar is counted
+   set in a directory of two or more pieces is counted
    piece by piece, up to 8 pieces (or `GOMAXPROCS`, if lower) at once. A record
    can run from one piece into the next, whatever its size, so a worker guesses
    where its piece's first record starts (the first place where 16 whole records
@@ -104,8 +104,11 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    read, a record is damaged or the footer does not match, the seeder logs a
    warning with the reason and counts the whole set in one pass, which gives the
    answer or the error. So does a set whose pieces would need counters of over
-   1 GiB together, without a warning. A plain file, one compressed file or a set
-   with a sidecar is counted in one pass.
+   1 GiB together, without a warning. A plain file or one compressed file is
+   counted in one pass. A set with a sidecar is counted piece by piece too, and
+   its checksum is read in one pass beside the count, so this step takes at
+   least as long as one decompression and hash of the whole set. A mismatch
+   stops the seed before a grant is recorded, without a second pass.
 3. Creates the blocks height index (`idx_height`) if the blockchain store is
    Postgres opened in seeder mode, which skips the indexes, then reads the ID
    of the main chain's block at each height. It refuses a main chain that does
