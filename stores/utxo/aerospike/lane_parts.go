@@ -17,8 +17,9 @@ import (
 // the list (pruner.ParentLaneMarker). A transaction has two sides of part records. Part k, from 0,
 // of a side is the record at pruner.ParentLanePartKey in the same set, with two bins: txid, and
 // parentLanePos holding entries k*maxParentLanePositions up to the next part's, encoded as an
-// inline list. A part is not counted in totalExtraRecs and has no delete height, so whatever
-// deletes a master deletes the parts of both sides too.
+// inline list. A part is not counted in totalExtraRecs and has no delete height, so a full
+// delete, the pruner and a rollback delete the parts of both sides, which they find by the marker.
+// Those a full delete could not delete, after its master, are left.
 //
 // Parts are written before the marker, so a master that holds a marker has every part it names. A
 // replacement writes the side the marker does not name, then the marker, then deletes the old side.

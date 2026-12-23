@@ -322,7 +322,7 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 	// 3. Delete the parts of a parent list stored in parts.
 	if laneParts > 0 {
 		if err := s.deleteMasterlessLaneParts(ctx, hash, laneParts); err != nil {
-			return errors.NewStorageError("complete delete removed the master record for %s but not the %d part(s) of its parent lane positions, which stay until a create of the same transaction replaces them", hash.String(), laneParts, err)
+			return errors.NewStorageError("complete delete removed the master record for %s but not the %d part(s) of its parent lane positions, which a retry does not find: they stay until the same transaction is stored and deleted again", hash.String(), laneParts, err)
 		}
 	}
 
