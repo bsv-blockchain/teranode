@@ -392,6 +392,12 @@ type Config struct {
 	// messages.
 	Listeners MessageListeners
 
+	// BlockRejectReason maps the error a refused block body was refused with to
+	// the reason of the reject the peer is sent. It must return a fixed string,
+	// never text taken from the error. When nil, the reason is "block body
+	// rejected". The legacy service sets it to netsync.BlockRejectReason.
+	BlockRejectReason func(error) string
+
 	// TrickleInterval is the duration of the ticker which trickles down the
 	// inventory to a peer.
 	TrickleInterval time.Duration
@@ -1278,6 +1284,11 @@ func (p *Peer) PushRejectMsg(command string, code wire.RejectCode, reason string
 // rejectWriteBound is how long a reject is waited for before the peer is dropped without it, as
 // netsync's parkRejectWriteBound bounds the park's reject.
 const rejectWriteBound = 2 * time.Second
+
+// malformedRejectReason is the reason of the reject sent for a message that
+// cannot be read: bitcoin-sv's text for the same case, fixed so that no error
+// text reaches the peer.
+const malformedRejectReason = "error parsing message"
 
 // pushRejectWithin queues a reject and waits at most bound for it to be written. It reports
 // whether the write finished, or will never happen, within the bound. The connection has no
@@ -2558,7 +2569,11 @@ out:
 					// Bounded: the connection has no write deadline, so a remote that has
 					// stopped reading our socket held this wait, and with it the disconnect,
 					// for as long as it kept the socket open.
-					if !p.pushRejectWithin(wire.CmdBlock, wire.RejectInvalid, "block body rejected", &rejected.Hash, rejectWriteBound) {
+					reason := "block body rejected"
+					if p.cfg.BlockRejectReason != nil {
+						reason = p.cfg.BlockRejectReason(rejected.Err)
+					}
+					if !p.pushRejectWithin(wire.CmdBlock, wire.RejectInvalid, reason, &rejected.Hash, rejectWriteBound) {
 						p.logger.Warnf("[%s] the reject for block %s was not written within %s; dropping the association without it", p, rejected.Hash, rejectWriteBound)
 					}
 
@@ -2579,7 +2594,12 @@ out:
 				// at least that much of the message was valid, but that is not
 				// currently exposed by wire, so just used malformed for the
 				// command.
-				p.PushRejectMsg("malformed", wire.RejectMalformed, errMsg, nil, true)
+				//
+				// The reason is the fixed text bitcoin-sv sends for a message it
+				// cannot parse (net_processing.cpp, REJECT_MALFORMED). errMsg names
+				// this node and carries the whole error chain, so it is logged and
+				// never sent.
+				p.PushRejectMsg("malformed", wire.RejectMalformed, malformedRejectReason, nil, true)
 
 				p.DisconnectWithWarning("malformed message")
 			} else {

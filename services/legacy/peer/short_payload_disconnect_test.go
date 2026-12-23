@@ -83,7 +83,7 @@ func TestAShortRejectIsAnsweredWithAMalformedReject(t *testing.T) {
 	case msg := <-rejected:
 		require.Equal(t, "malformed", msg.Cmd)
 		require.Equal(t, wire.RejectMalformed, msg.Code)
-		require.Contains(t, msg.Reason, "shorter than its command requires")
+		require.Equal(t, "error parsing message", msg.Reason, "a fixed reason, as bitcoin-sv sends: the error text stays in this node's log")
 	case <-time.After(5 * time.Second):
 		t.Fatal("the sender was not told its message was malformed")
 	}

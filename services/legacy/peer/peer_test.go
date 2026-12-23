@@ -1668,6 +1668,17 @@ func blockStreamingPairWithSink(t *testing.T, gate func(chainhash.Hash, *wire.Bl
 ) (sender, receiver *peer.Peer, pings chan struct{}) {
 	t.Helper()
 
+	return blockStreamingPairWithSinkAndReason(t, gate, sink, extra, nil)
+}
+
+// blockStreamingPairWithSinkAndReason is blockStreamingPairWithSink with
+// Config.BlockRejectReason set to rejectReason on both peers.
+func blockStreamingPairWithSinkAndReason(t *testing.T, gate func(chainhash.Hash, *wire.BlockHeader, uint64) error,
+	sink func(chainhash.Hash, *wire.BlockHeader, io.Reader, int64) (bool, error), extra peer.MessageListeners,
+	rejectReason func(error) string,
+) (sender, receiver *peer.Peer, pings chan struct{}) {
+	t.Helper()
+
 	peer.RegisterStreamingBlockHandler()
 	peer.SetBlockBodyStreaming(sink, gate, func(chainhash.Hash, bool) error { return nil })
 
@@ -1683,6 +1694,7 @@ func blockStreamingPairWithSink(t *testing.T, gate func(chainhash.Hash, *wire.Bl
 		UserAgentVersion:       "1.0",
 		ChainParams:            &chaincfg.MainNetParams,
 		TstAllowSelfConnection: true,
+		BlockRejectReason:      rejectReason,
 	}
 
 	inConn, outConn := pipe(
@@ -1859,6 +1871,44 @@ func TestPeer_ARejectedBodyAtTheReadLoopDropsTheAssociationPrimary(t *testing.T)
 			require.Equal(t, wire.CmdBlock, reject.Cmd, "the reject names the block command, not malformed")
 			require.Equal(t, wire.RejectInvalid, reject.Code)
 			require.Equal(t, hash, reject.Hash)
+			require.Equal(t, "block body rejected", reject.Reason, "with no BlockRejectReason set, the fixed generic reason")
+		case <-time.After(2 * time.Second):
+			t.Fatal("the sender never received the reject")
+		}
+	})
+
+	t.Run("with a reject reason set", func(t *testing.T) {
+		rejects := make(chan *wire.MsgReject, 1)
+		asked := make(chan error, 1)
+
+		sender, receiver, _ := blockStreamingPairWithSinkAndReason(t, func(chainhash.Hash, *wire.BlockHeader, uint64) error { return nil },
+			refusingSink, peer.MessageListeners{
+				OnReject: func(_ *peer.Peer, msg *wire.MsgReject) { rejects <- msg },
+			}, func(err error) string {
+				asked <- err
+				return "bad-txnmrklroot"
+			})
+		primary := newPrimary(t, receiver)
+
+		sender.QueueMessage(block, nil)
+
+		require.True(t, disconnected(primary))
+		require.True(t, disconnected(receiver))
+
+		select {
+		case err := <-asked:
+			require.True(t, terrors.Is(err, terrors.ErrBlockInvalid), "the reason is asked of the sink's own error")
+			require.Contains(t, err.Error(), "merkle root does not match header's")
+		case <-time.After(2 * time.Second):
+			t.Fatal("BlockRejectReason was never asked")
+		}
+
+		select {
+		case reject := <-rejects:
+			require.Equal(t, wire.CmdBlock, reject.Cmd)
+			require.Equal(t, wire.RejectInvalid, reject.Code)
+			require.Equal(t, hash, reject.Hash)
+			require.Equal(t, "bad-txnmrklroot", reject.Reason, "the reason is what BlockRejectReason returned")
 		case <-time.After(2 * time.Second):
 			t.Fatal("the sender never received the reject")
 		}
