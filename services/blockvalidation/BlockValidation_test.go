@@ -7072,6 +7072,7 @@ func TestVerdictClassHasExactlyItsTableEffects(t *testing.T) {
 			err := h.validate(failing)
 			require.Error(t, err)
 			require.ErrorContains(t, err, c.step, "the block failed at another step")
+			require.NotContains(t, err.Error(), "%!", "the error message has a format verb with no argument")
 
 			var matched []error
 

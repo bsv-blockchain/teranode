@@ -822,6 +822,7 @@ func TestReValidateBlock_BelowCheckpointStillEnforcesTargetDifficulty(t *testing
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrBlockInvalid), "failed PoW must surface as BlockInvalid, got: %v", err)
 	require.Contains(t, err.Error(), "does not meet target difficulty")
+	require.NotContains(t, err.Error(), "%!", "the error message has a format verb with no argument")
 
 	require.Equal(t, int32(0), countingClient.checkBlockSubtreesCalls.Load(),
 		"CheckBlockSubtrees must NOT be called for a below-checkpoint block that fails its own target difficulty")
