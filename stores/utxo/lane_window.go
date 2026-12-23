@@ -57,7 +57,8 @@ type LaneWindowRecord struct {
 	// utxoset's tx_body or tx_body_carry row with no tx_ident row. The deep stamp, or at
 	// utxostore_laneMigration lanes the pruner's lane rule, deleted that row once the transaction
 	// was settled, a Delete removed a transaction whose body was carried, or a create at or below
-	// the highest checkpoint wrote none.
+	// the highest checkpoint wrote none. A Delete that commits between the window's read of the bodies
+	// and its read of the identity rows also leaves Missing set, for a transaction with neither row.
 	Missing bool
 	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
 	NotMaster bool
