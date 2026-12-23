@@ -144,7 +144,7 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	}
 
 	// 6-. At lanes, a depth limit with no override.
-	if err = e.refuseBeyondLaneRewindDepth(res); err != nil {
+	if err = e.refuseBeyondLaneRewindDepth(ctx, res); err != nil {
 		return nil, err
 	}
 
@@ -171,11 +171,18 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 }
 
 // refuseBeyondLaneRewindDepth refuses, at utxostore_laneMigration lanes, a rewind of more blocks
-// than the lower of the lane depth and 99, counted from the highest block stored on any branch.
-// --force-deep does not lift it. A coinbase can be spent only coinbaseMaturity blocks above its own,
-// so within 99 blocks nothing the tool keeps can have spent a coinbase it removes. Below the lane
-// depth the pruner may already have deleted a spent transaction.
-func (e *env) refuseBeyondLaneRewindDepth(pf *preflightResult) error {
+// than the lower of the lane depth and 99. --force-deep does not lift it. A coinbase can be spent
+// only coinbaseMaturity blocks above its own, so within 99 blocks nothing the tool keeps can have
+// spent a coinbase it removes. Below the lane depth the pruner may already have deleted a spent
+// transaction.
+//
+// The blocks are counted from the highest block stored on any branch, or, when that is higher, from
+// the newest stored lane floor's anchor plus the lane depth: the pruner anchors its floors the lane
+// depth below its tip, a rewind within the limit keeps their anchor blocks, and the highest stored
+// block falls with each rewind. This is a lower bound on the highest tip the pruner worked at: a
+// run's floors can land after its deletes, a failed run stores none, and a late lane row deletes its
+// lane's floors at and above its block.
+func (e *env) refuseBeyondLaneRewindDepth(ctx context.Context, pf *preflightResult) error {
 	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		return nil
 	}
@@ -185,16 +192,33 @@ func (e *env) refuseBeyondLaneRewindDepth(pf *preflightResult) error {
 		highest = max(highest, block.height)
 	}
 
+	floors, err := e.blockchainStore.NewestLaneFloors(ctx, highest+1)
+	if err != nil {
+		return errors.NewStorageError("could not read the newest lane floors; nothing was changed", err)
+	}
+
 	laneDepth := e.settings.LaneDepth()
+	from, floorNote := highest, "no lane floor stored"
+
+	if len(floors) > 0 {
+		var anchor uint32
+		for _, floor := range floors {
+			anchor = max(anchor, floor.AnchorHeight)
+		}
+
+		from = max(from, anchor+laneDepth)
+		floorNote = fmt.Sprintf("newest lane floor anchor %d + lane depth %d", anchor, laneDepth)
+	}
+
 	limit := min(laneDepth, coinbaseMaturity-1)
 
-	depth := highest - pf.target
+	depth := from - pf.target
 	if depth <= limit {
 		return nil
 	}
 
-	return errors.NewProcessingError("rewind depth %d (highest stored block %d, target %d) exceeds the limit of %d blocks at utxostore_laneMigration lanes, the lower of the lane depth %d and %d; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
-		depth, highest, pf.target, limit, laneDepth, coinbaseMaturity-1)
+	return errors.NewProcessingError("rewind depth %d (target %d, counted from height %d: highest stored block %d, %s) exceeds the limit of %d blocks at utxostore_laneMigration lanes, the lower of the lane depth %d and %d; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
+		depth, pf.target, from, highest, floorNote, limit, laneDepth, coinbaseMaturity-1)
 }
 
 // targetSource is a blockchain store that answers header and meta, the target block's, as the best

@@ -2559,7 +2559,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		}},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction", "a second rewind cannot reach below what the pruner worked at", "a floor on a kept block still counts", "a floor behind the highest block does not lower the count", "an unreadable lane floor stops the rewind"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
@@ -2586,13 +2586,16 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 				// The retention, and so the lane depth, the rewind runs with where the store's 10 would
 				// not do. At 288 the lane depth is above 99.
 				if retention, ok := map[string]uint32{
-					"99 blocks below the highest block is accepted":  288,
-					"deeper than 99 blocks is refused":               288,
-					"deeper than 100 blocks gets the lanes refusal":  288,
-					"the lane depth is accepted":                     2,
-					"past the lane depth is refused":                 1,
-					"a block above the tip counts towards the depth": 2,
-					"a fork that joins below the window":             1,
+					"99 blocks below the highest block is accepted":                288,
+					"deeper than 99 blocks is refused":                             288,
+					"deeper than 100 blocks gets the lanes refusal":                288,
+					"the lane depth is accepted":                                   2,
+					"past the lane depth is refused":                               1,
+					"a block above the tip counts towards the depth":               2,
+					"a fork that joins below the window":                           1,
+					"a second rewind cannot reach below what the pruner worked at": 1,
+					"a floor on a kept block still counts":                         288,
+					"a floor behind the highest block does not lower the count":    1,
 				}[tc]; ok {
 					f.settings.GlobalBlockHeightRetention = retention
 					require.Equal(t, retention, f.settings.LaneDepth())
@@ -2676,16 +2679,69 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 
 					return
 
-				case "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "past the lane depth is refused", "a block above the tip counts towards the depth":
+				case "a second rewind cannot reach below what the pruner worked at":
+					// The pruner's floors are anchored at height 3, the lane depth below the tip of 4.
+					f.storeFloor(t, ctx, lane.CoinbaseLane, 3)
+					f.storeFloor(t, ctx, 1, 3)
+
+					f.target = 3
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+					// The pruner has deleted E, fully spent, which block 3 holds.
+					require.NoError(t, f.store.Delete(ctx, f.txs["E"].TxIDChainHash()))
+					before, height := f.state(t, ctx), f.store.GetBlockHeight()
+
+					f.target = 2
+					for _, dryRun := range []bool{true, false} {
+						for _, forceDeep := range []bool{false, true} {
+							f.dryRun, f.forceDeep = dryRun, forceDeep
+
+							_, err = f.rewind(t, ctx, f.chain, f.store)
+							require.ErrorContains(t, err, "rewind depth 2 (target 2, counted from height 4: highest stored block 3, newest lane floor anchor 3 + lane depth 1) exceeds the limit of 1 blocks",
+								"dry run %t, force deep %t", dryRun, forceDeep)
+							require.ErrorContains(t, err, "nothing was changed")
+						}
+					}
+
+					require.Equal(t, before, f.state(t, ctx))
+					require.Equal(t, height, f.store.GetBlockHeight())
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, uint32(3), tip.Height)
+
+					return
+
+				case "an unreadable lane floor stops the rewind":
+					_, err := f.rewind(t, ctx, unreadableFloors{f.chain}, f.store)
+					require.ErrorIs(t, err, errors.ErrStorageError)
+					require.ErrorContains(t, err, "could not read the newest lane floors; nothing was changed")
+					requireNothingChanged(4)
+
+					return
+
+				case "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "past the lane depth is refused", "a block above the tip counts towards the depth", "a floor on a kept block still counts", "a floor behind the highest block does not lower the count":
 					want := map[string]struct {
 						refusal string
 						tip     uint32
 					}{
-						"deeper than 99 blocks is refused":               {"rewind depth 100 (highest stored block 102, target 2) exceeds the limit of 99 blocks", 102},
-						"deeper than 100 blocks gets the lanes refusal":  {"rewind depth 101 (highest stored block 103, target 2) exceeds the limit of 99 blocks", 103},
-						"past the lane depth is refused":                 {"rewind depth 2 (highest stored block 4, target 2) exceeds the limit of 1 blocks", 4},
-						"a block above the tip counts towards the depth": {"rewind depth 3 (highest stored block 5, target 2) exceeds the limit of 2 blocks", 4},
+						"deeper than 99 blocks is refused":               {"rewind depth 100 (target 2, counted from height 102: highest stored block 102, no lane floor stored) exceeds the limit of 99 blocks", 102},
+						"deeper than 100 blocks gets the lanes refusal":  {"rewind depth 101 (target 2, counted from height 103: highest stored block 103, no lane floor stored) exceeds the limit of 99 blocks", 103},
+						"past the lane depth is refused":                 {"rewind depth 2 (target 2, counted from height 4: highest stored block 4, no lane floor stored) exceeds the limit of 1 blocks", 4},
+						"a block above the tip counts towards the depth": {"rewind depth 3 (target 2, counted from height 5: highest stored block 5, no lane floor stored) exceeds the limit of 2 blocks", 4},
+						// Blocks 1 and 2 stay, and their floors still say the pruner worked at height 290.
+						"a floor on a kept block still counts":                      {"rewind depth 288 (target 2, counted from height 290: highest stored block 4, newest lane floor anchor 2 + lane depth 288) exceeds the limit of 99 blocks", 4},
+						"a floor behind the highest block does not lower the count": {"rewind depth 2 (target 2, counted from height 4: highest stored block 4, newest lane floor anchor 1 + lane depth 1) exceeds the limit of 1 blocks", 4},
 					}[tc]
+
+					switch tc {
+					case "a floor on a kept block still counts":
+						f.storeFloor(t, ctx, lane.CoinbaseLane, 1)
+						f.storeFloor(t, ctx, 1, 2)
+					case "a floor behind the highest block does not lower the count":
+						f.storeFloor(t, ctx, 1, 1)
+					}
 
 					// No --force-deep lifts it, and a dry run is refused too.
 					for _, dryRun := range []bool{true, false} {
@@ -3309,6 +3365,8 @@ type lanesRewindFixture struct {
 	// forceDeep and dryRun are the rewind's options; a chain with empty blocks starts with forceDeep.
 	forceDeep bool
 	dryRun    bool
+	// target is the height the rewind goes down to, 2 unless a case moves it.
+	target uint32
 }
 
 // openChain opens the blockchain store on the fixture's database file.
@@ -3343,7 +3401,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 	tSettings.DataFolder = t.TempDir()
 
-	f := &lanesRewindFixture{store: open(t, tSettings), subtrees: memory.New(), txs: map[string]*bt.Tx{}}
+	f := &lanesRewindFixture{store: open(t, tSettings), subtrees: memory.New(), txs: map[string]*bt.Tx{}, target: 2}
 
 	// A checkpoint above the chain makes the rewind check recorded inputs. Only the rewind's copy of
 	// the settings has it, not the store's.
@@ -3527,7 +3585,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	return f
 }
 
-// rewind runs the CLI's entry point down to height 2, and fails the test if it does not return.
+// rewind runs the CLI's entry point down to target, and fails the test if it does not return.
 func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blockchain_store.Store, store utxo.Store) (*Stats, error) {
 	t.Helper()
 
@@ -3542,7 +3600,7 @@ func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blo
 		defer close(done)
 
 		stats, err = Rewind(ctx, logger(), f.settings, Options{
-			TargetHeight: 2,
+			TargetHeight: int64(f.target),
 			AssumeYes:    true,
 			Verify:       true,
 			ForceDeep:    f.forceDeep,
@@ -3587,6 +3645,29 @@ func (f *lanesRewindFixture) extend(t *testing.T, ctx context.Context, parent *m
 
 		parent = b
 	}
+}
+
+// storeFloor stores a lane's floor anchored at the main-chain block at height, settling no position,
+// as the pruner's floor writer anchors one the lane depth below its tip.
+func (f *lanesRewindFixture) storeFloor(t *testing.T, ctx context.Context, laneNumber uint8, height uint32) {
+	t.Helper()
+
+	block, err := f.chain.GetBlockByHeight(ctx, height)
+	require.NoError(t, err)
+
+	_, meta, err := f.chain.GetBlockHeader(ctx, block.Hash())
+	require.NoError(t, err)
+
+	lateRows, err := f.chain.LaneLateRows(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.chain.InsertLaneFloors(ctx, meta.ID, lateRows, []lane.Floor{{Lane: laneNumber, Position: 1}}))
+}
+
+// unreadableFloors is the SQL store with the read of the newest lane floors failing.
+type unreadableFloors struct{ *blockchainsql.SQL }
+
+func (unreadableFloors) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, errors.NewStorageError("floors unreadable")
 }
 
 // state is each transaction's record and what holds the output it spends.
