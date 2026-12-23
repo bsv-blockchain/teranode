@@ -997,6 +997,19 @@ func TestSubtreeStoreResult_ShutdownDuringRetryBackoff_Cancelled(t *testing.T) {
 // build of such a request that finds no parent is the reset's own side effect: it is cancelled, not
 // failed (issue 2269, PR 4a).
 
+// replaceSubtreeProcessor stops the assembly's subtree processor and makes one, not yet started, that
+// has the assembly's stores and sends its store requests on requests.
+func replaceSubtreeProcessor(t *testing.T, items *baTestItems, requests chan subtreeprocessor.NewSubtreeRequest, opts ...subtreeprocessor.Options) *subtreeprocessor.SubtreeProcessor {
+	t.Helper()
+
+	items.blockAssembler.subtreeProcessor.Stop(t.Context())
+
+	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, requests, opts...)
+	require.NoError(t, err)
+
+	return stp
+}
+
 // supersedeHarness is a real subtree processor whose subtree requests the test takes off the channel
 // and feeds to a store pipeline itself.
 type supersedeHarness struct {
@@ -1011,10 +1024,7 @@ func newSupersedeHarness(t *testing.T) *supersedeHarness {
 	initPrometheusMetrics()
 
 	items := setupBlockAssemblyTest(t)
-	items.blockAssembler.subtreeProcessor.Stop(t.Context())
-
-	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, items.newSubtreeChan)
-	require.NoError(t, err)
+	stp := replaceSubtreeProcessor(t, items, items.newSubtreeChan)
 
 	stp.Start(t.Context())
 
@@ -1519,7 +1529,6 @@ func newBlockMoveHarness(t *testing.T, disk bool) *blockMoveHarness {
 		s.BlockAssembly.TxMapDirs = nil
 		s.BlockAssembly.SubtreeMmapDir = ""
 	})
-	items.blockAssembler.subtreeProcessor.Stop(t.Context())
 
 	h := &blockMoveHarness{
 		client:   items.blockchainClient,
@@ -1535,8 +1544,7 @@ func newBlockMoveHarness(t *testing.T, disk bool) *blockMoveHarness {
 		opts = append(opts, subtreeprocessor.WithTxMapDirs(h.dirs))
 	}
 
-	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, h.requests, opts...)
-	require.NoError(t, err)
+	stp := replaceSubtreeProcessor(t, items, h.requests, opts...)
 
 	genesis, _, err := items.blockchainClient.GetBestBlockHeader(t.Context())
 	require.NoError(t, err)
@@ -1549,6 +1557,20 @@ func newBlockMoveHarness(t *testing.T, disk bool) *blockMoveHarness {
 	h.stp = stp
 
 	return h
+}
+
+// heldStores fills the processor, moves two blocks, and returns the requests of the first block's
+// subtrees, still to be read, with the old map kept for them.
+func (h *blockMoveHarness) heldStores(t *testing.T) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	done(h.fill(t))
+	queued := h.move(t)
+	require.Len(t, queued, 3)
+	done(h.move(t))
+	require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+	return queued
 }
 
 // next takes one request off the processor.
@@ -1734,11 +1756,7 @@ func TestSubtreeStoreQueued_ReadAfterTheNextBlockCommits_WritesTheMeta(t *testin
 			h := newBlockMoveHarness(t, mode.disk)
 			p := startStorePipeline(t, server)
 
-			done(h.fill(t))
-			queued := h.move(t)
-			require.Len(t, queued, 3)
-			done(h.move(t))
-			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+			queued := h.heldStores(t)
 
 			for i, result := range p.feed(queued) {
 				got := awaitResult(t, result)
@@ -1752,50 +1770,67 @@ func TestSubtreeStoreQueued_ReadAfterTheNextBlockCommits_WritesTheMeta(t *testin
 	}
 }
 
-// A store still queued when a later block needs the old map is cancelled, not failed: its subtree
-// file is written and its meta file is not.
-func TestSubtreeStoreQueued_TheMapIsNeededAgain_CancelledNotFailed(t *testing.T) {
-	for _, mode := range blockMoveModes {
-		t.Run(mode.name, func(t *testing.T) {
-			server, store, _, _ := setup(t)
-			h := newBlockMoveHarness(t, mode.disk)
-			p := startStorePipeline(t, server)
-
-			done(h.fill(t))
-			queued := h.move(t)
-			require.Len(t, queued, 3)
-			done(h.move(t))
-			require.Equal(t, 2, h.populatedMaps())
-
+// A store still queued when the processor takes the old map back is cancelled, not failed: its
+// subtree file is written and its meta file is not.
+func TestSubtreeStoreQueued_TheMapIsTakenBack_CancelledNotFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		takeBack func(t *testing.T, h *blockMoveHarness)
+	}{
+		{name: "by a later block", takeBack: func(t *testing.T, h *blockMoveHarness) {
 			// this block mines them all, so the map that is filled again does not hold them
 			done(h.move(t, h.txs...))
 			require.LessOrEqual(t, h.populatedMaps(), 2, "never a third copy")
+		}},
+		{name: "by a reset", takeBack: func(t *testing.T, h *blockMoveHarness) {
+			require.NoError(t, h.stp.Reset(&model.BlockHeader{
+				Version:        1,
+				HashPrevBlock:  &chainhash.Hash{},
+				HashMerkleRoot: &chainhash.Hash{},
+				Nonce:          2269,
+			}, nil, nil, false, func() error { return nil }).Err)
+			require.Zero(t, h.populatedMaps(), "a reset empties both maps at once")
+		}},
+	} {
+		for _, mode := range blockMoveModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				server, store, _, _ := setup(t)
+				h := newBlockMoveHarness(t, mode.disk)
+				p := startStorePipeline(t, server)
 
-			failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+				queued := h.heldStores(t)
+				tc.takeBack(t, h)
 
-			for i, result := range p.feed(queued) {
-				got := awaitResult(t, result)
-				require.True(t, got.Cancelled, "%+v", got)
-				require.True(t, got.SubtreeStored)
-				require.False(t, got.MetaStored)
-				require.False(t, exists(t, store, queued[i].Subtree, fileformat.FileTypeSubtreeMeta))
-			}
+				failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
 
-			require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
-		})
+				for i, result := range p.feed(queued) {
+					got := awaitResult(t, result)
+					require.True(t, got.Cancelled, "%+v", got)
+					require.True(t, got.SubtreeStored)
+					require.False(t, got.MetaStored)
+					require.False(t, exists(t, store, queued[i].Subtree, fileformat.FileTypeSubtreeMeta))
+				}
+
+				require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+			})
+		}
 	}
 }
 
-// metaGate is a subtree store whose meta writes wait until release is closed.
+// metaGate is a subtree store whose meta writes wait until release is closed. With heldDAH set, the
+// delete-at-height updates of that file type wait instead, after failFirstDAH has failed a key's first.
 type metaGate struct {
 	blob.Store
 
-	entered chan struct{}
-	release chan struct{}
+	heldDAH      fileformat.FileType
+	failFirstDAH bool
+	failed       sync.Map
+	entered      chan struct{}
+	release      chan struct{}
 }
 
 func (g *metaGate) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeMeta {
+	if g.heldDAH == "" && fileType == fileformat.FileTypeSubtreeMeta {
 		g.entered <- struct{}{}
 		<-g.release
 	}
@@ -1803,49 +1838,96 @@ func (g *metaGate) Set(ctx context.Context, key []byte, fileType fileformat.File
 	return g.Store.Set(ctx, key, fileType, value, opts...)
 }
 
-// The old map is emptied when the last meta is built, so a slow subtree store does not keep a copy of it.
-func TestSubtreeStoreQueued_MapEmptiedBeforeTheMetaWrite(t *testing.T) {
-	for _, mode := range blockMoveModes {
-		t.Run(mode.name, func(t *testing.T) {
-			server, store, _, _ := setup(t)
-			h := newBlockMoveHarness(t, mode.disk)
+func (g *metaGate) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == g.heldDAH {
+		if _, failed := g.failed.LoadOrStore(string(key), true); g.failFirstDAH && !failed {
+			return errors.NewStorageError("set DAH failed")
+		}
 
-			gate := &metaGate{Store: store, entered: make(chan struct{}, 3), release: make(chan struct{})}
-			server.subtreeStore = gate
+		g.entered <- struct{}{}
+		<-g.release
+	}
 
-			p := startStorePipeline(t, server)
-			release := sync.OnceFunc(func() { close(gate.release) })
-			t.Cleanup(release)
+	return g.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
 
-			done(h.fill(t))
-			queued := h.move(t)
-			require.Len(t, queued, 3)
-			done(h.move(t))
-			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+// The old map is emptied once no store will build from it, so a slow subtree store does not keep a
+// copy of it.
+func TestSubtreeStoreQueued_MapEmptiedBeforeTheSlowWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// existing is stored for each subtree before its request is read
+		existing     []fileformat.FileType
+		heldDAH      fileformat.FileType
+		failFirstDAH bool
+		storedSet    bool
+		metaStored   bool
+	}{
+		{name: "meta write", metaStored: true},
+		{
+			name:     "DAH update of an existing subtree",
+			existing: []fileformat.FileType{fileformat.FileTypeSubtree},
+			heldDAH:  fileformat.FileTypeSubtree,
+		},
+		{
+			name:     "second DAH update of an existing meta",
+			existing: []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeMeta},
+			heldDAH:  fileformat.FileTypeSubtreeMeta, failFirstDAH: true, storedSet: true, metaStored: true,
+		},
+	} {
+		for _, mode := range blockMoveModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				server, store, _, _ := setup(t)
+				h := newBlockMoveHarness(t, mode.disk)
 
-			results := p.feed(queued)
+				gate := &metaGate{Store: store, heldDAH: tc.heldDAH, failFirstDAH: tc.failFirstDAH, entered: make(chan struct{}, 3), release: make(chan struct{})}
+				server.subtreeStore = gate
 
-			for range queued {
-				select {
-				case <-gate.entered:
-				case <-time.After(10 * time.Second):
-					t.Fatal("a meta write never started")
+				if tc.storedSet {
+					server.storedSet = subtreeprocessor.NewStoredSet()
 				}
-			}
 
-			require.Equal(t, 1, h.populatedMaps(), "every meta is built, so the old map is empty while its write is blocked")
-			release()
+				p := startStorePipeline(t, server)
+				release := sync.OnceFunc(func() { close(gate.release) })
+				t.Cleanup(release)
 
-			for _, result := range results {
-				got := awaitResult(t, result)
-				require.True(t, got.OK(), "%+v", got)
-			}
-		})
+				queued := h.heldStores(t)
+
+				for _, req := range queued {
+					subtreeBytes, err := req.Subtree.Serialize()
+					require.NoError(t, err)
+
+					for _, fileType := range tc.existing {
+						require.NoError(t, store.Set(t.Context(), req.Subtree.RootHash()[:], fileType, subtreeBytes))
+					}
+				}
+
+				results := p.feed(queued)
+
+				for range queued {
+					select {
+					case <-gate.entered:
+					case <-time.After(10 * time.Second):
+						t.Fatal("a held write never started")
+					}
+				}
+
+				require.Equal(t, 1, h.populatedMaps(), "no store will build from the old map, so it is empty while the write is held")
+				release()
+
+				for _, result := range results {
+					got := awaitResult(t, result)
+					require.NoError(t, got.Err)
+					require.True(t, got.SubtreeStored, "%+v", got)
+					require.Equal(t, tc.metaStored, got.MetaStored, "%+v", got)
+				}
+			})
+		}
 	}
 }
 
-// In a reorg over several blocks a disk map is closed by its last reader, or at the reset of the
-// second step after it, and Stop removes every map's directory, whether or not its stores were read.
+// After a reorg over several blocks only the last step's input stays open for its stores, an older
+// map is closed though they are queued, and Stop removes every map's directory, read or not.
 func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1856,7 +1938,7 @@ func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(
 			h := newBlockMoveHarness(t, true)
 			p := startStorePipeline(t, server)
 
-			done(h.fill(t))
+			preReorg := h.fill(t)
 			blocks := []*model.Block{h.block(t), h.block(t), h.block(t)}
 			require.NoError(t, h.stp.Reorg([]*model.Block{}, blocks))
 
@@ -1869,6 +1951,10 @@ func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(
 			require.Zero(t, firstStep[0].ParentTxMap.Length(), "the third step's reset closes a map still held")
 			require.True(t, firstStep[0].Superseded())
 			done(firstStep)
+
+			require.Equal(t, 2, h.populatedMaps(), "the last step's input and the current map")
+			require.True(t, preReorg[0].Superseded(), "the map from before the reorg is closed")
+			done(preReorg)
 
 			if tc.read {
 				for i, result := range p.feed(secondStep) {
@@ -1891,36 +1977,49 @@ func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(
 	}
 }
 
-// A reset empties an old map that queued stores still hold, and they are cancelled, not failed.
-func TestSubtreeStoreQueued_Reset_CancelsTheStoresOfTheOldMap(t *testing.T) {
-	for _, mode := range blockMoveModes {
-		t.Run(mode.name, func(t *testing.T) {
-			server, _, _, _ := setup(t)
-			h := newBlockMoveHarness(t, mode.disk)
-			p := startStorePipeline(t, server)
+// A catch-up that fails leaves only the map it restores: the maps of the blocks it takes back are
+// closed though their stores are still queued, which supersedes them.
+func TestSubtreeStoreQueued_DiskCatchUpRolledBack_ClosesTheAbandonedMaps(t *testing.T) {
+	h := newBlockMoveHarness(t, true)
 
-			done(h.fill(t))
-			queued := h.move(t)
-			require.Len(t, queued, 3)
-			done(h.move(t))
-			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+	preCatchUp := h.fill(t)
+	blocks := []*model.Block{h.block(t), h.block(t), h.block(t)}
+	// the third block cannot be read, so the catch-up fails after two were applied
+	require.NoError(t, h.store.Del(t.Context(), blocks[2].Subtrees[0][:], fileformat.FileTypeSubtree))
 
-			require.NoError(t, h.stp.Reset(&model.BlockHeader{
-				Version:        1,
-				HashPrevBlock:  &chainhash.Hash{},
-				HashMerkleRoot: &chainhash.Hash{},
-				Nonce:          2269,
-			}, nil, nil, false, func() error { return nil }).Err)
-			require.Zero(t, h.populatedMaps(), "a reset empties both maps at once")
+	require.Error(t, h.stp.Reorg([]*model.Block{}, blocks))
 
-			failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+	abandoned := h.taken(t)
+	require.Len(t, abandoned, 6, "three subtrees from each block that was applied")
 
-			for _, result := range p.feed(queued) {
-				got := awaitResult(t, result)
-				require.True(t, got.Cancelled, "%+v", got)
-			}
+	require.Equal(t, 1, h.populatedMaps(), "only the restored map")
+	require.NotZero(t, preCatchUp[0].ParentTxMap.Length())
+	require.False(t, preCatchUp[0].Superseded())
 
-			require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
-		})
+	for _, req := range abandoned {
+		require.True(t, req.Superseded())
 	}
+
+	done(abandoned)
+	done(preCatchUp)
+}
+
+// A catch-up of one block keeps the map from before it for its queued stores: it is that block's input.
+func TestSubtreeStoreQueued_OneBlockDiskCatchUp_WritesTheMeta(t *testing.T) {
+	server, store, _, _ := setup(t)
+	h := newBlockMoveHarness(t, true)
+	p := startStorePipeline(t, server)
+
+	queued := h.fill(t)
+	require.NoError(t, h.stp.Reorg([]*model.Block{}, []*model.Block{h.block(t)}))
+	done(h.taken(t))
+	require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+	for i, result := range p.feed(queued) {
+		got := awaitResult(t, result)
+		require.True(t, got.OK(), "%+v", got)
+		h.requireStoredMeta(t, store, queued[i].Subtree)
+	}
+
+	require.Equal(t, 1, h.populatedMaps(), "the last build closes the old map")
 }

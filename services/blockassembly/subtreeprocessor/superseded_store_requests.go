@@ -26,9 +26,9 @@ func (stp *SubtreeProcessor) supersedeToken() *atomic.Bool {
 
 // supersedeStoreRequests marks the store requests stamped with the current token as superseded and
 // starts a new state for the requests made from now on. The requests afterBlockSnapshot.storeOnce
-// makes are not stamped, so a reset does not mark them. It sets a flag and waits for nothing, so reset() never
-// waits for a store. It runs before the tx map is cleared: a build that misses a parent because of
-// the clear then finds the flag set.
+// makes carry no token: they are superseded through the tx map they hold. It sets a flag and waits
+// for nothing, so reset() never waits for a store. It runs before the tx map is cleared: a build that
+// misses a parent because of the clear then finds the flag set.
 func (stp *SubtreeProcessor) supersedeStoreRequests() {
 	if old := stp.supersedeFlag.Swap(new(atomic.Bool)); old != nil {
 		old.Store(true)

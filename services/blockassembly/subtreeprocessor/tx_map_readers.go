@@ -19,7 +19,7 @@ type txMapReaders struct {
 	// mu guards current, and the fields of the generations and holds. It is never held while entries
 	// are emptied: a DiskTxMap waits there for reads in progress.
 	mu      sync.Mutex
-	current *txMapGeneration // nil until the first hold after an empty
+	current *txMapGeneration // nil until the first hold or mark after an empty
 }
 
 type txMapGeneration struct {
@@ -40,13 +40,54 @@ func (r *txMapReaders) hold() *txMapHold {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	return r.holdLocked(r.currentLocked())
+}
+
+// currentLocked is the current generation, made if there is none, for a caller that holds mu.
+func (r *txMapReaders) currentLocked() *txMapGeneration {
 	if r.current == nil {
 		r.current = &txMapGeneration{}
 	}
 
-	r.current.holds++
+	return r.current
+}
 
-	return &txMapHold{readers: r, generation: r.current}
+// holdLocked claims g, for a caller that holds mu. If g is gone the hold reports it, and releasing
+// it does nothing.
+func (r *txMapReaders) holdLocked(g *txMapGeneration) *txMapHold {
+	if g.gone.Load() {
+		return &txMapHold{readers: r, generation: g, released: true, overtaken: true}
+	}
+
+	g.holds++
+
+	return &txMapHold{readers: r, generation: g}
+}
+
+// txMapMark names the generation a map was at, so that a request made later can claim that one. It
+// claims nothing itself. A nil mark names nothing.
+type txMapMark struct {
+	readers    *txMapReaders
+	generation *txMapGeneration
+}
+
+func (r *txMapReaders) mark() *txMapMark {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return &txMapMark{readers: r, generation: r.currentLocked()}
+}
+
+// hold claims the marked generation.
+func (k *txMapMark) hold() *txMapHold {
+	if k == nil {
+		return nil
+	}
+
+	k.readers.mu.Lock()
+	defer k.readers.mu.Unlock()
+
+	return k.readers.holdLocked(k.generation)
 }
 
 // release gives the claim back, once, from any goroutine. The last release of a generation that was
@@ -143,23 +184,17 @@ func (r *txMapReaders) emptyWhenUnused(empty func(later bool)) bool {
 	return true
 }
 
-// emptyNow runs an empty that is waiting for its last release, without waiting for it.
-func (r *txMapReaders) emptyNow() {
+// cancelEmpty drops an empty that is waiting for its last release, and leaves the entries. One that
+// is already running is waited for.
+func (r *txMapReaders) cancelEmpty() {
 	r.op.Lock()
 	defer r.op.Unlock()
 
 	r.mu.Lock()
-
-	var empty func(later bool)
+	defer r.mu.Unlock()
 
 	if g := r.current; g != nil {
-		empty, g.empty = g.empty, nil
-	}
-
-	r.mu.Unlock()
-
-	if empty != nil {
-		empty(false)
+		g.empty = nil
 	}
 }
 
@@ -187,11 +222,16 @@ func (r *txMapReaders) endLocked() {
 // countedTxMap is a tx map that counts the store requests reading it.
 type countedTxMap interface {
 	hold() *txMapHold
+	mark() *txMapMark
 }
 
 func (s *SplitTxInpointsMap) hold() *txMapHold { return s.readers.hold() }
 
+func (s *SplitTxInpointsMap) mark() *txMapMark { return s.readers.mark() }
+
 func (m *DiskTxMap) hold() *txMapHold { return m.readers.hold() }
+
+func (m *DiskTxMap) mark() *txMapMark { return m.readers.mark() }
 
 // holdParentTxMap claims m for a store request that carries it, so that m keeps its entries until
 // the request has read them or the processor needs m again. With subtree meta off nothing reads the

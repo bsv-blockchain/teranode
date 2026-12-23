@@ -1706,6 +1706,12 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 	// Check whether this subtree already exists in the store
 	if ok, _ := ba.subtreeStore.Exists(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree); ok {
+		// a meta is built on this path for the stored set: with no build to come the parent map is given
+		// back before the updates below, which can be slow
+		if !metaApplicable || ba.storedSet == nil {
+			subtreeRequest.ReleaseParentTxMap()
+		}
+
 		ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] subtree already exists, updating DeleteAtHeight", subtree.RootHash().String())
 		height := ba.blockAssembler.utxoStore.GetBlockHeight()
 		dah := height + ba.settings.GlobalBlockHeightRetention
@@ -1760,6 +1766,9 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 				ba.logger.Warnf("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta: %s", subtree.RootHash().String(), existsErr)
 				outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta", subtree.RootHash().String(), existsErr))
 			} else if metaExists {
+				// no build follows
+				subtreeRequest.ReleaseParentTxMap()
+
 				// the first update may have found no meta that a concurrent request wrote since, or failed
 				// once: the meta is stored once an update of its DAH has landed
 				if metaDAHErr != nil {

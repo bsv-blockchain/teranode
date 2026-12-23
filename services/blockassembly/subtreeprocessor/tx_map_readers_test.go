@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -93,11 +94,24 @@ func TestTxMapReaders_OnlyARequestInFlightKeepsTheRetiredMap(t *testing.T) {
 			require.False(t, stp.storeIncompleteSnapshot(cancelled, st, stp.currentTxMap))
 		}},
 		{name: "after-block snapshot not sent", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
-			snapshot := &afterBlockSnapshot{data: &PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}}, parentTxMap: stp.currentTxMap}
+			snapshot := stp.newAfterBlockSnapshot(&PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}})
 			ctx := &cancelledAtSend{Context: cancelled}
 
 			require.False(t, snapshot.storeOnce(ctx, stp))
 			require.Greater(t, ctx.errCalls, 1, "the snapshot gave up before it tried to send")
+		}},
+		{name: "not sent before the send deadline", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			expired := make(chan time.Time, 1)
+			expired <- time.Time{}
+
+			req := NewSubtreeRequest{Subtree: st, ParentTxMap: stp.currentTxMap, parents: stp.holdParentTxMap(stp.currentTxMap)}
+			require.ErrorIs(t, stp.sendNewSubtreeUntil(context.Background(), req, expired), errSendDeadline)
+		}},
+		{name: "rebuilt from the remainder and not ended", buffered: 1, kept: 1, send: func(t *testing.T, stp *SubtreeProcessor, _ *subtreepkg.Subtree, requests chan NewSubtreeRequest) {
+			// three nodes fill the open subtree behind its coinbase placeholder, so it is chained and stored
+			nodes := []subtreepkg.Node{{Hash: makeHash(1)}, {Hash: makeHash(2)}, {Hash: makeHash(3)}}
+			require.NoError(t, stp.parallelBuildRemainderSubtrees(context.Background(), nodes, nil, true))
+			require.Len(t, requests, 1)
 		}},
 		{name: "dropped by the store queue", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
 			stp.storeQueue = NewStoreQueue(1 << 20)
@@ -154,7 +168,7 @@ func commit(t *testing.T, stp *SubtreeProcessor) {
 }
 
 // A release that comes after the processor took a map back must not empty it, or it would empty the
-// current map.
+// current map. A swap back restores the map a failed block read from, so it keeps its entries.
 func TestTxMapReaders_ALateReleaseDoesNotEmptyAMapTakenBack(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -162,10 +176,12 @@ func TestTxMapReaders_ALateReleaseDoesNotEmptyAMapTakenBack(t *testing.T) {
 		takeBack func(t *testing.T, stp *SubtreeProcessor)
 		// emptied: the map held nothing when the next reset took it back
 		emptied bool
+		// kept: the map taken back keeps what it held, and the request that holds it stays good
+		kept bool
 	}{
 		{name: "by the next reset", takeBack: func(t *testing.T, stp *SubtreeProcessor) { commit(t, stp) }},
 		{name: "by the next reset, holding nothing", emptied: true, takeBack: func(t *testing.T, stp *SubtreeProcessor) { commit(t, stp) }},
-		{name: "by a swap back", takeBack: func(_ *testing.T, stp *SubtreeProcessor) { stp.swapCurrentTxMapBack() }},
+		{name: "by a swap back", kept: true, takeBack: func(_ *testing.T, stp *SubtreeProcessor) { stp.swapCurrentTxMapBack() }},
 	} {
 		for _, disk := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, disk %t", tc.name, disk), func(t *testing.T) {
@@ -182,13 +198,70 @@ func TestTxMapReaders_ALateReleaseDoesNotEmptyAMapTakenBack(t *testing.T) {
 				tc.takeBack(t, stp)
 				require.Same(t, held, stp.currentTxMap)
 
+				require.Equal(t, tc.kept, stp.currentTxMap.Exists(makeHash(0x5A)))
+
 				stp.currentTxMap.Set(makeHash(0x5B), &subtreepkg.TxInpoints{})
 				hold.release()
 
 				require.True(t, stp.currentTxMap.Exists(makeHash(0x5B)), "the late release emptied the current map")
-				require.True(t, NewSubtreeRequest{parents: hold}.Superseded())
+				require.Equal(t, tc.kept, stp.currentTxMap.Exists(makeHash(0x5A)))
+				require.Equal(t, !tc.kept, NewSubtreeRequest{parents: hold}.Superseded())
 			})
 		}
+	}
+}
+
+// A second release of one request must not give back the claim of another that still reads the map.
+func TestTxMapReaders_ASecondReleaseDoesNotCountForAnotherRequest(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk %t", disk), func(t *testing.T) {
+			stp, _, _ := newTxMapReaderProcessor(t, disk, 0)
+			held := stp.currentTxMap
+			first, second := stp.holdParentTxMap(held), stp.holdParentTxMap(held)
+
+			commit(t, stp)
+			first.release()
+			first.release()
+			require.Equal(t, 1, held.Length(), "the second release emptied a map still held")
+
+			second.release()
+			require.Zero(t, held.Length())
+		})
+	}
+}
+
+// The after-block snapshot is stored later than it is taken: a map emptied in between must read as
+// gone, or a meta build that misses its parents there counts as a store failure.
+func TestTxMapReaders_ASnapshotOfAMapEmptiedSinceIsSuperseded(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk %t", disk), func(t *testing.T) {
+			stp, st, requests := newTxMapReaderProcessor(t, disk, 1)
+			snapshot := stp.newAfterBlockSnapshot(&PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}})
+
+			commit(t, stp)
+			stp.currentTxMap.Set(makeHash(0x5B), &subtreepkg.TxInpoints{})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			sent := make(chan NewSubtreeRequest, 1)
+
+			go func() {
+				select {
+				case req := <-requests:
+					req.ErrChan <- nil
+					sent <- req
+				case <-ctx.Done():
+				}
+			}()
+
+			require.True(t, snapshot.storeOnce(ctx, stp))
+			req := <-sent
+
+			require.True(t, req.Superseded())
+			req.Done()
+			require.True(t, stp.currentTxMap.Exists(makeHash(0x5B)))
+		})
 	}
 }
 

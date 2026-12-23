@@ -724,8 +724,9 @@ type SubtreeProcessor struct {
 	diskTxMapRetired []*DiskTxMap
 
 	// diskTxMapHeld holds retired disk maps that store requests have yet to read.
-	// The last of them closes its map; resetSubtreeState, reset and Stop close
-	// what is left. Only the processing goroutine touches the list.
+	// The last of them closes its map; resetSubtreeState, reset, Stop and a
+	// rolled-back reorg close what is left. Only the processing goroutine
+	// touches the list.
 	diskTxMapHeld []*DiskTxMap
 
 	// diskTxMapResetRequested is set by requestReset when a post-commit disk
@@ -1838,11 +1839,25 @@ func (stp *SubtreeProcessor) snapshotStored(result chan StoreResult) bool {
 type afterBlockSnapshot struct {
 	data        *PrecomputedMiningData
 	parentTxMap TxInpointsMap // captured on the processing goroutine
+	parents     *txMapMark    // what parentTxMap held when it was captured
 
 	mu            sync.Mutex // guards pending, pendingResult and stored
 	pending       chan error // ErrChan of the store request in flight, if any
 	pendingResult chan StoreResult
 	stored        bool
+}
+
+// newAfterBlockSnapshot is the snapshot of data over the current tx map. It marks what the map holds
+// now without claiming it, so that a snapshot no caller asks for holds nothing. If the map has been
+// emptied by the time one does, the store request reports its parents gone.
+func (stp *SubtreeProcessor) newAfterBlockSnapshot(data *PrecomputedMiningData) *afterBlockSnapshot {
+	snapshot := &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap}
+
+	if counted, ok := stp.currentTxMap.(countedTxMap); ok && stp.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta {
+		snapshot.parents = counted.mark()
+	}
+
+	return snapshot
 }
 
 // storeOnce stores (and announces) the snapshot unless it already is,
@@ -1866,7 +1881,7 @@ func (a *afterBlockSnapshot) storeOnce(ctx context.Context, stp *SubtreeProcesso
 		send := NewSubtreeRequest{
 			Subtree:     a.data.Subtrees[0],
 			ParentTxMap: a.parentTxMap,
-			parents:     stp.holdParentTxMap(a.parentTxMap),
+			parents:     a.parents.hold(),
 			ErrChan:     make(chan error, 1), // the worker never blocks on a caller that gave up
 			Class:       StoreClassSnapshot,
 		}
@@ -5980,7 +5995,7 @@ func (stp *SubtreeProcessor) handleMoveForwardRequest(processorCtx context.Conte
 		if drain != nil {
 			var snapshot *afterBlockSnapshot
 			if data := stp.incompleteSubtreeSnapshot(); data != nil {
-				snapshot = &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap}
+				snapshot = stp.newAfterBlockSnapshot(data)
 			}
 
 			stp.afterBlockMiningData.Store(snapshot)
@@ -8646,11 +8661,16 @@ func (stp *SubtreeProcessor) newDiskTxMap(prefix string) (*DiskTxMap, error) {
 
 // finishReorgDiskTxMaps releases the disk maps a reorg allocated. By the time it
 // runs the reorg has either committed or rolled back, so the surviving map is
-// whichever currentTxMap now points at and every other one can go.
+// whichever currentTxMap now points at and every other one can go. At most one
+// of those others stays open for the store requests that have yet to read it,
+// and after a rollback none does.
 func (stp *SubtreeProcessor) finishReorgDiskTxMaps() {
 	if stp.diskTxMap == nil {
 		return
 	}
+
+	// Read before the anchor is forgotten: the anchor is current again when a rollback put it back.
+	rolledBack := stp.currentTxMap == stp.diskTxMapAnchor
 
 	// Both the last iteration's map and the anchor are candidates, and exactly
 	// one of them is what currentTxMap now points at: the anchor if a catch-up
@@ -8670,7 +8690,18 @@ func (stp *SubtreeProcessor) finishReorgDiskTxMaps() {
 		stp.diskTxMap = surviving
 	}
 
-	stp.closeRetiredDiskTxMaps()
+	if rolledBack {
+		// no map the failed reorg filled is kept: its requests are abandoned with it
+		stp.closeRetiredDiskTxMaps(true)
+		stp.closeHeldDiskTxMaps()
+
+		return
+	}
+
+	// diskTxMapHeld holds the last step's input when its stores were still queued at its commit, and
+	// the other retired maps then close now. With none held, a catch-up's anchor, which in a catch-up
+	// of one block is that input, waits for its last reader.
+	stp.closeRetiredDiskTxMaps(len(stp.diskTxMapHeld) > 0)
 }
 
 // diskTxMapStats combines the gauges for the whole double buffer: index memory
@@ -8695,12 +8726,18 @@ func (stp *SubtreeProcessor) diskTxMapStats() DiskMapStats {
 }
 
 // closeRetiredDiskTxMaps closes and forgets every disk map displaced by the
-// fresh-allocation path, releasing their log directories. A map that store
-// requests have yet to read moves to diskTxMapHeld instead, and is closed by
-// the last of them. Safe to call when none are outstanding.
-func (stp *SubtreeProcessor) closeRetiredDiskTxMaps() {
+// fresh-allocation path, releasing their log directories. With now false, a map
+// that store requests have yet to read moves to diskTxMapHeld instead, and is
+// closed by the last of them; with now true it is closed at once, which
+// supersedes those requests. Safe to call when none are outstanding.
+func (stp *SubtreeProcessor) closeRetiredDiskTxMaps(now bool) {
 	for _, retired := range stp.diskTxMapRetired {
 		if retired == nil || retired == stp.diskTxMap || retired == stp.diskTxMapShadow {
+			continue
+		}
+
+		if now {
+			stp.logRetiredDiskTxMapClose(retired, retired.Close())
 			continue
 		}
 
@@ -9408,7 +9445,7 @@ func (stp *SubtreeProcessor) swapCurrentTxMapBack() {
 		stp.currentTxMap = stp.diskTxMap
 
 		// a map that is current again must not be emptied by a store request's release
-		stp.diskTxMap.readers.emptyNow()
+		stp.diskTxMap.readers.cancelEmpty()
 
 		return
 	}
@@ -9418,7 +9455,7 @@ func (stp *SubtreeProcessor) swapCurrentTxMapBack() {
 	stp.currentTxMap, stp.currentTxMapShadow = stp.currentTxMapShadow, stp.currentTxMap.(*SplitTxInpointsMap)
 
 	// as above; an empty waits here only if the block had committed
-	stp.currentTxMap.(*SplitTxInpointsMap).readers.emptyNow()
+	stp.currentTxMap.(*SplitTxInpointsMap).readers.cancelEmpty()
 }
 
 // clearCurrentTxMapShadow empties the inactive half of the double-buffered
@@ -9472,7 +9509,7 @@ func (stp *SubtreeProcessor) clearCurrentTxMapShadow() {
 				stp.diskTxMapAnchor = nil
 			}
 
-			stp.closeRetiredDiskTxMaps()
+			stp.closeRetiredDiskTxMaps(false)
 		}
 
 		return
@@ -11863,7 +11900,7 @@ func (stp *SubtreeProcessor) Stop(ctx context.Context) {
 		// Storage errors still pending at shutdown have no operation left to fail.
 		stp.drainAndLogDiskTxMapErr("stop")
 
-		stp.closeRetiredDiskTxMaps()
+		stp.closeRetiredDiskTxMaps(true)
 		stp.closeHeldDiskTxMaps()
 	})
 }

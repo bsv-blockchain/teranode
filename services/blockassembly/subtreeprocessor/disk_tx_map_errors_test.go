@@ -343,7 +343,7 @@ func TestCloseRetiredDiskTxMaps_ReportsRetiredMapError(t *testing.T) {
 
 	before := testutil.ToFloat64(prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("closeRetiredDiskTxMaps"))
 
-	stp.closeRetiredDiskTxMaps()
+	stp.closeRetiredDiskTxMaps(false)
 
 	after := testutil.ToFloat64(prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("closeRetiredDiskTxMaps"))
 	require.Equal(t, before+1, after, "the retired map's error must be logged and counted")
