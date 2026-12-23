@@ -183,8 +183,9 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	}
 
 	// expectedUTXOSetSHA256 is set for a compressed UTXO set only: its checksum
-	// is checked in the import pass itself, since checking it first would
-	// decompress the whole set once more before the import begins. A run that
+	// is checked in each import pass, since a separate check first would
+	// decompress the whole set once more. At shadow and lanes, prepareSeedLanes
+	// also checks it in its counting read, before any record is stored. A run that
 	// does not import reads the set through the hash instead (processUTXOs).
 	var expectedUTXOSetSHA256 string
 
