@@ -671,10 +671,21 @@ func requireStoredUnlocked(t *testing.T, ctx context.Context, store utxostore.St
 	}
 }
 
+func requireStoredLocked(t *testing.T, ctx context.Context, store utxostore.Store, txs map[string]*bt.Tx) {
+	t.Helper()
+
+	for name, tx := range txs {
+		txMeta, err := store.Get(ctx, tx.TxIDChainHash(), fields.Locked)
+		require.NoError(t, err, "%s is not stored", name)
+		require.True(t, txMeta.Locked, "%s must stay locked", name)
+	}
+}
+
 type deleteFailsOnce struct {
 	utxostore.Store
 	target chainhash.Hash
 	err    error // nil injects a storage error
+	onFail func()
 	failed bool
 }
 
@@ -683,6 +694,10 @@ func (s *deleteFailsOnce) Unwrap() utxostore.Store { return s.Store }
 func (s *deleteFailsOnce) fail(hash chainhash.Hash) error {
 	if !s.failed && hash == s.target {
 		s.failed = true
+
+		if s.onFail != nil {
+			s.onFail()
+		}
 
 		if s.err != nil {
 			return s.err
@@ -718,8 +733,9 @@ func (s atomicDeleteFailsOnce) DeleteWithParentRefs(ctx context.Context, hash *c
 	return deleter.DeleteWithParentRefs(ctx, hash, spends, removals)
 }
 
-func failDeleteOnce(store utxostore.Store, target *bt.Tx, failWith error) utxostore.Store {
-	faults := &deleteFailsOnce{Store: store, target: *target.TxIDChainHash(), err: failWith}
+// failDeleteOnce fails the first delete of target, after calling onFail when it is not nil.
+func failDeleteOnce(store utxostore.Store, target *bt.Tx, failWith error, onFail func()) utxostore.Store {
+	faults := &deleteFailsOnce{Store: store, target: *target.TxIDChainHash(), err: failWith, onFail: onFail}
 	if _, ok := utxostore.As[utxostore.ParentRefsDeleter](store); ok {
 		return atomicDeleteFailsOnce{faults}
 	}
@@ -906,7 +922,7 @@ func TestRemoveCoinbaseUtxosKeepsATxWhoseSpendCannotBeRestored(t *testing.T) {
 			first, second := createCoinbaseChain(t, ctx, stp, block)
 
 			realStore := stp.utxoStore
-			stp.utxoStore = failDeleteOnce(realStore, second, nil)
+			stp.utxoStore = failDeleteOnce(realStore, second, nil, nil)
 
 			require.ErrorContains(t, stp.removeCoinbaseUtxos(ctx, block), "injected", "the first attempt saves the file and deletes nothing")
 
@@ -933,7 +949,7 @@ func TestRemoveCoinbaseUtxosKeepsATxWhoseSpendCannotBeRestored(t *testing.T) {
 			require.Positive(t, dropped)
 
 			for range 2 {
-				// the walk no longer finds the two, so only the saved file names them to unlock
+				// the walk no longer finds the two, so their locks can belong to another writer
 				require.NoError(t, stp.utxoStore.SetLocked(ctx, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, true))
 
 				err = stp.removeCoinbaseUtxos(ctx, block)
@@ -946,7 +962,8 @@ func TestRemoveCoinbaseUtxosKeepsATxWhoseSpendCannotBeRestored(t *testing.T) {
 					require.NoError(t, getErr, "%s must stay stored", name)
 				}
 
-				requireStoredUnlocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"coinbase": block.CoinbaseTx, "first": first, "second": second})
+				requireStoredUnlocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"coinbase": block.CoinbaseTx})
+				requireStoredLocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"first": first, "second": second})
 			}
 		})
 	}
@@ -996,9 +1013,11 @@ func TestRemoveCoinbaseUtxosRetryDeletesATxWhoseParentRefsWereCleared(t *testing
 		name      string
 		failWith  error
 		shortfall bool
+		recreate  bool // the child is stored again, locked, between its delete and the failure
 	}{
 		{name: "storage error"},
 		{name: "spend restore shortfall", failWith: &utxostore.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}, shortfall: true},
+		{name: "spend restore shortfall after the child is stored again", failWith: &utxostore.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}, shortfall: true, recreate: true},
 	}
 
 	for _, store := range moveBackStores(t) {
@@ -1014,19 +1033,32 @@ func TestRemoveCoinbaseUtxosRetryDeletesATxWhoseParentRefsWereCleared(t *testing
 
 				first, second := createCoinbaseChain(t, ctx, stp, block)
 
-				stp.utxoStore = failDeleteOnce(stp.utxoStore, first, c.failWith)
+				realStore := stp.utxoStore
+				stp.utxoStore = failDeleteOnce(realStore, first, c.failWith, func() {
+					_, err := realStore.Get(ctx, second.TxIDChainHash())
+					require.ErrorIs(t, err, errors.ErrTxNotFound, "the child was deleted before its parent failed")
+
+					if c.recreate {
+						// as block validation stores a tx it hands to block assembly
+						_, _, err = realStore.SpendAndCreate(ctx, second, block.Height+uint32(stp.settings.ChainCfgParams.CoinbaseMaturity), //nolint:gosec // small chain constant
+							utxostore.WithIgnoreLocked(true), utxostore.WithLocked(true))
+						require.NoError(t, err)
+						requireStoredLocked(t, ctx, realStore, map[string]*bt.Tx{"second": second})
+					}
+				})
 
 				require.ErrorContains(t, stp.removeCoinbaseUtxos(ctx, block), "injected", "the first attempt fails on the delete of the first tx")
 
-				_, err := stp.utxoStore.Get(ctx, second.TxIDChainHash())
-				require.ErrorIs(t, err, errors.ErrTxNotFound, "the child was deleted before its parent failed")
+				if c.recreate {
+					// clearing the new lock would let a tx spend it before its validation commits
+					requireStoredLocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"second": second})
+				}
 
 				if c.shortfall {
 					requireStoredUnlocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"coinbase": block.CoinbaseTx, "first": first})
 				} else {
-					txMeta, getErr := stp.utxoStore.Get(ctx, first.TxIDChainHash(), fields.Locked)
-					require.NoError(t, getErr)
-					require.True(t, txMeta.Locked, "another error can leave a tx with its parents already cleared, so it stays locked")
+					// another error can leave a tx with its parents already cleared
+					requireStoredLocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"first": first})
 				}
 
 				require.NoError(t, stp.removeCoinbaseUtxos(ctx, block), "the retry must complete")
