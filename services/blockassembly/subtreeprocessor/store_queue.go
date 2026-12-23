@@ -726,6 +726,9 @@ func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 // going would, and Result as cancelled, which is neither stored nor failed.
 func finishDropped(dropped []*storeItem) {
 	for _, it := range dropped {
+		// no worker will build this request's meta; q.mu is not held, so this may empty its map
+		it.req.ReleaseParentTxMap()
+
 		if it.result != nil {
 			select {
 			case it.result <- it.final:

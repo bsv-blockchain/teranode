@@ -180,6 +180,8 @@ func newStepRestoreFixture(t *testing.T, o stepRestoreOptions) *stepRestoreFixtu
 	newSubtreeChan := make(chan NewSubtreeRequest, 64)
 	go func() {
 		for req := range newSubtreeChan {
+			req.Done()
+
 			if req.ErrChan != nil {
 				req.ErrChan <- nil
 			}

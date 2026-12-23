@@ -102,6 +102,7 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewS
 	return push(NewSubtreeRequest{
 		Subtree:           st,
 		ParentTxMap:       stp.currentTxMap,
+		parents:           stp.holdParentTxMap(stp.currentTxMap),
 		superseded:        stp.supersedeToken(),
 		DeletedTxs:        stp.deletedTxs,
 		SkipNotification:  true,
@@ -197,6 +198,7 @@ func (stp *SubtreeProcessor) announceChainedSubtrees(ctx context.Context, caller
 			req = NewSubtreeRequest{
 				Subtree:           st,
 				ParentTxMap:       stp.currentTxMap,
+				parents:           stp.holdParentTxMap(stp.currentTxMap),
 				superseded:        stp.supersedeToken(),
 				DeletedTxs:        stp.deletedTxs,
 				ErrChan:           make(chan error, 1),
@@ -246,6 +248,7 @@ func (stp *SubtreeProcessor) wantRestored(chained []*subtreepkg.Subtree) {
 		stp.storeQueue.Push(NewSubtreeRequest{
 			Subtree:           st,
 			ParentTxMap:       stp.currentTxMap,
+			parents:           stp.holdParentTxMap(stp.currentTxMap),
 			superseded:        stp.supersedeToken(),
 			DeletedTxs:        stp.deletedTxs,
 			SkipNotification:  !lost,

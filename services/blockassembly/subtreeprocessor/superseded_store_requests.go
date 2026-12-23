@@ -2,13 +2,14 @@ package subtreeprocessor
 
 import "sync/atomic"
 
-// Superseded reports whether reset() retired the state this request was built from after the
-// request was made. Its ParentTxMap was then cleared under it, so a meta build that cannot find a
-// parent has not failed on its own: the build is cancelled, not failed and not retried. The zero
-// value, a request made without a processor, is never superseded, and neither is a request that
-// afterBlockSnapshot.storeOnce makes: it carries no token.
+// Superseded reports whether the processor took back what this request was built from after the
+// request was made: reset() retired the state, or ParentTxMap was emptied or closed while the request
+// still held it, because the processor needed the map again. A meta build that cannot find a parent
+// has then not failed on its own: the build is cancelled, not failed and not retried. The zero value,
+// a request made without a processor, is never superseded. A request that afterBlockSnapshot.storeOnce
+// makes carries no reset token, only its claim on the map.
 func (r NewSubtreeRequest) Superseded() bool {
-	return r.superseded != nil && r.superseded.Load()
+	return (r.superseded != nil && r.superseded.Load()) || r.parents.gone()
 }
 
 // supersedeToken is the flag shared by the store requests of the current state. Made on first use,

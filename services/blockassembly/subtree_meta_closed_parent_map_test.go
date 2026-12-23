@@ -10,12 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A subtree storage request carries the tx map that was current when its subtree
-// completed, and the storage worker reads it asynchronously. A fork reorg closes
-// the pre-reorg disk tx map at its first forward step's commit, and a single block
-// clears its previous map at its commit, so a request still in flight may read a
-// map that has been closed under it. The read must be memory safe, and the outcome
-// is a missing subtree meta file, logged, rather than a crash or wrong inpoints.
+// A storage worker reads the tx map of its request asynchronously, and the processor
+// closes or clears that map when it needs it again, so a build may read a map closed
+// under it. The read must be memory safe and find nothing, never wrong inpoints.
 func TestBuildSubtreeMeta_ParentMapClosedUnderTheRequest(t *testing.T) {
 	diskMap, err := subtreeprocessor.NewDiskTxMap(subtreeprocessor.DiskTxMapOptions{BasePaths: []string{t.TempDir()}})
 	require.NoError(t, err)

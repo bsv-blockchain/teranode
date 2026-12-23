@@ -1,0 +1,301 @@
+package subtreeprocessor
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+// newTxMapReaderProcessor is a processor that is not started, with one pending entry in its current
+// tx map and a subtree holding it. newSubtreeChan takes buffered requests.
+func newTxMapReaderProcessor(t *testing.T, disk bool, buffered int, tweaks ...func(*settings.Settings)) (*SubtreeProcessor, *subtreepkg.Subtree, chan NewSubtreeRequest) {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.BlockAssembly.SplitMapBuckets = 16
+	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
+	tSettings.BlockAssembly.TxMapDirs = nil
+	tSettings.BlockAssembly.SubtreeMmapDir = ""
+
+	for _, tweak := range tweaks {
+		tweak(tSettings)
+	}
+
+	var opts []Options
+	if disk {
+		opts = append(opts, WithTxMapDirs([]string{t.TempDir()}))
+	}
+
+	requests := make(chan NewSubtreeRequest, buffered)
+
+	stp, err := NewSubtreeProcessor(context.Background(), ulogger.TestLogger{}, tSettings, nil, nil, nil, requests, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { stp.Stop(context.Background()) })
+
+	hash := makeHash(0x5A)
+	stp.currentTxMap.Set(hash, &subtreepkg.TxInpoints{ParentTxHashes: nil})
+
+	st, err := subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, st.AddNode(hash, 1, 100))
+
+	return stp, st, requests
+}
+
+// retiredEntries moves the tx map on as a committed block does and returns what the old map still holds.
+func retiredEntries(t *testing.T, stp *SubtreeProcessor) int {
+	t.Helper()
+
+	require.NoError(t, stp.resetSubtreeState(true))
+	stp.clearCurrentTxMapShadow()
+
+	if stp.diskTxMap != nil {
+		return stp.diskTxMapShadow.Length()
+	}
+
+	return stp.currentTxMapShadow.Length()
+}
+
+// Only a request that was sent and has not ended keeps the old tx map past the commit.
+func TestTxMapReaders_OnlyARequestInFlightKeepsTheRetiredMap(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, tc := range []struct {
+		name     string
+		buffered int
+		tweak    func(*settings.Settings)
+		send     func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, requests chan NewSubtreeRequest)
+		kept     int
+	}{
+		{name: "sent and not ended", buffered: 1, kept: 1, send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			stp.currentSubtree.Store(st)
+			require.NoError(t, stp.processCompleteSubtreeCtx(context.Background(), true))
+		}},
+		{name: "ended", buffered: 1, send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, requests chan NewSubtreeRequest) {
+			stp.currentSubtree.Store(st)
+			require.NoError(t, stp.processCompleteSubtreeCtx(context.Background(), true))
+			(<-requests).Done()
+		}},
+		{name: "complete subtree not sent", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			stp.currentSubtree.Store(st)
+			require.Error(t, stp.processCompleteSubtreeCtx(cancelled, true))
+		}},
+		{name: "incomplete snapshot not sent", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			require.False(t, stp.storeIncompleteSnapshot(cancelled, st, stp.currentTxMap))
+		}},
+		{name: "after-block snapshot not sent", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			snapshot := &afterBlockSnapshot{data: &PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}}, parentTxMap: stp.currentTxMap}
+			ctx := &cancelledAtSend{Context: cancelled}
+
+			require.False(t, snapshot.storeOnce(ctx, stp))
+			require.Greater(t, ctx.errCalls, 1, "the snapshot gave up before it tried to send")
+		}},
+		{name: "dropped by the store queue", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			stp.storeQueue = NewStoreQueue(1 << 20)
+			stp.sendForAwait(st, stp.storeQueue.Push)
+			stp.storeQueue.removeQueued(st)
+		}},
+		{name: "subtree meta off", buffered: 1, tweak: func(s *settings.Settings) { s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false }, send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
+			stp.currentSubtree.Store(st)
+			require.NoError(t, stp.processCompleteSubtreeCtx(context.Background(), true))
+		}},
+	} {
+		for _, disk := range []bool{false, true} {
+			name := tc.name + "/memory map"
+			if disk {
+				name = tc.name + "/disk map"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				var tweaks []func(*settings.Settings)
+				if tc.tweak != nil {
+					tweaks = append(tweaks, tc.tweak)
+				}
+
+				stp, st, requests := newTxMapReaderProcessor(t, disk, tc.buffered, tweaks...)
+				tc.send(t, stp, st, requests)
+
+				require.Equal(t, tc.kept, retiredEntries(t, stp))
+			})
+		}
+	}
+}
+
+// cancelledAtSend passes a sender's first look at Err and is cancelled by the time it sends.
+type cancelledAtSend struct {
+	context.Context
+	errCalls int
+}
+
+func (c *cancelledAtSend) Err() error {
+	c.errCalls++
+	if c.errCalls == 1 {
+		return nil
+	}
+
+	return c.Context.Err()
+}
+
+// commit moves the tx map on as a block does, up to and including its commit point.
+func commit(t *testing.T, stp *SubtreeProcessor) {
+	t.Helper()
+
+	require.NoError(t, stp.resetSubtreeState(true))
+	stp.clearCurrentTxMapShadow()
+}
+
+// A release that comes after the processor took a map back must not empty it, or it would empty the
+// current map.
+func TestTxMapReaders_ALateReleaseDoesNotEmptyAMapTakenBack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// takeBack makes the held, retired map current again
+		takeBack func(t *testing.T, stp *SubtreeProcessor)
+		// emptied: the map held nothing when the next reset took it back
+		emptied bool
+	}{
+		{name: "by the next reset", takeBack: func(t *testing.T, stp *SubtreeProcessor) { commit(t, stp) }},
+		{name: "by the next reset, holding nothing", emptied: true, takeBack: func(t *testing.T, stp *SubtreeProcessor) { commit(t, stp) }},
+		{name: "by a swap back", takeBack: func(_ *testing.T, stp *SubtreeProcessor) { stp.swapCurrentTxMapBack() }},
+	} {
+		for _, disk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, disk %t", tc.name, disk), func(t *testing.T) {
+				stp, _, _ := newTxMapReaderProcessor(t, disk, 0)
+
+				held := stp.currentTxMap
+				hold := stp.holdParentTxMap(held)
+
+				if tc.emptied {
+					held.Delete(makeHash(0x5A))
+				}
+
+				commit(t, stp)
+				tc.takeBack(t, stp)
+				require.Same(t, held, stp.currentTxMap)
+
+				stp.currentTxMap.Set(makeHash(0x5B), &subtreepkg.TxInpoints{})
+				hold.release()
+
+				require.True(t, stp.currentTxMap.Exists(makeHash(0x5B)), "the late release emptied the current map")
+				require.True(t, NewSubtreeRequest{parents: hold}.Superseded())
+			})
+		}
+	}
+}
+
+// Superseded tells a build that lost its parents to the processor from one that failed on its own:
+// only a map emptied while the request still held it counts, not one the request's release emptied.
+func TestTxMapReaders_SupersededOnlyWhenEmptiedWhileHeld(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		act  func(t *testing.T, stp *SubtreeProcessor, req NewSubtreeRequest)
+		want bool
+	}{
+		{name: "held, not emptied", act: func(*testing.T, *SubtreeProcessor, NewSubtreeRequest) {}},
+		{name: "released, and the release emptied it", act: func(t *testing.T, stp *SubtreeProcessor, req NewSubtreeRequest) {
+			commit(t, stp)
+			req.ReleaseParentTxMap()
+			require.Zero(t, stp.currentTxMapShadow.Length())
+		}},
+		{name: "released, then emptied", act: func(t *testing.T, stp *SubtreeProcessor, req NewSubtreeRequest) {
+			req.ReleaseParentTxMap()
+			commit(t, stp)
+		}},
+		{name: "emptied while held", want: true, act: func(t *testing.T, stp *SubtreeProcessor, _ NewSubtreeRequest) {
+			commit(t, stp)
+			commit(t, stp)
+		}},
+		{name: "held when a reorg over several blocks starts", want: true, act: func(t *testing.T, stp *SubtreeProcessor, _ NewSubtreeRequest) {
+			commit(t, stp)
+			stp.disableCurrentTxMapPool = true
+			require.NoError(t, stp.resetSubtreeState(true))
+		}},
+		{name: "emptied while held, then released twice", want: true, act: func(t *testing.T, stp *SubtreeProcessor, req NewSubtreeRequest) {
+			commit(t, stp)
+			commit(t, stp)
+			req.Done()
+			req.ReleaseParentTxMap()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stp, _, _ := newTxMapReaderProcessor(t, false, 0)
+			req := NewSubtreeRequest{parents: stp.holdParentTxMap(stp.currentTxMap)}
+
+			tc.act(t, stp, req)
+
+			require.Equal(t, tc.want, req.Superseded())
+		})
+	}
+}
+
+// A clear that runs on a storage worker and fails is logged there: left on the map, the next
+// processor operation would take the failure for its own.
+func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.T) {
+	initPrometheusMetrics()
+
+	stp, _, _ := newTxMapReaderProcessor(t, true, 0)
+	held := stp.diskTxMap
+	hold := stp.holdParentTxMap(held)
+
+	commit(t, stp)
+	sealDir(t, held.basePaths[0])
+
+	counter := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_deferred")
+	before := testutil.ToFloat64(counter)
+
+	hold.release()
+
+	require.Equal(t, before+1, testutil.ToFloat64(counter))
+	require.NoError(t, stp.diskTxMapErr())
+	require.Equal(t, 1, held.Length(), "a failed rotation leaves the entries")
+	require.False(t, NewSubtreeRequest{parents: hold}.Superseded())
+	require.Error(t, stp.resetSubtreeState(true), "the populated half is not installed")
+}
+
+// Releases from storage workers race the processor's moves; run with -race.
+func TestTxMapReaders_ReleasesRaceBlockMoves(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk %t", disk), func(t *testing.T) {
+			stp, _, _ := newTxMapReaderProcessor(t, disk, 0)
+			holds := make(chan *txMapHold, 64)
+
+			var workers sync.WaitGroup
+
+			for range 4 {
+				workers.Add(1)
+
+				go func() {
+					defer workers.Done()
+
+					for hold := range holds {
+						hold.release()
+					}
+				}()
+			}
+
+			for i := range 200 {
+				hash := makeHash(byte(i))
+				stp.currentTxMap.Set(hash, &subtreepkg.TxInpoints{})
+				holds <- stp.holdParentTxMap(stp.currentTxMap)
+
+				commit(t, stp)
+
+				require.False(t, stp.currentTxMap.Exists(hash), "the map taken back still holds the block before last")
+				stp.currentTxMap.Set(hash, &subtreepkg.TxInpoints{})
+				require.True(t, stp.currentTxMap.Exists(hash), "a release emptied the current map")
+			}
+
+			close(holds)
+			workers.Wait()
+		})
+	}
+}

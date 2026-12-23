@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,9 +17,11 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
@@ -1481,4 +1484,443 @@ func (s existingKeepsDAHStore) Set(ctx context.Context, key []byte, fileType fil
 	}
 
 	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+// blockMoveHarness is a started subtree processor that a test moves block by block, holding every
+// store request it sends. maps records every parent map a request has carried.
+type blockMoveHarness struct {
+	stp      *subtreeprocessor.SubtreeProcessor
+	client   blockchain.ClientI
+	store    blob.Store
+	requests chan subtreeprocessor.NewSubtreeRequest
+	tip      *chainhash.Hash
+	blocks   uint32
+	txs      []chainhash.Hash
+	parents  map[chainhash.Hash]chainhash.Hash
+	maps     map[subtreeprocessor.TxInpointsMap]struct{}
+	dirs     []string
+}
+
+// blockMoveTxCount fills three 4-leaf subtrees behind the coinbase placeholder and leaves the open one empty.
+const blockMoveTxCount = 11
+
+var blockMoveModes = []struct {
+	name string
+	disk bool
+}{{name: "memory map"}, {name: "disk map", disk: true}}
+
+func newBlockMoveHarness(t *testing.T, disk bool) *blockMoveHarness {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	items := setupBlockAssemblyTest(t, func(s *settings.Settings) {
+		s.BlockAssembly.DoubleSpendWindow = 0
+		s.BlockAssembly.TxMapDirs = nil
+		s.BlockAssembly.SubtreeMmapDir = ""
+	})
+	items.blockAssembler.subtreeProcessor.Stop(t.Context())
+
+	h := &blockMoveHarness{
+		client:   items.blockchainClient,
+		store:    items.blobStore,
+		requests: make(chan subtreeprocessor.NewSubtreeRequest, 100),
+		parents:  make(map[chainhash.Hash]chainhash.Hash),
+		maps:     make(map[subtreeprocessor.TxInpointsMap]struct{}),
+	}
+
+	var opts []subtreeprocessor.Options
+	if disk {
+		h.dirs = []string{t.TempDir()}
+		opts = append(opts, subtreeprocessor.WithTxMapDirs(h.dirs))
+	}
+
+	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, items.blockAssembler.settings, items.blobStore, items.blockchainClient, items.utxoStore, h.requests, opts...)
+	require.NoError(t, err)
+
+	genesis, _, err := items.blockchainClient.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+
+	h.tip = genesis.Hash()
+	stp.SetCurrentBlockHeader(genesis)
+	stp.Start(t.Context())
+	t.Cleanup(func() { stp.Stop(context.Background()) })
+
+	h.stp = stp
+
+	return h
+}
+
+// next takes one request off the processor.
+func (h *blockMoveHarness) next(t *testing.T) subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	select {
+	case req := <-h.requests:
+		h.maps[req.ParentTxMap] = struct{}{}
+
+		return req
+	case <-time.After(10 * time.Second):
+		t.Fatal("the processor sent no subtree")
+
+		return subtreeprocessor.NewSubtreeRequest{}
+	}
+}
+
+// taken takes every request already sent.
+func (h *blockMoveHarness) taken(t *testing.T) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	var reqs []subtreeprocessor.NewSubtreeRequest
+
+	for len(h.requests) > 0 {
+		reqs = append(reqs, h.next(t))
+	}
+
+	return reqs
+}
+
+// done ends requests no test reads, as a worker does when it has finished with one.
+func done(reqs []subtreeprocessor.NewSubtreeRequest) {
+	for _, req := range reqs {
+		req.Done()
+	}
+}
+
+// fill queues the pending transactions and returns the requests their subtrees made.
+func (h *blockMoveHarness) fill(t *testing.T) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	nodes := make([]subtreepkg.Node, 0, blockMoveTxCount)
+	inpoints := make([]*subtreepkg.TxInpoints, 0, blockMoveTxCount)
+
+	for i := range blockMoveTxCount {
+		hash := chainhash.HashH([]byte(fmt.Sprintf("block-move-tx-%d", i)))
+		parent := chainhash.HashH([]byte(fmt.Sprintf("block-move-parent-%d", i)))
+
+		in := &bt.Input{PreviousTxOutIndex: 0}
+		require.NoError(t, in.PreviousTxIDAdd(&parent))
+
+		ti, err := subtreepkg.NewTxInpointsFromInputs([]*bt.Input{in})
+		require.NoError(t, err)
+
+		h.txs = append(h.txs, hash)
+		h.parents[hash] = parent
+		nodes = append(nodes, subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 100})
+		inpoints = append(inpoints, &ti)
+	}
+
+	h.stp.AddBatch(nodes, inpoints)
+
+	return []subtreeprocessor.NewSubtreeRequest{h.next(t), h.next(t), h.next(t)}
+}
+
+// block is the next block on the tip, with one subtree holding mined, or a transaction block
+// assembly does not have when none is given.
+func (h *blockMoveHarness) block(t *testing.T, mined ...chainhash.Hash) *model.Block {
+	t.Helper()
+
+	h.blocks++
+
+	if len(mined) == 0 {
+		mined = []chainhash.Hash{chainhash.HashH([]byte(fmt.Sprintf("foreign-tx-%d", h.blocks)))}
+	}
+
+	leaves := 2
+	for leaves < len(mined)+1 {
+		leaves *= 2
+	}
+
+	st, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	require.NoError(t, st.AddCoinbaseNode())
+
+	for _, hash := range mined {
+		require.NoError(t, st.AddNode(hash, 1, 100))
+	}
+
+	stBytes, err := st.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, h.store.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
+
+	coinbase, err := bt.NewTxFromString("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff03510101ffffffff0100f2052a01000000232103656065e6886ca1e947de3471c9e723673ab6ba34724476417fa9fcef8bafa604ac00000000")
+	require.NoError(t, err)
+
+	block := &model.Block{
+		Header: &model.BlockHeader{
+			Version:        1,
+			HashPrevBlock:  h.tip,
+			HashMerkleRoot: st.RootHash(),
+			Timestamp:      uint32(time.Now().Unix()), //nolint:gosec // test time
+			Bits:           model.NBit{0xff, 0xff, 0x7f, 0x20},
+			Nonce:          h.blocks,
+		},
+		CoinbaseTx:       coinbase,
+		TransactionCount: uint64(len(mined) + 1),
+		Subtrees:         []*chainhash.Hash{st.RootHash()},
+		Height:           h.blocks,
+	}
+
+	require.NoError(t, h.client.AddBlock(t.Context(), block, "", blockchainoptions.WithMinedSet(true)))
+
+	h.tip = block.Header.Hash()
+
+	return block
+}
+
+// move moves one block forward, waits for the work that follows the answer, and returns the requests it sent.
+func (h *blockMoveHarness) move(t *testing.T, mined ...chainhash.Hash) []subtreeprocessor.NewSubtreeRequest {
+	t.Helper()
+
+	require.NoError(t, h.stp.MoveForwardBlock(h.block(t, mined...)))
+	h.stp.GetCurrentLength()
+
+	return h.taken(t)
+}
+
+// populatedMaps is how many of the parent maps the requests have carried still hold entries.
+func (h *blockMoveHarness) populatedMaps() int {
+	n := 0
+
+	for m := range h.maps {
+		if m.Length() > 0 {
+			n++
+		}
+	}
+
+	return n
+}
+
+// feed sends held requests into a store pipeline and returns their results.
+func (p *storePipeline) feed(reqs []subtreeprocessor.NewSubtreeRequest) []chan subtreeprocessor.StoreResult {
+	results := make([]chan subtreeprocessor.StoreResult, len(reqs))
+
+	for i, req := range reqs {
+		results[i] = make(chan subtreeprocessor.StoreResult, 1)
+		req.Result = results[i]
+		p.in <- req
+	}
+
+	return results
+}
+
+// requireStoredMeta asserts the stored meta of subtree holds every transaction's parent.
+func (h *blockMoveHarness) requireStoredMeta(t *testing.T, store blob.Store, subtree *subtreepkg.Subtree) {
+	t.Helper()
+
+	metaBytes, err := store.Get(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta)
+	require.NoError(t, err)
+
+	meta, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, metaBytes)
+	require.NoError(t, err)
+
+	for i, node := range subtree.Nodes {
+		if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			continue
+		}
+
+		got, err := meta.GetParentTxHashes(i)
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{h.parents[node.Hash]}, got)
+	}
+}
+
+// A store still queued when the next block commits reads the parents it was made with, so its
+// subtree keeps its meta file.
+func TestSubtreeStoreQueued_ReadAfterTheNextBlockCommits_WritesTheMeta(t *testing.T) {
+	for _, mode := range blockMoveModes {
+		t.Run(mode.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			h := newBlockMoveHarness(t, mode.disk)
+			p := startStorePipeline(t, server)
+
+			done(h.fill(t))
+			queued := h.move(t)
+			require.Len(t, queued, 3)
+			done(h.move(t))
+			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+			for i, result := range p.feed(queued) {
+				got := awaitResult(t, result)
+				require.True(t, got.OK(), "%+v", got)
+				require.True(t, got.MetaStored)
+				h.requireStoredMeta(t, store, queued[i].Subtree)
+			}
+
+			require.Equal(t, 1, h.populatedMaps(), "the last build empties the old map")
+		})
+	}
+}
+
+// A store still queued when a later block needs the old map is cancelled, not failed: its subtree
+// file is written and its meta file is not.
+func TestSubtreeStoreQueued_TheMapIsNeededAgain_CancelledNotFailed(t *testing.T) {
+	for _, mode := range blockMoveModes {
+		t.Run(mode.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			h := newBlockMoveHarness(t, mode.disk)
+			p := startStorePipeline(t, server)
+
+			done(h.fill(t))
+			queued := h.move(t)
+			require.Len(t, queued, 3)
+			done(h.move(t))
+			require.Equal(t, 2, h.populatedMaps())
+
+			// this block mines them all, so the map that is filled again does not hold them
+			done(h.move(t, h.txs...))
+			require.LessOrEqual(t, h.populatedMaps(), 2, "never a third copy")
+
+			failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+
+			for i, result := range p.feed(queued) {
+				got := awaitResult(t, result)
+				require.True(t, got.Cancelled, "%+v", got)
+				require.True(t, got.SubtreeStored)
+				require.False(t, got.MetaStored)
+				require.False(t, exists(t, store, queued[i].Subtree, fileformat.FileTypeSubtreeMeta))
+			}
+
+			require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+		})
+	}
+}
+
+// metaGate is a subtree store whose meta writes wait until release is closed.
+type metaGate struct {
+	blob.Store
+
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *metaGate) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeMeta {
+		g.entered <- struct{}{}
+		<-g.release
+	}
+
+	return g.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+// The old map is emptied when the last meta is built, so a slow subtree store does not keep a copy of it.
+func TestSubtreeStoreQueued_MapEmptiedBeforeTheMetaWrite(t *testing.T) {
+	for _, mode := range blockMoveModes {
+		t.Run(mode.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			h := newBlockMoveHarness(t, mode.disk)
+
+			gate := &metaGate{Store: store, entered: make(chan struct{}, 3), release: make(chan struct{})}
+			server.subtreeStore = gate
+
+			p := startStorePipeline(t, server)
+			release := sync.OnceFunc(func() { close(gate.release) })
+			t.Cleanup(release)
+
+			done(h.fill(t))
+			queued := h.move(t)
+			require.Len(t, queued, 3)
+			done(h.move(t))
+			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+			results := p.feed(queued)
+
+			for range queued {
+				select {
+				case <-gate.entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("a meta write never started")
+				}
+			}
+
+			require.Equal(t, 1, h.populatedMaps(), "every meta is built, so the old map is empty while its write is blocked")
+			release()
+
+			for _, result := range results {
+				got := awaitResult(t, result)
+				require.True(t, got.OK(), "%+v", got)
+			}
+		})
+	}
+}
+
+// In a reorg over several blocks a disk map is closed by its last reader, or at the reset of the
+// second step after it, and Stop removes every map's directory, whether or not its stores were read.
+func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		read bool
+	}{{name: "stores read after the reorg", read: true}, {name: "stores never read"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			h := newBlockMoveHarness(t, true)
+			p := startStorePipeline(t, server)
+
+			done(h.fill(t))
+			blocks := []*model.Block{h.block(t), h.block(t), h.block(t)}
+			require.NoError(t, h.stp.Reorg([]*model.Block{}, blocks))
+
+			sent := h.taken(t)
+			require.GreaterOrEqual(t, len(sent), 9, "three subtrees from each step")
+			firstStep, secondStep := sent[:3], sent[3:6]
+			require.NotSame(t, firstStep[0].ParentTxMap, secondStep[0].ParentTxMap, "each step has its own map")
+			done(sent[6:])
+
+			require.Zero(t, firstStep[0].ParentTxMap.Length(), "the third step's reset closes a map still held")
+			require.True(t, firstStep[0].Superseded())
+			done(firstStep)
+
+			if tc.read {
+				for i, result := range p.feed(secondStep) {
+					got := awaitResult(t, result)
+					require.True(t, got.OK(), "%+v", got)
+					h.requireStoredMeta(t, store, secondStep[i].Subtree)
+				}
+
+				require.Zero(t, secondStep[0].ParentTxMap.Length(), "the last build closes the step's map")
+			}
+
+			h.stp.Stop(context.Background())
+
+			for _, dir := range h.dirs {
+				left, err := filepath.Glob(filepath.Join(dir, "ba-txmap*"))
+				require.NoError(t, err)
+				require.Empty(t, left)
+			}
+		})
+	}
+}
+
+// A reset empties an old map that queued stores still hold, and they are cancelled, not failed.
+func TestSubtreeStoreQueued_Reset_CancelsTheStoresOfTheOldMap(t *testing.T) {
+	for _, mode := range blockMoveModes {
+		t.Run(mode.name, func(t *testing.T) {
+			server, _, _, _ := setup(t)
+			h := newBlockMoveHarness(t, mode.disk)
+			p := startStorePipeline(t, server)
+
+			done(h.fill(t))
+			queued := h.move(t)
+			require.Len(t, queued, 3)
+			done(h.move(t))
+			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+			require.NoError(t, h.stp.Reset(&model.BlockHeader{
+				Version:        1,
+				HashPrevBlock:  &chainhash.Hash{},
+				HashMerkleRoot: &chainhash.Hash{},
+				Nonce:          2269,
+			}, nil, nil, false, func() error { return nil }).Err)
+			require.Zero(t, h.populatedMaps(), "a reset empties both maps at once")
+
+			failedBefore := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+
+			for _, result := range p.feed(queued) {
+				got := awaitResult(t, result)
+				require.True(t, got.Cancelled, "%+v", got)
+			}
+
+			require.Equal(t, failedBefore, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+		})
+	}
 }
