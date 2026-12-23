@@ -1326,7 +1326,7 @@ func TestSeederRefusesAnUnusableSeedBeforeTheHeaderPass(t *testing.T) {
 			setup: func(t *testing.T, f *seedFixture) {
 				f.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 			},
-			want: "runs on the Aerospike UTXO store only",
+			want: "utxostore_laneMigration=lanes runs on the Aerospike",
 		},
 		{
 			name: "create-first order at lanes",
