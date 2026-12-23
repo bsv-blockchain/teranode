@@ -1,6 +1,13 @@
 package blockvalidation
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -59,4 +66,81 @@ func TestSetMinedMetricsIncrement(t *testing.T) {
 
 	require.Equal(t, retriesBefore+2, testutil.ToFloat64(prometheusBlockValidationSetMinedRetries))
 	require.Equal(t, dropsBefore+1, testutil.ToFloat64(prometheusBlockValidationSetMinedDrops))
+}
+
+// unwrittenMetrics returns the package metrics that _initPrometheusMetrics registers and that no
+// production code in the package uses afterwards: no update, and no hand-off to a helper that
+// updates it, such as tracing.WithHistogram.
+func unwrittenMetrics(t *testing.T) []string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+	registered := map[string]bool{}
+	used := map[string]bool{}
+
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err)
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+
+		file, err := parser.ParseFile(fset, filepath.Clean(name), nil, parser.SkipObjectResolution)
+		require.NoError(t, err)
+
+		for _, decl := range file.Decls {
+			fn, isFunc := decl.(*ast.FuncDecl)
+			if !isFunc {
+				continue // the var block declares the metrics; it does not use them
+			}
+
+			ast.Inspect(decl, func(n ast.Node) bool {
+				if fn.Name.Name == "_initPrometheusMetrics" {
+					if assign, ok := n.(*ast.AssignStmt); ok {
+						for _, lhs := range assign.Lhs {
+							if id, ok := lhs.(*ast.Ident); ok && strings.HasPrefix(id.Name, "prometheus") {
+								registered[id.Name] = true
+							}
+						}
+
+						return false
+					}
+				}
+
+				if id, ok := n.(*ast.Ident); ok && strings.HasPrefix(id.Name, "prometheus") {
+					used[id.Name] = true
+				}
+
+				return true
+			})
+		}
+	}
+
+	var unwritten []string
+
+	for name := range registered {
+		if !used[name] {
+			unwritten = append(unwritten, name)
+		}
+	}
+
+	slices.Sort(unwritten)
+
+	return unwritten
+}
+
+// GAP-BV-036: catchup_ch, catchup, catchup_blocks_fetched_total and fork_blocks_processed_total.
+var knownUnwrittenMetrics = []string{
+	"prometheusBlockValidationCatchup",
+	"prometheusBlockValidationCatchupCh",
+	"prometheusCatchupBlocksFetched",
+	"prometheusForkBlocksProcessed",
+}
+
+// BV-OBSERVABILITY-008: every registered metric is used after registration, but the ones
+// GAP-BV-036 lists. A new metric nothing writes fails here, and so does a listed one now written.
+func TestRegisteredMetricsAreWritten(t *testing.T) {
+	require.Equal(t, knownUnwrittenMetrics, unwrittenMetrics(t))
 }
