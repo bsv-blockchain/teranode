@@ -2085,13 +2085,13 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 
 // A dropped child rejoins the pool when one block mines its dropped parent and its other parent before
 // the store reports that one mined; a failed store read or unlock retries at the next block, and one
-// validated under other rules than the next block's stays out.
+// validated under other rules than the next block's stays out, unless block assembly's recheck passed it.
 func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.T) {
 	shortCapStoreTimeout(t)
 
 	for _, c := range []struct {
-		name                                     string
-		failRead, otherEra, failedUnlock, hangUp bool
+		name                                             string
+		failRead, otherEra, passed, failedUnlock, hangUp bool
 		// otherFirst mines the other parent a block before stuck, before the store reports it mined
 		otherFirst bool
 		// noKeptSets keeps no block's transaction set, so only the block's note says other is mined
@@ -2102,6 +2102,7 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 		{name: "other parent mined a block earlier", otherFirst: true},
 		{name: "failed read", failRead: true},
 		{name: "validated under other rules", otherEra: true},
+		{name: "validated under other rules, and passed the recheck", otherEra: true, passed: true},
 		{name: "failed unlock", failedUnlock: true},
 		{name: "unlock outlives its deadline", failedUnlock: true, hangUp: true},
 	} {
@@ -2138,6 +2139,11 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 			if c.otherEra {
 				// the child was validated at capTestTip-5, below the next block's era
 				f.stp.txEra.Store(&txEra{lo: capTestTip - 2, hi: capTestTip + 100})
+
+				if c.passed {
+					verdicts := f.stp.TxEraVerdicts()
+					verdicts.Record(capTestTip-2, verdicts.NextGen(capTestTip-2), child, true)
+				}
 			}
 
 			failures := promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)
@@ -2173,7 +2179,7 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("next")))
 			}
 
-			if c.otherEra {
+			if c.otherEra && !c.passed {
 				f.requireInPool(t, false, child)
 				require.Contains(t, f.stp.capDropped, child, "a transaction validated under other rules stays dropped")
 
