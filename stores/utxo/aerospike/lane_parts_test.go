@@ -3,6 +3,8 @@ package aerospike_test
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,6 +272,252 @@ func TestCreateStoresALongParentListInParts(t *testing.T) {
 		_, external := recordBin(t, client, store, child, 0, fields.External)
 		require.False(t, external, "its path is unchanged")
 		requireNoLaneParts(t, client, store, child.TxIDChainHash(), 0, 2)
+	})
+}
+
+// A roll-forward writes a record's list of its parents' positions before it finishes it, in the
+// record or in its parts, so a creator stopped after its spends leaves no wrong list behind.
+func TestRollForwardWritesTheParentListBeforeTheFinalize(t *testing.T) {
+	const (
+		limit  = 3
+		height = 101
+	)
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	store := newMultiStore(t, true, settings.LaneMigrationLanes)
+	client := store.GetClient()
+	spy := watchListWrites(client, store)
+
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(limit))
+
+	seed := uint32(0x7d00)
+
+	for _, parents := range []int{2, 5} {
+		for _, carried := range []string{"wrong", "none", "right"} {
+			for _, fail := range []bool{false, true} {
+				// The parts of a list are not written by the batch the spy sees.
+				if fail && (parents > limit || carried == "right") {
+					continue
+				}
+
+				t.Run(fmt.Sprintf("%d parents, %s list, write fails %v", parents, carried, fail), func(t *testing.T) {
+					seed += 16
+
+					child, _, want := wideChild(t, ctx, client, store, seed, parents, 1)
+					position := utxo.WithLanePosition(lane.Pack(9, uint64(seed)))
+					opts := []utxo.CreateOption{utxo.WithCreating(true), position}
+
+					switch carried {
+					case "wrong":
+						reversed := slices.Clone(want)
+						slices.Reverse(reversed)
+						opts = append(opts, utxo.WithParentLanePositions(reversed))
+					case "right":
+						opts = append(opts, utxo.WithParentLanePositions(want))
+					}
+
+					// The creator: its record, its spends, and then nothing.
+					md, err := store.Create(ctx, child, height, opts...)
+					require.NoError(t, err)
+					_, _, err = store.SpendAndCreate(ctx, child, height, utxo.WithSpendOnly(), position)
+					require.NoError(t, err)
+					require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), md.Attempt, md.Attempt))
+
+					spy.failFor(t, store, child, fail)
+
+					_, completed, err := utxo.RollForwardCreating(ctx, logger, store, child, md.Attempt, height)
+
+					if fail {
+						require.ErrorIs(t, err, errors.ErrStorageError)
+						require.False(t, completed)
+						require.True(t, isCreating(t, client, store, child))
+
+						live, liveErr := store.SpendLeasesLive(ctx, child.TxIDChainHash(), md.Attempt)
+						require.NoError(t, liveErr)
+						require.False(t, live, "the roll-forward let go of its lease")
+
+						return
+					}
+
+					require.NoError(t, err)
+					require.True(t, completed)
+					requireFinished(t, client, store, child, 1)
+
+					if parents > limit {
+						requireLaneParts(t, client, store, child, limit, want)
+						return
+					}
+
+					require.Equal(t, signedPositions(want), listCopy(t, client, store, child))
+					require.Equal(t, 1, spy.count(t, store, child), "one filtered write, right list or not")
+				})
+			}
+		}
+	}
+}
+
+// The correction of tentative records' lists answers each record for itself, across batches: it
+// writes only the attempt's own tentative record that holds another list or none.
+func TestWriteCreatingParentLanePositionsAnswersEachRecord(t *testing.T) {
+	const height = 101
+
+	ctx := context.Background()
+	store := newMultiStore(t, true, settings.LaneMigrationLanes)
+	client := store.GetClient()
+
+	t.Cleanup(teranodeaerospike.SetMaxBatchKeys(2))
+
+	held, want := lane.Pack(8, 1), lane.Pack(8, 2)
+	seed := uint32(0x7e00)
+
+	tentative := func(list ...uint64) (*bt.Tx, []byte) {
+		seed++
+
+		tx := laneParent(t, seed, 1)
+		opts := []utxo.CreateOption{utxo.WithCreating(true), utxo.WithLanePosition(lane.Pack(9, uint64(seed)))}
+
+		if list != nil {
+			opts = append(opts, utxo.WithParentLanePositions(list))
+		}
+
+		md, err := store.Create(ctx, tx, height, opts...)
+		require.NoError(t, err)
+
+		return tx, md.Attempt
+	}
+
+	stale, staleAttempt := tentative(held)
+	right, rightAttempt := tentative(want)
+	bare, bareAttempt := tentative()
+	other, _ := tentative(held)
+	finished, finishedAttempt := tentative(held)
+	require.NoError(t, store.FinalizeTransaction(ctx, finished, finishedAttempt, finishedAttempt))
+
+	missing := laneParent(t, 0x7eff, 1)
+	last, lastAttempt := tentative(held)
+
+	txs := []*bt.Tx{stale, right, bare, other, finished, missing, last}
+	attempts := [][]byte{staleAttempt, rightAttempt, bareAttempt, []byte("another attempt"), finishedAttempt, staleAttempt, lastAttempt}
+	wantAfter := []uint64{want, want, want, held, held, lane.None, want}
+
+	txids := make([]chainhash.Hash, len(txs))
+	lists := make([][]uint64, len(txs))
+
+	for i, tx := range txs {
+		txids[i], lists[i] = *tx.TxIDChainHash(), []uint64{want}
+	}
+
+	var sizes []int
+
+	restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) { sizes = append(sizes, len(records)) })
+	errs := store.WriteCreatingParentLanePositions(ctx, txids, attempts, lists)
+
+	restore()
+
+	require.Equal(t, []int{2, 2, 2, 1}, sizes)
+
+	for i, tx := range txs {
+		if wantAfter[i] == lane.None {
+			require.ErrorIs(t, errs[i], errors.ErrStorageError, "record %d", i)
+
+			exists, err := client.Exists(nil, masterRecordKey(t, store, tx.TxIDChainHash()))
+			require.NoError(t, err)
+			require.False(t, exists, "a missing record is not created")
+
+			continue
+		}
+
+		require.NoError(t, errs[i], "record %d", i)
+		require.Equal(t, signedPositions([]uint64{wantAfter[i]}), listCopy(t, client, store, tx), "record %d", i)
+	}
+}
+
+// A list stored in parts is left alone on a finished record, and a part write that fails leaves the
+// record creating with no list, which a repeat finishes.
+func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
+	const (
+		limit  = 3
+		height = 101
+	)
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	store := newMultiStore(t, true, settings.LaneMigrationLanes)
+	client := store.GetClient()
+
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(limit))
+
+	// stopped is a creator that wrote the record with its list reversed, spent, and stopped.
+	stopped := func(t *testing.T, seed uint32) (*bt.Tx, []byte, []uint64, []uint64) {
+		t.Helper()
+
+		child, _, want := wideChild(t, ctx, client, store, seed, 5, 1)
+		position := utxo.WithLanePosition(lane.Pack(9, uint64(seed)))
+
+		reversed := slices.Clone(want)
+		slices.Reverse(reversed)
+
+		md, err := store.Create(ctx, child, height, utxo.WithCreating(true), position, utxo.WithParentLanePositions(reversed))
+		require.NoError(t, err)
+		_, _, err = store.SpendAndCreate(ctx, child, height, utxo.WithSpendOnly(), position)
+		require.NoError(t, err)
+		require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), md.Attempt, md.Attempt))
+
+		return child, md.Attempt, want, reversed
+	}
+
+	t.Run("a finished record is left as it is", func(t *testing.T) {
+		child, attempt, want, reversed := stopped(t, 0x7f00)
+		require.NoError(t, store.FinalizeTransaction(ctx, child, attempt, attempt))
+
+		errs := store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})
+		require.NoError(t, errs[0])
+		requireLaneParts(t, client, store, child, limit, reversed)
+	})
+
+	t.Run("a failed part write is finished by a repeat", func(t *testing.T) {
+		child, attempt, want, _ := stopped(t, 0x7f10)
+		second := lanePartKey(t, store, child.TxIDChainHash(), 1)
+
+		var failing atomic.Bool
+
+		failing.Store(true)
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			send := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+			for _, record := range records {
+				write, ok := record.(*aerospike.BatchWrite)
+				if ok && failing.Load() && slices.Equal(write.Key.Digest(), second.Digest()) {
+					write.Err = aerospike.ErrTimeout
+
+					continue
+				}
+
+				send = append(send, record)
+			}
+
+			if len(send) == 0 {
+				return nil
+			}
+
+			return client.BatchOperate(policy, send)
+		})
+
+		_, completed, err := utxo.RollForwardCreating(ctx, logger, store, child, attempt, height)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.False(t, completed)
+		require.True(t, isCreating(t, client, store, child))
+
+		_, listed := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.False(t, listed, "no list rather than a mixed one")
+
+		failing.Store(false)
+
+		_, _, err = store.SpendAndCreate(ctx, child, height)
+		require.True(t, utxo.IsRolledForward(err), "%v", err)
+		requireFinished(t, client, store, child, 1)
+		requireLaneParts(t, client, store, child, limit, want)
 	})
 }
 

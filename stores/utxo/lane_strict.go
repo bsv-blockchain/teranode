@@ -458,6 +458,238 @@ func fillSpendLanes(spends []*Spend, positions map[chainhash.Hash]uint64) {
 	}
 }
 
+// CreatingParentLanesWriter is a store that corrects a tentative record's list of its parents' lane
+// positions before the record is finished (Aerospike).
+type CreatingParentLanesWriter interface {
+	// ParentLaneListsOn reports whether this process keeps records' parent lists: lane positions are
+	// on.
+	ParentLaneListsOn() bool
+	// WriteCreatingParentLanePositions writes parents[i] as the list of txids[i] while that record is
+	// still creating under attempts[i] and not rolling back, when it holds another list or none. It
+	// returns one error per record, nil also for a record that is no longer such a record, whose
+	// finalize then gives the verdict. No write starts after ctx's deadline.
+	WriteCreatingParentLanePositions(ctx context.Context, txids []chainhash.Hash, attempts [][]byte, parents [][]uint64) []error
+	// CountParentLaneListFailures counts n records whose right list could not be built.
+	CountParentLaneListFailures(n int)
+}
+
+// parentListsWriter is s's writer of records' parent lists, when it has one and keeps them.
+func parentListsWriter(s any) (CreatingParentLanesWriter, bool) {
+	w, ok := findIn[CreatingParentLanesWriter](s)
+	if !ok || !w.ParentLaneListsOn() {
+		return nil, false
+	}
+
+	return w, true
+}
+
+// laneStrictNow reports whether s refuses lane input that lacks a required position.
+func laneStrictNow(s any) bool {
+	strict, ok := findIn[LaneStrictStore](s)
+
+	return ok && strict.LaneStrict()
+}
+
+// parentListFrom is tx's list of its parents' positions out of positions, nil unless it holds a
+// valid one for every parent.
+func parentListFrom(tx *bt.Tx, positions map[chainhash.Hash]uint64) []uint64 {
+	if len(positions) == 0 {
+		return nil
+	}
+
+	parents := distinctParents(tx)
+	list := make([]uint64, len(parents))
+
+	for i, parent := range parents {
+		if !lane.Valid(positions[parent]) {
+			return nil
+		}
+
+		list[i] = positions[parent]
+	}
+
+	return list
+}
+
+// parentListWant is one record whose list of its parents' positions is wanted.
+type parentListWant struct {
+	tx     *bt.Tx
+	spends []*Spend // one per input, or nil
+	list   []uint64 // the list its caller read or carried, or nil
+}
+
+// wantedParentLanes returns, for each of wants, the list its record is to hold: for each distinct
+// parent a spend's answer, else list's entry, else the parent's own position, read now for all of
+// them together in chunks of existingLaneReadChunk, else, with fromStored and for a parent that is
+// gone, the entry of the record's own stored list when that list is whole. errs[i] says why record i
+// has no right list. A transaction with no parents has no list and no error. When record i has a
+// list, its positions are also set on the spends that answered none.
+func wantedParentLanes(ctx context.Context, s any, wants []parentListWant, fromStored bool) (lists [][]uint64, errs []error) {
+	lists, errs = make([][]uint64, len(wants)), make([]error, len(wants))
+	parents := make([][]chainhash.Hash, len(wants))
+	places := make([]map[chainhash.Hash]int, len(wants))
+
+	var unread []chainhash.Hash
+
+	asked := make(map[chainhash.Hash]struct{})
+
+	for i, want := range wants {
+		if want.tx == nil || len(want.tx.Inputs) == 0 || want.tx.IsCoinbase() {
+			continue
+		}
+
+		// Spends that answered every parent are the whole list, with nothing more to resolve.
+		if list := SpendLanePositions(want.tx, want.spends); list != nil {
+			lists[i] = list
+			continue
+		}
+
+		parents[i] = distinctParents(want.tx)
+		places[i] = make(map[chainhash.Hash]int, len(parents[i]))
+
+		for k, parent := range parents[i] {
+			places[i][parent] = k
+		}
+
+		lists[i] = make([]uint64, len(parents[i]))
+
+		if len(want.spends) == len(want.tx.Inputs) {
+			for j, in := range want.tx.Inputs {
+				k := places[i][*in.PreviousTxIDChainHash()]
+				if sp := want.spends[j]; sp != nil && lane.Valid(sp.ParentLanePosition) {
+					lists[i][k] = sp.ParentLanePosition
+				}
+			}
+		}
+
+		for k, parent := range parents[i] {
+			if lane.Valid(lists[i][k]) {
+				continue
+			}
+
+			if len(want.list) == len(parents[i]) && lane.Valid(want.list[k]) {
+				lists[i][k] = want.list[k]
+				continue
+			}
+
+			if _, dup := asked[parent]; !dup {
+				asked[parent] = struct{}{}
+				unread = append(unread, parent)
+			}
+		}
+	}
+
+	positions, unanswered := readParentPositions(ctx, s, unread)
+
+	for i, want := range wants {
+		var (
+			stored     []uint64
+			storedRead bool
+		)
+
+		for k, parent := range parents[i] {
+			if lane.Valid(lists[i][k]) {
+				continue
+			}
+
+			if err := unanswered[parent]; err != nil {
+				errs[i] = errors.NewStorageError("parent lane positions of %s: reading parent %s", want.tx.TxIDChainHash().String(), parent.String(), err)
+				break
+			}
+
+			position, found := positions[parent]
+			if !found && fromStored {
+				if !storedRead {
+					stored, storedRead = storedParentList(ctx, s, want.tx.TxIDChainHash(), len(parents[i])), true
+				}
+
+				if stored != nil {
+					position = stored[k]
+				}
+			}
+
+			if !lane.Valid(position) {
+				errs[i] = errors.NewStorageError("parent lane positions of %s: no position for parent %s", want.tx.TxIDChainHash().String(), parent.String())
+				break
+			}
+
+			lists[i][k] = position
+		}
+
+		if errs[i] != nil {
+			lists[i] = nil
+			continue
+		}
+
+		if lists[i] == nil || len(want.spends) != len(want.tx.Inputs) {
+			continue
+		}
+
+		for j, in := range want.tx.Inputs {
+			if sp := want.spends[j]; sp != nil && !lane.Valid(sp.ParentLanePosition) {
+				sp.ParentLanePosition = lists[i][places[i][*in.PreviousTxIDChainHash()]]
+			}
+		}
+	}
+
+	return lists, errs
+}
+
+// readParentPositions reads the own positions of parents in chunks of existingLaneReadChunk, as
+// ReadLanePositions answers them. unanswered holds, for each parent no read answered, why.
+func readParentPositions(ctx context.Context, s any, parents []chainhash.Hash) (positions map[chainhash.Hash]uint64,
+	unanswered map[chainhash.Hash]error) {
+	positions = make(map[chainhash.Hash]uint64, len(parents))
+	unanswered = make(map[chainhash.Hash]error)
+
+	if len(parents) == 0 {
+		return positions, unanswered
+	}
+
+	reader, ok := findIn[LanePositionReader](s)
+
+	for start := 0; start < len(parents); start += existingLaneReadChunk {
+		chunk := parents[start:min(start+existingLaneReadChunk, len(parents))]
+
+		var (
+			found map[chainhash.Hash]uint64
+			err   error
+		)
+
+		if !ok {
+			err = errors.NewStorageError("the store reads no lane positions")
+		} else {
+			found, err = reader.ReadLanePositions(ctx, chunk)
+		}
+
+		for _, parent := range chunk {
+			if err != nil {
+				unanswered[parent] = err
+			} else if position, have := found[parent]; have {
+				positions[parent] = position
+			}
+		}
+	}
+
+	return positions, unanswered
+}
+
+// storedParentList is the list of its parents' positions the record of txid holds, when it can be
+// read whole and has entries entries, and nil otherwise.
+func storedParentList(ctx context.Context, s any, txid *chainhash.Hash, entries int) []uint64 {
+	reader, ok := findIn[ListLaneReader](s)
+	if !ok {
+		return nil
+	}
+
+	stored, err := reader.ReadListLanes(ctx, []chainhash.Hash{*txid})
+	if err != nil || len(stored) != 1 || !stored[0].Read || len(stored[0].Parents) != entries {
+		return nil
+	}
+
+	return stored[0].Parents
+}
+
 // findIn is s as a T, or the store s wraps (As) as a T: a wrapper that calls
 // SequentialSpendAndCreate with itself must not turn the strict check off.
 func findIn[T any](s any) (T, bool) {
