@@ -336,7 +336,7 @@ require.InDelta(t, 3.14, result, 0.01) // for float comparisons
 #### Best Practices
 
 - Name your test methods with consistent, meaningful naming (e.g., `TestFoo_Create_WhenValidInput`).
-- Prefer `require` over `assert` when failure should halt the test.
+- Use `require`, not `assert`. See [Rules for new code only](#rules-for-new-code-only).
 - Avoid using `t.Parallel()` unless concurrency is explicitly tested.
 - Favor subtests (`t.Run`) for grouped behaviors.
 
@@ -401,7 +401,7 @@ A second configuration file, `.golangci-new-code.yml`, bans four kinds of call.
 What is exempt:
 
 - `services/legacy` and `compat` are exempt from all four rules.
-- Test files, `test_*.go` helper files and test helper directories are exempt from the first three rules.
+- Test code is exempt from the first three rules. That is `_test.go`, `test.go`, `test_*.go` and `mock.go` files, and directories named `tests`, `testhelpers`, `testutil` or anything ending in `test`.
 - `cmd` is exempt from the `context` rule only.
 - `assert.AnError`, `assert.CollectT`, `assert.ObjectsAreEqual` and `assert.ObjectsAreEqualValues` are allowed, because `require` has no version of them.
 

@@ -20,7 +20,7 @@ linters:
         linters:
           - forbidigo
       # Test code: rules 1 to 3 are for production code.
-      - path: '_test\.go$|(^|/)test_[^/]*\.go$|(^|/)(test|tests|testhelpers|testutil|kafkatest|lanetest)/'
+      - path: '_test\.go$|(^|/)test(_[^/]*)?\.go$|(^|/)[Mm]ock\.go$|(^|/)([a-z]*test|tests|testhelpers|testutil)/'
         linters:
           - forbidigo
         text: '\[(no-retry-query|symlink-walk|detached-context)\]'
@@ -45,7 +45,8 @@ linters:
           msg: '[symlink-walk] it does not follow a root that is a symlink. Resolve the root with filepath.EvalSymlinks first, then add //nolint:forbidigo with that reason'
         - pattern: '^context\.(Background|TODO)$'
           msg: '[detached-context] it drops the caller''s deadline and cancellation. Pass the caller''s ctx, or context.WithoutCancel(ctx) with a timeout for work that must outlive it'
-        - pattern: '^assert\.'
+        # Functions and assert.New(t) methods, but not methods of assert.CollectT, which EventuallyWithT needs.
+        - pattern: '^assert\.(Assertions\.)?[A-Za-z]+$'
           msg: '[use-require] use require, which stops the test at the first failure'
 
 issues:

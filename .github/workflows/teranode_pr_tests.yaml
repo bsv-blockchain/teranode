@@ -73,6 +73,7 @@ jobs:
         run: make vet-bvgaps
 
       - name: golangci-lint with checkstyle report
+        id: golangci-lint
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
         with:
           version: v2.13.2
@@ -89,9 +90,10 @@ jobs:
 
       # pull_request checks out the merge of the PR into its base, so HEAD^1 is the base and
       # the diff from it is the PR's own. The golangci-lint step above put golangci-lint on
-      # PATH. This step writes no report, so Sonar's input stays the same.
+      # PATH, so this runs whether that step passed or failed, but not when it was skipped.
+      # This step writes no report, so Sonar's input stays the same.
       - name: golangci-lint on new code
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.golangci-lint.outcome != 'skipped' }}
         run: |
           if ! git rev-parse --verify --quiet "HEAD^2" >/dev/null; then
             echo "::error::HEAD is not a merge commit, so HEAD^1 is not the PR base"
