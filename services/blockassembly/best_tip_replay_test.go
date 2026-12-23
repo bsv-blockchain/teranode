@@ -5051,6 +5051,12 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 			ba := items.blockAssembler
 			ctx := t.Context()
 
+			// Where F is given up for good, the window does not hold Y's record, so the reload it owes must read Y by hash.
+			givenUp := then == "subtree gone" || then == "below the floor"
+			if givenUp {
+				fork.markWritesNothing()
+			}
+
 			ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
 			ba.processNewBlockAnnouncement(ctx)
 
@@ -5078,6 +5084,7 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 				require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is given up")
 				require.NotContains(t, ba.skippedForkUnjudged, *fork.f.Hash(), "F's entry is dropped with it")
 				require.True(t, fork.inPool(fork.y), "the pool holds Y")
+				require.Equal(t, 1, fork.log.count("the lane window did not return 1 transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
 				require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 				require.Empty(t, ba.skippedForkPoolable, "the load that read Y by hash cleared it")
 
@@ -5098,6 +5105,7 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 				ba.processNewBlockAnnouncement(ctx)
 
 				require.True(t, fork.inPool(fork.y), "the pool holds Y")
+				require.Equal(t, 1, fork.log.count("the lane window did not return 1 transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
 				require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 				require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
 
