@@ -111,7 +111,7 @@ func (h *txMapHold) release() {
 	}
 
 	g.holds--
-	// a release that is not the last must not wait for op, which is held while a map is emptied
+	// a release with nothing to empty must not wait for op, which is held while a map is emptied
 	last := g.holds == 0 && g.empty != nil
 	r.mu.Unlock()
 

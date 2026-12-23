@@ -384,30 +384,40 @@ func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.
 	}
 }
 
-// A worker that is not the last reader goes on to its meta write while the map is being emptied.
-func TestTxMapReaders_AReleaseThatIsNotTheLastDoesNotWaitForAnEmpty(t *testing.T) {
-	r := &txMapReaders{}
-	first, second := r.hold(), r.hold()
-	require.False(t, r.emptyWhenUnused(func(bool) {}))
+// A release that empties nothing does not wait while the map is being emptied, so the worker goes on
+// to its meta write.
+func TestTxMapReaders_AReleaseThatEmptiesNothingDoesNotWait(t *testing.T) {
+	for name, prepare := range map[string]func(r *txMapReaders){
+		"not the last": func(r *txMapReaders) {
+			r.hold()
+			require.False(t, r.emptyWhenUnused(func(bool) {}))
+		},
+		"no empty asked for": func(*txMapReaders) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &txMapReaders{}
+			hold := r.hold()
+			prepare(r)
 
-	r.op.Lock()
+			r.op.Lock()
 
-	released := make(chan struct{})
+			released := make(chan struct{})
 
-	go func() {
-		first.release()
-		close(released)
-	}()
+			go func() {
+				hold.release()
+				close(released)
+			}()
 
-	select {
-	case <-released:
-	case <-time.After(10 * time.Second):
-		t.Error("the release waited for the empty")
+			select {
+			case <-released:
+			case <-time.After(10 * time.Second):
+				t.Error("the release waited for the empty")
+			}
+
+			r.op.Unlock()
+			<-released
+		})
 	}
-
-	r.op.Unlock()
-	<-released
-	second.release()
 }
 
 // Between the last release and the empty it asks for, the map can be claimed again or taken back by
