@@ -2754,11 +2754,16 @@ type offeringStore struct {
 	utxo.Store
 	unmined, conflicting []*bt.Tx
 	markNamesUnknown     bool
+	markErr              error
 }
 
 func (s *offeringStore) Unwrap() utxo.Store { return s.Store }
 
 func (s *offeringStore) MarkTransactionsOnLongestChain(ctx context.Context, hashes []chainhash.Hash, onLongestChain bool) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
+
 	if s.markNamesUnknown {
 		hashes = append(hashes, chainhash.Hash{0x01})
 	}
@@ -3090,6 +3095,8 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		parent *bt.Tx
 		// markNamesUnknown makes a mark call also name a transaction the store does not hold.
 		markNamesUnknown bool
+		// markErr, when set, is what a mark call returns.
+		markErr error
 	}
 
 	// minedLoser is an old loser mined in a block that the rewind deletes.
@@ -3206,6 +3213,14 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 			return want
 		}},
+		{name: "a loser mined in a rewound block that cannot be marked", stops: true, message: "injected mark failure", setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, loser)
+			createLoser(c, loser, c.minedIn(id2, 2))
+
+			return expected{conflicting: []*bt.Tx{loser}, markErr: errors.NewStorageError("injected mark failure"), stored: []*bt.Tx{loser, winner}}
+		}},
 		{name: "a loser with a conflicting child, reached from the transaction it spends", kept: 1, deleted: 2, purged: 2, setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
 			parent := spender(c.t, 2, outpoint{c.root, 1})
@@ -3250,7 +3265,7 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 				want := tc.setup(c)
 
 				run := func() (*Stats, error) {
-					offering := &offeringStore{Store: c.utxoStore, unmined: want.unmined, conflicting: want.conflicting, markNamesUnknown: want.markNamesUnknown}
+					offering := &offeringStore{Store: c.utxoStore, unmined: want.unmined, conflicting: want.conflicting, markNamesUnknown: want.markNamesUnknown, markErr: want.markErr}
 
 					var store utxo.Store = offering
 
