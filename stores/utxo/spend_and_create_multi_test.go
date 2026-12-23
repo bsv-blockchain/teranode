@@ -601,9 +601,15 @@ func TestDistinctParentCount(t *testing.T) {
 // from the fixture's storedCopies, readErr and unreadable.
 type listLaneReadingFake struct {
 	*listLaneFakeStore
+	// onRead, when set, runs at the start of each read.
+	onRead func()
 }
 
 func (s *listLaneReadingFake) ReadListLanes(_ context.Context, txids []chainhash.Hash) ([]StoredListLanes, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
+
 	if s.readErr != nil {
 		return nil, s.readErr
 	}
@@ -640,6 +646,7 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		want       []uint64
 		failed     float64
 		strict     bool
+		cancelled  bool
 	}{
 		{name: "the spends answer other positions", answered: true, stored: stale, wantRepair: true, want: []uint64{lane.Pack(4, 1)}},
 		{name: "the parent's record holds no position", answered: false, stored: stale, wantRepair: true, want: nil},
@@ -649,6 +656,7 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		{name: "the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1},
 		{name: "strict, the read fails", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1, strict: true},
 		{name: "strict, the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1, strict: true},
+		{name: "strict, cancelled during the read", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1, strict: true, cancelled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := multiTx(t, 1, 2, outsideOutpoint(1))
@@ -679,6 +687,23 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 			}
 
 			failedBefore := testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))
+
+			// A caller that gave up is told so, and the unread child is not reported failed.
+			if tc.cancelled {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				reading.onRead = cancel
+
+				results, err := DefaultSpendAndCreateMulti(ctx, store, UniformSpendAndCreateMultiWidths(2),
+					[]*bt.Tx{parent, child, sibling}, 100, WithBelowCheckpoint())
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, SpendAndCreateMultiResult{}, results[1])
+				require.NotContains(t, fixture.spendLane, *child.TxIDChainHash())
+				require.InDelta(t, tc.failed, testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))-failedBefore, 0)
+
+				return
+			}
 
 			results := list()
 

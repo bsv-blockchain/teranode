@@ -19,10 +19,8 @@ type LaneWindow struct {
 	// later and no lane is unknown. Aerospike reads every record last updated at or after From.
 	From time.Time
 
-	// FromHeight is the window's start as a height: the cap's scan height, the lower of the cap
-	// height and one above the lowest fork point of a block at or above it off the target's chain
-	// (lane.Cap.ScanHeight). utxoset reads every tx_body row created at or above FromHeight, and
-	// every row of tx_body_carry.
+	// FromHeight is the window's start as a height: utxoset reads every tx_body row created at or
+	// above it, and every row of tx_body_carry. Block assembly leaves it 0, every body still on disk.
 	FromHeight uint32
 
 	// Wants reports, from a record's own lane position, whether the reload may load it, so the store
@@ -107,7 +105,8 @@ type LaneLastUpdateReader interface {
 
 // LaneWindowReader is a store that can read block assembly's restart window without a whole-store
 // scan or a new index. fn is called with each batch from one goroutine at a time; it must not keep
-// the slice. An error from fn stops the read and is returned.
+// the slice. An error from fn stops the read and is returned. A record can come twice (utxoset, when a
+// body partition drops during the read), so a caller that must not take one twice skips the repeat.
 type LaneWindowReader interface {
 	ReadLaneWindow(ctx context.Context, w LaneWindow, fn func([]LaneWindowRecord) error) (LaneWindowStats, error)
 }
