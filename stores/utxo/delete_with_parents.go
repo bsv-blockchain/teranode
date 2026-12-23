@@ -30,7 +30,7 @@ func DeleteWithParents(ctx context.Context, s Store, txHash *chainhash.Hash) err
 	txMeta, err := s.Get(ctx, txHash, fields.Tx, fields.Conflicting)
 	if err != nil {
 		if !isNotFoundErr(err) {
-			return errors.NewStorageError("[ClearParentRefs][%s] failed to get tx", txHash.String(), err)
+			return errors.NewStorageError("[DeleteWithParents][%s] failed to get tx", txHash.String(), err)
 		}
 
 		if err = s.Delete(ctx, txHash); err != nil && !isNotFoundErr(err) {
