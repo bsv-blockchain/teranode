@@ -3,8 +3,6 @@ package subtreeprocessor
 import (
 	"sync"
 	"sync/atomic"
-
-	"github.com/bsv-blockchain/teranode/errors"
 )
 
 // txMapReaders counts the store requests that have yet to read a tx map, so that a map the processor
@@ -113,10 +111,11 @@ func (h *txMapHold) release() {
 	}
 
 	g.holds--
-	waiting := g.empty != nil
+	// a release that is not the last must not wait for op, which is held while a map is emptied
+	last := g.holds == 0 && g.empty != nil
 	r.mu.Unlock()
 
-	if waiting {
+	if last {
 		r.emptyReleased(g)
 	}
 }
@@ -263,18 +262,10 @@ func (stp *SubtreeProcessor) emptyDiskTxMapWhenUnused(m *DiskTxMap) {
 			return
 		}
 
-		mapErr := m.TakeErr()
-
-		switch {
-		case rotateErr == nil:
-		case mapErr == nil:
-			mapErr = rotateErr
-		default:
-			mapErr = errors.Join(rotateErr, mapErr)
-		}
-
-		if mapErr != nil {
-			stp.logDiskTxMapErr("clearCurrentTxMapShadow_deferred", mapErr)
+		for _, err := range []error{rotateErr, m.TakeErr()} {
+			if err != nil {
+				stp.logDiskTxMapErr("clearCurrentTxMapShadow_deferred", err)
+			}
 		}
 	})
 }

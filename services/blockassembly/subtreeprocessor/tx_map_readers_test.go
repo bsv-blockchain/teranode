@@ -365,7 +365,12 @@ func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.
 
 			hold.release()
 
-			require.Equal(t, before+1, testutil.ToFloat64(counter))
+			failures := 1
+			if earlier {
+				failures = 2
+			}
+
+			require.Equal(t, before+float64(failures), testutil.ToFloat64(counter))
 			require.Equal(t, warningsBefore+1, testutil.ToFloat64(warnings))
 			require.NoError(t, held.TakeErr())
 			require.Equal(t, 1, held.Length(), "a failed rotation leaves the entries")
@@ -377,6 +382,32 @@ func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.
 			require.NoError(t, held.TakeCloseWarn(), "the processor's own clear reports a close warning")
 		})
 	}
+}
+
+// A worker that is not the last reader goes on to its meta write while the map is being emptied.
+func TestTxMapReaders_AReleaseThatIsNotTheLastDoesNotWaitForAnEmpty(t *testing.T) {
+	r := &txMapReaders{}
+	first, second := r.hold(), r.hold()
+	require.False(t, r.emptyWhenUnused(func(bool) {}))
+
+	r.op.Lock()
+
+	released := make(chan struct{})
+
+	go func() {
+		first.release()
+		close(released)
+	}()
+
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Error("the release waited for the empty")
+	}
+
+	r.op.Unlock()
+	<-released
+	second.release()
 }
 
 // Between the last release and the empty it asks for, the map can be claimed again or taken back by
