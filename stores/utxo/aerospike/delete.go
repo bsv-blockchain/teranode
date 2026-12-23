@@ -60,7 +60,6 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
-	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -165,11 +164,6 @@ const (
 // the master read without reaching any orphan child or blob a failed cascade left
 // behind.
 //
-// At utxostore_laneMigration lanes it refuses a transaction with a spent output,
-// and leaves it in place (keepsSpentRecords). A spend of a pagination record's
-// output that lands after that record is read and before the master delete is not
-// seen.
-//
 // Ordering and failure semantics: the MASTER record is deleted FIRST, then the
 // pagination children, then the blob(s). The master is the only record that can
 // be read back by Get, enumerated by the unmined iterator or lifted into a mining
@@ -257,13 +251,6 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 		}
 	}
 
-	// The pagination records count their own spends, which the master delete's filter cannot see.
-	if childCount > 0 && s.keepsSpentRecords() {
-		if err := s.refuseSpentPages(ctx, hash, childCount); err != nil {
-			return err
-		}
-	}
-
 	// 1. Delete the master record first, so any failure from here on leaves nothing
 	// that can be read back, enumerated or mined.
 	if err := s.deleteMasterWithNoSpender(key, hash); err != nil {
@@ -279,17 +266,10 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 // inputs of the transaction. A delete under it would be followed by an unspend, and the spend of
 // that roll-forward would then name a transaction that no longer exists. The server evaluates the
 // filter inside the delete, and no lease is granted on a record that is final, so no spender can
-// start after it. A refusal is an error and leaves the record in place. With keepsSpentRecords the
-// filter also refuses a master that counts a spent output or a wholly spent page.
+// start after it. A refusal is an error and leaves the record in place.
 func (s *Store) deleteMasterWithNoSpender(key *aerospike.Key, hash *chainhash.Hash) error {
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 	policy.FilterExpression = s.noLiveSpendLease(time.Now().Unix())
-	refusal := "a spender of the transaction holds a live spend lease"
-
-	if s.keepsSpentRecords() {
-		policy.FilterExpression = aerospike.ExpAnd(policy.FilterExpression, noSpentOutput())
-		refusal = "a spender of the transaction holds a live spend lease, or an output of it is spent"
-	}
 
 	_, err := s.client.Delete(policy, key)
 	if err == nil {
@@ -303,7 +283,7 @@ func (s *Store) deleteMasterWithNoSpender(key *aerospike.Key, hash *chainhash.Ha
 	}
 
 	if isFilteredOut(err) {
-		return errors.NewProcessingError("complete delete of %s refused: %s, the record is left in place", hash.String(), refusal)
+		return errors.NewProcessingError("complete delete of %s refused: a spender of the transaction holds a live spend lease, the record is left in place", hash.String())
 	}
 
 	if e, ok := err.(*aerospike.AerospikeError); ok {
@@ -313,74 +293,6 @@ func (s *Store) deleteMasterWithNoSpender(key *aerospike.Key, hash *chainhash.Ha
 	}
 
 	return errors.NewStorageError("error in aerospike delete key", err)
-}
-
-// keepsSpentRecords reports whether a complete delete refuses a record with a spent output: at
-// lanes, where a transaction created again takes a new lane position and its child keeps the old one.
-func (s *Store) keepsSpentRecords() bool {
-	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StoresReorgFiles()
-}
-
-// noSpentOutput is a filter that passes a master record counting no spent output of its own and no
-// wholly spent pagination record.
-func noSpentOutput() *aerospike.Expression {
-	zero := func(bin fields.FieldName) *aerospike.Expression {
-		return aerospike.ExpOr(
-			aerospike.ExpNot(aerospike.ExpBinExists(bin.String())),
-			aerospike.ExpEq(aerospike.ExpIntBin(bin.String()), aerospike.ExpIntVal(0)),
-		)
-	}
-
-	return aerospike.ExpAnd(zero(fields.SpentUtxos), zero(fields.SpentExtraRecs))
-}
-
-// refuseSpentPages reads the pagination records 1..childCount, in batches of at most maxBatchKeys
-// keys under ctx, and returns an error if one of them counts a spent output or cannot be read. An
-// absent record holds no spend.
-func (s *Store) refuseSpentPages(ctx context.Context, hash *chainhash.Hash, childCount int) error {
-	batchRecords := make([]aerospike.BatchRecordIfc, 0, childCount)
-	readPolicy := util.GetAerospikeBatchReadPolicy(s.settings)
-
-	for i := uint32(1); i <= uint32(childCount); i++ { // nolint: gosec // children start at 1
-		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(hash, i))
-		if err != nil {
-			return errors.NewProcessingError("error creating pagination key %d for complete delete", i, err)
-		}
-
-		batchRecords = append(batchRecords, aerospike.NewBatchRead(readPolicy, key, []string{fields.SpentUtxos.String()}))
-	}
-
-	for start := 0; start < len(batchRecords); start += maxBatchKeys {
-		policy, err := s.deadlineBatchPolicy(ctx)
-		if err != nil {
-			return errors.NewContextCanceledError("complete delete of %s refused: no time left to read its pagination records for a spent output", hash.String(), err)
-		}
-
-		if aErr := s.batchOperate(policy, batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); aErr != nil {
-			return errors.NewStorageError("complete delete of %s refused: cannot read its pagination records for a spent output", hash.String(), aErr)
-		}
-	}
-
-	for _, br := range batchRecords {
-		rec := br.BatchRec()
-
-		switch {
-		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR):
-			continue
-		case rec.Err != nil:
-			return errors.NewStorageError("complete delete of %s refused: cannot read its pagination records for a spent output", hash.String(), rec.Err)
-		case rec.Record == nil && rec.ResultCode == types.KEY_NOT_FOUND_ERROR:
-			continue
-		case rec.Record == nil:
-			return errors.NewStorageError("complete delete of %s refused: no record and no error read for one of its pagination records (result %v)", hash.String(), rec.ResultCode)
-		}
-
-		if spent, _ := rec.Record.Bins[fields.SpentUtxos.String()].(int); spent > 0 {
-			return errors.NewProcessingError("complete delete of %s refused: an output of the transaction is spent, the record is left in place", hash.String())
-		}
-	}
-
-	return nil
 }
 
 // deleteCompleteTail removes the pagination children and external blob(s) of a

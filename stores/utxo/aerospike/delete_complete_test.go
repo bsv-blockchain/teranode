@@ -6,13 +6,11 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
-	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -354,13 +352,10 @@ func TestDeleteComplete_AbsentChildrenAreSuccess(t *testing.T) {
 		numOutputs int
 		// removeAll deletes every child by hand; otherwise only child 1 goes.
 		removeAll bool
-		// atLanes deletes at utxostore_laneMigration lanes, where the children are read first.
-		atLanes bool
 	}{
 		{name: "all children already gone", vout: 4, satoshis: 6001, numOutputs: utxoBatchSize + 72, removeAll: true},
 		{name: "one child already gone", vout: 3, satoshis: 6002, numOutputs: utxoBatchSize + 72, removeAll: false},
 		{name: "single child transaction", vout: 2, satoshis: 6003, numOutputs: utxoBatchSize + 1, removeAll: true},
-		{name: "absent child at lanes", vout: 1, satoshis: 6004, numOutputs: utxoBatchSize + 72, removeAll: true, atLanes: true},
 	}
 
 	for _, tc := range cases {
@@ -380,10 +375,6 @@ func TestDeleteComplete_AbsentChildrenAreSuccess(t *testing.T) {
 				deleteChildRecordsByHand(t, client, store, hash, 1, childCount)
 			} else {
 				deleteChildRecordsByHand(t, client, store, hash, 1, 1)
-			}
-
-			if tc.atLanes {
-				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
 			}
 
 			require.NoError(t, store.DeleteComplete(ctx, hash),
@@ -778,6 +769,34 @@ func TestEndCreateFirstRollback_HoldsTxidThroughTheCascade(t *testing.T) {
 			require.False(t, childRecordExists(t, client, store, hash, page), "page %d is gone", page)
 		}
 	})
+
+	t.Run("a complete delete whose time ends during the child pass still sends every batch", func(t *testing.T) {
+		child := paginatedSpendAndCreateTx(t, tests.Tx, 4, 6105, 3*tSettings.UtxoStore.UtxoBatchSize+1)
+		hash := child.TxIDChainHash()
+
+		_, err := store.Create(ctx, child, 101)
+		require.NoError(t, err)
+		require.Equal(t, 3, masterChildCount(t, client, store, hash), "precondition")
+
+		during, stop := context.WithCancel(ctx)
+		defer stop()
+
+		var sizes []int
+
+		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			sizes = append(sizes, len(records))
+			stop()
+		}))
+
+		// the master is gone and it held the page count, so no later call could find the pages
+		require.NoError(t, store.DeleteComplete(during, hash))
+		require.Equal(t, []int{2, 1}, sizes, "every batch is sent, none with more than maxBatchKeys keys")
+
+		for page := uint32(1); page <= 3; page++ {
+			require.False(t, childRecordExists(t, client, store, hash, page), "page %d is gone", page)
+		}
+	})
 }
 
 // TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob pins that a rollback whose
@@ -832,189 +851,4 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 	requireHeld(t, ctx, store, hash)
 
 	require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "the hold drops the reversed marker with every other bin")
-}
-
-// TestDeleteCompleteAndUnspendSpentOutput: at lanes a record with a spent output, on the master or
-// on a pagination record, is not deleted. Below lanes it is.
-func TestDeleteCompleteAndUnspendSpentOutput(t *testing.T) {
-	logger := ulogger.NewErrorTestLogger(t)
-	tSettings := test.CreateBaseTestSettings(t)
-
-	client, store, _, deferFn := initAerospike(t, tSettings, logger)
-	t.Cleanup(deferFn)
-
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
-		t.Run(string(step), func(t *testing.T) {
-			atLaneStep(t, tSettings, step)
-			tests.DeleteCompleteAndUnspendSpentOutput(t, store, step == settings.LaneMigrationLanes, tSettings.UtxoStore.UtxoBatchSize)
-		})
-	}
-
-	t.Run("how the pagination records are read at lanes", func(t *testing.T) {
-		deleteCompleteReadsThePages(t, client, store, tSettings)
-	})
-}
-
-// deleteCompleteReadsThePages: the pagination records are read in bounded batches under the
-// caller's context, and an answer with neither record nor error is absent only when it says so.
-func deleteCompleteReadsThePages(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tSettings *settings.Settings) {
-	ctx := context.Background()
-	batchSize := tSettings.UtxoStore.UtxoBatchSize
-
-	// A copy of tests.Tx with a txid of its own: the server is shared with other tests.
-	root := uniqueTx(tests.Tx.Clone())
-
-	_, _, err := store.SpendAndCreate(ctx, root, 1000, utxo.WithCreateOnly())
-	require.NoError(t, err)
-
-	// paginated stores a record with three pagination records, and returns it with their keys.
-	paginated := func(t *testing.T, vout uint32, satoshis uint64) (*bt.Tx, map[string]bool) {
-		tx := paginatedSpendAndCreateTx(t, root, vout, satoshis, 3*batchSize+1)
-
-		_, _, err := store.SpendAndCreate(ctx, tx, store.GetBlockHeight()+1)
-		require.NoError(t, err)
-
-		require.Equal(t, 3, masterChildCount(t, client, store, tx.TxIDChainHash()), "precondition")
-
-		pages := make(map[string]bool, 3)
-
-		for page := uint32(1); page <= 3; page++ {
-			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), page))
-			require.NoError(t, err)
-
-			pages[string(key.Digest())] = true
-		}
-
-		return tx, pages
-	}
-
-	// answered lets the server answer each batch, then hands each page read's answer to change. It
-	// returns how many pages each batch, read or delete, asked for.
-	answered := func(t *testing.T, pages map[string]bool, change func(*aerospike.BatchRecord)) *[]int {
-		var sizes []int
-
-		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-			aErr := client.BatchOperate(policy, records)
-			size := 0
-
-			for _, record := range records {
-				rec := record.BatchRec()
-				if !pages[string(rec.Key.Digest())] {
-					continue
-				}
-
-				size++
-
-				if _, read := record.(*aerospike.BatchRead); read && change != nil {
-					change(rec)
-				}
-			}
-
-			if size > 0 {
-				sizes = append(sizes, size)
-			}
-
-			return aErr
-		})
-		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
-
-		return &sizes
-	}
-
-	t.Run("in bounded batches, a spent output on the last page refusing", func(t *testing.T) {
-		tx, pages := paginated(t, 0, 6100)
-
-		spend := paginatedSpendAndCreateTx(t, tx, uint32(3*batchSize), 1, 1) // nolint:gosec // a small test index
-		_, _, err := store.SpendAndCreate(ctx, spend, store.GetBlockHeight()+1)
-		require.NoError(t, err)
-
-		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
-		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
-		sizes := answered(t, pages, nil)
-
-		err = store.DeleteComplete(ctx, tx.TxIDChainHash())
-		require.ErrorContains(t, err, "is spent")
-		require.Equal(t, []int{2, 1}, *sizes, "no batch carries more than maxBatchKeys keys")
-		require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), &meta.Data{}), "the master stays")
-	})
-
-	for i, tc := range []struct {
-		name    string
-		result  types.ResultCode
-		refused bool
-	}{
-		{name: "no record and no error, not found", result: types.KEY_NOT_FOUND_ERROR},
-		{name: "no record and no error, another result", result: types.SERVER_ERROR, refused: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tx, pages := paginated(t, uint32(1+i), uint64(6101+i)) // nolint:gosec // a small test index
-
-			atLaneStep(t, tSettings, settings.LaneMigrationLanes)
-			t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
-			sizes := answered(t, pages, func(rec *aerospike.BatchRecord) {
-				rec.Record, rec.Err, rec.ResultCode = nil, nil, tc.result
-			})
-
-			err := store.DeleteComplete(ctx, tx.TxIDChainHash())
-
-			if !tc.refused {
-				require.NoError(t, err)
-				require.Equal(t, []int{2, 1, 2, 1}, *sizes, "the pages are read, then deleted, in bounded batches")
-				require.False(t, childRecordExists(t, client, store, tx.TxIDChainHash(), 3), "the last page is gone")
-				require.ErrorIs(t, store.GetMeta(ctx, tx.TxIDChainHash(), &meta.Data{}), errors.ErrTxNotFound)
-
-				return
-			}
-
-			require.ErrorIs(t, err, errors.ErrStorageError)
-			require.Equal(t, []int{2, 1}, *sizes, "the pages are read and none is deleted")
-			require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), &meta.Data{}), "the master stays")
-		})
-	}
-
-	t.Run("an ended context refuses, and one that ends during the delete still removes every page", func(t *testing.T) {
-		tx, pages := paginated(t, 3, 6103)
-
-		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
-
-		ended, cancel := context.WithCancel(ctx)
-		cancel()
-
-		require.ErrorIs(t, store.DeleteComplete(ended, tx.TxIDChainHash()), errors.ErrContextCanceled)
-		require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), &meta.Data{}), "the master stays")
-
-		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
-		during, stop := context.WithCancel(ctx)
-		defer stop()
-
-		var sizes []int
-
-		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
-			size := 0
-
-			for _, record := range records {
-				if pages[string(record.BatchRec().Key.Digest())] {
-					size++
-				}
-			}
-
-			if size == 0 {
-				return
-			}
-
-			sizes = append(sizes, size)
-
-			if _, deleting := records[0].(*aerospike.BatchDelete); deleting {
-				stop()
-			}
-		}))
-
-		// the master is gone and it held the page count, so no later call could find the pages
-		require.NoError(t, store.DeleteComplete(during, tx.TxIDChainHash()))
-		require.Equal(t, []int{2, 1, 2, 1}, sizes, "the pages are read, then every batch of them is deleted")
-
-		for page := uint32(1); page <= 3; page++ {
-			require.False(t, childRecordExists(t, client, store, tx.TxIDChainHash(), page), "page %d is gone", page)
-		}
-	})
 }

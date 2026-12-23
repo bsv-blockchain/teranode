@@ -339,45 +339,6 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
                                WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
                                ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
-// unwindLockOutputsSQL locks the live coins of one transaction before unwindSpentOutputSQL looks
-// for an undo copy. A spend of one of them in flight holds its row, so this waits for it, and a
-// later spend waits for the unwind and finds no coin.
-const unwindLockOutputsSQL = `
-SELECT count(*) FROM (SELECT 1 FROM utxo u
-                       WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
-                         FOR UPDATE OF u) AS a`
-
-// unwindSpentOutputSQL reports whether an output of the transaction is spent: the journal holds a
-// copy of each spent coin under the txid of the transaction that created it. It must run as a later
-// statement than unwindLockOutputsSQL, so that its snapshot sees a spend that one waited for.
-const unwindSpentOutputSQL = `
-SELECT EXISTS (SELECT 1 FROM spend_journal j
-                WHERE j.ukey >= $2::uuid AND j.ukey <= $3::uuid AND j.txid = $1::bytea)`
-
-// refuseSpentOutput locks the transaction's coins inside dbTx and returns an error if an output of
-// the transaction is spent.
-func (s *Store) refuseSpentOutput(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash) error {
-	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
-
-	var live int64
-
-	if err := dbTx.QueryRow(ctx, inline(unwindLockOutputsSQL, lit{1, int64(LeafFor(hash[:]))}), hash[:], lo, hi).Scan(&live); err != nil {
-		return errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock outputs", err)
-	}
-
-	var spent bool
-
-	if err := dbTx.QueryRow(ctx, unwindSpentOutputSQL, hash[:], lo, hi).Scan(&spent); err != nil {
-		return errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] spent outputs", err)
-	}
-
-	if spent {
-		return errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] refused: an output of the transaction is spent, the record is left in place", hash.String())
-	}
-
-	return nil
-}
-
 // DeleteCompleteAndUnspend deletes the transaction's record, when created, and restores the coins
 // its spends took, in one database transaction, so a crash leaves both done or neither.
 //
@@ -389,10 +350,6 @@ func (s *Store) refuseSpentOutput(ctx context.Context, dbTx pgx.Tx, hash chainha
 // deletes; with created false it instead refuses while any identity row, containment row or output
 // of the transaction exists. The restore follows. A restore that cannot account for every spend
 // rolls the whole transaction back, leaving the record and the spends as they were.
-//
-// At utxostore_laneMigration lanes a created call also refuses while an output of the transaction
-// is spent (refuseSpentOutput), since a transaction created again takes a new lane position and its
-// child keeps the old one.
 func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
 	failed := utxo.UnwindAbsenceUnverified
 	if created {
@@ -475,12 +432,6 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 
 		if err = dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), [][]byte{hash[:]}).Scan(&idents, &mined); err != nil {
 			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
-		}
-
-		if s.settings != nil && s.settings.UtxoStore.LaneMigration.StoresReorgFiles() {
-			if err = s.refuseSpentOutput(ctx, dbTx, hash); err != nil {
-				return false, false, false, res, err
-			}
 		}
 
 		if err = s.deleteIn(ctx, dbTx, []chainhash.Hash{hash}); err != nil {
