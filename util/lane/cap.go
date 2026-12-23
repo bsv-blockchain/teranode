@@ -17,8 +17,9 @@ type Cap struct {
 	// Height. Aerospike's window starts here, or at the earliest HandedAt of Grants when that is later
 	// and Unknown is empty.
 	Time time.Time
-	// ScanHeight is where utxoset's window starts: the lower of Height and one above the lowest fork
-	// point between the target's chain and any stored block at or above Height that is off it.
+	// ScanHeight is the lower of Height and one above the lowest fork point between the target's chain
+	// and any stored block at or above Height that is off it. The reload needs the lane rows of the
+	// target's chain from here up, and of deeper blocks, except those the lane index's floors hold.
 	ScanHeight uint32
 	// Grants is each lane's cap grant, by lane, for every lane with a hand-out other than a seed's.
 	Grants []CapGrant

@@ -503,6 +503,7 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "unwindLockSQL", sql: inline(unwindLockSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "unwindOutputsSQL", sql: inline(unwindOutputsSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "unwindSpentSQL", sql: unwindSpentSQL},
+		{name: "unwindHistoricalSQL", sql: inline(unwindHistoricalSQL, lit{4, pinFloor})},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, true))},
 		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, false))},
 		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},

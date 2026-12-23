@@ -759,19 +759,19 @@ func schemaFor(widths PartitionWidths) (string, error) {
 }
 
 // openLaneColumns reports whether this database has lane_position on its identity tables, adding
-// those three columns first when lane positions are on. The columns are not in the schema, because
-// a NULL in a row that has no other NULL adds a null bitmap, which is 8 bytes of heap and WAL per
-// row with nothing to show for them. A database that has never had lane positions on keeps the
+// those three columns first when add is set, which New does at shadow. The columns are not in the
+// schema, because a NULL in a row that has no other NULL adds a null bitmap, which is 8 bytes of
+// heap and WAL per row with nothing to show for them. A database that has never had lane positions on keeps the
 // rows main writes, until an operator installs the lane schema with PrepareLaneSchema. The other
 // five lane columns arrive only that way, and this build writes them only once PrepareLaneSchema
-// has installed them, so turning lane positions on adds only those three identity columns.
+// has installed them, so a start at shadow adds only those three identity columns.
 //
-// A process with the flag off still looks, because the columns outlive the flag: on a database
+// A process with lane positions off still looks, because the columns outlive the flag: on a database
 // where they exist, the statements that copy a record's payload keep carrying the position. A process
-// started before another one added the columns does not see them until it restarts, so switch the
-// flag on, or install the lane schema, with every process of a node stopped.
-func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, on bool) (bool, error) {
-	if on {
+// started before another one added the columns does not see them until it restarts, so move to
+// shadow, or install the lane schema, with every process of a node stopped.
+func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, add bool) (bool, error) {
+	if add {
 		if err := addLanePositionColumns(ctx, pool, laneColumnMigrationLimit); err != nil {
 			return false, err
 		}
@@ -793,8 +793,9 @@ func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, on bool) (bool, er
 // three openLaneColumns opens: parent_lane_positions on every table that carries a record's
 // payload (parents), and lane_position on utxo and spend_journal (coins). It only looks. These
 // columns arrive with PrepareLaneSchema, run as the table owner with the node stopped, so a store
-// opened with lane positions on but without them writes what it can and counts the rest. Each needs
-// the identity columns too, because the statements that write them are the lane forms.
+// opened at shadow without them writes what it can and counts the rest, and New refuses to open at
+// lanes without them. Each needs the identity columns too, because the statements that write them are
+// the lane forms.
 func openLaneCopyColumns(ctx context.Context, pool *pgxpool.Pool, laneColumn bool) (parents, coins bool, err error) {
 	if !laneColumn {
 		return false, false, nil
@@ -828,7 +829,7 @@ func schemaHasAll(ctx context.Context, pool *pgxpool.Pool, tables []string, colu
 var laneColumnTables = []string{"tx_ident", "tx_mined", "preserved_parent"}
 
 // laneOwnPositionColumns are the lane_position columns of laneColumnTables: the only lane columns
-// that opening the store with lane positions on adds.
+// that opening the store at shadow adds.
 func laneOwnPositionColumns() []laneSchemaColumn {
 	cols := make([]laneSchemaColumn, 0, len(laneColumnTables))
 	for _, table := range laneColumnTables {
@@ -901,7 +902,7 @@ func (s *Store) LaneSchemaInstalled(ctx context.Context) (bool, error) {
 }
 
 // addLanePositionColumns gives the database the lane_position column of each of laneColumnTables,
-// which is all that opening the store with lane positions on adds.
+// which is all that opening the store at shadow adds.
 func addLanePositionColumns(ctx context.Context, pool *pgxpool.Pool, limit time.Duration) error {
 	return addLaneColumns(ctx, pool, laneOwnPositionColumns(), limit)
 }

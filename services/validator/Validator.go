@@ -1186,6 +1186,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		return nil, err
 	}
 
+	// A spend-only transaction has no record and therefore no own lane position.
+	// Strict block assembly refuses that handoff, leaving its inputs spent with nothing to reload.
+	if validationOptions.SkipUtxoCreation && validationOptions.AddTXToBlockAssembly && !v.settings.BlockAssembly.Disabled && v.laneStrict() {
+		return nil, errors.NewProcessingError("[Validate][%s] SkipUtxoCreation cannot be combined with block assembly under strict lane input", txID)
+	}
+
 	var (
 		utxoHeights []uint32
 		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,
@@ -4291,7 +4297,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
 	case utxo.UnwindUnownedRecord:
 		prometheusValidatorShedUnwindUnownedRecord.Inc()
-		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create, or on utxoset a spend to restore at least half the retention old; aborting before unspend, outpoints %s stay spent so the submission or settled transaction that owns them keeps its inputs: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindAbsenceUnverified:
 		prometheusValidatorShedUnwindUnverified.Inc()
 		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
