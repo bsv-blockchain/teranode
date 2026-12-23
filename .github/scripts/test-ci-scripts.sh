@@ -402,9 +402,20 @@ UNWANTED=pkg/testdata/mutants/b.patch patch_check "two stale patches beside a go
   "STALE pkg/testdata/mutants/a.patch" "STALE pkg/testdata/mutants/c.patch" "patch failed: pkg/a.go:"
 mutant_repo
 patch_check "no patches" 1 "no mutant patches found"
+mutant_repo a b
+move_code a b
+git add pkg/b.go
+patch_check "changes that are staged or only in the working tree" 0 "all 2 mutant patches apply"
+regression_patch() { # <preamble>: puts it before the diff of a's patch
+  { printf '%s\n' "$1"; cat pkg/testdata/mutants/a.patch; } >"$tmp/preamble.patch"
+  mv "$tmp/preamble.patch" pkg/testdata/mutants/a.patch
+}
 mutant_repo a
-move_code a
-patch_check "a change that is only in the working tree" 0 "all 1 mutant patches apply"
+regression_patch $'Mutant-Package: ./pkg\nMutant-Run: ^TestA$'
+patch_check "a regression mutant that applies" 0 "all 1 mutant patches apply"
+mutant_repo a
+regression_patch 'Mutant-Package: ./pkg'
+patch_check "a regression mutant that names no test" 1 "STALE pkg/testdata/mutants/a.patch" "has no Mutant-Run line"
 mutant_repo
 printf 'package pkg\n' >pkg/new.go
 {
