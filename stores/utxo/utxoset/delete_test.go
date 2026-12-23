@@ -591,6 +591,7 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 		{name: "created", created: true, offer: offerCreated, undone: true},
 		{name: "spend-only", offer: offerSpendOnly, undone: true},
 		{name: "spend-only with a record it did not create", offer: offerCreated, outcome: utxo.UnwindUnownedRecord},
+		{name: "a child spend recorded below the created height is refused", created: true, offer: offerCreatedThenSpentByAChildBelow, outcome: utxo.UnwindRefused},
 		{name: "a restore that cannot account rolls back", created: true, offer: offerCreated, extra: true, outcome: utxo.UnwindDeleteFailed},
 		{name: "a spend-only restore that cannot account failed the unspend", offer: offerSpendOnly, extra: true, outcome: utxo.UnwindUnspendFailed},
 		{name: "a failed commit of a delete is unverified", created: true, offer: offerCreated, fault: "commit", outcome: utxo.UnwindDeleteUnverified},
@@ -671,6 +672,19 @@ func offerCreated(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo
 	t.Helper()
 
 	_, spends, err := s.SpendAndCreate(ctx, c, 101, utxo.WithLocked(true))
+	require.NoError(t, err)
+
+	return spends
+}
+
+// offerCreatedThenSpentByAChildBelow is offerCreated at 101 with a child's spend recorded at 100: the
+// created height is the caller's guess, and a block beside the one it guessed can be lower.
+func offerCreatedThenSpentByAChildBelow(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend {
+	t.Helper()
+
+	spends := offerCreated(t, s, ctx, c)
+
+	_, _, err := s.SpendAndCreate(ctx, spendOutput(t, c, 0, 1), 100, utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true))
 	require.NoError(t, err)
 
 	return spends
@@ -871,6 +885,80 @@ func TestDeleteCompleteAndUnspendAgainstAMarkAndAMine(t *testing.T) {
 		require.False(t, missing[0])
 		require.Equal(t, 1, minedRows)
 		require.Zero(t, utxoCount(t, s, ctx, parent), "a kept record keeps its input spent")
+	}
+}
+
+// TestMarkBlockSeenWithoutAnIdentityRow: the update marks identity rows only, and a hash it did not
+// return is looked up. A row the unwind would still delete was marked by nobody, so it is missing.
+func TestMarkBlockSeenWithoutAnIdentityRow(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
+
+	cases := []struct {
+		name string
+		// before writes the transaction before the mark; between runs after the update, before the lookup.
+		before, between func(t *testing.T, tx *bt.Tx)
+		missing         bool
+		fails           bool
+	}{
+		{name: "an absent transaction is missing", missing: true},
+		{name: "a mined transaction is present", before: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 100, mined)
+			require.NoError(t, err)
+			require.False(t, identExists(t, s, ctx, tx))
+		}},
+		{name: "a locked record created after the update is missing", missing: true, between: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 101, utxo.WithLocked(true))
+			require.NoError(t, err)
+		}},
+		{name: "an unlocked record created after the update is present", between: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 101)
+			require.NoError(t, err)
+		}},
+		{name: "a lookup that fails is a storage error", fails: true, before: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 100, mined)
+			require.NoError(t, err)
+
+			_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET tx_inpoints = '\x00'::bytea WHERE txid = $1`, hashBytes(tx))
+			require.NoError(t, err)
+		}},
+		// The last: the stamp moves the store's height.
+		{name: "a stamped transaction is present", before: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
+			require.NoError(t, err)
+
+			stampThrough(t, s, ctx, 100/s.widths.TxMined, map[uint32]uint32{100: 9})
+			require.False(t, identExists(t, s, ctx, tx))
+		}},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := mkTx(t, 1, uint64(7_000+i)) //nolint:gosec // a row index is never negative
+
+			if tc.before != nil {
+				tc.before(t, tx)
+			}
+
+			s.markSeenLookupHook = nil
+			if tc.between != nil {
+				s.markSeenLookupHook = func() { tc.between(t, tx) }
+			}
+
+			missing, err := s.MarkBlockSeen(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+			if tc.fails {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, []bool{tc.missing}, missing)
+		})
 	}
 }
 

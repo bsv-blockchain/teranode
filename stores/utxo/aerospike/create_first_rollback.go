@@ -344,7 +344,7 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 
 	endErr := s.removeRolledBackData(cleanupCtx, hash, state.childCount, attempt)
 	if endErr == nil {
-		endErr = s.convertToHold(key, hash, state, attempt)
+		endErr = s.convertToHold(key, hash, state, attempt, time.Time{})
 	}
 
 	if endErr != nil {
@@ -428,9 +428,10 @@ func (s *Store) markReversed(key *aerospike.Key, hash *chainhash.Hash, attempt [
 // the busy marker that markReversed set, and the rewrite drops it. The hold is written with a time
 // to live of utxostore_spendRollbackTimeout. A namespace that forbids a time to live gets the hold
 // without one, and the pruner sweep removes it. The write goes through shedWrite, which changes
-// nothing outside tests. conditions narrow the write further: a shed rollback
-// passes its claim.
-func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte, conditions ...*aerospike.Expression) error {
+// nothing outside tests. A shed rollback passes its claim as conditions, which narrow the write, and
+// the deadline it must end by: it is then sent once. With a zero deadline, as for an ordinary attempt,
+// the write keeps the retries of the client.
+func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte, deadline time.Time, conditions ...*aerospike.Expression) error {
 	bins := []*aerospike.Bin{
 		aerospike.NewBin(fields.TxID.String(), aerospike.NewBytesValue(hash[:])),
 		aerospike.NewBin(fields.Creating.String(), true),
@@ -450,7 +451,13 @@ func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state cr
 	put := func(expire bool) aerospike.Error {
 		policy := s.holdWritePolicy(attempt, expire, conditions...)
 
-		return s.shedWrite("hold", func() aerospike.Error { return s.client.PutBins(policy, key, bins...) })
+		return s.shedWrite("hold", func() aerospike.Error {
+			if deadline.IsZero() {
+				return s.client.PutBins(policy, key, bins...)
+			}
+
+			return s.client.PutBinsOnceBefore(deadline, policy, key, bins...)
+		})
 	}
 
 	putErr := put(true)
@@ -650,16 +657,21 @@ func (s *Store) ReleaseRollbackHold(_ context.Context, hash *chainhash.Hash, att
 // record is absent or the hold was removed, and false when a hold stands or the record is not a
 // hold.
 //
-// Without adopt the hold goes only once it has expired: holdUntil has passed and no holder is
-// busy, or holdUntil has passed by a further utxostore_spendRollbackTimeout, which is a holder
+// Without adopt the hold of an ordinary attempt goes only once it has expired: holdUntil has passed
+// and no holder is busy, or holdUntil has passed by a further utxostore_spendRollbackTimeout, which is a holder
 // that crashed. The delete is filtered on the hold and on the holdUntil value that was read, and
 // every take renews holdUntil, so a holder that takes the hold between the read and the delete
 // makes the delete fail.
 //
-// With adopt, the call of a create in block context that must not wait out the hold, or of any
-// create over the hold of a shed rollback, the hold goes at once unless a live holder is busy. A
-// busy bin that holdUntil has passed by a further timeout is a crashed holder's and does not stop
-// it. The delete is filtered on the hold and on the busy bin being absent or stale.
+// With adopt, the call of a create in block context that must not wait out the hold, the hold goes
+// at once unless a live holder is busy. A busy bin that holdUntil has passed by a further timeout is
+// a crashed holder's and does not stop it. The delete is filtered on the hold and on the busy bin
+// being absent or stale.
+//
+// The hold of a shed rollback, named by its token, goes that way without adopt too: a shed rollback
+// sends each write once and reaches the hold only after a clean answer to every one, so none of its
+// writes is in flight. The delete is then also filtered on the token that was read, since the hold of
+// an ordinary attempt may have replaced that one.
 //
 // A delete that the filter refused reports false: the record changed under the call, and the
 // caller retries later.
@@ -682,21 +694,29 @@ func (s *Store) ClearCreateFirstHold(_ context.Context, hash *chainhash.Hash, ad
 		return false, nil
 	}
 
+	if s.clearHoldReadHook != nil {
+		s.clearHoldReadHook()
+	}
+
 	var filter *aerospike.Expression
 
 	now := time.Now().Unix()
 
-	if adopt {
+	if adopt || utxo.IsShedAttempt(state.attempt) {
 		if state.busy && now < state.holdUntil+s.holdSeconds() {
 			return false, nil
 		}
 
-		filter = aerospike.ExpAnd(
+		conditions := []*aerospike.Expression{
 			aerospike.ExpBinExists(fields.Hold.String()),
 			s.notBusyOrStale(now),
-		)
-	} else {
+		}
+		if !adopt {
+			conditions = append(conditions, attemptFilter(state.attempt))
+		}
 
+		filter = aerospike.ExpAnd(conditions...)
+	} else {
 		expired := now >= state.holdUntil && !state.busy
 		crashed := now >= state.holdUntil+s.holdSeconds()
 

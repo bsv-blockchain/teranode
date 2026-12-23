@@ -325,16 +325,15 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 }
 
 // unwindLockSQL is deleteLockSQL for the unwind of a created transaction: it takes the identity row
-// and the containment rows of one transaction ($2, on leaf $1) and returns the identity row's flags
-// and created height, NULL when there is no identity row, and the count of containment rows.
+// and the containment rows of one transaction ($2, on leaf $1) and returns the identity row's flags,
+// NULL when there is no identity row, and the count of containment rows.
 const unwindLockSQL = `
 WITH i AS (
-    SELECT flags, created_height FROM tx_ident
+    SELECT flags FROM tx_ident
      WHERE leaf = $1::smallint AND txid = $2::bytea
        FOR UPDATE
 )
 SELECT (SELECT flags FROM i),
-       (SELECT created_height FROM i),
        (SELECT count(*) FROM (SELECT 1 FROM tx_mined m WHERE m.txid = $2::bytea FOR UPDATE OF m) AS b)`
 
 // unwindOutputsSQL takes every unspent output of one transaction, in key order, so that a child's
@@ -345,15 +344,15 @@ SELECT 1 FROM utxo u
  ORDER BY u.ukey
    FOR UPDATE`
 
-// unwindSpentSQL reports whether the journal records a spend of an output of the transaction $3. The
-// height bound ($4, the transaction's created height) prunes the partitions below it. It is a
-// statement of its own, after unwindOutputsSQL: under READ COMMITTED only a new statement sees a
-// spend that committed while that one waited.
+// unwindSpentSQL reports whether the journal records a spend of an output of the transaction $3. It
+// has no height bound, so it probes every journal partition: the created height is the caller's guess,
+// and a child in a block beside the one guessed can be recorded below it. It is a statement of its
+// own, after unwindOutputsSQL: under READ COMMITTED only a new statement sees a spend that committed
+// while that one waited.
 const unwindSpentSQL = `
 SELECT EXISTS (
     SELECT 1 FROM spend_journal j
-     WHERE j.ukey >= $1::uuid AND j.ukey <= $2::uuid AND j.txid = $3::bytea
-       AND j.spent_height >= $4::int)`
+     WHERE j.ukey >= $1::uuid AND j.ukey <= $2::uuid AND j.txid = $3::bytea)`
 
 // unwindPresenceSQL counts what the store holds of one transaction for the spend-only shape of
 // DeleteCompleteAndUnspend: its identity row, its containment rows at or above the claim floor
@@ -386,8 +385,9 @@ RETURNING i.txid`
 
 // MarkBlockSeen marks the identity row of each transaction with FlagBlockSeen, which
 // DeleteCompleteAndUnspend refuses. A delete and a mark of one transaction are ordered by its row
-// lock. A transaction with no identity row is missing only when the store's own lookup holds nothing
-// of it either: a mined transaction keeps no identity row, and the delete refuses it anyway.
+// lock. A transaction the update did not return is looked up: a mined one keeps no identity row, and
+// the delete refuses it anyway. It is missing when the lookup holds nothing of it, or holds a record
+// that the delete would still take, which was created after the update and so carries no mark.
 func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
 	missing := make([]bool, len(hashes))
 	if len(hashes) == 0 {
@@ -437,6 +437,10 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 		return missing, nil
 	}
 
+	if s.markSeenLookupHook != nil {
+		s.markSeenLookupHook()
+	}
+
 	res, err := s.lookupManyLane(ctx, unmarked, false, true, false)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][MarkBlockSeen] lookup", err)
@@ -447,8 +451,12 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 			continue
 		}
 
-		_, found := res.found[hashes[i]]
-		missing[i] = !found
+		if lookupErr := res.failed[hashes[i]]; lookupErr != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkBlockSeen] lookup of %s", hashes[i], lookupErr)
+		}
+
+		data, found := res.found[hashes[i]]
+		missing[i] = !found || (data.Locked && !data.BlockSeen && !data.Conflicting && len(data.BlockIDs) == 0)
 	}
 
 	return missing, nil
@@ -642,12 +650,11 @@ func unwindRefusedIn(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash) (boo
 	leaf := LeafFor(hash[:])
 
 	var (
-		flags         *int16
-		createdHeight *int32
-		mined         int64
+		flags *int16
+		mined int64
 	)
 
-	if err := dbTx.QueryRow(ctx, inline(unwindLockSQL, lit{1, int64(leaf)}), hash[:]).Scan(&flags, &createdHeight, &mined); err != nil {
+	if err := dbTx.QueryRow(ctx, inline(unwindLockSQL, lit{1, int64(leaf)}), hash[:]).Scan(&flags, &mined); err != nil {
 		return false, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
 	}
 
@@ -663,7 +670,7 @@ func unwindRefusedIn(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash) (boo
 
 	var spent bool
 
-	if err := dbTx.QueryRow(ctx, unwindSpentSQL, lo, hi, hash[:], *createdHeight).Scan(&spent); err != nil {
+	if err := dbTx.QueryRow(ctx, unwindSpentSQL, lo, hi, hash[:]).Scan(&spent); err != nil {
 		return false, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] spent outputs", err)
 	}
 

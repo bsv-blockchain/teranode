@@ -1848,6 +1848,9 @@ const (
 	shedRouteBatched
 	shedRoutePeerSubtree
 	shedRouteFromBlock // CheckSubtreeFromBlock, which ignores locks
+	// shedRouteLevelOneByOne is the level path with BatchMissingTransactions off, which reads the
+	// records one transaction at a time.
+	shedRouteLevelOneByOne
 )
 
 type shedOrder int
@@ -1900,7 +1903,9 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 		cases = append(cases, shedCase{backend.name + "/subtree from a block/child in a subtree without T", backend.store, shedRouteFromBlock, shedChildOnly, 0})
 	}
 
-	cases = append(cases, shedCase{"aerospike, extra records/level path/check before the delete", batchedAerospikeStore, shedRouteLevel, shedCheckFirst, 0})
+	cases = append(cases,
+		shedCase{"aerospike, extra records/level path/check before the delete", batchedAerospikeStore, shedRouteLevel, shedCheckFirst, 0},
+		shedCase{"utxoset/level path, one by one/check before the delete", batchedUtxosetStore, shedRouteLevelOneByOne, shedCheckFirst, 0})
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1917,7 +1922,9 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 
 					return race
 				},
-				settings: func(s *settings.Settings) { s.SubtreeValidation.BatchMissingTransactions = true },
+				settings: func(s *settings.Settings) {
+					s.SubtreeValidation.BatchMissingTransactions = tc.route != shedRouteLevelOneByOne
+				},
 			})
 
 			shedSettings := *f.server.settings
@@ -1976,9 +1983,14 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 				}
 			default:
 				// The block also holds a transaction the check has to write, which shows the path taken.
-				other := opTrueTx(t, 102, []*bt.Tx{storedRoot(t, f, 2, opTrue)}, []uint32{0})
+				// The one-by-one read fails the check on a record the store does not hold, so that
+				// row's block holds T alone.
+				held := []*bt.Tx{shedTx}
+				if tc.route != shedRouteLevelOneByOne {
+					held = append(held, opTrueTx(t, 102, []*bt.Tx{storedRoot(t, f, 2, opTrue)}, []uint32{0}))
+				}
 
-				blockBytes, err := storeBlock(t, f, []*bt.Tx{shedTx, other}, false).Bytes()
+				blockBytes, err := storeBlock(t, f, held, false).Bytes()
 				require.NoError(t, err)
 
 				check = func() error {
@@ -2052,7 +2064,7 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 			}
 
 			switch tc.route {
-			case shedRouteLevel:
+			case shedRouteLevel, shedRouteLevelOneByOne:
 				require.Zero(t, f.store.multiCalls.Load(), "RUNNING takes the level path")
 			case shedRouteBatched:
 				require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint takes the batch path")

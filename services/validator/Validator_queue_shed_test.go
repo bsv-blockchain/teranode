@@ -2724,47 +2724,50 @@ func TestValidate_InBlockShedDoesNotWarnPerTransactionAboutTheKeptLock(t *testin
 	require.NotContains(t, logged, "tx stays locked, it was not delivered", "the kept lock is deliberate, not an undelivered error")
 }
 
-func TestValidate_InBlockShedStillLockedLaterResetsBlockAssembly(t *testing.T) {
-	ctx := context.Background()
-	v, _, baStore, realStore, childTx, _ := recoverySetup(t, "inblock_shed_recovery_reset")
-	v.inBlockShedRecoveryDelay = 50 * time.Millisecond
-	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
+// A shed that leaves the record locked and outside the template, in a block or by a refused unwind,
+// makes the validator reset block assembly when no block unlocks it.
+func TestValidate_ShedStillLockedLaterResetsBlockAssembly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// db names the case's own database.
+		db      string
+		inBlock bool
+		// unwindErr, when set, is the store's answer to the unwind.
+		unwindErr error
+		// shed: the submission is refused.
+		shed bool
+	}{
+		{name: "in-block shed", db: "inblock_shed_recovery_reset", inBlock: true},
+		{name: "refused unwind", db: "refused_unwind_recovery_reset", shed: true,
+			unwindErr: &utxostore.UnwindError{Outcome: utxostore.UnwindRefused, Err: errors.NewStorageError("marked")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			v, spy, baStore, realStore, childTx, _ := recoverySetup(t, tc.db)
+			v.inBlockShedRecoveryDelay = 50 * time.Millisecond
+			baStore.err = errors.NewThresholdExceededError("block assembly queue full")
+			spy.unwindErr = tc.unwindErr
 
-	initPrometheusMetrics()
+			initPrometheusMetrics()
 
-	resetsBefore := testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets)
+			resetsBefore := testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets)
 
-	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithInBlock(true))
-	require.NoError(t, err)
+			_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithInBlock(tc.inBlock))
+			if tc.shed {
+				require.Error(t, err, "the submission is still shed")
+			} else {
+				require.NoError(t, err)
+			}
 
-	data := &meta.Data{}
-	require.NoError(t, realStore.GetMeta(ctx, childTx.TxIDChainHash(), data))
-	require.True(t, data.Locked, "the in-block shed keeps the record Locked")
+			data := &meta.Data{}
+			require.NoError(t, realStore.GetMeta(ctx, childTx.TxIDChainHash(), data))
+			require.True(t, data.Locked, "the record is kept Locked")
 
-	require.Eventually(t, func() bool { return baStore.resets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
-		"a record no block unlocked makes the validator reset block assembly")
-	require.Equal(t, resetsBefore+1, testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets))
-}
-
-// A refused unwind leaves the record locked and outside the template, so when no block unlocks it
-// the validator resets block assembly, as for a shed in a block.
-func TestValidate_RefusedUnwindStillLockedLaterResetsBlockAssembly(t *testing.T) {
-	ctx := context.Background()
-	v, spy, baStore, realStore, childTx, _ := recoverySetup(t, "refused_unwind_recovery_reset")
-	v.inBlockShedRecoveryDelay = 50 * time.Millisecond
-	baStore.err = errors.NewThresholdExceededError("block assembly queue full")
-	spy.unwindErr = &utxostore.UnwindError{Outcome: utxostore.UnwindRefused, Err: errors.NewStorageError("marked")}
-
-	initPrometheusMetrics()
-
-	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true))
-	require.Error(t, err, "the submission is still shed")
-
-	data := &meta.Data{}
-	require.NoError(t, realStore.GetMeta(ctx, childTx.TxIDChainHash(), data))
-	require.True(t, data.Locked, "the refused unwind keeps the record Locked")
-
-	require.Eventually(t, func() bool { return baStore.resets.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+			require.Eventually(t, func() bool { return baStore.resets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
+				"a record no block unlocked makes the validator reset block assembly")
+			require.Equal(t, resetsBefore+1, testutil.ToFloat64(prometheusValidatorShedInBlockRecoveryResets))
+		})
+	}
 }
 
 func TestValidate_InBlockShedUnlockedByABlockDoesNotResetBlockAssembly(t *testing.T) {

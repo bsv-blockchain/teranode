@@ -106,25 +106,8 @@ const (
 	// the unwind only starts once the hand-off has given up — so an ingest goroutine's
 	// total retention is BlockAssemblyShedRetryTimeout + ShedUnwindTimeout.
 	//
-	// It is ONE budget for the whole sequence, not a per-phase one, and the sequence has
-	// more in it than the name suggests: the complete delete (a master read, the master
-	// delete, then on a paginated transaction the batched pagination-child passes and
-	// the blob deletes), then TWO verify passes of up to shedUnwindVerifyAttempts reads
-	// each with a short pause between them, then the Unspend — all sharing
-	// this one deadline. Under a slow store each pass therefore gets fewer attempts than
-	// shedUnwindVerifyAttempts before the context short-circuits it, and the second pass
-	// can be cut short entirely by a budget the cascade and the first pass already
-	// spent, leaving the unwind failing closed having effectively tried once — which is
-	// why the setting's longdesc carries a sizing rule keyed on the store's P99 rather
-	// than just a default.
-	//
-	// The master read is the one step this deadline cannot cut short: the Aerospike Go
-	// client does not observe the context on it, so it is bounded by
-	// aerospike_readPolicy instead. It counts toward the P99 the sizing rule asks for,
-	// but not toward what this bound can interrupt.
-	//
-	// 2s covers that whole sequence — including both verify passes — against a store
-	// whose healthy latency is sub-millisecond.
+	// It is ONE budget for the whole unwind, not one per step. The setting's longdesc says what
+	// running out of it leaves behind on each store.
 	defaultShedUnwindTimeout = 2 * time.Second
 
 	// defaultTwoPhaseCommitTimeout is the fallback for validator_twoPhaseCommitTimeout,
@@ -4233,8 +4216,7 @@ func (v *Validator) handoffFloor() time.Duration {
 // slow store spends it on the earlier phases and each pass can get fewer attempts than
 // shedUnwindVerifyAttempts before failing closed. The second pass is the one that goes
 // first: the cascade and the first pass can consume the budget between them, cutting it
-// short entirely. The cascade's opening master read is bounded by aerospike_readPolicy
-// rather than by this deadline, because the client ignores the context on that call.
+// short entirely.
 func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spentUtxos []*utxo.Spend, createdRecord bool) error {
 	prometheusValidatorShedUnwindTotal.Inc()
 

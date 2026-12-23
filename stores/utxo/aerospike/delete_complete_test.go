@@ -750,7 +750,8 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(cleanup)
 
 	tests.DeleteCompleteAndUnspendContract(t, store, tests.UnwindTraits{Refuses: true, LeavesHold: true})
 

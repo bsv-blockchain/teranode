@@ -196,7 +196,7 @@ func TestDeleteStatementNeverScansItsTables(t *testing.T) {
 		"delete lock":    explainUnderNoNestloop(t, s, ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), txids),
 		"unwind lock":    explainUnderNoNestloop(t, s, ctx, inline(unwindLockSQL, lit{1, int64(leaf)}), one),
 		"unwind outputs": explainUnderNoNestloop(t, s, ctx, inline(unwindOutputsSQL, lit{1, int64(leaf)}), lo, hi, one),
-		"unwind spent":   explainUnderNoNestloop(t, s, ctx, unwindSpentSQL, lo, hi, one, int32(100)),
+		"unwind spent":   explainUnderNoNestloop(t, s, ctx, unwindSpentSQL, lo, hi, one),
 		"block seen":     explainUnderNoNestloop(t, s, ctx, inline(markBlockSeenSQL, lit{1, int64(leaf)}), txids, FlagBlockSeen),
 	} {
 		walkPlan(root, func(n planNode) {

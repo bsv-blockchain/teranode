@@ -909,15 +909,22 @@ type Store interface {
 	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
 
 	// MarkBlockSeen records on each transaction that a block or announced subtree relies on it, so
-	// DeleteCompleteAndUnspend refuses it. missing[i] is true when the store holds no usable record.
+	// DeleteCompleteAndUnspend refuses it. missing[i] is true when the store holds no usable record,
+	// or holds one that DeleteCompleteAndUnspend would still take because this call did not mark it.
 	// A store whose DeleteCompleteAndUnspend does not order itself against this call writes nothing
 	// and reports nothing missing.
 	MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) (missing []bool, err error)
 
 	// FinishShedRollback continues the rollback of a shed transaction whose record carries the shed
 	// token attempt (IsShedAttempt): it reverses spends, removes the files of the record and leaves a
-	// hold for the txid. Each write is sent once and filtered on the claim the call holds, and a
-	// failure keeps the claim. A store that never writes a shed token does nothing.
+	// hold for the txid. Each write is sent once, none at or after the end of the claim or the deadline
+	// of ctx, and is filtered on the claim the call holds. A failure keeps the claim. A store that never
+	// writes a shed token does nothing.
+	//
+	// While the rollback is open, spends must hold a spend of every input of the transaction: the
+	// inputs are recorded as free once the ones given are. Use FinishRollBackCreating there, which
+	// builds them from the transaction. Once it is reversed, or a hold, spends may be any of them, and
+	// with none given nothing is freed.
 	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
@@ -996,13 +1003,14 @@ type Store interface {
 	// ClearCreateFirstHold removes the hold that EndCreateFirstRollback left for the txid, when
 	// it may go, and reports whether the txid is free of a hold afterwards: true when the record
 	// is absent or the hold was removed, false when a hold stands or the record is not a hold.
-	// With adopt false the hold goes only once it has expired: utxostore_spendRollbackTimeout
-	// after its last write while no holder is busy, or twice that while a holder is busy, which
-	// is a holder that crashed. With adopt true, used by a create in block context that must not
-	// wait out the hold and by any create over the hold of a shed rollback (IsShedAttempt), the
-	// hold goes at once unless a holder is busy. The delete is filtered on
-	// the hold, so it never removes a record of a later attempt. A store with no tentative state
-	// reports false.
+	// With adopt false the hold of an ordinary attempt goes only once it has expired:
+	// utxostore_spendRollbackTimeout after its last write while no holder is busy, or twice that
+	// while a holder is busy, which is a holder that crashed. With adopt true, used by a create in
+	// block context that must not wait out the hold, the hold goes at once unless a holder is busy.
+	// The hold of a shed rollback (IsShedAttempt) goes that way with adopt true or false; with adopt
+	// false the delete is also filtered on its token, so it never takes a hold that replaced it. The
+	// delete is filtered on the hold, so it never removes a record of a later attempt that is not
+	// one. A store with no tentative state reports false.
 	ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error)
 
 	GetSpend(ctx context.Context, spend *Spend) (*SpendResponse, error) // Remove? Only used in tests

@@ -1027,6 +1027,10 @@ func TestBatchDecorate_CachesCompleteInpoints(t *testing.T) {
 	// reading it from the store, so neither read caches it.
 	require.Contains(t, store.asked, fields.Locked, "the lock is read with the fields named")
 
+	named := &utxo.UnresolvedMetaData{Hash: chainhash.HashH([]byte("named")), Fields: []fields.FieldName{fields.Fee, fields.TxInpoints}}
+	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{named}))
+	require.Contains(t, named.Fields, fields.Locked, "an item that names its fields has the lock read too")
+
 	complete.Locked = true
 	locked := chainhash.HashH([]byte("locked"))
 	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: locked}}, fields.Fee, fields.TxInpoints))

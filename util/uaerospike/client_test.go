@@ -759,6 +759,69 @@ func TestExecuteOnceBefore(t *testing.T) {
 	require.True(t, err.Matches(types.TIMEOUT))
 }
 
+// A once-only write whose deadline has passed is not sent, and does not wait for a connection permit
+// to find that out. A nil policy takes the default of the client.
+func TestOnceBefore_SendsNothingAfterTheDeadline(t *testing.T) {
+	forms := map[string]func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error{
+		"execute": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
+			_, err := c.ExecuteOnceBefore(deadline, policy, nil, "package", "function")
+
+			return err
+		},
+		"operate": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
+			_, err := c.OperateOnceBefore(deadline, policy, nil)
+
+			return err
+		},
+		"put bins": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
+			return c.PutBinsOnceBefore(deadline, policy, nil)
+		},
+	}
+
+	for name, call := range forms {
+		for policyName, policy := range map[string]*aerospike.WritePolicy{
+			// A policy with no timeout is one a permit is waited for without end.
+			"with no timeout": {},
+			"nil":             nil,
+		} {
+			t.Run(name+", policy "+policyName, func(t *testing.T) {
+				c := &Client{connSemaphore: make(chan struct{}, 1)}
+				c.connSemaphore <- struct{}{}
+
+				done := make(chan aerospike.Error, 1)
+
+				go func() { done <- call(c, time.Now().Add(-time.Second), policy) }()
+
+				select {
+				case err := <-done:
+					require.NotNil(t, err)
+					require.True(t, err.Matches(types.TIMEOUT))
+				case <-time.After(5 * time.Second):
+					<-c.connSemaphore
+					t.Fatal("the call waited for a connection permit")
+				}
+			})
+		}
+	}
+}
+
+// With time left, a once-only write of a nil policy is sent once with the client's default, which
+// does not retry and ends by the deadline.
+func TestWriteOnceBefore_NilPolicyTakesTheDefault(t *testing.T) {
+	sends := 0
+
+	err := (&Client{}).writeOnceBefore(time.Now().Add(2*time.Second), nil, func(p *aerospike.WritePolicy) aerospike.Error {
+		sends++
+		require.Zero(t, p.MaxRetries)
+		require.Greater(t, p.TotalTimeout, time.Duration(0))
+		require.LessOrEqual(t, p.TotalTimeout, 2*time.Second)
+
+		return nil
+	})
+	require.Nil(t, err)
+	require.Equal(t, 1, sends)
+}
+
 // A batch whose deadline has passed is not sent: the call returns before it touches the client.
 func TestBatchOperateBefore_SendsNothingAfterTheDeadline(t *testing.T) {
 	c := &Client{}

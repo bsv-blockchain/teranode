@@ -892,13 +892,16 @@ from touching the next.
   plus one.
 - **Expiry.** A hold expires with its time to live. `ClearCreateFirstHold(hash, adopt)` deletes
   one earlier, or one that has no time to live, filtered on `hold` and on the `holdUntil` that
-  was read. Without `adopt` it goes
-  once `holdUntil` has passed and no holder is busy, or has passed by a further timeout (a
-  holder that crashed). The next create that finds the hold and the sweep both call it.
-- **Shed rollback.** Any create passes `adopt` for the hold of a shed rollback, which carries a
-  shed token. That rollback sends each write that frees an input or removes a file once and
-  reaches the hold only after a clean answer to every one, so the hold has no late write to keep
-  away from a new record.
+  was read. Without `adopt` the hold of an
+  ordinary attempt goes once `holdUntil` has passed and no holder is busy, or has passed by a
+  further timeout (a holder that crashed). The next create that finds the hold and the sweep both
+  call it.
+- **Shed rollback.** The hold of a shed rollback, which carries a shed token, goes at once unless a
+  holder is busy, with or without `adopt`, for a create and for the sweep. That rollback sends each
+  of its writes once and reaches the hold only after a clean answer to every one, so the hold has no
+  late write to keep away from a new record. Without `adopt` the delete is also filtered on the
+  token that was read, so a hold an ordinary attempt has put there since stays. None of its writes
+  or file removals starts at or after the end of the claim or the deadline of the caller.
 - **Block context.** A create that ignores locks, or carries mined block info, passes `adopt`:
   the hold goes at once unless a holder is busy, so a block that contains a transaction that lost
   a double-spend locally does not wait out the hold. The create then runs again and writes a

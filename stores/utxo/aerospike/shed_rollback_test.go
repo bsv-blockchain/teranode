@@ -634,3 +634,191 @@ func TestShedRollbackBesidePartialSpends(t *testing.T) {
 		})
 	}
 }
+
+// A resubmission beside a reversed rollback whose files cannot be removed still has its spends freed,
+// so no input stays spent by a transaction that the sweep then leaves as a hold.
+func TestShedRollbackReversedFreesTheSpendsGiven(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
+
+	bound := tSettings.UtxoStore.SpendRollbackTimeout
+
+	for name, opts := range map[string][]utxo.CreateOption{
+		"outside block context": nil,
+		"in block context":      {utxo.WithIgnoreLocked(true)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newShedFixture(t, store, ctx)
+			fault := &shedFault{step: "del"}
+			fault.arm(t, store)
+			require.Error(t, fx.unwind())
+			require.Equal(t, true, fx.bins(t)[fields.Reversed.String()], "the rollback stopped after the reversed marker")
+			fx.makeStale(t)
+
+			// A short rollback bound, so a call that waits behind a claim gives up soon.
+			tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+			_, _, err := store.SpendAndCreate(ctx, fx.tx, fx.height, opts...)
+			tSettings.UtxoStore.SpendRollbackTimeout = bound
+
+			require.Error(t, err, "the fault persists")
+			require.True(t, errors.IsRetryableError(err), "%v", err)
+
+			// The sweep, once the files can be removed.
+			fault.on.Store(false)
+			fx.makeStale(t)
+
+			hash := fx.tx.TxIDChainHash()
+			attempt, _ := fx.bins(t)[fields.Attempt.String()].([]byte)
+			step, err := store.FinishShedRollback(ctx, hash, attempt, nil)
+			require.NoError(t, err)
+			require.Equal(t, utxo.ShedRollbackCleaned, step)
+
+			cleared, err := store.ClearCreateFirstHold(ctx, hash, true)
+			require.NoError(t, err)
+			require.True(t, cleared)
+			fx.requireInput(t, false)
+		})
+	}
+}
+
+// Every write of a shed rollback ends by the caller's deadline, or the end of its claim when that is
+// sooner: one reached after it is not sent.
+func TestShedRollbackSendsNoWriteAfterTheCallersDeadline(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
+
+	for _, tc := range []struct {
+		step string
+		// takeOver runs FinishShedRollback on a hold in place of the unwind.
+		takeOver bool
+		// claimEnds gives the claim one second, so that it ends before the caller's deadline does.
+		claimEnds bool
+		// unchanged: what the write that was not sent would have changed.
+		unchanged func(t *testing.T, fx *shedFixture)
+	}{
+		{step: "claim", unchanged: func(t *testing.T, fx *shedFixture) { fx.requireStored(t) }},
+		{step: "claim", claimEnds: true, unchanged: func(t *testing.T, fx *shedFixture) { fx.requireStored(t) }},
+		{step: "free", unchanged: func(t *testing.T, fx *shedFixture) { fx.requireInput(t, true) }},
+		{step: "reversed", unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Reversed.String()]) }},
+		{step: "hold", unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Hold.String()]) }},
+		{step: "take", takeOver: true, unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Busy.String()]) }},
+		{step: "release", takeOver: true, unchanged: func(t *testing.T, fx *shedFixture) { require.Equal(t, true, fx.bins(t)[fields.Busy.String()]) }},
+	} {
+		name := tc.step
+		if tc.claimEnds {
+			name += " once the claim has ended"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			fx := newShedFixture(t, store, ctx)
+
+			var attempt []byte
+			if tc.takeOver {
+				require.NoError(t, fx.unwind())
+				attempt, _ = fx.bins(t)[fields.Attempt.String()].([]byte)
+			}
+
+			callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+
+			past := func() { <-callCtx.Done() }
+
+			if tc.claimEnds {
+				previous := tSettings.UtxoStore.SpendRollbackTimeout
+				tSettings.UtxoStore.SpendRollbackTimeout = time.Second
+				t.Cleanup(func() { tSettings.UtxoStore.SpendRollbackTimeout = previous })
+
+				past = func() { time.Sleep(1100 * time.Millisecond) }
+			}
+
+			var sent as.Error
+
+			store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+				if at != tc.step {
+					return write()
+				}
+
+				past()
+				sent = write()
+
+				return sent
+			})
+			t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+			if tc.takeOver {
+				_, err := store.FinishShedRollback(callCtx, fx.tx.TxIDChainHash(), attempt, fx.spends)
+				require.Error(t, err)
+			} else {
+				require.Error(t, store.DeleteCompleteAndUnspend(callCtx, fx.tx.TxIDChainHash(), fx.spends, true))
+			}
+
+			require.NotNil(t, sent, "the write is refused")
+			require.True(t, sent.Matches(types.TIMEOUT), "%v", sent)
+			tc.unchanged(t, fx)
+		})
+	}
+}
+
+// MarkBlockSeen sends batches the server accepts, and none once its context has ended.
+func TestMarkBlockSeenSendsInBatches(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
+
+	fx := newShedFixture(t, store, ctx)
+
+	absent := func(n int) []chainhash.Hash {
+		out := make([]chainhash.Hash, n)
+		for i := range out {
+			out[i] = chainhash.HashH([]byte{byte(i), byte(i >> 8), 0xfe})
+		}
+
+		return out
+	}
+
+	hashes := append(absent(3), *fx.parent.TxIDChainHash(), *fx.tx.TxIDChainHash())
+
+	for name, tc := range map[string]struct {
+		// cancelAfter cancels the context once that many batches were answered; 0 before the call.
+		cancelAfter int
+		batches     []int
+	}{
+		"each batch holds at most the limit": {cancelAfter: -1, batches: []int{2, 2, 1}},
+		"no batch after the context ends":    {cancelAfter: 1, batches: []int{2}},
+		"no batch with an ended context":     {cancelAfter: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
+
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			if tc.cancelAfter == 0 {
+				cancel()
+			}
+
+			var batches []int
+
+			t.Cleanup(store.WrapBatchOperateForTest(func(records []as.BatchRecordIfc) {
+				batches = append(batches, len(records))
+				if len(batches) == tc.cancelAfter {
+					cancel()
+				}
+			}))
+
+			missing, err := store.MarkBlockSeen(callCtx, hashes)
+			require.Equal(t, tc.batches, batches)
+
+			if tc.cancelAfter >= 0 {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, []bool{true, true, true, false, false}, missing)
+		})
+	}
+}

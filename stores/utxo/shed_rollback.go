@@ -16,8 +16,9 @@ const (
 	// ShedRollbackReversed: the rollback was open. The spends were reversed, the files removed and
 	// the record is now a hold.
 	ShedRollbackReversed
-	// ShedRollbackCleaned: the spends had already been reversed. The files were removed and the
-	// record is now a hold. The spends given were not touched.
+	// ShedRollbackCleaned: the spends had already been reversed. The spends given were reversed too,
+	// since a submission may have spent an input again, then the files were removed and the record is
+	// now a hold.
 	ShedRollbackCleaned
 	// ShedRollbackFreed: the record was already a hold. The spends given were reversed under a claim
 	// on it, and the claim was released.
