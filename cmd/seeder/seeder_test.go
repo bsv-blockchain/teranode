@@ -703,6 +703,58 @@ func TestSeeder_CompressedInput_Checksum(t *testing.T) {
 			require.False(t, exists)
 		})
 	}
+
+	t.Run("shadow retry after changed coinbase flag", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		f.records = f.records[:2]
+		f.records[0].Coinbase = false
+		f.records[1].Coinbase = true
+		f.writeSet()
+
+		plain := f.utxoFile()
+		good, err := os.ReadFile(plain)
+		require.NoError(t, err)
+		sum := sha256.Sum256(good)
+		require.NoError(t, os.WriteFile(plain+checksumSidecarExtension, []byte(hex.EncodeToString(sum[:])+"  "+filepath.Base(plain)+"\n"), 0o600))
+
+		f.records[1].Coinbase = false
+		f.writeSet()
+		f.compress(1024)
+
+		seed := func(force bool) error {
+			return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, force, false, false)
+		}
+		require.ErrorContains(t, seed(false), "checksum mismatch")
+		_, granted, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
+		require.NoError(t, err)
+		require.False(t, granted, "a damaged set must not save a grant")
+
+		f.records[1].Coinbase = true
+		require.NoError(t, os.RemoveAll(f.utxoFile()))
+		f.compressed = false
+		require.NoError(t, os.WriteFile(plain, good, 0o600))
+		f.compress(1024)
+		require.NoError(t, seed(true), "the corrected set reuses the blockchain database")
+	})
+
+	// With no sidecar only the decoder's end shows this damage, so the count refuses it before the
+	// seed takes a grant.
+	t.Run("shadow set with a truncated next-frame header", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		f.compress(1024)
+
+		pieces, err := utxoSetPieces(f.utxoFile())
+		require.NoError(t, err)
+		last := pieces[len(pieces)-1]
+		data, err := os.ReadFile(last)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(last, append(data, 0x28, 0xb5, 0x2f, 0xfd), 0o600))
+
+		require.ErrorContains(t, f.seed(false), "clean decoder EOF")
+		_, granted, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
+		require.NoError(t, err)
+		require.False(t, granted, "a damaged set must not save a grant")
+	})
 }
 
 // withDistinctOutputs gives every output its own value and script, so a misread
@@ -910,4 +962,129 @@ func TestSeederWritesNoCheckpointWhenItsRowsFail(t *testing.T) {
 	held, err := holdsSeedRecords(ctx, f.blockchainStore(), f.utxoFile())
 	require.NoError(t, err)
 	require.True(t, held)
+}
+
+// requireNothingSeeded checks that a refused run stored no block above genesis and none of the
+// snapshot's records.
+func requireNothingSeeded(t *testing.T, f *seedFixture) {
+	t.Helper()
+
+	_, metas, err := f.blockchainStore().GetBlockHeadersByHeight(context.Background(), 0, f.tipH)
+	require.NoError(t, err)
+	require.Len(t, metas, 1, "no header was stored above genesis")
+
+	for _, w := range f.records {
+		require.False(t, utxoStoreHasRecord(t, f, &w.TxID), "no record of the snapshot was imported")
+	}
+}
+
+// setBlockStoreRecord writes a record into the block store as the import does.
+func setBlockStoreRecord(t *testing.T, f *seedFixture, name, content string) {
+	t.Helper()
+
+	err := openTestBlockStore(t, f.settings).Set(context.Background(), nil, fileformat.FileTypeDat, []byte(content), bloboptions.WithFilename(name), bloboptions.WithNoHashPrefix())
+	require.NoError(t, err)
+}
+
+// wipeSeedStores gives the fixture an empty UTXO store and an empty blockchain database, and an
+// empty block store too when blockStore is set.
+func wipeSeedStores(t *testing.T, f *seedFixture, blockStore bool) {
+	t.Helper()
+
+	dbs := t.TempDir()
+	f.settings.BlockChain.StoreURL = mustURL(t, "sqlite:///"+filepath.Join(dbs, "blockchain"))
+	f.settings.UtxoStore.UtxoStore = mustURL(t, "sqlite:///"+filepath.Join(dbs, "utxo"))
+
+	if blockStore {
+		f.settings.Block.BlockStore = mustURL(t, "file://"+t.TempDir())
+	}
+}
+
+// A plain run over a store that shows an earlier import, or with a block store setting it cannot
+// read, is refused before the header pass starts, so the operator does not wait for the headers.
+func TestSeederRefusesAnEarlierImportBeforeTheHeaderPass(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, f *seedFixture)
+		want  string
+	}{
+		{
+			name: "lastProcessed.dat without a checkpoint",
+			setup: func(t *testing.T, f *seedFixture) {
+				setBlockStoreRecord(t, f, "lastProcessed", "8")
+			},
+			want: "lastProcessed.dat exists but no BlockAssembler checkpoint",
+		},
+		{
+			name: "incomplete import record",
+			setup: func(t *testing.T, f *seedFixture) {
+				setBlockStoreRecord(t, f, incompleteImportFilename, f.utxoFile()+"\n")
+			},
+			want: "stopped before the whole set was read and checked",
+		},
+		{
+			name: "checkpoint without lastProcessed.dat",
+			setup: func(t *testing.T, f *seedFixture) {
+				bc := f.blockchainStore()
+
+				genesis, err := bc.GetBlockByID(context.Background(), 0)
+				require.NoError(t, err)
+				require.NoError(t, bc.SetState(context.Background(), blockassembly.StateKey, blockassembly.EncodeState(genesis.Header, 0)))
+			},
+			want: "BlockAssembler state already exists",
+		},
+		{
+			name: "hashPrefix that is not a number",
+			setup: func(t *testing.T, f *seedFixture) {
+				f.settings.Block.BlockStore = mustURL(t, f.settings.Block.BlockStore.String()+"?hashPrefix=notANumberAbc")
+			},
+			want: "hashPrefix is not a number",
+		},
+	}
+
+	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		for _, c := range cases {
+			t.Run(string(migration)+"/"+c.name, func(t *testing.T) {
+				f := newSeedFixture(t, migration, 8, fixtureHeights)
+				c.setup(t, f)
+
+				err := f.seed(false)
+				require.ErrorContains(t, err, c.want)
+				require.NotContains(t, err.Error(), "notANumberAbc", "no part of the block store URL is quoted")
+				requireNothingSeeded(t, f)
+			})
+		}
+	}
+}
+
+// After a completed seed, wiping the UTXO store and the blockchain database leaves the block
+// store's record of the import: a plain run is refused before any header is stored and -force
+// completes, while a wipe of the block store too lets a plain run complete.
+func TestSeederReseedAfterAWipe(t *testing.T) {
+	seeded := func(t *testing.T) *seedFixture {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+		require.NoError(t, f.seed(false))
+		f.requireStamped(f.recordedGrant())
+
+		return f
+	}
+
+	t.Run("block store kept", func(t *testing.T) {
+		f := seeded(t)
+		wipeSeedStores(t, f, false)
+
+		require.ErrorContains(t, f.seed(false), "lastProcessed.dat exists but no BlockAssembler checkpoint")
+		requireNothingSeeded(t, f)
+
+		require.NoError(t, f.seed(true))
+		f.requireStamped(f.recordedGrant())
+	})
+
+	t.Run("block store wiped too", func(t *testing.T) {
+		f := seeded(t)
+		wipeSeedStores(t, f, true)
+
+		require.NoError(t, f.seed(false))
+		f.requireStamped(f.recordedGrant())
+	})
 }

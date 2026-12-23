@@ -81,7 +81,7 @@ func withDBTimeout(ctx context.Context, fn func(ctx context.Context) error) erro
 }
 
 // seederGrantRecordBytes is the size of the grant record: a version byte, the snapshot's tip hash,
-// the number of positions the grant holds, the lane, and the grant's first and last positions.
+// the number of ordinary records, the lane, and the grant's first and last positions.
 const seederGrantRecordBytes = 1 + 32 + 8 + 1 + 8 + 8
 
 // seedLayout is where each height's records go in a seed's grant.
@@ -102,10 +102,15 @@ func (l *seedLayout) total() uint64 {
 	return l.nonCoinbase + l.coinbase
 }
 
-// grantRecords is the number of positions the seed's grant holds: one for each record that is not a
-// coinbase, and at least one, so that a file of only coinbases still takes a grant.
+// grantRecords is the number of positions the seed's grant holds (grantPositions).
 func (l *seedLayout) grantRecords() uint64 {
-	return max(l.nonCoinbase, 1)
+	return grantPositions(l.nonCoinbase)
+}
+
+// grantPositions is the number of positions a grant holds for ordinary records, those that are not
+// coinbases: one each, and at least one, so that a file of only coinbases still takes a grant.
+func grantPositions(ordinary uint64) uint64 {
+	return max(ordinary, 1)
 }
 
 // seededLanes is what a seed at shadow hands from the UTXO pass to the rows it writes after both
@@ -125,13 +130,17 @@ const maxSeedTipHeight = 1 << 24
 // height above the file's tip, a second coinbase at one height, or a file whose footer does not
 // match what it read.
 func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) {
+	return countSeedLayoutWithChecksum(ctx, utxoFile, "")
+}
+
+func countSeedLayoutWithChecksum(ctx context.Context, utxoFile, expectedSHA256 string) (*seedLayout, error) {
 	// A pipe can be read once, and a seed at shadow reads the file to count it, again to check the
 	// store, and again to import it.
 	if info, statErr := os.Stat(utxoFile); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
 		return nil, errors.NewConfigurationError("%s is a named pipe, but a seed at utxostore_laneMigration shadow reads the snapshot more than once: unpack it to disk", utxoFile)
 	}
 
-	s, _, tipHeight, err := openUTXOSetFile(utxoFile, false)
+	s, _, tipHeight, err := openUTXOSetFile(utxoFile, expectedSHA256 != "")
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +211,14 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 
 	if err = checkCountedFooter(s.footerSource(), footer, l.total(), utxos); err != nil {
 		return nil, errors.NewProcessingError("counting the records of %s", utxoFile, err)
+	}
+	if s.decoder != nil && s.decoder.err != io.EOF {
+		return nil, errors.NewProcessingError("compressed UTXO set did not reach a clean decoder EOF", s.decoder.err)
+	}
+	if expectedSHA256 != "" {
+		if err = s.verify(expectedSHA256, utxoFile); err != nil {
+			return nil, err
+		}
 	}
 
 	l.base = make([]uint64, len(l.counts))
@@ -313,14 +330,14 @@ func (p *seedPositioner) next(frame []byte) (uint64, error) {
 // refuses a store already holding this file's records at other positions. The block IDs are read
 // before the grant, so a main chain it cannot read leaves nothing recorded.
 func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, bcStore blockchain.Store,
-	utxoStore utxo.Store, utxoFile string, tip chainhash.Hash) (*seededLanes, error) {
+	utxoStore utxo.Store, utxoFile string, tip chainhash.Hash, expectedSHA256 string) (*seededLanes, error) {
 	if err := checkLaneSchema(ctx, utxoStore); err != nil {
 		return nil, err
 	}
 
 	logger.Infof("[seeder lanes] counting the records of %s by height", utxoFile)
 
-	layout, err := countSeedLayout(ctx, utxoFile)
+	layout, err := countSeedLayoutWithChecksum(ctx, utxoFile, expectedSHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +351,7 @@ func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *set
 		return nil, err
 	}
 
-	grant, err := takeSeederGrant(ctx, logger, bcStore, tSettings, tip, layout.grantRecords())
+	grant, err := takeSeederGrant(ctx, logger, bcStore, tSettings, tip, layout.nonCoinbase)
 	if err != nil {
 		return nil, err
 	}
@@ -578,26 +595,27 @@ func seederHolder() string {
 
 // takeSeederGrant returns the grant a seed of the snapshot at tip takes its positions from: the one
 // an earlier run of this seed recorded, or a new one. A new grant is one lease's first grant, sized
-// to records, one position for each record of the file that is not a coinbase (and at least one),
+// for ordinary, the file's records that are not coinbases: one position each, and at least one,
 // so the seed needs no renewals; a file of more than
 // settings.MaxLaneGrant such records, 2^40, is refused; the lease is released at once, which
 // leaves the grant the seeder's, since every later grant in the lane starts above it. It is
 // recorded at height 0, because every record it numbers is mined below the snapshot's tip.
 func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchain.Store, tSettings *settings.Settings,
-	tip chainhash.Hash, records uint64) (lane.Grant, error) {
+	tip chainhash.Hash, ordinary uint64) (lane.Grant, error) {
+	records := grantPositions(ordinary)
 	recorded, ok, err := readSeederGrant(ctx, store, tip)
 	if err != nil {
 		return lane.Grant{}, err
 	}
 
-	if ok && recorded.records == records {
+	if ok && recorded.grant.Len() == records && recorded.records == ordinary {
 		logger.Infof("[seeder lanes] reusing the grant of an earlier run of this seed: lane %d positions %d to %d", recorded.grant.Lane, recorded.grant.First, recorded.grant.Last)
 
 		return recorded.grant, nil
 	}
 
 	if ok {
-		return lane.Grant{}, errors.NewProcessingError("the blockchain store records a grant of %d positions for the seed of %s, and this file of that tip needs %d: seed it into a blockchain database and UTXO store that are both empty", recorded.records, tip.String(), records)
+		return lane.Grant{}, errors.NewProcessingError("the blockchain store's lane grant for the seed of %s was taken for %d ordinary records, and this file of that tip holds %d: seed it into a blockchain database and UTXO store that are both empty", tip.String(), recorded.records, ordinary)
 	}
 
 	// Rows are insert-only, so a block that already has rows, from another seed or from live
@@ -666,7 +684,7 @@ func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchai
 	g.Last = g.First + records - 1
 
 	if err = withDBTimeout(ctx, func(ctx context.Context) error {
-		return store.SetState(ctx, seederStateKey(seederGrantKeyPrefix, tip), encodeSeederGrant(tip, records, g))
+		return store.SetState(ctx, seederStateKey(seederGrantKeyPrefix, tip), encodeSeederGrant(tip, ordinary, g))
 	}); err != nil {
 		release(0)
 
@@ -688,12 +706,13 @@ func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchai
 	return g, nil
 }
 
-// seederGrantVersion is the version of the grant record. Version 1 was written by a build that gave
-// each coinbase a position in the seed's grant, after every height.
-const seederGrantVersion = 2
+// seederGrantVersion is the version of the grant record. Version 1 numbered coinbases in the
+// grant, and version 2 recorded the grant size instead of the number of ordinary records.
+// readSeederGrant refuses both.
+const seederGrantVersion = 3
 
-// seederGrant is the grant record an earlier run left; records is the number of positions the grant
-// holds (seedLayout.grantRecords).
+// seederGrant is the grant record an earlier run left; records is the number of ordinary records,
+// those that are not coinbases.
 type seederGrant struct {
 	tip     chainhash.Hash
 	records uint64
@@ -741,8 +760,8 @@ func readSeederGrant(ctx context.Context, store blockchain.Store, tip chainhash.
 		return seederGrant{}, false, err
 	}
 
-	if b[0] == 1 {
-		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record of the seed of %s is version 1, from a build that gave coinbase records other positions than this build does: wipe the UTXO store AND the blockchain database, then re-run with -force", tip.String())
+	if b[0] == 1 || b[0] == 2 {
+		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record of the seed of %s is version %d, from an earlier build whose record this build cannot use: wipe the UTXO store, the blockchain database AND the block store, then run the seeder again without -force", tip.String(), b[0])
 	}
 
 	if len(b) != seederGrantRecordBytes || b[0] != seederGrantVersion {
@@ -755,7 +774,7 @@ func readSeederGrant(ctx context.Context, store blockchain.Store, tip chainhash.
 	r.records = binary.LittleEndian.Uint64(b[33:41])
 	r.grant = lane.Grant{Lane: b[41], First: binary.LittleEndian.Uint64(b[42:50]), Last: binary.LittleEndian.Uint64(b[50:58])}
 
-	if !lane.Valid(lane.Pack(r.grant.Lane, r.grant.First)) || r.grant.Len() != r.records {
+	if !lane.Valid(lane.Pack(r.grant.Lane, r.grant.First)) || r.grant.Len() != grantPositions(r.records) {
 		return seederGrant{}, false, errors.NewProcessingError("the seeder's lane grant record holds lane %d positions %d to %d for %d records", r.grant.Lane, r.grant.First, r.grant.Last, r.records)
 	}
 
@@ -896,8 +915,8 @@ func recordedSeedLanes(ctx context.Context, store blockchain.Store, utxoFile str
 		return nil, err
 	}
 
-	if layout.grantRecords() != recorded.records {
-		return nil, errors.NewProcessingError("%s holds %d records that take a position from the grant, the recorded grant was taken for %d", utxoFile, layout.grantRecords(), recorded.records)
+	if layout.nonCoinbase != recorded.records {
+		return nil, errors.NewProcessingError("%s holds %d ordinary records, the recorded import held %d", utxoFile, layout.nonCoinbase, recorded.records)
 	}
 
 	blockIDs, err := seedBlockIDs(ctx, store, tip, layout)

@@ -300,6 +300,14 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}
 	}
 
+	// A plain run over a store that shows an earlier import is refused here, before the header pass
+	// has run for minutes. processUTXOs makes the same checks again, where it decides whether to skip the import.
+	if !skipUTXOs && !force && !recoverCheckpoint {
+		if err := refuseBeforeHeaders(ctx, logger, appSettings, blockchainStore); err != nil {
+			return err
+		}
+	}
+
 	// At shadow the UTXO pass needs the block IDs the header pass stores, on any engine, so the
 	// header pass finishes first and a failure in it stops the run before any UTXO work. At off the
 	// import clears the done records a shadow seed of the same snapshot left. On SQLite, whose shared
@@ -562,25 +570,21 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 	return nil
 }
 
-// processUTXOs reads the UTXO set from a file and stores it in the UTXO store.
-// When expectedSHA256 is set, the import also hashes the uncompressed set and
-// fails on a mismatch before marking the seed complete.
-//
-//nolint:gocognit // Requires refactoring to reduce cognitive complexity
-func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store, utxoFile, headersFile string, force, recoverCheckpoint bool, expectedSHA256 string) (*utxoSetTip, error) {
+// openSeedBlockStore opens the block store the seed's records live in.
+func openSeedBlockStore(logger ulogger.Logger, appSettings *settings.Settings) (blob.Store, error) {
 	blockStoreURL := appSettings.Block.BlockStore
 	if blockStoreURL == nil {
 		return nil, errors.NewConfigurationError("blockstore URL not found in config")
 	}
 
-	var err error
-
 	hashPrefix := -2
 
 	if blockStoreURL.Query().Get("hashPrefix") != "" {
+		var err error
+
 		hashPrefix, err = strconv.Atoi(blockStoreURL.Query().Get("hashPrefix"))
 		if err != nil {
-			panic(err)
+			return nil, errors.NewConfigurationError("the blockstore URL's hashPrefix is not a number")
 		}
 	}
 
@@ -589,6 +593,38 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	blockStore, err := blob.NewStore(logger, blockStoreURL, options.WithHashPrefix(hashPrefix))
 	if err != nil {
 		return nil, errors.NewStorageError("failed to create blockStore", err)
+	}
+
+	return blockStore, nil
+}
+
+// refuseBeforeHeaders refuses a plain run over a store that shows an earlier import, as the UTXO
+// pass would, so the refusal comes before the header pass starts. It ignores whether the import
+// would be skipped: a completed seed goes on, headers included.
+func refuseBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store) error {
+	blockStore, err := openSeedBlockStore(logger, appSettings)
+	if err != nil {
+		return err
+	}
+
+	if err = refuseAfterIncompleteImport(ctx, blockStore); err != nil {
+		return err
+	}
+
+	_, err = checkSkipUTXOImport(ctx, blockStore, blockchainStore)
+
+	return err
+}
+
+// processUTXOs reads the UTXO set from a file and stores it in the UTXO store.
+// When expectedSHA256 is set, the import also hashes the uncompressed set and
+// fails on a mismatch before marking the seed complete.
+//
+//nolint:gocognit // Requires refactoring to reduce cognitive complexity
+func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store, utxoFile, headersFile string, force, recoverCheckpoint bool, expectedSHA256 string) (*utxoSetTip, error) {
+	blockStore, err := openSeedBlockStore(logger, appSettings)
+	if err != nil {
+		return nil, err
 	}
 
 	switch {
@@ -777,7 +813,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			return nil, errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
 		}
 
-		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
+		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash, expectedSHA256); err != nil {
 			return nil, err
 		}
 	}
