@@ -419,7 +419,7 @@ func (s *Store) deleteExternalBlobs(ctx context.Context, hash *chainhash.Hash) e
 }
 
 // deleteChildRecordsWithRetry runs deleteChildRecords up to
-// deleteCompleteChildAttempts times. The master is already gone when this runs,
+// deleteCompleteChildAttempts times. With no filter the master is already gone,
 // so this is the last point at which the children can be found by count; the
 // wait between attempts selects on ctx.Done() so the caller's budget really cuts
 // it short.
@@ -440,13 +440,7 @@ func (s *Store) deleteChildRecordsWithRetry(ctx context.Context, hash *chainhash
 		}
 
 		if err := s.deleteChildRecords(ctx, hash, childCount, filter); err != nil {
-			// stopped between batches: another attempt would send the first batch again
-			if errors.Is(err, errors.ErrContextCanceled) {
-				return err
-			}
-
 			lastErr = err
-
 			continue
 		}
 
@@ -459,9 +453,11 @@ func (s *Store) deleteChildRecordsWithRetry(ctx context.Context, hash *chainhash
 // deleteChildRecords deletes the pagination records 1..childCount for a
 // transaction, in batches of at most maxBatchKeys keys. It follows the child-key walk precedent used by
 // SetDAHForChildRecordsMulti (children start at index 1). A missing child record
-// is not an error — the cascade is idempotent. ctx is checked before each batch but the first, and no
-// batch's policy is shortened to its deadline: the master record is already gone or rolling back, so
-// a transaction that fits one batch is sent whether or not ctx has ended.
+// is not an error — the cascade is idempotent.
+//
+// A filter is passed only while the master is still there, rolling back: a retry finds every child by
+// its count, so each batch must fit the time left on ctx. With no filter the master, which held the
+// count, is gone, and every batch is sent with the configured policy whether or not ctx has ended.
 func (s *Store) deleteChildRecords(ctx context.Context, hash *chainhash.Hash, childCount int, filter *aerospike.Expression) error {
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, childCount)
 	deletePolicy := aerospike.NewBatchDeletePolicy()
@@ -479,11 +475,16 @@ func (s *Store) deleteChildRecords(ctx context.Context, hash *chainhash.Hash, ch
 	}
 
 	for start := 0; start < len(batchRecords); start += maxBatchKeys {
-		if start > 0 && ctx.Err() != nil {
-			return errors.NewContextCanceledError("delete of the pagination records of %s stopped after %d of %d were sent", hash.String(), start, len(batchRecords), ctx.Err())
+		policy := util.GetAerospikeBatchPolicy(s.settings)
+
+		if filter != nil {
+			var err error
+			if policy, err = s.deadlineBatchPolicy(ctx); err != nil {
+				return errors.NewContextCanceledError("delete of the pagination records of %s stopped after %d of %d were sent", hash.String(), start, len(batchRecords), err)
+			}
 		}
 
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
+		if err := s.batchOperate(policy, batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
 			return errors.NewStorageError("error batch deleting pagination records for complete delete", err)
 		}
 	}

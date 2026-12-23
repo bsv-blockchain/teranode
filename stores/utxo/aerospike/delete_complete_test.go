@@ -697,6 +697,87 @@ func TestEndCreateFirstRollback_HoldsTxidThroughTheCascade(t *testing.T) {
 		require.Equal(t, second.Attempt, got.Attempt)
 		require.True(t, childRecordExists(t, client, store, hash, 1), "the replacement's children must survive the stale rollback")
 	})
+
+	t.Run("a cleanup whose time ends sends no further child batch, and a retry finishes it", func(t *testing.T) {
+		child := paginatedSpendAndCreateTx(t, tests.Tx, 4, 6104, 3*tSettings.UtxoStore.UtxoBatchSize+1)
+		hash := child.TxIDChainHash()
+
+		md, err := store.Create(ctx, child, 101, utxo.WithCreating(true))
+		require.NoError(t, err)
+		require.Equal(t, 3, masterChildCount(t, client, store, hash), "precondition")
+
+		began, err := beginAsCreator(ctx, store, hash, md.Attempt)
+		require.NoError(t, err)
+		require.True(t, began)
+		require.NoError(t, store.ReleaseRollbackHold(ctx, hash, md.Attempt))
+
+		pages := make(map[string]bool, 3)
+
+		for page := uint32(1); page <= 3; page++ {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, page))
+			require.NoError(t, err)
+
+			pages[string(key.Digest())] = true
+		}
+
+		var (
+			sizes    []int
+			timeouts []time.Duration
+			stop     context.CancelFunc = func() {}
+		)
+
+		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			aErr := client.BatchOperate(policy, records)
+			size := 0
+
+			for _, record := range records {
+				if pages[string(record.BatchRec().Key.Digest())] {
+					size++
+				}
+			}
+
+			if size > 0 {
+				sizes, timeouts = append(sizes, size), append(timeouts, policy.TotalTimeout)
+				stop()
+			}
+
+			return aErr
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+
+		require.ErrorContains(t, store.EndCreateFirstRollback(ended, hash, md.Attempt), "the pagination child pass did not complete")
+		require.Empty(t, sizes, "no batch is sent once the time has ended")
+
+		budget := 5 * time.Second
+		during, cancelDuring := context.WithTimeout(ctx, budget)
+		defer cancelDuring()
+
+		stop = cancelDuring
+
+		require.ErrorContains(t, store.EndCreateFirstRollback(during, hash, md.Attempt), "the pagination child pass did not complete")
+		require.Equal(t, []int{2}, sizes, "the second batch is not sent")
+		require.Positive(t, timeouts[0])
+		require.LessOrEqual(t, timeouts[0], budget, "the batch ends with the time left")
+		require.True(t, childRecordExists(t, client, store, hash, 3))
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.True(t, got.RollingBack, "the master stays rolling back, so a retry finds the pages")
+		require.False(t, got.Hold)
+
+		stop = func() {}
+
+		require.NoError(t, store.EndCreateFirstRollback(ctx, hash, md.Attempt))
+		requireHeld(t, ctx, store, hash)
+
+		for page := uint32(1); page <= 3; page++ {
+			require.False(t, childRecordExists(t, client, store, hash, page), "page %d is gone", page)
+		}
+	})
 }
 
 // TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob pins that a rollback whose
@@ -891,7 +972,7 @@ func deleteCompleteReadsThePages(t *testing.T, client *uaerospike.Client, store 
 		})
 	}
 
-	t.Run("an ended context refuses, and one that ends during the delete stops it", func(t *testing.T) {
+	t.Run("an ended context refuses, and one that ends during the delete still removes every page", func(t *testing.T) {
 		tx, pages := paginated(t, 3, 6103)
 
 		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
@@ -928,10 +1009,12 @@ func deleteCompleteReadsThePages(t *testing.T, client *uaerospike.Client, store 
 			}
 		}))
 
-		err := store.DeleteComplete(during, tx.TxIDChainHash())
-		require.ErrorIs(t, err, errors.ErrContextCanceled)
-		require.ErrorContains(t, err, "after 2 of 3")
-		require.Equal(t, []int{2, 1, 2}, sizes, "the pages are read, and one batch of them is deleted")
-		require.True(t, childRecordExists(t, client, store, tx.TxIDChainHash(), 3), "the second batch is not sent")
+		// the master is gone and it held the page count, so no later call could find the pages
+		require.NoError(t, store.DeleteComplete(during, tx.TxIDChainHash()))
+		require.Equal(t, []int{2, 1, 2, 1}, sizes, "the pages are read, then every batch of them is deleted")
+
+		for page := uint32(1); page <= 3; page++ {
+			require.False(t, childRecordExists(t, client, store, tx.TxIDChainHash(), page), "page %d is gone", page)
+		}
 	})
 }

@@ -3103,8 +3103,47 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			require.NoError(t, err)
 			require.ElementsMatch(t, page, stale, "precondition: the sweep's query selects the four records")
 
-			ba := blockassembly.NewMock()
-			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+			// At lanes the spends' answers are all the sweep can announce: the records lose their copies
+			// of their parents' positions. The first one's input is unspent again, so the sweep meets an
+			// input the list had spent and one it had not.
+			announced := make(map[uint64][]uint64, len(tentative))
+
+			if step == settings.LaneMigrationLanes {
+				positionOf := func(tx *bt.Tx) uint64 {
+					md, err := store.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+					require.NoError(t, err)
+					require.True(t, lane.Valid(md.LanePosition))
+
+					return md.LanePosition
+				}
+
+				first, err := utxo.GetSpends(tentative[0])
+				require.NoError(t, err)
+				require.NoError(t, store.Unspend(ctx, first))
+
+				for i, tx := range tentative {
+					announced[positionOf(tx)] = []uint64{positionOf(list[i])}
+
+					spends, err := utxo.GetSpends(tx)
+					require.NoError(t, err)
+
+					resp, err := store.GetSpend(ctx, spends[0])
+					require.NoError(t, err)
+					require.Equal(t, i > 0, resp.SpendingData != nil, "precondition: the input of tx %d is spent", i+1)
+
+					key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+					require.NoError(t, err)
+
+					_, err = store.GetClient().Operate(nil, key, aerospike.PutOp(aerospike.NewBin(fields.ParentLanePositions.String(), nil)))
+					require.NoError(t, err)
+
+					md, err := store.Get(ctx, tx.TxIDChainHash(), fields.ParentLanePositions)
+					require.NoError(t, err)
+					require.Empty(t, md.ParentLanePositions, "precondition: tx %d holds no copy", i+1)
+				}
+			}
+
+			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
 
 			paged := &pagedStore{Store: store, page: page}
 			s := newSweepServer(t, paged)
@@ -3124,7 +3163,16 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
 			}
 
-			ba.AssertNumberOfCalls(t, "Store", len(tentative))
+			require.Equal(t, len(tentative), ba.calls)
+
+			if step == settings.LaneMigrationLanes {
+				got := make(map[uint64][]uint64, len(ba.lanes))
+				for i, position := range ba.lanes {
+					got[position] = ba.copies[i]
+				}
+
+				require.Equal(t, announced, got, "each is announced with its parent's own position")
+			}
 		})
 	}
 }
