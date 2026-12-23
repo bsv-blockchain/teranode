@@ -311,7 +311,12 @@ func crashWait(t *testing.T, ch <-chan struct{}, d time.Duration, what string) {
 
 func runCrashRestartAtLanes(t *testing.T, scenario crashScenario, before, after settings.LaneMigration, left crashLeft) {
 	settingsAt := func(m settings.LaneMigration) func(*settings.Settings) {
-		return lanePositionSettings(func(s *settings.Settings) { s.UtxoStore.LaneMigration = m })
+		return lanePositionSettings(func(s *settings.Settings) {
+			s.UtxoStore.LaneMigration = m
+			// At lanes a reload within the retention of a rule change (height 2 here) leaves out a
+			// transaction it cannot date. The restarts below are at height 6, past it.
+			s.UtxoStore.UnminedTxRetention = 3
+		})
 	}
 
 	td := daemon.NewTestDaemon(t, daemon.TestOptions{
