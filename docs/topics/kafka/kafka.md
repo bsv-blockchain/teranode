@@ -478,14 +478,14 @@ When configuring Kafka producers via URL, the following query parameters are sup
 | `replication` | int | 1 | Replication factor for topic |
 | `retention` | string | "600000" | Message retention period (ms) |
 | `segment_bytes` | string | "1073741824" | Segment size in bytes (1GB) |
-| `flush_bytes` | int | varies | Flush threshold in bytes (1MB async, 1KB sync) |
-| `flush_messages` | int | 50000 | Number of messages before flush |
-| `flush_frequency` | string | "10s" | Time-based flush frequency |
+| `flush_bytes` | int | varies | Largest batch in bytes. Values below 1MB are raised to 1MB, which is also the effective default. It does not trigger a send |
+| `flush_messages` | int | 50000 | Async only. Most messages the Kafka client holds unsent or unacknowledged at once. At `1`, each message waits for the one before it to be acknowledged. A lone message below the limit still waits for `flush_frequency` |
+| `flush_frequency` | string | "10s" | Async only. How long the Kafka client holds a message while it waits for more, on top of the producer's own 10ms batching step. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
 
 **Example Producer URL:**
 
 ```text
-kafka://localhost:9092/blocks?partitions=2&replication=3&retention=3600000&flush_frequency=5s
+kafka://localhost:9092/blocks?partitions=2&replication=3&retention=3600000&flush_frequency=5ms
 ```
 
 ### Advanced Consumer Parameters
@@ -599,7 +599,7 @@ validator_kafka_maxMessageBytes=1048576  # 1MB threshold
 #### Critical Processing Service (Block Validation)
 
 ```text
-kafka_blocksConfig=kafka://localhost:9092/blocks?partitions=4&replay=0
+kafka_blocksConfig=kafka://localhost:9092/blocks?partitions=4&flush_frequency=5ms&replay=0
 ```
 
 `autoCommit` is not a URL parameter and cannot be set via `kafka_blocksConfig` — Block Validation's consumer group is always constructed with `autoCommit=false` in code (`daemon/daemon_kafka.go`).
