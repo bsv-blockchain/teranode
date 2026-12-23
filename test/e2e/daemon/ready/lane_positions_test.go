@@ -888,3 +888,142 @@ func testSeededStoreAtLanes(t *testing.T, postgres bool) {
 
 	requireRefused(blockE, txA1)
 }
+
+// laneReaderAnswersEverywhere is teranode_lane_reader_answers_total summed over every reader, kind and via.
+func laneReaderAnswersEverywhere(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, f := range families {
+		if f.GetName() != "teranode_lane_reader_answers_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			sum += m.GetCounter().GetValue()
+		}
+	}
+
+	return sum
+}
+
+// TestNoOldPathAtLanes runs a node on Aerospike at utxostore_laneMigration lanes. A transaction
+// mined since the switch gets no block IDs and keeps its unminedSince, and no reader compares a lane
+// answer with the old one, while the chain still accepts the block and a spender of the mined parent.
+func TestNoOldPathAtLanes(t *testing.T) {
+	shadowSettings := lanePositionSettings(nil)
+	lanesSettings := lanePositionSettings(func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+
+	td := daemon.NewTestDaemon(t, daemon.TestOptions{
+		UTXOStoreType:        "aerospike",
+		SkipContainerCleanup: true,
+		SettingsOverrideFunc: shadowSettings,
+	})
+
+	containerManager := td.GetContainerManager()
+	defer func() {
+		if containerManager != nil {
+			_ = containerManager.Cleanup()
+		}
+	}()
+
+	// A node starts at lanes only once the blockchain store records a complete historical conversion.
+	// The empty chain has nothing to convert, so one segment that assigns no position marks it.
+	require.NoError(t, td.BlockchainStore.InsertLaneConversionSegment(td.Ctx, lane.ConversionSegment{
+		ID:            1,
+		First:         lane.BackfillFirstPosition,
+		PrefixLast:    lane.BackfillFirstPosition - 1,
+		Last:          lane.BackfillFirstPosition - 1,
+		SourceTipHash: *td.Settings.ChainCfgParams.GenesisHash,
+	}))
+	require.NoError(t, td.BlockchainStore.CompleteLaneConversionSegment(td.Ctx, 1, chainhash.Hash{}))
+
+	td.Stop(t)
+	td.ResetServiceManagerContext(t)
+
+	td = daemon.NewTestDaemon(t, daemon.TestOptions{
+		ContainerManager:     containerManager,
+		SkipRemoveDataDir:    true,
+		SkipContainerCleanup: true,
+		SettingsOverrideFunc: lanesSettings,
+	})
+	defer td.Stop(t)
+
+	require.NoError(t, td.BlockchainClient.Run(td.Ctx, "test"))
+
+	// One block at a time, each listed in the lane index before the next, as the other scenario does.
+	for height := uint32(1); height <= 4; height++ {
+		require.NoError(t, td.BlockAssemblyClient.GenerateBlocks(td.Ctx, &blockassembly_api.GenerateBlocksRequest{Count: 1}))
+
+		b, err := td.BlockchainClient.GetBlockByHeight(td.Ctx, height)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			s := lanereader.Current().Snapshot() // nil-safe: nil until the index connects
+			return s != nil && s.Main().Lookup(lane.CoinbasePosition(b.ID)).Mined
+		}, 10*time.Second, 50*time.Millisecond, "the lane index answers block %d's coinbase as mined", height)
+	}
+
+	block1, err := td.BlockchainClient.GetBlockByHeight(td.Ctx, 1)
+	require.NoError(t, err)
+
+	answersBefore := laneReaderAnswersEverywhere(t)
+
+	// txB spends txA, which spends a coinbase, so the block holds a mined parent and its child.
+	txA := td.CreateTransactionWithOptions(t,
+		transactions.WithInput(block1.CoinbaseTx, 0),
+		transactions.WithP2PKHOutputs(2, 100_000),
+	)
+	require.Eventually(t, func() bool {
+		return td.PropagationClient.ProcessTransaction(td.Ctx, txA) == nil
+	}, 10*time.Second, 200*time.Millisecond)
+
+	txB := td.CreateTransactionWithOptions(t,
+		transactions.WithInput(txA, 0),
+		transactions.WithP2PKHOutputs(1, 90_000),
+	)
+	require.NoError(t, td.PropagationClient.ProcessTransaction(td.Ctx, txB))
+
+	require.NoError(t, td.WaitForTransactionInBlockAssembly(txA, 10*time.Second))
+	require.NoError(t, td.WaitForTransactionInBlockAssembly(txB, 10*time.Second))
+
+	block5 := td.MineAndWait(t, 1)
+	td.WaitForBlockBeingMined(t, block5)
+
+	positions := map[string]uint64{}
+
+	for name, tx := range map[string]*bt.Tx{"txA": txA, "txB": txB} {
+		md, getErr := td.UtxoStore.Get(td.Ctx, tx.TxIDChainHash(), fields.LanePosition, fields.BlockIDs, fields.UnminedSince)
+		require.NoError(t, getErr)
+		require.True(t, lane.Valid(md.LanePosition), "%s carries a lane position", name)
+
+		positions[name] = md.LanePosition
+
+		// The mined write has stopped: the record lists no block and is still marked unmined.
+		require.Empty(t, md.BlockIDs, "%s lists no block at lanes", name)
+		require.NotZero(t, md.UnminedSince, "%s keeps its unminedSince at lanes", name)
+	}
+
+	require.Eventually(t, func() bool {
+		for _, pos := range positions {
+			if mined, _ := lanereader.Current().MinedOnMainChain(pos); !mined {
+				return false
+			}
+		}
+
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "the lane index answers txA and txB as mined")
+
+	// txC spends mined txB: its parent is judged by the lane rows alone.
+	txC := td.CreateTransactionWithOptions(t,
+		transactions.WithInput(txB, 0),
+		transactions.WithP2PKHOutputs(1, 80_000),
+	)
+	require.NoError(t, td.PropagationClient.ProcessTransaction(td.Ctx, txC))
+
+	require.Equal(t, answersBefore, laneReaderAnswersEverywhere(t), "no reader compared a lane answer with the old one")
+}

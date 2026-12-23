@@ -140,10 +140,14 @@ type Reader struct {
 
 	// minedPending is the best block while today's mined write of it (setMined) has not finished,
 	// nil otherwise (KindMinedPending). It counts only until its deadline, so a write that failed
-	// stops counting even if the follower cannot read again. now is the clock, a field so a test
-	// can move it.
+	// stops counting even if the follower cannot read again. At lanes (minedWriteStopped) it is
+	// always nil. now is the clock, a field so a test can move it.
 	minedPending atomic.Pointer[minedWait]
 	now          func() time.Time
+	// minedWriteStopped is set once, before the Reader is published, when the node runs at
+	// utxostore_laneMigration lanes: the mined write has stopped, so no block's write is pending and
+	// nothing compares an answer with today's. A Reader built without it behaves as at shadow.
+	minedWriteStopped bool
 
 	// rowsDue are loaded blocks with no rows that may still get some (waitsForRows), by ID with their
 	// hash: ones whose mined_set was false when loaded, since the mined step inserts a block's rows
@@ -187,6 +191,8 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, tSettings.LaneDepth())
+	r.minedWriteStopped = tSettings.UtxoStore.LaneMigration.StopsMinedWrites()
+
 	if warning := tSettings.LaneDepthLowered(); warning != "" && logger != nil {
 		logger.Warnf("[lanereader] %s", warning)
 	}
@@ -587,11 +593,13 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 	return best, nil
 }
 
-// noteMinedWrite records whether today's mined write of the best block has finished, reading its
-// mined_set flag every poll: the flag lands after the block is stored, once the mined step has
-// inserted its rows, and a reorg or an invalidation can clear it. A failed read, or a write still
-// unfinished minedWriteLimit after the block was stored, leaves no block pending, so its answers
-// count as they did.
+// noteMinedWrite reads the best block's mined_set flag every poll: the flag lands after the block
+// is stored, once the mined step has inserted its rows, and a reorg or an invalidation can clear
+// it. The flag decides whether the follower reads late rows (rereadRows). It also records whether
+// today's mined write of the best block has finished: a failed read, or a write still unfinished
+// minedWriteLimit after the block was stored, leaves no block pending, so its answers count as they
+// did. At lanes (minedWriteStopped) no block is ever pending and no write is waited for; a failed
+// read is still counted and warned about once a minute.
 func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	_, meta, err := r.source.GetBlockHeader(readCtx, &best)
@@ -611,9 +619,13 @@ func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 		prometheusLaneReaderFollowErrors.Inc()
 
 		if r.warnAMinute("mined_set") {
-			r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so answers from its rows count lanes_only until a read succeeds: %v", best.String(), err)
+			if r.minedWriteStopped {
+				r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so late rows are not read until a read succeeds: %v", best.String(), err)
+			} else {
+				r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so answers from its rows count lanes_only until a read succeeds: %v", best.String(), err)
+			}
 		}
-	case meta.MinedSet:
+	case meta.MinedSet || r.minedWriteStopped:
 		r.minedPending.Store(nil)
 	default:
 		until := time.Unix(int64(meta.Timestamp), 0).Add(minedWriteLimit)
@@ -686,8 +698,8 @@ var errAnchorOffChain = errors.NewProcessingError("a lane floor's anchor is not 
 
 // build makes an index of the chain ending at tip, which must be stored, with the blocks whose
 // mined step may still insert rows. Each lane starts from a floor: base's, when base is given and its
-// anchor is on tip's chain at or below tip's settled height, else the lane's newest stored floor
-// whose anchor is an ancestor of tip and settled (newestFloors). The walk goes down from tip to the
+// anchor is on tip's chain at least the fold depth below tip, else the lane's newest stored floor
+// whose anchor is an ancestor of tip at least the fold depth below it (newestFloors). The walk goes down from tip to the
 // lowest of those anchors, past each to prove it is on the chain, at least startBlocks blocks, and
 // down to the block of any older row of the chain that ends above a stored floor. The blocks above
 // the fold depth are held; every deeper block's rows fold straight into the floors, which take a
@@ -1269,15 +1281,15 @@ func (r *Reader) rereadRows(ctx context.Context) {
 // finds none after the block's mined step finished: mined_set set, by the same write, both before and
 // after the read, as for a block quick validation took at shadow. A block idx no longer holds is
 // dropped too. A read that fails, or finds no rows while the mined step may still insert some, keeps
-// the block for the next poll, however long that takes. It reports whether idx took any rows, and
-// publishes them. The caller holds the load token.
+// the block for the next poll, however long that takes. It publishes and reports whether idx took any
+// rows or a block stopped waiting for them. The caller holds the load token.
 func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32]chainhash.Hash) bool {
 	if len(due) == 0 {
 		return false
 	}
 
 	s := idx.Snapshot()
-	filled := false
+	changed := false
 
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -1325,7 +1337,12 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 				continue
 			}
 
-			idx.FinishRowsWithoutRows(id)
+			// A block already finished is read again by each view that meets it (rereadDue), and changes
+			// nothing.
+			if idx.FinishRowsWithoutRows(id) {
+				changed = true
+			}
+
 			delete(due, id)
 			prometheusLaneReaderLoads.WithLabelValues("mined_without_rows").Inc()
 
@@ -1342,17 +1359,17 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 		}
 
 		if got {
-			filled = true
+			changed = true
 
 			prometheusLaneReaderLateRows.Inc()
 		}
 	}
 
-	if filled {
+	if changed {
 		idx.Publish()
 	}
 
-	return filled
+	return changed
 }
 
 // sideIndex is an index built for a chain the main index's floors do not hold, the main tip's height

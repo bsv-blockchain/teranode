@@ -110,28 +110,63 @@ func TestLaneColumnExistsOnlyWithTheFlagOn(t *testing.T) {
 	require.NoError(t, err, "the copy into tx_mined runs its plain form")
 }
 
-// A step this build refuses must not add the column, even for a tool that opens the store without
-// the daemon.
+// rows, the step this build refuses, must not add the column, even for a tool that opens the store
+// without the daemon. lanes refuses a database missing either kind of lane copy column, and opens once
+// prepare-lane-schema has installed them.
 func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, ctx := newTestStore(t)
 
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
-		ts := *s.settings
-		ts.UtxoStore.LaneMigration = step
+	u, err := url.Parse(storeDSN(t, s))
+	require.NoError(t, err)
 
-		u, err := url.Parse(storeDSN(t, s))
+	ts := *s.settings
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationRows
+
+	refused, err := New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "utxostore_laneMigration=rows")
+	require.Nil(t, refused)
+
+	for _, table := range laneColumnTables {
+		require.False(t, hasLaneColumn(t, s, ctx, table), "rows: %s has no lane_position", table)
+	}
+
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	refused, err = New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "prepare-lane-schema")
+	require.Nil(t, refused)
+
+	for _, table := range laneColumnTables {
+		require.False(t, hasLaneColumn(t, s, ctx, table), "refused at lanes: %s has no lane_position", table)
+	}
+
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+
+	// Either kind of copy column missing on its own is refused too.
+	for _, drop := range []string{
+		"ALTER TABLE spend_journal DROP COLUMN lane_position",
+		"ALTER TABLE tx_ident DROP COLUMN parent_lane_positions",
+	} {
+		_, err = s.pool.Exec(ctx, drop)
 		require.NoError(t, err)
 
-		refused, err := New(ctx, ulogger.TestLogger{}, &ts, u)
-		require.ErrorIs(t, err, errors.ErrConfiguration, "%s", step)
-		require.ErrorContains(t, err, "utxostore_laneMigration="+string(step))
+		refused, err = New(ctx, ulogger.TestLogger{}, &ts, u)
+		require.ErrorIs(t, err, errors.ErrConfiguration, drop)
 		require.Nil(t, refused)
 
-		for _, table := range laneColumnTables {
-			require.False(t, hasLaneColumn(t, s, ctx, table), "%s: %s has no lane_position", step, table)
-		}
+		require.NoError(t, s.PrepareLaneSchema(ctx))
+	}
+
+	opened, err := New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.NoError(t, err)
+	closeOnCleanup(t, opened)
+
+	for _, table := range laneColumnTables {
+		require.True(t, hasLaneColumn(t, s, ctx, table), "lanes: %s gains lane_position", table)
 	}
 }
 
