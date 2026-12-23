@@ -353,10 +353,6 @@ type Store struct {
 	// means the write runs as it is.
 	shedWriteFn func(step string, write func() aerospike.Error) aerospike.Error
 
-	// clearHoldReadHook is a test-only hook ClearCreateFirstHold runs between its read and its
-	// delete; nil outside tests.
-	clearHoldReadHook func()
-
 	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()

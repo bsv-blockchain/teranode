@@ -1870,6 +1870,8 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 		route shedRoute
 		order shedOrder
 		read  int // which read that finds T releases the delete, in the delete-between order
+		// held: the delete comes first and leaves a hold, which refuses an announced subtree.
+		held bool
 	}
 
 	cases := make([]shedCase, 0, 19)
@@ -1890,22 +1892,23 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 			{"peer subtree", shedRoutePeerSubtree},
 		} {
 			prefix := backend.name + "/" + route.name + "/"
+			held := backend.name == "aerospike" && route.route == shedRoutePeerSubtree
 			cases = append(cases,
-				shedCase{prefix + "check before the delete", backend.store, route.route, shedCheckFirst, 0},
-				shedCase{prefix + "delete between the check's read and its answer", backend.store, route.route, shedDeleteBetween, 1})
+				shedCase{prefix + "check before the delete", backend.store, route.route, shedCheckFirst, 0, false},
+				shedCase{prefix + "delete between the check's read and its answer", backend.store, route.route, shedDeleteBetween, 1, held})
 
 			// A block check of a whole block reads T a second time, subtree by subtree.
 			if route.route != shedRoutePeerSubtree {
-				cases = append(cases, shedCase{prefix + "delete between the check's second read and its answer", backend.store, route.route, shedDeleteBetween, 2})
+				cases = append(cases, shedCase{prefix + "delete between the check's second read and its answer", backend.store, route.route, shedDeleteBetween, 2, false})
 			}
 		}
 
-		cases = append(cases, shedCase{backend.name + "/subtree from a block/child in a subtree without T", backend.store, shedRouteFromBlock, shedChildOnly, 0})
+		cases = append(cases, shedCase{backend.name + "/subtree from a block/child in a subtree without T", backend.store, shedRouteFromBlock, shedChildOnly, 0, false})
 	}
 
 	cases = append(cases,
-		shedCase{"aerospike, extra records/level path/check before the delete", batchedAerospikeStore, shedRouteLevel, shedCheckFirst, 0},
-		shedCase{"utxoset/level path, one by one/check before the delete", batchedUtxosetStore, shedRouteLevelOneByOne, shedCheckFirst, 0})
+		shedCase{"aerospike, extra records/level path/check before the delete", batchedAerospikeStore, shedRouteLevel, shedCheckFirst, 0, false},
+		shedCase{"utxoset/level path, one by one/check before the delete", batchedUtxosetStore, shedRouteLevelOneByOne, shedCheckFirst, 0, false})
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1941,6 +1944,9 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 			shedTx.Inputs[0].PreviousTxSatoshis = root.Outputs[0].Satoshis
 			shedTx.Inputs[0].PreviousTxScript = root.Outputs[0].LockingScript
 			race.txid = *shedTx.TxIDChainHash()
+
+			invalid := &mockKafkaProducer{}
+			f.server.invalidSubtreeKafkaProducer = invalid
 			race.fireOnRead = tc.read
 
 			submit := func() error {
@@ -2051,7 +2057,31 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 			require.ErrorIs(t, submitErr, errors.ErrThresholdExceeded, "block assembly refuses T")
 			require.True(t, checked, "the block check must have run")
 
-			require.NoError(t, checkErr, "the block check")
+			if tc.held {
+				require.True(t, errors.IsRetryableError(checkErr), "the announced subtree is refused for now: %v", checkErr)
+				require.NotErrorIs(t, checkErr, errors.ErrTxInvalid)
+				require.Empty(t, invalid.messages, "the peer is not reported")
+
+				exists, err := f.server.subtreeStore.Exists(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree)
+				require.NoError(t, err)
+				require.False(t, exists, "nothing is stored")
+
+				md, err := f.store.Get(context.Background(), shedTx.TxIDChainHash())
+				require.NoError(t, err)
+				require.True(t, md.Hold, "T is a hold, not a stored transaction")
+
+				// The block that follows.
+				blockBytes, err := storeBlock(t, f, []*bt.Tx{shedTx}, false).Bytes()
+				require.NoError(t, err)
+
+				_, err = f.server.CheckBlockSubtrees(context.Background(), &subtreevalidation_api.CheckBlockSubtreesRequest{
+					Block:   blockBytes,
+					BaseUrl: "legacy",
+				})
+				require.NoError(t, err, "the block is accepted")
+			} else {
+				require.NoError(t, checkErr, "the block check")
+			}
 
 			if tc.order == shedChildOnly {
 				_, err := f.store.Get(context.Background(), child.TxIDChainHash())
@@ -2070,6 +2100,10 @@ func TestShedDeleteAgainstBlockCheck(t *testing.T) {
 				require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint takes the batch path")
 			case shedRoutePeerSubtree:
 				require.Zero(t, f.store.multiCalls.Load())
+
+				if tc.held {
+					break
+				}
 
 				exists, err := f.server.subtreeStore.Exists(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree)
 				require.NoError(t, err)

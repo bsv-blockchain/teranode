@@ -123,12 +123,6 @@ func (s *Store) SetShedWriteFn(fn func(step string, write func() aerospike.Error
 	s.shedWriteFn = fn
 }
 
-// SetClearHoldReadHook runs fn in ClearCreateFirstHold between its read of the record and its
-// delete, so a test can change the record there.
-func (s *Store) SetClearHoldReadHook(fn func()) {
-	s.clearHoldReadHook = fn
-}
-
 // SetLockPutFn was implemented to facilitate testing of a creation lock write
 // that fails for a reason other than the lock already being held.
 func (s *Store) SetLockPutFn(fn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error) {

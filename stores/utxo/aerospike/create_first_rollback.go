@@ -657,21 +657,16 @@ func (s *Store) ReleaseRollbackHold(_ context.Context, hash *chainhash.Hash, att
 // record is absent or the hold was removed, and false when a hold stands or the record is not a
 // hold.
 //
-// Without adopt the hold of an ordinary attempt goes only once it has expired: holdUntil has passed
-// and no holder is busy, or holdUntil has passed by a further utxostore_spendRollbackTimeout, which is a holder
+// Without adopt the hold goes only once it has expired: holdUntil has passed and no holder is
+// busy, or holdUntil has passed by a further utxostore_spendRollbackTimeout, which is a holder
 // that crashed. The delete is filtered on the hold and on the holdUntil value that was read, and
 // every take renews holdUntil, so a holder that takes the hold between the read and the delete
 // makes the delete fail.
 //
-// With adopt, the call of a create in block context that must not wait out the hold, the hold goes
-// at once unless a live holder is busy. A busy bin that holdUntil has passed by a further timeout is
-// a crashed holder's and does not stop it. The delete is filtered on the hold and on the busy bin
-// being absent or stale.
-//
-// The hold of a shed rollback, named by its token, goes that way without adopt too: a shed rollback
-// sends each write once and reaches the hold only after a clean answer to every one, so none of its
-// writes is in flight. The delete is then also filtered on the token that was read, since the hold of
-// an ordinary attempt may have replaced that one.
+// With adopt, the call of a create in block context that must not wait out the hold, the hold
+// goes at once unless a live holder is busy. A busy bin that holdUntil has passed by a further
+// timeout is a crashed holder's and does not stop it. The delete is filtered on the hold and on the
+// busy bin being absent or stale.
 //
 // A delete that the filter refused reports false: the record changed under the call, and the
 // caller retries later.
@@ -694,29 +689,21 @@ func (s *Store) ClearCreateFirstHold(_ context.Context, hash *chainhash.Hash, ad
 		return false, nil
 	}
 
-	if s.clearHoldReadHook != nil {
-		s.clearHoldReadHook()
-	}
-
 	var filter *aerospike.Expression
 
 	now := time.Now().Unix()
 
-	if adopt || utxo.IsShedAttempt(state.attempt) {
+	if adopt {
 		if state.busy && now < state.holdUntil+s.holdSeconds() {
 			return false, nil
 		}
 
-		conditions := []*aerospike.Expression{
+		filter = aerospike.ExpAnd(
 			aerospike.ExpBinExists(fields.Hold.String()),
 			s.notBusyOrStale(now),
-		}
-		if !adopt {
-			conditions = append(conditions, attemptFilter(state.attempt))
-		}
-
-		filter = aerospike.ExpAnd(conditions...)
+		)
 	} else {
+
 		expired := now >= state.holdUntil && !state.busy
 		crashed := now >= state.holdUntil+s.holdSeconds()
 

@@ -775,6 +775,38 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 		require.NoError(t, store.GetMeta(ctx, hash, got))
 		require.False(t, got.RollingBack, "nothing is written")
 		require.True(t, got.Locked)
+
+		// Anything else that keeps the record refuses it, pagination records or not.
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+		require.NoError(t, err)
+
+		requireRefused := func(state string) {
+			unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+			require.True(t, ok, state)
+			require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%s: %v", state, unwind)
+		}
+
+		policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+		policy.Expiration = aerospike.TTLDontUpdate
+
+		for state, tc := range map[string]struct {
+			bin      fields.FieldName
+			set, was any
+		}{
+			"unlocked":     {bin: fields.Locked, set: false, was: true},
+			"conflicting":  {bin: fields.Conflicting, set: true, was: false},
+			"in a block":   {bin: fields.BlockIDs, set: []interface{}{1}},
+			"creating":     {bin: fields.Creating, set: true},
+			"rolling back": {bin: fields.RollingBack, set: true},
+		} {
+			require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.set)))
+			requireRefused(state)
+			require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.was)))
+		}
+
+		_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 1001, OnLongestChain: true})
+		require.NoError(t, err)
+		requireRefused("mined")
 	})
 }
 

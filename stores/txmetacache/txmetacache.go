@@ -1010,8 +1010,10 @@ func withLockedField(read []fields.FieldName) []fields.FieldName {
 // The method optimizes retrieval by first checking the cache for each transaction,
 // then batching any cache misses into a single call to the underlying store.
 func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
-	// A locked record is never cached: a shed unwind may still delete it, and a block check stops that
-	// only by reading it from the store and marking it. The read has to name the flag to see it.
+	// A locked record is not cached by a read or a create through the store: a shed unwind may still
+	// delete it, and a block check stops that only by reading it from the store and marking it. The read
+	// has to name the flag to see it. Kafka and the SetCache functions can cache a locked record, for a
+	// transaction already accepted.
 	readFields = withLockedField(readFields)
 
 	for _, data := range hashes {

@@ -457,8 +457,6 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   transient error until the hold expires. A create-only call gets the same transient error, never
   `ErrTxExists`: a placeholder is not a stored transaction, and a caller that reads `ErrTxExists`
   as done would spend the parent outputs under it. A create in block context clears a hold at once.
-  Any create clears at once the hold of a shed rollback (a transaction the validator took back
-  because block assembly refused it), and finishes first such a rollback that was left open.
   A rollback that its owner left open is first finished by the same call
   (`utxo.FinishRollBackCreating`), when no holder is busy and no spend lease is live, so a block
   that contains the transaction does not depend on the sweep. With the flag off, a spend-first
@@ -892,16 +890,18 @@ from touching the next.
   plus one.
 - **Expiry.** A hold expires with its time to live. `ClearCreateFirstHold(hash, adopt)` deletes
   one earlier, or one that has no time to live, filtered on `hold` and on the `holdUntil` that
-  was read. Without `adopt` the hold of an
-  ordinary attempt goes once `holdUntil` has passed and no holder is busy, or has passed by a
-  further timeout (a holder that crashed). The next create that finds the hold and the sweep both
-  call it.
-- **Shed rollback.** The hold of a shed rollback, which carries a shed token, goes at once unless a
-  holder is busy, with or without `adopt`, for a create and for the sweep. That rollback sends each
-  of its writes once and reaches the hold only after a clean answer to every one, so the hold has no
-  late write to keep away from a new record. Without `adopt` the delete is also filtered on the
-  token that was read, so a hold an ordinary attempt has put there since stays. None of its writes
-  or file removals starts at or after the end of the claim or the deadline of the caller.
+  was read. Without `adopt` it goes
+  once `holdUntil` has passed and no holder is busy, or has passed by a further timeout (a
+  holder that crashed). The next create that finds the hold and the sweep both call it.
+- **Shed rollback.** The hold of a shed rollback (a transaction the validator took back because
+  block assembly refused it), which carries a shed token, is cleared by the same rules. Outside block
+  context it therefore refuses every create of the txid until it expires, so a submission that spent
+  an input before the rollback finished cannot store the transaction over the input the finish freed.
+  A create in block context finishes a rollback left open and takes its hold over. No write of the
+  rollback to the record or to an input, and no removal of its files, starts at or after the end of
+  the claim or the deadline of the caller, or once the caller's context is done. Each is sent once. The
+  counter and delete-at-height updates on a parent with pagination records, which follow an unspend,
+  keep their own retries and waits and are not bounded by that.
 - **Block context.** A create that ignores locks, or carries mined block info, passes `adopt`:
   the hold goes at once unless a holder is busy, so a block that contains a transaction that lost
   a double-spend locally does not wait out the hold. The create then runs again and writes a

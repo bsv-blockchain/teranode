@@ -760,7 +760,7 @@ func TestExecuteOnceBefore(t *testing.T) {
 }
 
 // A once-only write whose deadline has passed is not sent, and does not wait for a connection permit
-// to find that out. A nil policy takes the default of the client.
+// to find that out; nor is one whose permit comes after it. A nil policy takes the default.
 func TestOnceBefore_SendsNothingAfterTheDeadline(t *testing.T) {
 	forms := map[string]func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error{
 		"execute": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
@@ -803,6 +803,28 @@ func TestOnceBefore_SendsNothingAfterTheDeadline(t *testing.T) {
 			})
 		}
 	}
+
+	// The wait for a permit has a floor longer than the time that is left here.
+	t.Run("a permit that comes after the deadline", func(t *testing.T) {
+		c := &Client{connSemaphore: make(chan struct{}, 1)}
+		c.connSemaphore <- struct{}{}
+
+		release := time.AfterFunc(4*(minSemaphoreTimeout/10), c.releasePermit)
+		defer release.Stop()
+
+		sends := 0
+		err := c.writeOnceBefore(time.Now().Add(minSemaphoreTimeout/10), nil, func(*aerospike.WritePolicy) aerospike.Error {
+			sends++
+
+			return nil
+		})
+		require.NotNil(t, err)
+		require.True(t, err.Matches(types.TIMEOUT))
+		require.Zero(t, sends)
+
+		var noPermit *PermitTimeoutError
+		require.NotErrorAs(t, err, &noPermit, "the permit came")
+	})
 }
 
 // With time left, a once-only write of a nil policy is sent once with the client's default, which

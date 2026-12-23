@@ -1212,7 +1212,7 @@ func (s *Store) unspendRollback(rbCtx context.Context, tx *bt.Tx, rollback []*ut
 // place beside a hold that expires, with nothing left to reverse it.
 //
 // The record of a shed transaction is claimed and acted on by FinishShedRollback instead (see
-// reverseBesideShed). reversed reports that rollback was reverted under the claim of its hold, so the
+// reverseBesideShed). reversed reports that rollback was reverted under a claim of the record, so the
 // caller has nothing left to revert.
 func (s *Store) partialSpendRollbackDecision(tx *bt.Tx, rollback []*utxo.Spend, rbTimeout time.Duration) (decision rollbackDecision, reversed bool, release func(), err error) {
 	noHold := func() {}
@@ -1274,14 +1274,12 @@ func (s *Store) partialSpendRollbackDecision(tx *bt.Tx, rollback []*utxo.Spend, 
 }
 
 // reverseBesideShed acts on the record of a shed transaction that the partial spends of tx name. It
-// reports done only when rollback was reversed under the claim of the hold. An open rollback is
-// finished with every input of the transaction and a reversed one is turned into a hold; the next
-// look then claims that hold. It also reports false while another holder is at work.
+// reports done when rollback has been reversed under a claim of the record: an open or reversed
+// rollback is finished with every input of the transaction, rollback among them, and a hold has
+// rollback reversed. It reports false while another holder is at work.
 func (s *Store) reverseBesideShed(ctx context.Context, tx *bt.Tx, rollback []*utxo.Spend, spender *meta.Data) (bool, error) {
-	if !spender.Hold && !spender.Reversed {
-		_, err := utxo.FinishRollBackCreating(ctx, s.logger, s, tx, spender.Attempt, false)
-
-		return false, err
+	if !spender.Hold {
+		return utxo.FinishRollBackCreating(ctx, s.logger, s, tx, spender.Attempt, spender.Reversed)
 	}
 
 	step, err := s.FinishShedRollback(ctx, tx.TxIDChainHash(), spender.Attempt, rollback)

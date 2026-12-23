@@ -13,12 +13,11 @@ const (
 	// ShedRollbackBusy: the record is absent, belongs to another attempt or is claimed by a live
 	// holder. Nothing was done.
 	ShedRollbackBusy ShedRollbackStep = iota
-	// ShedRollbackReversed: the rollback was open. The spends were reversed, the files removed and
-	// the record is now a hold.
+	// ShedRollbackReversed: the rollback was open, or reversed and opened again for the spends given.
+	// The spends were reversed, the files removed and the record is now a hold.
 	ShedRollbackReversed
-	// ShedRollbackCleaned: the spends had already been reversed. The spends given were reversed too,
-	// since a submission may have spent an input again, then the files were removed and the record is
-	// now a hold.
+	// ShedRollbackCleaned: the spends had already been reversed and none were given. The files were
+	// removed and the record is now a hold.
 	ShedRollbackCleaned
 	// ShedRollbackFreed: the record was already a hold. The spends given were reversed under a claim
 	// on it, and the claim was released.

@@ -354,7 +354,15 @@ func TestMarkOnLongestChainRetriesADeadlock(t *testing.T) {
 			s, ctx := newTestStore(t)
 
 			first, second := twoOnOneLeaf(t)
-			for _, tx := range []*bt.Tx{first, second} {
+
+			// A third on a lower leaf, whose statement has run by the time the deadlock comes.
+			earlier := first
+			for sats := uint64(9_000); LeafFor(hashBytes(earlier)) >= LeafFor(hashBytes(first)); sats++ {
+				require.Less(t, sats, uint64(10_000), "no lower leaf")
+				earlier = mkTx(t, 1, sats)
+			}
+
+			for _, tx := range []*bt.Tx{earlier, first, second} {
 				_, err := s.Create(ctx, tx, 100)
 				require.NoError(t, err)
 			}
@@ -373,9 +381,18 @@ func TestMarkOnLongestChainRetriesADeadlock(t *testing.T) {
 
 			before := testutil.ToFloat64(deadlockRetried.WithLabelValues("mark_on_longest_chain"))
 			done := make(chan error, 1)
+			mark := s.markOff
+			if onLongestChain {
+				mark = s.markOnOnly
+			}
+
+			var reached []chainhash.Hash
 
 			go func() {
-				done <- s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, onLongestChain)
+				var err error
+
+				reached, err = mark(ctx, [][]byte{hashBytes(earlier), hashBytes(first), hashBytes(second)})
+				done <- err
 			}()
 
 			waitForLockWait(t, s, ctx, "SET off_chain_since")
@@ -385,6 +402,8 @@ func TestMarkOnLongestChainRetriesADeadlock(t *testing.T) {
 			require.NoError(t, holder.Rollback(ctx))
 
 			require.NoError(t, <-done, "a deadlock is retried, not returned")
+			require.ElementsMatch(t, []chainhash.Hash{*earlier.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, reached,
+				"each row once, not once per attempt")
 			require.Greater(t, testutil.ToFloat64(deadlockRetried.WithLabelValues("mark_on_longest_chain")), before)
 		})
 	}

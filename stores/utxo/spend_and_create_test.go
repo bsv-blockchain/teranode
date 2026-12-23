@@ -1312,7 +1312,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		require.Equal(t, [][]byte{{4}}, f.beginTokens)
 	})
 
-	t.Run("any create takes over the hold of a shed rollback, and finishes one left open", func(t *testing.T) {
+	t.Run("outside block context no create takes over the hold of a shed rollback", func(t *testing.T) {
 		shed, err := NewShedAttempt()
 		require.NoError(t, err)
 
@@ -1325,32 +1325,35 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			existing    meta.Data
 			seq         []string
 		}{
-			"spend first over a hold": {existing: held, seq: []string{"spend", "create", "getmeta", "getmeta", "clear", "spend", "create"}},
-			"spend first over an open rollback": {existing: open,
-				seq: []string{"spend", "create", "getmeta", "finishShed", "clear", "spend", "create"}},
-			"create first over a hold": {createFirst: true, existing: held,
-				seq: []string{"create", "getmeta", "clear", "create", "spend", "finalize"}},
+			"spend first over a hold": {existing: held, seq: []string{"spend", "create", "getmeta", "getmeta", "clear", "finishShed"}},
+			// A spend-first call finishes an open rollback, which frees its own spends too.
+			"spend first over an open rollback": {existing: open, seq: []string{"spend", "create", "getmeta", "getmeta", "finishShed"}},
+			"create first over a hold":          {createFirst: true, existing: held, seq: []string{"create", "getmeta", "clear"}},
 			"create first over an open rollback": {createFirst: true, existing: open,
-				seq: []string{"create", "getmeta", "finishShed", "clear", "create", "spend", "finalize"}},
+				seq: []string{"create", "getmeta", "finishShed", "clear"}},
 			"create only over a hold": {opts: []CreateOption{WithCreateOnly()}, existing: held,
-				seq: []string{"create", "getmeta", "clear", "create"}},
+				seq: []string{"create", "getmeta", "clear"}},
 			"create only over an open rollback": {opts: []CreateOption{WithCreateOnly()}, existing: open,
-				seq: []string{"create", "getmeta", "finishShed", "clear", "create"}},
+				seq: []string{"create", "getmeta"}},
 		} {
+			step := ShedRollbackReversed
+			if tc.existing.Hold {
+				step = ShedRollbackFreed
+			}
+
 			f := &fakeSequentialStore{
-				spends:      []*Spend{{}},
-				createErrs:  []error{errors.NewTxExistsError("held")},
-				createMeta:  &meta.Data{},
-				existing:    tc.existing,
-				shedSeq:     []ShedRollbackStep{ShedRollbackReversed},
-				clearResult: true,
+				spends:     []*Spend{{}},
+				createErrs: []error{errors.NewTxExistsError("held")},
+				createMeta: &meta.Data{},
+				existing:   tc.existing,
+				shedSeq:    []ShedRollbackStep{step},
 			}
 
 			_, _, err := SequentialSpendAndCreate(ctx, logger, f, scriptedTwoInputTx(t), 100, tc.createFirst, tc.opts...)
-			require.NoError(t, err, name)
+			require.True(t, errors.IsRetryableError(err), "%s: %v", name, err)
+			require.NotErrorIs(t, err, errors.ErrTxExists, name)
 			require.Equal(t, tc.seq, f.callSeq, name)
-			// Outside block context the store decides whether a shed hold goes at once.
-			require.Equal(t, []bool{false}, f.clearAdopt, name)
+			require.NotContains(t, f.clearAdopt, true, name)
 		}
 	})
 
@@ -3793,7 +3796,7 @@ func TestFinishRollBackCreating(t *testing.T) {
 			createErrs:  []error{errors.NewTxExistsError("rolling back")},
 			createMeta:  &meta.Data{},
 			existing:    meta.Data{Creating: true, RollingBack: true, Attempt: shed},
-			shedSeq:     []ShedRollbackStep{ShedRollbackBusy, ShedRollbackCleaned},
+			shedSeq:     []ShedRollbackStep{ShedRollbackBusy, ShedRollbackReversed},
 			clearResult: true,
 			spends:      []*Spend{{}},
 		}
@@ -3802,34 +3805,35 @@ func TestFinishRollBackCreating(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{"spend", "create", "getmeta", "finishShed", "getmeta", "finishShed", "clear", "spend", "create"}, waiting.callSeq)
 
-		// An open rollback is finished only with every input of the transaction: the call's own spends,
-		// here one of two, are freed on the hold that leaves, unless the hold is cleared, when the call
-		// spends again before it creates. A txid the transaction does not hash to finishes nothing, and
-		// the call waits for the hold.
+		// An open or reversed rollback is finished only with every input of the transaction, which frees
+		// the call's own spends, here one of two, with them. A txid the transaction does not hash to
+		// finishes nothing: the call waits for the hold and has its own spends freed on it.
 		open := meta.Data{Creating: true, RollingBack: true, Attempt: shed}
+		reversed := meta.Data{Creating: true, RollingBack: true, Reversed: true, Attempt: shed}
 		hold := meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed}
 
 		for name, tc := range map[string]struct {
 			opts  []CreateOption
+			found meta.Data
 			steps []ShedRollbackStep
 			seq   []string
 			given []int // the number of spends of each FinishShedRollback
-			// cleared: the hold goes, and the call creates the transaction.
-			cleared bool
 		}{
-			"the transaction's own txid": {
-				steps: []ShedRollbackStep{ShedRollbackReversed, ShedRollbackFreed},
-				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed", "getmeta", "clear", "finishShed"},
-				given: []int{2, 1},
+			"an open rollback of its own txid": {
+				found: open,
+				steps: []ShedRollbackStep{ShedRollbackReversed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed"},
+				given: []int{2},
 			},
-			"the hold that leaves is cleared": {
-				steps:   []ShedRollbackStep{ShedRollbackReversed},
-				seq:     []string{"spend", "create", "getmeta", "getmeta", "finishShed", "getmeta", "clear", "spend", "create"},
-				given:   []int{2},
-				cleared: true,
+			"a reversed rollback of its own txid": {
+				found: reversed,
+				steps: []ShedRollbackStep{ShedRollbackReversed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed"},
+				given: []int{2},
 			},
 			"a txid it does not hash to": {
 				opts:  []CreateOption{WithTXID(&chainhash.Hash{1})},
+				found: reversed,
 				steps: []ShedRollbackStep{ShedRollbackFreed},
 				seq:   []string{"spend", "create", "getmeta", "getmeta", "getmeta", "clear", "finishShed"},
 				given: []int{1},
@@ -3837,20 +3841,15 @@ func TestFinishRollBackCreating(t *testing.T) {
 		} {
 			f := &fakeSequentialStore{
 				createErrs:  []error{errors.NewTxExistsError("rolling back")},
-				existingSeq: []meta.Data{hold, open, hold},
+				existingSeq: []meta.Data{hold, tc.found, hold},
 				shedSeq:     tc.steps,
-				clearResult: tc.cleared,
 				createMeta:  &meta.Data{},
 				spends:      []*Spend{{}},
 			}
 
-			_, _, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, tc.opts...)
-			if tc.cleared {
-				require.NoError(t, err, name)
-			} else {
-				require.ErrorIs(t, err, errors.ErrStorageError, name)
-			}
-
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, tc.opts...)
+			require.ErrorIs(t, err, errors.ErrStorageError, name)
+			require.Nil(t, spends, "%s: nothing is left for the caller to reverse", name)
 			require.Equal(t, tc.seq, f.callSeq, name)
 
 			given := make([]int, 0, len(f.shedSpends))
@@ -3865,7 +3864,6 @@ func TestFinishRollBackCreating(t *testing.T) {
 		// told to retry.
 		for name, steps := range map[string][]ShedRollbackStep{
 			"beside a hold":            {ShedRollbackFreed},
-			"beside a reversed one":    {ShedRollbackCleaned},
 			"behind another holder":    {ShedRollbackBusy, ShedRollbackFreed},
 			"beside a finished unwind": {ShedRollbackReversed},
 		} {
@@ -3881,7 +3879,7 @@ func TestFinishRollBackCreating(t *testing.T) {
 			require.ErrorIs(t, err, errors.ErrStorageError, name)
 			require.True(t, errors.IsRetryableError(err), "%s: %v", name, err)
 			require.Nil(t, spends, "%s: nothing is left for the caller to reverse", name)
-			require.NotContains(t, f.clearAdopt, true, "%s: the store decides whether a shed hold goes", name)
+			require.NotContains(t, f.clearAdopt, true, "%s: outside block context no hold is taken over", name)
 			require.NotEmpty(t, f.clearAdopt, name)
 			require.Len(t, f.shedSpends, calls, name)
 			require.Equal(t, f.spends, f.shedSpends[0], "%s: the spends of this call", name)

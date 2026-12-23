@@ -23,7 +23,8 @@ type UnwindTraits struct {
 
 // DeleteCompleteAndUnspendContract is the shed unwind's store call on a real store. A created record
 // goes with its spends unless it is relied on, a spend-only unwind frees its inputs, and one that
-// finds a record it did not create changes nothing. After an unwind the transaction is accepted again.
+// finds a record it did not create changes nothing. After an unwind the transaction is accepted again,
+// in block context only where the unwind leaves a hold.
 func DeleteCompleteAndUnspendContract(t *testing.T, db utxostore.Store, traits UnwindTraits) {
 	ctx := context.Background()
 
@@ -141,8 +142,23 @@ func DeleteCompleteAndUnspendContract(t *testing.T, db utxostore.Store, traits U
 				require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
 			}
 
-			_, _, err = db.SpendAndCreate(ctx, tx, 902)
-			require.NoError(t, err, "the inputs are free and a resubmission is accepted at once")
+			var again []utxostore.CreateOption
+			if traits.LeavesHold && tc.created {
+				// Outside block context the hold refuses a resubmission until it expires.
+				_, _, err = db.SpendAndCreate(ctx, tx, 902)
+				require.True(t, errors.IsRetryableError(err), "%v", err)
+				require.NotErrorIs(t, err, errors.ErrTxExists)
+				requireFree()
+
+				held := &meta.Data{}
+				require.NoError(t, db.GetMeta(ctx, tx.TxIDChainHash(), held))
+				require.True(t, held.Hold, "the hold stands")
+
+				again = []utxostore.CreateOption{utxostore.WithIgnoreLocked(true)}
+			}
+
+			_, _, err = db.SpendAndCreate(ctx, tx, 902, again...)
+			require.NoError(t, err, "the inputs are free and a resubmission is accepted")
 
 			got := &meta.Data{}
 			require.NoError(t, db.GetMeta(ctx, tx.TxIDChainHash(), got))

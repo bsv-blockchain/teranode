@@ -1,7 +1,6 @@
 package aerospike_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"sync"
@@ -1299,61 +1298,4 @@ func writeChildSpend(t *testing.T, client *uaerospike.Client, store *teranode_ae
 		aerospike.AddOp(aerospike.NewBin(fields.SpentUtxos.String(), 1)),
 	)
 	require.Nil(t, aErr)
-}
-
-// The hold of a shed rollback goes at once, but only the hold that was read: one that an ordinary
-// attempt has put in its place between the read and the delete stays.
-func TestClearCreateFirstHoldOfAShedRollback(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
-	t.Cleanup(cleanup)
-
-	t.Run("goes without adopt", func(t *testing.T) {
-		fx := newShedFixture(t, store, ctx)
-		require.NoError(t, fx.unwind())
-
-		cleared, err := store.ClearCreateFirstHold(ctx, fx.tx.TxIDChainHash(), false)
-		require.NoError(t, err)
-		require.True(t, cleared)
-	})
-
-	for _, order := range []struct {
-		name        string
-		createFirst bool
-		opts        []utxo.CreateOption
-	}{
-		{name: "spend first"},
-		{name: "create first", createFirst: true},
-		{name: "create only", opts: []utxo.CreateOption{utxo.WithCreateOnly()}},
-	} {
-		t.Run(order.name+" keeps a hold that replaced it", func(t *testing.T) {
-			fx := newShedFixture(t, store, ctx)
-			require.NoError(t, fx.unwind())
-
-			ordinary := bytes.Repeat([]byte{7}, 16)
-
-			var once sync.Once
-
-			store.SetClearHoldReadHook(func() {
-				once.Do(func() {
-					policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
-					policy.Expiration = aerospike.TTLDontUpdate
-					require.NoError(t, store.GetClient().PutBins(policy, fx.key(t), aerospike.NewBin(fields.Attempt.String(), ordinary)))
-				})
-			})
-			t.Cleanup(func() { store.SetClearHoldReadHook(nil) })
-
-			tSettings.UtxoStore.UseCreateFirstOrder = order.createFirst
-			defer func() { tSettings.UtxoStore.UseCreateFirstOrder = false }()
-
-			_, _, err := store.SpendAndCreate(ctx, fx.tx, fx.height, order.opts...)
-			require.Error(t, err)
-			require.True(t, errors.IsRetryableError(err), "%v", err)
-
-			bins := fx.bins(t)
-			require.Equal(t, true, bins[fields.Hold.String()], "the hold stands")
-			require.Equal(t, ordinary, bins[fields.Attempt.String()])
-			fx.requireInput(t, false)
-		})
-	}
 }

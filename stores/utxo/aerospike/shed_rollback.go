@@ -23,8 +23,10 @@ import (
 // the same steps. Every claim writes a holdUntil strictly greater than the one it found, so that value
 // names its holder: each later write and the release are filtered on the busy bin and on that value.
 // Writes that free an input or remove a file carry no token, so each is sent once. So is every write of
-// the record, and none starts at or after the end of the claim or the caller's deadline (shedDeadline).
-// A failure keeps the claim, which another actor can take once it is stale (notBusyOrStale).
+// the record. No write, and no removal of the files, starts at or after the end of the claim or the
+// caller's deadline, or once the caller's context is done (shedDeadline). The counter and
+// delete-at-height updates on a parent with pagination records, which follow an unspend, keep their
+// own retries and waits. A failure keeps the claim, which another actor can take once it is stale (notBusyOrStale).
 
 // MarkBlockSeen sets the blockSeen bin of each master record, which the claim of a shed rollback
 // refuses. A record that is absent, or carries the creating bin, as every record that is rolling back
@@ -198,19 +200,25 @@ func (s *Store) claimShedRecord(ctx context.Context, key *aerospike.Key, attempt
 	})
 }
 
-// shedClaimRefused names why the claim was filtered out: a record with pagination records, which no
-// one write can check, that no block check marked and no output of its master record has been spent,
-// is kept large. Anything else is refused. It reads even when the caller's time is up: the two answers
+// shedClaimRefused names why the claim was filtered out. A record with pagination records, which no
+// one write can check, is kept large when it is locked, in no block, not marked by a block check, not
+// creating, rolling back or conflicting, and no output of its master record has been spent. Anything
+// else is refused. It reads even when the caller's time is up: the two answers
 // are treated differently by the validator, and a read changes nothing.
 func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash) error {
 	rec, getErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key,
-		fields.TotalExtraRecs.String(), fields.BlockSeen.String(), fields.SpentUtxos.String())
+		fields.TotalExtraRecs.String(), fields.BlockSeen.String(), fields.SpentUtxos.String(), fields.Locked.String(),
+		fields.BlockIDs.String(), fields.Conflicting.String(), fields.Creating.String(), fields.RollingBack.String())
 	if getErr == nil && rec != nil {
 		extraRecs, _ := rec.Bins[fields.TotalExtraRecs.String()].(int)
 		spent, _ := rec.Bins[fields.SpentUtxos.String()].(int)
 		seen, _ := rec.Bins[fields.BlockSeen.String()].(bool)
+		locked, _ := rec.Bins[fields.Locked.String()].(bool)
+		conflicting, _ := rec.Bins[fields.Conflicting.String()].(bool)
+		blockIDs, _ := rec.Bins[fields.BlockIDs.String()].([]interface{})
+		changing := rec.Bins[fields.Creating.String()] != nil || rec.Bins[fields.RollingBack.String()] != nil
 
-		if extraRecs > 0 && !seen && spent == 0 {
+		if extraRecs > 0 && locked && len(blockIDs) == 0 && !seen && !conflicting && !changing && spent == 0 {
 			return &utxo.UnwindError{Outcome: utxo.UnwindKeptLarge,
 				Err: errors.NewProcessingError("[DeleteCompleteAndUnspend][%s] kept: the record has %d pagination records", hash.String(), extraRecs)}
 		}
@@ -238,9 +246,15 @@ func (s *Store) shedWritePolicy() *aerospike.WritePolicy {
 // FinishShedRollback continues the rollback of the shed transaction whose record carries the token.
 // It takes the claim, which fails while a live holder has it, and then does what the record still
 // needs: an open rollback has spends freed, its files removed and is left as a hold; a reversed one
-// has the spends given freed, its files removed and is left as a hold; a hold has spends freed under
-// the claim, which is then released. An open rollback needs every spend of the transaction's inputs,
-// since it is recorded as reversed once the ones given are freed. A failure keeps the claim.
+// given no spends has its files removed and is left as a hold; a hold has spends freed under the
+// claim, which is then released. A reversed one given spends is opened again by the claiming write and
+// goes the way of an open one: a submission may have spent an input again since the reversal. An open
+// or reversed rollback given spends therefore needs every spend of the transaction's inputs, since it
+// is recorded as reversed once the ones given are freed. A failure keeps the claim.
+//
+// The pruner sweep gives the inputs of an open rollback from the transaction it reads. Where the
+// external transaction file is already gone it has none to give, so it cannot finish a rollback that
+// was opened again; a block or a resubmission, which brings the transaction, does.
 func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
 	if !utxo.IsShedAttempt(attempt) {
 		return utxo.ShedRollbackBusy, errors.NewProcessingError("[FinishShedRollback][%s] not the token of a shed rollback", hash.String())
@@ -269,13 +283,13 @@ func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, at
 	switch {
 	case state.hold:
 		step = utxo.ShedRollbackFreed
-	case state.reversed:
+	case state.reversed && len(spends) == 0:
 		step = utxo.ShedRollbackCleaned
 	case len(spends) == 0:
 		return utxo.ShedRollbackBusy, errors.NewProcessingError("[FinishShedRollback][%s] the rollback is open and no spends were given to reverse", hash.String())
 	}
 
-	holdUntil, took, err := s.takeShedClaim(ctx, key, attempt, state.holdUntil, step)
+	holdUntil, took, err := s.takeShedClaim(ctx, key, attempt, state, step)
 	if err != nil {
 		return utxo.ShedRollbackBusy, errors.NewStorageError("[FinishShedRollback][%s] error claiming the rollback", hash.String(), err)
 	}
@@ -288,11 +302,7 @@ func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, at
 	case utxo.ShedRollbackReversed:
 		err = s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends)
 	case utxo.ShedRollbackCleaned:
-		// The spends given are freed before the files are removed: a submission may have spent an
-		// input again since the reversal, and the removal can go on failing.
-		if err = s.freeShedSpends(ctx, hash, holdUntil, spends); err == nil {
-			err = s.cleanShedRollback(ctx, key, hash, attempt, holdUntil)
-		}
+		err = s.cleanShedRollback(ctx, key, hash, attempt, holdUntil)
 	default:
 		if err = s.freeShedSpends(ctx, hash, holdUntil, spends); err == nil {
 			err = s.releaseShedClaim(ctx, key, hash, attempt, holdUntil)
@@ -309,12 +319,13 @@ func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, at
 }
 
 // takeShedClaim claims the rollback for one step: filtered on the record rolling back under the
-// token in the state the step expects, on no live holder, and on the stored holdUntil being older than
-// the one it writes. It returns the holdUntil it wrote, which names this holder. It is sent once, and
-// an answer that is lost is an error: the claim is not read back.
-func (s *Store) takeShedClaim(ctx context.Context, key *aerospike.Key, attempt []byte, previous int64, step utxo.ShedRollbackStep) (int64, bool, error) {
+// token in the state that was read, on no live holder, and on the stored holdUntil being older than
+// the one it writes. A claim of a reversed record for ShedRollbackReversed opens it again. It returns
+// the holdUntil it wrote, which names this holder. It is sent once, and an answer that is lost is an
+// error: the claim is not read back.
+func (s *Store) takeShedClaim(ctx context.Context, key *aerospike.Key, attempt []byte, state creatingState, step utxo.ShedRollbackStep) (int64, bool, error) {
 	now := time.Now().Unix()
-	holdUntil := max(now+s.holdSeconds(), previous+1)
+	holdUntil := max(now+s.holdSeconds(), state.holdUntil+1)
 
 	reversed := aerospike.ExpBinExists(fields.Reversed.String())
 	hold := aerospike.ExpBinExists(fields.Hold.String())
@@ -326,13 +337,13 @@ func (s *Store) takeShedClaim(ctx context.Context, key *aerospike.Key, attempt [
 		aerospike.ExpLess(aerospike.ExpIntBin(fields.HoldUntil.String()), aerospike.ExpIntVal(holdUntil)),
 	}
 
-	switch step {
-	case utxo.ShedRollbackReversed:
-		conditions = append(conditions, aerospike.ExpNot(reversed), aerospike.ExpNot(hold))
-	case utxo.ShedRollbackCleaned:
+	switch {
+	case step == utxo.ShedRollbackFreed:
+		conditions = append(conditions, hold)
+	case state.reversed:
 		conditions = append(conditions, reversed, aerospike.ExpNot(hold))
 	default:
-		conditions = append(conditions, hold)
+		conditions = append(conditions, aerospike.ExpNot(reversed), aerospike.ExpNot(hold))
 	}
 
 	policy := s.shedWritePolicy()
@@ -347,6 +358,10 @@ func (s *Store) takeShedClaim(ctx context.Context, key *aerospike.Key, attempt [
 	ops := []*aerospike.Operation{
 		aerospike.PutOp(aerospike.NewBin(fields.Busy.String(), true)),
 		aerospike.PutOp(aerospike.NewBin(fields.HoldUntil.String(), int(holdUntil))),
+	}
+
+	if step == utxo.ShedRollbackReversed && state.reversed {
+		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Reversed.String(), nil)))
 	}
 
 	take := func() aerospike.Error {
@@ -386,24 +401,12 @@ func (s *Store) finishOpenShedRollback(ctx context.Context, key *aerospike.Key, 
 	return s.cleanShedRollback(ctx, key, hash, attempt, holdUntil)
 }
 
-// freeShedSpends reverses spends under the claim that holdUntil names, one at a time and each sent
-// once, skipping an input the transaction can never have spent. No write starts at or after
-// shedDeadline.
+// freeShedSpends reverses spends under the claim that holdUntil names, each write sent once, skipping
+// an input the transaction can never have spent. No write of an input starts at or after shedDeadline.
 func (s *Store) freeShedSpends(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend) error {
-	deadline := shedDeadline(ctx, holdUntil)
-	ctx = withSendOnceBefore(utxo.WithReversedRecord(ctx, hash), deadline)
+	ctx = withSendOnceBefore(utxo.WithReversedRecord(ctx, hash), shedDeadline(ctx, holdUntil))
 
-	for _, spend := range spends {
-		if !time.Now().Before(deadline) {
-			return errors.NewStorageError("the claim on %s, or the time of the caller, ran out before all of its inputs were freed", hash.String())
-		}
-
-		if err := utxo.UnspendTolerantOfMissingParents(ctx, s, []*utxo.Spend{spend}); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return utxo.UnspendTolerantOfMissingParents(ctx, s, spends)
 }
 
 // markShedReversed records that every input of the rollback is free and renews the claim in the same
@@ -442,15 +445,15 @@ func (s *Store) cleanShedRollback(ctx context.Context, key *aerospike.Key, hash 
 		return errors.NewStorageError("the claim on %s ran out before its files were removed", hash.String())
 	}
 
+	if err := ctx.Err(); err != nil {
+		return errors.NewContextCanceledError("the files of %s were not removed", hash.String(), err)
+	}
+
 	cleanupCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	if err := s.deleteExternalBlobs(cleanupCtx, hash, options.WithSingleAttempt()); err != nil {
 		return err
-	}
-
-	if err := ctx.Err(); err != nil {
-		return errors.NewContextCanceledError("%s was not turned into a hold", hash.String(), err)
 	}
 
 	state, err := s.readCreatingState(key)
@@ -462,7 +465,13 @@ func (s *Store) cleanShedRollback(ctx context.Context, key *aerospike.Key, hash 
 		return errors.NewStorageError("%s changed under the claim, it was not turned into a hold", hash.String())
 	}
 
-	return s.convertToHold(key, hash, state, attempt, shedDeadline(ctx, holdUntil), ownShedClaim(attempt, holdUntil))
+	// convertToHold reads a zero time as no deadline, with the retries of the client.
+	writeBy := shedDeadline(ctx, holdUntil)
+	if writeBy.IsZero() {
+		return errors.NewContextCanceledError("%s was not turned into a hold", hash.String(), ctx.Err())
+	}
+
+	return s.convertToHold(key, hash, state, attempt, writeBy, ownShedClaim(attempt, holdUntil))
 }
 
 // releaseShedClaim clears the busy bin of the claim that holdUntil names. A claim that is no longer
@@ -483,8 +492,13 @@ func (s *Store) releaseShedClaim(ctx context.Context, key *aerospike.Key, hash *
 }
 
 // shedDeadline is the time by which a write or removal under the claim that holdUntil names must end:
-// the end of the claim, or the caller's deadline when that is earlier.
+// the end of the claim, or the caller's deadline when that is earlier. Once ctx is done it is the zero
+// time, with which a write sent once is not sent.
 func shedDeadline(ctx context.Context, holdUntil int64) time.Time {
+	if ctx.Err() != nil {
+		return time.Time{}
+	}
+
 	deadline := time.Unix(holdUntil, 0)
 
 	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
