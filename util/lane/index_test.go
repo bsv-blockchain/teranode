@@ -680,7 +680,7 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 	const tipHeight = KeepFoldedBlocks + 3
 	keepFrom := uint32(tipHeight - KeepFoldedBlocks)
 
-	pending := IndexBlock{ID: 1, Height: 1, Hash: blockHash(1), TxCount: 2, RowsPending: true}
+	pending := IndexBlock{ID: 17, Height: 1, Hash: blockHash(1), TxCount: 2, RowsPending: true}
 	anchor := IndexBlock{ID: 2, Height: keepFrom, Hash: blockHash(2), Parent: blockHash(99), TxCount: 1}
 	require.NoError(t, idx.FoldSettled([]IndexBlock{pending, anchor}, [][]MapRow{nil, nil}, keepFrom))
 	require.NoError(t, idx.AddBlock(IndexBlock{ID: 3, Height: tipHeight, Hash: blockHash(3), Parent: anchor.Hash, TxCount: 2}, rowsOf(t, 3, 3)))
@@ -691,11 +691,15 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 	require.Equal(t, BlockNoRows, state)
 	require.Equal(t, 1, idx.Snapshot().MainBlocksWithoutRows())
 	require.Equal(t, 1, idx.Snapshot().Main().BlocksWithoutRows())
+	require.Equal(t, uint64(1), idx.Snapshot().Main().RowsPendingBelow(2))
+	require.Zero(t, idx.Snapshot().Main().RowsPendingBelow(pending.Height), "only blocks below the height count")
+	require.Zero(t, idx.Snapshot().ViewOfIDs(map[uint32]bool{2: true, 3: true}).RowsPendingBelow(2), "a block off the chain does not count")
 
 	got, err := idx.FillRows(pending.ID, rowsOf(t, 4, 1))
 	require.NoError(t, err)
 	require.True(t, got)
 	idx.Publish()
+	require.Zero(t, idx.Snapshot().Main().RowsPendingBelow(2))
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, idx.Snapshot().Main().Lookup(Pack(4, 1)))
 
 	require.NoError(t, idx.SetTip(blockHash(3)))

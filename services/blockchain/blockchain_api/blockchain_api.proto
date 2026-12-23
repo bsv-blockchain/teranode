@@ -459,7 +459,7 @@ message LaneCapGrant {
 message GetLaneCapGrantsResponse {
   repeated LaneCapGrant grants = 1;
   int64 cap_time_nanos = 2;           // when the blockchain database first stored a block at or above the height, Unix nanoseconds on its clock; 0 from an older service
-  uint32 scan_height = 3;             // where utxoset's window starts: the lower of the height and one above the lowest fork point between the target's chain and any block at or above the height off it
+  uint32 scan_height = 3;             // where the lane rows the reload needs start at the latest: the lower of the height and one above the lowest fork point between the target's chain and any block at or above the height off it
   repeated uint32 unknown_lanes = 4;  // lanes whose hand-outs could not be read, which cap nothing
 }
 

@@ -871,6 +871,8 @@ SELECT t.k
 // ErrUtxoSpendingTxPruned, so the caller rejects it and keeps nothing of it; its other inputs keep
 // their answers. An item whose replayed spends are all younger is not probed.
 //
+// A transaction with no inputs, a coinbase, replays nothing, so it is never refused here.
+//
 // ids[i] is the id item i creates under, or nil when the item creates nothing (a spend-only call).
 // Only an item with a historical replayed input is probed, so a first spend, which is the usual
 // case, costs nothing here. An item with another failed input is probed too: the refusal stops the
