@@ -5009,8 +5009,9 @@ func (v *Validator) bip68Active(blockHeight uint32) bool {
 // the parent-output read refuses the resubmission first, as a missing output or a missing
 // parent, and this lookup never runs. At the utxoset lanes stage the pruner also retires a mined
 // transaction's identity row once all its spends are a full retention old. The lookup then answers
-// from what is left of it: a containment row, its unspent coins, the undo copies of its spent ones
-// or a preserved copy, and misses once none is left.
+// from what is left of it that it reads: a containment row in its first read's recent range (the
+// stamp depth plus one partition), its unspent coins, the undo copies of its spent ones or a
+// preserved copy. With none of those it misses, even while an older containment row remains.
 //
 // It answers the way the ErrTxExists path above does, because that is the answer the same
 // resubmission gets while the journal still has the spends (the store reads them as a replay
