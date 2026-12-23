@@ -2919,8 +2919,20 @@ func TestReadMTPsLocked_GuardFiresOnUnpopulatedStore(t *testing.T) {
 func laneShadowValidator(t *testing.T, store utxostore.Store) *Validator {
 	t.Helper()
 
+	return laneValidatorAt(t, store, settings.LaneMigrationShadow)
+}
+
+// laneValidatorAt is parentOutputsValidator at the utxostore_laneMigration step; at lanes it logs
+// to a test logger.
+func laneValidatorAt(t *testing.T, store utxostore.Store, step settings.LaneMigration) *Validator {
+	t.Helper()
+
 	v := parentOutputsValidator(t, store)
-	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	v.settings.UtxoStore.LaneMigration = step
+
+	if step == settings.LaneMigrationLanes {
+		v.logger = ulogger.TestLogger{}
+	}
 
 	return v
 }
@@ -4014,6 +4026,35 @@ func (s *laneCaptureStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockH
 	return md, spends, err
 }
 
+// laneHandoffParent stores a parent with the given number of spendable outputs at height 150, mined at lane 14
+// position 1 as the store wrapping it reports.
+func laneHandoffParent(t *testing.T, marker byte, outputs int) (utxostore.Store, *bt.Tx, *laneCaptureStore) {
+	t.Helper()
+
+	base := parentOutputsStore(t)
+	scripts := make([]*bscript.Script, outputs)
+
+	for i := range scripts {
+		scripts[i] = bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
+	}
+
+	parent := storedParent(t, base, marker, 150, scripts...)
+
+	return base, parent, &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
+}
+
+// readyForHandoff gives v what Validate needs to hand a transaction to block assembly, and returns
+// the block assembly it hands to.
+func readyForHandoff(v *Validator) *MockBlockAssemblyStore {
+	v.logger = ulogger.TestLogger{}
+	v.txValidator = NewTxValidator(v.logger, v.settings)
+	v.stats = gocore.NewStat("validator")
+	blockAssembly := &MockBlockAssemblyStore{}
+	v.blockAssembler = blockAssembly
+
+	return blockAssembly
+}
+
 // The create is told the latest createdAt among the parents the validator read, so the store can
 // stamp the child after every parent whatever the clock of the pod that stamped the parent.
 func TestValidateCreatesTheChildAfterItsParents(t *testing.T) {
@@ -4064,11 +4105,7 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	initPrometheusMetrics()
 
 	ctx := context.Background()
-	base := parentOutputsStore(t)
-
-	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
-	parent := storedParent(t, base, 0x72, 150, s0, s0, s0, s0, s0, s0)
-	store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
+	_, parent, store := laneHandoffParent(t, 0x72, 6)
 
 	for _, tc := range []struct {
 		name   string
@@ -4097,14 +4134,7 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 			}
 
 			store.parentsUnmined = tc.unmined
-
-			v.logger = ulogger.TestLogger{}
-			v.txValidator = NewTxValidator(ulogger.TestLogger{}, v.settings)
-			v.stats = gocore.NewStat("validator")
-
-			blockAssembly := &MockBlockAssemblyStore{}
-			v.blockAssembler = blockAssembly
-
+			blockAssembly := readyForHandoff(v)
 			store.own = tc.own
 
 			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{tc.vout})
@@ -4114,6 +4144,57 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 			require.Len(t, blockAssembly.storedTxs, 1)
 			require.Equal(t, tc.handed, blockAssembly.storedTxs[0].lanePosition)
 			require.Equal(t, tc.handedParents, blockAssembly.storedTxs[0].unminedParents, "unmined parents' positions, under strict lane input only")
+		})
+	}
+}
+
+// A spend-only validation is refused before it spends when its handoff would meet strict lane input;
+// with block assembly off, or at shadow before the conversion finishes, it spends as before.
+func TestValidateRejectsSpendOnlyBlockAssemblyAtStrictLanes(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	cases := []struct {
+		name       string
+		migration  settings.LaneMigration
+		converted  bool
+		baDisabled bool
+		notToBA    bool
+		refused    bool
+	}{
+		{name: "shadow, converted", migration: settings.LaneMigrationShadow, converted: true, refused: true},
+		{name: "lanes", migration: settings.LaneMigrationLanes, converted: true, refused: true},
+		{name: "shadow, converted, block assembly off", migration: settings.LaneMigrationShadow, converted: true, baDisabled: true},
+		{name: "shadow, not yet converted", migration: settings.LaneMigrationShadow},
+		{name: "shadow, converted, not sent to block assembly", migration: settings.LaneMigrationShadow, converted: true, notToBA: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			base, parent, store := laneHandoffParent(t, 0x73, 1)
+			v := parentOutputsValidator(t, store)
+			v.settings.UtxoStore.LaneMigration = tc.migration
+			v.settings.UtxoStore.SetLaneConversionFinished(tc.converted)
+			v.settings.BlockAssembly.Disabled = tc.baDisabled
+			readyForHandoff(v)
+
+			child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
+			_, err := v.Validate(ctx, child, 201, WithSkipUtxoCreation(true), WithSkipPolicyChecks(true), WithSkipScriptValidation(true), WithAddTXToBlockAssembly(!tc.notToBA))
+
+			if !tc.refused {
+				require.NoError(t, err)
+				require.True(t, parentOutpointSpent(t, base, parent), "the spend-only call spends the parent's output")
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.ErrorContains(t, err, "SkipUtxoCreation cannot be combined with block assembly under strict lane input")
+			require.Nil(t, store.created, "the spend-only write must not run")
+			require.False(t, parentOutpointSpent(t, base, parent), "the parent's output must remain unspent")
+			_, err = base.Get(ctx, child.TxIDChainHash(), fields.Fee)
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must not be created")
 		})
 	}
 }

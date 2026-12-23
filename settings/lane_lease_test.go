@@ -1,6 +1,15 @@
 package settings
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -221,4 +230,298 @@ func TestCheckLaneLeaseBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The creep guard. At utxostore_laneMigration lanes the mined write has stopped, so a record's block
+// IDs, block heights, subtree indexes and unminedSince are stale: a function that reads them, or runs
+// one of the comparisons whose only purpose is to check the lane rows against them, is a place where
+// the old mined state can creep back in.
+
+// The reasons a function that touches the old mined state is allowed.
+const (
+	branched      = "reads the block list for off and shadow; at lanes a lane branch or the lane rows decide"
+	legacyRecords = "reads the block list of a record created before lanes, or a restored or seeded one, which lists its blocks"
+	shadowOnly    = "not run at lanes: a shadow comparison, or a repair of the old mined write"
+	existenceOnly = "reads the field only to learn whether the record exists"
+	verdictLabel  = "reads the block list only to word a refusal"
+	requestField  = "a field of a gRPC request, not of a record"
+	laterChange   = "block assembly, reorg repair or the creating sweep, whose uses of the old fields at lanes have their own change"
+)
+
+// oldMinedStateFields are the selector names that read a record's old mined state, and
+// oldMinedStateComparisons the calls that compare the lane rows with it.
+var (
+	oldMinedStateFields      = []string{"BlockIDs", "BlockHeights", "SubtreeIdxs", "UnminedSince"}
+	oldMinedStateComparisons = []string{"CompareHeight", "CompareBlocks", "CountCoinbase", "ShadowDuplicates", "ObserveParent", "JudgeSpender", "Judge", "BlockParents"}
+)
+
+// minedStateGuard is where the guard looks. Fields are looked for in the first group of directories,
+// comparisons in both.
+var (
+	minedStateFieldDirs      = []string{"../model", "../services"}
+	minedStateComparisonDirs = []string{"../stores/utxo", "../util/lanereader"}
+)
+
+// oldMinedStateReaders is every function the guard has met that touches the old mined state, as
+// "file: function" (methods as Type.Method, the file relative to the repository root), with why it is
+// allowed. A function that no longer matches is not an error, and a new read in a listed function is
+// not seen.
+var oldMinedStateReaders = map[string]string{
+	"model/Block.go: Block.checkParentExistsOnChainObserved": branched,
+	"model/Block.go: filterCurrentBlockHeaderIDsMap":         branched,
+	"model/Block.go: getParentTxMetaBlockIDs":                branched,
+	"model/Block.go: judgeParentAtLanes":                     legacyRecords,
+
+	"services/asset/httpimpl/GetTransactionMeta.go: HTTP.GetTransactionMeta":        branched,
+	"services/asset/httpimpl/merkle_proof_adapter.go: merkleProofAdapter.GetTxMeta": branched,
+	"services/asset/repository/lane_tx_meta.go: Repository.GetTxMetaPlaced":         branched,
+
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.CheckInputValidation":           branched,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.counterConflictConfirmed":       branched,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.dropPrunedTxs":                  existenceOnly,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.fixUnminedSinceInconsistencies": shadowOnly,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.highestBlockHeight":             laterChange,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.loadUnminedSortedWithCap":       branched,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.loadUnminedTransactions":        branched,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.reloadValidatedHeight":          laterChange,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.validateParentChainOn":          laterChange,
+	"services/blockassembly/BlockAssembler.go: minedOnReloadTarget":                           branched,
+	"services/blockassembly/best_tip_replay.go: BlockAssembler.applyHeldRepair":               laterChange,
+	"services/blockassembly/best_tip_replay.go: BlockAssembler.branchOnlyMeta":                branched,
+	"services/blockassembly/best_tip_replay.go: BlockAssembler.heldTxsOfGoneBlocks":           laterChange,
+	"services/blockassembly/best_tip_replay.go: BlockAssembler.markSkippedForkTxs":            laterChange,
+	"services/blockassembly/lane_window_load.go: laneWindowLoad.judgeBatch":                   branched,
+	"services/blockassembly/running_cap.go: BlockAssembler.UnminedAgeHeight":                  laterChange,
+	"services/blockassembly/running_cap.go: BlockAssembler.reloadSkippedMined":                laterChange,
+	"services/blockassembly/running_cap.go: BlockAssembler.unlockLoaded":                      existenceOnly,
+
+	"services/blockassembly/subtreeprocessor/SubtreeProcessor.go: SubtreeProcessor.checkMarkNotOnLongestChain": branched,
+	"services/blockassembly/subtreeprocessor/SubtreeProcessor.go: SubtreeProcessor.getBLockIDsMap":             branched,
+	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: SubtreeProcessor.reorgDeletedTxFields":      laterChange,
+	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: SubtreeProcessor.repairExistingTx":          laterChange,
+	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: newReorgDeletedTx":                          laterChange,
+	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capHeld":                         existenceOnly,
+	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capReadmittable":                 branched,
+	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capValidatedHeight":              laterChange,
+
+	"services/blockchain/Server.go: Blockchain.CheckBlockIsAncestorOfBlock": requestField,
+	"services/blockchain/Server.go: Blockchain.CheckBlockIsInCurrentChain":  requestField,
+
+	"services/blockvalidation/BlockValidation.go: BlockValidation.minedInAncestor":           verdictLabel,
+	"services/blockvalidation/lane_readers.go: BlockValidation.laneParentsContext":           shadowOnly,
+	"services/blockvalidation/lane_readers.go: shadowLaneDuplicates":                         shadowOnly,
+	"services/blockvalidation/quick_validate.go: BlockValidation.collectWrittenUnspendables": existenceOnly,
+	"services/blockvalidation/quick_validate_heal.go: BlockValidation.countMissingRecords":   legacyRecords,
+
+	"services/legacy/rebroadcast.go: lookupRebroadcasts": branched,
+
+	"services/pruner/creating_sweep.go: Server.completeBlockOwned":         laterChange,
+	"services/pruner/creating_sweep.go: Server.resumeHandOff":              laterChange,
+	"services/pruner/creating_sweep.go: Server.sweepCreatingTxs":           laterChange,
+	"services/pruner/creating_sweep.go: Server.unminedParentLanePositions": laterChange,
+	"services/pruner/creating_window.go: Server.listCreating":              laterChange,
+
+	"services/subtreevalidation/SubtreeValidation.go: Server.blessMissing":                    legacyRecords,
+	"services/subtreevalidation/check_counter_conflicting_batch.go: Server.firstMinedOnChain": branched,
+	"services/subtreevalidation/processTxMetaUsingStore.go: (package level)":                  legacyRecords,
+
+	"services/validator/Validator.go: Validator.dahEvictedParentGrace":       branched,
+	"services/validator/Validator.go: Validator.lockedUnmined":               branched,
+	"services/validator/Validator.go: Validator.recordNamesBlockAtItsHeight": legacyRecords,
+	"services/validator/lane_shadow.go: parentShadow.compare":                shadowOnly,
+	"services/validator/stored_at_height.go: readInputParent":                branched,
+
+	"stores/utxo/aerospike/pruner/lane_shadow.go: laneShadow.run":    shadowOnly,
+	"stores/utxo/utxoset/lane_prune.go: laneJournalJudge.judgeBatch": shadowOnly,
+
+	"util/lanereader/block_parents.go: BlockParents.ObserveParent": shadowOnly,
+	"util/lanereader/prune.go: PruneJudge.Judge":                   shadowOnly,
+}
+
+// minedStateFindings parses the Go file at path, or src when it is not nil, and returns
+// "file: function", the file being path without a leading "../", for each function
+// with a selector named in fields or a call named in calls. A method is named Type.Method, and a
+// closure belongs to the function around it. What a package-level declaration holds is named
+// "(package level)".
+func minedStateFindings(t testing.TB, path string, src any, fields, calls []string) []string {
+	t.Helper()
+
+	file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ParseComments|parser.SkipObjectResolution)
+	require.NoError(t, err, path)
+
+	if ast.IsGenerated(file) {
+		return nil
+	}
+
+	display := strings.TrimPrefix(filepath.ToSlash(path), "../")
+
+	var found []string
+
+	scan := func(name string, node ast.Node) {
+		hit := false
+
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.SelectorExpr:
+				hit = hit || slices.Contains(fields, n.Sel.Name)
+			case *ast.CallExpr:
+				switch fun := n.Fun.(type) {
+				case *ast.Ident:
+					hit = hit || slices.Contains(calls, fun.Name)
+				case *ast.SelectorExpr:
+					hit = hit || slices.Contains(calls, fun.Sel.Name)
+				}
+			}
+
+			return !hit
+		})
+
+		if hit {
+			found = append(found, display+": "+name)
+		}
+	}
+
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			name := d.Name.Name
+
+			if d.Recv != nil && len(d.Recv.List) == 1 {
+				name = receiverName(d.Recv.List[0].Type) + "." + name
+			}
+
+			scan(name, d)
+		default:
+			scan("(package level)", d)
+		}
+	}
+
+	return found
+}
+
+// receiverName is the type name of a method's receiver, without a pointer or type arguments.
+func receiverName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.StarExpr:
+		return receiverName(e.X)
+	case *ast.IndexExpr:
+		return receiverName(e.X)
+	case *ast.IndexListExpr:
+		return receiverName(e.X)
+	case *ast.Ident:
+		return e.Name
+	}
+
+	return "?"
+}
+
+// minedStateTree is minedStateFindings over the non-test Go files under dirs, which are relative to
+// the package directory: never the compiler's file names, which a trimmed build does not give.
+func minedStateTree(t testing.TB, dirs, fields, calls []string) []string {
+	t.Helper()
+
+	var found []string
+
+	for _, dir := range dirs {
+		require.NoError(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+
+			if d.IsDir() && d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+
+			found = append(found, minedStateFindings(t, path, nil, fields, calls)...)
+
+			return nil
+		}), dir)
+	}
+
+	sort.Strings(found)
+
+	return found
+}
+
+// unlistedMinedStateReaders is the findings that have no entry in allowed.
+func unlistedMinedStateReaders(found []string, allowed map[string]string) []string {
+	var unlisted []string
+
+	for _, f := range found {
+		if _, ok := allowed[f]; !ok {
+			unlisted = append(unlisted, f)
+		}
+	}
+
+	return unlisted
+}
+
+func TestNoNewReaderOfTheOldMinedState(t *testing.T) {
+	found := append(minedStateTree(t, minedStateFieldDirs, oldMinedStateFields, oldMinedStateComparisons),
+		minedStateTree(t, minedStateComparisonDirs, nil, oldMinedStateComparisons)...)
+
+	for _, f := range unlistedMinedStateReaders(found, oldMinedStateReaders) {
+		t.Errorf("%s reads the old mined state, which is stale at utxostore_laneMigration=lanes: judge by lane rows, or gate the read to off and shadow, or add it to oldMinedStateReaders in settings/lane_lease_test.go with its reason", f)
+	}
+}
+
+// The guard flags a field read and a comparison call, names a method Type.Method with a closure under
+// its enclosing function, ignores a clean function, and an entry whose function is gone fails nothing.
+func TestMinedStateGuardFindsWhatItShould(t *testing.T) {
+	const src = `package sample
+
+type T struct{}
+
+func (t *T) reads(m *Meta) int { return len(m.BlockIDs) }
+
+func (t *T) closure(m *Meta) {
+	func() { _ = m.UnminedSince }()
+}
+
+func compares(r *Reader) { r.CompareHeight() }
+
+func clean(m *Meta) int { return m.Fee }
+
+var listed = []string{fields.BlockHeights}
+`
+
+	found := minedStateFindings(t, "sample/file.go", src, oldMinedStateFields, oldMinedStateComparisons)
+
+	require.Equal(t, []string{
+		"sample/file.go: T.reads",
+		"sample/file.go: T.closure",
+		"sample/file.go: compares",
+		"sample/file.go: (package level)",
+	}, found)
+
+	require.Empty(t, minedStateFindings(t, "sample/file.go", src, nil, nil))
+
+	allowed := map[string]string{
+		"sample/file.go: T.reads":   branched,
+		"sample/file.go: T.closure": branched,
+		"sample/file.go: compares":  shadowOnly,
+		"sample/file.go: gone":      laterChange,
+	}
+
+	require.Equal(t, []string{"sample/file.go: (package level)"}, unlistedMinedStateReaders(found, allowed))
+}
+
+// The utxostore_laneMigration text says lanes runs on utxoset as well as Aerospike, and how utxoset's
+// identity rows leave at lanes, so an operator is not told utxoset refuses a step it now runs.
+func TestLaneMigrationDocNamesUtxosetAtLanes(t *testing.T) {
+	field, ok := reflect.TypeOf(UtxoStoreSettings{}).FieldByName("LaneMigration")
+	require.True(t, ok)
+
+	longdesc, usage := field.Tag.Get("longdesc"), field.Tag.Get("usage")
+
+	require.Contains(t, usage, "lanes on Aerospike and utxoset only")
+	require.Contains(t, longdesc, "Only the Aerospike and utxoset UTXO stores run at lanes")
+	require.Contains(t, longdesc, "Aerospike and utxoset only\n- **rows**")
+	require.Contains(t, longdesc, "On utxoset, lanes writes no new containment row (tx_mined)")
+	require.NotContains(t, longdesc, "Only the Aerospike UTXO store runs at lanes")
+	require.NotContains(t, longdesc, "(Lanes, above); Aerospike only")
 }

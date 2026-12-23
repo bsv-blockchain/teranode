@@ -80,7 +80,7 @@ If UTXO processing is not skipped:
 
 ### 2.4 Lane positions at `utxostore_laneMigration=shadow`
 
-At `off` the seeder writes no lane positions. `lanes` needs an Aerospike UTXO store, and the
+At `off` the seeder writes no lane positions. `lanes` needs an Aerospike or utxoset UTXO store, and the
 seeder does the same there as at `shadow`, so `shadow` below covers both. At `shadow` it also:
 
 1. Stores the headers first, before any UTXO work, on every engine, so a
@@ -358,7 +358,7 @@ The Seeder uses various configuration options, which can be set through a config
 - `skipStore`: Boolean flag to skip storing UTXOs (for testing purposes); refused at
   `utxostore_laneMigration=shadow` and `lanes`.
 - `utxostore_laneMigration`: At `shadow` the seeder writes lane positions and rows
-  (see 2.4), and at `lanes` too, on Aerospike only; `rows` is refused. At `off` an import is refused while the
+  (see 2.4), and at `lanes` too, on Aerospike and utxoset only; `rows` is refused. At `off` an import is refused while the
   newest historical lane conversion segment is complete; run
   `teranode-cli convert-lane-history --reopen --manifest <path>` first.
 
