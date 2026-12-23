@@ -1,0 +1,53 @@
+# Rules that apply only to lines a change adds or edits. Run them with: make lint-new-code
+# They are not in .golangci.json because CI lints the whole repo with that file, and main
+# already has many uses of these calls.
+version: "2"
+
+run:
+  build-tags:
+    - longtest
+
+linters:
+  default: none
+  enable:
+    - forbidigo
+  exclusions:
+    generated: lax
+    # The test-code and cmd rules match on the [tag] at the start of each msg below, so both change together.
+    rules:
+      # services/legacy and compat: code ported from other projects.
+      - path: '^(services/legacy|compat)/'
+        linters:
+          - forbidigo
+      # Test code: rules 1 to 3 are for production code.
+      - path: '_test\.go$|(^|/)test_[^/]*\.go$|(^|/)(test|tests|testhelpers|testutil|kafkatest|lanetest)/'
+        linters:
+          - forbidigo
+        text: '\[(no-retry-query|symlink-walk|detached-context)\]'
+      # cmd: a command's entry point has no caller context.
+      - path: '^cmd/'
+        linters:
+          - forbidigo
+        text: '\[detached-context\]'
+      # assert names that require has no version of.
+      - linters:
+          - forbidigo
+        text: 'use of `assert\.(AnError|CollectT|ObjectsAreEqual|ObjectsAreEqualValues)`'
+
+  settings:
+    forbidigo:
+      # Needed for the pattern to see that s.db is a usql.DB.
+      analyze-types: true
+      forbid:
+        - pattern: '^usql\.DB\.QueryRow(Context)?$'
+          msg: '[no-retry-query] QueryRow has no retry and no circuit breaker. For a read, use QueryContext; for a write with RETURNING, call QueryRowContext on the tx inside RetryTx'
+        - pattern: '^filepath\.Walk(Dir)?$'
+          msg: '[symlink-walk] it does not follow a root that is a symlink. Resolve the root with filepath.EvalSymlinks first, then add //nolint:forbidigo with that reason'
+        - pattern: '^context\.(Background|TODO)$'
+          msg: '[detached-context] it drops the caller''s deadline and cancellation. Pass the caller''s ctx, or context.WithoutCancel(ctx) with a timeout for work that must outlive it'
+        - pattern: '^assert\.'
+          msg: '[use-require] use require, which stops the test at the first failure'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -677,9 +677,29 @@ install-lint:
 # lint will check the changed files in the current branch compared to main, including commits and unstaged/untracked changes
 # It will show new linting errors/warnings, by updating local copy of origin/main with the latest state of the remote main branch.
 .PHONY: lint
-lint: lint-tracing-info vet-bvgaps
+lint: lint-tracing-info vet-bvgaps lint-new-code
 	git fetch origin main
 	golangci-lint run ./... --new-from-rev origin/main --disable gosec --disable prealloc # TODO: re-enable gosec once gosec >v2.23.0 is released (fixes float constant panic)
+
+# lint-new-code runs the rules in .golangci-new-code.yml on lines added or edited since LINT_BASE.
+# With LINT_BASE empty, the base is the merge-base of HEAD and main on upstream (origin when there
+# is no upstream remote), so lines main changed since the branch was cut do not read as new.
+# golangci-lint only warns about a revision it cannot find and then reports the whole repo, so the
+# base is checked here first.
+LINT_BASE ?=
+
+.PHONY: lint-new-code
+lint-new-code:
+	@base="$(LINT_BASE)"; \
+	if [ -z "$$base" ]; then \
+		remote=origin; \
+		if git remote get-url upstream >/dev/null 2>&1; then remote=upstream; fi; \
+		git fetch "$$remote" main || { echo "lint-new-code: git fetch $$remote main failed" >&2; exit 1; }; \
+		base=$$(git merge-base "$$remote/main" HEAD) || { echo "lint-new-code: no merge base between $$remote/main and HEAD" >&2; exit 1; }; \
+	fi; \
+	sha=$$(git rev-parse --verify --quiet "$$base^{commit}") || { echo "lint-new-code: base commit '$$base' not found; fetch it or set LINT_BASE to a commit this clone has" >&2; exit 1; }; \
+	echo "lint-new-code: comparing with $$sha"; \
+	golangci-lint run --config .golangci-new-code.yml --new-from-rev "$$sha" ./...
 
 # tracing.WithLogMessage logs at INFO on span start AND again on span end, so each
 # call site costs two INFO lines per operation. Sites on per-transaction,

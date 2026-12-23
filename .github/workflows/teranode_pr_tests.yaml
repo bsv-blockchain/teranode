@@ -34,6 +34,9 @@ jobs:
     runs-on: bsva-aws-arm64-8
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          # lint-new-code below needs the merge commit's parents.
+          fetch-depth: 2
 
       - name: Forbid %w in errors.New* format strings
         run: ./scripts/check_error_wrap_verbs.sh
@@ -83,6 +86,24 @@ jobs:
           path: golangci-lint-report.xml
           if-no-files-found: error
           retention-days: 1
+
+      # pull_request checks out the merge of the PR into its base, so HEAD^1 is the base and
+      # the diff from it is the PR's own. The golangci-lint step above put golangci-lint on
+      # PATH. This step writes no report, so Sonar's input stays the same.
+      - name: golangci-lint on new code
+        if: ${{ !cancelled() }}
+        run: |
+          if ! git rev-parse --verify --quiet "HEAD^2" >/dev/null; then
+            echo "::error::HEAD is not a merge commit, so HEAD^1 is not the PR base"
+            exit 1
+          fi
+          echo "HEAD   $(git rev-parse HEAD)"
+          echo "HEAD^1 $(git rev-parse HEAD^1)"
+          echo "HEAD^2 $(git rev-parse HEAD^2)"
+          command -v golangci-lint
+          golangci-lint version
+          base="$(git rev-parse --verify HEAD^1)"
+          make lint-new-code LINT_BASE="$base"
 
       # bitcoin-sv's script, transaction and signature hash vectors (test/consensus),
       # which make test skips with the rest of test/. ~50 s, no -race, module cache
