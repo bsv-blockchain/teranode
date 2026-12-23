@@ -489,8 +489,8 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   sweep also asks the lane index, the list in memory of which block mined which transaction. A
   record the index says is mined belongs to a block. No mined write unlocks a record there, so the
   sweep unlocks the one it completed, and first announces it if the index says that its lane
-  position is not mined. While the index cannot judge that position the record stays locked, for a
-  later pass. A record whose finalize had begun and
+  position is not mined. While the index cannot judge that position the hand-off waits for a
+  later pass, and the record keeps the lock it has, if any. A record whose finalize had begun and
   whose transaction lost an input, or is conflicting, is completed as conflicting: the sweep does
   not announce it and does not unlock it (see "Finalizing mark" below). At `off` and `shadow` the query has no cursor, so a
   backlog above `pruner_creatingTxSweepMaxPerPass` is taken a page at a time in no fixed order: the

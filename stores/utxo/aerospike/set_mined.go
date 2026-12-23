@@ -1799,7 +1799,9 @@ func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingReco
 		return errors.NewProcessingError("[setMined] create-first pre-flight: roll-forward of %s failed", rec.hash.String(), err)
 	}
 
-	// At lanes the mark on the longest chain writes nothing, so it unlocks nothing.
+	// At lanes the mark on the longest chain writes nothing, so it unlocks nothing. The unlock comes
+	// after the roll-forward, because a record that could not be completed may still have to be
+	// announced to block assembly, and must keep its lock until then.
 	if err == nil && completed && md.Locked && s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		if err = s.SetLocked(ctx, []chainhash.Hash{rec.hash}, false); err != nil {
 			return errors.NewStorageError("[setMined] create-first pre-flight: unlock of %s failed", rec.hash.String(), err)
