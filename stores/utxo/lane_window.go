@@ -58,7 +58,7 @@ type LaneWindowRecord struct {
 	// utxostore_laneMigration lanes the pruner's lane rule, deleted that row once the transaction
 	// was settled, a Delete removed a transaction whose body was carried, or a create at or below
 	// the highest checkpoint wrote none. A Delete that commits between the window's read of the bodies
-	// and its read of the identity rows also leaves Missing set, for a transaction with neither row.
+	// and its read of the identity rows also leaves Missing set, though the body it read may be gone.
 	Missing bool
 	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
 	NotMaster bool
