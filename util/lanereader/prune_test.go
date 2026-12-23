@@ -689,6 +689,7 @@ func TestPruneJudgeRetire(t *testing.T) {
 		name     string
 		chain    func(p *pruneIndex) *pruneIndex
 		settle   uint32
+		depth    uint32
 		pos      uint64
 		coinbase bool
 		height   uint32
@@ -717,6 +718,12 @@ func TestPruneJudgeRetire(t *testing.T) {
 			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
 			settle: 100, pos: own, height: 199,
 			want: PruneVerdict{PruneKeep, ReasonUnarchived},
+		},
+		{
+			name:  "a row 120 deep is shallow at the rule's depth 150",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(180, laneRows(t, 7, 500)) },
+			depth: 150, pos: own, height: 250,
+			want: PruneVerdict{PruneKeep, ReasonParentShallow},
 		},
 		{
 			name:  "a row 99 deep is shallow",
@@ -768,10 +775,15 @@ func TestPruneJudgeRetire(t *testing.T) {
 			// Block IDs run 1,000 ahead of heights, so the archive bound must compare a height.
 			p := newPruneIndex(t, settle)
 			p.idBase = 1_000
+			depth := tc.depth
+			if depth == 0 {
+				depth = 100
+			}
+
 			r := tc.chain(p).build(300)
 			// The rule's depth below the index's fold depth reaches the settled-row branch, which a
 			// reader at one depth never takes: every row it holds is shallower than its fold depth.
-			r.foldDepth = 100
+			r.foldDepth = depth
 			j := r.PruneJudge(PruneStoreUtxosetIdentity)
 			require.Equal(t, tc.want, j.Retire(tc.pos, tc.coinbase, tc.height))
 		})
@@ -803,7 +815,7 @@ func TestPruneJudgeRetireKeepsAFloorWithNoAnchor(t *testing.T) {
 // today=keep, and is not a disagreement, so it writes no warning; a nil or unready judge retires
 // nothing.
 func TestPruneJudgeRetireCountsAsTodayKeepAndNeverLogs(t *testing.T) {
-	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).build(300)
+	r := newPruneIndex(t, 288).at(150, laneRows(t, 7, 500)).build(450)
 	log := &warnLogger{}
 	r.logger = log
 
