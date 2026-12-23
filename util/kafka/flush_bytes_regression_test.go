@@ -176,9 +176,12 @@ func TestClampBatchMaxBytes_FloorShouldNotRestrictLargeMessages(t *testing.T) {
 }
 
 // waitForEndOffset polls until the broker holds want records across the topic's partitions.
-// It reports false if that does not happen within the timeout.
+// It reports false if that does not happen within the timeout, which also bounds each request.
 func waitForEndOffset(ctx context.Context, admin *kadm.Client, topic string, want int64, timeout time.Duration) bool {
-	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for ; ctx.Err() == nil; time.Sleep(10 * time.Millisecond) {
 		offsets, err := admin.ListEndOffsets(ctx, topic)
 		if err != nil || offsets.Error() != nil {
 			continue // a topic just created can report a partition error
@@ -241,6 +244,7 @@ func TestDefaultSettings_LoneMessageIsSentAtOnce(t *testing.T) {
 			require.NoError(t, err)
 			producer.Start(ctx, make(chan *Message, 100))
 			t.Cleanup(func() { _ = producer.Stop() })
+			require.Equal(t, 5*time.Millisecond, producer.Config.FlushFrequency)
 
 			// The warm-up absorbs metadata loading. It must be acknowledged before the next
 			// publish, or flush_messages=1 would make that one block.
