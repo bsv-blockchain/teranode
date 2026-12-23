@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh,
-# mirror-ci-images.sh and scripts/regression-mutants.sh.
+# mirror-ci-images.sh, scripts/regression-mutants.sh and scripts/check_mutant_patches.sh.
 # Each exists only to fail on drift, so each must pass on good input and fail on every case
 # it targets.
 #
@@ -361,5 +361,57 @@ overlay_case "a mutant that does not compile" stale 'return "x"'
 # The proof is of HEAD: an uncommitted test that fails on everything is not what the runner tests.
 overlay_case "an uncommitted edit to the test is not tested" survived 'return 0 + 1' \
   'printf "package pkg\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) { t.Fatal(\"edited\") }\n" >pkg/pkg_test.go'
+
+# scripts/check_mutant_patches.sh checks the repository it is run in: a scratch one here, whose
+# three source files each return 1, with a mutant patch returning 2 for each one a case asks for.
+mutant_repo() { # <source file whose patch to make>...
+  local r="$tmp/mutantrepo" f
+  rm -rf "$r" && mkdir -p "$r/pkg/testdata/mutants" && cd "$r"
+  for f in a b c; do printf 'package pkg\n\nfunc %s() int { return 1 }\n' "$f" >"pkg/$f.go"; done
+  git init -q && git add . && git -c user.name=t -c user.email=t@t commit -qm init
+  for f in "$@"; do
+    printf 'package pkg\n\nfunc %s() int { return 2 }\n' "$f" >"pkg/$f.go"
+    git diff -- "pkg/$f.go" >"pkg/testdata/mutants/$f.patch"
+    git checkout -q "pkg/$f.go"
+  done
+}
+move_code() { # <source file>...: rewrites each one, so a patch on it no longer applies
+  local f
+  for f in "$@"; do printf 'package pkg\n\nfunc %s() int { return 3 }\n' "$f" >"pkg/$f.go"; done
+}
+patch_check() { # <case> <want status> <text the output must hold>...
+  local name="$1" want="$2" got=0 text before
+  shift 2
+  before=$(git status --porcelain)
+  bash "$root/scripts/check_mutant_patches.sh" >"$tmp/out" 2>&1 || got=1
+  for text in "$@"; do
+    grep -qF -- "$text" "$tmp/out" || got="$got, but no \"$text\" in its output"
+  done
+  # UNWANTED, when set, is text the output must not hold.
+  if [ -n "${UNWANTED:-}" ] && grep -qF -- "$UNWANTED" "$tmp/out"; then got="$got, but \"$UNWANTED\" in its output"; fi
+  [ "$(git status --porcelain)" = "$before" ] || got="$got, but the checkout changed"
+  report "check_mutant_patches: $name" "$want" "$got"
+  cd "$root"
+}
+mutant_repo a
+patch_check "a patch that applies" 0 "all 1 mutant patches apply"
+mutant_repo a b c
+move_code a c
+git -c user.name=t -c user.email=t@t commit -qam moved
+UNWANTED=pkg/testdata/mutants/b.patch patch_check "two stale patches beside a good one" 1 \
+  "STALE pkg/testdata/mutants/a.patch" "STALE pkg/testdata/mutants/c.patch" "patch failed: pkg/a.go:"
+mutant_repo
+patch_check "no patches" 1 "no mutant patches found"
+mutant_repo a
+move_code a
+patch_check "a change that is only in the working tree" 0 "all 1 mutant patches apply"
+mutant_repo
+printf 'package pkg\n' >pkg/new.go
+{
+  printf 'Mutant-Package: ./pkg\nMutant-Run: ^TestA$\n'
+  git diff --no-index -- /dev/null pkg/new.go || true
+} >pkg/testdata/mutants/adds.patch
+rm pkg/new.go
+patch_check "a regression mutant that adds a file" 1 "STALE pkg/testdata/mutants/adds.patch" "adds, removes or renames a file"
 
 exit "$fails"

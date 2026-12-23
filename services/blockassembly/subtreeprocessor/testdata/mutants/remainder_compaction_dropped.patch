@@ -1,18 +1,27 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index 5c4861c143..717b022165 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -9470,13 +9470,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
- 		// when wasInserted[idx] was true, so leaf order in the resulting subtrees
+@@ -10209,20 +10209,20 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
  		// is unchanged.
  		kept := flatNodes[:0]
  		keptPositions := positions[:0]
- 
+ 		capView := stp.laneCap.Load()
+
  		for idx, node := range flatNodes {
 -			if wasInserted[idx] {
 +			{ // mutant: keep a node whose hash was already inserted
  				kept = append(kept, node)
- 
+
  				if positions != nil {
  					keptPositions = append(keptPositions, positions[idx])
  				}
+
+-				if capView != nil {
++				if capView != nil && wasInserted[idx] {
+ 					stp.noteCapWalk(capView, node.Hash, stp.walkPosition(positions, idx, currentTxMap, node.Hash))
+ 				}
  			}
+ 		}
+
+ 		stp.phases.done("remainder_map_insert")
