@@ -189,7 +189,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "pruner",
 			Name:      "creating_sweep_handoff_pending",
-			Help:      "Records the creating sweep rolled forward whose announce to block assembly or unlock is still owed; they stay locked until a later pass or a block assembly reload completes them",
+			Help:      "Records the creating sweep rolled forward whose announce to block assembly or unlock is still owed; one that was locked stays so until a later pass or a block assembly reload completes it",
 		},
 	)
 

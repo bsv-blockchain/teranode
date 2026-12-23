@@ -858,7 +858,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	if announce {
 		mined, judged := s.minedByRow(e.lanePosition)
 		if !judged {
-			s.logger.Warnf("[pruner][creating-sweep][%d] the lane index cannot say whether %s is mined, leaving it locked for a later pass", blockHeight, e.hash)
+			s.logger.Warnf("[pruner][creating-sweep][%d] the lane index cannot say whether %s is mined, leaving it for a later pass", blockHeight, e.hash)
 			prunerCreatingSweepFailures.Inc()
 
 			return false
@@ -873,7 +873,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 
 	if announce {
 		if s.blockAssemblyClient == nil && !pass.announceDown {
-			s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; %s and any other record that owes an announce stay locked for a later pass", blockHeight, e.hash)
+			s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; %s and any other record that owes an announce wait for a later pass", blockHeight, e.hash)
 			prunerCreatingSweepFailures.Inc()
 
 			pass.announceDown = true
@@ -887,7 +887,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		// later pass reads the parents again.
 		unminedParents, readErr := s.unminedParentLanePositions(ctx, e.inpoints)
 		if readErr != nil {
-			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
+			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it for a later pass: %v", blockHeight, e.hash, readErr)
 			prunerCreatingSweepFailures.Inc()
 
 			return false
@@ -899,7 +899,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 			return storeErr
 		})
 		if err != nil {
-			s.logger.Errorf("[pruner][creating-sweep][%d] announce %s to block assembly failed, leaving it locked for a later pass: %v", blockHeight, e.hash, err)
+			s.logger.Errorf("[pruner][creating-sweep][%d] announce %s to block assembly failed, leaving it for a later pass: %v", blockHeight, e.hash, err)
 			prunerCreatingSweepFailures.Inc()
 
 			pass.announceDown = true
@@ -920,7 +920,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		return s.utxoStore.SetLocked(ctx, []chainhash.Hash{e.hash}, false)
 	})
 	if err != nil {
-		s.logger.Errorf("[pruner][creating-sweep][%d] unlock %s failed, leaving it locked for a later pass: %v", blockHeight, e.hash, err)
+		s.logger.Errorf("[pruner][creating-sweep][%d] unlock %s failed, leaving it for a later pass: %v", blockHeight, e.hash, err)
 		prunerCreatingSweepFailures.Inc()
 
 		pass.unlockDown = true
@@ -1040,7 +1040,7 @@ func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 
 	if didDrop {
 		prunerCreatingSweepHandOffDropped.Inc()
-		s.logger.Warnf("[pruner][creating-sweep][%d] the retry list of %d entries is full, dropping its oldest, %s, which stays locked until block assembly reloads", blockHeight, limit, dropped.hash)
+		s.logger.Warnf("[pruner][creating-sweep][%d] the retry list of %d entries is full, dropping its oldest, %s, which keeps any lock it has until block assembly reloads", blockHeight, limit, dropped.hash)
 	}
 }
 
