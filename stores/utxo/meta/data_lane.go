@@ -344,7 +344,7 @@ const (
 	cacheFormOK cacheFormFault = iota
 	// cacheFormTooShort: shorter than MetaBytes' header and a parent count.
 	cacheFormTooShort
-	// cacheFormFlags: a flag bit CacheBytesInto never writes.
+	// cacheFormFlags: a flag bit above the five known ones, such as creating or rolling back.
 	cacheFormFlags
 	// cacheFormTruncated: the TxInpoints run past the end.
 	cacheFormTruncated
@@ -376,8 +376,9 @@ func walkCacheForm(b []byte) cacheFormWalk {
 		return cacheFormWalk{fault: cacheFormTooShort}
 	}
 
-	// The flags byte ends MetaBytes' header; CacheBytesInto writes only the five known bits, as
-	// LaneMetaBytesView requires of the lane encoding.
+	// The flags byte ends MetaBytes' header; only the five known bits pass, as LaneMetaBytesView
+	// requires of the lane encoding. CacheBytesInto also writes the creating and rolling back bits,
+	// and an entry with one of those is not one the strict cache keeps.
 	if b[metaBytesHeader-1]&^0b11111 != 0 {
 		return cacheFormWalk{fault: cacheFormFlags}
 	}

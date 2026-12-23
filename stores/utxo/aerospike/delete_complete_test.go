@@ -891,8 +891,8 @@ func deleteCompleteReadsThePages(t *testing.T, client *uaerospike.Client, store 
 		})
 	}
 
-	t.Run("an ended context refuses", func(t *testing.T) {
-		tx, _ := paginated(t, 3, 6103)
+	t.Run("an ended context refuses, and one that ends during the delete stops it", func(t *testing.T) {
+		tx, pages := paginated(t, 3, 6103)
 
 		atLaneStep(t, tSettings, settings.LaneMigrationLanes)
 
@@ -901,5 +901,37 @@ func deleteCompleteReadsThePages(t *testing.T, client *uaerospike.Client, store 
 
 		require.ErrorIs(t, store.DeleteComplete(ended, tx.TxIDChainHash()), errors.ErrContextCanceled)
 		require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), &meta.Data{}), "the master stays")
+
+		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
+		during, stop := context.WithCancel(ctx)
+		defer stop()
+
+		var sizes []int
+
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			size := 0
+
+			for _, record := range records {
+				if pages[string(record.BatchRec().Key.Digest())] {
+					size++
+				}
+			}
+
+			if size == 0 {
+				return
+			}
+
+			sizes = append(sizes, size)
+
+			if _, deleting := records[0].(*aerospike.BatchDelete); deleting {
+				stop()
+			}
+		}))
+
+		err := store.DeleteComplete(during, tx.TxIDChainHash())
+		require.ErrorIs(t, err, errors.ErrContextCanceled)
+		require.ErrorContains(t, err, "after 2 of 3")
+		require.Equal(t, []int{2, 1, 2}, sizes, "the pages are read, and one batch of them is deleted")
+		require.True(t, childRecordExists(t, client, store, tx.TxIDChainHash(), 3), "the second batch is not sent")
 	})
 }

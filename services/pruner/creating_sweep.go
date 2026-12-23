@@ -34,8 +34,9 @@ const (
 
 // handOff is a rolled-forward record whose hand-off to block assembly is not complete. stage is
 // the step that is still owed. validatedHeight is the value of the first attempt. lanePosition is
-// the lane position the record carries, or 0 when it has none. parentLanePositions is the record's
-// copy of its parents' positions, read at utxostore_laneMigration lanes, or nil.
+// the lane position the record carries, or 0 when it has none. parentLanePositions is its parents'
+// positions at utxostore_laneMigration lanes: what the roll-forward's spends answered, else the
+// record's copy of them, or nil.
 type handOff struct {
 	hash                chainhash.Hash
 	stage               handOffStage
@@ -193,7 +194,8 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		}
 
 		txFields := []fields.FieldName{fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition}
-		// the record's copy of its parents' positions, which the hand-off gives block assembly
+		// the record's copy of its parents' positions, which the hand-off gives block assembly when
+		// the spends below do not answer every one
 		if s.storesReorgFiles() {
 			txFields = append(txFields, fields.ParentLanePositions)
 		}
@@ -369,6 +371,15 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
+		// The spends answer where each parent is. The record's copy, read before them, can be absent
+		// or name a position its parent never took.
+		parentPositions := md.ParentLanePositions
+		if s.storesReorgFiles() {
+			if answered := utxo.SpendLanePositions(md.Tx, rfSpends); answered != nil {
+				parentPositions = answered
+			}
+		}
+
 		entry := handOff{
 			hash:                hash,
 			stage:               stageAnnounce,
@@ -377,7 +388,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			inpoints:            md.TxInpoints,
 			validatedHeight:     utxo.UnminedValidatedHeight(md.UnminedSince, blockHeight, s.settings.UtxoStore.UnminedTxRetention),
 			lanePosition:        md.LanePosition,
-			parentLanePositions: md.ParentLanePositions,
+			parentLanePositions: parentPositions,
 		}
 
 		if !s.completeHandOff(ctx, blockHeight, &entry, pass) {
@@ -1005,9 +1016,10 @@ func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *ha
 func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
 	read := []fields.FieldName{fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs}
 
-	// an announce still owed takes the record's copy of its parents' positions as it is now: the
-	// copy the entry was queued with may be the one the announce was refused for
-	rereadParents := s.storesReorgFiles() && e.stage == stageAnnounce
+	// an announce still owed whose entry does not hold a position for each parent takes the record's
+	// copy as it is now: the copy the entry was queued with may be the one the announce was refused for
+	rereadParents := s.storesReorgFiles() && e.stage == stageAnnounce &&
+		!(lane.TxPositions{Parents: e.parentLanePositions}).HasParents(len(e.inpoints.ParentTxHashes))
 	if rereadParents {
 		read = append(read, fields.ParentLanePositions)
 	}

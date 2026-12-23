@@ -532,6 +532,18 @@ func TestBlockValidJudgesOutsideParentsFromThePositionsFile(t *testing.T) {
 		require.ErrorIs(t, err, errors.ErrServiceError)
 		require.Empty(t, store.reads)
 	})
+
+	// With no subtree store the body is not bound to its header, so the checkpoint skip does not apply.
+	t.Run("no judge and no subtree store, below the checkpoint on its chain", func(t *testing.T) {
+		lb := newLanesBlock(t, nil)
+		lb.block.SubtreeSlices = lb.subtrees
+		lb.block.SetCheckpointConfirmedAncestor(true)
+
+		ok, _, err := lb.valid(context.Background(), lanesTestSettings(t, settings.LaneMigrationLanes, 2000), nil, &parentReadStore{}, nil, nil)
+		require.False(t, ok)
+		require.ErrorIs(t, err, errors.ErrServiceError)
+		require.ErrorContains(t, err, "no lane parent judge")
+	})
 }
 
 // faultPositionsStore fails the read of a positions file with err, after calling onRead.

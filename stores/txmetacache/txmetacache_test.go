@@ -1977,7 +1977,8 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoWalksTheWholeBatch(t *test
 	}
 }
 
-// Under strict lane input BatchDecorate writes back only entries that carry their own position.
+// Under strict lane input BatchDecorate writes back only entries that carry their own position and
+// are not of a record still being created, and one it skips costs the others nothing.
 func TestBatchDecorate_StrictLaneInputWritesBackOnlyEntriesWithAPosition(t *testing.T) {
 	ctx := context.Background()
 
@@ -1993,7 +1994,14 @@ func TestBatchDecorate_StrictLaneInputWritesBackOnlyEntriesWithAPosition(t *test
 				second++
 			}
 
+			third := second + 1
+			for key := mixedKey(third); writeBackLaneOf(withPosition[:]) != writeBackLaneOf(key[:]); key = mixedKey(third) {
+				third++
+			}
+
 			without, withoutData := laneInputMeta(second, lane.None)
+			creating, creatingData := laneInputMeta(third, lane.Pack(5, 101))
+			creatingData.Creating = true
 			withData.BlockIDs = make([]uint32, 0)
 			withoutData.BlockIDs = make([]uint32, 0)
 
@@ -2001,21 +2009,26 @@ func TestBatchDecorate_StrictLaneInputWritesBackOnlyEntriesWithAPosition(t *test
 			s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 			s.UtxoStore.SetLaneConversionFinished(strict)
 
-			decorating := &decoratingNullStore{NullStore: ns, byHash: map[chainhash.Hash]*meta.Data{withPosition: withData, without: withoutData}}
+			decorating := &decoratingNullStore{NullStore: ns, byHash: map[chainhash.Hash]*meta.Data{withPosition: withData, without: withoutData, creating: creatingData}}
 
 			store, err := NewTxMetaCache(ctx, s, ulogger.TestLogger{}, decorating, Unallocated, 64)
 			require.NoError(t, err)
 
 			c := store.(*TxMetaCache)
 
-			require.NoError(t, c.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: withPosition}, {Hash: without}}, fields.TxInpoints, fields.LanePosition))
+			require.NoError(t, c.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: withPosition}, {Hash: without}, {Hash: creating}}, fields.TxInpoints, fields.LanePosition))
 
 			cached, found := c.GetMetaCached(ctx, withPosition)
-			require.True(t, found, "an entry without a position must not cost its batch-mates their write-back")
+			require.True(t, found, "a skipped entry must not cost its batch-mates their write-back")
 			require.Equal(t, lane.Pack(5, 99), cached.LanePosition)
 
 			_, found = c.GetMetaCached(ctx, without)
 			require.Equal(t, !strict, found, "strict BatchDecorate writes back nothing without a position")
+
+			if strict {
+				_, found = c.GetMetaCached(ctx, creating)
+				require.False(t, found, "strict BatchDecorate writes back nothing still being created")
+			}
 		})
 	}
 }

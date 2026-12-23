@@ -439,8 +439,14 @@ func (s *Store) deleteChildRecordsWithRetry(ctx context.Context, hash *chainhash
 			}
 		}
 
-		if err := s.deleteChildRecords(hash, childCount, filter); err != nil {
+		if err := s.deleteChildRecords(ctx, hash, childCount, filter); err != nil {
+			// stopped between batches: another attempt would send the first batch again
+			if errors.Is(err, errors.ErrContextCanceled) {
+				return err
+			}
+
 			lastErr = err
+
 			continue
 		}
 
@@ -453,8 +459,10 @@ func (s *Store) deleteChildRecordsWithRetry(ctx context.Context, hash *chainhash
 // deleteChildRecords deletes the pagination records 1..childCount for a
 // transaction, in batches of at most maxBatchKeys keys. It follows the child-key walk precedent used by
 // SetDAHForChildRecordsMulti (children start at index 1). A missing child record
-// is not an error — the cascade is idempotent.
-func (s *Store) deleteChildRecords(hash *chainhash.Hash, childCount int, filter *aerospike.Expression) error {
+// is not an error — the cascade is idempotent. ctx is checked before each batch but the first, and no
+// batch's policy is shortened to its deadline: the master record is already gone or rolling back, so
+// a transaction that fits one batch is sent whether or not ctx has ended.
+func (s *Store) deleteChildRecords(ctx context.Context, hash *chainhash.Hash, childCount int, filter *aerospike.Expression) error {
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, childCount)
 	deletePolicy := aerospike.NewBatchDeletePolicy()
 	deletePolicy.FilterExpression = filter
@@ -471,6 +479,10 @@ func (s *Store) deleteChildRecords(hash *chainhash.Hash, childCount int, filter 
 	}
 
 	for start := 0; start < len(batchRecords); start += maxBatchKeys {
+		if start > 0 && ctx.Err() != nil {
+			return errors.NewContextCanceledError("delete of the pagination records of %s stopped after %d of %d were sent", hash.String(), start, len(batchRecords), ctx.Err())
+		}
+
 		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
 			return errors.NewStorageError("error batch deleting pagination records for complete delete", err)
 		}

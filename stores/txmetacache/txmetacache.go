@@ -1132,7 +1132,9 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 
 		// Under strict lane input only an entry with its own position may go in. A read that did
 		// not name fields.LanePosition brings none; its caller decides whether that is an error.
-		if t.laneStrict && !lane.Valid(data.Data.LanePosition) {
+		// Nor may one of a record still being created or rolled back: the cache refuses its flag
+		// bit, and with it the whole batch.
+		if t.laneStrict && (!lane.Valid(data.Data.LanePosition) || data.Data.Creating || data.Data.RollingBack) {
 			continue
 		}
 
