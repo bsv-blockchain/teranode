@@ -45,6 +45,8 @@ type fakeSequentialStore struct {
 	shedSeq    []ShedRollbackStep
 	shedErr    error
 	shedSpends [][]*Spend
+	// shedDetached: the last call had a live context with a deadline.
+	shedDetached bool
 	// takeSeq is popped once per TakeRollbackHold call; takeDeclined applies when exhausted.
 	takeSeq []bool
 	// clearSeq is popped once per ClearCreateFirstHold call; clearResult applies when exhausted.
@@ -379,7 +381,9 @@ func (f *fakeSequentialStore) TakeRollbackHold(_ context.Context, _ *chainhash.H
 	return !f.takeDeclined, nil
 }
 
-func (f *fakeSequentialStore) FinishShedRollback(_ context.Context, _ *chainhash.Hash, _ []byte, spends []*Spend) (ShedRollbackStep, error) {
+func (f *fakeSequentialStore) FinishShedRollback(ctx context.Context, _ *chainhash.Hash, _ []byte, spends []*Spend) (ShedRollbackStep, error) {
+	_, bounded := ctx.Deadline()
+	f.shedDetached = bounded && ctx.Err() == nil
 	f.shedSpends = append(f.shedSpends, spends)
 	f.callSeq = append(f.callSeq, "finishShed")
 
@@ -3789,9 +3793,13 @@ func TestFinishRollBackCreating(t *testing.T) {
 
 		f := &fakeSequentialStore{shedErr: errors.NewStorageError("claim kept")}
 
-		got, err := FinishRollBackCreating(ctx, logger, f, tx, shed, false)
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		got, err := FinishRollBackCreating(cancelled, logger, f, tx, shed, false)
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.False(t, got)
+		require.True(t, f.shedDetached, "the rollback has its own bound, not the caller's cancel")
 
 		// The rollback runs on its own time, so running out of it is a retryable error for the
 		// caller, whose context is live, on both routes to FinishShedRollback.

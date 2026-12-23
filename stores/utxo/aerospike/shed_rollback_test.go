@@ -409,7 +409,8 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 		fault.on.Store(false)
 
 		healthy := store.GetExternalStore()
-		store.SetExternalStore(&blockingDelBlobStore{Store: healthy})
+		blocking := &blockingDelBlobStore{Store: healthy}
+		store.SetExternalStore(blocking)
 		t.Cleanup(func() { store.SetExternalStore(healthy) })
 
 		existing := &meta.Data{}
@@ -423,13 +424,30 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 		require.True(t, errors.IsRetryableError(err), "%v", err)
 		require.False(t, errors.IsContextError(err), "%v", err)
 		fx.requireClaimed(t)
+
+		// A caller with no deadline of its own, as the sweep, is bounded by the end of the claim.
+		fx.makeStale(t)
+		_, err = store.FinishShedRollback(context.Background(), fx.tx.TxIDChainHash(), existing.Attempt, nil)
+		require.Error(t, err)
+		require.False(t, blocking.unbounded, "the removal ends with the claim")
 	})
 }
 
-// blockingDelBlobStore removes no file: each removal ends with its context.
-type blockingDelBlobStore struct{ blob.Store }
+// blockingDelBlobStore removes no file: each removal ends with its context, or at once, with unbounded
+// set, when that has no deadline.
+type blockingDelBlobStore struct {
+	blob.Store
+
+	unbounded bool
+}
 
 func (s *blockingDelBlobStore) Del(ctx context.Context, _ []byte, _ fileformat.FileType, _ ...options.FileOption) error {
+	if _, bounded := ctx.Deadline(); !bounded {
+		s.unbounded = true
+
+		return errors.NewStorageError("the removal has no deadline")
+	}
+
 	<-ctx.Done()
 
 	return errors.NewStorageError("the removal did not answer", ctx.Err())
@@ -673,13 +691,19 @@ func TestShedRollbackExpiredHolder(t *testing.T) {
 
 		attempt, _ := fx.bins(t)[fields.Attempt.String()].([]byte)
 		ahead := int(time.Now().Add(time.Hour).Unix())
+		setHoldUntil := func(holdUntil int) {
+			policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+			policy.Expiration = as.TTLDontUpdate
+			require.NoError(t, store.GetClient().PutBins(policy, fx.key(t), as.NewBin(fields.HoldUntil.String(), holdUntil)))
+		}
+
+		setHoldUntil(ahead - 1)
 
 		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
 			if at == "take" {
-				// Another holder took the claim and released it after this one read the record.
-				policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
-				policy.Expiration = as.TTLDontUpdate
-				require.NoError(t, store.GetClient().PutBins(policy, fx.key(t), as.NewBin(fields.HoldUntil.String(), ahead)))
+				// Another holder took the claim and released it after this one read the record, and
+				// wrote the holdUntil that this one is about to write.
+				setHoldUntil(ahead)
 			}
 
 			return write()
