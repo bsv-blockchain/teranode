@@ -89,7 +89,9 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
 2. Reads the UTXO file once more to count its records by block height. A
    snapshot is sorted by transaction ID, so this lets each block's records
    take one run of positions. A second coinbase record at one height is
-   refused. A compressed set in a directory of two or more pieces is counted
+   refused. A compressed set with a checksum sidecar is checked against it
+   here, so a damaged set is refused before a grant is recorded. A compressed
+   set in a directory of two or more pieces and no sidecar is counted
    piece by piece, up to 8 pieces (or `GOMAXPROCS`, if lower) at once. A record
    can run from one piece into the next, whatever its size, so a worker guesses
    where its piece's first record starts (the first place where 16 whole records
@@ -102,9 +104,8 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    read, a record is damaged or the footer does not match, the seeder logs a
    warning with the reason and counts the whole set in one pass, which gives the
    answer or the error. So does a set whose pieces would need counters of over
-   1 GiB together, without a warning. A plain file or one compressed file is
-   counted in one pass. The import and its checksum are
-   unchanged: the import still hashes every byte it reads, in its own passes.
+   1 GiB together, without a warning. A plain file, one compressed file or a set
+   with a sidecar is counted in one pass.
 3. Creates the blocks height index (`idx_height`) if the blockchain store is
    Postgres opened in seeder mode, which skips the indexes, then reads the ID
    of the main chain's block at each height. It refuses a main chain that does
@@ -114,9 +115,8 @@ seeder does the same there as at `shadow`, so `shadow` below covers both. At `sh
    file's records other than coinbases (at least one position), and records it
    under the snapshot's tip hash. A re-run of the same snapshot reuses it, so
    each record gets the same position again. A grant record from an older
-   build (version 1) is refused on every route, a plain re-run, `-force` and
-   `-recover-checkpoint` included, because that build numbered coinbases
-   inside the grant. Wipe the UTXO store, the blockchain database and the block store, then run the seeder again without `-force`.
+   build (version 1 or 2) is refused on every route, a plain re-run, `-force` and
+   `-recover-checkpoint` included. Wipe the UTXO store, the blockchain database and the block store, then run the seeder again without `-force`.
    The block store holds the record of the old import, so it is wiped with the other two. The grant is handed out at height 0 under the holder
    `seeder@<host>`, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
@@ -276,7 +276,7 @@ On a first seed at `shadow` or `lanes`, a plain re-run refuses in both of these 
 | The import of a compressed UTXO set | Wipe the UTXO store, keep the blockchain database and the block store, and re-run with `-force`. |
 | The lane rows, after the import finished | Re-run with `-recover-checkpoint`. It writes the missing rows and the checkpoint without importing again. It refuses if the block store holds no record of the finished import. In that case re-run with `-force`, which imports again. |
 
-Use `-recover-checkpoint` only if the UTXO store has not been wiped or changed since the seeder was killed. Otherwise wipe it and re-run with `-force`.
+Use `-recover-checkpoint` only if the UTXO store has not been wiped or changed since the seeder was killed. Otherwise wipe it and re-run with `-force`. Use the same snapshot too: recovery refuses one that holds a different number of records other than coinbases, but it looks up only the file's first few records in the store.
 
 ### Checksum verification
 
@@ -312,7 +312,10 @@ extra time before the import. Each import pass still decompresses it, which is
 twice at the default `utxostore_utxoBatchSize` of 128. Within a pass, the
 decompression and the checksum each run on a goroutine of their own, ahead of the
 one that cuts out the records, and hold at most 8 MiB of decompressed bytes between
-them (16 MiB over two passes). A mismatch fails the seed before `lastProcessed.dat` is written. Records
+them (16 MiB over two passes). At `shadow` and `lanes`
+the counting read before the import also checks the sidecar, which adds one more
+hash of the set, and a mismatch there stops the seed before it stores a record. A
+mismatch found during the import fails the seed before `lastProcessed.dat` is written. Records
 stored by then may be corrupt, and a re-run keeps a record that already exists,
 so the seeder records in the block store that the import started
 (`seederImportIncomplete.dat`) and clears it once every pass has read the whole

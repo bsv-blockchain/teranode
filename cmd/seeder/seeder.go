@@ -1022,7 +1022,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			return nil, err
 		}
 
-		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
+		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash, expectedSHA256); err != nil {
 			return nil, err
 		}
 	}

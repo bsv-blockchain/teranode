@@ -298,7 +298,7 @@ func benchSeedCount(b *testing.B, path string, workers int) {
 
 	if workers == 1 {
 		for i := 0; i < b.N; i++ {
-			if _, err := countSeedLayoutSerial(ctx, path); err != nil {
+			if _, err := countSeedLayoutSerial(ctx, path, ""); err != nil {
 				require.ErrorContains(b, err, "the records ended without a footer")
 			}
 		}
