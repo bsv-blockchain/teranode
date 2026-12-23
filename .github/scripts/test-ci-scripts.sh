@@ -393,8 +393,10 @@ patch_check() { # <case> <want status> <text the output must hold>...
   report "check_mutant_patches: $name" "$want" "$got"
   cd "$root"
 }
+# Two patches of one line: each is checked against HEAD, not on top of the one before.
 mutant_repo a
-patch_check "a patch that applies" 0 "all 1 mutant patches apply"
+sed 's/return 2/return 4/' pkg/testdata/mutants/a.patch >pkg/testdata/mutants/a2.patch
+patch_check "patches that apply" 0 "all 2 mutant patches apply"
 mutant_repo a b c
 move_code a c
 git -c user.name=t -c user.email=t@t commit -qam moved
@@ -419,6 +421,7 @@ regression_patch $'Mutant-Package: ./pkg\nMutant-Run: ^TestA$'
 patch_check "a regression mutant that applies" 0 "all 1 mutant patches apply"
 mutant_repo a
 regression_patch 'Mutant-Package: ./pkg'
+echo 'Mutant-Run: ^TestA$' >>pkg/testdata/mutants/a.patch # after the diff, where it does not count
 patch_check "a regression mutant that names no test" 1 "STALE pkg/testdata/mutants/a.patch" "has no Mutant-Run line"
 mutant_repo
 printf 'package pkg\n' >pkg/new.go
