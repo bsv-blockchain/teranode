@@ -65,6 +65,26 @@ func TestClearUnminedDAH(t *testing.T) {
 		require.Equal(t, float64(2), testutil.ToFloat64(prometheusUtxoDAHClearedUnmined)-before)
 	})
 
+	t.Run("at lanes the clears count as losers, not unmined", func(t *testing.T) {
+		var svc *Service
+
+		svc, _ = newSvc(t, func(records []aerospike.BatchRecordIfc, _ int) error {
+			for _, r := range records {
+				markHad(svc, r)
+			}
+
+			return nil
+		})
+		svc.unminedSinceStale = true
+
+		unmined := testutil.ToFloat64(prometheusUtxoDAHClearedUnmined)
+		losers := testutil.ToFloat64(prometheusUtxoDAHClearedLosers)
+
+		require.Equal(t, 2, svc.clearUnminedDAH(context.Background(), clears(t)))
+		require.Equal(t, float64(2), testutil.ToFloat64(prometheusUtxoDAHClearedLosers)-losers)
+		require.Zero(t, testutil.ToFloat64(prometheusUtxoDAHClearedUnmined)-unmined)
+	})
+
 	t.Run("the master clear bumps the version and the page clear carries it", func(t *testing.T) {
 		var (
 			svc         *Service

@@ -16,8 +16,10 @@ import (
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,6 +186,63 @@ func TestConflictingTxHashes_TracksTheFlag(t *testing.T) {
 
 	require.NoError(t, readErr)
 	require.False(t, indexedEmpty, "an indexed answer while the index was dropped listed nothing conflicting")
+}
+
+// conflictingGauge reads the conflicting transactions gauge, -1 when it is not registered.
+func conflictingGauge(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_aerospike_conflicting_transactions" {
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+
+	return -1
+}
+
+// At lanes a read of the list reports its size as a gauge, since losers are kept there; below lanes
+// the gauge is left alone. Not parallel: the gauge is the process's.
+func TestConflictingTxHashes_GaugeAtLanes(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	_, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(cleanup)
+
+	awaitConflictingIndex(t, store)
+
+	txs := make([]chainhash.Hash, 0, 3)
+
+	for seed := uint32(1); seed <= 3; seed++ {
+		tx := laneParent(t, seed, 1)
+		_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(lane.Pack(7, uint64(seed))))
+		require.NoError(t, err)
+
+		txs = append(txs, *tx.TxIDChainHash())
+	}
+
+	setConflicting := func(value bool, hashes ...chainhash.Hash) {
+		_, _, err := store.SetConflicting(ctx, hashes, value)
+		require.NoError(t, err)
+	}
+
+	setConflicting(true, txs[0], txs[1])
+	require.Len(t, conflictingSet(t, ctx, store), 2)
+	require.Equal(t, float64(2), conflictingGauge(t))
+
+	setConflicting(false, txs[0])
+	require.Len(t, conflictingSet(t, ctx, store), 1)
+	require.Equal(t, float64(1), conflictingGauge(t))
+
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+	setConflicting(true, txs[2])
+	require.Len(t, conflictingSet(t, ctx, store), 2)
+	require.Equal(t, float64(1), conflictingGauge(t), "not set below lanes")
 }
 
 // TestConflictingTxHashes_MatchesTheFlagOnEveryRecord is the contract the

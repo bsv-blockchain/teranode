@@ -570,7 +570,8 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //
 // Logic implemented (same order as Lua):
 //  1. If preserveUntil is set -> no change
-//  2. If conflicting -> set DAH if there is none, otherwise no change
+//  2. If conflicting -> set DAH if there is none, otherwise no change. With lanes a conflicting
+//     master takes none, and the second op clears one it has; a pagination record is not touched.
 //  3. If pagination record (totalExtraRecs not set) -> no change (Lua only signals here)
 //  4. If allSpent AND hasBlocks AND isOnLongestChain -> set DAH if none, raise it if lower;
 //     never lower an existing higher DAH. With lanes (utxostore_laneMigration lanes, where the mined
@@ -741,6 +742,21 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 		aerospike.ExpIntVal(int64(blockHeightRetention)),
 	)
 	newDAH = aerospike.ExpCond(hasHeights, aerospike.ExpMax(newDAH, minedFloor), newDAH)
+
+	// Conflicting: set DAH if absent, or raise it to the mined floor. At lanes a double spend loser
+	// is never pruned: it takes no DAH, and the clear removes one it has.
+	conflictingSet := aerospike.ExpCond(
+		dahNotExists, newDAH,
+		hasHeights, aerospike.ExpCond(aerospike.ExpLess(existingDAH, minedFloor), minedFloor, aerospike.ExpUnknown()),
+		aerospike.ExpUnknown(),
+	)
+	conflictingClear := aerospike.ExpUnknown()
+
+	if lanes {
+		conflictingSet = aerospike.ExpUnknown()
+		conflictingClear = aerospike.ExpCond(dahExists, aerospike.ExpNilValue(), aerospike.ExpUnknown())
+	}
+
 	// Build the main conditional expression, in the same order as Lua setDeleteAtHeight.
 	// ExpCond evaluates its conditions lazily and in order, so bins are only read once the
 	// preceding branches have established they exist.
@@ -751,12 +767,7 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 		// Pagination record: no DAH change, whatever conflicting flag it was created with
 		aerospike.ExpNot(isMasterRecord), aerospike.ExpUnknown(),
 
-		// Conflicting: set DAH if absent, or raise it to the mined floor.
-		isConflicting, aerospike.ExpCond(
-			dahNotExists, newDAH,
-			hasHeights, aerospike.ExpCond(aerospike.ExpLess(existingDAH, minedFloor), minedFloor, aerospike.ExpUnknown()),
-			aerospike.ExpUnknown(),
-		),
+		isConflicting, conflictingSet,
 
 		// Master record, eligible: set if none, raise if lower, never lower
 		shouldSetDAHMaster, aerospike.ExpCond(
@@ -769,11 +780,13 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 		aerospike.ExpUnknown(),
 	)
 
-	// Clear: a master record, not preserved, not conflicting, not eligible, with a DAH present.
+	// Clear: a master record, not preserved, with a DAH present, that is neither conflicting nor
+	// eligible; at lanes a conflicting one too. A pagination record is excluded before the
+	// conflicting test, since it keeps the flag its create wrote.
 	clearExp := aerospike.ExpCond(
 		aerospike.ExpNot(preserveUntilNotSet), aerospike.ExpUnknown(),
-		isConflicting, aerospike.ExpUnknown(),
 		aerospike.ExpNot(isMasterRecord), aerospike.ExpUnknown(),
+		isConflicting, conflictingClear,
 		shouldSetDAHMaster, aerospike.ExpUnknown(),
 		dahExists, aerospike.ExpNilValue(),
 		aerospike.ExpUnknown(),

@@ -70,6 +70,13 @@ var prometheusUtxoDAHClearedUnmined = promauto.NewCounter(prometheus.CounterOpts
 	Help: "Total number of records whose deleteAtHeight was cleared because they are unmined",
 })
 
+// prometheusUtxoDAHClearedLosers counts records, masters and pages, whose deleteAtHeight the pruner
+// cleared because their transaction lost a double spend and utxostore_laneMigration lanes keeps it.
+var prometheusUtxoDAHClearedLosers = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "utxo_pruner_dah_cleared_losers_total",
+	Help: "Total number of records whose deleteAtHeight was cleared because their transaction lost a double spend and utxostore_laneMigration lanes keeps it",
+})
+
 var (
 	prometheusMetricsInitOnce                 sync.Once
 	prometheusUtxoCleanupBatch                prometheus.Histogram
@@ -188,15 +195,16 @@ type Service struct {
 	laneJudgeDeadline atomic.Pointer[time.Time]
 	laneBudgetLogged  atomic.Bool
 	// laneGate is set at utxostore_laneMigration rows and lanes, where a record today deletes goes
-	// only when the lane rule deletes it too or it is a conflict loser (lane_gate.go).
+	// only when the lane rule deletes it too or it is a conflict loser (lane_gate.go). At lanes
+	// dropUnminedRecords takes the losers out first.
 	// laneIndexWaitUntil ends the current
 	// pass's wait for the lane index's tip (waitLaneIndex).
 	laneGate           bool
 	laneIndexWaitUntil atomic.Pointer[time.Time]
 	// unminedSinceStale is set at utxostore_laneMigration lanes, where the mined write that clears a
 	// record's unminedSince is to stop, so the bin no longer says a record is unmined:
-	// dropUnminedRecords protects nothing on it, clearUnminedDAH clears nothing, and the lane gate
-	// alone keeps an unmined record.
+	// dropUnminedRecords protects nothing on it, and the lane gate alone keeps an unmined record.
+	// At lanes it holds back the double spend losers instead, and clearUnminedDAH clears theirs.
 	unminedSinceStale bool
 }
 
@@ -508,7 +516,8 @@ func (s *Service) partitionWorker(
 
 	// Fetch bins based on defensive mode
 	// Note: DeleteAtHeight is only used in query filter (server-side), not in processing logic
-	// UnminedSince and Conflicting are needed to protect currently-unmined records (see dropUnminedRecords).
+	// UnminedSince and Conflicting are needed to protect currently-unmined records, and at lanes double
+	// spend losers (see dropUnminedRecords).
 	// The inputs bin is not scanned: nothing reads a record's inputs to update its parents any more, and
 	// an external record reads them from its blob.
 	stmt.BinNames = s.queryBinNames()
@@ -864,7 +873,7 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 // processRecordChunkWith is processRecordChunk handing the lane rule's judging to judger, inline when
 // judger is nil. At utxostore_laneMigration rows and lanes the lane rule judges the chunk before its
 // delete batch instead, and a record today deletes goes only when the lane rule allows it too or it
-// is a conflict loser (lane_gate.go).
+// is a conflict loser, which at lanes is kept before it (lane_gate.go).
 func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32, chunk []*aerospike.Result, judger *laneJudger) (int, int, error) {
 	if len(chunk) == 0 {
 		return 0, 0, nil
@@ -884,8 +893,9 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 		return 0, len(chunk), nil
 	}
 
-	// Do not delete a record that is currently unmined, unless it is conflicting. Counted separately
-	// from the defensive skip count. At rows and lanes a page goes only with its master.
+	// Do not delete a record that is currently unmined, unless it is conflicting, nor at lanes a
+	// conflicting one, which lost a double spend. The unmined ones are counted apart from the
+	// defensive skip count. At rows and lanes a page goes only with its master.
 	chunk, _, clears := s.dropUnminedRecords(chunk, s.laneGate)
 	s.clearUnminedDAH(ctx, clears)
 
@@ -1180,15 +1190,17 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 
 // dropUnminedRecords removes from the chunk every record that is currently unmined (unminedSince set)
 // and not conflicting, and returns the remaining records plus the number dropped. At
-// utxostore_laneMigration lanes (unminedSinceStale) it drops and clears nothing on unminedSince; it
-// still holds back pagination records as described below, and the lane gate judges the rest.
+// utxostore_laneMigration lanes (unminedSinceStale) it removes the double spend losers (conflicting)
+// instead, whatever their unminedSince, and does not count them. At every step it holds back
+// pagination records as described below.
 //
 // This is defence in depth, not a guarantee. A transaction marked unmined by
 // MarkTransactionsOnLongestChain(false) keeps its deleteAtHeight, so the DAH query can return it.
-// Deleting it would lose a transaction that may be mined again. Conflicting transactions get a DAH
-// while unmined and must stay prunable. The state is read from the query stream and the deletes are
-// unconditional, so a transaction that becomes unmined between the query and the delete can still be
-// deleted. TTL-based deletion (utxoSetTTL) is likewise not covered once a record has been touched.
+// Deleting it would lose a transaction that may be mined again. Below lanes conflicting transactions
+// get a DAH while unmined and must stay prunable. The state is read from the query stream and the
+// deletes are unconditional, so a transaction that becomes unmined between the query and the delete
+// can still be deleted. TTL-based deletion (utxoSetTTL) is likewise not covered once a record has
+// been touched.
 //
 // A record protected on positive evidence (not on an uncertain read) is returned in clears so that
 // its deleteAtHeight, and that of its pagination records, can be cleared with clearUnminedDAH. That
@@ -1201,29 +1213,33 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 //
 // Pagination records of large transactions carry their own deleteAtHeight but have no unminedSince bin,
 // so they are judged by their master record, which is read in one batch. Otherwise the pagination
-// records would be deleted from under a protected master. The page is kept whenever the answer is
-// uncertain (batch failure, per-record error other than key-not-found, empty result, key build error);
-// the next prune cycle retries it. A page whose master does not exist (orphan) is deleted.
+// records would be deleted from under a protected master. A page keeps the conflicting flag its create
+// wrote, which setConflicting changes only on the master, so at lanes only the master's flag counts.
+// The page is kept whenever the answer is uncertain (batch failure, per-record error other than
+// key-not-found, empty result, key build error); the next prune cycle retries it. A page whose master
+// does not exist (orphan) is deleted.
 //
 // With followMaster, at utxostore_laneMigration rows and lanes, a page whose master exists is dropped
 // too, with no write and not counted: it goes only with its master's delete, which takes its pages by
 // key, so a master the lane rule keeps never loses a page.
 //
 // At lanes (unminedSinceStale) a record keeps the unminedSince its create wrote once the mined
-// write stops, so nothing is protected on it and nothing returned for clearUnminedDAH: the lane
-// gate keeps an unmined record and pushes its delete height back, where a clear here would erase
-// the height its last spend set.
+// write stops, so nothing is protected on it: the lane gate keeps an unmined record and pushes its
+// delete height back, where a clear here would erase the height its last spend set. A double spend
+// loser is kept instead, since a later block may mine it and its children already carry its lane
+// position. It is returned in clears, which removes a delete height stamped on it before lanes kept
+// losers, or by a server that ignores the rule.
 func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster bool) ([]*aerospike.Result, int, []*dahClear) {
 	isProtected := func(bins aerospike.BinMap) bool {
+		conflicting, _ := bins[s.fieldConflicting].(bool)
+
 		if s.unminedSinceStale {
-			return false
+			return conflicting
 		}
 
 		if v, ok := bins[s.fieldUnminedSince]; !ok || v == nil {
 			return false
 		}
-
-		conflicting, _ := bins[s.fieldConflicting].(bool)
 
 		return !conflicting
 	}
@@ -1237,11 +1253,24 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 
 	protected := make([]bool, len(chunk))
 	dropped := 0
-	following := 0 // pages dropped to follow their master, not counted in dropped
+	uncounted := 0 // held back but not counted in dropped: losers, and pages that follow their master
 
 	protect := func(i int) {
 		protected[i] = true
 		dropped++
+	}
+
+	// protectFound holds back a record isProtected answered true for. At lanes that is a loser, not an
+	// unmined record.
+	protectFound := func(i int) {
+		if s.unminedSinceStale {
+			protected[i] = true
+			uncounted++
+
+			return
+		}
+
+		protect(i)
 	}
 
 	clearsByMaster := make(map[string]*dahClear)
@@ -1277,7 +1306,7 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 
 		if extraRecs, isMaster := bins[s.fieldTotalExtraRecs]; isMaster {
 			if isProtected(bins) {
-				protect(i)
+				protectFound(i)
 
 				var pageKeys []*aerospike.Key
 
@@ -1317,17 +1346,20 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 			continue
 		}
 
-		if isProtected(bins) {
-			protect(i)
+		isOwnMaster := bytes.Equal(masterKey.Digest(), rec.Record.Key.Digest())
 
-			if bytes.Equal(masterKey.Digest(), rec.Record.Key.Digest()) {
+		// At lanes a page's own conflicting flag says nothing, so only a master is judged on its bins.
+		if (isOwnMaster || !s.unminedSinceStale) && isProtected(bins) {
+			protectFound(i)
+
+			if isOwnMaster {
 				addClear(rec.Record.Key) // legacy master
 			}
 
 			continue
 		}
 
-		if bytes.Equal(masterKey.Digest(), rec.Record.Key.Digest()) {
+		if isOwnMaster {
 			continue // this record is the master and is not protected
 		}
 
@@ -1357,15 +1389,13 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 					keep = !(errors.As(r.err, &asErr) && asErr.Matches(types.KEY_NOT_FOUND_ERROR))
 				case r.record == nil || r.record.Bins == nil:
 					keep = true // neither an error nor a record: ambiguous
-				default:
-					keep = isProtected(r.record.Bins)
-					if keep {
-						// positively unmined: the master and this page lose their DAH
-						addClear(p.masterKey, chunk[p.idx].Record.Key)
-					} else if followMaster {
-						protected[p.idx] = true
-						following++
-					}
+				case isProtected(r.record.Bins):
+					// positively unmined, or at lanes a loser: the master and this page lose their DAH
+					protectFound(p.idx)
+					addClear(p.masterKey, chunk[p.idx].Record.Key)
+				case followMaster:
+					protected[p.idx] = true
+					uncounted++
 				}
 			}
 
@@ -1375,7 +1405,7 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 		}
 	}
 
-	if dropped+following == 0 {
+	if dropped+uncounted == 0 {
 		return chunk, 0, nil
 	}
 
@@ -1383,7 +1413,7 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster boo
 		prometheusUtxoRecordsSkippedUnmined.Add(float64(dropped))
 	}
 
-	kept := make([]*aerospike.Result, 0, len(chunk)-dropped-following)
+	kept := make([]*aerospike.Result, 0, len(chunk)-dropped-uncounted)
 	for i, rec := range chunk {
 		if !protected[i] {
 			kept = append(kept, rec)
@@ -1500,11 +1530,13 @@ func versionedPageWritePolicy(version int64) *aerospike.BatchWritePolicy {
 // maxChildDAHPagesPerBatch (stores/utxo/aerospike), which bounds the same kind of write.
 const maxPageClearBatch = 4096
 
-// clearUnminedDAH clears deleteAtHeight on protected unmined masters and then on their pagination
-// records, one batch each, and returns how many records actually had a DAH cleared. The master write
-// only applies while the record is still unmined, not conflicting and not preserved, so a concurrent
-// re-mine is not undone; when it is filtered out the pages are left alone too. The pages are written
-// only after their master succeeded.
+// clearUnminedDAH clears deleteAtHeight on protected masters and then on their pagination records,
+// one batch each, and returns how many records actually had a DAH cleared. The protected records are
+// the unmined ones, or at utxostore_laneMigration lanes the double spend losers, counted and logged
+// apart. The master write only applies while the record is still unmined and not conflicting, at
+// lanes still conflicting, and not preserved, so a concurrent re-mine, or a loser winning, is not
+// undone; when it is filtered out the pages are left alone too. The pages are written only after
+// their master succeeded.
 //
 // A master that has no DAH itself (it was reached through a page, or an earlier cycle cleared it)
 // is not counted, but its pages are still cleared: otherwise a page that kept its DAH would be returned
@@ -1519,6 +1551,11 @@ const maxPageClearBatch = 4096
 func (s *Service) clearUnminedDAH(ctx context.Context, clears []*dahClear) int {
 	if len(clears) == 0 || s.settings.Pruner.SkipDeletions || ctx.Err() != nil {
 		return 0
+	}
+
+	kind, counter := "unmined", prometheusUtxoDAHClearedUnmined
+	if s.unminedSinceStale {
+		kind, counter = "loser", prometheusUtxoDAHClearedLosers
 	}
 
 	// read the old DAH first so only records that had one are counted
@@ -1546,13 +1583,21 @@ func (s *Service) clearUnminedDAH(ctx context.Context, clears []*dahClear) int {
 		),
 	)
 
+	if s.unminedSinceStale {
+		// A loser that has won since the query keeps the delete height its win gave it.
+		masterPolicy.FilterExpression = aerospike.ExpAnd(
+			aerospike.ExpCond(aerospike.ExpBinExists(s.fieldConflicting), aerospike.ExpBoolBin(s.fieldConflicting), aerospike.ExpBoolVal(false)),
+			aerospike.ExpNot(aerospike.ExpBinExists(fields.PreserveUntil.String())),
+		)
+	}
+
 	masterBatch := make([]aerospike.BatchRecordIfc, len(clears))
 	for i, c := range clears {
 		masterBatch[i] = aerospike.NewBatchWrite(masterPolicy, c.masterKey, masterOps...)
 	}
 
 	if err := s.batchOperate(masterBatch); err != nil {
-		s.logger.Errorf("[pruner] failed to clear deleteAtHeight of %d unmined records, retrying next cycle: %v", len(clears), err)
+		s.logger.Errorf("[pruner] failed to clear deleteAtHeight of %d %s records, retrying next cycle: %v", len(clears), kind, err)
 		return 0
 	}
 
@@ -1565,7 +1610,7 @@ func (s *Service) clearUnminedDAH(ctx context.Context, clears []*dahClear) int {
 		if br.Err != nil {
 			var asErr aerospike.Error
 			if errors.As(br.Err, &asErr) && asErr.Matches(types.FILTERED_OUT, types.KEY_NOT_FOUND_ERROR) {
-				continue // re-mined, conflicting, preserved or gone: leave it alone
+				continue // re-mined, conflicting (at lanes, no longer), preserved or gone: leave it alone
 			}
 
 			failed++
@@ -1632,16 +1677,16 @@ func (s *Service) clearUnminedDAH(ctx context.Context, clears []*dahClear) int {
 	}
 
 	if failed > 0 {
-		s.logger.Errorf("[pruner] failed to clear deleteAtHeight of %d unmined records, retrying next cycle", failed)
+		s.logger.Errorf("[pruner] failed to clear deleteAtHeight of %d %s records, retrying next cycle", failed, kind)
 	}
 
 	if missing > 0 {
-		s.logger.Warnf("[pruner] %d pagination records of unmined transactions were already deleted (first key digests: %v)", missing, missingPages)
+		s.logger.Warnf("[pruner] %d pagination records of %s transactions were already deleted (first key digests: %v)", missing, kind, missingPages)
 	}
 
 	if cleared := masters + pages; cleared > 0 {
-		prometheusUtxoDAHClearedUnmined.Add(float64(cleared))
-		s.logger.Infof("[pruner] cleared deleteAtHeight of %d unmined records (%d masters, %d pagination records)", cleared, masters, pages)
+		counter.Add(float64(cleared))
+		s.logger.Infof("[pruner] cleared deleteAtHeight of %d %s records (%d masters, %d pagination records)", cleared, kind, masters, pages)
 	}
 
 	return masters + pages

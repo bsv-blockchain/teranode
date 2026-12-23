@@ -342,6 +342,50 @@ func TestCreateMinedUnspendableGetsDAH(t *testing.T) {
 		"a mined unspendable tx must be assigned deleteAtHeight = minedHeight + retention so the pruner can expire it")
 }
 
+// A transaction stored as the loser of a double spend takes a delete height on its master below
+// lanes and none at lanes, on both create routes.
+func TestCreateConflictingDAHByLaneStep(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	retention := tSettings.GetUtxoStoreSpentDeleteRetention()
+	require.Greater(t, retention, uint32(0))
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	require.NoError(t, store.SetBlockHeight(1000))
+
+	seed := uint32(700)
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+		for route, outputs := range map[string]int{"one record": 1, "paged and external": 6} {
+			seed++
+
+			t.Run(fmt.Sprintf("%s at %s", route, step), func(t *testing.T) {
+				atLaneStep(t, tSettings, step)
+
+				tx := laneParent(t, seed, outputs)
+				_, err := store.Create(ctx, tx, 1000, utxo.WithConflicting(true), utxo.WithLanePosition(lane.Pack(7, uint64(seed))))
+				require.NoError(t, err)
+
+				dah, ok := recordBin(t, client, store, tx, 0, fields.DeleteAtHeight)
+
+				if step == settings.LaneMigrationLanes {
+					require.False(t, ok, "no delete height, has %v", dah)
+				} else {
+					require.Equal(t, int(1000+retention), dah)
+				}
+
+				if outputs > 4 {
+					page, ok := recordBin(t, client, store, tx, 1, fields.DeleteAtHeight)
+					require.False(t, ok, "a create stamps no page, has %v", page)
+				}
+			})
+		}
+	}
+}
+
 func TestStore_StoreTransactionExternally(t *testing.T) {
 	t.Parallel()
 

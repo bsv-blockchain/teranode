@@ -13,12 +13,14 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -202,6 +204,8 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		fateBehind = "behind"
 		fateFailed = "push failed"
 		fateWould  = "would push"
+		// fateKeptLoser: a conflict loser at lanes, taken out before the gate, its delete height cleared.
+		fateKeptLoser = "kept loser"
 	)
 
 	backfillSentinel := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
@@ -242,6 +246,9 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			lanes: lanereader.PruneCannotJudge, reason: lanereader.ReasonCoinbase, fate: fatePush},
 		{name: "conflict loser", bins: aerospike.BinMap{totalExtra: 0, unmined: 3, conflicting: true, lanePos: signed(laneUnminedParent), spent: 0},
 			lanes: lanereader.PruneKeep, reason: lanereader.ReasonConflicting, fate: fateDelete},
+		{name: "conflict loser at lanes", step: settings.LaneMigrationLanes,
+			bins:  aerospike.BinMap{totalExtra: 0, unmined: 3, conflicting: true, lanePos: signed(laneUnminedParent), spent: 0},
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonConflicting, fate: fateKeptLoser},
 		{name: "paged parent, page settled", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)}, lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "paged parent, page spender unmined", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
@@ -323,7 +330,12 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 				}
 			}
 
-			verdicts := laneVerdicts(t, lanereader.PruneDelete, c.lanes, c.reason)
+			today := lanereader.PruneDelete
+			if c.fate == fateKeptLoser {
+				today = lanereader.PruneKeep
+			}
+
+			verdicts := laneVerdicts(t, today, c.lanes, c.reason)
 			pushed := lanePushbacks(t, c.reason, lanereader.PushbackPushed)
 			failed := lanePushbacks(t, c.reason, lanereader.PushbackFailed)
 			behind := lanePushbacks(t, c.reason, lanereader.PushbackIndexBehind)
@@ -341,7 +353,7 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 
 			processed, skipped, err := svc.processRecordChunk(ctx, height, []*aerospike.Result{parent})
 			require.NoError(t, err)
-			require.Equal(t, verdicts+1, laneVerdicts(t, lanereader.PruneDelete, c.lanes, c.reason), "the verdict")
+			require.Equal(t, verdicts+1, laneVerdicts(t, today, c.lanes, c.reason), "the verdict")
 
 			deleted := rec.deleted[string(parent.Record.Key.Digest())]
 			written := rec.written[string(parent.Record.Key.Digest())]
@@ -382,9 +394,14 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 				require.False(t, deleted)
 				require.Empty(t, rec.written, "nothing is written; the next pass judges it again")
 				require.Equal(t, pushed, lanePushbacks(t, c.reason, lanereader.PushbackPushed))
+			case fateKeptLoser:
+				require.False(t, deleted)
+				require.Equal(t, []string{string(parent.Record.Key.Digest())}, rec.writes, "its delete height is cleared, with no push-back")
+				require.Zero(t, processed)
+				require.Zero(t, skipped)
 			}
 
-			if c.fate != fateDelete {
+			if c.fate != fateDelete && c.fate != fateKeptLoser {
 				require.Zero(t, processed)
 				require.Equal(t, 1, skipped, "a kept record counts skipped")
 			}
@@ -731,9 +748,9 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 	return dah, version
 }
 
-// A real pass at rows, and at lanes where every master keeps unminedSince: settled records, a loser
-// and an orphan page go; an unmined parent and a paged parent with an unmined spender stay, pushed to
-// the pass's height plus the lane depth, a page with the version the query read and a master the next.
+// A real pass at rows, and at lanes where every master keeps unminedSince: settled records and an
+// orphan page go; unmined and unsettled parents stay, pushed to the pass's height plus the lane depth.
+// A conflict loser goes at rows; at lanes it stays and loses its delete height, its page too.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
 		t.Run(string(step), func(t *testing.T) {
@@ -757,12 +774,17 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			keptMaster := put("kept paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
 			keptPage := put("kept paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)})
 			goneMaster := put("deleted paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
-			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
+			// A page keeps the conflicting flag its create wrote; this master has since won.
+			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled), fields.Conflicting.String(): true})
 			orphan := put("orphan", 1, aerospike.BinMap{spent: 0})
 			unminedParent := put("unmined parent", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)}))
 			loser := put("loser", 0, aerospike.BinMap{totalExtra: 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
 				lanePos: signed(laneUnminedParent), spent: 0})
+			loserMaster := put("paged loser", 0, aerospike.BinMap{totalExtra: 1, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
+				lanePos: signed(laneUnminedParent), spent: 0})
+			loserPage := put("paged loser", 1, aerospike.BinMap{spent: 0})
 
+			cleared := testutil.ToFloat64(prometheusUtxoDAHClearedLosers)
 			pushed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed)
 			parentPushed := lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed)
 
@@ -772,11 +794,37 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			_, err := service.Prune(ctx, 5, "<test-hash>")
 			require.NoError(t, err)
 
-			for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan, "conflict loser": loser} {
+			for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": goneMaster, "its page": gonePage, "orphan page": orphan} {
 				exists, eerr := client.Exists(nil, key)
 				require.NoError(t, eerr)
 				require.False(t, exists, name)
 			}
+
+			for name, key := range map[string]*aerospike.Key{"conflict loser": loser, "paged loser": loserMaster, "its page": loserPage} {
+				exists, eerr := client.Exists(nil, key)
+				require.NoError(t, eerr)
+				require.Equal(t, step == settings.LaneMigrationLanes, exists, name)
+
+				if exists {
+					dah, version := dahOf(t, client, key)
+					require.Equal(t, -1, dah, name)
+					require.Positive(t, version, name)
+				}
+			}
+
+			// The page carries its master's version. A master and page in different chunks clear it twice.
+			if step == settings.LaneMigrationLanes {
+				_, masterVersion := dahOf(t, client, loserMaster)
+				_, pageVersion := dahOf(t, client, loserPage)
+				require.Equal(t, masterVersion, pageVersion)
+			}
+
+			wantCleared := 0.0
+			if step == settings.LaneMigrationLanes {
+				wantCleared = 3
+			}
+
+			require.Equal(t, wantCleared, testutil.ToFloat64(prometheusUtxoDAHClearedLosers)-cleared)
 
 			// The master's write bumps its version; its page takes the version the query read, none, so 0.
 			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}, unminedParent: {5 + 288, 1}} {
@@ -797,6 +845,55 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			require.Zero(t, n)
 		})
 	}
+}
+
+// At lanes the loser clear writes only while the master still reads conflicting and is not preserved,
+// so a win since the query keeps the delete height it gave, and its pages are left alone.
+func TestLanesLoserClearIsFilteredOnAerospike(t *testing.T) {
+	service, client, put := gateOnAerospikeAt(t, settings.LaneMigrationLanes)
+
+	conflicting, totalExtra := fields.Conflicting.String(), fields.TotalExtraRecs.String()
+	dahBin := fields.DeleteAtHeight.String()
+
+	won := put("won since the query", 0, aerospike.BinMap{totalExtra: 1, conflicting: true})
+	wonPage := put("won since the query", 1, aerospike.BinMap{})
+
+	// The record as the delete-at-height query hands it over.
+	stale, err := client.Get(nil, won, service.queryBinNames()...)
+	require.NoError(t, err)
+
+	require.NoError(t, client.PutBins(nil, won, aerospike.NewBin(conflicting, false), aerospike.NewBin(dahBin, 400)))
+
+	cleared := testutil.ToFloat64(prometheusUtxoDAHClearedLosers)
+
+	_, _, chunkErr := service.processRecordChunk(context.Background(), 5, []*aerospike.Result{{Record: stale}})
+	require.NoError(t, chunkErr)
+
+	dah, version := dahOf(t, client, won)
+	require.Equal(t, [2]int{400, -1}, [2]int{dah, version}, "the winner")
+
+	pageDAH, _ := dahOf(t, client, wonPage)
+	require.Equal(t, 5, pageDAH, "the winner's page")
+
+	// A master with no conflicting bin, or preserved, is filtered out rather than failing. A service
+	// of its own counts the errors: the started one's logger is read by its goroutines.
+	logger := &errorCountLogger{Logger: ulogger.TestLogger{}}
+	counting, newErr := NewService(service.settings, Options{Logger: logger, Client: client, ExternalStore: memory.New(),
+		Namespace: "test", Set: "test", IndexWaiter: &MockIndexWaiter{Client: client, Namespace: "test", Set: "test"}})
+	require.NoError(t, newErr)
+
+	noFlag := put("no conflicting bin", 0, aerospike.BinMap{totalExtra: 0})
+	preserved := put("preserved loser", 0, aerospike.BinMap{totalExtra: 0, conflicting: true, fields.PreserveUntil.String(): 500})
+
+	require.Zero(t, counting.clearUnminedDAH(context.Background(), []*dahClear{{masterKey: noFlag}, {masterKey: preserved}}))
+	require.Zero(t, logger.errors)
+
+	for _, key := range []*aerospike.Key{noFlag, preserved} {
+		dah, _ = dahOf(t, client, key)
+		require.Equal(t, 5, dah)
+	}
+
+	require.Equal(t, cleared, testutil.ToFloat64(prometheusUtxoDAHClearedLosers))
 }
 
 // A push-back applies only while the master's height is due and its version unchanged, so a store

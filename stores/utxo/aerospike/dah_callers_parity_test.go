@@ -158,6 +158,9 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 	txKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), fx.tx.TxIDChainHash().CloneBytes())
 	require.NoError(t, err)
 
+	// extra are bins a case puts on the record besides.
+	var extra []*aerospike.Bin
+
 	// unminedSpent writes a fully spent record that no block mined, which only lanes stamps.
 	run := func(t *testing.T, eligible bool, dah *int, want *int, unminedSpent ...settings.LaneMigration) {
 		cleanDB(t, client)
@@ -186,7 +189,7 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 			atLaneStep(t, tSettings, step)
 		}
 
-		require.NoError(t, client.PutBins(wp, txKey, bins...))
+		require.NoError(t, client.PutBins(wp, txKey, append(bins, extra...)...))
 
 		require.Eventually(t, func() bool {
 			require.NoError(t, store.ProcessExpiredPreservations(ctx, currentHeight))
@@ -216,6 +219,32 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 	t.Run("unmined, fully spent at lanes -> set", func(t *testing.T) {
 		run(t, false, nil, dahParityInt(int(currentHeight)+100), settings.LaneMigrationLanes)
 	})
+
+	// A transaction that lost a double spend: stamped below lanes, never at lanes.
+	conflicting := aerospike.NewBin(fields.Conflicting.String(), true)
+
+	for _, c := range []struct {
+		name  string
+		step  settings.LaneMigration
+		extra []*aerospike.Bin
+		dah   *int
+		want  *int
+	}{
+		{name: "conflicting, DAH absent at shadow -> set", step: settings.LaneMigrationShadow, want: dahParityInt(int(currentHeight) + 100)},
+		{name: "conflicting, DAH absent at lanes -> stays absent", step: settings.LaneMigrationLanes},
+		{name: "conflicting, stale DAH at shadow -> kept", step: settings.LaneMigrationShadow, dah: dahParityInt(5), want: dahParityInt(5)},
+		{name: "conflicting, stale DAH at lanes -> cleared", step: settings.LaneMigrationLanes, dah: dahParityInt(5)},
+		// Without totalExtraRecs the record is a page, which keeps the flag its create wrote.
+		{name: "conflicting page, stale DAH at lanes -> untouched", step: settings.LaneMigrationLanes, dah: dahParityInt(5), want: dahParityInt(5),
+			extra: []*aerospike.Bin{aerospike.NewBin(fields.TotalExtraRecs.String(), nil)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			extra = append([]*aerospike.Bin{conflicting}, c.extra...)
+			defer func() { extra = nil }()
+
+			run(t, false, c.dah, c.want, c.step)
+		})
+	}
 }
 
 // atLaneStep runs the rest of the test at the lane migration step, off when empty, and restores
@@ -480,6 +509,77 @@ func TestLanesDAHOtherWriters(t *testing.T) {
 				rec, err := client.Get(nil, key)
 				require.NoError(t, err)
 				require.Equal(t, dahParityShow(want), dahParityShow(dahParityBinInt(rec, fields.DeleteAtHeight)))
+			})
+		}
+	}
+}
+
+// At lanes a transaction that lost a double spend takes no delete height, and one it carries is
+// cleared from the master and its pages; below lanes both are stamped as before.
+func TestSetConflictingDAHByLaneStep(t *testing.T) {
+	t.Parallel()
+
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 4 // the six outputs take a master and one page, both external
+
+	retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
+
+	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	defer cleanup()
+
+	require.NoError(t, store.SetBlockHeight(dahParitySpendHeight))
+
+	idx := 0
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		for _, stale := range []bool{false, true} {
+			idx++
+
+			t.Run(fmt.Sprintf("at %s, stale stamp %t", step, stale), func(t *testing.T) {
+				hash := dahParityCreatePaginatedTx(ctx, t, store, 100+idx)
+
+				if stale {
+					for page := range uint32(2) {
+						require.NoError(t, client.PutBins(nil, floorKey(t, store, hash, page), aerospike.NewBin(fields.DeleteAtHeight.String(), 5)))
+					}
+				}
+
+				atLaneStep(t, tSettings, step)
+
+				_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*hash}, true)
+				require.NoError(t, err)
+
+				lanes := step == settings.LaneMigrationLanes
+
+				var want *int
+
+				switch {
+				case lanes:
+				case stale:
+					want = dahParityInt(5)
+				default:
+					want = dahParityInt(dahParitySpendHeight + retention)
+				}
+
+				for page := range uint32(2) {
+					require.Eventually(t, func() bool {
+						rec, err := client.Get(nil, floorKey(t, store, hash, page))
+						require.NoError(t, err)
+
+						return dahParityShow(dahParityBinInt(rec, fields.DeleteAtHeight)) == dahParityShow(want)
+					}, 5*time.Second, 50*time.Millisecond, "record %d delete height, want %s", page, dahParityShow(want))
+				}
+
+				// A clear counts the master's version and the page takes it.
+				if lanes && stale {
+					require.Equal(t, 1, floorDAHVersion(t, client, store, hash, 0))
+					require.Equal(t, 1, floorDAHVersion(t, client, store, hash, 1))
+				}
 			})
 		}
 	}

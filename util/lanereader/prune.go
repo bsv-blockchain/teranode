@@ -12,7 +12,8 @@ import (
 // The pruner's lane rule. At utxostore_laneMigration shadow it is judged beside today's rule and
 // only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
 // says. At rows and lanes the Aerospike store makes it a second gate: a record today deletes goes
-// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides;
+// only when the lane rule deletes it too, except a conflict loser, which at rows today's rule alone
+// decides and at lanes the store keeps without acting on the verdict;
 // PruneVerdict.Fate says what it does with each. The utxoset store counts it on its journal rows at
 // shadow; at lanes it deletes an identity row on the rule alone, judging the transaction's own
 // position (Retire).
@@ -138,8 +139,8 @@ type PruneCandidate struct {
 	// ParentPos is the parent's own packed lane position, lane.None for none.
 	ParentPos uint64
 	Spenders  []PruneSpender
-	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
-	// keeps, since no main-chain block takes it.
+	// Conflicting is a conflict loser, which today deletes by its delete-at height below lanes and the
+	// lane rule keeps, since no main-chain block takes it.
 	Conflicting bool
 	// Coinbase is a coinbase parent, for the parent's ReasonCoinbase (see position).
 	Coinbase bool
@@ -173,7 +174,9 @@ const (
 
 // Fate is what v means for a parent today's rule deletes. A conflict loser follows today's rule
 // alone: the lane rule keeps one for good, since no main-chain block takes it, and today deletes it
-// at the delete height setConflicting gave it. A zero verdict, from a nil judge, is a retry.
+// at the delete height setConflicting gave it. That happens at rows: at lanes today's rule deletes
+// no loser, since the store gives it no delete height and keeps one it still carries. A zero
+// verdict, from a nil judge, is a retry.
 func (v PruneVerdict) Fate(conflicting bool) PruneFate {
 	switch {
 	case conflicting, v.Lanes == PruneDelete:

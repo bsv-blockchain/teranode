@@ -1031,11 +1031,12 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 // missing from this node's store.
 //
 // The skip is NOT proof the transaction was never conflicting. A record that aged
-// out may have been. It is only as safe as the retention ordering: a conflicting
-// record gets DAH = demotion height + 1 + UtxoStore retention (set only if no DAH
-// is set yet), a subtree blob gets DAH = blessing height + SubtreeValidation
-// retention, and demotion follows blessing. That ordering flips if
-// UtxoStore.BlockHeightRetentionAdjustment is set below
+// out may have been. The Aerospike store at utxostore_laneMigration lanes never ages
+// out a conflicting record; otherwise the skip is only as safe as the retention
+// ordering: a conflicting record gets DAH = demotion height + 1 + UtxoStore
+// retention (set only if no DAH is set yet), a subtree blob gets DAH = blessing
+// height + SubtreeValidation retention, and demotion follows blessing. That
+// ordering flips if UtxoStore.BlockHeightRetentionAdjustment is set below
 // SubtreeValidation.BlockHeightRetentionAdjustment, and blockpersister sets the
 // subtree DAH to 0 (keep forever). In those cases this path can bless what the
 // fresh path would reject.

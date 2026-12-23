@@ -78,6 +78,10 @@ var (
 	// deployment on a server build that fails a probe falls back silently otherwise.
 	prometheusAerospikeNativeRouting *prometheus.GaugeVec
 
+	// prometheusAerospikeConflictingTransactions is the size of the list ConflictingTxHashes last
+	// read at utxostore_laneMigration lanes (conflicting_index.go).
+	prometheusAerospikeConflictingTransactions prometheus.Gauge
+
 	prometheusUtxoCreateBatch              prometheus.Histogram
 	prometheusUtxoCreateBatchSize          prometheus.Histogram
 	prometheusUtxoSpendBatch               prometheus.Histogram
@@ -351,6 +355,15 @@ func _initPrometheusMetrics() {
 			Help:      "For replay_protection (spendMulti, spend and addDeletedChildren) and outpoint_only (outpoint-only spends): 1 when sent as a native mod-teranode op, 0 on the UDF or filtered-expression path. For outpoint_only_mode: 1 when the server proved on the UDF that it skips the utxo hash for outpoint-only spends",
 		},
 		[]string{"route"},
+	)
+
+	prometheusAerospikeConflictingTransactions = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "conflicting_transactions",
+			Help:      "Number of transactions in the store that lost a double spend, set at utxostore_laneMigration lanes when block validation reads the list, which happens for a block with already-checked subtrees. At lanes losers are never deleted, so it only falls when one wins",
+		},
 	)
 
 	prometheusUtxoSpendAbortInFlight = promauto.NewCounter(

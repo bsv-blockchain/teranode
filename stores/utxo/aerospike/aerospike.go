@@ -920,6 +920,17 @@ func (s *Store) deleteAtHeightFor(blockHeight uint32) (uint32, bool) {
 	return s.effectiveBlockHeight(blockHeight) + retention, true
 }
 
+// conflictingDeleteAtHeightFor is the delete height a create gives a transaction it stores as the
+// loser of a double spend. At utxostore_laneMigration lanes it gets none, so it is never pruned: a
+// later block may mine it, and its children already carry its lane position.
+func (s *Store) conflictingDeleteAtHeightFor(blockHeight uint32) (uint32, bool) {
+	if s.lanesDAH() {
+		return 0, false
+	}
+
+	return s.deleteAtHeightFor(blockHeight)
+}
+
 // reportedDeleteAtHeight returns the master record's stamped DAH when the Lua package
 // reported it with a DAHSET signal. The master's stamp is floored at its mined height,
 // so child records must take it rather than a height derived from the caller's tip. A
@@ -1811,7 +1822,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 
 		// Clear the preservation, then re-evaluate deleteAtHeight against the SAME
 		// eligibility rule as the canonical setDeleteAtHeight (mined + on the longest
-		// chain + fully spent, or conflicting). Writing the DAH bin directly here —
+		// chain + fully spent, or below lanes conflicting). Writing the DAH bin directly here —
 		// as the previous implementation did — would stamp a transaction that still
 		// has live outputs (e.g. a parent whose now-resolved mempool child spent only
 		// some of its outputs), and the DAH pruner deletes purely on that stamp, so a

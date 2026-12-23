@@ -751,7 +751,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 		}
 
 		if bItem.conflicting {
-			if dah, ok := s.deleteAtHeightFor(bItem.blockHeight); ok {
+			if dah, ok := s.conflictingDeleteAtHeightFor(bItem.blockHeight); ok {
 				putOps = append(putOps, aerospike.PutOp(aerospike.NewBin(fields.DeleteAtHeight.String(), dah)))
 			}
 		}
@@ -1656,7 +1656,7 @@ func (s *Store) storeExternallyWithLock(
 		}
 
 		if idx == 0 && bItem.conflicting {
-			if dah, ok := s.deleteAtHeightFor(bItem.blockHeight); ok {
+			if dah, ok := s.conflictingDeleteAtHeightFor(bItem.blockHeight); ok {
 				putOps = append(putOps, aerospike.PutOp(aerospike.NewBin(fields.DeleteAtHeight.String(), dah)))
 			}
 		}
