@@ -7408,6 +7408,30 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 	return nil
 }
 
+// sqliteProbeCount reads a schema probe's count with Query, which retries a transient lock; QueryRow does not.
+func sqliteProbeCount(db *usql.DB, query string) (int, error) {
+	rows, err := db.Query(query)
+	if err != nil {
+		return 0, err
+	}
+
+	defer rows.Close()
+
+	var count int
+
+	if rows.Next() {
+		if err := rows.Scan(&count); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	return count, nil
+}
+
 func createSqliteSchema(db *usql.DB) error {
 	if _, err := db.Exec(`
       CREATE TABLE IF NOT EXISTS transactions (
@@ -7515,12 +7539,12 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to migrate the block_ids table in SQLite
-	var columnCount int
-	if err := db.QueryRow(`
+	columnCount, err := sqliteProbeCount(db, `
 		SELECT COUNT(*)
 		FROM pragma_table_info('block_ids')
 		WHERE name IN ('block_height', 'subtree_idx')
-	`).Scan(&columnCount); err != nil {
+	`)
+	if err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check block_ids columns - [%+v]", err)
 	}
@@ -7552,12 +7576,12 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to migrate the inputs table (check if ON DELETE CASCADE is missing)
-	var inputsWithoutCascade int
-	if err := db.QueryRow(`
+	inputsWithoutCascade, err := sqliteProbeCount(db, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND name='inputs'
 		AND sql NOT LIKE '%ON DELETE CASCADE%'
-	`).Scan(&inputsWithoutCascade); err != nil {
+	`)
+	if err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check inputs table - [%+v]", err)
 	}
@@ -7589,12 +7613,12 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to migrate the outputs table (check if ON DELETE CASCADE is missing)
-	var outputsWithoutCascade int
-	if err := db.QueryRow(`
+	outputsWithoutCascade, err := sqliteProbeCount(db, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND name='outputs'
 		AND sql NOT LIKE '%ON DELETE CASCADE%'
-	`).Scan(&outputsWithoutCascade); err != nil {
+	`)
+	if err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check outputs table - [%+v]", err)
 	}
@@ -7623,12 +7647,12 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to add the unmined_since column to transactions table
-	var unminedSinceColumnCount int
-	if err := db.QueryRow(`
+	unminedSinceColumnCount, err := sqliteProbeCount(db, `
 		SELECT COUNT(*)
 		FROM pragma_table_info('transactions')
 		WHERE name = 'unmined_since'
-	`).Scan(&unminedSinceColumnCount); err != nil {
+	`)
+	if err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check transactions table for unmined_since column - [%+v]", err)
 	}
@@ -7644,12 +7668,12 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to add the preserve_until column to transactions table
-	var preserveUntilColumnCount int
-	if err := db.QueryRow(`
+	preserveUntilColumnCount, err := sqliteProbeCount(db, `
 		SELECT COUNT(*)
 		FROM pragma_table_info('transactions')
 		WHERE name = 'preserve_until'
-	`).Scan(&preserveUntilColumnCount); err != nil {
+	`)
+	if err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check transactions table for preserve_until column - [%+v]", err)
 	}

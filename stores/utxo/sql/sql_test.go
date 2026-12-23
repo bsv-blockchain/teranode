@@ -5108,6 +5108,16 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	tests.DeleteCompleteAndUnspendContract(t, db)
 }
 
+// schemaPool opens a new pool on the fault backend's database file. A failing createSqliteSchema
+// closes the pool it is given, so it never gets the store's own.
+func schemaPool(faults *driverFaults, retry usql.RetryConfig) (*usql.DB, *driverFaults) {
+	run := &driverFaults{connector: faults.connector}
+	pool := usql.WrapDB(sql.OpenDB(run))
+	pool.SetRetryConfig(retry)
+
+	return pool, run
+}
+
 // A failed fetch in a migration probe read as "no columns" reruns the block_ids migration, which
 // rewrites every block_height and subtree_idx as 0. Each driver call must fail the open instead.
 func TestCreateSqliteSchema_ADriverFaultIsReportedAndMigratesNothing(t *testing.T) {
@@ -5128,10 +5138,7 @@ func TestCreateSqliteSchema_ADriverFaultIsReportedAndMigratesNothing(t *testing.
 	for n := 1; ; n++ {
 		require.Less(t, n, 200, "createSqliteSchema must finish within 200 driver calls")
 
-		// A failing createSqliteSchema closes its pool, so each run opens a new one on the file.
-		run := &driverFaults{connector: faults.connector}
-		pool := usql.WrapDB(sql.OpenDB(run))
-		pool.SetRetryConfig(usql.RetryConfig{Enabled: false})
+		pool, run := schemaPool(faults, usql.RetryConfig{Enabled: false})
 
 		run.arm(n)
 		err := createSqliteSchema(pool)
@@ -5160,4 +5167,111 @@ func TestCreateSqliteSchema_ADriverFaultIsReportedAndMigratesNothing(t *testing.
 	require.NoError(t, store.db.QueryRowContext(ctx, `SELECT block_height, subtree_idx FROM block_ids`).Scan(&height, &subtreeIdx))
 	require.Equal(t, minedHeight, height)
 	require.Equal(t, minedIdx, subtreeIdx)
+}
+
+// The migration probes go through the pool's retries, so one transient lock on a probe does not
+// fail the open.
+func TestCreateSqliteSchema_ATransientLockOnAProbeIsRetried(t *testing.T) {
+	for _, tc := range []struct{ name, probe string }{
+		{name: "block_ids columns", probe: "name IN ('block_height', 'subtree_idx')"},
+		{name: "inputs cascade", probe: "type='table' AND name='inputs'"},
+		{name: "outputs cascade", probe: "type='table' AND name='outputs'"},
+		{name: "unmined_since column", probe: "name = 'unmined_since'"},
+		{name: "preserve_until column", probe: "name = 'preserve_until'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, faults, _ := faultBackends()[0].open(t)
+
+			pool, run := schemaPool(faults, usql.RetryConfig{Enabled: true, MaxAttempts: 3, BaseDelay: time.Millisecond})
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+
+			run.armQuery(tc.probe, errors.NewError("database is locked"))
+
+			require.NoError(t, createSqliteSchema(pool))
+			require.True(t, run.queryFaultFired(), "no query contained %q", tc.probe)
+		})
+	}
+}
+
+// A table created without ON DELETE CASCADE is rebuilt with it, and keeps its rows.
+func TestCreateSqliteSchema_ATableWithoutCascadeIsMigrated(t *testing.T) {
+	hashBytes := bytes.Repeat([]byte{0xab}, 32)
+
+	for _, tc := range []struct {
+		table   string
+		layout  []string
+		columns string
+		values  []any // the columns after transaction_id
+	}{
+		{
+			table: "inputs",
+			layout: []string{`CREATE TABLE inputs (
+				transaction_id             INTEGER NOT NULL REFERENCES transactions(id)
+				,idx                       INTEGER NOT NULL
+				,previous_transaction_hash BLOB NOT NULL
+				,previous_tx_idx           INTEGER NOT NULL
+				,previous_tx_satoshis      INTEGER NOT NULL
+				,previous_tx_script        BLOB
+				,unlocking_script          BLOB NOT NULL
+				,sequence_number           INTEGER NOT NULL
+				,PRIMARY KEY (transaction_id, idx)
+			)`},
+			columns: "transaction_id, idx, previous_transaction_hash, previous_tx_idx, previous_tx_satoshis, previous_tx_script, unlocking_script, sequence_number",
+			values:  []any{int64(2), hashBytes, int64(3), int64(5000), []byte{0x51}, []byte{0x52}, int64(4294967295)},
+		},
+		{
+			table: "outputs",
+			// This layout has no spending_data, which the unspent-outputs index needs. The index of
+			// that name stands in so that CREATE INDEX IF NOT EXISTS skips it and the migration runs.
+			layout: []string{`CREATE TABLE outputs (
+				transaction_id  INTEGER NOT NULL REFERENCES transactions(id)
+				,idx            INTEGER NOT NULL
+				,satoshis       INTEGER NOT NULL
+				,locking_script BLOB NOT NULL
+				,utxo_hash      BLOB NOT NULL
+				,PRIMARY KEY (transaction_id, idx)
+			)`, `CREATE INDEX px_outputs_unspent_by_parent ON outputs (transaction_id)`},
+			columns: "transaction_id, idx, satoshis, locking_script, utxo_hash",
+			values:  []any{int64(2), int64(5000), []byte{0x51}, hashBytes},
+		},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			store, faults, ctx := faultBackends()[0].open(t)
+
+			txHash := chainhash.Hash{0x01}
+			row := append([]any{int64(insertFakeTx(t, ctx, store, &txHash))}, tc.values...)
+
+			for _, statement := range append([]string{"DROP TABLE " + tc.table}, tc.layout...) {
+				_, err := store.db.ExecContext(ctx, statement)
+				require.NoError(t, err)
+			}
+
+			placeholders := make([]string, len(row))
+			for i := range row {
+				placeholders[i] = fmt.Sprintf("$%d", i+1)
+			}
+
+			_, err := store.db.ExecContext(ctx, "INSERT INTO "+tc.table+" ("+tc.columns+") VALUES ("+strings.Join(placeholders, ", ")+")", row...)
+			require.NoError(t, err)
+
+			pool, _ := schemaPool(faults, usql.RetryConfig{Enabled: false})
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+
+			require.NoError(t, createSqliteSchema(pool))
+
+			var schema string
+			require.NoError(t, store.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name=$1`, tc.table).Scan(&schema))
+			require.Contains(t, schema, "ON DELETE CASCADE")
+
+			got := make([]any, len(row))
+			dest := make([]any, len(row))
+
+			for i := range got {
+				dest[i] = &got[i]
+			}
+
+			require.NoError(t, store.db.QueryRowContext(ctx, "SELECT "+tc.columns+" FROM "+tc.table).Scan(dest...))
+			require.Equal(t, row, got)
+		})
+	}
 }
