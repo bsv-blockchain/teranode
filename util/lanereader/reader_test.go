@@ -549,7 +549,9 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		ok := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok"))
 
 		require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
+		require.Equal(t, uint64(1), r.MainView().RowsPendingBelow(empty.height+1))
 		r.rereadRows(ctx)
+		require.Zero(t, r.MainView().RowsPendingBelow(empty.height+1), "published without a tip move, for a reload that waits on it")
 		r.rereadRows(ctx)
 		require.Equal(t, 7, source.of(empty.id), "dropped once its mined step finished without rows")
 		require.InDelta(t, finished+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows")), 0)
@@ -974,6 +976,11 @@ func TestReaderFloorAnswersBelowIt(t *testing.T) {
 		s := r.Snapshot()
 		require.Equal(t, uint32(2), s.AnchorHeight())
 		require.Equal(t, 0, s.Stats().Rows)
+
+		deeper := newReader(ulogger.TestLogger{}, store, 2)
+		deeper.foldDepth = 3 // as StartConnecting sets it from a retention above the settle depth
+		follow(t, deeper)
+		require.Equal(t, uint32(1), deeper.Snapshot().AnchorHeight(), "the build anchors at the fold depth, not the settle depth")
 
 		v := r.MainView()
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(2, 11)))
@@ -2449,8 +2456,13 @@ func TestReaderFloorsStartRereadsUnfinishedBlockPastMetadataWindow(t *testing.T)
 	idx, due, _, err = r.build(t.Context(), *source.headers[tipHeight].Hash(), nil)
 	require.NoError(t, err)
 	source.metas[2].MinedSet = true
-	require.False(t, r.rereadInto(t.Context(), idx, due))
+	require.Equal(t, uint64(1), idx.Snapshot().Main().RowsPendingBelow(3), "a start from stored floors loads it")
+	require.True(t, r.rereadInto(t.Context(), idx, due))
 	require.Empty(t, due)
+	require.Zero(t, idx.Snapshot().Main().RowsPendingBelow(3))
+
+	due[2] = *source.headers[2].Hash()
+	require.False(t, r.rereadInto(t.Context(), idx, due), "a finished block read again publishes nothing")
 	require.NoError(t, idx.SetTip(*source.headers[tipHeight].Hash()))
 	state, _ = idx.Snapshot().Block(2)
 	require.Equal(t, lane.BlockNotLoaded, state)
@@ -2882,7 +2894,8 @@ func TestReaderWalkEndsAtGenesisInAFullBatch(t *testing.T) {
 }
 
 // While the source connects, the Reader is already the process's, and its parent checks count
-// not_ready; a failed connect is retried, and once one succeeds the Reader follows the chain.
+// not_ready; a failed connect is retried, and once one succeeds the Reader follows the chain, folding
+// at the UTXO store retention with its adjustment.
 func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
@@ -2891,6 +2904,7 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 	tSettings.UtxoStore.LaneReaderHoleBudget = 0
+	tSettings.GlobalBlockHeightRetention, tSettings.UtxoStore.BlockHeightRetentionAdjustment = 200, 88
 
 	t.Cleanup(func() { Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
@@ -2924,6 +2938,7 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	close(release)
 
 	require.Eventually(t, func() bool { return r.Snapshot() != nil }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, uint32(288), r.idx.Load().FoldDepth(), "the index folds at global_blockHeightRetention plus the adjustment")
 
 	requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
