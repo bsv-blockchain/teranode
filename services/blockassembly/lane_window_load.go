@@ -316,14 +316,17 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 	l.window = window
 
 	// The set is read here, while the loop that owns it waits for the load. A load that does not
-	// finish leaves nothing for clearSkippedForkReload.
-	b.skippedForkPoolableLoaded.Store(nil)
+	// finish leaves nothing for clearSkippedForkReload. The input check runs beside that loop and
+	// loads no pool, so it neither reads the set nor marks it loaded.
+	if !rc.dryRun {
+		b.skippedForkPoolableLoaded.Store(nil)
 
-	l.poolable = maps.Clone(b.skippedForkPoolable)
-	l.seen = make(map[chainhash.Hash]struct{}, len(l.poolable))
-	l.onLoaded = func() {
-		if len(l.poolable) > 0 {
-			b.skippedForkPoolableLoaded.Store(&l.poolable)
+		l.poolable = maps.Clone(b.skippedForkPoolable)
+		l.seen = make(map[chainhash.Hash]struct{}, len(l.poolable))
+		l.onLoaded = func() {
+			if len(l.poolable) > 0 {
+				b.skippedForkPoolableLoaded.Store(&l.poolable)
+			}
 		}
 	}
 

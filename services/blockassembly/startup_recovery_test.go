@@ -327,7 +327,13 @@ func TestBlockAssembly_CheckInputValidation(t *testing.T) {
 			}
 			ba := &BlockAssembler{logger: ulogger.TestLogger{}, settings: cfg, utxoStore: store, blockchainClient: mockBC}
 			ba.setBestBlockHeader(model.GenesisBlockHeader, 1)
+			// The check runs beside the main loop, so it leaves the loop's fork transaction set alone:
+			// marking it loaded would drop transactions no pool reload has read.
+			loaded := &map[chainhash.Hash]struct{}{}
+			ba.skippedForkPoolable = map[chainhash.Hash]struct{}{chainhash.HashH([]byte("skipped fork")): {}}
+			ba.skippedForkPoolableLoaded.Store(loaded)
 			count, err := ba.CheckInputValidation(t.Context())
+			require.Same(t, loaded, ba.skippedForkPoolableLoaded.Load())
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 			} else {
