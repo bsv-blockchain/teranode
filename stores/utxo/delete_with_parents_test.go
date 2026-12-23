@@ -7,9 +7,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -405,6 +407,26 @@ func TestUnspendTolerantOfMissingParents(t *testing.T) {
 		require.ErrorIs(t, UnspendTolerantOfMissingParents(ctx, s, spends), errors.ErrStorageError)
 		s.AssertNumberOfCalls(t, "Unspend", 1)
 	})
+}
+
+func TestSpendRestoreShortfallErrorAnswersForTheErrorItCarries(t *testing.T) {
+	err := error(&SpendRestoreShortfallError{Err: errors.NewProcessingError("x")})
+
+	require.ErrorIs(t, err, errors.ErrProcessing)
+	require.NotErrorIs(t, err, errors.ErrTxNotFound)
+}
+
+// A frozen output and a coinbase placeholder name no stored transaction, so the rewind must not walk them.
+func TestKnownSpendersLeavesOutTheSentinels(t *testing.T) {
+	conflictingChild, outputSpender := dwpHash(1), dwpHash(2)
+	frozen, placeholder := subtree.FrozenBytesTxHash, subtree.CoinbasePlaceholderHashValue
+
+	spenders := KnownSpenders(&meta.Data{
+		ConflictingChildren: []chainhash.Hash{placeholder, *conflictingChild},
+		SpendingDatas:       []*spendpkg.SpendingData{nil, {TxID: &frozen}, {TxID: outputSpender}},
+	})
+
+	require.Equal(t, []chainhash.Hash{*conflictingChild, *outputSpender}, spenders)
 }
 
 func TestIsNotFoundErr(t *testing.T) {

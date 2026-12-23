@@ -3015,6 +3015,22 @@ func (c *rewindChain) expireSpends() {
 	require.NoError(c.t, err)
 }
 
+// pruneBodies runs the pruner at a height where the bodies of transactions stored so far are past
+// their retention, which keeps only those of transactions marked as waiting.
+func (c *rewindChain) pruneBodies() {
+	c.t.Helper()
+
+	store, ok := utxo.As[*utxoset.Store](c.utxoStore)
+	require.True(c.t, ok)
+	require.NoError(c.t, store.SetBlockHeight(4_000))
+
+	service, err := store.GetPrunerService()
+	require.NoError(c.t, err)
+
+	_, err = service.Prune(c.ctx, 4_000, "")
+	require.NoError(c.t, err)
+}
+
 // rewind runs Rewind down to target over store.
 func (c *rewindChain) rewind(store utxo.Store) (*Stats, error) {
 	return Rewind(c.ctx, logger(), c.settings, Options{
@@ -3081,9 +3097,23 @@ func (c *rewindChain) requireNoUndoRows() {
 type offeringStore struct {
 	utxo.Store
 	unmined, conflicting []*bt.Tx
+	markNamesUnknown     bool
+	markErr              error
 }
 
 func (s *offeringStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *offeringStore) MarkTransactionsOnLongestChain(ctx context.Context, hashes []chainhash.Hash, onLongestChain bool) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
+
+	if s.markNamesUnknown {
+		hashes = append(hashes, chainhash.Hash{0x01})
+	}
+
+	return s.Store.MarkTransactionsOnLongestChain(ctx, hashes, onLongestChain)
+}
 
 func (s *offeringStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 	return &offered{txs: s.unmined}, nil
@@ -3875,8 +3905,8 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		return winner
 	}
 
-	createLoser := func(c *rewindChain, loser *bt.Tx) {
-		c.create(loser, 2_000, utxo.WithCreateOnly(), utxo.WithConflicting(true))
+	createLoser := func(c *rewindChain, loser *bt.Tx, opts ...utxo.CreateOption) {
+		c.create(loser, 2_000, append(opts, utxo.WithCreateOnly(), utxo.WithConflicting(true))...)
 	}
 
 	shortfall := &utxo.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}
@@ -3890,6 +3920,26 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		gone     []*bt.Tx
 		// parent, when set, is a deleted transaction that the kept one spends output 0 of.
 		parent *bt.Tx
+		// markNamesUnknown makes a mark call also name a transaction the store does not hold.
+		markNamesUnknown bool
+		// markErr, when set, is what a mark call returns.
+		markErr error
+	}
+
+	// minedLoser is an old loser mined in a block that the rewind deletes.
+	minedLoser := func(c *rewindChain) expected {
+		winner := takeRootLongAgo(c)
+		loser := spender(c.t, 2, outpoint{c.root, 0})
+		_, id2 := c.block(c.block1, loser)
+
+		// At lanes a block writes no block ID on its transactions.
+		if c.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			createLoser(c, loser)
+		} else {
+			createLoser(c, loser, c.minedIn(id2, 2))
+		}
+
+		return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
 	}
 
 	cases := []struct {
@@ -3988,6 +4038,21 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
 		}},
+		{name: "a loser mined in a rewound block", kept: 1, setup: minedLoser},
+		{name: "a loser mined in a rewound block, when the mark reports a missing transaction", kept: 1, setup: func(c *rewindChain) expected {
+			want := minedLoser(c)
+			want.markNamesUnknown = true
+
+			return want
+		}},
+		{name: "a loser mined in a rewound block that cannot be marked", stops: true, message: "injected mark failure", setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, loser)
+			createLoser(c, loser, c.minedIn(id2, 2))
+
+			return expected{conflicting: []*bt.Tx{loser}, markErr: errors.NewStorageError("injected mark failure"), stored: []*bt.Tx{loser, winner}}
+		}},
 		{name: "a loser with a conflicting child, reached from the transaction it spends", kept: 1, deleted: 2, purged: 2, setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
 			parent := spender(c.t, 2, outpoint{c.root, 1})
@@ -4032,7 +4097,7 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 				want := tc.setup(c)
 
 				run := func() (*Stats, error) {
-					offering := &offeringStore{Store: c.utxoStore, unmined: want.unmined, conflicting: want.conflicting}
+					offering := &offeringStore{Store: c.utxoStore, unmined: want.unmined, conflicting: want.conflicting, markNamesUnknown: want.markNamesUnknown, markErr: want.markErr}
 
 					var store utxo.Store = offering
 
@@ -4062,9 +4127,10 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 					c.requireStored(want.stored...)
 					c.requireGone(want.gone...)
 
-					data, getErr := c.utxoStore.Get(c.ctx, want.stored[0].TxIDChainHash(), utxofields.Conflicting)
+					data, getErr := c.utxoStore.Get(c.ctx, want.stored[0].TxIDChainHash(), utxofields.Conflicting, utxofields.BlockIDs)
 					require.NoError(t, getErr)
 					require.True(t, data.Conflicting, "the kept transaction stays conflicting")
+					require.Empty(t, data.BlockIDs, "the kept transaction must not name a deleted block")
 
 					_, _, spendErr := c.utxoStore.SpendAndCreate(c.ctx, spender(t, 3, outpoint{c.root, 0}), 2_000)
 					require.Error(t, spendErr, "the coin another transaction took must not be live")
@@ -4073,6 +4139,9 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, tc.kept, stats.ConflictingKept)
 					require.Zero(t, stats.TxsDeleted)
+
+					// The next rewind still needs the body of what this one kept.
+					c.pruneBodies()
 				}
 
 				// A deleted parent can be stored again, and its output spent.

@@ -7958,7 +7958,7 @@ func (stp *SubtreeProcessor) removeCoinbaseUtxos(ctx context.Context, block *mod
 		stp.logger.Errorf("[removeCoinbaseUtxos][%s] skipping tx %s, a descendant of coinbase tx %s named by its parent's spending data but not in the utxo store", block.String(), missingHashes[i].String(), block.CoinbaseTx.TxIDChainHash().String())
 	}
 
-	// unlock releases the coinbase and the given descendants, which the walk of this or an earlier attempt locked
+	// unlock releases the coinbase and the given descendants
 	unlock := func(hashes []chainhash.Hash) {
 		unlockHashes := make([]chainhash.Hash, 0, len(hashes)+1)
 		unlockHashes = append(unlockHashes, hashes...)
@@ -7990,12 +7990,22 @@ func (stp *SubtreeProcessor) removeCoinbaseUtxos(ctx context.Context, block *mod
 
 	// remove all the saved txs from the utxo store, children first: deleting a tx removes the record of
 	// what spent its outputs, so a child deleted after its parent may have no coin left to give back
-	for _, childSpendHash := range slices.Backward(savedHashes) {
+	for i, childSpendHash := range slices.Backward(savedHashes) {
 		if err = utxostore.DeleteWithParents(ctx, stp.utxoStore, &childSpendHash); err != nil {
-			// a shortfall means this delete changed nothing and a retry can fail the same way, so release the locks
+			// a shortfall means this delete changed nothing and a retry can fail the same way, so release
+			// the locks. Only the txs the walk locked and this loop has not deleted: block validation can
+			// store a deleted tx again, and that lock is not ours to clear.
 			var shortfall *utxostore.SpendRestoreShortfallError
 			if errors.As(err, &shortfall) {
-				unlock(savedHashes)
+				walked := make(map[chainhash.Hash]struct{}, len(childSpendHashes))
+				for _, hash := range childSpendHashes {
+					walked[hash] = struct{}{}
+				}
+
+				unlock(slices.DeleteFunc(slices.Clone(savedHashes[:i+1]), func(hash chainhash.Hash) bool {
+					_, ok := walked[hash]
+					return !ok
+				}))
 			}
 
 			return errors.NewProcessingError("[removeCoinbaseUtxos][%s] error deleting child spend utxo for tx %s", block.String(), childSpendHash.String(), err)
