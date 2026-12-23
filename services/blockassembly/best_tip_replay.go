@@ -1173,18 +1173,23 @@ func (b *BlockAssembler) repairHeldTxsOfGoneBlocks(ctx context.Context, gone []b
 		return err
 	}
 
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+
 	// A block that mined one of them joined the best chain during the run and could leave it
 	// again without block assembly moving onto it, so the blocks are checked again on a later
-	// run, as a readable fork block is.
+	// run, as a readable fork block is. A gone block cannot be read again, so what the lane index
+	// could not judge of it is owed to the next pool reload first, which judges it by the rows.
 	if len(onBest) > 0 {
 		for _, fb := range gone {
+			if wait, kept := b.skippedForkUnjudged[*fb.header.Hash()]; kept {
+				b.owePoolReloadFor(wait.hashes, b.subtreeProcessor.GetCurrentTxMap().Exists, atLanes)
+			}
+
 			b.endSkippedForkRun(*fb.header.Hash(), 0, false)
 		}
 
 		return nil
 	}
-
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 
 	for _, fb := range gone {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_subtree_lost").Inc()
