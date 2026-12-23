@@ -88,9 +88,10 @@ func (s *Server) newHandOff(hash chainhash.Hash, md *meta.Data, blockHeight uint
 // sweep hands the tx to block assembly and only then unlocks it, the order
 // loadUnminedTransactions uses. Each of the two steps is tried a few times in the pass. A record
 // whose announce or unlock still failed goes on a bounded in-memory list, which the next pass
-// drains before its query; the list is lost on restart, and block assembly's reload then announces
-// and unlocks the record as before. With no block assembly client configured a record that does not
-// belong to a block stays finalized and locked for that reload, and is listed only at lanes, where the
+// drains before its query; the list is lost on restart, and the record is then left to a block
+// assembly reload, which at lanes can leave it as it is (services/blockassembly/lane_window_load.go).
+// With no block assembly client configured a record that does not belong to a block stays finalized,
+// with any lock it had, for that reload, and is listed only at lanes, where the
 // sweep unlocks it once a block mines it. Runs whatever the
 // value of utxostore_useCreateFirstOrder, so records stranded before the flag was turned off still
 // heal.
@@ -1040,7 +1041,7 @@ func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 
 	if didDrop {
 		prunerCreatingSweepHandOffDropped.Inc()
-		s.logger.Warnf("[pruner][creating-sweep][%d] the retry list of %d entries is full, dropping its oldest, %s, which keeps any lock it has until block assembly reloads", blockHeight, limit, dropped.hash)
+		s.logger.Warnf("[pruner][creating-sweep][%d] the retry list of %d entries is full, dropping its oldest, %s, which keeps any lock it has and is left to a block assembly reload", blockHeight, limit, dropped.hash)
 	}
 }
 

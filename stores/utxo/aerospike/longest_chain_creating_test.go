@@ -1,6 +1,7 @@
 package aerospike_test
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -151,13 +152,16 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 			seed int
 			// finalizedElsewhere has another actor complete the record while the mark settles it.
 			finalizedElsewhere bool
-			unlockFails        bool
-			wantLocked         bool
+			// callerGone ends the caller's context once the record is complete.
+			callerGone  bool
+			unlockFails bool
+			wantLocked  bool
 		}{
 			{name: "at off it stays locked", step: settings.LaneMigrationOff, seed: 8105, wantLocked: true},
 			{name: "at shadow the mark unlocks it", step: settings.LaneMigrationShadow, seed: 8106},
 			{name: "at lanes the settle unlocks it", step: settings.LaneMigrationLanes, seed: 8107},
 			{name: "at lanes another actor completed it", step: settings.LaneMigrationLanes, seed: 8108, finalizedElsewhere: true, wantLocked: true},
+			{name: "at lanes the caller ends before the unlock", step: settings.LaneMigrationLanes, seed: 8110, callerGone: true},
 			{name: "at lanes the unlock fails", step: settings.LaneMigrationLanes, seed: 8109, unlockFails: true, wantLocked: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -185,6 +189,9 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 					putErr   error
 				)
 
+				markCtx, endCaller := context.WithCancel(ctx)
+				t.Cleanup(endCaller)
+
 				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 					for _, record := range records {
 						if udf, isUDF := record.(*aerospike.BatchUDF); isUDF && udf.FunctionName == "setLocked" && tc.unlockFails {
@@ -195,6 +202,13 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 					}
 
 					batchErr := client.BatchOperate(policy, records)
+
+					if _, isWrite := records[0].(*aerospike.BatchWrite); isWrite && tc.callerGone {
+						if rec, aErr := client.Get(nil, key, fields.Creating.String()); aErr == nil && rec.Bins[fields.Creating.String()] == nil {
+							injected.Store(true)
+							endCaller()
+						}
+					}
 
 					// The settle's read of the transaction is the one that asks for the block heights.
 					if read, isRead := records[0].(*aerospike.BatchRead); isRead && tc.finalizedElsewhere &&
@@ -209,12 +223,12 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 				})
 				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
 
-				err = store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+				err = store.MarkTransactionsOnLongestChain(markCtx, []chainhash.Hash{*hash}, true)
 
 				store.SetBatchOperateFn(nil)
 
 				require.NoError(t, putErr)
-				require.Equal(t, tc.finalizedElsewhere || tc.unlockFails, injected.Load(), "precondition: the fault of the case was injected")
+				require.Equal(t, tc.finalizedElsewhere || tc.callerGone || tc.unlockFails, injected.Load(), "precondition: the fault of the case was injected")
 
 				if tc.unlockFails {
 					require.ErrorIs(t, err, errors.ErrStorageError, "the caller is told the record may still be locked")

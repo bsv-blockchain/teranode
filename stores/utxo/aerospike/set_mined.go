@@ -1803,7 +1803,11 @@ func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingReco
 	// after the roll-forward, because a record that could not be completed may still have to be
 	// announced to block assembly, and must keep its lock until then.
 	if err == nil && completed && md.Locked && s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
-		if err = s.SetLocked(ctx, []chainhash.Hash{rec.hash}, false); err != nil {
+		// Nothing selects the record again, so the unlock runs even when the caller's context has ended.
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
+		defer cancel()
+
+		if err = s.SetLocked(unlockCtx, []chainhash.Hash{rec.hash}, false); err != nil {
 			return errors.NewStorageError("[setMined] create-first pre-flight: unlock of %s failed", rec.hash.String(), err)
 		}
 	}

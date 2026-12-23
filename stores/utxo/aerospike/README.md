@@ -501,8 +501,8 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   one that the index says is mined by then is only unlocked. A hand-off
   that fails is kept in a list in memory and tried again on later passes. That list is lost when
   the pruner process stops, and above 10000 entries its oldest is dropped. Such a record is final
-  and locked, and the sweep no longer selects it, so block assembly is not told about it: its
-  outputs stay locked until a block assembly reload unlocks it or, below `lanes`, a block mines the
+  and keeps any lock it had, and the sweep no longer selects it, so block assembly is not told about
+  it. If it was locked, its outputs stay locked until a block assembly reload unlocks it or, below `lanes`, a block mines the
   transaction. At `lanes` a reload can leave it locked; which records it reads and unlocks there is
   described in `services/blockassembly/lane_window_load.go`.
 - **setMined** — a pre-flight in `SetMinedMulti` rolls a still-creating record forward
