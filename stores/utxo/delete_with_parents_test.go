@@ -409,6 +409,13 @@ func TestUnspendTolerantOfMissingParents(t *testing.T) {
 	})
 }
 
+func TestSpendRestoreShortfallErrorAnswersForTheErrorItCarries(t *testing.T) {
+	err := error(&SpendRestoreShortfallError{Err: errors.NewProcessingError("x")})
+
+	require.ErrorIs(t, err, errors.ErrProcessing)
+	require.NotErrorIs(t, err, errors.ErrTxNotFound)
+}
+
 // A frozen output and a coinbase placeholder name no stored transaction, so the rewind must not walk them.
 func TestKnownSpendersLeavesOutTheSentinels(t *testing.T) {
 	conflictingChild, outputSpender := dwpHash(1), dwpHash(2)

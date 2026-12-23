@@ -143,10 +143,10 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 // removes the undo rows of the deleted transaction's outputs, so a child deleted later could not be
 // told from one whose undo rows expired. A conflicting transaction, txHash or one that spends it,
 // whose spent coin cannot be accounted for stays stored. For txHash the deleted block IDs are
-// trimmed from it, and countKept adds it to ConflictingKept.
+// trimmed from it and it is marked unmined, and countKept adds it to ConflictingKept.
 //
-// It returns how many transactions it deleted or trimmed, which counts the ones it deleted before
-// an error.
+// It returns how many transactions it deleted, those deleted before an error included, or 1 for a
+// txHash it only trimmed because a surviving block holds it. A kept txHash is not counted.
 func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector, countKept bool) (int, error) {
 	meta, err := e.utxoStore.Get(ctx, txHash,
 		fields.Tx,
@@ -212,6 +212,12 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 			e.logger.Warnf("keeping conflicting tx %s, a coin it wanted to spend is not accounted for: %v", txHash.String(), err)
 
 			if len(deletedHits) > 0 {
+				// In no block and not marked unmined, it would lose its body to the pruner, and the
+				// next rewind would stop on it. Marked first, so a stop in between leaves it in a block.
+				if err = e.utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*txHash}, false); err != nil && !isNotFound(err) {
+					return deleted, errors.NewStorageError("marking kept tx %s unmined", txHash.String(), err)
+				}
+
 				c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: txHash, BlockIDs: deletedHits})
 			}
 
