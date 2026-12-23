@@ -179,8 +179,8 @@ func chooseLaneProbes(nodes []string, tries int, owner func(try int) (string, in
 	return chosen, unprobed, nil
 }
 
-// laneProbeSatoshis is a probe output's amount, never zero. Per-process entropy gives a unique
-// txid, so two instances probing one cluster never share a record.
+// laneProbeSatoshis is a probe output's amount, never zero. The process id and the clock make it
+// unlikely, not impossible, that two instances probing one cluster choose the same record.
 func laneProbeSatoshis() uint64 {
 	return (uint64(os.Getpid())<<32 | uint64(time.Now().UnixNano())&0xFFFFFFFF) | 1 //nolint:gosec // entropy only
 }
