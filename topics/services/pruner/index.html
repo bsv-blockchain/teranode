@@ -8276,6 +8276,7 @@
 <p>Defensive mode adds an additional safety layer to prevent deleting parent transactions that have unstable spending children.</p>
 <p><strong>Purpose:</strong></p>
 <p>Prevent data loss by verifying that ALL spending children of a parent transaction are mined and stable (for at least <code>blockHeightRetention</code> blocks) before deleting the parent.</p>
+<p>At <code>utxostore_laneMigration=lanes</code> this child check does not run on Aerospike. The pruner's lane rule decides there: a parent goes only when it and all its recorded spenders are mined deep enough, or when its record is marked conflicting, which goes at its delete height whatever the lane rule says.</p>
 <p><strong>When to Enable:</strong></p>
 <ul>
 <li>Production environments with high transaction resubmission rates</li>

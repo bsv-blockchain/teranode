@@ -7826,7 +7826,7 @@
 <td>bool</td>
 <td>false</td>
 <td>pruner_utxoDefensiveEnabled</td>
-<td>Verify every spending child is mined and stable before deleting a parent</td>
+<td>Verify every spending child is mined and stable before deleting a parent; at <code>utxostore_laneMigration=lanes</code> it does not run on Aerospike, where the pruner's lane rule decides instead</td>
 </tr>
 <tr>
 <td>UTXODefensiveBatchReadSize</td>
@@ -8229,6 +8229,9 @@ takes longer in exchange for a stronger safety guarantee. <code>UTXODefensiveBat
 many children are verified per BatchGet, and only applies while defensive mode is on.</p>
 <p>Enable it for production environments with high transaction resubmission rates, environments with
 frequent reorgs, or wherever data integrity outweighs pruning speed.</p>
+<p>At <code>utxostore_laneMigration=lanes</code> this child check does not run on Aerospike, where the pruner's lane
+rule decides instead. A record marked conflicting goes at its delete height whatever the lane rule or
+its spenders say.</p>
 <h2 id="context-specific-configuration">Context-Specific Configuration<a class="headerlink" href="#context-specific-configuration" title="Permanent link">&para;</a></h2>
 <p>The values below are what <code>settings.conf</code> ships. Note that <code>startPruner</code> is off in <code>docker.m</code> and
 <code>operator</code>.</p>
