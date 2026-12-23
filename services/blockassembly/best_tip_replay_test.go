@@ -5069,11 +5069,17 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 				require.Len(t, block.Subtrees, 1)
 				require.NoError(t, items.blobStore.Del(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtree))
 
+				// F is given up for good, so the reload the pass owes pools Y, which the index judges once its rows land.
+				fork.landRows(t)
+
 				ba.skippedForkMarkRetryAt = time.Time{}
 				ba.processNewBlockAnnouncement(ctx)
 
 				require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is given up")
 				require.NotContains(t, ba.skippedForkUnjudged, *fork.f.Hash(), "F's entry is dropped with it")
+				require.True(t, fork.inPool(fork.y), "the pool holds Y")
+				require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+				require.Empty(t, ba.skippedForkPoolable, "the load that read Y by hash cleared it")
 
 				return
 			}
