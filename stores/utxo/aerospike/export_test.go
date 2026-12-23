@@ -346,3 +346,10 @@ func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Re
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
+
+// SetBeforeUnspendHook sets beforeUnspendHook and returns the function that clears it.
+func SetBeforeUnspendHook(hook func()) (restore func()) {
+	beforeUnspendHook = hook
+
+	return func() { beforeUnspendHook = nil }
+}

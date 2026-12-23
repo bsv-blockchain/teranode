@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
@@ -749,6 +750,20 @@ func batchedUtxosetStore(t *testing.T) utxo.Store {
 func batchedAerospikeStore(t *testing.T) utxo.Store {
 	t.Helper()
 
+	return shadowAerospikeStore(t, 1)
+}
+
+// defaultAerospikeStore is an Aerospike store at shadow with the default outputs per record.
+func defaultAerospikeStore(t *testing.T) utxo.Store {
+	t.Helper()
+
+	return shadowAerospikeStore(t, test.CreateBaseTestSettings(t).UtxoStore.UtxoBatchSize)
+}
+
+// shadowAerospikeStore is an Aerospike store at shadow that keeps utxoBatchSize outputs per record.
+func shadowAerospikeStore(t *testing.T, utxoBatchSize int) utxo.Store {
+	t.Helper()
+
 	aerospikeURL, cleanup, err := testaerospike.InitAerospikeContainer()
 	test.SkipIfContainerUnavailable(t, err)
 	require.NoError(t, err)
@@ -759,7 +774,7 @@ func batchedAerospikeStore(t *testing.T) utxo.Store {
 
 	ts := test.CreateBaseTestSettings(t)
 	ts.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-	ts.UtxoStore.UtxoBatchSize = 1
+	ts.UtxoStore.UtxoBatchSize = utxoBatchSize
 
 	s, err := utxoaerospike.New(t.Context(), ulogger.TestLogger{}, ts, u)
 	require.NoError(t, err)
@@ -1681,4 +1696,380 @@ func strictRefusals(t *testing.T, service, boundary, reason string) float64 {
 	}
 
 	return 0
+}
+
+// shedRaceWait bounds every wait of TestShedDeleteAgainstBlockCheck.
+const shedRaceWait = time.Minute
+
+// shedRaceStore runs beforeDelete ahead of the unwind's delete and afterDecorate after read number
+// fireOnRead of those that find txid, each once, so a block check can run at either point.
+type shedRaceStore struct {
+	utxo.Store
+	txid chainhash.Hash
+
+	mu            sync.Mutex
+	beforeDelete  func()
+	afterDecorate func()
+	fireOnRead    int
+	foundReads    int
+	deleteErr     error
+	reads         []string // one per BatchDecorate that asked for txid
+}
+
+// Unwrap lets the validators find the store's optional interfaces, such as its lane lease.
+func (s *shedRaceStore) Unwrap() utxo.Store { return s.Store }
+
+// take returns a hook and clears it.
+func (s *shedRaceStore) take(hook *func()) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	taken := *hook
+	*hook = nil
+
+	return taken
+}
+
+func (s *shedRaceStore) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	if f := s.take(&s.beforeDelete); f != nil {
+		f()
+	}
+
+	err := s.Store.DeleteCompleteAndUnspend(ctx, hash, spends, created)
+
+	s.mu.Lock()
+	s.deleteErr = err
+	s.mu.Unlock()
+
+	return err
+}
+
+func (s *shedRaceStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, f ...fields.FieldName) error {
+	err := s.Store.BatchDecorate(ctx, items, f...)
+
+	found := false
+
+	for _, item := range items {
+		if item.Hash != s.txid {
+			continue
+		}
+
+		answer := "missing"
+		if item.Data != nil && item.Err == nil && !item.Data.Creating {
+			answer, found = "found", true
+		}
+
+		s.mu.Lock()
+		s.reads = append(s.reads, answer)
+		s.mu.Unlock()
+	}
+
+	if !found {
+		return err
+	}
+
+	s.mu.Lock()
+	s.foundReads++
+	due := s.foundReads == s.fireOnRead
+	s.mu.Unlock()
+
+	if due {
+		if hook := s.take(&s.afterDecorate); hook != nil {
+			hook()
+		}
+	}
+
+	return err
+}
+
+// fullBlockAssembly is a block assembly that refuses every transaction because it is full.
+type fullBlockAssembly struct{ blockassembly.ClientI }
+
+func (fullBlockAssembly) Store(context.Context, *chainhash.Hash, uint64, uint64, subtreepkg.TxInpoints, uint32, uint64, []uint64) (bool, error) {
+	return false, errors.NewThresholdExceededError("block assembly queue full")
+}
+
+func (fullBlockAssembly) GetBlockAssemblyQueueStats(context.Context) (blockassembly.QueueStats, error) {
+	return blockassembly.QueueStats{}, nil
+}
+
+// startCall runs fn on its own goroutine and returns where its error arrives.
+func startCall(fn func() error) <-chan error {
+	done := make(chan error, 1)
+
+	go func() { done <- fn() }()
+
+	return done
+}
+
+// waitFor receives from ch, failing the test by name when nothing arrives in time. It may be
+// called off the test goroutine.
+func waitFor[V any](t *testing.T, ch <-chan V, what string) (V, bool) {
+	t.Helper()
+
+	select {
+	case v := <-ch:
+		return v, true
+	case <-time.After(shedRaceWait):
+		t.Errorf("timed out waiting for %s", what)
+
+		var zero V
+
+		return zero, false
+	}
+}
+
+// requirePresent requires hash to have a complete record.
+func requirePresent(t *testing.T, f *batchedFixture, hash *chainhash.Hash) {
+	t.Helper()
+
+	md, err := f.store.Get(context.Background(), hash)
+	require.NoError(t, err, "T must be present")
+	require.False(t, md.Creating, "T must not be left creating")
+}
+
+// requireSpentBy requires output vout of parent to be spent by spender.
+func requireSpentBy(t *testing.T, f *batchedFixture, parent *bt.Tx, vout uint32, spender *chainhash.Hash, msg string) {
+	t.Helper()
+
+	utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[vout], vout)
+	require.NoError(t, err)
+
+	resp, err := f.store.GetSpend(context.Background(), &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: vout, UTXOHash: utxoHash})
+	require.NoError(t, err, msg)
+	require.NotNil(t, resp.SpendingData, msg)
+	require.Equal(t, *spender, *resp.SpendingData.TxID, msg)
+}
+
+type shedRoute int
+
+const (
+	shedRouteLevel shedRoute = iota
+	shedRouteBatched
+	shedRoutePeerSubtree
+	shedRouteFromBlock // CheckSubtreeFromBlock, which ignores locks
+)
+
+type shedOrder int
+
+const (
+	shedCheckFirst shedOrder = iota
+	shedDeleteBetween
+	shedChildOnly
+)
+
+// A transaction that a block check accepted must survive the unwind of another validator that was
+// refused by block assembly: deleted under an accepted block, the block cannot be recorded mined.
+func TestShedDeleteAgainstBlockCheck(t *testing.T) {
+	type shedCase struct {
+		name  string
+		store func(t *testing.T) utxo.Store
+		route shedRoute
+		order shedOrder
+		read  int // which read that finds T releases the delete, in the delete-between order
+	}
+
+	cases := make([]shedCase, 0, 19)
+
+	for _, backend := range []struct {
+		name  string
+		store func(t *testing.T) utxo.Store
+	}{
+		{"utxoset", batchedUtxosetStore},
+		{"aerospike", defaultAerospikeStore},
+	} {
+		for _, route := range []struct {
+			name  string
+			route shedRoute
+		}{
+			{"level path", shedRouteLevel},
+			{"batched path", shedRouteBatched},
+			{"peer subtree", shedRoutePeerSubtree},
+		} {
+			prefix := backend.name + "/" + route.name + "/"
+			cases = append(cases,
+				shedCase{prefix + "check before the delete", backend.store, route.route, shedCheckFirst, 0},
+				shedCase{prefix + "delete between the check's read and its answer", backend.store, route.route, shedDeleteBetween, 1})
+
+			// A block check of a whole block reads T a second time, subtree by subtree.
+			if route.route != shedRoutePeerSubtree {
+				cases = append(cases, shedCase{prefix + "delete between the check's second read and its answer", backend.store, route.route, shedDeleteBetween, 2})
+			}
+		}
+
+		cases = append(cases, shedCase{backend.name + "/subtree from a block/child in a subtree without T", backend.store, shedRouteFromBlock, shedChildOnly, 0})
+	}
+
+	cases = append(cases, shedCase{"aerospike, extra records/level path/check before the delete", batchedAerospikeStore, shedRouteLevel, shedCheckFirst, 0})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := blockchain.FSMStateRUNNING
+			if tc.route == shedRouteBatched {
+				state = blockchain.FSMStateCATCHINGBLOCKS
+			}
+
+			var race *shedRaceStore
+
+			f := newBatchedFixtureWithParams(t, state, func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{
+				store: func(t *testing.T) utxo.Store {
+					race = &shedRaceStore{Store: tc.store(t)}
+
+					return race
+				},
+				settings: func(s *settings.Settings) { s.SubtreeValidation.BatchMissingTransactions = true },
+			})
+
+			shedSettings := *f.server.settings
+			shedSettings.BlockAssembly.Disabled = false
+			// Both hooks run inside the unwind's budget.
+			shedSettings.Validator.ShedUnwindTimeout = 3 * shedRaceWait
+
+			shedding, err := validator.New(t.Context(), ulogger.TestLogger{}, &shedSettings, race, kafka.NewKafkaAsyncProducerMock(),
+				kafka.NewKafkaAsyncProducerMock(), nil, fullBlockAssembly{}, nil)
+			require.NoError(t, err)
+
+			root := storedRoot(t, f, 1, opTrue)
+			shedTx := opTrueTx(t, 100, []*bt.Tx{root}, []uint32{0})
+			shedTx.Inputs[0].PreviousTxSatoshis = root.Outputs[0].Satoshis
+			shedTx.Inputs[0].PreviousTxScript = root.Outputs[0].LockingScript
+			race.txid = *shedTx.TxIDChainHash()
+			race.fireOnRead = tc.read
+
+			submit := func() error {
+				_, err := shedding.Validate(context.Background(), shedTx, batchedTestHeight, validator.WithSkipPolicyChecks(true))
+
+				return err
+			}
+
+			var (
+				check       func() error
+				child       *bt.Tx
+				subtreeHash *chainhash.Hash
+			)
+
+			switch tc.route {
+			case shedRoutePeerSubtree:
+				subtreeHash = storeBlock(t, f, []*bt.Tx{shedTx}, false).Subtrees[0]
+
+				peerURL, err := url.Parse("http://peer.invalid")
+				require.NoError(t, err)
+
+				check = func() error {
+					return f.server.subtreesHandler(context.Background(), time.Now(), subtreeHash, peerURL, "peer-1")
+				}
+			case shedRouteFromBlock:
+				child = opTrueTx(t, 101, []*bt.Tx{shedTx}, []uint32{0})
+				block := storeBlock(t, f, []*bt.Tx{child}, false)
+				blockHash := block.Hash()
+
+				check = func() error {
+					_, err := f.server.CheckSubtreeFromBlock(context.Background(), &subtreevalidation_api.CheckSubtreeFromBlockRequest{
+						Hash:              block.Subtrees[0][:],
+						BaseUrl:           "legacy",
+						BlockHeight:       batchedTestHeight,
+						BlockHash:         blockHash[:],
+						PreviousBlockHash: block.Header.HashPrevBlock[:],
+					})
+
+					return err
+				}
+			default:
+				// The block also holds a transaction the check has to write, which shows the path taken.
+				other := opTrueTx(t, 102, []*bt.Tx{storedRoot(t, f, 2, opTrue)}, []uint32{0})
+
+				blockBytes, err := storeBlock(t, f, []*bt.Tx{shedTx, other}, false).Bytes()
+				require.NoError(t, err)
+
+				check = func() error {
+					_, err := f.server.CheckBlockSubtrees(context.Background(), &subtreevalidation_api.CheckBlockSubtreesRequest{
+						Block:   blockBytes,
+						BaseUrl: "legacy",
+					})
+
+					return err
+				}
+			}
+
+			var (
+				checkErr, submitErr error
+				checked             bool
+			)
+
+			if tc.order == shedDeleteBetween {
+				atDelete, release, submitted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+
+				race.beforeDelete = func() {
+					close(atDelete)
+					waitFor(t, release, "the block check to read T")
+				}
+				race.afterDecorate = func() {
+					close(release)
+					waitFor(t, submitted, "the shedding Validate to finish")
+				}
+
+				go func() {
+					submitErr = submit()
+					close(submitted)
+				}()
+
+				_, ok := waitFor(t, atDelete, "the unwind to reach the delete")
+				require.True(t, ok)
+
+				checkErr, checked = waitFor(t, startCall(check), "the block check")
+				require.Nil(t, race.take(&race.afterDecorate), "the block check must have found T %d time(s)", tc.read)
+
+				_, ok = waitFor(t, submitted, "the shedding Validate to return")
+				require.True(t, ok)
+			} else {
+				race.beforeDelete = func() {
+					checkErr, checked = waitFor(t, startCall(check), "the block check run before the delete")
+				}
+
+				var ok bool
+
+				submitErr, ok = waitFor(t, startCall(submit), "the shedding Validate")
+				require.True(t, ok)
+			}
+
+			race.mu.Lock()
+			t.Logf("block check: %v; delete: %v; reads of T: %v", checkErr, race.deleteErr, race.reads)
+			race.mu.Unlock()
+
+			require.ErrorIs(t, submitErr, errors.ErrThresholdExceeded, "block assembly refuses T")
+			require.True(t, checked, "the block check must have run")
+
+			require.NoError(t, checkErr, "the block check")
+
+			if tc.order == shedChildOnly {
+				_, err := f.store.Get(context.Background(), child.TxIDChainHash())
+				require.NoError(t, err, "C must be stored")
+
+				requirePresent(t, f, shedTx.TxIDChainHash())
+				requireSpentBy(t, f, shedTx, 0, child.TxIDChainHash(), "T's output 0 must be spent by the stored child")
+
+				return
+			}
+
+			switch tc.route {
+			case shedRouteLevel:
+				require.Zero(t, f.store.multiCalls.Load(), "RUNNING takes the level path")
+			case shedRouteBatched:
+				require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint takes the batch path")
+			case shedRoutePeerSubtree:
+				require.Zero(t, f.store.multiCalls.Load())
+
+				exists, err := f.server.subtreeStore.Exists(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree)
+				require.NoError(t, err)
+				require.True(t, exists, "the peer subtree is stored as validated")
+			}
+
+			requirePresent(t, f, shedTx.TxIDChainHash())
+			requireSpentBy(t, f, root, 0, shedTx.TxIDChainHash(), "the root's output 0 must be spent by T")
+
+			_, err = f.store.SetMinedMulti(context.Background(), []*chainhash.Hash{shedTx.TxIDChainHash()},
+				utxo.MinedBlockInfo{BlockID: 9, BlockHeight: batchedTestHeight, OnLongestChain: true})
+			require.NoError(t, err, "the block records T mined")
+		})
+	}
 }

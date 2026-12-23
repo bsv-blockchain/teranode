@@ -104,6 +104,10 @@ func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 	return err
 }
 
+// beforeUnspendHook runs at the start of unspend. Tests only: it lets a test act between the last
+// read of an unwind and its reversal.
+var beforeUnspendHook func()
+
 // unspend implements the core unspend logic.
 // For each UTXO:
 //  1. Checks context cancellation
@@ -134,6 +138,10 @@ func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 // deadline-truncation case this counter exists to measure. The marker itself is
 // not a spend, so len(errs) is wrong in the other direction too.
 func (s *Store) unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) (failed int, err error) {
+	if beforeUnspendHook != nil {
+		beforeUnspendHook()
+	}
+
 	var errs []error
 
 	keepBelow, err := s.keepBelowHeight(ctx)

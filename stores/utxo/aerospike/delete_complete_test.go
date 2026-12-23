@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -742,4 +743,119 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 	requireHeld(t, ctx, store, hash)
 
 	require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "the hold drops the reversed marker with every other bin")
+}
+
+// A block's create of T that lands inside the unwind must not be left with T gone or its input
+// free: the block holds T and has to record it mined.
+func TestDeleteCompleteAndUnspendAgainstBlockCreate(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	for _, tc := range []struct {
+		name string
+		// arm has create run at one point of the next unwind.
+		arm func(t *testing.T, create func())
+	}{
+		{name: "create before the unspend", arm: func(t *testing.T, create func()) {
+			var fired atomic.Bool
+
+			// Once only: a create that fails unspends too.
+			t.Cleanup(teranode_aerospike.SetBeforeUnspendHook(func() {
+				if fired.CompareAndSwap(false, true) {
+					create()
+				}
+			}))
+		}},
+		{name: "create during the external delete", arm: func(t *testing.T, create func()) {
+			healthy := store.GetExternalStore()
+			store.SetExternalStore(&hookedDelBlobStore{Store: healthy, onDel: create})
+			t.Cleanup(func() { store.SetExternalStore(healthy) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A copy of tests.Tx with a txid of its own: the server is shared with other tests.
+			parent := uniqueTx(tests.Tx.Clone())
+
+			_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := paginatedSpendAndCreateTx(t, parent, 4, 6001, 2)
+			hash := tx.TxIDChainHash()
+			height := store.GetBlockHeight() + 1
+
+			// As the validator creates it ahead of the block assembly hand-off.
+			_, spends, err := store.SpendAndCreate(ctx, tx, height, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[4], 4)
+			require.NoError(t, err)
+
+			blockCreate := func() error {
+				_, _, err := store.SpendAndCreate(ctx, tx, height, utxo.WithIgnoreLocked(true))
+
+				return err
+			}
+
+			requireStands := func(when string) {
+				t.Helper()
+
+				got := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, hash, got), "%s: T must be present", when)
+				require.False(t, got.Creating, "%s: T must not be left creating", when)
+
+				resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 4, UTXOHash: utxoHash})
+				require.NoError(t, err)
+				require.NotNil(t, resp.SpendingData, "%s: T's input must be spent by T", when)
+				require.Equal(t, *hash, *resp.SpendingData.TxID, "%s: T's input must be spent by T", when)
+			}
+
+			done := make(chan error, 1)
+			started := false
+
+			tc.arm(t, func() {
+				started = true
+
+				go func() { done <- blockCreate() }()
+
+				// Long enough for a create the unwind does not hold back.
+				select {
+				case err := <-done:
+					done <- err
+				case <-time.After(300 * time.Millisecond):
+				}
+			})
+
+			unwindErr := store.DeleteCompleteAndUnspend(ctx, hash, spends, true)
+			require.True(t, started, "the unwind must reach the point the create is fired from")
+
+			var createErr error
+
+			select {
+			case createErr = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("timed out waiting for the block's create")
+			}
+
+			got := &meta.Data{}
+			readErr := store.GetMeta(ctx, hash, got)
+			t.Logf("unwind: %v; block create: %v; read after: %v", unwindErr, createErr, readErr)
+
+			if readErr != nil {
+				require.ErrorIs(t, readErr, errors.ErrTxNotFound)
+			}
+
+			if createErr == nil || (readErr == nil && !got.Creating) {
+				requireStands("after the unwind")
+			}
+
+			if err := blockCreate(); err != nil {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			}
+
+			requireStands("after a later block create")
+		})
+	}
 }
