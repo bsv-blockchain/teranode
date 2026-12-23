@@ -19,6 +19,7 @@ import (
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
@@ -201,7 +202,8 @@ func (s *faultyDelBlobStore) Del(ctx context.Context, key []byte, fileType filef
 // locks.
 func TestShedRollbackRefusesAChildSpendAfterItsClaim(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
 
 	fx := newShedFixture(t, store, ctx)
 
@@ -242,7 +244,8 @@ func TestShedRollbackRefusesAChildSpendAfterItsClaim(t *testing.T) {
 // record it cannot vouch for as missing without extending its life.
 func TestShedRollbackRefusals(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
 
 	fx := newShedFixture(t, store, ctx)
 	hash := fx.tx.TxIDChainHash()
@@ -305,7 +308,8 @@ func TestShedRollbackRefusals(t *testing.T) {
 // rows of the writes that did not land are also the points at which an owner can die.
 func TestShedRollbackLostAnswers(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
 
 	bound := tSettings.UtxoStore.SpendRollbackTimeout
 
@@ -384,7 +388,8 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 // of the transaction, in any order. A live claim and the hold of an ordinary attempt still refuse it.
 func TestShedRollbackResubmission(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
 
 	bound := tSettings.UtxoStore.SpendRollbackTimeout
 
@@ -517,7 +522,8 @@ func TestShedRollbackResubmission(t *testing.T) {
 // nor release the claim.
 func TestShedRollbackExpiredHolder(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
 
 	for _, step := range []string{"reversed", "hold", "release"} {
 		t.Run(step, func(t *testing.T) {
@@ -597,7 +603,8 @@ func TestShedRollbackExpiredHolder(t *testing.T) {
 // transaction reverses them under its claim.
 func TestShedRollbackBesidePartialSpends(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
-	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
 
 	for _, abandoned := range []bool{false, true} {
 		name := "beside a hold"
