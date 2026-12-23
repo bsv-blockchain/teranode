@@ -349,6 +349,7 @@ func TestCloseRetiredDiskTxMaps_ReportsRetiredMapError(t *testing.T) {
 	require.Equal(t, before+1, after, "the retired map's error must be logged and counted")
 
 	require.Empty(t, stp.diskTxMapRetired)
+	require.Empty(t, stp.diskTxMapHeld, "a map nobody reads is closed, not held")
 	require.NoError(t, retired.TakeErr(), "the retired map's own error was drained when it was closed, not left for reuse")
 }
 
