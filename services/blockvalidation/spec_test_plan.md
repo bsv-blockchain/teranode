@@ -226,7 +226,7 @@ Status codes: **C** covered, **P** partial, **G** pins a gap, **N** none. Unless
 
 | ID | Status | Evidence | Missing |
 |---|---|---|---|
-| VERDICT-001 | P | exercised piecemeal | table-driven "exactly one class with these effects" |
+| VERDICT-001 | P | `TestVerdictClassHasExactlyItsTableEffects` (full path: CORRUPT, INVALID, HEADER-FINAL, INCOMPLETE, POLICY-DECLINED, LOCAL) | HEADER-CONTEXT and CLOCK-DEFERRED rows; the optimistic path |
 | VERDICT-002 | C | same-header-different-body, subtree tx-invalid tests | gating cache after CORRUPT |
 | VERDICT-003 | C | `errors.Is(err, ErrBlockInvalid)` false checks across corrupt tests | — |
 | VERDICT-004 | C | `TestValidateBlock_BoundInvalidBody_IsPersistedInvalid`, reserved-ID tests | — |

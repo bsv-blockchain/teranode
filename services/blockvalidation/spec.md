@@ -1172,6 +1172,7 @@ flowchart TD
 - `bound_body_gate_test.go`, `parent_invalid_unbound_body_test.go`, `unbound_subtree_txinvalid_test.go`: BV-VERDICT-004, BV-VERDICT-005, BV-BODY-016
 - `store_invalid_block_reserved_id_test.go`: BV-INGRESS-013, BV-VERDICT-004
 - `TestDependencyOutageNeverMarksABlockInvalid`: BV-STARTUP-009, BV-VERDICT-008, on the full and the optimistic path; one case per call a validation makes to the blockchain client, the UTXO, subtree and transaction stores, and subtree validation
+- `TestVerdictClassHasExactlyItsTableEffects`: BV-VERDICT-001, BV-VERDICT-008, on the full path; one failure at each of the size gate, coinbase precheck, proof-of-work, checkpoint, expected-difficulty, parent-invalid and block body steps, plus one LOCAL store fault. It asserts each class's code, persist, strike, notify and retry effects. HEADER-CONTEXT and CLOCK-DEFERRED have no row
 - `setminedchan_deadlock_test.go`, `subtree_files_ready_test.go`: BV-COMMIT-006, BV-COMMIT-002
 - `unified_route_server_test.go`, `Server_unified_route_test.go`, `checkpoint_boundary_test.go` (`TestOperatorOverrideFence`): BV-QUICK-003 through BV-QUICK-006
 - `quick_validate_prebind_test.go`, `quick_validate_list_test.go` (`TestBatchList_ReplayStampsAndCreatesNothingTwice`, `TestBatchList_CancelStopsTheBackoff`, `TestBatchList_CallBoundExpiryIsARetryNotAVerdict`): BV-QUICK-009, BV-QUICK-019, BV-QUICK-018
