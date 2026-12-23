@@ -1,0 +1,363 @@
+id: ba-reorg-matrix
+name: Block assembly - invalidated tips, flip-flops, conflicting forks and a deep coinbase reorg
+description: >
+  Drives block assembly through the chain shapes it must unwind, with the wallet sending
+  throughout. (a) invalidateblock on A's tip with no sibling, A re-mines and the fleet follows;
+  reconsiderblock leaves the longer chain alone. (b) A, cut off, mines a block and invalidates
+  it at once, before or while block assembly applies it. (c) Flip-flop: A's own block is
+  reorged out by C's longer fork, then back in when B's longer chain arrives. (d) Two forks each
+  mine a different spend of the same output; the losing spend must leave every mempool.
+  (e) Above height 1000, A's isolated fork spends one of its own coinbases and loses a
+  reorg deeper than coinbase maturity to C, so block assembly must unwind a spent coinbase.
+  Every step ends converged; the run ends with chain and proof audits.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 2
+  deepFork: 103      # A's fork: 101 blocks to mature its first coinbase, then the spend
+  fee: 500
+steps:
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+    assert:
+      - check: wallet_tx_status
+        with: { txid: "${fund.txid}", arcade: MINED }
+        timeout: 180s
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  # ---- (a) invalidate the tip, no sibling ----------------------------------------------------
+
+  - name: (a) A mines the block it will invalidate
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: doomed
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: (a) A invalidates its tip
+    action: rpc
+    with: { node: A, method: invalidateblock, params: ["${doomed.last}"] }
+    assert:
+      - { check: tip_not, with: { node: A, hash: "${doomed.last}" }, timeout: 60s, message: A moved off the invalidated block }
+
+  - name: (a) A re-mines two blocks; B and C reorg onto them
+    action: mine
+    with: { node: A, blocks: 2 }
+    as: remined
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s, message: B and C left the invalidated block for A's longer chain }
+
+  - name: (a) reconsiderblock on the shorter branch changes nothing
+    action: rpc
+    with: { node: A, method: reconsiderblock, params: ["${doomed.last}"] }
+    assert:
+      - { check: tip_is, with: { node: A, hash: "${remined.last}" }, timeout: 60s }
+
+  # ---- (b) mine and invalidate at once, cut off ----------------------------------------------
+
+  - name: (b) cut A off
+    action: partition
+    with: { nodes: [A], plane: p2p, on: true }
+
+  - name: (b) A mines a block
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: flash
+
+  - name: (b) and invalidates it straight away
+    action: rpc
+    with: { node: A, method: invalidateblock, params: ["${flash.last}"] }
+
+  - name: (b) A mines on
+    action: mine
+    with: { node: A, blocks: 2 }
+
+  - name: (b) rejoin A
+    action: partition
+    with: { nodes: [A], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_not, with: { node: B, hash: "${flash.last}" }, timeout: 10s }
+
+  # ---- (c) flip-flop -------------------------------------------------------------------------
+
+  - name: (c) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: (c) A mines M1
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: m1
+    assert:
+      - { check: same_tip, with: { nodes: [A, B] }, timeout: 120s }
+
+  - name: (c) C mines a 2-block fork
+    action: mine
+    with: { node: C, blocks: 2 }
+    as: forkC
+
+  - name: (c) cut B off too (B keeps M1)
+    action: partition
+    with: { nodes: [B], plane: p2p, on: true }
+
+  - name: (c) rejoin C - A leaves its own M1 for C's fork
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: tip_is, with: { node: A, hash: "${forkC.last}" }, timeout: 180s }
+
+  - name: (c) B, alone, extends M1 to a longer chain
+    action: mine
+    with: { node: B, blocks: 3 }
+    as: chainB
+
+  - name: (c) rejoin B - A returns to M1's chain
+    action: partition
+    with: { nodes: [B], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${chainB.last}" }, timeout: 10s }
+
+  # ---- (d) a different spend of one output on each fork ---------------------------------------
+
+  - name: (d) a mature coinbase
+    action: coinbase
+    with: { node: A, height: "${tip(A) - 100}" }
+    as: cbd
+
+  - name: (d) key for spend 1
+    action: newkey
+    with: { name: "ba-reorg-d1-${cbd.txid}" }
+    as: k1
+
+  - name: (d) key for spend 2
+    action: newkey
+    with: { name: "ba-reorg-d2-${cbd.txid}" }
+    as: k2
+
+  - name: (d) spend 1
+    action: spend
+    with: { node: A, txid: "${cbd.txid}", vout: 0, key: miner, to: "${k1.name}", fee: "${fee}" }
+    as: s1
+
+  - name: (d) spend 2 of the same output
+    action: spend
+    with: { node: A, txid: "${cbd.txid}", vout: 0, key: miner, to: "${k2.name}", fee: "${fee}" }
+    as: s2
+
+  - name: (d) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: (d) spend 1 to A
+    action: submit
+    with: { target: A, tx: "${s1}" }
+
+  - name: (d) spend 2 to C
+    action: submit
+    with: { target: C, tx: "${s2}" }
+
+  - name: (d) A mines spend 1
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: (d) C mines spend 2 on a longer fork
+    action: mine
+    with: { node: C, blocks: 2 }
+    as: forkD
+
+  - name: (d) rejoin C - spend 2 wins
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${forkD.last}" }, timeout: 10s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s1.txid}" }, timeout: 120s, message: the losing spend left A's mempool }
+      - { check: mempool_lacks, with: { node: B, txid: "${s1.txid}" }, timeout: 120s }
+
+  - name: (d) A mines on - the losing spend must not come back
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s1.txid}" }, timeout: 30s }
+
+  # ---- (e) deep reorg over a spent coinbase, above height 1000 --------------------------------
+
+  # One generate call must finish inside teranode's 30s RPC timeout, so climb 100 at a time.
+  - name: (e) climb above height 1000 (1/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (2/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (3/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (4/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (5/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (6/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (7/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (8/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) climb above height 1000 (9/9)
+    action: mine
+    with: { node: B, blocks: 100 }
+    timeout: 5m
+  - name: (e) one more, then check the height
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 5m
+    assert:
+      - { check: height, with: { node: B, atLeast: 1001 }, timeout: 10s }
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 600s }
+
+  - name: (e) cut A off
+    action: partition
+    with: { nodes: [A], plane: p2p, on: true }
+
+  - name: (e) A mines 101 blocks on its own fork
+    action: mine
+    with: { node: A, blocks: 101 }
+    as: forkE
+    timeout: 20m
+
+  - name: (e) the coinbase of A's first fork block
+    action: coinbase
+    with: { node: A, height: "${tip(A) - 100}" }
+    as: cbe
+
+  - name: (e) A spends it
+    action: spend
+    with: { node: A, txid: "${cbe.txid}", vout: 0, key: miner, to: "${k1.name}", fee: "${fee}" }
+    as: se
+
+  - name: (e) submit the spend to A
+    action: submit
+    with: { target: A, tx: "${se}" }
+
+  - name: (e) A mines it into its fork
+    action: mine
+    with: { node: A, blocks: "${deepFork - 101}" }
+
+  - name: (e) B outmines A's fork (1/2)
+    action: mine
+    with: { node: B, blocks: 60 }
+    timeout: 5m
+
+  - name: (e) B outmines A's fork (2/2)
+    action: mine
+    with: { node: B, blocks: "${deepFork - 55}" }
+    timeout: 5m
+    assert:
+      - check: same_tip
+        with: { nodes: [B, C] }
+        timeout: 300s
+        message: C holds B's whole chain before A rejoins; a C still behind would take A's fork as best and reorg past its 5-block retention
+
+  - name: (e) rejoin A - it unwinds its whole fork, spent coinbase included
+    action: partition
+    with: { nodes: [A], plane: p2p, on: false }
+    timeout: 20m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 900s }
+      - { check: mempool_lacks, with: { node: A, txid: "${se.txid}" }, timeout: 300s, message: the spend of an orphaned coinbase is gone }
+
+  - name: (e) A mines on the winning chain
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+    as: sent
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the stragglers
+    action: mine
+    with: { node: C, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - check: expr
+        with: { left: "${proofs.mismatched}", right: "0" }
+        message: no proof is wrong on any node
+      - check: expr
+        with: { left: "${proofs.meetsMin}", right: "true" }
+        message: no wallet transaction was lost across the reorgs (${proofs.summary})
+        should: true

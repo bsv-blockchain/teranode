@@ -1,0 +1,245 @@
+id: ba-store-faults
+name: Block assembly - the UTXO store or Kafka stalls under a block move, a reset and a catch-up
+description: >
+  With the wallet sending, each node's own Aerospike is frozen (docker pause) for longer than
+  block assembly's store timeouts at the moments it depends on it most: (a) while peers' blocks
+  arrive and A's block assembly must move its candidate onto them; (b) while an operator reset
+  on A reloads the unmined set; (c) while B is behind by ten blocks and must catch up. Then
+  (d) the shared Kafka is frozen under the whole fleet while the wallet sends. After each fault
+  the node is started again if the fault stopped it, must rejoin the longest chain and mine a
+  block every node accepts; the run ends with chain and proof audits, so no transaction is lost
+  or proven wrong.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 3
+  freezeSeconds: 40
+  cli: /app/teranode-cli
+  rejoinTimeout: 420s
+steps:
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    timeout: 10m
+
+  - name: no auto-mining
+    action: automine
+    with: { enabled: false }
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: let a backlog build
+    action: wait
+    with: { seconds: 60 }
+
+  # ---- (a) A's store frozen while blocks arrive ------------------------------------------------
+
+  - name: (a) freeze A's Aerospike
+    action: chaos
+    with: { node: aerospike-1, action: pause }
+
+  - name: (a) B mines three blocks
+    action: mine
+    with: { node: B, blocks: 3 }
+    as: aMain
+
+  - name: (a) hold the freeze
+    action: wait
+    with: { seconds: "${freezeSeconds}" }
+
+  - name: (a) thaw A's Aerospike
+    action: chaos
+    with: { node: aerospike-1, action: unpause }
+
+  - name: (a) A is running (started again if the stall stopped it)
+    action: chaos
+    with: { node: A, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}", message: A moved onto B's blocks after its store came back }
+
+  - name: (a) A mines on top
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- (b) A's store frozen under an operator reset --------------------------------------------
+
+  - name: (b) more backlog
+    action: wait
+    with: { seconds: 30 }
+
+  - name: (b) freeze A's Aerospike
+    action: chaos
+    with: { node: aerospike-1, action: pause }
+
+  - name: (b) operator reset on A, in the background, while the store is frozen
+    action: exec
+    with: { node: A, cmd: "nohup ${cli} resetblockassembly >/tmp/ba-reset-frozen.log 2>&1 & echo started" }
+
+  - name: (b) hold the freeze
+    action: wait
+    with: { seconds: "${freezeSeconds}" }
+
+  - name: (b) thaw A's Aerospike
+    action: chaos
+    with: { node: aerospike-1, action: unpause }
+
+  - name: (b) A is running
+    action: chaos
+    with: { node: A, action: start }
+
+  - name: (b) what the reset reported
+    action: exec
+    with: { node: A, cmd: "sleep 30; cat /tmp/ba-reset-frozen.log 2>/dev/null; true", allowFail: true }
+    timeout: 3m
+
+  - name: (b) A mines after the reset
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  # ---- (c) B's store frozen while it falls behind ----------------------------------------------
+
+  - name: (c) freeze B's Aerospike
+    action: chaos
+    with: { node: aerospike-2, action: pause }
+
+  - name: (c) C mines ten blocks
+    action: mine
+    with: { node: C, blocks: 10 }
+    as: cMain
+
+  - name: (c) hold the freeze
+    action: wait
+    with: { seconds: "${freezeSeconds}" }
+
+  - name: (c) thaw B's Aerospike
+    action: chaos
+    with: { node: aerospike-2, action: unpause }
+
+  - name: (c) B is running and catches up
+    action: chaos
+    with: { node: B, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: (c) B mines on top
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- (d) Kafka frozen under the whole fleet --------------------------------------------------
+
+  - name: (d) A mines a block just before the freeze
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: (d) freeze Kafka
+    action: chaos
+    with: { node: kafka, action: pause }
+
+  - name: (d) hold the freeze, the wallet still sending
+    action: wait
+    with: { seconds: "${freezeSeconds}" }
+
+  - name: (d) thaw Kafka
+    action: chaos
+    with: { node: kafka, action: unpause }
+
+  - name: (d) every node is running
+    action: chaos
+    with: { node: A, action: start }
+
+  - name: (d) B
+    action: chaos
+    with: { node: B, action: start }
+
+  - name: (d) C
+    action: chaos
+    with: { node: C, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s, message: "every node has caught up on the blocks mined while Kafka was frozen, before C mines" }
+
+  - name: (d) C mines after Kafka came back
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the backlog out
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: B
+    action: mine
+    with: { node: B, blocks: 1 }
+
+  - name: C
+    action: mine
+    with: { node: C, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${proofs.mismatched}", right: "0" } }
+      - { check: expr, with: { left: "${proofs.meetsMin}", right: "true" }, message: "no transaction lost across store and Kafka stalls (${proofs.summary})" }

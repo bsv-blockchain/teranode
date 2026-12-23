@@ -1,6 +1,10 @@
 package subtreeprocessor
 
-import "context"
+import (
+	"context"
+
+	"github.com/bsv-blockchain/teranode/util/failpoint"
+)
 
 // The fast path's final drain (issue 2269, design step 9) runs after the reorg has answered, through the
 // deferred drain of a single block (deferredBlockDrain), not before the awaited stores and the marks: at
@@ -44,6 +48,9 @@ func (stp *SubtreeProcessor) runDeferredReorgDrain(ctx context.Context) {
 	}
 
 	stp.pendingReorgDrain = nil
+
+	failpoint.Hold(failpoint.BlockAssemblyReorgBeforeDrain)
+	failpoint.Inject(failpoint.BlockAssemblyReorgBeforeDrain)
 
 	defer func() {
 		stp.drainingAfterBlock.Store(false)

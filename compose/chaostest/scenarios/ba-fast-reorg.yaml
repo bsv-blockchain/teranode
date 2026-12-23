@@ -1,0 +1,319 @@
+id: ba-fast-reorg
+name: Block assembly - fork reorgs applied in place (fast path), and the ones it must decline
+description: >
+  Main's fork-reorg fast path (blockassembly_reorgFastPath, on for A in the ba-newarch profile)
+  applies a reorg of one lost block and one or more winning blocks to the pending set in place,
+  instead of rebuilding it. With the wallet sending: (a) A's tip loses to C's two-block fork and A
+  applies the reorg in place, proven by the fast path's applied counter and its phases log line;
+  A's next block is accepted everywhere. (b) Two competitors of A's tip arrive one after another,
+  so the set A prepared for the first is not the one the reorg needs. (c) The fast path declines,
+  and the slow path still lands, when two blocks are lost (back_blocks) and when a winning block
+  is empty (empty_forward_block). The run ends with A's and C's mempools equal (C takes the slow
+  path) and with chain and proof audits.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 2
+  applied: teranode_subtreeprocessor_reorg_fast_path_applied_total
+  declined: teranode_subtreeprocessor_reorg_fast_path_declined_total
+steps:
+  - name: converge every node, with mature coinbases
+    action: mine
+    with: { node: A, blocks: 105 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: A runs the fast path
+    action: exec
+    with: { node: A, cmd: "grep -E '^blockassembly_reorgFastPath\\.docker\\.teranode1 *= *true' /app/settings_local.conf" }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+    assert:
+      - check: wallet_tx_status
+        with: { txid: "${fund.txid}", arcade: MINED }
+        timeout: 180s
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: let blocks fill
+    action: wait
+    with: { seconds: 20 }
+
+  # ---- (a) one block back, two forward ------------------------------------------------------
+
+  - name: (a) A's fast-path count before
+    action: metric
+    with: { node: A, name: "${applied}" }
+    as: a0
+
+  - name: (a) mark
+    action: mark
+    as: ma
+
+  - name: (a) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: (a) A mines the block it will lose
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: lostA
+    assert:
+      - { check: same_tip, with: { nodes: [A, B] }, timeout: 120s }
+
+  - { name: (a) C mines a competitor, action: mine, with: { node: C, blocks: 1 } }
+  - { name: (a) a mature coinbase, action: coinbase, with: { node: A, height: "${tip(A) - 100}" }, as: cbfaeorg }
+  - { name: (a) key, action: newkey, with: { name: "ba-fast-aeorg-${cbfaeorg.txid}" }, as: kfaeorg }
+  - { name: (a) a spend for the child, action: spend, with: { node: A, txid: "${cbfaeorg.txid}", vout: 0, key: miner, to: "${kfaeorg.name}", fee: 500 }, as: sfaeorg }
+  - name: (a) the spend to C only (cut off, it gets no load)
+    action: submit
+    with: { target: C, tx: "${sfaeorg}" }
+    assert:
+      - { check: mempool_has, with: { node: C, txid: "${sfaeorg.txid}" }, timeout: 60s, message: C holds a transaction for the child block }
+  - { name: (a) C mines the competitor's child, action: mine, with: { node: C, blocks: 1 }, as: forkA }
+
+  - name: (a) rejoin C - A reorgs one block back, two forward
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${forkA.last}" }, timeout: 10s }
+
+  - name: (a) what the fast path declined, if it did
+    action: metric
+    with: { node: A, name: "${declined}" }
+    as: a1d
+
+  - name: (a) A applied the reorg in place
+    action: note
+    with: { message: "fast path declines so far on A: ${a1d.value}" }
+    assert:
+      - { check: metric, with: { node: A, name: "${applied}", since: "${a0.value}", min: 1 }, timeout: 60s, message: "A took the fast path (declines so far ${a1d.value})" }
+      - { check: log_count, with: { node: A, pattern: "\\[reorgBlocks\\] phases total=.* fast_flags=", since: "${ma.at}" }, timeout: 30s, message: the reorg logged the fast path's phases }
+
+  - name: (a) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  # ---- (b) two competitors, one after the other ---------------------------------------------
+
+  - name: (b) A's fast-path count before
+    action: metric
+    with: { node: A, name: "${applied}" }
+    as: b0
+
+  - name: (b) cut B off
+    action: partition
+    with: { nodes: [B], plane: p2p, on: true }
+
+  - name: (b) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: (b) A mines its tip
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: (b) B mines a competitor of A's tip
+    action: mine
+    with: { node: B, blocks: 1 }
+
+  - { name: (b) C mines a competitor, action: mine, with: { node: C, blocks: 1 } }
+  - { name: (b) a mature coinbase, action: coinbase, with: { node: A, height: "${tip(A) - 100}" }, as: cbfbeorg }
+  - { name: (b) key, action: newkey, with: { name: "ba-fast-beorg-${cbfbeorg.txid}" }, as: kfbeorg }
+  - { name: (b) a spend for the child, action: spend, with: { node: A, txid: "${cbfbeorg.txid}", vout: 0, key: miner, to: "${kfbeorg.name}", fee: 500 }, as: sfbeorg }
+  - name: (b) the spend to C only (cut off, it gets no load)
+    action: submit
+    with: { target: C, tx: "${sfbeorg}" }
+    assert:
+      - { check: mempool_has, with: { node: C, txid: "${sfbeorg.txid}" }, timeout: 60s, message: C holds a transaction for the child block }
+  - { name: (b) C mines the competitor's child, action: mine, with: { node: C, blocks: 1 }, as: forkB }
+
+  - name: (b) rejoin B - same height, A stays, and prepares B's block for a reorg
+    action: partition
+    with: { nodes: [B], plane: p2p, on: false }
+
+  - name: (b) a moment for A to see B's block
+    action: wait
+    with: { seconds: 5 }
+
+  - name: (b) rejoin C - A reorgs onto C's fork
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${forkB.last}" }, timeout: 10s }
+
+  - name: (b) fast-path count after
+    action: metric
+    with: { node: A, name: "${applied}" }
+    as: b1
+
+  - name: (b) declines after
+    action: metric
+    with: { node: A, name: "${declined}" }
+    as: b1d
+
+  - name: (b) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  # ---- (c) declines --------------------------------------------------------------------------
+
+  - name: (c) back_blocks before
+    action: metric
+    with: { node: A, name: "${declined}", labels: { reason: back_blocks } }
+    as: c0
+
+  - name: (c) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: (c) A mines two blocks it will lose
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B] }, timeout: 120s }
+
+  - { name: (c) C mines a competitor, action: mine, with: { node: C, blocks: 1 } }
+  - { name: (c) a mature coinbase, action: coinbase, with: { node: A, height: "${tip(A) - 100}" }, as: cbfceorg }
+  - { name: (c) key, action: newkey, with: { name: "ba-fast-ceorg-${cbfceorg.txid}" }, as: kfceorg }
+  - { name: (c) a spend for the child, action: spend, with: { node: A, txid: "${cbfceorg.txid}", vout: 0, key: miner, to: "${kfceorg.name}", fee: 500 }, as: sfceorg }
+  - name: (c) the spend to C only (cut off, it gets no load)
+    action: submit
+    with: { target: C, tx: "${sfceorg}" }
+    assert:
+      - { check: mempool_has, with: { node: C, txid: "${sfceorg.txid}" }, timeout: 60s, message: C holds a transaction for the child block }
+  - { name: (c) C mines two more, action: mine, with: { node: C, blocks: 2 }, as: forkC }
+
+  - name: (c) rejoin C - two blocks back, so the fast path declines and the slow path lands
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${forkC.last}" }, timeout: 10s }
+      - { check: metric, with: { node: A, name: "${declined}", labels: { reason: back_blocks }, since: "${c0.value}", min: 1 }, timeout: 60s, message: the fast path declined a two-block-back reorg }
+
+  - name: (c) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: (c) stop the send, so C's fork blocks are empty
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: (c) mine what is pending, everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: (c) settle
+    action: wait
+    with: { seconds: 15 }
+
+  - name: (c) clear the last stragglers
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: (c) empty_forward_block before
+    action: metric
+    with: { node: A, name: "${declined}", labels: { reason: empty_forward_block } }
+    as: e0
+
+  - name: (c) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - name: (c) A mines a block it will lose
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B] }, timeout: 120s }
+
+  - name: (c) C mines two empty blocks
+    action: mine
+    with: { node: C, blocks: 2 }
+    as: forkE
+
+  - name: (c) rejoin C - an empty winner, so the fast path declines
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: tip_is, with: { node: A, hash: "${forkE.last}" }, timeout: 10s }
+      - { check: metric, with: { node: A, name: "${declined}", labels: { reason: empty_forward_block }, since: "${e0.value}", min: 1 }, timeout: 60s, message: the fast path declined a reorg onto an empty block, should: true }
+
+  - name: (c) A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  # ---- end -----------------------------------------------------------------------------------
+
+  - name: settle
+    action: wait
+    with: { seconds: 30 }
+
+  - name: A (fast path) and C (slow path) hold the same transactions
+    action: note
+    with: { message: "fast path on A: applied ${b1.value} by (b), declines ${b1d.value}" }
+    assert:
+      - { check: mempool_diff, with: { nodes: [A, C] }, timeout: 120s, message: the in-place reorgs left A's pool as C's slow path left C's }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - check: expr
+        with: { left: "${proofs.mismatched}", right: "0" }
+        message: no proof is wrong on any node
+      - check: expr
+        with: { left: "${proofs.meetsMin}", right: "true" }
+        message: no wallet transaction was lost across the reorgs (${proofs.summary})
+        should: true

@@ -1,0 +1,205 @@
+id: ba-backpressure
+name: Block assembly - bounded queues, held limits and a size-capped block under a flood
+description: >
+  Run under a heavy blaster preset (scenario run ba-backpressure --under-load io-heavy, or
+  burst, with --workers 40), which also auto-mines on A. C carries the ba-bounded profile
+  (--node-profile 3=ba-bounded: a 2,000-item ingest queue, 1,000 transactions held in memory,
+  1 MB blocks, 1,024-item subtrees, single-transaction sends), B the ba-disk profile. Under the
+  flood C must shed what it cannot hold without losing its place, mine size-capped blocks the
+  others accept, and survive a restart and a crash with the flood still running; B is
+  restarted the same way. The wallet sends alongside; every wallet transaction must end mined
+  with a proof that holds everywhere.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 2
+  floodSeconds: 180
+  rejoinTimeout: 600s
+steps:
+  - name: C runs bounded (--node-profile 3=ba-bounded)
+    action: exec
+    with: { node: C, cmd: "grep -c '^blockassembly_maxQueueItems.docker.teranode3 = 2000' /app/settings_local.conf || true" }
+    as: profile
+    assert:
+      - { check: expr, with: { left: "${profile.output}", right: "1" }, message: "generate the stack with --node-profile 3=ba-bounded" }
+
+  - name: converge every node
+    action: mine
+    with: { node: B, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: B, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    timeout: 10m
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: flood
+    action: wait
+    with: { seconds: "${floodSeconds}" }
+
+  - name: C keeps up with the chain under the flood
+    action: mark
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  # The flood holds more than C's 1,000-transaction limit between blocks, so C sheds. The counters
+  # are written now: a later step under the flood can lose the node, or the VM with a full disk.
+  - name: keep C's coverage of the shedding
+    action: chaos
+    with: { node: C, action: flush }
+
+  # A first subtree over blockmaxsize fails every candidate until the subtree processor re-chunks
+  # its queue on its next pass, and the resize lasts one block, so right after a block there is a
+  # window with no candidate (a finding: generate N fails on block 2). One block per step, with a
+  # pause for the re-chunk, still proves C keeps mining capped blocks under the flood.
+  - name: C mines a size-capped block the others accept (1/3)
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 5m
+  - { name: let C re-chunk, action: wait, with: { seconds: 5 } }
+  - name: C mines a size-capped block (2/3)
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 5m
+  - { name: let C re-chunk, action: wait, with: { seconds: 5 } }
+  - name: C mines a size-capped block (3/3)
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - check: log_count
+        with: { node: C, pattern: "enforceBlockMaxSize|exceeds blockmaxsize", since: "${m0.at}", min: 1 }
+        timeout: 10s
+        should: true
+        message: the flood filled a candidate past C's 1 MB cap
+
+  - name: mark before the restarts
+    action: mark
+    as: m1
+
+  - name: restart C under the flood
+    action: chaos
+    with: { node: C, action: restart }
+    timeout: 5m
+    assert:
+      - check: log_count
+        with: { node: C, pattern: "(loaded|sorted) [0-9]+ unmined transactions", since: "${m1.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: more flood
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mark before the crash
+    action: mark
+    as: mK
+
+  - name: crash C under the flood
+    action: chaos
+    with: { node: C, action: kill }
+
+  # The chain rejoins before block assembly has reloaded its backlog; until then it answers
+  # "Still loading", so wait for the reload before C is asked to mine.
+  - name: start C
+    action: chaos
+    with: { node: C, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - check: log_count
+        with: { node: C, pattern: "(loaded|sorted) [0-9]+ unmined transactions", since: "${mK.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+
+  - name: C mines after the crash
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: mark before B's restart (a flooded log since an older mark outgrows the read cap)
+    action: mark
+    as: mB
+
+  - name: restart B (disk) under the flood
+    action: chaos
+    with: { node: B, action: restart }
+    timeout: 5m
+    assert:
+      - check: log_count
+        with: { node: B, pattern: "(loaded|sorted) [0-9]+ unmined transactions", since: "${mB.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: B mines after its restart
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - { name: keep the coverage so far (A), action: chaos, with: { node: A, action: flush } }
+  - { name: (B), action: chaos, with: { node: B, action: flush } }
+  - { name: (C), action: chaos, with: { node: C, action: flush } }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the stragglers
+    action: mine
+    with: { node: B, blocks: 3 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${proofs.mismatched}", right: "0" } }
+      - { check: expr, with: { left: "${proofs.meetsMin}", right: "true" }, message: "no wallet transaction lost under the flood (${proofs.summary})" }

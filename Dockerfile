@@ -13,6 +13,8 @@ ARG BUILD_JOBS=32
 ARG TXMETA_SMALL_TAG=false
 # Extra comma-separated Go build tags, e.g. failpoints for crash-consistency tests
 ARG EXTRA_BUILD_TAGS=
+# Extra go build flags, e.g. coverage instrumentation for the chaos stack (see compose/chaostest/coverage.sh)
+ARG COVER_FLAGS=
 
 # Download all the go dependecies so Docker can cache them if the go.mod and go.sum files are not changed
 WORKDIR /app
@@ -32,9 +34,9 @@ RUN echo "Building Git SHA: ${GIT_SHA}"
 
 # Build with $BUILD_JOBS parallel jobs
 RUN if [ "$TXMETA_SMALL_TAG" = "true" ]; then \
-  CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} TXMETA_SMALL_TAG=true GIT_VERSION="${GIT_VERSION}" GIT_COMMIT="${GIT_COMMIT}" GIT_SHA="${GIT_SHA}" EXTRA_BUILD_TAGS="${EXTRA_BUILD_TAGS}" make build -j ${BUILD_JOBS}; \
+  CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} TXMETA_SMALL_TAG=true GIT_VERSION="${GIT_VERSION}" GIT_COMMIT="${GIT_COMMIT}" GIT_SHA="${GIT_SHA}" EXTRA_BUILD_TAGS="${EXTRA_BUILD_TAGS}" COVER_FLAGS="${COVER_FLAGS}" make build -j ${BUILD_JOBS}; \
   else \
-  CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GIT_VERSION="${GIT_VERSION}" GIT_COMMIT="${GIT_COMMIT}" GIT_SHA="${GIT_SHA}" EXTRA_BUILD_TAGS="${EXTRA_BUILD_TAGS}" make build -j ${BUILD_JOBS}; \
+  CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GIT_VERSION="${GIT_VERSION}" GIT_COMMIT="${GIT_COMMIT}" GIT_SHA="${GIT_SHA}" EXTRA_BUILD_TAGS="${EXTRA_BUILD_TAGS}" COVER_FLAGS="${COVER_FLAGS}" make build -j ${BUILD_JOBS}; \
   fi
 
 # Build teranode-cli
@@ -46,6 +48,13 @@ RUN go install github.com/go-delve/delve/cmd/dlv@v1.27.0
 
 # RUN_IMG should be overritten by --build-args
 FROM ${RUN_IMG}
+
+# Build tags and cover flags, so tooling can tell an instrumented image apart
+# (compose/chaostest/chaosctl.sh signals only images built with coverflush)
+ARG EXTRA_BUILD_TAGS=
+ARG COVER_FLAGS=
+LABEL org.bsv.teranode.build-tags="${EXTRA_BUILD_TAGS}" \
+      org.bsv.teranode.cover-flags="${COVER_FLAGS}"
 
 WORKDIR /app
 

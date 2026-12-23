@@ -13,6 +13,7 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"golang.org/x/sync/semaphore"
@@ -679,6 +680,8 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 	if len(roots) == 0 {
 		return
 	}
+
+	failpoint.Inject(failpoint.BlockAssemblyRunningCapAfterLock)
 
 	descendants, ok := stp.dropPooledDescendants(ctx, roots, roots, height, func() {
 		for _, hash := range roots {
