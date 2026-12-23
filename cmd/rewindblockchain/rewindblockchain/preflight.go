@@ -85,8 +85,9 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 		return nil, errors.NewProcessingError("current tip %d is below requested target %d; refusing", tip, target)
 	}
 
-	// 4. Depth guard.
-	if tip-target > coinbaseMaturity && !e.opts.ForceDeep {
+	// 4. Depth guard. At lanes step 6-. sets a stricter limit with no override.
+	lanes := e.settings != nil && e.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+	if !lanes && tip-target > coinbaseMaturity && !e.opts.ForceDeep {
 		return nil, errors.NewProcessingError("rewind depth %d exceeds coinbase maturity (%d); pass --force-deep to override", tip-target, coinbaseMaturity)
 	}
 
@@ -142,6 +143,11 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 		persisterHeightKnown: persisterHeightKnown,
 	}
 
+	// 6-. At lanes, a depth limit with no override.
+	if err = e.refuseBeyondLaneRewindDepth(res); err != nil {
+		return nil, err
+	}
+
 	// 6a. At lanes the lane rows say which transactions survive. They are loaded before phase 0
 	// writes anything, and in a dry run too.
 	if err = e.loadLaneJudge(ctx, res); err != nil {
@@ -162,6 +168,33 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	}
 
 	return res, nil
+}
+
+// refuseBeyondLaneRewindDepth refuses, at utxostore_laneMigration lanes, a rewind of more blocks
+// than the lower of the lane depth and 99, counted from the highest block stored on any branch.
+// --force-deep does not lift it. A coinbase can be spent only coinbaseMaturity blocks above its own,
+// so within 99 blocks nothing the tool keeps can have spent a coinbase it removes. Below the lane
+// depth the pruner may already have deleted a spent transaction.
+func (e *env) refuseBeyondLaneRewindDepth(pf *preflightResult) error {
+	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
+	highest := pf.tip
+	for _, block := range pf.deleteList {
+		highest = max(highest, block.height)
+	}
+
+	laneDepth := e.settings.LaneDepth()
+	limit := min(laneDepth, coinbaseMaturity-1)
+
+	depth := highest - pf.target
+	if depth <= limit {
+		return nil
+	}
+
+	return errors.NewProcessingError("rewind depth %d (highest stored block %d, target %d) exceeds the limit of %d blocks at utxostore_laneMigration lanes, the lower of the lane depth %d and %d; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
+		depth, highest, pf.target, limit, laneDepth, coinbaseMaturity-1)
 }
 
 // targetSource is a blockchain store that answers header and meta, the target block's, as the best

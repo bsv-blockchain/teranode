@@ -2559,7 +2559,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		}},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "target below the tip's index", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
@@ -2567,9 +2567,12 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 				shape := map[string]lanesRewindShape{
 					"no lane rows at the target": {noRows: 2},
 					"no lane rows at a fork tip": {noRows: 6},
-					// Enough blocks to leave height 2 out of an index built at the tip (extend).
-					"target below the tip's index":                          {emptyBlocks: 288},
-					"a fork that joins below the window":                    {noRows: 9, deepFork: true},
+					// Tips at heights 101, 102 and 103: 99, 100 and 101 blocks above height 2.
+					"99 blocks below the highest block is accepted":         {emptyBlocks: 97},
+					"deeper than 99 blocks is refused":                      {emptyBlocks: 98},
+					"deeper than 100 blocks gets the lanes refusal":         {emptyBlocks: 99},
+					"a block above the tip counts towards the depth":        {invalidAbove: true},
+					"a fork that joins below the window":                    {noRows: 9, deepFork: true, shortTip: true},
 					"a two-block fork inside the window":                    {deepFork: true},
 					"a kept block holds a spender of a rewound transaction": {keptSpender: true},
 				}[tc]
@@ -2580,12 +2583,36 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 
 				f := newLanesRewindFixture(t, ctx, backend.open, shape)
 
+				// The retention, and so the lane depth, the rewind runs with where the store's 10 would
+				// not do. At 288 the lane depth is above 99.
+				if retention, ok := map[string]uint32{
+					"99 blocks below the highest block is accepted":  288,
+					"deeper than 99 blocks is refused":               288,
+					"deeper than 100 blocks gets the lanes refusal":  288,
+					"the lane depth is accepted":                     2,
+					"past the lane depth is refused":                 1,
+					"a block above the tip counts towards the depth": 2,
+					"a fork that joins below the window":             1,
+				}[tc]; ok {
+					f.settings.GlobalBlockHeightRetention = retention
+					require.Equal(t, retention, f.settings.LaneDepth())
+				}
+
 				// Every record is present and spends its output, as before the rewind.
 				untouched := map[string]string{
 					"A": "present, spends its output", "B": "present, spends its output",
 					"C": "present, spends its output", "D": "present, spends its output",
 					"E": "present, spends its output", "F": "present, spends its output",
 					"G": "present, spends its output",
+				}
+
+				requireNothingChanged := func(tipHeight uint32) {
+					require.Equal(t, uint32(10), f.store.GetBlockHeight(), "phase 0 did not run")
+					require.Equal(t, untouched, f.state(t, ctx))
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, tipHeight, tip.Height)
 				}
 
 				switch tc {
@@ -2645,26 +2672,43 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					}
 
 					require.ErrorContains(t, err, refusedAt)
-
-					require.Equal(t, uint32(10), f.store.GetBlockHeight(), "phase 0 did not run")
-					require.Equal(t, untouched, f.state(t, ctx))
-
-					_, tip, err := f.chain.GetBestBlockHeader(ctx)
-					require.NoError(t, err)
-					require.Equal(t, uint32(4), tip.Height)
+					requireNothingChanged(4)
 
 					return
 
-				case "target below the tip's index":
+				case "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "past the lane depth is refused", "a block above the tip counts towards the depth":
+					want := map[string]struct {
+						refusal string
+						tip     uint32
+					}{
+						"deeper than 99 blocks is refused":               {"rewind depth 100 (highest stored block 102, target 2) exceeds the limit of 99 blocks", 102},
+						"deeper than 100 blocks gets the lanes refusal":  {"rewind depth 101 (highest stored block 103, target 2) exceeds the limit of 99 blocks", 103},
+						"past the lane depth is refused":                 {"rewind depth 2 (highest stored block 4, target 2) exceeds the limit of 1 blocks", 4},
+						"a block above the tip counts towards the depth": {"rewind depth 3 (highest stored block 5, target 2) exceeds the limit of 2 blocks", 4},
+					}[tc]
+
+					// No --force-deep lifts it, and a dry run is refused too.
+					for _, dryRun := range []bool{true, false} {
+						for _, forceDeep := range []bool{false, true} {
+							f.dryRun, f.forceDeep = dryRun, forceDeep
+
+							_, err := f.rewind(t, ctx, f.chain, f.store)
+							require.ErrorContains(t, err, want.refusal, "dry run %t, force deep %t", dryRun, forceDeep)
+							require.ErrorContains(t, err, "nothing was changed; --force-deep does not apply at lanes")
+						}
+					}
+
+					requireNothingChanged(want.tip)
+
+					return
+
+				case "99 blocks below the highest block is accepted", "the lane depth is accepted":
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.NoError(t, err)
 
 				case "a fork that joins below the window":
 					// At lane depth 1 the window is height 2 alone, and the fork's first block, at
-					// height 1, is outside it.
-					f.settings.GlobalBlockHeightRetention = 1
-					require.Equal(t, uint32(1), f.settings.LaneDepth())
-
+					// height 1, is outside it. The tip is at height 3, as deep as lane depth 1 rewinds.
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.NoError(t, err)
 
@@ -2719,6 +2763,64 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Pins that the lane index is built at the target: built at the tip, it cannot judge the fork block
+// at height 2, which the rewind keeps, and the rewind is refused.
+func TestRewind_AtLanesReadsAForkFarBelowTheTip(t *testing.T) {
+	backend := rewindBackends[2]
+	require.Equal(t, "utxoset at lanes", backend.name)
+
+	c := newRewindChain(t, t.Context(), backend)
+	c.settings.GlobalBlockHeightRetention = 288
+	require.Equal(t, uint32(288), c.settings.LaneDepth())
+
+	list := func(blockID uint32, position uint64) {
+		laneNumber, inLane := lane.Unpack(position)
+		rows, err := lane.BuildMapRows(laneNumber, roaring64.BitmapOf(inLane))
+		require.NoError(t, err)
+		require.NoError(t, c.bc.InsertLaneMapRows(c.ctx, blockID, rows))
+	}
+
+	root, err := c.utxoStore.Get(c.ctx, c.root.TxIDChainHash(), utxofields.LanePosition)
+	require.NoError(t, err)
+	list(c.id1, root.LanePosition)
+
+	forkTx := spender(t, 1, outpoint{c.root, 0})
+	c.create(forkTx, 2, utxo.WithLanePosition(lane.Pack(1, 5)))
+	_, forkID := c.block(c.block1, forkTx)
+	list(forkID, lane.Pack(1, 5))
+
+	// The tip is at height 299, so the target is 99 below it and the fork block, at height 2, 297.
+	tip, anchorID := c.block1, c.id1
+	for height := 2; height <= 299; height++ {
+		var id uint32
+
+		tip, id = c.block(tip)
+		if height == 11 {
+			anchorID = id
+		}
+	}
+
+	// Floors above every row's position, so a walk from the tip stops at them and not at an older row.
+	lateRows, err := c.bc.LaneLateRows(c.ctx)
+	require.NoError(t, err)
+
+	rootLane, _ := lane.Unpack(root.LanePosition)
+	require.NoError(t, c.bc.InsertLaneFloors(c.ctx, anchorID, lateRows, []lane.Floor{
+		{Lane: lane.CoinbaseLane, Position: 10_000}, {Lane: 1, Position: 10_000}, {Lane: rootLane, Position: 10_000},
+	}))
+
+	c.target = 200
+	stats, err := c.rewind(c.utxoStore)
+	require.NoError(t, err)
+	require.Equal(t, 99, stats.BlocksDeleted)
+
+	data, err := c.utxoStore.Get(c.ctx, c.root.TxIDChainHash(), utxofields.Utxos)
+	require.NoError(t, err)
+	require.NotNil(t, data.SpendingDatas[0])
+	require.Equal(t, forkTx.TxIDChainHash(), data.SpendingDatas[0].TxID)
+	c.requireStored(forkTx)
 }
 
 // outpoint names one output a test transaction spends.
@@ -3181,9 +3283,12 @@ func TestRewind_DeletesSpendersBeforeTheTransactionTheySpend(t *testing.T) {
 // lanesRewindShape is how a fixture's chain differs from the plain one.
 type lanesRewindShape struct {
 	noRows      byte   // no lane rows for the block whose coinbase has this salt
-	emptyBlocks uint32 // coinbase-only blocks above block 4, with a stored floor among them
+	emptyBlocks uint32 // coinbase-only blocks above block 4
 	deepFork    bool   // a two-block fork from genesis whose second block alone holds H
 	keptSpender bool   // block 2 also holds S, which spends B
+	shortTip    bool   // no block 4, so the tip is at height 3 and B is in no block
+	// invalidAbove is an invalid block at height 5, above the best tip.
+	invalidAbove bool
 }
 
 // lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to H,
@@ -3201,8 +3306,9 @@ type lanesRewindFixture struct {
 	rewoundCoinbases []*chainhash.Hash
 	// forkTip is the valid fork block at height 2, off the target's chain.
 	forkTip *chainhash.Hash
-	// forceDeep is the rewind's option for a chain more than the coinbase maturity above height 2.
+	// forceDeep and dryRun are the rewind's options; a chain with empty blocks starts with forceDeep.
 	forceDeep bool
+	dryRun    bool
 }
 
 // openChain opens the blockchain store on the fixture's database file.
@@ -3363,7 +3469,17 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 
 	block2 := block(block1.Hash(), 2, cb2, inBlock2...)
 	block3 := block(block2.Hash(), 3, cb3, "E")
-	block4 := block(block3.Hash(), 4, cb4, "B")
+
+	var block4 *model.Block
+	if !shape.shortTip {
+		block4 = block(block3.Hash(), 4, cb4, "B")
+	}
+
+	if shape.invalidAbove {
+		_, err = f.chain.InvalidateBlock(ctx, block(block4.Hash(), 5, coinbase(10, 1)).Hash())
+		require.NoError(t, err)
+	}
+
 	block(block2.Hash(), 3, cbFork, "D")
 
 	cbF, cbG := coinbase(6, 1), coinbase(7, 1)
@@ -3430,6 +3546,7 @@ func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blo
 			AssumeYes:    true,
 			Verify:       true,
 			ForceDeep:    f.forceDeep,
+			DryRun:       f.dryRun,
 			Stores:       &Stores{Blockchain: chain, UTXO: store, Subtree: f.subtrees},
 		})
 	}()
@@ -3443,12 +3560,9 @@ func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blo
 	return stats, err
 }
 
-// extend stores count coinbase-only blocks above parent, at height 4, with no records, and a floor
-// halfway up them at a position above every row's, to leave height 2 out of an index built at the tip.
+// extend stores count coinbase-only blocks above parent, at height 4, with no records.
 func (f *lanesRewindFixture) extend(t *testing.T, ctx context.Context, parent *model.Block, count uint32, bits model.NBit) {
 	t.Helper()
-
-	var anchor uint32
 
 	for i := range count {
 		height := 5 + i
@@ -3468,21 +3582,11 @@ func (f *lanesRewindFixture) extend(t *testing.T, ctx context.Context, parent *m
 			TransactionCount: 1,
 		}
 
-		id, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
+		_, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
 		require.NoError(t, err)
-
-		if i == count/2 {
-			anchor = uint32(id)
-		}
 
 		parent = b
 	}
-
-	lateRows, err := f.chain.LaneLateRows(ctx)
-	require.NoError(t, err)
-	require.NoError(t, f.chain.InsertLaneFloors(ctx, anchor, lateRows, []lane.Floor{
-		{Lane: lane.CoinbaseLane, Position: 10_000}, {Lane: 1, Position: 10_000},
-	}))
 }
 
 // state is each transaction's record and what holds the output it spends.

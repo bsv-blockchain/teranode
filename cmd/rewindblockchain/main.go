@@ -35,7 +35,7 @@ func main() {
 	flag.BoolVar(&dryRun, "dry-run", false, "Log actions but do not modify any store")
 	flag.BoolVar(&assumeYes, "assume-yes", false, "Skip interactive confirmation prompt")
 	flag.BoolVar(&forceNotIdle, "force-not-idle", false, "Proceed even if FSM is not IDLE (DANGEROUS)")
-	flag.BoolVar(&forceDeep, "force-deep", false, "Allow rewind deeper than 100 blocks (coinbase-maturity risk)")
+	flag.BoolVar(&forceDeep, "force-deep", false, "Allow rewind deeper than 100 blocks (coinbase-maturity risk); no effect at utxostore_laneMigration lanes (limit: lower of lane depth and 99)")
 	flag.BoolVar(&verify, "verify", false, "Run post-rewind consistency checks")
 	flag.IntVar(&concurrency, "concurrency", 0, "Subtree-load concurrency (0 = use settings.BlockAssembly.MoveBackBlockConcurrency or 4)")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
