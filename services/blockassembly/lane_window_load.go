@@ -379,7 +379,8 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 	for i := range batch {
 		rec := &batch[i]
 
-		if _, ok := l.poolable[rec.Hash]; ok {
+		// A pagination record carries its master's txid but not its transaction, so it does not count.
+		if _, ok := l.poolable[rec.Hash]; ok && !rec.NotMaster {
 			l.seen[rec.Hash] = struct{}{}
 		}
 

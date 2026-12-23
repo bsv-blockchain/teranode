@@ -2159,7 +2159,7 @@ func TestMarkSkippedForkTxs_ReadsOnlyForksWithRetainedSubtrees(t *testing.T) {
 
 	stale := chainhash.HashH([]byte("recorded below the floor"))
 	ba.skippedForkBlocksMarked = map[chainhash.Hash]uint32{stale: 1}
-	ba.skippedForkUnjudged = map[chainhash.Hash][]chainhash.Hash{stale: {*y.TxIDChainHash()}}
+	ba.skippedForkUnjudged = map[chainhash.Hash]skippedForkWait{stale: {height: 3, hashes: []chainhash.Hash{*y.TxIDChainHash()}}}
 
 	require.Equal(t, uint32(3), ba.skippedForkMarkFloor(3))
 	require.NoError(t, ba.markSkippedForkTxs(t.Context(), false))
@@ -4297,6 +4297,42 @@ func (proof *laneProof) markWritesNothing() utxo.Store {
 	return store
 }
 
+// pageOnlyWindowStore is a UTXO store whose window read returns a pagination record with hash's txid
+// in place of its master record, and keeps the by-hash reads it is asked for.
+type pageOnlyWindowStore struct {
+	utxo.Store
+	hash      chainhash.Hash
+	onlyReads [][]chainhash.Hash
+}
+
+func (store *pageOnlyWindowStore) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	inner, ok := utxo.As[utxo.LaneWindowReader](store.Store)
+	if !ok {
+		return utxo.LaneWindowStats{}, errors.NewProcessingError("no lane window reader under the test store")
+	}
+
+	if len(w.Only) > 0 {
+		store.onlyReads = append(store.onlyReads, slices.Clone(w.Only))
+
+		return inner.ReadLaneWindow(ctx, w, fn)
+	}
+
+	return inner.ReadLaneWindow(ctx, w, func(batch []utxo.LaneWindowRecord) error {
+		for i := range batch {
+			if batch[i].Hash == store.hash && !batch[i].NotMaster {
+				batch[i] = utxo.LaneWindowRecord{Hash: store.hash, NotMaster: true}
+			}
+		}
+
+		return fn(batch)
+	})
+}
+
+// Unwrap lets utxo.As find the interfaces beneath it.
+func (store *pageOnlyWindowStore) Unwrap() utxo.Store {
+	return store.Store
+}
+
 // laneBlobStore is the subtree processor's subtree store. With failFirstDel set, the first delete
 // of a saved reorg-deleted-txs file fails once.
 type laneBlobStore struct {
@@ -4847,6 +4883,9 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 		// lanes, and caps the reload's window so it starts after Y's record was written: the window does
 		// not return Y, and the reload reads it by hash.
 		markWritesNothing bool
+		// windowPagesY makes the window read return a pagination record with Y's hash, as Aerospike
+		// does for a paged record, instead of Y's master: the reload must still read Y by hash.
+		windowPagesY bool
 	}{
 		{name: "best-tip order not served"},
 		{name: "replay moves onto the tip and back", orderServed: true},
@@ -4855,6 +4894,7 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 		{name: "restart after the pass", then: "restart"},
 		{name: "fork block that never was the best tip", shape: laneForkShape{neverBest: true}},
 		{name: "mark writes nothing and the window misses Y", markWritesNothing: true},
+		{name: "window returns only a pagination record of Y", windowPagesY: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fork := skippedForkAtLanesShaped(t, aero, tc.shape)
@@ -4865,6 +4905,11 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 
 			if tc.markWritesNothing {
 				fork.markWritesNothing()
+			}
+
+			paged := &pageOnlyWindowStore{Store: ba.utxoStore, hash: *fork.y.TxIDChainHash()}
+			if tc.windowPagesY {
+				ba.utxoStore = paged
 			}
 
 			if tc.orderServed {
@@ -4887,6 +4932,12 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 
 			if tc.then == "" {
 				require.True(t, fork.inPool(fork.y), "the pool holds Y, which only F took")
+
+				if tc.windowPagesY {
+					require.Equal(t, [][]chainhash.Hash{{*fork.y.TxIDChainHash()}}, paged.onlyReads, "the reload read Y by hash")
+					require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+					require.Empty(t, ba.skippedForkPoolable, "the load that read Y by hash cleared it")
+				}
 
 				if tc.markWritesNothing {
 					require.Equal(t, 1, fork.log.count("the lane window did not return 1 transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
@@ -4932,7 +4983,7 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *testing.T) {
 	aero := newLaneAerospike(t)
 
-	for _, then := range []string{"run", "restart", "subtree gone"} {
+	for _, then := range []string{"run", "restart", "subtree gone", "below the floor"} {
 		t.Run(then, func(t *testing.T) {
 			fork := skippedForkAtLanesShaped(t, aero, laneForkShape{indexBehind: true})
 			items := fork.items
@@ -4948,7 +4999,7 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 			require.False(t, marked, "F is not recorded, so a later run reads it again")
 			require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
 			require.Contains(t, ba.skippedForkRecheck, *fork.y.TxIDChainHash(), "the index could not judge Y")
-			require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y, the tx that waits for the index")
+			require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()].hashes, "F keeps Y, the tx that waits for the index")
 			require.False(t, fork.inPool(fork.y), "Y waits for the index")
 
 			if then == "subtree gone" {
@@ -4966,7 +5017,25 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 				return
 			}
 
+			// F falls below the floor of the mark, which then reads it no more: the reload it owes
+			// pools Y, which the index judges once its rows land.
+			if then == "below the floor" {
+				ba.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 2 - int32(ba.settings.GlobalBlockHeightRetention) //nolint:gosec // a test retention
+				require.Equal(t, uint32(3), ba.skippedForkMarkFloor(3), "precondition: F, at height 2, is below the floor")
+			}
+
 			fork.landRows(t)
+
+			if then == "below the floor" {
+				ba.skippedForkMarkRetryAt = time.Time{}
+				ba.processNewBlockAnnouncement(ctx)
+
+				require.True(t, fork.inPool(fork.y), "the pool holds Y")
+				require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+				require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
+
+				return
+			}
 
 			if then == "restart" {
 				ba, _ = fork.restart(t)
@@ -5021,7 +5090,7 @@ func TestFollowBestHeader_AtLanesPartlyJudgedForkBlockIsLookedUpWithoutReadingIt
 	require.Zero(t, fork.log.count(reload)-loadsBefore, "nothing is poolable: Z is creating and Y is unjudged")
 	require.NotContains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is not recorded")
 	require.True(t, ba.skippedForkMarkPending, "the mark is still owed")
-	require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "F keeps Y")
+	require.Equal(t, []chainhash.Hash{*fork.y.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()].hashes, "F keeps Y")
 	require.False(t, fork.inPool(fork.stamped), "the pool does not hold a creating record")
 
 	// A lane index that follows the chain from genesis judges Y.
@@ -5199,7 +5268,7 @@ func TestFollowBestHeader_AtLanesForkBlockJoiningTheBestChainDropsItsWaitingList
 	ba.processNewBlockAnnouncement(ctx)
 
 	requireBlockAssemblyTip(t, items, fork.c3)
-	require.ElementsMatch(t, []chainhash.Hash{*fork.y.TxIDChainHash(), *fork.late.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()], "precondition: F waits for the index with both txs")
+	require.ElementsMatch(t, []chainhash.Hash{*fork.y.TxIDChainHash(), *fork.late.TxIDChainHash()}, ba.skippedForkUnjudged[*fork.f.Hash()].hashes, "precondition: F waits for the index with both txs")
 
 	// The rows land, and during the mark a block on C3 that took the late tx joins the best chain.
 	fork.landRows(t)
