@@ -339,6 +339,17 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
                                WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
                                ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
+// unwindHistoricalSQL counts the spends among $1 (packed keys) of parents $2 that the journal recorded
+// for spender $3 at or below $4, inlined so the planner prunes every journal partition above it.
+const unwindHistoricalSQL = `
+SELECT count(*)
+  FROM unnest($1::uuid[], $2::bytea[]) AS k(ukey, txid)
+ WHERE EXISTS (SELECT 1 FROM spend_journal j
+                WHERE j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid
+                  AND j.spending_txid = $3::bytea
+                  AND j.spent_height <= $4::int
+               OFFSET 0)`
+
 // DeleteCompleteAndUnspend deletes the transaction's record, when created, and restores the coins
 // its spends took, in one database transaction, so a crash leaves both done or neither.
 //
@@ -348,7 +359,8 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
 // come back before the restore, so the read-backs the stepwise form needs (DeleteCompleteThenUnspend)
 // have nothing to find here. Then it takes the identity and containment rows, as Delete does, and
 // deletes; with created false it instead refuses while any identity row, containment row or output
-// of the transaction exists. The restore follows. A restore that cannot account for every spend
+// of the transaction exists, or while a spend to restore is historical (unwindHistoricalSpends). The
+// restore follows. A restore that cannot account for every spend
 // rolls the whole transaction back, leaving the record and the spends as they were.
 func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
 	failed := utxo.UnwindAbsenceUnverified
@@ -386,7 +398,7 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 		return &utxo.UnwindError{Outcome: utxo.UnwindAbsenceUnverified, Err: err}
 	case unowned:
 		return &utxo.UnwindError{Outcome: utxo.UnwindUnownedRecord,
-			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] record present on the spend-only shape", hash)}
+			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] record or historical spend present on the spend-only shape", hash)}
 	}
 
 	if res.repaired > 0 {
@@ -394,6 +406,32 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	}
 
 	return nil
+}
+
+// unwindHistoricalSpends counts the spends of req that the journal recorded for hash at least half the
+// retention below the store's height: the age rule's historical spends (utxo.IsHistoricalSpend). A
+// spend-only call passes a replay of them, and at utxostore_laneMigration lanes the pruner retires a
+// settled spender with nothing else of it left, so such a spend is usually a settled transaction's and
+// the unwind leaves it spent. A spend this call wrote at an explicit block height that far behind is
+// left spent too, since the journal does not say which call wrote it. Aerospike and Sql refuse a
+// replay at the spend (error 78) when the recorded spend is at least half the retention below the
+// incoming call's height, so a replay at a current height never reaches their unwind; one passed
+// an old explicit height can.
+func (s *Store) unwindHistoricalSpends(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, req unspendRequest) (int64, error) {
+	age := utxo.HistoricalSpendAge(s.replayRetention())
+
+	height := s.GetBlockHeight()
+	if len(req.ukeys) == 0 || height < age {
+		return 0, nil
+	}
+
+	var n int64
+
+	if err := dbTx.QueryRow(ctx, inline(unwindHistoricalSQL, lit{4, int64(height - age)}), req.ukeys, req.ptxids, hash[:]).Scan(&n); err != nil {
+		return 0, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] historical spends", err)
+	}
+
+	return n, nil
 }
 
 // commitFailedOutcome names a failed commit of the unwind: the delete, or the absence it rests on,
@@ -443,6 +481,12 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 		if err = dbTx.QueryRow(ctx, inline(unwindPresenceSQL, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
 			hash[:], Pack(hash[:], 0), Pack(hash[:], ^uint32(0))).Scan(&held); err != nil {
 			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
+		}
+
+		if held == 0 {
+			if held, err = s.unwindHistoricalSpends(ctx, dbTx, hash, req); err != nil {
+				return false, false, false, res, err
+			}
 		}
 
 		if held > 0 {

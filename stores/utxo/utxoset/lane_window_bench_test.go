@@ -14,7 +14,7 @@ import (
 )
 
 // laneWindowShape is the store a restart window read is measured against, scaled down: each block
-// writes perBlock transactions, tx_body holds bodyBlocks of them, tx_ident also holds oldIdent rows
+// writes perBlock transactions, tx_body holds bodyBlocks of them (all of which the reload reads), tx_ident also holds oldIdent rows
 // of transactions whose bodies are gone, the window is windowBlocks (the cap) and the last
 // unminedBlocks are waiting to be mined, which is what today's reload reads.
 type laneWindowShape struct {
@@ -27,12 +27,12 @@ type laneWindowShape struct {
 }
 
 // The mainnet shape: 140 transactions a second is about 84,000 a block; scaled by 1/42 to 2,000.
-// Bodies are kept 288 blocks and the cap is 144. tx_ident holds four windows more of older
+// Bodies are on disk for up to 336 blocks (the 288 kept and one partition) and the cap is 144. tx_ident holds four windows more of older
 // transactions whose outputs are unspent. The design-rate shape: a cap of 8 blocks against a
 // retention of 10, every block written at one rate, scaled to 50,000 a block. Both keep one block
 // waiting.
 var laneWindowShapes = []laneWindowShape{
-	{name: "mainnet", perBlock: 2_000, bodyBlocks: 288, windowBlocks: 144, unminedBlocks: 1, oldIdent: 4 * 144 * 2_000},
+	{name: "mainnet", perBlock: 2_000, bodyBlocks: 336, windowBlocks: 144, unminedBlocks: 1, oldIdent: 4 * 144 * 2_000},
 	{name: "design_rate", perBlock: 50_000, bodyBlocks: 10, windowBlocks: 8, unminedBlocks: 1},
 }
 
@@ -133,15 +133,29 @@ SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, $2, 0, 0, 0, i
 	// but the unmined ones mined, so only those records are read whole.
 	unminedFrom := uint64(tip-uint32(shape.unminedBlocks)+1) << 20
 
-	reload, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from, Wants: func(pos uint64) (bool, lane.Answer) { return pos >= unminedFrom, lane.Answer{} }},
-		func([]utxo.LaneWindowRecord) error { return nil })
-	require.NoError(b, err)
+	// The faster of three rounds, the two starts in turn: the cap, and 0, which block assembly reads from.
+	var reload, whole utxo.LaneWindowStats
+
+	for range 3 {
+		for start, best := range map[uint32]*utxo.LaneWindowStats{from: &reload, 0: &whole} {
+			got, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: start, Wants: func(pos uint64) (bool, lane.Answer) { return pos >= unminedFrom, lane.Answer{} }},
+				func([]utxo.LaneWindowRecord) error { return nil })
+			require.NoError(b, err)
+
+			b.Logf("%s: the reload's read from height %d: %d records in %s", shape.name, start, got.Records, got.Duration)
+
+			if best.Duration == 0 || got.Duration < best.Duration {
+				*best = got
+			}
+		}
+	}
 
 	b.StopTimer()
 
 	require.Equal(b, shape.unminedBlocks*shape.perBlock, today)
 	require.Equal(b, uint64(shape.windowBlocks*shape.perBlock), st.Records)
 	require.Equal(b, st.Records, reload.Records)
+	require.Equal(b, uint64(shape.bodyBlocks*shape.perBlock), whole.Records)
 
 	b.ReportMetric(float64(today), "today_records")
 	b.ReportMetric(todayTook.Seconds(), "today_s")
@@ -150,7 +164,8 @@ SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, $2, 0, 0, 0, i
 	b.ReportMetric(float64(st.Bytes)/float64(st.Records), "window_bytes/record")
 	b.ReportMetric(float64(st.Records)/float64(today), "read_ratio")
 	b.ReportMetric(float64(st.Records)/st.Duration.Seconds(), "window_records/s")
-	b.ReportMetric(reload.Duration.Seconds(), "reload_s")
+	b.ReportMetric(reload.Duration.Seconds(), "reload_from_cap_s")
+	b.ReportMetric(whole.Duration.Seconds(), "reload_s")
 
 	b.Logf("%s: today read %d in %s; window read %d, %d bytes, in %s: ratio %.1f, %.0f records/s; the reload's read at rows, unmined records whole, %d bytes in %s",
 		shape.name, today, todayTook, st.Records, st.Bytes, st.Duration, float64(st.Records)/float64(today),
