@@ -1684,7 +1684,7 @@ func (s *Store) storeExternallyWithLock(
 	// The parts go before the master, so a master that holds the marker has every part it names. A
 	// stop here leaves parts with no master, which the next create of the transaction replaces.
 	if writeParts {
-		if err := s.writeParentLaneParts(bItem.txHash, longList); err != nil {
+		if err := s.writeParentLaneParts(ctx, bItem.txHash, longList); err != nil {
 			bItem.complete(errors.NewStorageError("[%s] writing the parent lane positions of %s", funcName, bItem.txHash.String(), err))
 			return
 		}

@@ -321,7 +321,7 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 
 	// 3. Delete the parts of a parent list stored in parts.
 	if laneParts > 0 {
-		if err := s.deleteMasterlessLaneParts(hash, laneParts); err != nil {
+		if err := s.deleteMasterlessLaneParts(ctx, hash, laneParts); err != nil {
 			return errors.NewStorageError("complete delete removed the master record for %s but not the %d part(s) of its parent lane positions, which stay until a create of the same transaction replaces them", hash.String(), laneParts, err)
 		}
 	}
@@ -334,7 +334,7 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 // lock and only while there is still no master: a create of the same transaction writes its parts
 // under that lock, before its master. With the lock held the parts are left, and the create that
 // holds it replaces them.
-func (s *Store) deleteMasterlessLaneParts(hash *chainhash.Hash, parts int) error {
+func (s *Store) deleteMasterlessLaneParts(ctx context.Context, hash *chainhash.Hash, parts int) error {
 	lockKey, lockToken, err := s.acquireLock(hash, 1+parts)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxExists) {
@@ -361,7 +361,7 @@ func (s *Store) deleteMasterlessLaneParts(hash *chainhash.Hash, parts int) error
 		return nil
 	}
 
-	return s.deleteParentLaneParts(hash, 0, parts)
+	return s.deleteParentLaneParts(ctx, hash, 0, parts)
 }
 
 // deleteExternalBlobs deletes the external blob(s) of a transaction. Del treats a missing blob as

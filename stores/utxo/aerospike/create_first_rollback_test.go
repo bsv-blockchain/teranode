@@ -1029,6 +1029,60 @@ func TestRollbackRemovesTheParentListParts(t *testing.T) {
 	}
 }
 
+// A rollback's part deletes stop with its context, since a later create may write fresh parts once
+// another caller has taken the rollback over.
+func TestRollbackStartsNoPartDeleteAfterItsContextEnds(t *testing.T) {
+	ctx := context.Background()
+	client, store, _, deferFn := initAerospike(t, laneShadowTestSettings(t), ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(2))
+
+	// 17 parents at 2 a part is 9 parts, one more than a batch deletes.
+	child, _, want := wideChild(t, ctx, client, store, 8_500, 17, 1)
+	txid := child.TxIDChainHash()
+
+	md, err := store.Create(ctx, child, 101, utxo.WithCreating(true), utxo.WithLanePosition(lane.Pack(9, 8_500)), utxo.WithParentLanePositions(want))
+	require.NoError(t, err)
+
+	began, err := beginAsCreator(ctx, store, txid, md.Attempt)
+	require.NoError(t, err)
+	require.True(t, began)
+	require.NoError(t, store.ReleaseRollbackHold(ctx, txid, md.Attempt))
+
+	ending, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+
+	deletes := 0
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		if _, ok := records[0].(*aerospike.BatchDelete); ok {
+			deletes++
+
+			cancel()
+		}
+
+		return client.BatchOperate(policy, records)
+	})
+	t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+	require.Error(t, store.EndCreateFirstRollback(ending, txid, md.Attempt))
+	require.Equal(t, 1, deletes, "no batch starts after the context ended")
+
+	bins := recordBins(t, client, store, txid, 0, fields.RollingBack, fields.Hold)
+	require.Contains(t, bins, fields.RollingBack.String())
+	require.NotContains(t, bins, fields.Hold.String(), "the master stays rolling back")
+
+	exists, err := client.Exists(nil, lanePartKey(t, store, txid, 8))
+	require.NoError(t, err)
+	require.True(t, exists, "the last part is left for the next pass")
+
+	store.SetBatchOperateFn(nil)
+
+	require.NoError(t, store.EndCreateFirstRollback(ctx, txid, md.Attempt))
+	requireNoLaneParts(t, client, store, txid, 0, 9)
+}
+
 // TestSpendFirstBesideARollback pins the path a node takes after utxostore_useCreateFirstOrder is
 // turned off while the records of create-first rollbacks remain. A spend-first SpendAndCreate takes
 // no spend lease, and a spend is the txid and the input index, so the reversal of the rollback and

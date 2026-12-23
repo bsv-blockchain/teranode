@@ -466,8 +466,10 @@ type CreatingParentLanesWriter interface {
 	ParentLaneListsOn() bool
 	// WriteCreatingParentLanePositions writes parents[i] as the list of txids[i] while that record is
 	// still creating under attempts[i] and not rolling back, when it holds another list or none. It
-	// returns one error per record, nil also for a record that is no longer such a record, whose
-	// finalize then gives the verdict. No write starts after ctx's deadline.
+	// returns one error per record: nil when written, already right, or when the record still exists
+	// but is no longer creating under that attempt, whose finalize then gives the verdict; an error
+	// when the record is absent or a read or write failed. No write to a record or its parts starts
+	// after ctx's deadline.
 	WriteCreatingParentLanePositions(ctx context.Context, txids []chainhash.Hash, attempts [][]byte, parents [][]uint64) []error
 	// CountParentLaneListFailures counts n records whose right list could not be built.
 	CountParentLaneListFailures(n int)

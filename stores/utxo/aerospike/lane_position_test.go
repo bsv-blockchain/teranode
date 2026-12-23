@@ -1683,6 +1683,10 @@ func TestOwedSlotMovesPastTheCapAreAllOwed(t *testing.T) {
 		r := newRace(t, 830)
 		kill(t, r)
 		require.Equal(t, []interface{}{1, 2}, owed(t, r))
+
+		// More indexes than a record lists are not sent.
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, utxo.OwedSlotMoves{Inputs: []uint32{0, 1, 2}}))
+		require.Equal(t, []interface{}{1, 2}, owed(t, r))
 	})
 
 	t.Run("a list stored in parts records it on the master", func(t *testing.T) {

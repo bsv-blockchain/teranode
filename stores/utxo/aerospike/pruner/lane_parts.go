@@ -29,8 +29,13 @@ const maxParentLaneParts = int(0xFFFFFFFE - ParentLanePartBase)
 // batches do.
 const parentLanePartDeleteBatch = 8
 
-// ParentLanePartKey is the key of part k of txid's parent lane-position list.
+// ParentLanePartKey is the key of part k of txid's parent lane-position list, for k from 0 to
+// below maxParentLaneParts.
 func ParentLanePartKey(namespace, set string, txid *chainhash.Hash, k int) (*aerospike.Key, error) {
+	if k < 0 || k >= maxParentLaneParts {
+		return nil, errors.NewInvalidArgumentError("part %d of the parent lane positions of %s is out of range", k, txid.String())
+	}
+
 	return aerospike.NewKey(namespace, set, uaerospike.CalculateKeySourceInternal(txid, ParentLanePartBase+uint32(k))) // nolint: gosec // below maxParentLaneParts
 }
 

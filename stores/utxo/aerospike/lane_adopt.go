@@ -18,14 +18,15 @@ import (
 )
 
 // RewriteSlotLanePositions implements utxo.SlotLaneRewriter. Each rewrite is one write with a
-// filter, on the record that holds the output (a page for an output past the first utxoBatchSize),
-// all in one batch: it sets the output's eight bytes of the spendLanePos bin to To, only while the
+// filter, on the record that holds the output (a page for an output past the first utxoBatchSize):
+// it sets the output's eight bytes of the spendLanePos bin to To, only while the
 // utxos entry at the output's offset is the output's hash followed by the spender's spending data
 // (its hash and input index) and the slot holds From or To. So a repeat writes the same bytes, and a slot naming
 // another spender, or a third position, is filtered out and left as it is. It is a plain operate
 // with a filter, not a UDF, so the Lua and native routes take the same write and a server needs
-// nothing new. The writes are update-only and keep the record's expiry. The batch is cut to ctx's
-// deadline and not sent once it has passed.
+// nothing new. The writes are update-only and keep the record's expiry. The writes go in batches of
+// at most maxBatchKeys, each cut to ctx's deadline and not sent once it has passed; an earlier batch
+// can land when a later one fails.
 func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) (bool, error) {
 	if len(rewrites) == 0 {
 		return true, nil

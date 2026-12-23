@@ -69,10 +69,12 @@ func (o OwedSlotMoves) None() bool {
 // can rewrite it.
 type SlotLaneRewriter interface {
 	// RewriteSlotLanePositions sets each rewrite's slot to its To, one conditional write per slot on
-	// the record that holds the output, all in one batch. A write applies only while the output is
-	// still spent by the same spender (its hash and input index) and its slot holds From or already
+	// the record that holds the output, in one or more batches. A write applies only while the output
+	// is still spent by the same spender (its hash and input index) and its slot holds From or already
 	// holds To, so a repeat changes nothing and a slot naming another spender is never touched; those
-	// are counted, not failed. It returns an error when any write failed or its outcome is unknown.
+	// are counted, not failed. Each batch is cut to ctx's deadline and not sent once it has passed,
+	// and an earlier batch can land when a later one fails. It returns an error when any write failed
+	// or its outcome is unknown.
 	// landed reports that every slot now holds its To or is gone with its record; a write refused as
 	// above leaves it false with no error.
 	RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) (landed bool, err error)
@@ -213,15 +215,15 @@ func SlotMoveInputs(rewrites []SlotLaneRewrite) []uint32 {
 
 // repaySlotLaneMoves sends rewrites, which txid's record at position lists as owed, and once every
 // one has landed or found nothing to move, removes them from the record's list. A rewrite that
-// failed leaves the whole list for a later repair, which is safe to repeat. These are all the
-// record's moves, so when every one landed a record that owes every input is settled too.
+// failed or was refused leaves the whole list for a later repair, which is safe to repeat. These are
+// all the record's moves, so when every one landed a record that owes every input is settled too.
 func repaySlotLaneMoves(ctx context.Context, store any, txid *chainhash.Hash, position uint64, rewrites []SlotLaneRewrite) error {
 	landed, err := SendSlotLaneRewrites(ctx, store, rewrites)
-	if err != nil {
+	if err != nil || !landed {
 		return err
 	}
 
-	return settleSlotLaneMoves(ctx, store, txid, position, OwedSlotMoves{All: landed, Inputs: SlotMoveInputs(rewrites)})
+	return settleSlotLaneMoves(ctx, store, txid, position, OwedSlotMoves{All: true, Inputs: SlotMoveInputs(rewrites)})
 }
 
 // settleSlotLaneMoves removes moved from txid's owed slot moves; nothing when it names none.
@@ -270,8 +272,9 @@ func SendSlotLaneRewrites(ctx context.Context, store any, rewrites []SlotLaneRew
 //
 // The same read gives the slot moves the record's create recorded as owed, left by a pod that died
 // before it made them. Each spend here that repeated an earlier one answered what its slot holds, so
-// once the moves land every owed input among them names the record's position, and it is settled. A
-// record that owes every input is settled only when every spend answered and every move landed.
+// once the moves land every owed input among them names the record's position, and it is settled.
+// Nothing is settled unless every move landed, since a refused move is still owed. A record that owes
+// every input is settled only when every spend answered too.
 func keepRecordLanePosition(ctx context.Context, s SequentialStore, txid *chainhash.Hash, spends []*Spend, proposed, adopted uint64,
 	caller Caller) error {
 	target := adopted
@@ -296,16 +299,11 @@ func keepRecordLanePosition(ctx context.Context, s SequentialStore, txid *chainh
 	}
 
 	landed, err := moveSlotLanePositions(ctx, s, spends, proposed, target)
-	if err != nil {
+	if err != nil || !landed {
 		return err
 	}
 
-	answered := answeredInputs(spends, owed)
-	if answered.All && !landed {
-		return nil
-	}
-
-	return settleSlotLaneMoves(ctx, s, txid, target, answered)
+	return settleSlotLaneMoves(ctx, s, txid, target, answeredInputs(spends, owed))
 }
 
 // answeredInputs is the inputs of owed whose spend repeated an earlier one and answered what its slot

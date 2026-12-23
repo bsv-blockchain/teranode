@@ -662,10 +662,10 @@ type listLaneStore interface {
 
 // ParentLanePositionsRepairer is a store that rewrites the copy of their parents' lane positions on
 // records it already holds: txids[i] gets parents[i]. A list calls it when it ends (listLanes.settle),
-// below the checkpoint or netted, for a child whose copy turned out missing or wrong. A nil parents[i] removes the copy. Each write goes
-// through only while the record still holds own[i] as its own lane position (lane.None: none) and
-// held[i] as its copy (nil: none), the ones the list wrote or read, so a record deleted and created
-// again, or a copy another attempt wrote, since the list saw it is left as it is.
+// below the checkpoint or netted, for a child whose copy turned out missing or wrong. A nil parents[i]
+// removes the copy. A record is rewritten only if it still holds own[i] as its own lane position
+// (lane.None: none) and held[i] as its copy (nil: none), the ones the list wrote or read, so a record
+// deleted and created again, or a copy another attempt wrote, since the list saw it is left as it is.
 type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }
@@ -893,8 +893,8 @@ func (l *listLanes) copyOption(i int, checked bool, opts ...CreateOption) []Crea
 	return append(opts, WithParentLanePositions(l.copies[i]))
 }
 
-// options returns opts with transaction i's position and, for a chained child, its copy. Without
-// list lanes it returns opts as they are.
+// options returns opts with transaction i's position and its copy when the list has one, marked as
+// proposals when a parent is in the list. Without list lanes it returns opts as they are.
 func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 	if l == nil {
 		return opts
@@ -905,7 +905,11 @@ func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 	// nothing, so it keeps it.
 	opts = append(opts, WithProposedLanePosition(l.positions[i]))
 
-	if l.copies[i] != nil {
+	switch {
+	case l.copies[i] == nil:
+	case len(l.list.ParentsInList[i]) > 0:
+		opts = append(opts, WithProposedParentLanePositions(l.copies[i]))
+	default:
 		opts = append(opts, WithParentLanePositions(l.copies[i]))
 	}
 
@@ -1140,6 +1144,7 @@ func (l *listItems) option(i int) CreateOption {
 		o.SubtreeIdxs = nil
 		o.BelowCheckpoint = false
 		o.ParentLanePositions = nil
+		o.proposedParentLanes = false
 		o.TxID = &l.txids[i]
 		o.MinedBlockInfos = l.base.MinedBlockInfos[:l.k:l.k]
 

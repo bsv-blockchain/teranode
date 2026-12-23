@@ -4513,7 +4513,7 @@ func TestSequentialSpendAndCreateKeepsItsSpendsWhenAParentCannotBeRead(t *testin
 	f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
 
 	_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, tx, 100, false,
-		WithProposedLanePosition(lane.Pack(3, 1)), WithParentLanePositions([]uint64{lane.Pack(3, 2)}))
+		WithProposedLanePosition(lane.Pack(3, 1)), WithProposedParentLanePositions([]uint64{lane.Pack(3, 2)}))
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.True(t, IsCreateOutcomeUnknown(err), "%v", err)
 	require.Len(t, spends, 1, "the live spends are returned")
@@ -5079,21 +5079,27 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []string{"create", "read", "rewrite"}, c.calls, "a failed move settles nothing")
 	})
 
-	// A record that owes every input is settled only when every input answered and every move landed.
+	// A record that owes every input is settled only when every input answered, and a refused move is
+	// still owed, listed by its index or not.
 	t.Run("an existing record that owes every move", func(t *testing.T) {
+		all := OwedSlotMoves{All: true}
+		listed := OwedSlotMoves{Inputs: []uint32{0, 1}}
+
 		for name, tc := range map[string]struct {
 			spends  []*Spend
+			owed    OwedSlotMoves
 			refused bool
 			want    []OwedSlotMoves
 		}{
-			"every input answered":   {spends: []*Spend{held(record), held(other)}, want: []OwedSlotMoves{{All: true, Inputs: []uint32{0, 1}}}},
-			"one input not answered": {spends: []*Spend{held(other), fresh()}},
-			"a move refused":         {spends: []*Spend{held(record), held(other)}, refused: true},
+			"every input answered":   {spends: []*Spend{held(record), held(other)}, owed: all, want: []OwedSlotMoves{{All: true, Inputs: []uint32{0, 1}}}},
+			"one input not answered": {spends: []*Spend{held(other), fresh()}, owed: all},
+			"a move refused":         {spends: []*Spend{held(record), held(other)}, owed: all, refused: true},
+			"a listed move refused":  {spends: []*Spend{held(record), held(other)}, owed: listed, refused: true},
 		} {
 			a := newStore(t, tc.spends...)
 			a.createErr = errors.NewTxExistsError("exists")
 			a.recordPosition = record
-			a.recordOwed = OwedSlotMoves{All: true}
+			a.recordOwed = tc.owed
 			a.refused = tc.refused
 
 			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
@@ -5102,13 +5108,13 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		}
 	})
 
-	t.Run("a create whose own move is refused does not claim every input", func(t *testing.T) {
+	t.Run("a create whose own move is refused settles nothing", func(t *testing.T) {
 		a := newStore(t, held(other), fresh())
 		a.refused = true
 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
 		require.NoError(t, err)
-		require.Equal(t, []OwedSlotMoves{{Inputs: []uint32{1}}}, a.settled)
+		require.Empty(t, a.settled)
 	})
 
 	// A taken proposal the spends carried into the parents' slots never goes back for reuse, adopted

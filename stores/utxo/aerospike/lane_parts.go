@@ -37,7 +37,8 @@ func parentLaneMarkerBin(entries int) *aerospike.Bin {
 }
 
 // writeParentLaneParts writes the part records of positions, replacing whatever holds their keys.
-func (s *Store) writeParentLaneParts(txid *chainhash.Hash, positions []uint64) error {
+// No batch starts after ctx has ended.
+func (s *Store) writeParentLaneParts(ctx context.Context, txid *chainhash.Hash, positions []uint64) error {
 	policy := util.GetAerospikeBatchWritePolicy(s.settings)
 	policy.RecordExistsAction = aerospike.REPLACE
 
@@ -61,7 +62,11 @@ func (s *Store) writeParentLaneParts(txid *chainhash.Hash, positions []uint64) e
 			continue
 		}
 
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		if err := ctx.Err(); err != nil {
+			return errors.NewStorageError("no time left to write the parts of the parent lane positions of %s", txid.String(), err)
+		}
+
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
 			return errors.NewStorageError("writing the parts of the parent lane positions of %s", txid.String(), err)
 		}
 
@@ -78,8 +83,8 @@ func (s *Store) writeParentLaneParts(txid *chainhash.Hash, positions []uint64) e
 }
 
 // deleteParentLaneParts deletes parts from up to, and not including, to of txid's list. A missing
-// part is not an error.
-func (s *Store) deleteParentLaneParts(txid *chainhash.Hash, from, to int) error {
+// part is not an error. No batch starts after ctx has ended.
+func (s *Store) deleteParentLaneParts(ctx context.Context, txid *chainhash.Hash, from, to int) error {
 	policy := aerospike.NewBatchDeletePolicy()
 
 	for start := from; start < to; start += parentLanePartBatch {
@@ -94,7 +99,11 @@ func (s *Store) deleteParentLaneParts(txid *chainhash.Hash, from, to int) error 
 			records = append(records, aerospike.NewBatchDelete(policy, key))
 		}
 
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		if err := ctx.Err(); err != nil {
+			return errors.NewStorageError("no time left to delete the parts of the parent lane positions of %s", txid.String(), err)
+		}
+
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
 			return errors.NewStorageError("deleting the parts of the parent lane positions of %s", txid.String(), err)
 		}
 

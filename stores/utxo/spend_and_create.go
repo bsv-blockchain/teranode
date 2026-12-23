@@ -458,7 +458,7 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	}
 
 	// A netted list's copy holds the positions the list proposed, not what its parents hold.
-	proposedList := options.ProposedLanePosition && len(options.ParentLanePositions) > 0
+	proposedList := options.proposedParentLanes && len(options.ParentLanePositions) > 0
 
 	// Create-first ordering (create tentative → spend → finalize) applies only to the
 	// combined path. Single-phase callers (CreateOnly / SpendOnly, e.g. coinbase, seeding,

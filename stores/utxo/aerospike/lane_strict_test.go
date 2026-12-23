@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -90,6 +91,67 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.Equal(t, []interface{}{int(lane.ToSigned(listPositions[0])), int(lane.ToSigned(position))}, grandCopy)
 	})
 
+	t.Run("a below-checkpoint list's root reads its parents once, in both orders", func(t *testing.T) {
+		batch := tSettings.UtxoStore.UtxoBatchSize
+
+		for i, createFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("create-first %v", createFirst), func(t *testing.T) {
+				tSettings.UtxoStore.UseCreateFirstOrder = createFirst
+				t.Cleanup(func() { tSettings.UtxoStore.UseCreateFirstOrder = false })
+
+				parent := laneParent(t, 34+uint32(i), batch+2) //nolint:gosec // two orders
+				_, err := store.Create(ctx, parent, 100)
+				require.NoError(t, err)
+
+				position := lane.Pack(6, 7_400+uint64(i)) //nolint:gosec // two orders
+				master, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parent.TxIDChainHash(), 0))
+				require.NoError(t, err)
+				require.NoError(t, client.PutBins(nil, master, aerospike.NewBin(fields.LanePosition.String(), lane.ToSigned(position))))
+
+				store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(6, 7_410+uint64(i)*2), lane.Pack(6, 7_411+uint64(i)*2))) //nolint:gosec // two orders
+				t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+				tSettings.UtxoStore.SetLaneConversionFinished(true)
+				t.Cleanup(func() { tSettings.UtxoStore.SetLaneConversionFinished(false) })
+
+				// Two roots, each spending an output on the page record, which holds no position.
+				roots := []*bt.Tx{
+					laneChild(t, parent, uint32(batch)),   //nolint:gosec // a small test batch size
+					laneChild(t, parent, uint32(batch+1)), //nolint:gosec // a small test batch size
+				}
+
+				var reads atomic.Int32
+
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					for _, record := range records {
+						read, ok := record.(*aerospike.BatchRead)
+						if ok && bytes.Equal(read.Key.Digest(), master.Digest()) && slices.Contains(read.BinNames, fields.LanePosition.String()) {
+							reads.Add(1)
+						}
+					}
+
+					return client.BatchOperate(policy, records)
+				})
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+				results, err := store.SpendAndCreateMulti(ctx, roots, 101, utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+				require.NoError(t, err)
+
+				store.SetBatchOperateFn(nil)
+
+				require.Equal(t, int32(1), reads.Load())
+
+				for k, r := range results {
+					require.NoError(t, r.Err, "transaction %d", k)
+
+					copied, ok := recordBin(t, client, store, roots[k], 0, fields.ParentLanePositions)
+					require.True(t, ok)
+					require.Equal(t, []interface{}{int(lane.ToSigned(position))}, copied)
+				}
+			})
+		}
+	})
+
 	t.Run("a below-checkpoint list keeps a refused child's descendant's lane refusal", func(t *testing.T) {
 		parent := laneParent(t, 33, 2)
 		_, err := store.Create(ctx, parent, 100)
@@ -158,7 +220,7 @@ func TestLaneStrictSpendFirstWritesNoRecordWithoutAParentList(t *testing.T) {
 	// The output is on a page record that holds no position, so the parent is read for it.
 	child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{129})
 	// As a list carries it: a position its parent does not hold.
-	opts := []utxo.CreateOption{utxo.WithProposedLanePosition(lane.Pack(3, 1)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 2)})}
+	opts := []utxo.CreateOption{utxo.WithProposedLanePosition(lane.Pack(3, 1)), utxo.WithProposedParentLanePositions([]uint64{lane.Pack(3, 2)})}
 
 	master := masterRecordKey(t, store, parent.TxIDChainHash())
 

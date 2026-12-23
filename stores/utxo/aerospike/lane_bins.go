@@ -352,7 +352,9 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 // says how many.
 //
 // A record whose new or held copy is stored in parts cannot take one filtered write; it is replaced
-// on its own, under the creation lock (replaceParentLaneList).
+// on its own, under the creation lock (replaceParentLaneList). Such a record can be left with no
+// copy when a write fails after the removal, and never with a mixed one, and its replacement, once
+// started, is finished within the lock's life, not ctx.
 func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error {
 	if len(txids) == 0 {
 		return nil
@@ -410,6 +412,8 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		records = append(records, aerospike.NewBatchWrite(writePolicy, key, aerospike.PutOp(bin)))
 	}
 
+	// longErr is the first long record's failure, kept as it is: joining it onto a nil error would
+	// lose its class.
 	var longErr error
 
 	for _, i := range long {
@@ -423,7 +427,10 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		switch {
 		case err != nil:
 			longFailed++
-			longErr = errors.Join(longErr, err)
+
+			if longErr == nil {
+				longErr = err
+			}
 		case replaced:
 			longWritten++
 		}
@@ -431,6 +438,12 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 
 	if len(records) == 0 {
 		utxo.CountLaneParentCopyRepairs(laneStoreName, longWritten, longFailed)
+
+		// The code, not errors.IsContextError: that also matches the text of a write refused because
+		// the lock's life ran out, which can leave a record with no copy.
+		if errors.Is(longErr, errors.ErrContextCanceled) {
+			return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d of %d parent lane copies", longFailed, len(long), longErr)
+		}
 
 		if longErr != nil {
 			return errors.NewStorageError("[RepairParentLanePositions] %d of %d parent lane copies not written", longFailed, len(long), longErr)
@@ -659,14 +672,22 @@ func (s *Store) replaceCreatingParentLaneList(ctx context.Context, txid *chainha
 // stored in parts. Under the creation lock it reads the record's own position and whole copy, and
 // writes nothing, reporting false, when they are not own and held. With tentative set, own and held
 // are not compared: it writes only while the record is still that tentative one and holds no whole
-// copy equal to parents, and starts no write after ctx has ended. Otherwise it replaces the copy
-// with parents: for a new copy in parts it removes the bin, writes the parts and then puts the
-// marker, each write of the master checked against its generation, so a stop on the way leaves no
-// copy and never a mixed one. Parts the new copy does not use are deleted.
+// copy equal to parents. Otherwise it replaces the copy with parents: for a new copy in parts it
+// removes the bin, writes the parts and then puts the marker. Parts the new copy does not use are
+// deleted.
+//
+// Each write of the master is filtered on the record still holding own, or still being the
+// tentative one, so a write to it by another path in between does not stop the replacement. A first
+// write that is filtered out reports false. A write that fails after the removal leaves the record
+// with no copy, never with a mixed one.
+//
+// No write starts after the lock's life. A tentative record's writes also stop when ctx ends, since
+// the record is still unfinished. A finished record's replacement, once started, does not stop with
+// ctx: once the bin is removed, stopping would leave a finished record with no list.
 func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash, own uint64, parents, held []uint64,
 	tentative *tentativeRecord) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, errors.NewContextCanceledError("no time left to replace the parent lane positions of %s", txid.String(), err)
 	}
 
 	// A bad position is refused before anything is removed.
@@ -681,7 +702,11 @@ func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash,
 		newParts = parentLanePartCount(len(parents))
 	}
 
-	lockKey, lockToken, err := s.acquireLock(txid, 1+max(newParts, parentLanePartCount(len(held))))
+	lockRecords := 1 + max(newParts, parentLanePartCount(len(held)))
+	// Taken before the acquire, so the writes end no later than the lock does.
+	locked := time.Now()
+
+	lockKey, lockToken, err := s.acquireLock(txid, lockRecords)
 	if err != nil {
 		return false, err
 	}
@@ -691,6 +716,14 @@ func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash,
 			s.logger.Warnf("[RepairParentLanePositions][%s] failed to release the lock: %v", txid.String(), releaseErr)
 		}
 	}()
+
+	base := ctx
+	if tentative == nil {
+		base = context.WithoutCancel(ctx)
+	}
+
+	writeCtx, cancel := context.WithDeadline(base, locked.Add(time.Duration(calculateLockTTL(lockRecords))*time.Second))
+	defer cancel()
 
 	key, err := aerospike.NewKey(s.namespace, s.setName, txid[:])
 	if err != nil {
@@ -714,7 +747,7 @@ func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash,
 
 	value := rec.Bins[fields.ParentLanePositions.String()]
 
-	lists, listErrs := s.parentLaneLists(ctx, []chainhash.Hash{*txid}, []interface{}{value})
+	lists, listErrs := s.parentLaneLists(writeCtx, []chainhash.Hash{*txid}, []interface{}{value})
 
 	switch {
 	case tentative != nil:
@@ -728,39 +761,35 @@ func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash,
 		return false, nil
 	}
 
-	// mayWrite refuses the next write of a tentative record's list once ctx has ended.
-	mayWrite := func() error {
-		if tentative == nil {
-			return nil
-		}
-
-		return ctx.Err()
-	}
-
 	if count, _, marked, markerErr := pruner.ParentLaneMarker(value); marked && markerErr == nil {
 		oldParts = count
 	}
 
-	generation := rec.Generation
+	filter := ownLanePosition(own)
+	if tentative != nil {
+		filter = finalizeFilter(tentative.attempt)
+	}
 
-	writeMaster := func(bin *aerospike.Bin) error {
-		if err := mayWrite(); err != nil {
-			return err
-		}
-
-		policy := util.GetAerospikeWritePolicy(s.settings, generation)
-		policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
+	// writeMaster reports false, writing nothing, when the filter refuses the record.
+	writeMaster := func(bin *aerospike.Bin) (bool, error) {
+		policy := util.GetAerospikeWritePolicy(s.settings, 0)
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
 		policy.Expiration = aerospike.TTLDontUpdate
+		policy.FilterExpression = filter
 
-		written, aErr := s.client.Operate(policy, key, aerospike.PutOp(bin))
-		if aErr != nil {
-			return errors.NewStorageError("writing the parent lane positions of %s", txid.String(), aErr)
+		if err := boundPolicyByContext(writeCtx, &policy.BasePolicy); err != nil {
+			return false, errors.NewStorageError("no time left to write the parent lane positions of %s", txid.String(), err)
 		}
 
-		generation = written.Generation
+		if _, aErr := s.client.Operate(policy, key, aerospike.PutOp(bin)); aErr != nil {
+			if isFilteredOut(aErr) {
+				return false, nil
+			}
 
-		return nil
+			return false, errors.NewStorageError("writing the parent lane positions of %s", txid.String(), aErr)
+		}
+
+		return true, nil
 	}
 
 	if newParts == 0 {
@@ -769,40 +798,42 @@ func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash,
 			return false, err
 		}
 
-		if err := writeMaster(bin); err != nil {
+		if wrote, err := writeMaster(bin); err != nil || !wrote {
 			return false, err
 		}
 
-		if err := s.deleteParentLaneParts(txid, 0, oldParts); err != nil {
+		if err := s.deleteParentLaneParts(writeCtx, txid, 0, oldParts); err != nil {
 			return false, err
 		}
 
 		return true, nil
 	}
 
-	if value != nil {
-		if err := writeMaster(aerospike.NewBin(fields.ParentLanePositions.String(), nil)); err != nil {
+	removed := value != nil
+	if removed {
+		if wrote, err := writeMaster(aerospike.NewBin(fields.ParentLanePositions.String(), nil)); err != nil || !wrote {
 			return false, err
 		}
 	}
 
-	if err := mayWrite(); err != nil {
+	if err := s.writeParentLaneParts(writeCtx, txid, parents); err != nil {
 		return false, err
 	}
 
-	if err := s.writeParentLaneParts(txid, parents); err != nil {
+	if err := s.deleteParentLaneParts(writeCtx, txid, newParts, oldParts); err != nil {
 		return false, err
 	}
 
-	if err := s.deleteParentLaneParts(txid, newParts, oldParts); err != nil {
+	wrote, err := writeMaster(parentLaneMarkerBin(len(parents)))
+	if err != nil {
 		return false, err
 	}
 
-	if err := writeMaster(parentLaneMarkerBin(len(parents))); err != nil {
-		return false, err
+	if !wrote && removed {
+		return false, errors.NewStorageError("the record of %s changed after its parent lane positions were removed, it holds none", txid.String())
 	}
 
-	return true, nil
+	return wrote, nil
 }
 
 // countLaneCheckpointSpends counts the outputs of a spend that carried lane.CheckpointSpender, on a

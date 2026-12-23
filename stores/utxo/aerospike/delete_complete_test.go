@@ -341,6 +341,37 @@ func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
 	batch := tSettings.UtxoStore.UtxoBatchSize
 	seed := uint32(7_000)
 
+	t.Run("a master written again before the parts go keeps them", func(t *testing.T) {
+		child, _, want := wideChild(t, ctx, client, store, 7_500, 5, 1)
+		txid := child.TxIDChainHash()
+
+		_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, 7_500)))
+		require.NoError(t, err)
+
+		// The lock of the part delete is the first taken after the master is gone.
+		rewritten := false
+
+		store.SetLockPutFn(func(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+			rewritten = true
+
+			if err := client.Put(nil, masterRecordKey(t, store, txid), aerospike.BinMap{fields.TxID.String(): txid.CloneBytes()}); err != nil {
+				return err
+			}
+
+			return client.PutBins(policy, key, bins...)
+		})
+		t.Cleanup(func() { store.SetLockPutFn(nil) })
+
+		require.NoError(t, store.DeleteComplete(ctx, txid))
+		require.True(t, rewritten)
+
+		for k := range len(want)/limit + 1 {
+			exists, err := client.Exists(nil, lanePartKey(t, store, txid, k))
+			require.NoError(t, err)
+			require.True(t, exists, "part %d belongs to the master written since", k)
+		}
+	})
+
 	for _, outputs := range []int{1, 2*batch + 3} {
 		for _, lockHeld := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d outputs, lock held %v", outputs, lockHeld), func(t *testing.T) {

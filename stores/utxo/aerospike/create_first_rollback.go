@@ -366,7 +366,7 @@ func (s *Store) removeRolledBackData(ctx context.Context, key *aerospike.Key, ha
 
 	// A list stored in parts is only on an external record.
 	if state.external {
-		if err := s.deleteRolledBackLaneParts(key, hash); err != nil {
+		if err := s.deleteRolledBackLaneParts(ctx, key, hash); err != nil {
 			return errors.NewStorageError("ending the rollback of %s: the parts of its parent lane positions were not deleted; the master record is left rolling back so a retry can find them", hash.String(), err)
 		}
 	}
@@ -379,8 +379,13 @@ func (s *Store) removeRolledBackData(ctx context.Context, key *aerospike.Key, ha
 }
 
 // deleteRolledBackLaneParts deletes the parts the marker of the rolling back master at key names,
-// if it holds one.
-func (s *Store) deleteRolledBackLaneParts(key *aerospike.Key, hash *chainhash.Hash) error {
+// if it holds one. ctx bounds the cleanup: once it has ended no delete starts, since another caller
+// may take the rollback over and a new create may then write fresh parts.
+func (s *Store) deleteRolledBackLaneParts(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash) error {
+	if err := ctx.Err(); err != nil {
+		return errors.NewStorageError("no time left to delete the parts of the parent lane positions of %s", hash.String(), err)
+	}
+
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 	policy.BasePolicy = *util.GetAerospikeReadPolicy(s.settings)
 
@@ -399,7 +404,7 @@ func (s *Store) deleteRolledBackLaneParts(key *aerospike.Key, hash *chainhash.Ha
 		return nil
 	}
 
-	return s.deleteParentLaneParts(hash, 0, parts)
+	return s.deleteParentLaneParts(ctx, hash, 0, parts)
 }
 
 // markReversed records on the master that every spend of the rolling back attempt has been

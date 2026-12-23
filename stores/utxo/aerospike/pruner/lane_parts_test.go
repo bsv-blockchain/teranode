@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +36,31 @@ func TestParentLaneMarker(t *testing.T) {
 			require.Equal(t, tc.parts, parts)
 			require.Equal(t, tc.entries, entries)
 			require.Equal(t, tc.bad, err != nil, "%v", err)
+		})
+	}
+
+	// A part number a marker cannot name has no key: it would be another record's index.
+	for _, tc := range []struct {
+		name string
+		part int
+		bad  bool
+	}{
+		{name: "the first part", part: 0},
+		{name: "the last part", part: maxParentLaneParts - 1},
+		{name: "a negative part", part: -1, bad: true},
+		{name: "the creation lock's index", part: maxParentLaneParts, bad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txid := chainhash.Hash{1}
+
+			key, err := ParentLanePartKey("test", "test", &txid, tc.part)
+			if tc.bad {
+				require.ErrorIs(t, err, errors.ErrInvalidArgument)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, key)
 		})
 	}
 }

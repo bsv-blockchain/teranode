@@ -368,7 +368,10 @@ type CreateOptions struct {
 	// the first input's slot position when another validator of the same transaction spent first
 	// (AdoptedLanePosition). Without it a named position is pinned.
 	ProposedLanePosition bool
-	IgnoreFlags          IgnoreFlags // spend-phase flags (ignored with CreateOnly)
+	// proposedParentLanes says that ParentLanePositions holds positions a list proposed for parents
+	// it writes, not what the parents' records hold. See WithProposedParentLanePositions.
+	proposedParentLanes bool
+	IgnoreFlags         IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
 	// see WithCaller. It sits after the bools so this struct does not grow.
@@ -476,6 +479,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.SubtreeIdxs = nil
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
+	c.proposedParentLanes = false
 	c.SlotMovesOwed = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
@@ -567,6 +571,15 @@ func WithProposedLanePosition(position uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.LanePosition = position
 		o.ProposedLanePosition = true
+	}
+}
+
+// WithProposedParentLanePositions is WithParentLanePositions for a transaction with a parent in the
+// same list: that parent's position is the one the list proposed, which its record may not hold.
+func WithProposedParentLanePositions(positions []uint64) CreateOption {
+	return func(o *CreateOptions) {
+		o.ParentLanePositions = positions
+		o.proposedParentLanes = true
 	}
 }
 
