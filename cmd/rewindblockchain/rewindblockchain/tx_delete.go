@@ -3,6 +3,7 @@ package rewindblockchain
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -34,14 +35,19 @@ func newRemovalCollector() *removalCollector {
 	}
 }
 
-// flushCollector dispatches the accumulated batch writes and resets the
-// collector for the next batch.
+// maxBlockIDTrimsPerCall bounds one RemoveBlockIDs call: the Aerospike store sends a call as one
+// batch, and Aerospike refuses a batch of more than 5,000 keys a node.
+const maxBlockIDTrimsPerCall = 1_000
+
+// flushCollector dispatches the accumulated batch writes, at most maxBlockIDTrimsPerCall to a call,
+// and resets the collector for the next batch. A trim is safe to repeat, so a rerun after a failed
+// call redoes the ones before it.
 func (e *env) flushCollector(ctx context.Context, c *removalCollector) error {
-	if len(c.blockIDTrims) > 0 {
-		if err := e.utxoStore.RemoveBlockIDs(ctx, c.blockIDTrims); err != nil {
+	for chunk := range slices.Chunk(c.blockIDTrims, maxBlockIDTrimsPerCall) {
+		if err := e.utxoStore.RemoveBlockIDs(ctx, chunk); err != nil {
 			return errors.NewStorageError("failed to flush block id trims", err)
 		}
-		e.stats.TxsBlockIDsTrimmed += len(c.blockIDTrims)
+		e.stats.TxsBlockIDsTrimmed += len(chunk)
 	}
 
 	c.blockIDTrims = c.blockIDTrims[:0]

@@ -3630,7 +3630,7 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	}
 
 	if shape.beforeSwitch {
-		// The store refuses the mined write at lanes, so it is made as a node did before it moved.
+		// utxoset refuses the mined write at lanes, so the write is made at shadow, as a node did before it moved.
 		dHash := f.txs["D"].TxIDChainHash()
 		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
@@ -4205,4 +4205,33 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 			})
 		}
 	}
+}
+
+// trimCallStore records the size of each RemoveBlockIDs call.
+type trimCallStore struct {
+	utxo.Store
+	sizes []int
+}
+
+func (s *trimCallStore) RemoveBlockIDs(_ context.Context, removals []utxo.BlockIDsRemoval) error {
+	s.sizes = append(s.sizes, len(removals))
+
+	return nil
+}
+
+// A block that shares thousands of transactions with a kept block must not reach the store as one
+// batch, which Aerospike refuses past 5,000 keys a node.
+func TestFlushCollector_SplitsTheTrimsIntoBoundedCalls(t *testing.T) {
+	store := &trimCallStore{}
+	e := &env{utxoStore: store, stats: &Stats{}}
+	c := newRemovalCollector()
+
+	for range 2*maxBlockIDTrimsPerCall + 1 {
+		c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: &chainhash.Hash{}, BlockIDs: []uint32{1}})
+	}
+
+	require.NoError(t, e.flushCollector(t.Context(), c))
+	require.Equal(t, []int{maxBlockIDTrimsPerCall, maxBlockIDTrimsPerCall, 1}, store.sizes)
+	require.Equal(t, 2*maxBlockIDTrimsPerCall+1, e.stats.TxsBlockIDsTrimmed)
+	require.Empty(t, c.blockIDTrims)
 }
