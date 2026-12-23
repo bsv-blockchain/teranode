@@ -1009,7 +1009,7 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 }
 
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged
-// and counted: block assembly's reload still completes that record.
+// and counted. That record is left to a block assembly reload, which at lanes can leave it as it is.
 func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 	limit := s.handOffLimit
 	if limit <= 0 {
