@@ -333,7 +333,8 @@ var countCounterBytesMax uint64 = 1 << 30
 // decoder with the window of the frames it reads (at most 512 MiB, as for the import) on
 // zstdDecoderConcurrency goroutines, two read-ahead stages of readAheadBlocks blocks of
 // readAheadBlockSize bytes each (8 MiB), and the 1 MiB buffer readAndVerifyUTXOSetFile reads
-// through; with the decode, the hash and the read, three goroutines, and a fourth to start them.
+// through; and goroutines for the read (the one startBesideHash starts), the two read-ahead stages
+// (decompression and hash) and the decoder's own.
 func countSeedLayoutParallel(ctx context.Context, logger ulogger.Logger, utxoFile, expectedSHA256 string) (*seedLayout, bool, error) {
 	pieces := piecesForParallelCount(utxoFile)
 	if pieces == nil {

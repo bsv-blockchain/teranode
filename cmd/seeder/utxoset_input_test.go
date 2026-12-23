@@ -332,7 +332,7 @@ func TestUTXOSetStream_VerifyNeedsTheEnd(t *testing.T) {
 	require.ErrorContains(t, failed.verify(hex.EncodeToString(failed.sum.Sum(nil)), "a failing file"), "did not end cleanly")
 }
 
-// scanRecord measures a record whole, and with strict refuses what no record of the set looks like.
+// scanRecord measures a record whole and refuses what no record of the set looks like.
 func TestScanRecord(t *testing.T) {
 	const tip = 100
 
@@ -347,32 +347,27 @@ func TestScanRecord(t *testing.T) {
 	whole := record(5, output(0), output(1))
 
 	cases := []struct {
-		name       string
-		b          []byte
-		size       int
-		strictSize int // 0 when strict refuses it
+		name string
+		b    []byte
+		size int // 0 when scanRecord refuses it
 	}{
-		{"a record", whole, len(whole), len(whole)},
-		{"a record and the bytes after it", append(bytes.Clone(whole), 1, 2, 3), len(whole), len(whole)},
-		{"no outputs", record(5), recordHeaderBytes, 0},
-		{"a height above the tip", record(tip+1, output(0)), len(record(tip+1, output(0))), 0},
-		{"an output index above the most", record(5, output(utxopersister.MaxOutputIndex+1)), len(record(5, output(0))), 0},
-		{"the highest output index", record(5, output(utxopersister.MaxOutputIndex)), len(record(5, output(0))), len(record(5, output(0)))},
-		{"cut inside the header", whole[:recordHeaderBytes-1], 0, 0},
-		{"cut inside an output", whole[:len(whole)-3], 0, 0},
+		{"a record", whole, len(whole)},
+		{"a record and the bytes after it", append(bytes.Clone(whole), 1, 2, 3), len(whole)},
+		{"no outputs", record(5), 0},
+		{"a height above the tip", record(tip+1, output(0)), 0},
+		{"an output index above the most", record(5, output(utxopersister.MaxOutputIndex+1)), 0},
+		{"the highest output index", record(5, output(utxopersister.MaxOutputIndex)), len(record(5, output(0)))},
+		{"cut inside the header", whole[:recordHeaderBytes-1], 0},
+		{"cut inside an output", whole[:len(whole)-3], 0},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			budget := 100
 
-			size, ok := scanRecord(c.b, tip, false, &budget)
+			size, ok := scanRecord(c.b, tip, &budget)
 			require.Equal(t, c.size > 0, ok)
 			require.Equal(t, c.size, size)
-
-			size, ok = scanRecord(c.b, tip, true, &budget)
-			require.Equal(t, c.strictSize > 0, ok)
-			require.Equal(t, c.strictSize, size)
 		})
 	}
 
@@ -380,13 +375,13 @@ func TestScanRecord(t *testing.T) {
 		two := record(5, output(0), output(1))
 
 		budget := 2
-		size, ok := scanRecord(two, tip, true, &budget)
+		size, ok := scanRecord(two, tip, &budget)
 		require.True(t, ok, "a step for each of the two outputs")
 		require.Equal(t, len(two), size)
 		require.Zero(t, budget)
 
 		budget = 1
-		_, ok = scanRecord(two, tip, true, &budget)
+		_, ok = scanRecord(two, tip, &budget)
 		require.False(t, ok, "the second output has no step left")
 		require.Negative(t, budget)
 	})

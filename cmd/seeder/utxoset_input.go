@@ -652,23 +652,23 @@ const (
 var countHeadMax = 64 << 20
 
 // scanRecord measures the record at the start of b, reading nothing but the lengths it holds, and
-// returns its size, or false when it is cut short or, with strict, does not look like a record of a
-// set with the given tip: a height above the tip, no output, or an output index above
+// returns its size, or false when it is cut short or does not look like a record of a set with the
+// given tip: a height above the tip, no output, or an output index above
 // utxopersister.MaxOutputIndex. A length is checked against the bytes in b before it is followed, so
 // a record claiming more than b holds costs no allocation. Each output it walks takes one step from
 // budget, and when that falls below zero scanRecord gives up and returns false.
-func scanRecord(b []byte, tipHeight uint32, strict bool, budget *int) (int, bool) {
+func scanRecord(b []byte, tipHeight uint32, budget *int) (int, bool) {
 	if len(b) < recordHeaderBytes {
 		return 0, false
 	}
 
-	if strict && binary.LittleEndian.Uint32(b[32:36])>>1 > tipHeight {
+	if binary.LittleEndian.Uint32(b[32:36])>>1 > tipHeight {
 		return 0, false
 	}
 
 	outputs := uint64(binary.LittleEndian.Uint32(b[36:40]))
 
-	if strict && outputs == 0 {
+	if outputs == 0 {
 		return 0, false
 	}
 
@@ -684,7 +684,7 @@ func scanRecord(b []byte, tipHeight uint32, strict bool, budget *int) (int, bool
 			return 0, false
 		}
 
-		if strict && binary.LittleEndian.Uint32(b[off:off+4]) > utxopersister.MaxOutputIndex {
+		if binary.LittleEndian.Uint32(b[off:off+4]) > utxopersister.MaxOutputIndex {
 			return 0, false
 		}
 
@@ -717,7 +717,7 @@ func findRecordStart(b []byte, tipHeight uint32, budget *int) (int, bool) {
 		off := start
 
 		for range countStartRecords {
-			n, ok := scanRecord(b[off:], tipHeight, true, budget)
+			n, ok := scanRecord(b[off:], tipHeight, budget)
 			if !ok {
 				off = -1
 
