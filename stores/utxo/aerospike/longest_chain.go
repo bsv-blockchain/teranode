@@ -79,7 +79,9 @@ import (
 // setMined pre-flight uses (rollForwardCreatingRecords). A record it cannot complete, one that is
 // rolling back included, is left out of the mark and keeps its unmined_since for the sweep, the rest
 // are marked, and the call returns an error that names the first of them. A hash whose creating
-// state could not be read is left out in the same way: it is not known to be complete.
+// state could not be read is left out in the same way: it is not known to be complete. At lanes a
+// record that was completed but whose unlock failed is named in that error too. A repeat of the call
+// does not unlock it, because the record is no longer creating.
 //
 // The read of the creating state is as wide as the mark, so it runs in the mark's batches and on
 // the mark's workers, and one batch that fails leaves only its own hashes unmarked.
