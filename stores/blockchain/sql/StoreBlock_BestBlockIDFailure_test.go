@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/usql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -182,10 +183,9 @@ func (c *faultingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driv
 	return c.Conn.Begin()
 }
 
-// fetchFaultError is what a failed row fetch returns: a driver failure with no teranode code.
-type fetchFaultError struct{}
-
-func (fetchFaultError) Error() string { return "injected fault fetching a row" }
+// errFetchFault is what a failed row fetch returns: a driver error that RetryTx retries by its
+// code, and stops retrying once a teranode error wraps it.
+var errFetchFault = &pgconn.PgError{Code: usql.PgErrSerializationFail, Message: "injected fault fetching a row"}
 
 // faultingStmt wraps a statement whose row fetches are to fail.
 type faultingStmt struct {
@@ -219,7 +219,7 @@ func (rows *faultingRows) Next(dest []driver.Value) error {
 	rows.fetches++
 
 	if rows.fault.fetchFires(rows.fetches) {
-		return fetchFaultError{}
+		return errFetchFault
 	}
 
 	return rows.Rows.Next(dest)
