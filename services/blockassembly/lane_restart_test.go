@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -144,8 +145,9 @@ func laneTestHash(id uint32) chainhash.Hash {
 
 // laneTestIndex is a lane index of main-chain blocks 900 to 1010, block ID equal to height, whose
 // rows take: lane 1 positions 1 to 10 in block 905 (folded into the floor at tip 1010), 20 in
-// block 1003, 61 in block 1004 and 60 in block 1008.
-func laneTestIndex(t *testing.T) *lane.Index {
+// block 1003, 61 in block 1004 and 60 in block 1008. The blocks at the pending heights still wait for
+// their mined step.
+func laneTestIndex(t *testing.T, pending ...uint32) *lane.Index {
 	t.Helper()
 
 	idx := lane.NewIndex(lanetest.Depth)
@@ -162,7 +164,7 @@ func laneTestIndex(t *testing.T) *lane.Index {
 			require.NoError(t, err)
 		}
 
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), RowsPending: slices.Contains(pending, h)}, rows))
 	}
 
 	require.NoError(t, idx.SetTip(laneTestHash(1010)))
@@ -537,6 +539,22 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{laneSampleLanesOnly: 1},
 		},
 		{
+			// utxoset returns a carried record again when its body partition drops during the read.
+			name: "a waiting record the store returns twice",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 12), CreatedAt: 1},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 12), CreatedAt: 1},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
+			}},
+			grants:              grants,
+			view:                view,
+			outcome:             laneRunDone,
+			records:             map[string]uint64{laneRecKeep: 1, laneRecCapped: 1},
+			sample:              map[string]uint64{laneSampleLanesOnly: 1},
+			keptWithoutCapGrant: 1,
+		},
+		{
 			// Without a view of the target's chain nothing could be judged, so nothing is read.
 			name:    "no view",
 			window:  &fakeLaneWindow{records: []utxo.LaneWindowRecord{{Hash: laneTestHash(1), LanePosition: lane.Pack(1, 30), CreatedAt: 1}}},
@@ -758,11 +776,12 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 }
 
-// The window starts at the cap time and the cap's scan height, whatever the heights on the lanes'
-// grants; Aerospike's starts later only when every grant was handed out after the cap time. Unread transactions in a lane that caps nothing count as capped only if created
-// before the cap time.
+// The window starts at height 0 and the cap time, or later when every grant was handed out after it and
+// no lane is unknown; the cap blocks count from the scan height. Unread transactions in a lane that caps nothing count as
+// capped only if created before the cap time.
 func TestLaneRestartWindowStart(t *testing.T) {
-	idx := laneTestIndex(t)
+	// Blocks 902 and 904 are folded below the floor anchor before their rows came.
+	idx, pendingIdx := laneTestIndex(t), laneTestIndex(t, 902, 904)
 	now := time.Now()
 	capAt := now.Add(-24 * time.Hour)
 
@@ -781,8 +800,13 @@ func TestLaneRestartWindowStart(t *testing.T) {
 		pool       []*utxo.UnminedTransaction
 		from       time.Time
 		fromHeight uint32
-		records    map[string]uint64
-		sample     map[string]uint64
+		// withoutRows is the cap blocks above the floor anchor, 910, less the three that have rows, and
+		// any below it whose rows are still due.
+		withoutRows uint64
+		pending     bool   // use pendingIdx
+		retention   uint32 // 144 when 0
+		records     map[string]uint64
+		sample      map[string]uint64
 	}{
 		{
 			// Grants handed out after the cap time, or recorded above the cap height, do not move it;
@@ -795,9 +819,21 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				{Lane: 3, First: 40, Height: 970, HandedAt: capAt.Add(2 * time.Hour)},
 			},
 			from:       capAt,
-			fromHeight: 860,
-			records:    map[string]uint64{},
-			sample:     map[string]uint64{},
+			fromHeight: 860, withoutRows: 97,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
+		},
+		{
+			// The floors lack the positions of a block folded before its rows came, so 904 is missing
+			// its rows too; 902 is below the cap blocks.
+			name:       "a folded cap block whose rows are still due",
+			scan:       903,
+			retention:  105, // cap height 905
+			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: capAt.Add(-time.Hour)}},
+			from:       capAt,
+			fromHeight: 903, withoutRows: 98, pending: true,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
 		},
 		{
 			// A lane with one grant handed out 30 days ago caps nothing, and can still be taking from it.
@@ -814,9 +850,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
 			from:       capAt,
-			fromHeight: 1010 - 144,
-			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
+			fromHeight: 1010 - 144, withoutRows: 97,
+			records: map[string]uint64{laneRecKeep: 1},
+			sample:  map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
 		},
 		{
 			// A target within the retention has cap height 0, and its cap time is when genesis was
@@ -828,9 +864,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 50, HandedAt: now.Add(-2 * time.Hour)}},
 			pool:       []*utxo.UnminedTransaction{tx(14, lane.Pack(1, 35), now.Add(-3*time.Hour))},
 			from:       now.Add(-2 * time.Hour),
-			fromHeight: 0,
-			records:    map[string]uint64{},
-			sample:     map[string]uint64{laneSampleTodayNotRead: 1},
+			fromHeight: 0, withoutRows: 1,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{laneSampleTodayNotRead: 1},
 		},
 		{
 			// An unknown lane has no hand-out time, so with one the window starts at the cap time
@@ -839,9 +875,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: capAt.Add(time.Hour)}},
 			unknown:    []uint8{2},
 			from:       capAt,
-			fromHeight: 1010 - 144,
-			records:    map[string]uint64{},
-			sample:     map[string]uint64{},
+			fromHeight: 1010 - 144, withoutRows: 97,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -850,14 +886,16 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				target = 1010
 			}
 
-			wantCapHeight := uint32(0)
-			if target > 144 {
-				wantCapHeight = target - 144
+			retention := tc.retention
+			if retention == 0 {
+				retention = 144
 			}
+
+			wantCapHeight := target - min(target, retention)
 
 			deps := laneRestartDeps{
 				logger:    ulogger.TestLogger{},
-				retention: 144,
+				retention: retention,
 				window:    &fakeLaneWindow{records: tc.read},
 				laneCap: func(_ context.Context, hash *chainhash.Hash, height uint32) (*lane.Cap, error) {
 					require.Equal(t, laneTestHash(target), *hash)
@@ -875,6 +913,10 @@ func TestLaneRestartWindowStart(t *testing.T) {
 					return c, nil
 				},
 				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
+					if tc.pending {
+						return pendingIdx.Snapshot().ViewOfIDs(ids)
+					}
+
 					return idx.Snapshot().ViewOfIDs(ids)
 				},
 			}
@@ -889,6 +931,7 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			require.True(t, tc.from.Equal(res.window.From), "window from %s, want %s", res.window.From, tc.from)
 			require.Zero(t, res.window.FromHeight, "utxoset reads every body on disk")
 			require.Equal(t, uint64(target-tc.fromHeight)+1, res.capBlocks, "the cap blocks count from the scan height")
+			require.Equal(t, tc.withoutRows, res.capBlocksWithoutRows, "a block the floors answer for is not missing its rows")
 			require.Equal(t, tc.records, res.records)
 			require.Equal(t, tc.sample, res.sample)
 		})

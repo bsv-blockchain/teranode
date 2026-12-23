@@ -140,6 +140,10 @@ func TestOpeningAtARefusedLaneStepAddsNoColumn(t *testing.T) {
 	require.ErrorContains(t, err, "prepare-lane-schema")
 	require.Nil(t, refused)
 
+	for _, table := range laneColumnTables {
+		require.False(t, hasLaneColumn(t, s, ctx, table), "refused at lanes: %s has no lane_position", table)
+	}
+
 	require.NoError(t, s.PrepareLaneSchema(ctx))
 
 	// Either kind of copy column missing on its own is refused too.
