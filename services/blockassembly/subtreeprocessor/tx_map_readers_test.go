@@ -247,7 +247,9 @@ func TestTxMapReaders_ASnapshotOfStateTakenBackSinceIsSuperseded(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		since func(t *testing.T, stp *SubtreeProcessor)
+		good  bool // nothing was taken back
 	}{
+		{name: "nothing", since: func(*testing.T, *SubtreeProcessor) {}, good: true},
 		{name: "the map emptied", since: commit},
 		// the fast reorg path does this and then deletes from the current map in place
 		{name: "the store requests superseded", since: func(_ *testing.T, stp *SubtreeProcessor) { stp.supersedeStoreRequests() }},
@@ -277,7 +279,7 @@ func TestTxMapReaders_ASnapshotOfStateTakenBackSinceIsSuperseded(t *testing.T) {
 				require.True(t, snapshot.storeOnce(ctx, stp))
 				req := <-sent
 
-				require.True(t, req.Superseded())
+				require.Equal(t, !tc.good, req.Superseded())
 				req.Done()
 				require.True(t, stp.currentTxMap.Exists(makeHash(0x5B)))
 			})

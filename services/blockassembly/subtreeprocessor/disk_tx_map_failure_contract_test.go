@@ -91,7 +91,8 @@ func TestResetSubtreeState_DiskTxMap_RefusesNonEmptyIncomingHalf(t *testing.T) {
 }
 
 // A half keeps its index RAM until the commit point clears it, so the index
-// memory gauge covers both halves; entries come from the active half only.
+// memory gauge covers both halves, and a retired map its stores still hold;
+// entries come from the active half only.
 func TestDiskTxMapStats_CoversBothHalves(t *testing.T) {
 	stp := newSubtreeProcessorWithTxMapDirs(t, []string{t.TempDir()})
 
@@ -112,6 +113,10 @@ func TestDiskTxMapStats_CoversBothHalves(t *testing.T) {
 		"the reported index memory must cover the whole double buffer")
 	require.Equal(t, active.Entries, combined.Entries,
 		"only the active half holds entries, so the entry count must not be doubled")
+
+	stp.diskTxMapHeld = []*DiskTxMap{stp.diskTxMapShadow}
+	require.Equal(t, combined.IndexMemBytes+shadow.IndexMemBytes, stp.diskTxMapStats().IndexMemBytes,
+		"a retired map still held keeps its index memory")
 }
 
 // resetSubtreeState swaps a pair — currentTxMap with its shadow, or the two

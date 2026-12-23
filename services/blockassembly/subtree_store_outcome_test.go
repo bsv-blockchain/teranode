@@ -1700,6 +1700,18 @@ func (h *blockMoveHarness) move(t *testing.T, mined ...chainhash.Hash) []subtree
 	return h.taken(t)
 }
 
+// reset resets the processor onto a block with nothing to move or reload.
+func (h *blockMoveHarness) reset(t *testing.T) {
+	t.Helper()
+
+	require.NoError(t, h.stp.Reset(&model.BlockHeader{
+		Version:        1,
+		HashPrevBlock:  &chainhash.Hash{},
+		HashMerkleRoot: &chainhash.Hash{},
+		Nonce:          2269,
+	}, nil, nil, false, func() error { return nil }).Err)
+}
+
 // populatedMaps is how many of the parent maps the requests have carried still hold entries.
 func (h *blockMoveHarness) populatedMaps() int {
 	n := 0
@@ -1783,12 +1795,7 @@ func TestSubtreeStoreQueued_TheMapIsTakenBack_CancelledNotFailed(t *testing.T) {
 			require.LessOrEqual(t, h.populatedMaps(), 2, "never a third copy")
 		}},
 		{name: "by a reset", takeBack: func(t *testing.T, h *blockMoveHarness) {
-			require.NoError(t, h.stp.Reset(&model.BlockHeader{
-				Version:        1,
-				HashPrevBlock:  &chainhash.Hash{},
-				HashMerkleRoot: &chainhash.Hash{},
-				Nonce:          2269,
-			}, nil, nil, false, func() error { return nil }).Err)
+			h.reset(t)
 			require.Zero(t, h.populatedMaps(), "a reset empties both maps at once")
 		}},
 	} {
@@ -1930,9 +1937,10 @@ func TestSubtreeStoreQueued_MapEmptiedBeforeTheSlowWrite(t *testing.T) {
 // map is closed though they are queued, and Stop removes every map's directory, read or not.
 func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		read bool
-	}{{name: "stores read after the reorg", read: true}, {name: "stores never read"}} {
+		name  string
+		read  bool
+		reset bool
+	}{{name: "stores read after the reorg", read: true}, {name: "stores never read"}, {name: "stores never read before a reset", reset: true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, store, _, _ := setup(t)
 			h := newBlockMoveHarness(t, true)
@@ -1964,6 +1972,11 @@ func TestSubtreeStoreQueued_DiskMapReorgStep_WritesTheMetaAndStopRemovesTheDirs(
 				}
 
 				require.Zero(t, secondStep[0].ParentTxMap.Length(), "the last build closes the step's map")
+			}
+
+			if tc.reset {
+				h.reset(t)
+				require.Zero(t, secondStep[0].ParentTxMap.Length(), "a reset closes a map still held")
 			}
 
 			h.stp.Stop(context.Background())
