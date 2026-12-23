@@ -143,7 +143,8 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 // At utxostore_laneMigration lanes it writes neither unminedSince nor the delete height: the lane
 // rows say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane
 // rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
-// stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
+// stamp. The settle in MarkTransactionsOnLongestChain runs at every step, and at lanes it unlocks a
+// locked record that it completes.
 func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
 	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if len(txHashes) == 0 || (atLanes && onLongestChain) {

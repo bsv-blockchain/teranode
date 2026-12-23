@@ -269,6 +269,8 @@ func (f *fakeSweepStore) Get(_ context.Context, hash *chainhash.Hash, requested 
 
 	if md, ok := f.getResp[*hash]; ok {
 		snapshot := *md
+		// Only a read that asks for the lock gets it, so a sweep read that omits fields.Locked shows.
+		snapshot.Locked = md.Locked && slices.Contains(requested, fields.Locked)
 
 		if f.onGet != nil {
 			f.onGet()
@@ -2303,7 +2305,7 @@ func handOffSweep(t *testing.T, failures int) (*Server, *fakeSweepStore, *flakyB
 	store := &fakeSweepStore{
 		NullStore: ns,
 		stale:     []chainhash.Hash{hashA},
-		getResp:   map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 99, Fee: 7, SizeInBytes: 99}},
+		getResp:   map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Locked: true, Attempt: sweepToken, Tx: txA, UnminedSince: 99, Fee: 7, SizeInBytes: 99}},
 	}
 
 	ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: failures}
@@ -2442,21 +2444,28 @@ func TestSweepCreatingTxsRetriesAFailedUnlockWithoutAnnouncingAgain(t *testing.T
 	}
 }
 
-// A hand-off held because the lane index could not judge it is finished by a later pass: a mined
-// record is only unlocked, another is announced and then unlocked.
+// A hand-off the lane index could not judge is finished by a later pass: a mined record is only
+// unlocked, another announced first. A never-locked record is still owed it, one unlocked since is not.
 func TestSweepCreatingTxsAtLanesFinishesAHeldHandOffOnceTheIndexCanJudgeIt(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		position      uint64
+		neverLocked   bool // as a netted list write leaves its records
+		unlockedSince bool // another component unlocked the record between the passes
 		wantAnnounces int
+		wantDropped   bool
 	}{
 		{name: "mined", position: lanetest.RowPos, wantAnnounces: 0},
 		{name: "not mined", position: lanetest.UnminedPos, wantAnnounces: 1},
+		{name: "never locked, mined", position: lanetest.RowPos, neverLocked: true, wantAnnounces: 0},
+		{name: "never locked, not mined", position: lanetest.UnminedPos, neverLocked: true, wantAnnounces: 1},
+		{name: "unlocked by another between the passes", position: lanetest.UnminedPos, unlockedSince: true, wantDropped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, store, ba, hashA := handOffSweep(t, 0)
 			server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 			store.getResp[hashA].LanePosition = tc.position
+			store.getResp[hashA].Locked = !tc.neverLocked
 
 			server.sweepCreatingTxs(context.Background(), 100)
 
@@ -2466,7 +2475,7 @@ func TestSweepCreatingTxsAtLanesFinishesAHeldHandOffOnceTheIndexCanJudgeIt(t *te
 			require.Len(t, server.handOffs, 1)
 			require.Equal(t, stageAnnounce, server.handOffs[0].stage)
 
-			afterRollForward(store, hashA, &meta.Data{Locked: true})
+			afterRollForward(store, hashA, &meta.Data{Locked: !tc.neverLocked && !tc.unlockedSince})
 			lanetest.Install(t, lanetest.Options{})
 
 			store.onUnlock = func() {
@@ -2476,8 +2485,13 @@ func TestSweepCreatingTxsAtLanesFinishesAHeldHandOffOnceTheIndexCanJudgeIt(t *te
 			server.sweepCreatingTxs(context.Background(), 101)
 
 			require.Equal(t, tc.wantAnnounces, ba.calls)
-			require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
 			require.Empty(t, server.handOffs)
+
+			if tc.wantDropped {
+				require.Empty(t, store.unlocked, "another component finished it")
+			} else {
+				require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+			}
 		})
 	}
 }
@@ -2635,8 +2649,8 @@ func TestSweepCreatingTxsDrainRetriesAnUnlockOwedToThePagesOfAnUnlockedMaster(t 
 	})
 }
 
-// An entry is acted on after its record is read: gone, no longer locked, or below lanes mined, it is
-// dropped. At lanes the lane index says whether it was mined, and it is kept while that is unknown.
+// An entry is read first: gone, unlocked since (never-locked ones: below lanes only) or mined below
+// lanes, it is dropped. At lanes the lane index says whether it was mined; kept while unknown.
 func TestSweepCreatingTxsDrainReadsTheRecordFirst(t *testing.T) {
 	const (
 		off    = settings.LaneMigrationOff
@@ -2655,6 +2669,7 @@ func TestSweepCreatingTxsDrainReadsTheRecordFirst(t *testing.T) {
 		position      uint64
 		stage         handOffStage
 		noClient      bool
+		neverLocked   bool
 		state         *meta.Data
 		readErr       error
 		wantKept      bool
@@ -2674,6 +2689,9 @@ func TestSweepCreatingTxsDrainReadsTheRecordFirst(t *testing.T) {
 		{name: "at lanes, block IDs and a row", step: lanes, index: index, position: lanetest.RowPos, state: mined, wantUnlocked: true},
 		{name: "an owed unlock needs no block assembly client", stage: stageUnlock, noClient: true, state: locked, wantUnlocked: true},
 		{name: "the record is no longer locked", state: &meta.Data{}},
+		{name: "at shadow, a never-locked record is dropped", step: shadow, neverLocked: true, state: &meta.Data{}},
+		{name: "at lanes, a never-locked record is still owed", step: lanes, index: index, position: lanetest.UnminedPos, neverLocked: true, state: &meta.Data{}, wantAnnounces: 1, wantUnlocked: true},
+		{name: "at lanes, a locked record unlocked since is dropped", step: lanes, index: index, position: lanetest.UnminedPos, state: &meta.Data{}},
 		{name: "the record is creating again", state: &meta.Data{Locked: true, Creating: true}, wantKept: true},
 		{name: "the record is conflicting", state: &meta.Data{Locked: true, Conflicting: true}, wantKept: true},
 		{name: "the record cannot be read", readErr: errors.NewStorageError("read boom"), wantKept: true},
@@ -2694,7 +2712,7 @@ func TestSweepCreatingTxsDrainReadsTheRecordFirst(t *testing.T) {
 				store.getErrs = map[chainhash.Hash]error{hashA: tc.readErr}
 			}
 
-			s.handOffs = []handOff{{hash: hashA, stage: tc.stage, validatedHeight: 99, lanePosition: tc.position}}
+			s.handOffs = []handOff{{hash: hashA, stage: tc.stage, validatedHeight: 99, lanePosition: tc.position, neverLocked: tc.neverLocked}}
 
 			if tc.step != "" {
 				s.settings.UtxoStore.LaneMigration = tc.step
@@ -2804,7 +2822,7 @@ func TestSweepCreatingTxsWithNoBlockAssemblyClient(t *testing.T) {
 				tx := oneOutputTx(2)
 				hashB := *tx.TxIDChainHash()
 				store.stale = append(store.stale, hashB)
-				store.getResp[hashB] = &meta.Data{Creating: true, Attempt: sweepToken, Tx: tx, LanePosition: second}
+				store.getResp[hashB] = &meta.Data{Creating: true, Locked: true, Attempt: sweepToken, Tx: tx, LanePosition: second}
 				hashes, positions = append(hashes, hashB), append(positions, second)
 			}
 
@@ -3391,8 +3409,18 @@ func leaveTentativeChild(t *testing.T, store *teranode_aerospike.Store, seed int
 // one before. The sweep heals the chain in one pass even when its page lists children first; at lanes,
 // where no record of a netted list carries its block, it finds them through its window.
 func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
-	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
-		t.Run(string(step), func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step settings.LaneMigration
+		// noIndex gives the first pass no lane index, so a second pass owes every announce.
+		noIndex bool
+	}{
+		{name: "off", step: settings.LaneMigrationOff},
+		{name: "lanes", step: settings.LaneMigrationLanes},
+		{name: "lanes, announced by a later pass", step: settings.LaneMigrationLanes, noIndex: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := tc.step
 			ctx := t.Context()
 			store := newSweepAerospikeStore(t, func(s *settings.Settings) {
 				s.UtxoStore.NettedListWrite = true
@@ -3437,7 +3465,7 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			ba := blockassembly.NewMock()
 			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 
-			if step == settings.LaneMigrationLanes {
+			if step == settings.LaneMigrationLanes && !tc.noIndex {
 				installSweepRowTaking(t, store, grand)
 			}
 
@@ -3457,6 +3485,16 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 				md := &meta.Data{}
 				require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), md))
 				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
+			}
+
+			if tc.noIndex {
+				ba.AssertNumberOfCalls(t, "Store", 0)
+				require.Len(t, s.handOffs, len(tentative))
+
+				installSweepRowTaking(t, store, grand)
+				s.sweepCreatingTxs(ctx, 1001)
+
+				require.Empty(t, s.handOffs)
 			}
 
 			ba.AssertNumberOfCalls(t, "Store", len(tentative))

@@ -38,6 +38,8 @@ const (
 // stageAnnounce whose record the lane index says is mined owes only its unlock for as long as the
 // index says so. unlockTried says that an unlock was attempted. validatedHeight is the value of the
 // first attempt. lanePosition is the lane position the record carries, or 0 when it has none.
+// neverLocked says that the record was not locked when the sweep read it to complete it, as a netted
+// list write leaves one.
 type handOff struct {
 	hash            chainhash.Hash
 	stage           handOffStage
@@ -46,6 +48,7 @@ type handOff struct {
 	inpoints        subtree.TxInpoints
 	validatedHeight uint32
 	lanePosition    uint64
+	neverLocked     bool
 }
 
 // newHandOff is the hand-off owed for the rolled-forward record md, at the announce stage.
@@ -58,6 +61,7 @@ func (s *Server) newHandOff(hash chainhash.Hash, md *meta.Data, blockHeight uint
 		inpoints:        md.TxInpoints,
 		validatedHeight: utxo.UnminedValidatedHeight(md.UnminedSince, blockHeight, s.settings.UtxoStore.UnminedTxRetention),
 		lanePosition:    md.LanePosition,
+		neverLocked:     !md.Locked,
 	}
 }
 
@@ -215,7 +219,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		md, err = s.utxoStore.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition)
+		md, err = s.utxoStore.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition, fields.Locked)
 		if err != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] get of the transaction of %s failed: %v", blockHeight, hash, err)
 			return nil
@@ -1043,8 +1047,9 @@ func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 // drainHandOffs finishes the entries of earlier passes. It reads each record first: one that is
 // gone, or below lanes mined, or no longer locked while no unlock was tried or is owed, was finished
 // by another component and its entry is dropped, and one that shows a state it cannot act on is kept
-// and logged. The passes run one after the other in the pruner processor, so the list has one writer
-// at a time; the lock covers any other caller.
+// and logged. At lanes an unlocked record does not drop an entry whose record was never locked. The
+// passes run one after the other in the pruner processor, so the list has one writer at a time; the
+// lock covers any other caller.
 func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *handOffPass) {
 	s.handOffMu.Lock()
 	entries := s.handOffs
@@ -1081,7 +1086,8 @@ func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *ha
 // failed on the pages leaves the master unlocked. An entry at the unlock stage, or one whose unlock
 // was tried, is therefore not finished by an unlocked master: it goes on to its unlock again, which
 // is idempotent and covers the pages.
-// At lanes block IDs do not mean the record is unlocked, so they do not drop an entry.
+// At lanes block IDs do not mean the record is unlocked, so they do not drop an entry. Nor does an
+// unlocked master at lanes drop an entry whose record was never locked.
 func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
 	md, err := s.utxoStore.Get(ctx, &e.hash, fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs)
 
@@ -1098,7 +1104,8 @@ func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handO
 		s.logger.Infof("[pruner][creating-sweep][%d] dropped the hand-off of %s: it is mined, which clears its locks", blockHeight, e.hash)
 
 		return false
-	case !md.Locked && e.stage != stageUnlock && !e.unlockTried:
+	case !md.Locked && e.stage != stageUnlock && !e.unlockTried &&
+		(!e.neverLocked || !s.settings.UtxoStore.LaneMigration.StopsMinedWrites()):
 		s.logger.Infof("[pruner][creating-sweep][%d] dropped the hand-off of %s: it is no longer locked, so another component finished it", blockHeight, e.hash)
 
 		return false

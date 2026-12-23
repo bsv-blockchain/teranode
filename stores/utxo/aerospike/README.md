@@ -485,11 +485,12 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   rolls it back and does not announce it. A record that belongs to a block, one that carries block
   IDs or the `markOwed` stamp (see "Longest-chain stamp" below), is only completed: the sweep never
   rolls it back and, below `lanes`, never announces it to block assembly.
-  At `lanes` a block writes no block ID and no stamp, so the sweep also asks the lane index, the list
-  in memory of which block mined which transaction. A record the index says is mined belongs to a
-  block. No mined write unlocks a record there, so the sweep unlocks the one it completed, and first
-  announces it if the index says that its lane position is not mined. While the index cannot judge
-  that position the record stays locked, for a later pass. A record whose finalize had begun and
+  At `lanes` `SetMinedMulti` does not run for a block, so a mined record can carry neither, and the
+  sweep also asks the lane index, the list in memory of which block mined which transaction. A
+  record the index says is mined belongs to a block. No mined write unlocks a record there, so the
+  sweep unlocks the one it completed, and first announces it if the index says that its lane
+  position is not mined. While the index cannot judge that position the record stays locked, for a
+  later pass. A record whose finalize had begun and
   whose transaction lost an input, or is conflicting, is completed as conflicting: the sweep does
   not announce it and does not unlock it (see "Finalizing mark" below). At `off` and `shadow` the query has no cursor, so a
   backlog above `pruner_creatingTxSweepMaxPerPass` is taken a page at a time in no fixed order: the
@@ -743,8 +744,9 @@ or an unwind, and a later attempt wrote a tentative record at the same txid.
 - **What it stops.** `BeginCreateFirstRollback` is filtered on the master carrying no `markOwed`
   bin, so no caller rolls the record back: not the sweep, not a block's conflicting create, not
   the attempt that wrote it. The sweep completes the record with a roll-forward that ignores locks
-  and does not announce it to block assembly, which would offer a mined transaction for the next
-  template. It applies the same rule to a creating record that carries block IDs.
+  and, below `lanes`, does not announce it to block assembly, which would offer a mined transaction
+  for the next template. At `lanes` it asks the lane index first (see "Pruner sweeper" above). It
+  applies the same rule to a creating record that carries block IDs.
 - **What it does not do.** It does not complete the record, and it does not apply the mark. A
   stamped record that the pre-flight could not complete keeps its `unminedSince`, and the call
   that asked for the mark returns an error. A later mark, or the setMined of its block, marks the

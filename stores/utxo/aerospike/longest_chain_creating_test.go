@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -131,6 +133,101 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 		require.True(t, errors.IsRetryableError(minedErr), "the setMined of a block that holds the transaction is tried again too: %v", minedErr)
 
 		require.NotNil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "a rollback or its hold is still found by the sweep")
+	})
+
+	// At lanes the mark writes nothing, so nothing after the settle unlocks the record it completes.
+	t.Run("the lock of a creating record the mark settles", func(t *testing.T) {
+		logger := ulogger.NewErrorTestLogger(t)
+		tSettings := test.CreateBaseTestSettings(t)
+
+		client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+		t.Cleanup(deferFn)
+		cleanDB(t, client)
+		require.NoError(t, store.SetBlockHeight(1000))
+
+		for _, tc := range []struct {
+			name string
+			step settings.LaneMigration
+			seed int
+			// finalizedElsewhere has another actor complete the record while the mark settles it.
+			finalizedElsewhere bool
+			unlockFails        bool
+			wantLocked         bool
+		}{
+			{name: "at off it stays locked", step: settings.LaneMigrationOff, seed: 8105, wantLocked: true},
+			{name: "at shadow the mark unlocks it", step: settings.LaneMigrationShadow, seed: 8106},
+			{name: "at lanes the settle unlocks it", step: settings.LaneMigrationLanes, seed: 8107},
+			{name: "at lanes another actor completed it", step: settings.LaneMigrationLanes, seed: 8108, finalizedElsewhere: true, wantLocked: true},
+			{name: "at lanes the unlock fails", step: settings.LaneMigrationLanes, seed: 8109, unlockFails: true, wantLocked: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tSettings.UtxoStore.LaneMigration = tc.step
+
+				// The parent carries a lane position, which a spend at lanes needs.
+				parent := bt.NewTx()
+				require.NoError(t, parent.From(fmt.Sprintf("%064x", tc.seed), 0, "51", 2_000_000))
+				require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+				_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(1, uint64(tc.seed))))
+				require.NoError(t, err)
+
+				child := conflictingIndexTx(t, parent, []uint32{0}, 1)
+				hash := child.TxIDChainHash()
+
+				_, err = store.Create(ctx, child, 900, utxo.WithCreating(true), utxo.WithLocked(true))
+				require.NoError(t, err)
+
+				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
+				require.NoError(t, err)
+
+				var (
+					injected atomic.Bool
+					putErr   error
+				)
+
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					for _, record := range records {
+						if udf, isUDF := record.(*aerospike.BatchUDF); isUDF && udf.FunctionName == "setLocked" && tc.unlockFails {
+							injected.Store(true)
+
+							return aerospike.ErrNetwork
+						}
+					}
+
+					batchErr := client.BatchOperate(policy, records)
+
+					// The settle's read of the transaction is the one that asks for the block heights.
+					if read, isRead := records[0].(*aerospike.BatchRead); isRead && tc.finalizedElsewhere &&
+						slices.Contains(read.BinNames, fields.BlockHeights.String()) && slices.Contains(read.BinNames, fields.Creating.String()) &&
+						injected.CompareAndSwap(false, true) {
+						if aErr := client.Put(nil, key, aerospike.BinMap{fields.Creating.String(): nil}); aErr != nil {
+							putErr = aErr
+						}
+					}
+
+					return batchErr
+				})
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+				err = store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+
+				store.SetBatchOperateFn(nil)
+
+				require.NoError(t, putErr)
+				require.Equal(t, tc.finalizedElsewhere || tc.unlockFails, injected.Load(), "precondition: the fault of the case was injected")
+
+				if tc.unlockFails {
+					require.ErrorIs(t, err, errors.ErrStorageError, "the caller is told the record may still be locked")
+				} else {
+					require.NoError(t, err)
+				}
+
+				got := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, hash, got))
+				require.False(t, got.Creating, "the record is complete")
+				require.Equal(t, tc.wantLocked, got.Locked, "locked")
+			})
+		}
 	})
 
 	t.Run("marking off the longest chain settles nothing", func(t *testing.T) {
