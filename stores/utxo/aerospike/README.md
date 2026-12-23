@@ -457,6 +457,8 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   transient error until the hold expires. A create-only call gets the same transient error, never
   `ErrTxExists`: a placeholder is not a stored transaction, and a caller that reads `ErrTxExists`
   as done would spend the parent outputs under it. A create in block context clears a hold at once.
+  Any create clears at once the hold of a shed rollback (a transaction the validator took back
+  because block assembly refused it), and finishes first such a rollback that was left open.
   A rollback that its owner left open is first finished by the same call
   (`utxo.FinishRollBackCreating`), when no holder is busy and no spend lease is live, so a block
   that contains the transaction does not depend on the sweep. With the flag off, a spend-first
@@ -893,6 +895,10 @@ from touching the next.
   was read. Without `adopt` it goes
   once `holdUntil` has passed and no holder is busy, or has passed by a further timeout (a
   holder that crashed). The next create that finds the hold and the sweep both call it.
+- **Shed rollback.** Any create passes `adopt` for the hold of a shed rollback, which carries a
+  shed token. That rollback sends each write that frees an input or removes a file once and
+  reaches the hold only after a clean answer to every one, so the hold has no late write to keep
+  away from a new record.
 - **Block context.** A create that ignores locks, or carries mined block info, passes `adopt`:
   the hold goes at once unless a holder is busy, so a block that contains a transaction that lost
   a double-spend locally does not wait out the hold. The create then runs again and writes a

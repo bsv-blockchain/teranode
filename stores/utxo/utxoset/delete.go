@@ -324,6 +324,37 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.Delete(ctx, hash)
 }
 
+// unwindLockSQL is deleteLockSQL for the unwind of a created transaction: it takes the identity row
+// and the containment rows of one transaction ($2, on leaf $1) and returns the identity row's flags
+// and created height, NULL when there is no identity row, and the count of containment rows.
+const unwindLockSQL = `
+WITH i AS (
+    SELECT flags, created_height FROM tx_ident
+     WHERE leaf = $1::smallint AND txid = $2::bytea
+       FOR UPDATE
+)
+SELECT (SELECT flags FROM i),
+       (SELECT created_height FROM i),
+       (SELECT count(*) FROM (SELECT 1 FROM tx_mined m WHERE m.txid = $2::bytea FOR UPDATE OF m) AS b)`
+
+// unwindOutputsSQL takes every unspent output of one transaction, in key order, so that a child's
+// spend in flight commits or rolls back before unwindSpentSQL looks.
+const unwindOutputsSQL = `
+SELECT 1 FROM utxo u
+ WHERE u.leaf = $1::smallint AND u.ukey >= $2::uuid AND u.ukey <= $3::uuid AND u.txid = $4::bytea
+ ORDER BY u.ukey
+   FOR UPDATE`
+
+// unwindSpentSQL reports whether the journal records a spend of an output of the transaction $3. The
+// height bound ($4, the transaction's created height) prunes the partitions below it. It is a
+// statement of its own, after unwindOutputsSQL: under READ COMMITTED only a new statement sees a
+// spend that committed while that one waited.
+const unwindSpentSQL = `
+SELECT EXISTS (
+    SELECT 1 FROM spend_journal j
+     WHERE j.ukey >= $1::uuid AND j.ukey <= $2::uuid AND j.txid = $3::bytea
+       AND j.spent_height >= $4::int)`
+
 // unwindPresenceSQL counts what the store holds of one transaction for the spend-only shape of
 // DeleteCompleteAndUnspend: its identity row, its containment rows at or above the claim floor
 // ($5, inlined with the leaf, $1) and its outputs, each share-locked so none can go before the
@@ -339,8 +370,95 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
                                WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
                                ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
+// markBlockSeenSQL sets the flag $3 on the identity rows of one leaf ($1, inlined) and returns the
+// transactions it wrote. The sub-select takes the rows in key order before the update, and a row a
+// delete holds makes it wait and then find nothing.
+const markBlockSeenSQL = `
+UPDATE tx_ident i SET flags = i.flags | $3::smallint
+ WHERE i.leaf = $1::smallint
+   AND i.txid = ANY (ARRAY(
+         SELECT l.txid
+           FROM tx_ident l
+          WHERE l.leaf = $1::smallint AND l.txid = ANY ($2::bytea[])
+          ORDER BY l.txid
+            FOR NO KEY UPDATE))
+RETURNING i.txid`
+
+// MarkBlockSeen marks the identity row of each transaction with FlagBlockSeen, which
+// DeleteCompleteAndUnspend refuses. A delete and a mark of one transaction are ordered by its row
+// lock. A transaction with no identity row is missing only when the store's own lookup holds nothing
+// of it either: a mined transaction keeps no identity row, and the delete refuses it anyway.
+func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	missing := make([]bool, len(hashes))
+	if len(hashes) == 0 {
+		return missing, nil
+	}
+
+	var marked []chainhash.Hash
+
+	err := withDeadlockRetry(ctx, "mark_block_seen", func() error {
+		marked = marked[:0]
+
+		for _, group := range deleteLeafGroups(hashes) {
+			txids := make([][]byte, 0, len(group.hashes))
+
+			for i := range group.hashes {
+				txids = append(txids, group.hashes[i][:])
+			}
+
+			written, err := queryTxids(ctx, s.pool, inline(markBlockSeenSQL, lit{1, int64(group.leaf)}), txids, FlagBlockSeen)
+			if err != nil {
+				return errors.NewStorageError("[utxoset][MarkBlockSeen] update", err)
+			}
+
+			marked = append(marked, written...)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, len(marked))
+	for _, hash := range marked {
+		seen[hash] = struct{}{}
+	}
+
+	var unmarked []chainhash.Hash
+
+	for _, hash := range hashes {
+		if _, ok := seen[hash]; !ok {
+			unmarked = append(unmarked, hash)
+		}
+	}
+
+	if len(unmarked) == 0 {
+		return missing, nil
+	}
+
+	res, err := s.lookupManyLane(ctx, unmarked, false, true, false)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][MarkBlockSeen] lookup", err)
+	}
+
+	for i := range hashes {
+		if _, ok := seen[hashes[i]]; ok {
+			continue
+		}
+
+		_, found := res.found[hashes[i]]
+		missing[i] = !found
+	}
+
+	return missing, nil
+}
+
 // DeleteCompleteAndUnspend deletes the transaction's record, when created, and restores the coins
 // its spends took, in one database transaction, so a crash leaves both done or neither.
+//
+// With created true it refuses, with UnwindRefused, a transaction that is not locked, that carries
+// FlagBlockSeen or FlagConflicting, that is mined, or one of whose outputs is spent.
 //
 // It first takes the transaction's advisory lock (lockTxids), which every create of the
 // transaction takes before it writes, so no create of it can land between the delete and the
@@ -366,12 +484,12 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	}
 
 	var (
-		unowned, absent, commitFailed bool
-		res                           unspendResult
+		refused, unowned, absent, commitFailed bool
+		res                                    unspendResult
 	)
 
 	err = withDeadlockRetry(ctx, "delete and unspend", func() (err error) {
-		unowned, absent, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
+		refused, unowned, absent, commitFailed, res, err = s.deleteAndUnspendOnce(ctx, *hash, req, created)
 		return err
 	})
 
@@ -384,6 +502,9 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 		return &utxo.UnwindError{Outcome: utxo.UnwindUnspendFailed, Err: err}
 	case err != nil:
 		return &utxo.UnwindError{Outcome: utxo.UnwindAbsenceUnverified, Err: err}
+	case refused:
+		return &utxo.UnwindError{Outcome: utxo.UnwindRefused,
+			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] refused: a block check marked it, a child spent an output, or it is no longer locked and unmined", hash)}
 	case unowned:
 		return &utxo.UnwindError{Outcome: utxo.UnwindUnownedRecord,
 			Err: errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend][%s] record present on the spend-only shape", hash)}
@@ -409,44 +530,43 @@ func commitFailedOutcome(created bool) utxo.UnwindOutcome {
 // unwindCommit commits the unwind's database transaction; a test swaps it to make the commit fail.
 var unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error { return dbTx.Commit(ctx) }
 
-// deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. unowned reports a spend-only call
-// refused because the store holds something of the transaction; nothing is written then. absent
+// deleteAndUnspendOnce is one attempt of DeleteCompleteAndUnspend. refused reports a created call the
+// record does not allow, and unowned a spend-only call refused because the store holds something of
+// the transaction; nothing is written then. absent
 // reports a spend-only call that read the store holding nothing of the transaction, so a later
 // failure is the restore's. commitFailed reports a failed commit, whose outcome is unknown.
-func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (unowned, absent, commitFailed bool, res unspendResult, err error) {
+func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, req unspendRequest, created bool) (refused, unowned, absent, commitFailed bool, res unspendResult, err error) {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
+		return false, false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] begin", err)
 	}
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
 
 	if err = s.lockTxids(ctx, dbTx, [][]byte{hash[:]}); err != nil {
-		return false, false, false, res, err
+		return false, false, false, false, res, err
 	}
 
 	leaf := LeafFor(hash[:])
 
 	if created {
-		var idents, mined int64
-
-		if err = dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), [][]byte{hash[:]}).Scan(&idents, &mined); err != nil {
-			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
+		if refused, err = unwindRefusedIn(ctx, dbTx, hash); err != nil || refused {
+			return refused, false, false, false, res, err
 		}
 
 		if err = s.deleteIn(ctx, dbTx, []chainhash.Hash{hash}); err != nil {
-			return false, false, false, res, err
+			return false, false, false, false, res, err
 		}
 	} else {
 		var held int64
 
 		if err = dbTx.QueryRow(ctx, inline(unwindPresenceSQL, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
 			hash[:], Pack(hash[:], 0), Pack(hash[:], ^uint32(0))).Scan(&held); err != nil {
-			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
+			return false, false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
 		}
 
 		if held > 0 {
-			return true, false, false, res, nil
+			return false, true, false, false, res, nil
 		}
 
 		absent = true
@@ -454,18 +574,54 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 
 	if len(req.ukeys) > 0 {
 		if res, err = s.restoreIn(ctx, dbTx, req); err != nil {
-			return false, absent, false, res, err
+			return false, false, absent, false, res, err
 		}
 
 		if res.restored+res.alreadyLive+res.otherOwner != res.requested {
-			return false, absent, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
+			return false, false, absent, false, res, errors.NewProcessingError("[utxoset][DeleteCompleteAndUnspend] restore failed, so the delete rolled back with it: restored %d, already live %d, owned by another spender %d, of %d requested; the rest are beyond journal retention",
 				res.restored, res.alreadyLive, res.otherOwner, res.requested)
 		}
 	}
 
 	if err = unwindCommit(ctx, dbTx); err != nil {
-		return false, absent, true, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] commit", err)
+		return false, false, absent, true, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] commit", err)
 	}
 
-	return false, absent, false, res, nil
+	return false, false, absent, false, res, nil
+}
+
+// unwindRefusedIn takes the rows of one created transaction in the caller's database transaction and
+// reports whether the unwind must leave it: no identity row, no longer locked, marked by a block
+// check, conflicting, mined, or with a spent output. The rows stay locked until the caller's
+// transaction ends.
+func unwindRefusedIn(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash) (bool, error) {
+	leaf := LeafFor(hash[:])
+
+	var (
+		flags         *int16
+		createdHeight *int32
+		mined         int64
+	)
+
+	if err := dbTx.QueryRow(ctx, inline(unwindLockSQL, lit{1, int64(leaf)}), hash[:]).Scan(&flags, &createdHeight, &mined); err != nil {
+		return false, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
+	}
+
+	if flags == nil || *flags&FlagLocked == 0 || *flags&(FlagBlockSeen|FlagConflicting) != 0 || mined > 0 {
+		return true, nil
+	}
+
+	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
+
+	if _, err := dbTx.Exec(ctx, inline(unwindOutputsSQL, lit{1, int64(leaf)}), lo, hi, hash[:]); err != nil {
+		return false, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] outputs", err)
+	}
+
+	var spent bool
+
+	if err := dbTx.QueryRow(ctx, unwindSpentSQL, lo, hi, hash[:], *createdHeight).Scan(&spent); err != nil {
+		return false, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] spent outputs", err)
+	}
+
+	return spent, nil
 }

@@ -347,9 +347,22 @@ type decoratingNullStore struct {
 	metaData *meta.Data
 	byHash   map[chainhash.Hash]*meta.Data // when set, each hash gets its own answer
 	err      error
+	asked    []fields.FieldName // the fields of the last BatchDecorate
 }
 
-func (s *decoratingNullStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+func (s *decoratingNullStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	if s.metaData == nil {
+		return s.NullStore.GetMeta(ctx, hash, data)
+	}
+
+	*data = *s.metaData
+
+	return nil
+}
+
+func (s *decoratingNullStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, read ...fields.FieldName) error {
+	s.asked = read
+
 	if s.err != nil {
 		return s.err
 	}
@@ -1009,6 +1022,28 @@ func TestBatchDecorate_CachesCompleteInpoints(t *testing.T) {
 	cached, found := cache.GetMetaCached(ctx, h)
 	require.True(t, found, "BatchDecorate must cache a complete meta")
 	require.Len(t, cached.TxInpoints.ParentTxHashes, 1)
+
+	// A locked record may still be deleted by a shed unwind, which a block check stops only by
+	// reading it from the store, so neither read caches it.
+	require.Contains(t, store.asked, fields.Locked, "the lock is read with the fields named")
+
+	complete.Locked = true
+	locked := chainhash.HashH([]byte("locked"))
+	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: locked}}, fields.Fee, fields.TxInpoints))
+
+	_, found = cache.GetMetaCached(ctx, locked)
+	require.False(t, found, "BatchDecorate must not cache a locked record")
+
+	require.NoError(t, cache.GetMeta(ctx, &locked, &meta.Data{}))
+
+	_, found = cache.GetMetaCached(ctx, locked)
+	require.False(t, found, "GetMeta must not cache a locked record")
+
+	complete.Locked = false
+	require.NoError(t, cache.GetMeta(ctx, &locked, &meta.Data{}))
+
+	_, found = cache.GetMetaCached(ctx, locked)
+	require.True(t, found, "GetMeta caches the record once it is unlocked")
 
 	store.err = errors.NewStorageError("batch decorate failed")
 	require.Error(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: chainhash.HashH([]byte("failed-batchdecorate"))}}),

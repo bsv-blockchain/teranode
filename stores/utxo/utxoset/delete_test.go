@@ -652,10 +652,11 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 	}
 }
 
+// offerCreated creates c locked, as the validator does for a transaction it hands to block assembly.
 func offerCreated(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend {
 	t.Helper()
 
-	_, spends, err := s.SpendAndCreate(ctx, c, 101)
+	_, spends, err := s.SpendAndCreate(ctx, c, 101, utxo.WithLocked(true))
 	require.NoError(t, err)
 
 	return spends
@@ -674,7 +675,7 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, _ := newUncheckpointedStore(t)
-	tests.DeleteCompleteAndUnspendContract(t, s)
+	tests.DeleteCompleteAndUnspendContract(t, s, tests.UnwindTraits{Refuses: true})
 }
 
 // TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction: the unwind takes the transaction's
@@ -708,6 +709,155 @@ func TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction(t *testing.T) {
 
 	require.Zero(t, identityCount(t, s, ctx, c))
 	require.Equal(t, 1, utxoCount(t, s, ctx, p))
+}
+
+// TestDeleteCompleteAndUnspendSeesAChildWhoseSpendIsInFlight: the unwind waits for the spend of a
+// child that has not committed, and then refuses, so no spent output's transaction is deleted.
+func TestDeleteCompleteAndUnspendSeesAChildWhoseSpendIsInFlight(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	p, c := unwindFixture(t, s, ctx)
+	spends := offerCreated(t, s, ctx, c)
+	child := spendOutput(t, c, 0, 1)
+
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, 101))
+
+	spendTx, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = spendTx.Rollback(context.Background()) }()
+
+	// A child in a block spends through the lock of its parent.
+	plan := planSpends([]*spendItem{{tx: child, blockHeight: 101, ignoreFlags: utxo.IgnoreFlags{IgnoreLocked: true}}})
+	require.NoError(t, s.runSpendPlan(ctx, spendTx, plan))
+
+	for _, sp := range plan.perItem[0] {
+		require.NoError(t, sp.Err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.DeleteCompleteAndUnspend(ctx, c.TxIDChainHash(), spends, true) }()
+
+	waitForLockWait(t, s, ctx, "FROM utxo u")
+
+	require.NoError(t, spendTx.Commit(ctx))
+
+	unwind, ok := utxo.AsUnwindError(<-done)
+	require.True(t, ok)
+	require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", unwind)
+	require.Equal(t, 1, identityCount(t, s, ctx, c))
+	require.Zero(t, utxoCount(t, s, ctx, p), "the input stays spent")
+}
+
+// TestDeleteCompleteAndUnspendAgainstAChildAndAMine races the unwind with a child's spend and a
+// block's mined write: all three end, and the transaction is gone only if the child did not spend it.
+func TestDeleteCompleteAndUnspendAgainstAChildAndAMine(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	for range 10 {
+		p, c := unwindFixture(t, s, ctx)
+		spends := offerCreated(t, s, ctx, c)
+		child := spendOutput(t, c, 0, 1)
+
+		raceCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		unwound, spent, mined := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+
+		go func() { unwound <- s.DeleteCompleteAndUnspend(raceCtx, c.TxIDChainHash(), spends, true) }()
+		go func() {
+			_, _, err := s.SpendAndCreate(raceCtx, child, 102, utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true))
+			spent <- err
+		}()
+		go func() {
+			_, err := s.SetMinedMulti(raceCtx, []*chainhash.Hash{c.TxIDChainHash()},
+				utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 102, OnLongestChain: true})
+			mined <- err
+		}()
+
+		unwindErr, spendErr, mineErr := <-unwound, <-spent, <-mined
+
+		require.NoError(t, raceCtx.Err(), "none of the three hangs")
+		cancel()
+
+		// A mined write is not ordered against the unwind: only MarkBlockSeen, made before a block is
+		// accepted, is. So it either succeeds or, after the unwind, finds nothing.
+		if mineErr != nil {
+			require.ErrorIs(t, mineErr, errors.ErrTxNotFound)
+			require.NoError(t, unwindErr)
+		}
+
+		if unwindErr == nil {
+			require.Error(t, spendErr, "the child cannot have spent an output of a transaction that is gone")
+			require.Zero(t, identityCount(t, s, ctx, c))
+			require.Zero(t, utxoCount(t, s, ctx, c))
+			require.Equal(t, 1, utxoCount(t, s, ctx, p), "a gone record frees its input")
+
+			continue
+		}
+
+		unwind, ok := utxo.AsUnwindError(unwindErr)
+		require.True(t, ok, "%v", unwindErr)
+		require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", unwindErr)
+		require.Zero(t, utxoCount(t, s, ctx, p), "a kept record keeps its input spent")
+	}
+}
+
+// TestDeleteCompleteAndUnspendAgainstAMarkAndAMine races the unwind with a block that marks the
+// transaction before it records it mined, as a block check does: the unwind deletes only when the
+// mark found the transaction gone, and then nothing is recorded mined.
+func TestDeleteCompleteAndUnspendAgainstAMarkAndAMine(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	for range 10 {
+		parent, child := unwindFixture(t, s, ctx)
+		spends := offerCreated(t, s, ctx, child)
+		hash := child.TxIDChainHash()
+
+		unwound, mined := make(chan error, 1), make(chan error, 1)
+
+		var missing []bool
+
+		go func() { unwound <- s.DeleteCompleteAndUnspend(ctx, hash, spends, true) }()
+		go func() {
+			var err error
+
+			missing, err = s.MarkBlockSeen(ctx, []chainhash.Hash{*hash})
+			if err == nil && !missing[0] {
+				_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{hash},
+					utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 102, OnLongestChain: true})
+			}
+
+			mined <- err
+		}()
+
+		unwindErr, mineErr := <-unwound, <-mined
+		require.NoError(t, mineErr)
+
+		var minedRows int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1`, hash[:]).Scan(&minedRows))
+
+		if unwindErr == nil {
+			require.True(t, missing[0], "the mark reports a transaction the unwind deleted as missing")
+			require.Zero(t, minedRows)
+			require.Zero(t, identityCount(t, s, ctx, child))
+			require.Equal(t, 1, utxoCount(t, s, ctx, parent))
+
+			continue
+		}
+
+		unwind, ok := utxo.AsUnwindError(unwindErr)
+		require.True(t, ok, "%v", unwindErr)
+		require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", unwindErr)
+		require.False(t, missing[0])
+		require.Equal(t, 1, minedRows)
+		require.Zero(t, utxoCount(t, s, ctx, parent), "a kept record keeps its input spent")
+	}
 }
 
 // TestDeleteCompleteAndUnspendAgainstARecreate races a re-offer of the transaction against its

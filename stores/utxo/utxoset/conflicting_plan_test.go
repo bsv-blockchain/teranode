@@ -132,8 +132,8 @@ func TestConflictingStatementsNeverScanTheirTables(t *testing.T) {
 	})
 }
 
-// TestDeleteStatementNeverScansItsTables pins the plans of deleteTxSQL and deleteLockSQL at 16 keys of one leaf with nested loops
-// off. Every arm used to join the keys with USING, the shape that on Hetzner mainnet on
+// TestDeleteStatementNeverScansItsTables pins the plans of deleteTxSQL and deleteLockSQL at 16 keys of one leaf, and of the
+// unwind and block-seen statements, with nested loops off. Every arm used to join the keys with USING, the shape that on Hetzner mainnet on
 // 2026-10-23 hash-joined on the transaction id over a sequential scan of every UTXO partition.
 // Delete passes one hash today, but deleteIn takes a batch, so the plan is checked at the size a
 // batch caller would bring.
@@ -189,16 +189,25 @@ func TestDeleteStatementNeverScansItsTables(t *testing.T) {
 		require.NotContains(t, n.NodeType, "Hash Join", "a delete arm joins")
 	})
 
-	lockRoot := explainUnderNoNestloop(t, s, ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), txids)
+	one := parent.TxIDChainHash()[:]
+	lo, hi := Pack(one, 0), Pack(one, ^uint32(0))
 
-	walkPlan(lockRoot, func(n planNode) {
-		for _, table := range []string{"tx_ident", "tx_mined"} {
-			if strings.HasPrefix(n.RelationName, table) {
-				require.NotEqual(t, "Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
-				require.NotEqual(t, "Parallel Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
+	for name, root := range map[string]planNode{
+		"delete lock":    explainUnderNoNestloop(t, s, ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), txids),
+		"unwind lock":    explainUnderNoNestloop(t, s, ctx, inline(unwindLockSQL, lit{1, int64(leaf)}), one),
+		"unwind outputs": explainUnderNoNestloop(t, s, ctx, inline(unwindOutputsSQL, lit{1, int64(leaf)}), lo, hi, one),
+		"unwind spent":   explainUnderNoNestloop(t, s, ctx, unwindSpentSQL, lo, hi, one, int32(100)),
+		"block seen":     explainUnderNoNestloop(t, s, ctx, inline(markBlockSeenSQL, lit{1, int64(leaf)}), txids, FlagBlockSeen),
+	} {
+		walkPlan(root, func(n planNode) {
+			for _, table := range []string{"utxo", "spend_journal", "tx_ident", "tx_mined"} {
+				if strings.HasPrefix(n.RelationName, table) {
+					require.NotEqual(t, "Seq Scan", n.NodeType, "%s: seq scan of %s", name, n.RelationName)
+					require.NotEqual(t, "Parallel Seq Scan", n.NodeType, "%s: seq scan of %s", name, n.RelationName)
+				}
 			}
-		}
-	})
+		})
+	}
 }
 
 // TestConflictingPlanLeafGroupsComeFromTheFlatKeys pins that the per-leaf flip takes each

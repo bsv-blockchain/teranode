@@ -112,6 +112,8 @@ const (
 	FlagLocked      int16 = 1 << 1
 	FlagConflicting int16 = 1 << 2
 	FlagCoinbase    int16 = 1 << 3
+	// FlagBlockSeen marks an identity row that a block or announced subtree relies on (MarkBlockSeen)
+	FlagBlockSeen int16 = 1 << 4
 )
 
 // schemaSQL is the M1 schema: the UTXO table, the spend journal, and the ledger that makes

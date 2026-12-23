@@ -894,15 +894,31 @@ type Store interface {
 	DeleteComplete(ctx context.Context, hash *chainhash.Hash) error
 
 	// DeleteCompleteAndUnspend takes back what one submission of a transaction wrote. With created
-	// true it removes the record as DeleteComplete does, then reverses spends, the spends that
-	// submission made. With created false (the submission spent and created nothing) it removes
-	// nothing and reverses the spends only while the store holds no record of the transaction,
-	// because such a record belongs to another submission. A store that can delete and reverse in
-	// one database transaction does so, under the lock every create of the transaction takes, and
-	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
-	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
-	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	// true it removes the record and reverses spends, the spends that submission made. With created
+	// false (the submission spent and created nothing) it removes nothing and reverses the spends
+	// only while the store holds no record of the transaction, because such a record belongs to
+	// another submission. A store that can delete and reverse in one database transaction does so,
+	// under the lock every create of the transaction takes, and then no crash can leave one done
+	// without the other. The Aerospike store claims the record, rolling back, with one conditional
+	// write, reverses the spends and leaves a hold. Both refuse a record that is relied on
+	// (UnwindRefused): marked by MarkBlockSeen, with a spent output, conflicting, mined or no longer
+	// locked; Aerospike also keeps one with pagination records (UnwindKeptLarge). The others run
+	// DeleteCompleteThenUnspend, which reads that the record is gone before it reverses, but cannot
+	// exclude a create that lands between that read and the reversal. A failure is an *UnwindError
+	// naming where the call stopped.
 	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
+
+	// MarkBlockSeen records on each transaction that a block or announced subtree relies on it, so
+	// DeleteCompleteAndUnspend refuses it. missing[i] is true when the store holds no usable record.
+	// A store whose DeleteCompleteAndUnspend does not order itself against this call writes nothing
+	// and reports nothing missing.
+	MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) (missing []bool, err error)
+
+	// FinishShedRollback continues the rollback of a shed transaction whose record carries the shed
+	// token attempt (IsShedAttempt): it reverses spends, removes the files of the record and leaves a
+	// hold for the txid. Each write is sent once and filtered on the claim the call holds, and a
+	// failure keeps the claim. A store that never writes a shed token does nothing.
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
 	// marking it as rolling back, so no concurrent roll-forward can finalize it. attempt is the
@@ -983,7 +999,8 @@ type Store interface {
 	// With adopt false the hold goes only once it has expired: utxostore_spendRollbackTimeout
 	// after its last write while no holder is busy, or twice that while a holder is busy, which
 	// is a holder that crashed. With adopt true, used by a create in block context that must not
-	// wait out the hold, the hold goes at once unless a holder is busy. The delete is filtered on
+	// wait out the hold and by any create over the hold of a shed rollback (IsShedAttempt), the
+	// hold goes at once unless a holder is busy. The delete is filtered on
 	// the hold, so it never removes a record of a later attempt. A store with no tentative state
 	// reports false.
 	ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, adopt bool) (bool, error)

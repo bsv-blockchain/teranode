@@ -312,6 +312,10 @@ func (s *Store) noLiveSpendLease(now int64) *aerospike.Expression {
 // and reversed, so a retry finds the children and blobs by the master's child count, and the sweep
 // calls this method again for it without reading the transaction.
 func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	if utxo.IsShedAttempt(attempt) {
+		return errors.NewProcessingError("[EndCreateFirstRollback][%s] the rollback of a shed transaction is ended by FinishShedRollback", hash.String())
+	}
+
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, hash[:])
 	if keyErr != nil {
 		return errors.NewProcessingError("error in aerospike NewKey", keyErr)
@@ -423,8 +427,10 @@ func (s *Store) markReversed(key *aerospike.Key, hash *chainhash.Hash, attempt [
 // convertToHold rewrites the master record of a rolled back attempt as its hold. The caller holds
 // the busy marker that markReversed set, and the rewrite drops it. The hold is written with a time
 // to live of utxostore_spendRollbackTimeout. A namespace that forbids a time to live gets the hold
-// without one, and the pruner sweep removes it.
-func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte) error {
+// without one, and the pruner sweep removes it. The write goes through shedWrite, which changes
+// nothing outside tests. conditions narrow the write further: a shed rollback
+// passes its claim.
+func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte, conditions ...*aerospike.Expression) error {
 	bins := []*aerospike.Bin{
 		aerospike.NewBin(fields.TxID.String(), aerospike.NewBytesValue(hash[:])),
 		aerospike.NewBin(fields.Creating.String(), true),
@@ -441,11 +447,17 @@ func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state cr
 		bins = append(bins, aerospike.NewBin(fields.UnminedSince.String(), state.unminedSince))
 	}
 
-	putErr := s.client.PutBins(s.holdWritePolicy(attempt, true), key, bins...)
+	put := func(expire bool) aerospike.Error {
+		policy := s.holdWritePolicy(attempt, expire, conditions...)
+
+		return s.shedWrite("hold", func() aerospike.Error { return s.client.PutBins(policy, key, bins...) })
+	}
+
+	putErr := put(true)
 	if putErr != nil && putErr.Matches(types.FAIL_FORBIDDEN) {
 		s.logger.Warnf("[EndCreateFirstRollback] the namespace forbids a time to live, the hold of %s is left for the pruner sweep: %v", hash.String(), putErr)
 
-		putErr = s.client.PutBins(s.holdWritePolicy(attempt, false), key, bins...)
+		putErr = put(false)
 	}
 
 	if putErr == nil {
@@ -476,8 +488,8 @@ func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state cr
 
 // holdWritePolicy is the policy of the write that turns a rolled back master into a hold: filtered
 // on the record rolling back under the token, reversed and not already a hold, and with the life of
-// the hold as its time to live when expire is set.
-func (s *Store) holdWritePolicy(attempt []byte, expire bool) *aerospike.WritePolicy {
+// the hold as its time to live when expire is set. conditions are added to the filter.
+func (s *Store) holdWritePolicy(attempt []byte, expire bool, conditions ...*aerospike.Expression) *aerospike.WritePolicy {
 	writePolicy := util.GetAerospikeWritePolicy(s.settings, 0)
 	writePolicy.RecordExistsAction = aerospike.REPLACE_ONLY
 
@@ -486,12 +498,12 @@ func (s *Store) holdWritePolicy(attempt []byte, expire bool) *aerospike.WritePol
 		writePolicy.Expiration = uint32(s.holdSeconds()) // #nosec G115 -- a timeout in seconds
 	}
 
-	writePolicy.FilterExpression = aerospike.ExpAnd(
+	writePolicy.FilterExpression = aerospike.ExpAnd(append([]*aerospike.Expression{
 		aerospike.ExpBinExists(fields.RollingBack.String()),
 		aerospike.ExpBinExists(fields.Reversed.String()),
 		aerospike.ExpNot(aerospike.ExpBinExists(fields.Hold.String())),
 		attemptFilter(attempt),
-	)
+	}, conditions...)...)
 
 	return writePolicy
 }
@@ -524,6 +536,11 @@ func (s *Store) notBusyOrStale(now int64) *aerospike.Expression {
 // hold is refused: its cleanup is running, and its transaction data may be gone, so the reversal
 // of the attempt must not be reopened.
 func (s *Store) TakeRollbackHold(_ context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	// The rollback of a shed transaction, its hold included, is claimed only by FinishShedRollback.
+	if utxo.IsShedAttempt(attempt) {
+		return false, nil
+	}
+
 	key, err := aerospike.NewKey(s.namespace, s.setName, hash[:])
 	if err != nil {
 		return false, errors.NewProcessingError("error in aerospike NewKey", err)
@@ -599,6 +616,11 @@ func wrapTakeErr(hash *chainhash.Hash, takeErr aerospike.Error) error {
 // holder crashed, ages out: the hold is cleared once holdUntil has passed by a further
 // utxostore_spendRollbackTimeout.
 func (s *Store) ReleaseRollbackHold(_ context.Context, hash *chainhash.Hash, attempt []byte) error {
+	// A release by token alone would drop the claim of whichever holder has it now.
+	if utxo.IsShedAttempt(attempt) {
+		return errors.NewProcessingError("[ReleaseRollbackHold][%s] the claim on a shed transaction is released by FinishShedRollback", hash.String())
+	}
+
 	key, err := aerospike.NewKey(s.namespace, s.setName, hash[:])
 	if err != nil {
 		return errors.NewProcessingError("error in aerospike NewKey", err)
@@ -634,10 +656,10 @@ func (s *Store) ReleaseRollbackHold(_ context.Context, hash *chainhash.Hash, att
 // every take renews holdUntil, so a holder that takes the hold between the read and the delete
 // makes the delete fail.
 //
-// With adopt, the call of a create in block context that must not wait out the hold, the hold
-// goes at once unless a live holder is busy. A busy bin that holdUntil has passed by a further
-// timeout is a crashed holder's and does not stop it. The delete is filtered on the hold and on the
-// busy bin being absent or stale.
+// With adopt, the call of a create in block context that must not wait out the hold, or of any
+// create over the hold of a shed rollback, the hold goes at once unless a live holder is busy. A
+// busy bin that holdUntil has passed by a further timeout is a crashed holder's and does not stop
+// it. The delete is filtered on the hold and on the busy bin being absent or stale.
 //
 // A delete that the filter refused reports false: the record changed under the call, and the
 // caller retries later.
@@ -723,6 +745,7 @@ type creatingState struct {
 	markOwed        bool
 	hold            bool
 	busy            bool
+	reversed        bool
 	hasUnminedSince bool
 }
 
@@ -736,6 +759,7 @@ var creatingStateBins = []string{
 	fields.Hold.String(),
 	fields.HoldUntil.String(),
 	fields.Busy.String(),
+	fields.Reversed.String(),
 	fields.TotalExtraRecs.String(),
 	fields.UnminedSince.String(),
 }
@@ -765,6 +789,7 @@ func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 	state.markOwed, _ = rec.Bins[fields.MarkOwed.String()].(bool)
 	state.hold, _ = rec.Bins[fields.Hold.String()].(bool)
 	state.busy, _ = rec.Bins[fields.Busy.String()].(bool)
+	state.reversed, _ = rec.Bins[fields.Reversed.String()].(bool)
 	state.attempt, _ = rec.Bins[fields.Attempt.String()].([]byte)
 
 	if v, ok := rec.Bins[fields.HoldUntil.String()].(int); ok {

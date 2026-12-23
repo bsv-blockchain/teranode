@@ -737,6 +737,28 @@ func TestBatchPolicyBefore(t *testing.T) {
 	require.True(t, err.Matches(types.TIMEOUT))
 }
 
+// A write that may be sent once only is never retried, and none is sent after its deadline.
+func TestExecuteOnceBefore(t *testing.T) {
+	policy := aerospike.NewWritePolicy(0, 0)
+	policy.MaxRetries = 5
+	policy.TotalTimeout = 5 * time.Minute
+	policy.SocketTimeout = 0
+
+	bounded, err := writeOncePolicyBefore(policy, time.Now().Add(2*time.Second))
+	require.Nil(t, err)
+	require.Zero(t, bounded.MaxRetries)
+	require.LessOrEqual(t, bounded.TotalTimeout, 2*time.Second)
+	require.Greater(t, bounded.TotalTimeout, time.Second)
+	require.Greater(t, bounded.SocketTimeout, time.Duration(0))
+	require.LessOrEqual(t, bounded.SocketTimeout, 2*time.Second)
+	require.Equal(t, 5, policy.MaxRetries, "the policy of the caller is not changed")
+
+	// The client has no connection: a send would panic.
+	_, err = (&Client{}).ExecuteOnceBefore(time.Now().Add(-time.Second), policy, nil, "package", "function")
+	require.NotNil(t, err)
+	require.True(t, err.Matches(types.TIMEOUT))
+}
+
 // A batch whose deadline has passed is not sent: the call returns before it touches the client.
 func TestBatchOperateBefore_SendsNothingAfterTheDeadline(t *testing.T) {
 	c := &Client{}

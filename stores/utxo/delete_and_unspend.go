@@ -41,7 +41,15 @@ const (
 	// landed.
 	UnwindAbsenceUnverified
 	// UnwindUnspendFailed: the record is gone, or was never created, and reversing the spends failed.
+	// On a store that claims a record before it removes it, the record is instead left rolling back,
+	// and a later sweep or create of the transaction finishes it.
 	UnwindUnspendFailed
+	// UnwindRefused: a block check marked the transaction, a child spent one of its outputs, or it is
+	// no longer locked and unmined. Nothing was written.
+	UnwindRefused
+	// UnwindKeptLarge: the record has pagination records, so a store that cannot claim them with it
+	// left it in place. Nothing was written.
+	UnwindKeptLarge
 )
 
 // UnwindError is the error DeleteCompleteAndUnspend returns.

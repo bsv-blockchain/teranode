@@ -6,6 +6,7 @@ package subtreevalidation
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,7 +34,8 @@ const errProcessTxMetaContextDone = "[processTxMetaUsingStore] context done"
 // record or a decode fault while ctx is live (keepsCancellation).
 const errProcessTxMetaSettle = "[processTxMetaUsingStore]"
 
-var TxMetaFieldsForDecorate = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.Conflicting, fields.BlockIDs, fields.Creating}
+// Locked and BlockSeen say which of the records read need the block-seen mark (markBlockSeen).
+var TxMetaFieldsForDecorate = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.Conflicting, fields.BlockIDs, fields.Creating, fields.Locked, fields.BlockSeen}
 
 // txMetaFieldsForBlockValidation is TxMetaFieldsForDecorate without TxInpoints.
 //
@@ -58,7 +60,7 @@ var TxMetaFieldsForDecorate = []fields.FieldName{fields.Fee, fields.SizeInBytes,
 // detection was only ever incidental — it forced a revalidation that would hit
 // the same broken blob — and the blob is still read wherever it is actually
 // needed.
-var txMetaFieldsForBlockValidation = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.Conflicting, fields.BlockIDs, fields.Creating}
+var txMetaFieldsForBlockValidation = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.Conflicting, fields.BlockIDs, fields.Creating, fields.Locked, fields.BlockSeen}
 
 // unresolvedMetaDataSlicePool reduces allocation pressure by reusing
 // []*utxo.UnresolvedMetaData slices during batch tx metadata processing.
@@ -163,6 +165,60 @@ func (u *Server) batchDecorateWithRetry(ctx context.Context, store utxo.Store, i
 	return u.withStoreRetry(ctx, fmt.Sprintf("batch decorate of %d txs", len(items)), func() error {
 		return store.BatchDecorate(ctx, items, decorateFields...)
 	})
+}
+
+// markBlockSeen records on the locked transactions hashes that a block or announced subtree relies
+// on them, so a shed unwind no longer deletes them. missing[i] is true when the store no longer holds
+// a usable record of hashes[i]. A transient store failure is retried, as for the reads.
+func (u *Server) markBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+
+	var missing []bool
+
+	if err := u.withStoreRetry(ctx, fmt.Sprintf("mark %d txs block seen", len(hashes)), func() (err error) {
+		missing, err = u.utxoStore.MarkBlockSeen(ctx, hashes)
+		return err
+	}); err != nil {
+		if ctx.Err() != nil {
+			return nil, errors.NewContextCanceledError(errProcessTxMetaContextDone, ctx.Err())
+		}
+
+		return nil, errors.NewStorageError("error marking transactions block seen in utxo store", err)
+	}
+
+	return missing, nil
+}
+
+// markLockedReads marks the records among items that are found, complete, locked and not yet marked,
+// in one store call. It clears the Data of an item whose record is gone by then, so the caller counts
+// it as not found. A locked record may still be deleted by a shed unwind until it carries the mark.
+func (u *Server) markLockedReads(ctx context.Context, items []*utxo.UnresolvedMetaData) error {
+	var (
+		locked []*utxo.UnresolvedMetaData
+		hashes []chainhash.Hash
+	)
+
+	for _, item := range items {
+		if item.Data != nil && item.Err == nil && !item.Data.Creating && item.Data.Locked && !item.Data.BlockSeen {
+			locked = append(locked, item)
+			hashes = append(hashes, item.Hash)
+		}
+	}
+
+	missing, err := u.markBlockSeen(ctx, hashes)
+	if err != nil {
+		return err
+	}
+
+	for i, gone := range missing {
+		if gone {
+			locked[i].Data = nil
+		}
+	}
+
+	return nil
 }
 
 // decorateReadPath resolves which store a decorate read goes through and which
@@ -330,6 +386,11 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 						return err
 					}
 
+					// Before any record is accepted below.
+					if err = u.markLockedReads(gCtx, missingTxHashesCompacted); err != nil {
+						return err
+					}
+
 					for _, data := range missingTxHashesCompacted {
 						if data.Data == nil || data.Err != nil {
 							newMissed := missed.Add(1)
@@ -449,9 +510,22 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 								return errors.NewStorageError("error getting tx meta from utxo store", err)
 							}
 
+							// A locked record is marked before it is accepted; one gone by then is
+							// treated as not found.
+							gone := false
+
+							if !txMeta.Creating && txMeta.Locked && !txMeta.BlockSeen {
+								missing, markErr := u.markBlockSeen(gCtx, []chainhash.Hash{txHash})
+								if markErr != nil {
+									return markErr
+								}
+
+								gone = slices.Contains(missing, true)
+							}
+
 							// Auto-recovery: only use txMeta if it's not in the "creating" state
 							// If Creating is true, treat as missing to trigger re-processing
-							if !txMeta.Creating {
+							if !txMeta.Creating && !gone {
 								if err = u.strictStorePosition(&txHash, txMeta.LanePosition); err != nil {
 									return err
 								}

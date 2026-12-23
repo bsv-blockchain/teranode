@@ -58,6 +58,7 @@ package aerospike
 import (
 	"context"
 	"math"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -107,6 +108,16 @@ func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 // beforeUnspendHook runs at the start of unspend. Tests only: it lets a test act between the last
 // read of an unwind and its reversal.
 var beforeUnspendHook func()
+
+// sendOnceKey carries the deadline of withSendOnceBefore.
+type sendOnceKey struct{}
+
+// withSendOnceBefore makes every unspend write under ctx go out at most once, with no client or
+// overload retry, and none of them at or after deadline. The counter writes that follow an unspend on
+// a paginated parent keep their retries.
+func withSendOnceBefore(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, sendOnceKey{}, deadline)
+}
 
 // unspend implements the core unspend logic.
 // For each UTXO:
@@ -276,14 +287,27 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 		args = append(args, true)
 	}
 
-	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
-	if aErr != nil {
-		if e, ok := aErr.(*aerospike.AerospikeError); ok {
+	var (
+		ret   any
+		opErr aerospike.Error
+	)
+
+	if deadline, sendOnce := ctx.Value(sendOnceKey{}).(time.Time); sendOnce {
+		opErr = s.shedWrite("free", func() (writeErr aerospike.Error) {
+			ret, writeErr = s.client.ExecuteOnceBefore(deadline, policy, key, LuaPackage, "unspend", udfValues(args)...)
+			return writeErr
+		})
+	} else {
+		ret, opErr = s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
+	}
+
+	if opErr != nil {
+		if e, ok := opErr.(*aerospike.AerospikeError); ok {
 			prometheusUtxoMapErrors.WithLabelValues("Reset", e.ResultCode.String()).Inc()
 		} else {
 			prometheusUtxoMapErrors.WithLabelValues("Reset", "unknown").Inc()
 		}
-		return errors.NewStorageError("error in aerospike unspend record", aErr)
+		return errors.NewStorageError("error in aerospike unspend record", opErr)
 	}
 
 	res, err := s.ParseLuaMapResponse(ret)

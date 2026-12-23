@@ -745,6 +745,38 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 	require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "the hold drops the reversed marker with every other bin")
 }
 
+// The shed unwind on Aerospike keeps a record that is relied on, or has pagination records, which no
+// one write can check, and leaves a hold in place of one it takes back.
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+
+	_, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+
+	tests.DeleteCompleteAndUnspendContract(t, store, tests.UnwindTraits{Refuses: true, LeavesHold: true})
+
+	t.Run("a record with pagination records is kept", func(t *testing.T) {
+		parent := uniqueTx(tests.Tx.Clone())
+
+		_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := paginatedSpendAndCreateTx(t, parent, 4, 6002, tSettings.UtxoStore.UtxoBatchSize+2)
+		hash := tx.TxIDChainHash()
+
+		_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+		require.NoError(t, err)
+
+		unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+		require.True(t, ok)
+		require.Equal(t, utxo.UnwindKeptLarge, unwind.Outcome, "%v", unwind)
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.False(t, got.RollingBack, "nothing is written")
+		require.True(t, got.Locked)
+	})
+}
+
 // A block's create of T that lands inside the unwind must not be left with T gone or its input
 // free: the block holds T and has to record it mined.
 func TestDeleteCompleteAndUnspendAgainstBlockCreate(t *testing.T) {

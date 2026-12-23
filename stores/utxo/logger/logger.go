@@ -365,6 +365,20 @@ func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, 
 	return cleared, err
 }
 
+func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	missing, err := s.store.MarkBlockSeen(ctx, hashes)
+	s.logger.Debugf("[UTXOStore][logger][MarkBlockSeen] hashes %v missing %v err %v : %s", hashes, missing, err, caller())
+
+	return missing, err
+}
+
+func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	step, err := s.store.FinishShedRollback(ctx, hash, attempt, spends)
+	s.logger.Debugf("[UTXOStore][logger][FinishShedRollback] hash %s spends %d step %d err %v : %s", hash.String(), len(spends), step, err, caller())
+
+	return step, err
+}
+
 func (s *Store) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
 	began, err := s.store.BeginCreateFirstRollback(ctx, hash, attempt)
 	s.logger.Debugf("[UTXOStore][logger][BeginCreateFirstRollback] hash %s began %v err %v : %s", hash.String(), began, err, caller())

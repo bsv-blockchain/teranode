@@ -63,6 +63,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -208,10 +209,18 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.deleteComplete(ctx, hash)
 }
 
-// DeleteCompleteAndUnspend runs the delete and the reversal as separate writes
-// (utxo.DeleteCompleteThenUnspend): no single Aerospike write covers the record and its parents.
+// DeleteCompleteAndUnspend takes back the spends of a refused transaction. No single Aerospike write
+// covers the record and its parents, so for a record this submission created it claims the record,
+// rolling back, with one conditional write, then reverses the spends, removes the files and leaves a
+// hold (unwindShed). The claim refuses a record a block check marked, one with a spent output, one
+// that is no longer locked and unmined, and one with pagination records. With created false it runs
+// utxo.DeleteCompleteThenUnspend, which deletes nothing.
 func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
-	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+	if !created {
+		return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, false)
+	}
+
+	return s.unwindShed(ctx, hash, spends)
 }
 
 func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error {
@@ -314,16 +323,16 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 // a later create of the same transaction tolerates it rather than rewriting it: the external Set
 // in create.go moves on when it gets ErrBlobAlreadyExists, so the surviving blob is kept. Same
 // txid means same bytes, so keeping it is harmless.
-func (s *Store) deleteExternalBlobs(ctx context.Context, hash *chainhash.Hash) error {
+func (s *Store) deleteExternalBlobs(ctx context.Context, hash *chainhash.Hash, opts ...options.FileOption) error {
 	if s.externalStore == nil {
 		return nil
 	}
 
-	if err := s.externalStore.Del(ctx, hash[:], fileformat.FileTypeTx); err != nil {
+	if err := s.externalStore.Del(ctx, hash[:], fileformat.FileTypeTx, opts...); err != nil {
 		return errors.NewStorageError("error deleting external tx blob for complete delete", err)
 	}
 
-	if err := s.externalStore.Del(ctx, hash[:], fileformat.FileTypeOutputs); err != nil {
+	if err := s.externalStore.Del(ctx, hash[:], fileformat.FileTypeOutputs, opts...); err != nil {
 		return errors.NewStorageError("error deleting external outputs blob for complete delete", err)
 	}
 

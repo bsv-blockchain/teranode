@@ -101,6 +101,28 @@ func TestTxMetaCache_SpendAndCreateMultiForwardsAndCaches(t *testing.T) {
 	})
 }
 
+// A locked record may still be deleted by a shed unwind, which a block check stops only by reading
+// it from the store, so neither create caches it.
+func TestTxMetaCache_SpendAndCreateDoesNotCacheLocked(t *testing.T) {
+	ctx := context.Background()
+	c, inner := newMultiCache(t)
+
+	w := tests.BuildMultiWorkload(t, 0x05, 1, 2)
+	w.StoreRoots(t, inner, 99)
+
+	_, _, err := c.SpendAndCreate(ctx, w.Txs[0], 100, utxo.WithLocked(true))
+	require.NoError(t, err)
+
+	results, err := c.SpendAndCreateMulti(ctx, w.Txs[1:], 100, utxo.WithLocked(true))
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+
+	for _, tx := range w.Txs {
+		_, ok := c.GetMetaCached(ctx, *tx.TxIDChainHash())
+		require.False(t, ok)
+	}
+}
+
 // With WithTXIDs the cache keys on the supplied txids, as the store does.
 func TestTxMetaCache_SpendAndCreateMultiCachesUnderSuppliedTxIDs(t *testing.T) {
 	ctx := context.Background()

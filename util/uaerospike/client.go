@@ -572,6 +572,50 @@ func (c *Client) Execute(policy *aerospike.WritePolicy, key *aerospike.Key, pack
 	return ret, err
 }
 
+// ExecuteOnceBefore is Execute for a write that must not start at or after deadline. The command is
+// sent at most once, with no client retry and no overload retry, and its timeouts end by deadline. It
+// returns a TIMEOUT error, sending nothing, when no time is left once a connection permit is held.
+func (c *Client) ExecuteOnceBefore(deadline time.Time, policy *aerospike.WritePolicy, key *aerospike.Key, packageName string, functionName string, args ...aerospike.Value) (any, aerospike.Error) {
+	if err := c.acquirePermit(policy); err != nil {
+		return nil, err
+	}
+	defer c.releasePermit()
+
+	bounded, err := writeOncePolicyBefore(policy, deadline)
+	if err != nil {
+		return nil, err
+	}
+
+	start := gocore.CurrentTime()
+	defer func() {
+		c.stats.stat.NewStat("Execute: " + functionName).AddTime(start)
+	}()
+
+	return c.Client.Execute(bounded, key, packageName, functionName, args...)
+}
+
+// writeOncePolicyBefore returns a copy of policy with no retries whose timeouts do not run past
+// deadline, or a TIMEOUT error when deadline has passed.
+func writeOncePolicyBefore(policy *aerospike.WritePolicy, deadline time.Time) (*aerospike.WritePolicy, aerospike.Error) {
+	remaining := time.Until(deadline)
+	if remaining < time.Millisecond {
+		return nil, &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+	}
+
+	bounded := *policy
+	bounded.MaxRetries = 0
+
+	if bounded.TotalTimeout == 0 || bounded.TotalTimeout > remaining {
+		bounded.TotalTimeout = remaining
+	}
+
+	if bounded.SocketTimeout == 0 || bounded.SocketTimeout > remaining {
+		bounded.SocketTimeout = remaining
+	}
+
+	return &bounded, nil
+}
+
 // BatchOperate is a wrapper around aerospike.Client.BatchOperate that uses semaphore to limit concurrent connections.
 func (c *Client) BatchOperate(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 	c.beginOp()
