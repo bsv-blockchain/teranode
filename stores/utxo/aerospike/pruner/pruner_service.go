@@ -146,8 +146,13 @@ type Service struct {
 	blockHeightRetention uint32
 	// laneDepth is the lane depth (settings.LaneDepth): how far the lane rule's push-back moves a kept
 	// parent's delete height (pushBack), the depth at which the rule next calls its spender settled.
-	laneDepth                      uint32
-	defensiveEnabled               bool
+	laneDepth        uint32
+	defensiveEnabled bool
+	// verifyChildren is whether processRecordChunk reads the spenders of a parent and keeps the
+	// parent for an unstable one (batchVerifyChildrenSafety): defensive mode, except at
+	// utxostore_laneMigration lanes, where the lane rule decides and the unminedSince and blockHeights
+	// the check reads are not kept up to date.
+	verifyChildren                 bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
 	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
 	defensiveBatchReadSize         int
@@ -196,7 +201,7 @@ type Service struct {
 	// unminedSinceStale is set at utxostore_laneMigration lanes, where the mined write that clears a
 	// record's unminedSince is to stop, so the bin no longer says a record is unmined:
 	// dropUnminedRecords protects nothing on it, clearUnminedDAH clears nothing, and the lane gate
-	// alone keeps an unmined record.
+	// alone keeps an unmined record. The query and the page-master read do not ask for the bin.
 	unminedSinceStale bool
 }
 
@@ -286,6 +291,13 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 	// Use the configured batch policy from settings (configured via aerospike_batchPolicy URL)
 	batchPolicy := util.GetAerospikeBatchPolicy(settings)
 
+	unminedSinceStale := stopsMinedWrite(settings.UtxoStore.LaneMigration)
+	verifyChildren := verifiesChildren(settings.Pruner.UTXODefensiveEnabled, settings.UtxoStore.LaneMigration)
+
+	if settings.Pruner.UTXODefensiveEnabled && !verifyChildren {
+		opts.Logger.Infof("[pruner] pruner_utxoDefensiveEnabled is set and the child check is off at utxostore_laneMigration=%s, where the lane rule decides instead; conflicting records still have their parent references cleared", settings.UtxoStore.LaneMigration)
+	}
+
 	notifier := NewPrunerEventNotifier()
 	for _, observer := range opts.Observers {
 		notifier.AddObserver(observer)
@@ -308,8 +320,9 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		blockHeightRetention:           settings.GetUtxoStoreBlockHeightRetention(),
 		laneDepth:                      settings.LaneDepth(),
 		laneGate:                       gatesOnLaneRule(settings.UtxoStore.LaneMigration),
-		unminedSinceStale:              stopsMinedWrite(settings.UtxoStore.LaneMigration),
+		unminedSinceStale:              unminedSinceStale,
 		defensiveEnabled:               settings.Pruner.UTXODefensiveEnabled,
+		verifyChildren:                 verifyChildren,
 		clearParentRefs:                opts.ClearParentRefs,
 		moveOwedSlots:                  opts.MoveOwedSlots,
 		defensiveBatchReadSize:         settings.Pruner.UTXODefensiveBatchReadSize,
@@ -508,7 +521,7 @@ func (s *Service) partitionWorker(
 
 	// Fetch bins based on defensive mode
 	// Note: DeleteAtHeight is only used in query filter (server-side), not in processing logic
-	// UnminedSince and Conflicting are needed to protect currently-unmined records (see dropUnminedRecords).
+	// UnminedSince (except at lanes, where it is stale) and Conflicting are needed to protect currently-unmined records (see dropUnminedRecords).
 	// The inputs bin is not scanned: nothing reads a record's inputs to update its parents any more, and
 	// an external record reads them from its blob.
 	stmt.BinNames = s.queryBinNames()
@@ -636,13 +649,23 @@ func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCou
 	return nil
 }
 
-// queryBinNames is the bins the delete-at-height query reads; when the process has a lane reader, at
-// utxostore_laneMigration shadow, also those the lane rule needs (laneQueryBins).
+// queryBinNames is the bins the delete-at-height query reads: unminedSince except at lanes, and the
+// utxos bin only for the child check (verifyChildren). When the process has a lane reader, at
+// utxostore_laneMigration shadow or lanes, also those the lane rule needs (laneQueryBins).
 func (s *Service) queryBinNames() []string {
 	laneShadow := lanereader.Current() != nil
 
-	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting}
-	if s.defensiveEnabled {
+	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs}
+
+	// At lanes the bin is never cleared, so it says nothing about a record (dropUnminedRecords).
+	if !s.unminedSinceStale {
+		binNames = append(binNames, s.fieldUnminedSince)
+	}
+
+	binNames = append(binNames, s.fieldConflicting)
+
+	// The utxos bin is read for the child check only; the lane rule does not need it (laneQueryBins).
+	if s.verifyChildren {
 		binNames = append(binNames, s.fieldUtxos)
 	}
 
@@ -799,9 +822,14 @@ func (s *Service) PruneWithPartitions(ctx context.Context, blockHeight uint32, b
 		formattedSkipped := p.Sprintf("%d", cumulativeSkipped)
 
 		var modeStr string
-		if s.defensiveEnabled {
+
+		switch {
+		case s.verifyChildren:
 			modeStr = ", defensive logic"
+		case s.defensiveEnabled:
+			modeStr = ", defensive logic, no child check"
 		}
+
 		if s.utxoSetTTL {
 			modeStr += ", TTL mode"
 		}
@@ -900,8 +928,9 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 		return 0, 0, nil
 	}
 
-	// Defensive child verification is conditional on the UTXODefensiveEnabled setting
-	// When disabled, parents are deleted without verifying children are stable
+	// Defensive child verification is conditional on the UTXODefensiveEnabled setting, and is off at
+	// utxostore_laneMigration lanes (verifyChildren). When off, parents are deleted without verifying
+	// children are stable
 	var safetyMap map[string]bool
 	var parentToChildren map[string][]string
 
@@ -909,8 +938,8 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	var recordErrorCount int
 	var firstRecordError error
 
-	if !s.defensiveEnabled {
-		// Defensive mode disabled - allow all deletions without child verification
+	if !s.verifyChildren {
+		// No child check - allow all deletions without child verification
 		safetyMap = make(map[string]bool)
 		parentToChildren = make(map[string][]string)
 	} else {
@@ -1144,14 +1173,16 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	return processedCount, skippedCount, nil
 }
 
-// masterRead is the result of reading one master record's unminedSince and conflicting bins.
+// masterRead is the result of reading one master record's unminedSince (except at lanes) and
+// conflicting bins.
 type masterRead struct {
 	record *aerospike.Record
 	err    error
 }
 
-// readMasters reads the unminedSince and conflicting bins of the given master keys in one batch.
-// A returned error means the whole batch failed.
+// readMasters reads the unminedSince and conflicting bins of the given master keys in one batch. At
+// lanes it reads conflicting alone: unminedSince is stale there. A returned error means the whole
+// batch failed.
 func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 	if s.readMastersFn != nil {
 		return s.readMastersFn(keys)
@@ -1160,9 +1191,14 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
 
+	binNames := []string{s.fieldUnminedSince, s.fieldConflicting}
+	if s.unminedSinceStale {
+		binNames = binNames[1:]
+	}
+
 	batchRecords := make([]aerospike.BatchRecordIfc, len(keys))
 	for i, key := range keys {
-		batchRecords[i] = aerospike.NewBatchRead(readPolicy, key, []string{s.fieldUnminedSince, s.fieldConflicting})
+		batchRecords[i] = aerospike.NewBatchRead(readPolicy, key, binNames)
 	}
 
 	if err := s.batchOperate(batchRecords); err != nil {
