@@ -478,7 +478,7 @@ When configuring Kafka producers via URL, the following query parameters are sup
 | `replication` | int | 1 | Replication factor for topic |
 | `retention` | string | "600000" | Message retention period (ms) |
 | `segment_bytes` | string | "1073741824" | Segment size in bytes (1GB) |
-| `flush_bytes` | int | varies | Largest batch in bytes. Values below 1MB are raised to 1MB, which is also the effective default. In the async producer a full batch is sent at once, a smaller one waits for `flush_frequency` |
+| `flush_bytes` | int | varies | Largest batch in bytes. Values below 1MB are raised to 1MB, which is also the effective default |
 | `flush_messages` | int | 50000 | Async only. Most messages the Kafka client holds unsent or unacknowledged at once. At `1`, each message waits for the one before it to be acknowledged. A lone message still waits for `flush_frequency`, even at `1` |
 | `flush_frequency` | string | "10s" | Async only. How long the Kafka client holds a message while it waits for more. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
 

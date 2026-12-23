@@ -67,7 +67,7 @@ memory://test_blocks?partitions=2
 | `replication` | int | 1 | Replication factor |
 | `retention` | string | "600000" | Message retention period in milliseconds (10 minutes default) |
 | `segment_bytes` | string | "1073741824" | Maximum size of a single log segment file (1GB default) |
-| `flush_bytes` | int | 1048576 | Largest batch in bytes. Values below 1MB are raised to 1MB. A full batch is sent at once, a smaller one waits for `flush_frequency` |
+| `flush_bytes` | int | 1048576 | Largest batch in bytes. Values below 1MB are raised to 1MB |
 | `flush_messages` | int | 50000 | Most messages the Kafka client holds unsent or unacknowledged at once. At `1`, each message waits for the one before it to be acknowledged. A lone message still waits for `flush_frequency`, even at `1` |
 | `flush_frequency` | duration | "10s" | How long the Kafka client holds a message while it waits for more. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
 
