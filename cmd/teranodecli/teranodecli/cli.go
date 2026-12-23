@@ -70,7 +70,7 @@ var commandHelp = map[string]string{
 	"logs":                    "Interactive log viewer with filtering and search",
 	"diagnose":                "Diagnose node health and validate configuration",
 	"audit-mined-set":         "List blocks stored with mined_set true whose transactions lack the block id or are still locked (read-only; remedy is a resync)",
-	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)",
+	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty (node must be stopped)",
 	laneAuditCommand:          "Count the UTXO store's lane positions and check the main chain's lane map rows list them (writes no UTXO store record, node must be stopped; see --help)",
 	laneConversionCommand:     "Record the historical lane conversion complete after a full audit, writing the numbering first on utxoset (node must be stopped; see --help)",
 	"free-spent-output":       "Free one output still spent by a transaction the UTXO store has no record of (the error 78 stall; see --help)",
