@@ -69,7 +69,7 @@ memory://test_blocks?partitions=2
 | `segment_bytes` | string | "1073741824" | Maximum size of a single log segment file (1GB default) |
 | `flush_bytes` | int | 1048576 | Largest batch in bytes. Values below 1MB are raised to 1MB. It does not trigger a send |
 | `flush_messages` | int | 50000 | Most messages the Kafka client holds unsent or unacknowledged at once. At `1`, each message waits for the one before it to be acknowledged. A lone message below the limit still waits for `flush_frequency` |
-| `flush_frequency` | duration | "10s" | How long the Kafka client holds a message while it waits for more, on top of the producer's own 10ms batching step. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
+| `flush_frequency` | duration | "10s" | How long the Kafka client holds a message while it waits for more. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
 
 ### Producer Parameters (Sync)
 
