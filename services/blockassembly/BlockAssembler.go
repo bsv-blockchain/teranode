@@ -2263,7 +2263,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 
 // loadUnminedAtStart is Start's load of the unmined transactions. At utxostore_laneMigration rows and
 // lanes, a saved tip at or below the lane index's floor anchor (block assembly was down while the
-// chain moved past the settle depth) can never be judged, so the start leaves the load to a reset onto
+// chain moved past the lane depth) can never be judged, so the start leaves the load to a reset onto
 // the current tip, as a reset whose reload failed is retried (retryFailedUnminedReload), at the first
 // heartbeat tick. Start also asks for a first reconcile, which moves block assembly over the blocks it
 // missed, their coinbases included, when it succeeds; if it has not, the reset does. Until the reset's
@@ -3051,8 +3051,8 @@ func (b *BlockAssembler) AddPositionedTxBatchBounded(nodes []subtree.Node, txInp
 	return b.subtreeProcessor.AddPositionedBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions)
 }
 
-// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, and
-// already in subtrees.
+// HeldCount returns the transactions held in memory: queued, dequeued but not yet counted, already
+// in subtrees, and kept dropped by the running cap.
 //
 // Returns:
 //   - int64: Transactions held in memory
@@ -6093,7 +6093,12 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
-	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), 1000)
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	headerCount := uint64(1000)
+	if atLanes {
+		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+	}
+	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
 		return 0, errors.NewProcessingError(errGettingBestBlockHeaders, err)
 	}
@@ -6110,7 +6115,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	var laneSnap *lane.IndexSnapshot
 	var laneView *lane.ChainView
 	laneReader := lanereader.Current()
-	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
 		laneSnap = laneReader.Snapshot()
 		if laneSnap != nil {
@@ -6286,8 +6290,9 @@ func unminedSortDirs(paths []string) []string {
 // to the subtree processor in batches. isReload is as in
 // loadUnminedTransactionsWithDiskSort.
 func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool) error {
-	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
-	// skipped record as the sorted records drain, parents first.
+	// The running cap (running_cap.go): a record over it is judged as it is read. Where the cap acts,
+	// one spending a skipped record is found by reading the sorted records before the drain
+	// (closeSkippedOver) and left out as they drain; where it only counts, it is counted as they drain.
 	header, height := b.CurrentBlock()
 
 	reloadCap, err := b.newReloadCap(ctx, header, height)
@@ -6416,10 +6421,24 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
 	laneToday.expect(0)
 
-	// the records over the cap were judged as they were read; they are locked before the drain judges
-	// their descendants, so those come only from the roots that locked
+	// the records over the cap were judged as they were read; they are locked before their descendants
+	// are judged, so those come only from the roots that locked
 	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
 		return err
+	}
+
+	// Every descendant of a skipped record, whatever its CreatedAt, before the drain adds any record:
+	// one walk in CreatedAt order adds a child stamped before its parent before it sees the parent.
+	closeStart := time.Now()
+
+	closeReads, err := reloadCap.closeSkippedOver(ctx, sorter, b.heartbeat.BeatIfStarted)
+	if err != nil {
+		return err
+	}
+
+	if closeReads > 0 {
+		b.logger.Infof("[loadUnminedTransactionsWithDiskSort] found the descendants of the records the running cap skips in %d reads of %d sorted records, %s; %d skipped in all",
+			closeReads, sorter.Len(), time.Since(closeStart).Truncate(time.Millisecond), len(reloadCap.skipped))
 	}
 
 	// Fix data inconsistencies
@@ -6453,8 +6472,8 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		// a record spending one the running cap skipped, before the era filter as on the in-memory
-		// path, so one the era filter would also keep out is still locked
+		// a record spending one the running cap skipped (closeSkippedOver found them all), before the era
+		// filter as on the in-memory path, so one the era filter would also keep out is still locked
 		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)

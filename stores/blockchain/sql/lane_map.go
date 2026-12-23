@@ -418,18 +418,30 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 	return s.markLateRows(ctx, tx, blockID, rows)
 }
 
-// markLateRows handles a row insert for a block at least lane.DefaultSettleDepth (100) below the
-// highest stored block, in the insert's transaction. Take a floor anchored at block 1,000 that lists
-// block 900's coinbase position, and a mined step run again on block 900 that inserts its row now. A
-// later floor reads only rows ending above the floor before it, so the position would stay listed
-// for good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
+// markLateRows handles a late row insert, in the insert's transaction: one for a block at least the
+// late-row depth (lateRowDepth, settings.LaneLateRowDepth) below the highest stored block, or under
+// a stored floor's anchor on its chain. Take a floor anchored at block 1,000 that lists block 900's
+// coinbase position, and a mined step run again on block 900 that inserts its row now. A later
+// floor reads only rows ending above the floor before it, so the position would stay listed for
+// good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
 // height, and the next calculation starts from an older floor, or from position 1, and folds the
 // row. It also adds one to the late-rows count, so a floor computed before it, which may have read
-// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors). Every anchor is
-// at least 100 below a stored block, so no other insert can be late for a floor. An insert found
-// shallow that turns deep before it commits is safe too: the mined step sets the block's mined_set
-// only after its rows commit, and the calculator refuses a block without it. In normal running a
-// block's rows go in near the tip, and this is one query that finds the block shallow.
+// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors).
+//
+// A row insert is late in two cases. A live floor writer with this process's retention settings
+// anchors at least the late-row depth below the tip it read, at any lane depth, and so did the
+// release before, at 100, so a row inserted after such a floor was computed, for a block at or
+// below its anchor, is at least that deep, whether that floor is stored, uncommitted or still being
+// computed. A writer at a shallower lane depth is not covered while it runs: restarts that change
+// the lane depth below 100 go in the order utxostore_allowRetentionBelowReorgDepth gives. And a
+// floor stored earlier can sit shallower: one anchored at a lower retention with
+// utxostore_allowRetentionBelowReorgDepth on before the retention was raised, or one left after
+// cmd/rewindblockchain deleted the blocks above it. So a shallower insert is late too when a stored
+// floor is anchored on the block or a descendant of it. A deep row with no floor above it only
+// makes a pending calculation start again. An insert found shallow that turns deep before it
+// commits is safe: the mined step sets the block's mined_set only after its rows commit, and the
+// calculator refuses a block without it. In normal running a block's rows go in near the tip, and
+// this is two queries: one finds the block shallow, the other no floor anchored at or above it.
 func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
 	if len(rows) == 0 {
 		// No row went in, so no floor can miss one.
@@ -448,8 +460,24 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 		return errors.NewStorageError("read the height of block %d", blockID, err)
 	}
 
-	if highest-height < int64(lane.DefaultSettleDepth) {
-		return nil
+	if highest-height < int64(s.lateRowDepth) {
+		// A floor stored at a smaller anchor depth, before the retention was raised or a rewind, can
+		// still be anchored on a descendant of the block.
+		var under bool
+
+		if err = tx.QueryRowContext(ctx, `WITH RECURSIVE up(id, parent_id, height) AS (
+				SELECT b.id, b.parent_id, b.height FROM blocks b
+				WHERE b.height >= $2 AND b.id IN (SELECT anchor_block_id FROM lane_floor)
+				UNION
+				SELECT p.id, p.parent_id, p.height FROM blocks p JOIN up ON p.id = up.parent_id WHERE up.height > $2
+			)
+			SELECT EXISTS (SELECT 1 FROM up WHERE id = $1)`, int64(blockID), height).Scan(&under); err != nil {
+			return errors.NewStorageError("look for lane floors anchored above block %d", blockID, err)
+		}
+
+		if !under {
+			return nil
+		}
 	}
 
 	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
@@ -1056,11 +1084,12 @@ func (s *SQL) insertLaneFloorsTx(ctx context.Context, tx *sql.Tx, anchorBlockID 
 }
 
 // laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: twice the
-// settle depth (200), or the retention height (global_blockHeightRetention) where that is longer.
-// A reader judges a block at most 100 below the tip, a fork's depth, against a floor up to 100
-// below that, the settle depth, so no reader reaches a floor 200 below the newest one.
+// lane depth (settings.LaneDepth), 576 blocks at the default retention. The newest floor is anchored
+// the lane depth below the tip. A reader judges a fork block at most the lane depth below the tip,
+// the deepest reorg the lane index takes in place, against a floor up to the lane depth below that
+// block, so no reader reaches a floor twice the lane depth below the newest one.
 func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
-	return max(2*lane.DefaultSettleDepth, tSettings.GlobalBlockHeightRetention)
+	return 2 * tSettings.LaneDepth()
 }
 
 // deleteOldLaneFloors deletes the floors anchored more than laneFloorKeep blocks below anchorBlockID

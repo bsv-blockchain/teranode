@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -79,12 +80,15 @@ type capLockStore struct {
 	lockFirst int
 	// mined are mined on the longest chain, so LockUnmined skips them
 	mined map[chainhash.Hash]bool
+	// onLock runs at the start of each LockUnmined call
+	onLock func()
 	// forkMined are contained in a fork block, so LockUnmined reports them when it locks them
 	forkMined map[chainhash.Hash]bool
 	// conflicting are reported in a conflict by BatchDecorate, which reports mined ones mined and
-	// fails with readErr
+	// fails with readErr; recordErr fails the read of one record, as a per-record error
 	conflicting map[chainhash.Hash]bool
 	readErr     error
+	recordErr   map[chainhash.Hash]error
 	// reads counts the BatchDecorate calls that succeed, attempts every call; readDelay slows each
 	// read that succeeds, as a store that does not stop for a deadline
 	reads     int
@@ -126,6 +130,12 @@ func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.Unresolv
 	s.reads++
 
 	for _, read := range reads {
+		if err := s.recordErr[read.Hash]; err != nil {
+			read.Data, read.Err = nil, err
+
+			continue
+		}
+
 		if read.Data == nil {
 			continue
 		}
@@ -150,6 +160,10 @@ func (s *capLockStore) failing() bool {
 }
 
 func (s *capLockStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if s.onLock != nil {
+		s.onLock()
+	}
+
 	s.mu.Lock()
 	s.calls++
 	hang := (s.hangLock.Load() && s.calls >= s.hangFrom) || s.heldFor(len(hashes))
@@ -346,9 +360,9 @@ func (f *capFixture) installLaneIndex(t testing.TB, mined ...uint64) {
 func (f *capFixture) installLaneIndexWith(t testing.TB, positions ...uint64) {
 	t.Helper()
 
-	f.laneIdx, f.laneIDs = lane.NewIndex(lane.DefaultSettleDepth), 0
+	f.laneIdx, f.laneIDs = lane.NewIndex(lanetest.Depth), 0
 	f.indexBlock(t, f.tip, positions...)
-	lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx, lane.DefaultSettleDepth)
+	lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx)
 
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 }
@@ -542,6 +556,30 @@ func (f *capFixture) block(t *testing.T, height uint32, coinbase int, txs ...cha
 	return &model.Block{Height: height, CoinbaseTx: cb, Subtrees: subtrees, Header: header}
 }
 
+// ownBlock is a block of the pool's completed subtrees, as one this node mined.
+func (f *capFixture) ownBlock(t *testing.T, height uint32, coinbase int) *model.Block {
+	t.Helper()
+
+	block := f.block(t, height, coinbase)
+	for _, subtree := range f.stp.chainedSubtrees {
+		block.Subtrees = append(block.Subtrees, subtree.RootHash())
+	}
+
+	return block
+}
+
+// smallSubtrees makes the pool's subtrees hold n nodes, so a few transactions complete one.
+func (f *capFixture) smallSubtrees(t testing.TB, n int) {
+	t.Helper()
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(n)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+
+	f.stp.currentItemsPerFile.Store(int32(n))
+	f.stp.currentSubtree.Store(subtree)
+}
+
 // moveForward moves the processor onto block as its goroutine does, the running cap included.
 func (f *capFixture) moveForward(t *testing.T, block *model.Block) {
 	t.Helper()
@@ -665,6 +703,25 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 
 			overBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropOverCap))
 			descBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))
+			storeLocks := 0
+			f.store.onLock = func() {
+				storeLocks++
+				if !f.stp.heldTransferMu.TryRLock() {
+					t.Error("queue admission waited on the store's lock call")
+				} else {
+					f.stp.heldTransferMu.RUnlock()
+				}
+			}
+			defer func() { f.store.onLock = nil }()
+
+			transfers := 0
+			f.stp.heldTransferHook = func() {
+				transfers++
+				if f.stp.heldTransferMu.TryRLock() {
+					f.stp.heldTransferMu.RUnlock()
+					t.Error("queue admission could read the overlapping pool-to-drop count")
+				}
+			}
 
 			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
 
@@ -679,6 +736,8 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 
 				return
 			}
+			require.Positive(t, transfers)
+			require.Positive(t, storeLocks)
 
 			f.requireInPool(t, false, stuck, child, grandchild)
 
@@ -691,6 +750,21 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 			require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-descBefore, 0)
 			require.Equal(t, int64(3), f.stp.capDroppedCount.Load())
 			require.InDelta(t, 3, promtestutil.ToFloat64(prometheusRunningCapDroppedSet), 0, "the gauge follows the set")
+			heldReads := 0
+			f.stp.heldReadHook = func() {
+				heldReads++
+				if f.stp.heldTransferMu.TryLock() {
+					f.stp.heldTransferMu.Unlock()
+					t.Error("queue admission read the held count without the transfer lock")
+				}
+			}
+			require.Equal(t, int64(f.stp.txCount.Load())+3, f.stp.heldBase(), "the in-memory limit counts the dropped set") //nolint:gosec
+			require.Equal(t, 1, heldReads, "the held count is read under the transfer lock")
+			f.stp.heldReadHook = nil
+
+			count := f.stp.txCount.Load()
+			f.stp.setTxCountFromSubtrees()
+			require.Equal(t, f.stp.txCount.Load(), count, "the pool's count already leaves the drops out")
 		})
 	}
 }
@@ -802,20 +876,36 @@ func TestRunningCapLocksAndUnlocksALargeSetInChunks(t *testing.T) {
 	require.False(t, f.store.isLocked(second))
 }
 
-// A descendant the store skips, mined on the longest chain with its root, leaves the pool with the root
-// but is not kept as dropped.
+// A descendant the store skips (at lanes, the lane index finds mined), mined on the longest chain with
+// its root, leaves the pool with the root but is not kept as dropped. Its own dropped child rejoins
+// the pool, as the skipped descendant is noted for re-admission.
 func TestRunningCapMinedDescendantIsNotKept(t *testing.T) {
-	f := newCapFixture(t, true)
+	for _, step := range []string{"strict", "lanes"} {
+		t.Run(step, func(t *testing.T) {
+			f := newCapFixtureAt(t, step)
 
-	stuck, child := capTxHash("stuck"), capTxHash("child")
-	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
-	f.store.setMined(child)
+			stuck := capTxHash("stuck")
+			child := createCapRecord(t, f.store.Store, 0x5a, capFreshPosition)
+			grandchild := createCapRecord(t, f.store.Store, 0x5b, capFreshPosition+1)
+			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition}, capTx{grandchild, child, capFreshPosition + 1})
 
-	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+			if step == "lanes" {
+				f.installLaneIndex(t, capFreshPosition)
+			} else {
+				f.store.setMined(child)
+			}
 
-	f.requireInPool(t, false, stuck, child)
-	require.Contains(t, f.stp.capDropped, stuck)
-	require.NotContains(t, f.stp.capDropped, child)
+			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+
+			f.requireInPool(t, false, stuck, child)
+			require.Contains(t, f.stp.capDropped, stuck)
+			require.NotContains(t, f.stp.capDropped, child)
+
+			f.requireInPool(t, true, grandchild)
+			require.NotContains(t, f.stp.capDropped, grandchild, "a child of the mined descendant rejoins the pool")
+			require.False(t, f.store.isLocked(grandchild))
+		})
+	}
 }
 
 // An arrival over the cap (a lost handoff retried late) is kept out, and so is any later arrival
@@ -943,7 +1033,16 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 		f.store.failWith(nil)
 		snapshot := f.stp.GetPrecomputedMiningData()
+		forkTransfers := 0
+		f.stp.heldTransferHook = func() {
+			forkTransfers++
+			if f.stp.heldTransferMu.TryRLock() {
+				f.stp.heldTransferMu.RUnlock()
+				t.Error("queue admission could read the overlapping fork-drop count")
+			}
+		}
 		f.stp.lockPendingCapDrops(t.Context())
+		require.Positive(t, forkTransfers)
 		require.Zero(t, f.stp.capPendingLock)
 		f.requireInPool(t, false, child, grandchild)
 		require.NotSame(t, snapshot, f.stp.GetPrecomputedMiningData(), "the mining snapshot is replaced after the removal")
@@ -956,6 +1055,10 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		}
 
 		require.False(t, f.store.isLocked(plainChild), "a not-mined arrival's pool is not walked")
+
+		count := f.stp.txCount.Load()
+		f.stp.setTxCountFromSubtrees()
+		require.Equal(t, f.stp.txCount.Load(), count, "the pool's count already leaves the dropped descendants out")
 	})
 
 	// At lanes every parent comes in unmined, as nothing clears the mark; one the lane index finds mined
@@ -1243,6 +1346,150 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 		"a child of a dropped tx another miner has since mined is admitted")
 }
 
+// A held child rejoins when a block mines its parent before the cap drops it (a peer's block, one of the
+// pool's own subtrees, or one moved onto before the hold lands); a parent mined as the lock lands keeps
+// its child held until the move onto the block that mines it; a child pooled too leaves with its own block.
+func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.T) {
+	for _, c := range []struct {
+		step          string
+		minedAtLock   bool
+		parentInPool  bool
+		ownBlock      bool
+		heldAfterMove bool
+		childPooled   bool
+		droppedChild  bool
+	}{
+		{step: "strict"},
+		{step: "lanes"},
+		{step: "strict", minedAtLock: true, parentInPool: true},
+		{step: "lanes", minedAtLock: true, parentInPool: true},
+		{step: "strict", ownBlock: true},
+		{step: "lanes", ownBlock: true},
+		{step: "strict", heldAfterMove: true},
+		{step: "strict", ownBlock: true, childPooled: true},
+		{step: "lanes", ownBlock: true, childPooled: true},
+		{step: "strict", ownBlock: true, childPooled: true, droppedChild: true},
+		{step: "lanes", ownBlock: true, childPooled: true, droppedChild: true},
+	} {
+		t.Run(fmt.Sprintf("%s, mined as the lock lands %v, own block %v, held after the move %v, child pooled %v, dropped child %v", c.step, c.minedAtLock, c.ownBlock, c.heldAfterMove, c.childPooled, c.droppedChild), func(t *testing.T) {
+			f := newCapFixtureAt(t, c.step)
+
+			parent := capTxHash("capped-parent")
+			child := createCapRecord(t, f.store.Store, 0x51, capFreshPosition)
+
+			if c.ownBlock {
+				// the parent and two others fill a subtree of four with the coinbase placeholder; the
+				// second may be the child, pooled before a resent hand-off holds it
+				second := capTx{capTxHash("filler-1"), capTxHash("filler-parent"), capFreshPosition + 5}
+				if c.childPooled {
+					second = capTx{child, parent, capFreshPosition}
+				}
+
+				f.smallSubtrees(t, 4)
+				f.pool(t, capTx{parent, capTxHash("capped-grandparent"), capOverPosition}, second,
+					capTx{capTxHash("filler-2"), capTxHash("filler-parent"), capFreshPosition + 6})
+				require.NotEmpty(t, f.stp.chainedSubtrees, "the parent's subtree is complete")
+			} else {
+				f.pool(t, capTx{parent, capTxHash("capped-grandparent"), capOverPosition})
+			}
+
+			hold := func() {
+				_, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
+					[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(parent)}, []uint64{capFreshPosition},
+					[][]uint64{{capOverPosition}}, func([]bool) bool { return true })
+				require.NoError(t, err)
+				require.Contains(t, f.stp.capDropped, child, "held for its parent over the cap")
+			}
+
+			if c.heldAfterMove {
+				// the validator still read the parent as unmined when block assembly had moved onto its block
+				f.moveForward(t, f.block(t, capTestTip, 2, parent))
+				hold()
+				f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-1")))
+
+				f.requireInPool(t, false, parent)
+				f.requireInPool(t, true, child)
+				require.NotContains(t, f.stp.capDropped, child)
+				require.False(t, f.store.isLocked(child))
+
+				return
+			}
+
+			hold()
+			var droppedChild chainhash.Hash
+			if c.droppedChild {
+				droppedChild = createCapRecord(t, f.store.Store, 0x52, capFreshPosition+1)
+				require.Empty(t, f.filter(capTx{droppedChild, child, capFreshPosition + 1}))
+				require.Contains(t, f.stp.capDropped, droppedChild, "the pooled-and-dropped parent holds its child")
+			}
+
+			if c.childPooled && c.step == "lanes" {
+				f.stp.lockPendingCapDrops(t.Context())
+				require.True(t, f.store.isLocked(child), "the hold's lock landed")
+			}
+
+			mines := []chainhash.Hash{parent}
+
+			switch {
+			case c.minedAtLock && c.step == "lanes":
+				f.installLaneIndex(t, capOverPosition)
+				mines = []chainhash.Hash{capTxHash("mined-1")}
+			case c.minedAtLock:
+				f.store.setMined(parent)
+				mines = []chainhash.Hash{capTxHash("mined-1")}
+			default:
+				f.nextRows = []uint64{capOverPosition}
+			}
+
+			if c.ownBlock {
+				f.moveForward(t, f.ownBlock(t, capTestTip, 2))
+			} else {
+				f.moveForward(t, f.block(t, capTestTip, 2, mines...))
+			}
+
+			if c.childPooled {
+				// the block mined the child: it is not dropped, and not put back in the pool
+				f.requireInPool(t, false, parent, child)
+				if c.droppedChild {
+					f.requireInPool(t, true, droppedChild)
+					require.NotContains(t, f.stp.capDropped, droppedChild, "the mined pooled-and-dropped parent's note releases its child")
+					require.False(t, f.store.isLocked(droppedChild))
+				}
+				require.NotContains(t, f.stp.capDropped, child)
+				require.Zero(t, f.stp.capDroppedCount.Load())
+				require.Zero(t, f.stp.capPendingLock, "a lock still pending is not left counted")
+
+				if c.step == "lanes" {
+					// no block writes the record at lanes: block assembly unlocks it, and the move it
+					// records holds its position for the lane judge
+					require.False(t, f.store.isLocked(child), "the lock the hold took goes with the move")
+
+					moves := f.stp.capMoveMined.Load()
+					require.NotNil(t, moves)
+					require.Contains(t, (*moves)[len(*moves)-1].positions, capFreshPosition)
+				}
+
+				return
+			}
+
+			f.requireInPool(t, c.parentInPool, parent)
+			require.NotContains(t, f.stp.capDropped, parent)
+
+			if c.parentInPool {
+				f.requireInPool(t, false, child)
+				require.Contains(t, f.stp.capDropped, child, "held until the parent's block is moved onto")
+
+				f.moveForward(t, f.block(t, capTestTip+1, 3, parent))
+				f.requireInPool(t, false, parent)
+			}
+
+			f.requireInPool(t, true, child)
+			require.NotContains(t, f.stp.capDropped, child)
+			require.False(t, f.store.isLocked(child))
+		})
+	}
+}
+
 // At lanes no block writes a record, so block assembly unlocks what the cap dropped once it moves onto
 // the block that mines it: block 101 mines stuck after block assembly, still on block 100, locked it.
 // A dropped child the block leaves rejoins the pool unless the lane index finds it mined.
@@ -1356,7 +1603,7 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 			// takes its record back
 			moves := len(*f.stp.capMoveMined.Load())
 			onto, parent := capTxHash("block-103"), *f.tip.Hash()
-			forgotten := f.stp.forgetMinedCapDrops(nil, &onto, &parent)
+			forgotten := f.stp.forgetMinedCapDrops(nil, 0, &onto, &parent)
 
 			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
 			require.NoError(t, err)
@@ -1374,11 +1621,11 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 			at := *f.tip.Hash()
 			for i := range capMovesKept - 1 {
 				next := capTxHash(fmt.Sprintf("fork-%d", i))
-				f.stp.forgetMinedCapDrops(nil, &next, &at)
+				f.stp.forgetMinedCapDrops(nil, 0, &next, &at)
 				at = next
 			}
 
-			f.stp.forgetMinedCapDrops(nil, &onto, &parent)
+			f.stp.forgetMinedCapDrops(nil, 0, &onto, &parent)
 
 			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
 			require.NoError(t, err)
@@ -1386,7 +1633,7 @@ func TestRunningCapAtLanesJudgesAMovesMinedDropsUntilTheIndexHasTheirRows(t *tes
 
 			// nor while a reorg onto another branch from block 100 is under way
 			winner := capTxHash("winner")
-			f.stp.forgetMinedCapDrops(nil, &winner, &forkPoint)
+			f.stp.forgetMinedCapDrops(nil, 0, &winner, &forkPoint)
 
 			held, err = holdArrivals(t.Context(), f.stp, time.Second, late, [][]uint64{{capOverPosition}})
 			require.NoError(t, err)
@@ -1416,6 +1663,7 @@ func TestRunningCapAtLanesAFailedCatchUpKeepsItsBlocksDropsLocked(t *testing.T) 
 	require.Error(t, f.stp.reorgBlocks(t.Context(), []*model.Block{}, []*model.Block{mines, empty, fails}))
 	require.Equal(t, before.Hash(), f.stp.GetCurrentBlockHeader().Hash(), "the catch-up rolled back")
 	require.Contains(t, f.stp.capDropped, stuck, "its block's mined drop is put back")
+	require.NotContains(t, f.stp.capReadmitFrom, stuck, "with the note its block set taken back")
 	require.NotContains(t, f.stp.capUnlockPending, stuck, "without the unlock its block queued")
 	require.Equal(t, moves, f.stp.capMoveMined.Load(), "and its recorded moves")
 
@@ -1428,8 +1676,8 @@ func TestRunningCapAtLanesAFailedCatchUpKeepsItsBlocksDropsLocked(t *testing.T) 
 	f.stp.catchUpRollbackPinned = true
 	at, first, second := *f.tip.Hash(), capTxHash("catch-up-first"), capTxHash("catch-up-second")
 	prior := f.stp.capMoveMined.Load()
-	f.stp.keepForCatchUpRollback(f.stp.forgetMinedCapDrops(nil, &first, &at))
-	f.stp.keepForCatchUpRollback(f.stp.forgetMinedCapDrops(nil, &second, &first))
+	f.stp.keepForCatchUpRollback(f.stp.forgetMinedCapDrops(nil, 0, &first, &at))
+	f.stp.keepForCatchUpRollback(f.stp.forgetMinedCapDrops(nil, 0, &second, &first))
 
 	finish := f.stp.restoreCatchUpCapDrops()
 	f.stp.catchUpRollbackPinned = false
@@ -1445,11 +1693,13 @@ func TestRunningCapAtLanesAFailedCatchUpKeepsItsBlocksDropsLocked(t *testing.T) 
 	require.Equal(t, prior, f.stp.capMoveMined.Load())
 }
 
-// At lanes a parent that was never dropped is not in the recorded moves, so while the lane index lacks
-// rows of block assembly's chain, "unmined" may be a block without rows. A dropped child of it waits
-// for the next block rather than staying dropped.
+// At lanes a parent mined before its child was dropped is neither noted nor in the recorded moves, so
+// while the lane index lacks that block's rows, "unmined" may be a block without rows. The dropped
+// child waits for the next block rather than staying dropped.
 func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 	f := newCapFixtureAt(t, "lanes")
+	// keeps no mined set, so only the index can say the parent never dropped was mined
+	f.stp.settings.BlockAssembly.MinedTxSetRetention = 0
 
 	stuck := capTxHash("stuck")
 	other := createCapRecord(t, f.store.Store, 0x71, capFreshPosition)
@@ -1465,16 +1715,15 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 		{Node: &subtreepkg.Node{Hash: child, Fee: 1, SizeInBytes: 1}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 1},
 	}, true))
 
-	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
+	// the block that drops them also mines the parent never dropped, before the child is dropped; block
+	// 101 mines the dropped one, and the index holds both without their rows
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined"), other))
+	minesOther := f.laneID()
 	f.requireInPool(t, false, stuck, child, sibling)
 
-	// block 101 mines the parent never dropped and block 102 the dropped one; the index holds both
-	// without their rows
 	failures := promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)
 
-	f.moveForward(t, f.block(t, capTestTip+1, 3, other))
-	minesOther := f.laneID()
-	f.moveForward(t, f.block(t, capTestTip+2, 2, stuck))
+	f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
 	f.requireInPool(t, false, child)
 	f.requireInPool(t, true, sibling)
 	require.InDelta(t, 0, promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)-failures, 0, "waiting on the index is not a read failure")
@@ -1482,7 +1731,7 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 	_, err := f.laneIdx.FillRows(minesOther, capRows(t, capFreshPosition))
 	require.NoError(t, err)
 
-	f.moveForward(t, f.block(t, capTestTip+3, 3, capTxHash("next")))
+	f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("next")))
 	f.requireInPool(t, true, child)
 
 	// a drop whose own position the index cannot judge waits too, and the rest of its batch goes on;
@@ -1495,8 +1744,9 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 	spendsBlind := createCapRecord(t, f.store.Store, 0x78, capFreshPosition+4)
 	onBlind := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{blindParent}, []uint32{1, 0})
 
-	ok, waiting, err := f.stp.capReadmittable(t.Context(), capTestTip+3, []chainhash.Hash{blind, spendsBlind, fresh}, []capDrop{{inpoints: none}, {inpoints: &onBlind}, {inpoints: none}}, nil)
+	ok, waiting, retry, err := f.stp.capReadmittable(t.Context(), capTestTip+2, []chainhash.Hash{blind, spendsBlind, fresh}, []capDrop{{inpoints: none}, {inpoints: &onBlind}, {inpoints: none}}, nil)
 	require.NoError(t, err)
+	require.NoError(t, retry)
 	require.Equal(t, []bool{false, false, true}, ok)
 	require.Equal(t, []bool{true, true, false}, waiting)
 }
@@ -1704,6 +1954,8 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	minedElsewhere := createCapRecord(t, f.store.Store, 0x67, capFreshPosition+5)
 	arrived := createCapRecord(t, f.store.Store, 0x68, capFreshPosition+6)
 	conflictedChild := createCapRecord(t, f.store.Store, 0x69, capFreshPosition+7)
+	unreadable := createCapRecord(t, f.store.Store, 0x6a, capFreshPosition+14)
+	unreadableGrandchild := createCapRecord(t, f.store.Store, 0x6b, capFreshPosition+15)
 
 	// each spends stuck and child, so goes after child
 	diamonds := make([]chainhash.Hash, 6)
@@ -1720,6 +1972,8 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 		capTx{conflicted, stuck, capFreshPosition + 4},
 		capTx{minedElsewhere, stuck, capFreshPosition + 5},
 		capTx{conflictedChild, conflicted, capFreshPosition + 7},
+		capTx{unreadable, stuck, capFreshPosition + 14},
+		capTx{unreadableGrandchild, child, capFreshPosition + 15},
 	)
 
 	for i, diamond := range diamonds {
@@ -1733,7 +1987,7 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	}, true))
 
 	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
-	f.requireInPool(t, false, stuck, child, grandchild, blocked, conflicted, minedElsewhere, conflictedChild)
+	f.requireInPool(t, false, stuck, child, grandchild, blocked, conflicted, minedElsewhere, conflictedChild, unreadable, unreadableGrandchild)
 	f.requireInPool(t, false, diamonds...)
 	require.Empty(t, f.filter(capTx{oldArrival, stuck, capOverPosition}), "an arrival over the cap is kept out")
 
@@ -1748,19 +2002,45 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	arrival.txInpoints = arrival.txInpoints[:1]
 	arrival.txInpoints[0].ParentTxHashes[0] = capTxHash("reused")
 
-	require.Equal(t, int64(15), f.stp.capDroppedCount.Load())
+	require.Equal(t, int64(17), f.stp.capDroppedCount.Load())
 
 	f.store.setMined(minedElsewhere)
 
 	f.store.mu.Lock()
 	f.store.conflicting = map[chainhash.Hash]bool{conflicted: true}
+	f.store.recordErr = map[chainhash.Hash]error{
+		unreadable:           errors.NewStorageError("record unreadable"),
+		unreadableGrandchild: errors.NewStorageError("record unreadable"),
+	}
 	f.store.mu.Unlock()
 
 	f.store.mu.Lock()
 	f.store.reads = 0
 	f.store.mu.Unlock()
+	readmitTransfers := 0
+	f.stp.heldTransferHook = func() {
+		readmitTransfers++
+		if f.stp.heldTransferMu.TryRLock() {
+			f.stp.heldTransferMu.RUnlock()
+			t.Error("queue admission could read the overlapping drop-to-pool count")
+		}
+	}
+
+	placements := 0
+	f.stp.readmitPlaceHook = func() {
+		placements++
+		if !f.stp.heldTransferMu.TryRLock() {
+			t.Error("queue admission waited on re-admission's placement")
+		} else {
+			f.stp.heldTransferMu.RUnlock()
+		}
+	}
 
 	f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
+	require.Positive(t, readmitTransfers)
+	require.Positive(t, placements)
+	f.stp.heldTransferHook = nil
+	f.stp.readmitPlaceHook = nil
 
 	f.store.mu.Lock()
 	require.GreaterOrEqual(t, f.store.reads, 4, "read in batches of capReadmitReadKeys")
@@ -1785,6 +2065,21 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 		require.Contains(t, f.stp.capDropped, hash)
 	}
 
+	require.Equal(t, int64(f.stp.txCount.Load()), int64(len(f.poolIndexes())), "re-admitted transactions are counted") //nolint:gosec
+
+	// an unreadable record stays out alone, and the next block tries it again, also one whose parent
+	// rejoined the pool in the same pass
+	f.requireInPool(t, false, unreadable, unreadableGrandchild)
+	require.Equal(t, int64(7), f.stp.capDroppedCount.Load())
+
+	f.store.mu.Lock()
+	f.store.recordErr = nil
+	f.store.mu.Unlock()
+
+	f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-3")))
+	f.requireInPool(t, true, unreadable, unreadableGrandchild)
+	require.False(t, f.store.isLocked(unreadable))
+	require.False(t, f.store.isLocked(unreadableGrandchild))
 	require.Equal(t, int64(5), f.stp.capDroppedCount.Load())
 }
 
@@ -1797,8 +2092,14 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 	for _, c := range []struct {
 		name                                     string
 		failRead, otherEra, failedUnlock, hangUp bool
+		// otherFirst mines the other parent a block before stuck, before the store reports it mined
+		otherFirst bool
+		// noKeptSets keeps no block's transaction set, so only the block's note says other is mined
+		noKeptSets bool
 	}{
 		{name: "same block"},
+		{name: "same block, no kept block sets", noKeptSets: true},
+		{name: "other parent mined a block earlier", otherFirst: true},
 		{name: "failed read", failRead: true},
 		{name: "validated under other rules", otherEra: true},
 		{name: "failed unlock", failedUnlock: true},
@@ -1808,6 +2109,11 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
+
+			if c.noKeptSets {
+				f.stp.settings.BlockAssembly.MinedTxSetRetention = 0
+				f.stp.settings.BlockAssembly.DoubleSpendWindow = 0
+			}
 
 			stuck := capTxHash("stuck")
 			other := createCapRecord(t, f.store.Store, 0x71, capFreshPosition)
@@ -1846,7 +2152,13 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 				f.store.hangUnlock.Store(c.hangUp)
 			}
 
-			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, other))
+			if c.otherFirst {
+				f.moveForward(t, f.block(t, capTestTip+1, 3, other))
+				f.requireInPool(t, false, other, child)
+				f.moveForward(t, f.block(t, capTestTip+2, 2, stuck))
+			} else {
+				f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, other))
+			}
 
 			if c.failedUnlock {
 				f.requireInPool(t, true, child)
@@ -2052,6 +2364,24 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 	}
 }
 
+// A record a reload's lock found mined is noted, so the reload's skipped child of it rejoins the pool at
+// the next block's re-admission instead of waiting for expiry.
+func TestRunningCapReloadNotesWhatItsLockFoundMined(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	parent := createCapRecord(t, f.store.Store, 0x83, capFreshPosition)
+	child := createCapRecord(t, f.store.Store, 0x84, capFreshPosition+1)
+	childDrop := capDropsAt(capFreshPosition+1, child)
+	childDrop[child].TxInpoints = capInpoints(parent)
+	f.store.setMined(parent)
+
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), childDrop, parent)
+	f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
+
+	f.requireInPool(t, true, child)
+	require.Zero(t, f.stp.capDroppedCount.Load())
+}
+
 // The cap is read in the background after each block. A failed read, or where the cap acts one with
 // an unknown lane, leaves the previous cap; at shadow before the conversion, where it only counts,
 // that read is published. A
@@ -2111,20 +2441,33 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
-// reset always drops it, and its reload publishes its own.
+// reset always drops it, and its reload publishes its own. One that moves blocks back no longer trusts
+// a note that a block at or above the lowest of them mined a parent.
 func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		keepUpTo uint32
 		kept     bool
+		// moveBack is the height of a block the reorg moves back, 0 for none
+		moveBack uint32
 	}{
-		{"reorg onto a higher block", capTestTip, true},
-		{"reorg onto the same height", capTestTip - 1, true},
-		{"reorg onto a lower block", capTestTip - 2, false},
-		{"reset, or a reorg with no known height", 0, false},
+		{"reorg onto a higher block", capTestTip, true, 0},
+		{"reorg onto the same height", capTestTip - 1, true, 0},
+		{"reorg onto a lower block", capTestTip - 2, false, 0},
+		{"reset, or a reorg with no known height", 0, false, 0},
+		{"reorg moving back the block that mined the parent", 0, false, capTestTip - 1},
+		{"reorg moving back only a newer block", 0, false, capTestTip},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
+
+			parent := createCapRecord(t, f.store.Store, 0x85, capFreshPosition)
+			child := createCapRecord(t, f.store.Store, 0x86, capFreshPosition+1)
+			childDrop := capDropsAt(capFreshPosition+1, child)
+			childDrop[child].TxInpoints = capInpoints(parent)
+			f.stp.RecordReloadCap(f.stp.laneCap.Load().tip, f.testCap(), childDrop)
+			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{parent: capTestTip - 1}
+
 			f.stp.capRoots = []chainhash.Hash{capTxHash("stale")}
 			f.stp.capRootsReady = true
 			gen := f.stp.capGen.Load()
@@ -2137,11 +2480,68 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 				forward = []*model.Block{{Height: c.keepUpTo, CoinbaseTx: coinbaseTx3, Header: childHeader(prevBlockHeader, 9001), Subtrees: []*chainhash.Hash{&missing}}}
 			}
 
-			_ = f.stp.reorgBlocks(t.Context(), nil, forward)
+			var back []*model.Block
+			if c.moveBack != 0 {
+				missing := capTxHash("missing-back-subtree")
+				back = []*model.Block{{Height: c.moveBack, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9002), Subtrees: []*chainhash.Hash{&missing}}}
+			}
+
+			_ = f.stp.reorgBlocks(t.Context(), back, forward)
 
 			require.Equal(t, c.kept, f.stp.laneCap.Load() != nil)
 			require.False(t, f.stp.capRootsReady, "the last walk's findings are dropped")
 			require.Equal(t, gen+1, f.stp.capGen.Load(), "a read in flight is discarded")
+
+			// a note kept trusts the block, though the store has not marked the parent mined yet; once
+			// that block is moved back the store is asked, and still holds the parent unmined
+			distrusted := c.moveBack != 0 && c.moveBack <= capTestTip-1
+			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
+			f.requireInPool(t, !distrusted, child)
+			require.Equal(t, distrusted, f.stp.capDropped[child].inpoints != nil)
+		})
+	}
+}
+
+// A reset that commits stops trusting a re-admission note for a block it moves back and drops the
+// cap; one that fails before its rotation keeps its old tip and pool, so it changes neither.
+func TestRunningCapResetDistrustsTheNotesOfTheBlocksItMovesBack(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		commits   bool
+		subtreeOK bool
+	}{
+		{"a reset that fails on a missing subtree", false, false},
+		{"a reset that commits", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixture(t, true)
+
+			movedBack, stays := capTxHash("parent-mined-by-a-moved-back-block"), capTxHash("parent-mined-below")
+			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{movedBack: capTestTip - 1, stays: capTestTip - 2}
+
+			back := f.block(t, capTestTip-1, 2, capTxHash("moved-back-tx"))
+			if !c.subtreeOK {
+				missing := capTxHash("missing-reset-subtree")
+				back = &model.Block{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 9003), Subtrees: []*chainhash.Hash{&missing}}
+			}
+
+			// past the rotation the reset reads the parent block, which this one fails: it commits all the same
+			if c.commits {
+				f.stp.blockchainClient.(*blockchain.Mock).On("GetBlock", mock.Anything, mock.Anything).Return(nil, errors.NewProcessingError("no parent block")).Once()
+			}
+
+			err := f.stp.reset(prevBlockHeader, []*model.Block{back}, nil, false, nil)
+			require.Equal(t, c.commits, f.stp.lastResetRotated.Load(), "%v", err)
+
+			want := map[chainhash.Hash]uint32{movedBack: capTestTip - 1, stays: capTestTip - 2}
+			if c.commits {
+				want[movedBack] = 0
+			}
+
+			f.stp.droppedMu.Lock()
+			require.Equal(t, want, f.stp.capReadmitFrom)
+			f.stp.droppedMu.Unlock()
+			require.Equal(t, c.commits, f.stp.laneCap.Load() == nil, "the cap goes only with a committed reset")
 		})
 	}
 }
@@ -2162,6 +2562,74 @@ func TestRunningCapReadsThroughTheBlockchainClient(t *testing.T) {
 	view, err := stp.readLaneCap(t.Context(), &capReadRequest{height: capTestTip})
 	require.NoError(t, err)
 	require.True(t, view.over(lane.Pack(capTestLane, capTestFirst-1)))
+}
+
+// A dropped child walked to from a mined parent stays out while another parent over the cap is still
+// in the pool, or while a block set block assembly keeps already mines the child itself.
+func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		step        string
+		overParent  bool
+		keptAsMined bool
+		want        string
+	}{
+		{"neither", "", false, false, "readmitted"},
+		{"a parent over the cap still pooled", "", true, false, "dropped"},
+		{"mined by a kept block set", "", false, true, "forgotten"},
+		{"mined by a kept block set, at lanes", "lanes", false, true, "forgotten"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixture(t, true)
+			if c.step != "" {
+				f = newCapFixtureAt(t, c.step)
+			}
+
+			mined := createCapRecord(t, f.store.Store, 0x91, capFreshPosition)
+			child := createCapRecord(t, f.store.Store, 0x92, capFreshPosition+1)
+			drop := capDropsAt(capFreshPosition+1, child)
+			drop[child].TxInpoints = capInpoints(mined)
+
+			if c.overParent {
+				over := capTxHash("over-parent")
+				f.pool(t, capTx{over, capTxHash("over-grandparent"), capOverPosition})
+
+				both := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{mined, over}, []uint32{1, 0, 1, 0})
+				drop[child].TxInpoints = &both
+			}
+
+			if c.keptAsMined {
+				set := NewSortedHashSet(1)
+				require.NoError(t, set.Put(child))
+				require.NoError(t, set.Freeze(1))
+				f.stp.keepMinedSet(f.block(t, capTestTip, 2), set)
+			}
+
+			f.stp.RecordReloadCap(f.stp.laneCap.Load().tip, f.testCap(), drop)
+			f.stp.capReadmitFrom = map[chainhash.Hash]uint32{mined: capTestTip}
+
+			if c.keptAsMined {
+				// a drop whose lock has not landed yet, counted as pending
+				f.stp.droppedMu.Lock()
+				d := f.stp.capDropped[child]
+				d.locked = false
+				f.stp.capDropped[child] = d
+				f.stp.capPendingLock = 1
+				f.stp.droppedMu.Unlock()
+			}
+
+			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
+			f.requireInPool(t, c.want == "readmitted", child)
+			require.Equal(t, c.want == "dropped", f.stp.capDropped[child].inpoints != nil)
+
+			if c.want == "forgotten" {
+				require.Contains(t, f.stp.capReadmitFrom, child, "noted for its own dropped children")
+				require.Zero(t, f.stp.capDroppedCount.Load(), "the dropped count follows the set")
+				require.Zero(t, f.stp.capPendingLock, "nor is its lock still pending")
+				require.Equal(t, c.step == "lanes", slices.Contains(f.stp.capUnlockPending, child), "at lanes no mined write clears its lock")
+			}
+		})
+	}
 }
 
 // A failed re-admission unlock is retried at the next re-admission, unless the cap dropped the
@@ -2201,7 +2669,7 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	d := f.stp.capDropped[kept]
 	d.inpoints = &parents
 	f.stp.capDropped[kept] = d
-	f.stp.noteCapReadmitLocked(noted, false)
+	f.stp.noteCapReadmitLocked(noted, 0)
 	f.stp.droppedMu.Unlock()
 
 	set := NewSortedHashSet(3)
@@ -2210,15 +2678,15 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	}
 	require.NoError(t, set.Freeze(1))
 
-	forgotten := f.stp.forgetMinedCapDrops(set, nil, nil)
+	forgotten := f.stp.forgetMinedCapDrops(set, capTestTip, nil, nil)
 	require.Contains(t, forgotten.drops, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
 	require.Contains(t, f.stp.capDropped, kept)
-	require.Equal(t, map[chainhash.Hash]bool{mined: true, other: true, noted: true}, f.stp.capReadmitFrom, "its dropped children are looked at")
+	require.Equal(t, map[chainhash.Hash]uint32{mined: capTestTip, other: capTestTip, noted: capTestTip}, f.stp.capReadmitFrom, "its dropped children are looked at")
 
 	f.stp.restoreForgottenCapDrops(forgotten)
 	require.Contains(t, f.stp.capDropped, mined)
-	require.Equal(t, map[chainhash.Hash]bool{noted: false}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
+	require.Equal(t, map[chainhash.Hash]uint32{noted: 0}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
 }
 

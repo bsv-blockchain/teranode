@@ -24,7 +24,7 @@ import (
 //   - A conflict loser: today's rule alone decides, so it is deleted.
 //   - The lane rule keeps it (an unmined, fork-only or shallow parent or spender), or cannot judge it
 //     for a reason that does not pass (no_position, coinbase): kept, and its delete height moved to
-//     the pass's height plus retention (pushBack).
+//     the pass's height plus the lane depth (pushBack).
 //   - The lane rule cannot judge it for a reason that passes (not_ready, not_loaded, no_rows,
 //     spender_unread): kept with no write. Its delete height is still due, so the next pass judges it
 //     again.
@@ -231,7 +231,9 @@ func (l *laneShadow) laneBatch(ctx context.Context, records []aerospike.BatchRec
 }
 
 // pushBack moves the delete height of every parent gate kept for the lane rule to the pass's height
-// plus retention, and counts each parent's outcome. It writes in two steps, so that wherever the
+// plus the lane depth (settings.LaneDepth), and counts each parent's outcome. A spender mined by
+// the pass's height is then settled when the parent is next due, so a parent kept for a shallow
+// spender is pushed once, not again every retention's worth of blocks. It writes in two steps, so that wherever the
 // process stops a page is never due while its master is not, which the pruner at shadow and off,
 // deleting each page on its own delete height, relies on after a rollback from rows:
 //
@@ -269,8 +271,8 @@ func (l *laneShadow) pushBack() {
 	}
 
 	dahBin, versionBin := s.fieldDeleteAtHeight, fields.DAHVersion.String()
-	// A retention of 0 would leave the height due, and write it again every pass.
-	newDAH := int64(l.height) + int64(max(s.blockHeightRetention, 1))
+	// The lane depth is never 0, which would leave the height due and write it again every pass.
+	newDAH := int64(l.height) + int64(max(s.laneDepth, 1))
 	put := aerospike.PutOp(aerospike.NewBin(dahBin, newDAH))
 
 	pagesTaken := l.raisePages(dahBin, versionBin, newDAH)

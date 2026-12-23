@@ -596,7 +596,11 @@ func (s *Store) loadOldestUndoLeaf(ctx context.Context) error {
 
 // unminedInpointsSQL reads every transaction still waiting to be mined, with its inputs. The
 // marker's partial index covers exactly these rows, so this reads the waiting population and
-// nothing else: a few thousand at the tip, none during a sync from genesis.
+// nothing else: a few thousand at the tip, none during a sync from genesis. At
+// utxostore_laneMigration lanes a transaction mined above the checkpoint keeps the marker until
+// its identity row goes, so the read takes the recent blocks' transactions too. It has no
+// created_height bound: a spend-only call journals a spend, and a later create of the same
+// transaction writes its identity row at a higher height.
 const unminedInpointsSQL = `
 SELECT txid, tx_inpoints
   FROM tx_ident

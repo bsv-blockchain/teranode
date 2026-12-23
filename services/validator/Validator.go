@@ -1186,6 +1186,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		return nil, err
 	}
 
+	// A spend-only transaction has no record and therefore no own lane position.
+	// Strict block assembly refuses that handoff, leaving its inputs spent with nothing to reload.
+	if validationOptions.SkipUtxoCreation && validationOptions.AddTXToBlockAssembly && !v.settings.BlockAssembly.Disabled && v.laneStrict() {
+		return nil, errors.NewProcessingError("[Validate][%s] SkipUtxoCreation cannot be combined with block assembly under strict lane input", txID)
+	}
+
 	var (
 		utxoHeights []uint32
 		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,
@@ -3035,19 +3041,20 @@ func (v *Validator) stopsMinedWrites() bool {
 
 // LaneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
 // (judge, of its parent's chain) or, with none, as for a mempool transaction, of the main chain, by
-// the parent's own lane position. It is the lowest of the record's height and the chain's answer, as
-// the record's chain-blind lowest height is at off. A row gives its block's height. A floor answer,
-// mined at least the settle depth deep, gives the record's height when it has one (mined before the
-// switch), else the index's anchor height: past the last era start (Chronicle) every height from the
-// switch to the anchor selects the same script-era flags, so the stand-in is exact for them, and
-// BIP68 runs only below Genesis, where a floor answer with no recorded height is an error rather than
-// a guess. That refusal tests the anchor height, while BIP68 depends on the candidate's height: a floor
-// answer needs a chain that holds the anchor, so the candidate is above it, and a candidate below
-// Genesis always has its anchor below Genesis. The test only refuses more than it must, when the anchor
-// is below Genesis and the candidate is not. Not mined keeps the record's height; with none, a block still without rows included, it is
-// the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
-// judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
-// coinbase lane, created before lanes with its block in its record, keeps the record's answer.
+// the parent's own lane position. It is the lowest of the record's height and the chain's answer,
+// as the record's chain-blind lowest height is at off. A row gives its block's height. A floor
+// answer, mined at least the lane depth deep (settings.LaneDepth), gives the record's height when
+// it has one (mined before the switch), else the index's anchor height: past the last era start
+// (Chronicle) every height from the switch to the anchor selects the same script-era flags, so the
+// stand-in is exact for them, and BIP68 runs only below Genesis, where a floor answer with no
+// recorded height is an error rather than a guess. That refusal tests the anchor height, while
+// BIP68 depends on the candidate's height: a floor answer needs a chain that holds the anchor, so
+// the candidate is above it, and a candidate below Genesis always has its anchor below Genesis. The
+// test only refuses more than it must, when the anchor is below Genesis and the candidate is not.
+// Not mined keeps the record's height; with none, a block still without rows included, it is the
+// unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
+// judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside
+// the coinbase lane, created before lanes with its block in its record, keeps the record's answer.
 //
 // It is the one rule for both block paths: the validator's parent read (resolveParentOutputs) and
 // subtree validation's batch path, which reads the same answers itself and checks with
@@ -4268,7 +4275,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		v.logger.Errorf("[unwindShed][%s] record present again before unspend; aborting, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
 	case utxo.UnwindUnownedRecord:
 		prometheusValidatorShedUnwindUnownedRecord.Inc()
-		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create; aborting before unspend, outpoints %s stay spent so the submission that owns them keeps its inputs", txID, unwindOutpoints(spentUtxos))
+		v.logger.Errorf("[unwindShed][%s] spend-only shed found a record this call did not create, or on utxoset a spend to restore at least half the retention old; aborting before unspend, outpoints %s stay spent so the submission or settled transaction that owns them keeps its inputs: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindAbsenceUnverified:
 		prometheusValidatorShedUnwindUnverified.Inc()
 		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)

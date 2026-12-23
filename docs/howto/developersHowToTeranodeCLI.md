@@ -297,7 +297,7 @@ Install the configured UTXO store's lane columns before the historical lane conv
 SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli prepare-lane-schema
 ```
 
-Run it at `utxostore_laneMigration=off`, with every teranode process of the node stopped, as a database role that owns the tables. It takes no arguments and is safe to run again. It adds nullable, empty lane columns and fills no existing row. It opens the store the way the node does first, and on a new database that normal startup can create the store's base schema and its metadata rows. Start the node's processes afterwards so each sees the same schema. On utxoset it adds the eight lane columns that opening the store at `off` never adds. The SQL store already adds its columns at every open, and Aerospike has no schema to install. The blockchain store's lane tables are not this command's: every start of the blockchain service creates them when its role may `CREATE`.
+Run it with every teranode process of the node stopped, as a database role that owns the tables. It opens the store at `off` whatever `utxostore_laneMigration` says, so it also installs the columns a utxoset store at `lanes` refuses to open without. It takes no arguments and is safe to run again. It adds nullable, empty lane columns and fills no existing row. On a new database, opening the store can create its base schema and its metadata rows. Start the node's processes afterwards so each sees the same schema. On utxoset it adds the eight lane columns that opening the store at `off` never adds. The SQL store already adds its columns at every open, and Aerospike has no schema to install. The blockchain store's lane tables are not this command's: every start of the blockchain service creates them when its role may `CREATE`.
 
 #### Audit Lane Coverage
 
@@ -320,7 +320,7 @@ Options:
 
 #### Convert Lane History
 
-Record the historical lane conversion complete, which makes lane input strict at `utxostore_laneMigration=shadow` from the next start of every process. Run it to completion before moving a store that holds records to `lanes`: no process checks that at start, and records without lane positions then stall block validation and block assembly. A node starting from nothing needs no conversion. On Aerospike it completes only a store synced from genesis at `shadow`, so reset a node whose store was seeded or holds records written at `off`; on utxoset it writes the numbering first:
+Record the historical lane conversion complete, which makes lane input strict at `utxostore_laneMigration=shadow` from the next start of every process. Run it to completion before moving a store that holds records to `lanes`: no process checks that at start, and records without lane positions then stall block validation and block assembly. A node starting from nothing needs no conversion; on utxoset, run `prepare-lane-schema` before its first start at `lanes`. On Aerospike it completes only a store synced from genesis at `shadow`, so reset a node whose store was seeded or holds records written at `off`; on utxoset it writes the numbering first:
 
 ```bash
 SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli convert-lane-history --manifest <path> [--dry-run] [--count-only] [--work-dir <dir>] [--seen-cache-mib <n>]

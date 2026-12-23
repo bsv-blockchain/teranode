@@ -479,7 +479,7 @@ func TestComputeFloorsFoldsRowsInsertedBelowAStoredFloor(t *testing.T) {
 		require.NoError(t, store.InsertLaneFloors(ctx, a2.id, 0, []lane.Floor{second[lane.CoinbaseLane].Floor}))
 
 		// Old is the settle depth deep when its mined step runs again and inserts its coinbase row.
-		tip := c.minedLine(a2, int(lane.DefaultSettleDepth))
+		tip := c.minedLine(a2, int(testFoldDepth))
 		rerunMinedStep(t, store, old, takes(t, lane.CoinbaseLane, uint64(old.id)))
 
 		third := computeFloors(t, store, tip)
@@ -524,7 +524,7 @@ func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
 					c.mined(nil, takes(t, 9, 1))
 				}
 
-				tip := c.minedLine(a1, int(lane.DefaultSettleDepth))
+				tip := c.minedLine(a1, int(testFoldDepth))
 				if tc.lateRow {
 					rerunMinedStep(t, store, old, takes(t, 9, 6))
 				}
@@ -645,7 +645,7 @@ func TestLaneFloorsComputedBeforeLateRowsAreRefused(t *testing.T) {
 
 				writeFloors(t, store, a1, computeFloors(t, store, a1))
 
-				a2 := c.minedLine(c.mined(old, takes(t, lane.CoinbaseLane, uint64(old.id)+1)), int(lane.DefaultSettleDepth))
+				a2 := c.minedLine(c.mined(old, takes(t, lane.CoinbaseLane, uint64(old.id)+1)), int(testFoldDepth))
 
 				lateRows, err := store.LaneLateRows(ctx)
 				require.NoError(t, err)

@@ -37,7 +37,7 @@ var readers = []string{ReaderValidator, ReaderSubtreePrefetch, ReaderSubtreeAlre
 // Kinds of comparison between the lanes answer and today's.
 const (
 	// KindAgree: both say not mined, or both say mined in the same block. A floor answer, mined at
-	// least the settle depth deep in a block it does not name, agrees with today's mined block
+	// least the fold depth deep in a block it does not name, agrees with today's mined block
 	// when that block is at or below the floor's anchor.
 	KindAgree = "agree"
 	// KindLanesOnly: lanes says mined, today says not.
@@ -83,7 +83,7 @@ const (
 	// KindSeeded: a row the seeder wrote says mined, and today's mined block list names only block
 	// ID 0. The seeder records every imported transaction as mined in block ID 0, a stand-in for
 	// its real block below the snapshot's tip, so today names no block the row could be matched
-	// with. Not a disagreement. Only a row answer is seeded: once the row's block is settle depth
+	// with. Not a disagreement. Only a row answer is seeded: once the row's block is the fold depth
 	// deep it folds into the floor, and the same parent counts not_loaded while the index does not
 	// hold block 0.
 	KindSeeded = "seeded"
@@ -300,13 +300,14 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 
 		h, ok := v.Height(id)
 		if !ok {
-			// A loaded block missing from the view may still be an ancestor on a fork whose older
-			// ancestry the index no longer holds, or, on a chain given as a window of block IDs,
-			// when the block is folded and so may be older than the window. An unfolded block
-			// missing from the window is treated as off the chain. At the defaults the window
-			// (blockchain retention times two, 576 blocks) is deeper than the settle depth (100),
-			// so such a block is a fork; a node configured with a window shallower than the settle
-			// depth can count an older main-chain block this way, as different_block or lanes_only.
+			// A loaded block missing from the view may still be an ancestor on a fork whose older ancestry
+			// the index no longer holds, or, on a chain given as a window of block IDs, when the block is
+			// folded and so may be older than the window. An unfolded block missing from the window is
+			// treated as off the chain. The window (the UTXO store retention times two, 576 blocks at the
+			// default) is at least the fold depth whenever the retention is at least half the coinbase
+			// maturity, and an unfolded block is less than the fold depth deep, so such a block is a fork;
+			// a node configured with a window shallower than the fold depth can count an older main-chain
+			// block this way, as different_block or lanes_only.
 			if v.IDSet() && s.Folded(id) {
 				unknown, foldedOutside = true, true
 			}

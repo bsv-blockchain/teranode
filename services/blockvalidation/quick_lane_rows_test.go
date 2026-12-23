@@ -1020,8 +1020,11 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, storedRowsWant(t, f, positions), stored, "the rows went with the block")
 
-		// The reader settles a block once it is the coinbase maturity deep (1 in the test settings);
-		// three more blocks put it past that.
+		// The reader settles a block once it is the lane depth deep: the retention with the test
+		// settings' override on, 3 here; three more blocks put it there.
+		bv.settings.GlobalBlockHeightRetention = 3
+		require.Equal(t, uint32(3), bv.settings.LaneDepth())
+
 		parent := block
 		for height := uint32(2); height <= 4; height++ {
 			next := quickLaneChainBlock(t, parent.Hash(), height, &model.Block{TransactionCount: 1})
@@ -1044,7 +1047,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 			require.True(t, v.Lookup(pos).Mined, "transaction %d of the quick-validated block is mined", i)
 		}
 
-		judge := r.PruneJudge(lanereader.PruneStoreUtxoset, bv.settings.GlobalBlockHeightRetention)
+		judge := r.PruneJudge(lanereader.PruneStoreUtxoset)
 		defer judge.Done()
 
 		// a0 is spent by a1, both in the quick-validated block.

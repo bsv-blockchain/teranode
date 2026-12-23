@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"fmt"
 	"math"
 	"net/url"
 	"time"
@@ -110,6 +111,72 @@ func (s *Settings) GetUtxoStoreBlockHeightRetention() uint32 {
 	}
 
 	return uint32(result)
+}
+
+// LaneDepth is how deep a main-chain block must be before the lane index folds its rows into
+// the floors. The floor anchor, how far back the stored floors are kept (twice this), and the
+// depth at which the pruner's lane rule calls a position settled all read it, so they cannot
+// disagree. It is the larger of the UTXO store retention (GetUtxoStoreBlockHeightRetention) and
+// the coinbase maturity: at retention 288 and maturity 100 it is 288, at retention 8 it is 100.
+// With utxostore_allowRetentionBelowReorgDepth on it is the retention alone, 8 there, for a
+// network that never forks deeper than that (LaneDepthLowered). A retention of 0 keeps data for
+// good, so it never lowers the depth. It is never 0.
+func (s *Settings) LaneDepth() uint32 {
+	depth, _ := s.laneDepth()
+
+	return depth
+}
+
+// LaneDepthLowered returns a warning when utxostore_allowRetentionBelowReorgDepth lowers LaneDepth
+// below the coinbase maturity, naming both values, and "" otherwise.
+func (s *Settings) LaneDepthLowered() string {
+	depth, maturity := s.laneDepth()
+	if depth >= maturity {
+		return ""
+	}
+
+	return fmt.Sprintf("utxostore_allowRetentionBelowReorgDepth lowers the lane index depth to the UTXO store retention %d, below the coinbase maturity %d: the index folds, the floors anchor and the pruner's lane rule settles at %d blocks, so a reorg deeper than %d blocks fails", depth, maturity, depth, depth)
+}
+
+// laneDepthBeforeRetention is the fixed lane depth before it followed the UTXO store retention (100,
+// the former util/lane settle depth): a floor writer still running that release anchors this far
+// below its tip.
+const laneDepthBeforeRetention = 100
+
+// LaneLateRowDepth is how far below the highest stored block a block must be for a lane map row
+// inserted for it to be late (stores/blockchain/sql markLateRows): the UTXO store retention, or the
+// lane depth when the retention is 0, and at most 100, the fixed depth floor writers used before the
+// lane depth followed the retention. A live floor writer with the same retention settings anchors
+// at least this far below its tip, at any lane depth, and so did those writers; a floor stored
+// earlier at a shallower anchor is caught by markLateRows' own check.
+func (s *Settings) LaneLateRowDepth() uint32 {
+	depth := s.GetUtxoStoreBlockHeightRetention()
+	if depth == 0 {
+		depth = s.LaneDepth()
+	}
+
+	return min(depth, laneDepthBeforeRetention)
+}
+
+// laneDepth is LaneDepth and the coinbase maturity it was judged against.
+func (s *Settings) laneDepth() (depth, maturity uint32) {
+	if s.ChainCfgParams != nil && s.ChainCfgParams.CoinbaseMaturity > 0 {
+		maturity = uint32(s.ChainCfgParams.CoinbaseMaturity)
+	}
+
+	retention := s.GetUtxoStoreBlockHeightRetention()
+
+	// The package's own max takes ints, so the comparisons are written out.
+	depth = retention
+	if retention < maturity && (!s.UtxoStore.AllowRetentionBelowReorgDepth || retention == 0) {
+		depth = maturity
+	}
+
+	if depth == 0 {
+		depth = 1
+	}
+
+	return depth, maturity
 }
 
 // GetUtxoStoreSpentDeleteRetention is how many blocks past its stamp height a fully spent UTXO

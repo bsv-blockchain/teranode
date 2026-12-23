@@ -375,10 +375,12 @@ func TestGetBlockIDsMapByLanesLoadsAForkTheIndexLacks(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = lanesettings.LaneMigrationLanes
 
-	// The fork tip must sit above the index's settled anchor, whose depth is the coinbase maturity.
+	// The fork tip must sit above the index's anchor, at a lane depth of 100: the coinbase maturity,
+	// above the test retention of 10.
 	params := *tSettings.ChainCfgParams
 	params.CoinbaseMaturity = 100
 	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 
 	u, err := url.Parse("sqlitememory:///")
 	require.NoError(t, err)

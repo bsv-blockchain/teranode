@@ -35,7 +35,7 @@ every process. Run it to completion before moving a store that holds records to 
 checks that at start, and records without lane positions then stall block validation and block
 assembly. On Aerospike it completes only a store synced from genesis at shadow, so reset a node
 whose store was seeded or holds records written at off. A node starting from nothing needs no
-conversion.
+conversion; on utxoset, run prepare-lane-schema before its first start at lanes.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
 the main chain from genesis. And it numbers it: every readable transaction without a lane position,

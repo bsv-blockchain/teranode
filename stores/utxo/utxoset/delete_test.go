@@ -581,7 +581,10 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 		offer func(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend
 		extra bool // add a spend of an outpoint that does not exist, so the restore cannot account for it
 		// fault breaks the call: "commit" fails the commit after rolling back, "cancel" cancels its context.
-		fault   string
+		fault string
+		// aged puts the store's height where the spend at 101 is "old" (half the retention old) or
+		// "young" (one block short of that).
+		aged    string
 		outcome utxo.UnwindOutcome
 		undone  bool
 	}{
@@ -594,6 +597,8 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 		{name: "a failed commit of a spend-only unwind is unverified", offer: offerSpendOnly, fault: "commit", outcome: utxo.UnwindAbsenceUnverified},
 		{name: "a spend-only unwind that never read the store is unverified", offer: offerSpendOnly, fault: "cancel", outcome: utxo.UnwindAbsenceUnverified},
 		{name: "a delete that never ran failed", created: true, offer: offerCreated, fault: "cancel", outcome: utxo.UnwindDeleteFailed},
+		{name: "a spend-only unwind frees a spend one block short of half the retention old", offer: offerSpendOnly, aged: "young", undone: true},
+		{name: "a spend-only unwind leaves a spend half the retention old spent", offer: offerSpendOnly, aged: "old", outcome: utxo.UnwindUnownedRecord},
 	}
 
 	for _, tc := range cases {
@@ -607,6 +612,15 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 			}
 
 			callCtx := ctx
+
+			if tc.aged != "" { // these rows run last: the store refuses a height of 0 to go back to
+				h := 101 + utxo.HistoricalSpendAge(s.replayRetention())
+				if tc.aged == "young" {
+					h--
+				}
+
+				require.NoError(t, s.SetBlockHeight(h))
+			}
 
 			switch tc.fault {
 			case "commit":
