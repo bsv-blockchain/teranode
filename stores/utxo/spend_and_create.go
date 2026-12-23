@@ -1314,11 +1314,7 @@ func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s 
 		if IsShedAttempt(existing.Attempt) {
 			switch {
 			case existing.Hold:
-				rbCtx, cancel := rollbackContext(ctx, s)
-				step, finishErr := s.FinishShedRollback(rbCtx, hash, existing.Attempt, spends)
-
-				cancel()
-
+				step, finishErr := finishShedRollbackDetached(ctx, logger, s, hash, existing.Attempt, spends)
 				if finishErr != nil {
 					return rollbackUndecided, finishErr
 				}
@@ -1621,10 +1617,7 @@ func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s Creati
 			}
 		}
 
-		rbCtx, cancel := rollbackContext(ctx, s)
-		defer cancel()
-
-		step, err := s.FinishShedRollback(rbCtx, hash, attempt, inputs)
+		step, err := finishShedRollbackDetached(ctx, logger, s, hash, attempt, inputs)
 
 		return step == ShedRollbackReversed || step == ShedRollbackCleaned, err
 	}
@@ -1666,6 +1659,24 @@ func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s Creati
 	}
 
 	return true, nil
+}
+
+// finishShedRollbackDetached runs FinishShedRollback under rollbackContext. A context error from it is
+// therefore not the caller's: the rollback ran out of its own time or its claim ended. The retry
+// predicate refuses an error that holds one, matched by its text too, so it is replaced with a storage
+// error and its text goes to the log.
+func finishShedRollbackDetached(ctx context.Context, logger ulogger.Logger, s CreatingRollbackFinisher, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error) {
+	rbCtx, cancel := rollbackContext(ctx, s)
+	defer cancel()
+
+	step, err := s.FinishShedRollback(rbCtx, hash, attempt, spends)
+	if errors.IsContextError(err) {
+		logger.Errorf("the rollback of the shed transaction %s did not finish within its bound: %v", hash.String(), err)
+
+		return step, errors.NewStorageError("the rollback of the shed transaction %s did not finish in time, it is left for a later pass", hash.String())
+	}
+
+	return step, err
 }
 
 // leasePollMin and leasePollMax bound the wait between two tries of a write that a live spend

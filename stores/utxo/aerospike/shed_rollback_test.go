@@ -398,6 +398,41 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 		require.Equal(t, utxo.UnwindDeleteUnverified, unwind.Outcome, "%v", unwind)
 		fx.requireStored(t)
 	})
+
+	// The rollback runs on its own time, so running out of it is not the end of the caller's.
+	t.Run("the removal of the files outlasts the rollback", func(t *testing.T) {
+		fx := newShedFixture(t, store, ctx)
+		fault := &shedFault{step: "del"}
+		fault.arm(t, store)
+		require.Error(t, fx.unwind())
+		fx.makeStale(t)
+		fault.on.Store(false)
+
+		healthy := store.GetExternalStore()
+		store.SetExternalStore(&blockingDelBlobStore{Store: healthy})
+		t.Cleanup(func() { store.SetExternalStore(healthy) })
+
+		existing := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, fx.tx.TxIDChainHash(), existing))
+
+		tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+		defer func() { tSettings.UtxoStore.SpendRollbackTimeout = bound }()
+
+		ended, err := utxo.SettleTentativeInTheWay(ctx, ulogger.TestLogger{}, store, fx.tx, existing, fx.height)
+		require.False(t, ended)
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+		fx.requireClaimed(t)
+	})
+}
+
+// blockingDelBlobStore removes no file: each removal ends with its context.
+type blockingDelBlobStore struct{ blob.Store }
+
+func (s *blockingDelBlobStore) Del(ctx context.Context, _ []byte, _ fileformat.FileType, _ ...options.FileOption) error {
+	<-ctx.Done()
+
+	return errors.NewStorageError("the removal did not answer", ctx.Err())
 }
 
 // Outside block context the hold of a shed rollback refuses every create of the transaction until it
@@ -630,6 +665,35 @@ func TestShedRollbackExpiredHolder(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
 	t.Cleanup(cleanup)
+
+	// holdUntil names a holder, so a take writes none that is not later than the one it finds.
+	t.Run("take", func(t *testing.T) {
+		fx := newShedFixture(t, store, ctx)
+		require.NoError(t, fx.unwind())
+
+		attempt, _ := fx.bins(t)[fields.Attempt.String()].([]byte)
+		ahead := int(time.Now().Add(time.Hour).Unix())
+
+		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+			if at == "take" {
+				// Another holder took the claim and released it after this one read the record.
+				policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+				policy.Expiration = as.TTLDontUpdate
+				require.NoError(t, store.GetClient().PutBins(policy, fx.key(t), as.NewBin(fields.HoldUntil.String(), ahead)))
+			}
+
+			return write()
+		})
+		t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+		step, err := store.FinishShedRollback(ctx, fx.tx.TxIDChainHash(), attempt, fx.spends)
+		require.NoError(t, err)
+		require.Equal(t, utxo.ShedRollbackBusy, step)
+
+		bins := fx.bins(t)
+		require.Equal(t, ahead, bins[fields.HoldUntil.String()])
+		require.Nil(t, bins[fields.Busy.String()])
+	})
 
 	for _, step := range []string{"reversed", "hold", "release"} {
 		t.Run(step, func(t *testing.T) {

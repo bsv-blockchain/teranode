@@ -3793,6 +3793,27 @@ func TestFinishRollBackCreating(t *testing.T) {
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.False(t, got)
 
+		// The rollback runs on its own time, so running out of it is a retryable error for the
+		// caller, whose context is live, on both routes to FinishShedRollback.
+		outOfTime := errors.NewStorageError("claim kept", context.DeadlineExceeded)
+
+		f = &fakeSequentialStore{shedErr: outOfTime}
+		got, err = FinishRollBackCreating(ctx, logger, f, tx, shed, false)
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+		require.False(t, got)
+
+		f = &fakeSequentialStore{
+			createErrs: []error{errors.NewTxExistsError("rolling back")},
+			existing:   meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed},
+			shedErr:    outOfTime,
+			spends:     []*Spend{{}},
+		}
+		_, _, err = SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
+		require.Len(t, f.shedSpends, 1, "settle had the spends freed on the hold")
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+
 		// A block that finds another holder at work looks again until the rollback ends, then
 		// clears the hold and spends again.
 		// The call spent, so a reversed rollback is opened again to free what it spent.
