@@ -401,7 +401,7 @@ A second configuration file, `.golangci-new-code.yml`, bans four kinds of call.
 What is exempt:
 
 - `services/legacy` and `compat` are exempt from all four rules.
-- Test code is exempt from the first three rules. That is `_test.go`, `test.go`, `test_*.go` and `mock.go` files, and directories named `tests`, `testhelpers`, `testutil` or anything ending in `test`.
+- Test code is exempt from the first three rules. That is `_test.go`, `test.go`, `test_*.go`, `mock.go` and `Mock.go` files, and directories named `tests`, `testhelpers`, `testutil` or anything ending in `test`.
 - `cmd` is exempt from the `context` rule only.
 - `assert.AnError`, `assert.CollectT`, `assert.ObjectsAreEqual` and `assert.ObjectsAreEqualValues` are allowed, because `require` has no version of them.
 

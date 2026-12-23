@@ -20,7 +20,7 @@ linters:
         linters:
           - forbidigo
       # Test code: rules 1 to 3 are for production code.
-      - path: '_test\.go$|(^|/)test(_[^/]*)?\.go$|(^|/)[Mm]ock\.go$|(^|/)([a-z]*test|tests|testhelpers|testutil)/'
+      - path: '_test\.go$|(^|/)test(_[^/]*)?\.go$|(^|/)[Mm]ock\.go$|(^|/)([^/]*test|tests|testhelpers|testutil)/'
         linters:
           - forbidigo
         text: '\[(no-retry-query|symlink-walk|detached-context)\]'
