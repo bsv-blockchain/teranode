@@ -1014,10 +1014,12 @@ func TestRemoveCoinbaseUtxosRetryDeletesATxWhoseParentRefsWereCleared(t *testing
 		failWith  error
 		shortfall bool
 		recreate  bool // the child is stored again, locked, between its delete and the failure
+		failChild bool // the child's delete fails, before its parent's is tried
 	}{
 		{name: "storage error"},
 		{name: "spend restore shortfall", failWith: &utxostore.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}, shortfall: true},
 		{name: "spend restore shortfall after the child is stored again", failWith: &utxostore.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}, shortfall: true, recreate: true},
+		{name: "spend restore shortfall of the child", failWith: &utxostore.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}, shortfall: true, failChild: true},
 	}
 
 	for _, store := range moveBackStores(t) {
@@ -1033,8 +1035,17 @@ func TestRemoveCoinbaseUtxosRetryDeletesATxWhoseParentRefsWereCleared(t *testing
 
 				first, second := createCoinbaseChain(t, ctx, stp, block)
 
+				target := first
+				if c.failChild {
+					target = second
+				}
+
 				realStore := stp.utxoStore
-				stp.utxoStore = failDeleteOnce(realStore, first, c.failWith, func() {
+				stp.utxoStore = failDeleteOnce(realStore, target, c.failWith, func() {
+					if c.failChild {
+						return
+					}
+
 					_, err := realStore.Get(ctx, second.TxIDChainHash())
 					require.ErrorIs(t, err, errors.ErrTxNotFound, "the child was deleted before its parent failed")
 
@@ -1047,11 +1058,15 @@ func TestRemoveCoinbaseUtxosRetryDeletesATxWhoseParentRefsWereCleared(t *testing
 					}
 				})
 
-				require.ErrorContains(t, stp.removeCoinbaseUtxos(ctx, block), "injected", "the first attempt fails on the delete of the first tx")
+				require.ErrorContains(t, stp.removeCoinbaseUtxos(ctx, block), "injected", "the first attempt fails on a delete")
 
 				if c.recreate {
 					// clearing the new lock would let a tx spend it before its validation commits
 					requireStoredLocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"second": second})
+				}
+
+				if c.failChild {
+					requireStoredUnlocked(t, ctx, stp.utxoStore, map[string]*bt.Tx{"second": second})
 				}
 
 				if c.shortfall {
