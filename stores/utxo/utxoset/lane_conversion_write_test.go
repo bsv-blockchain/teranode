@@ -16,6 +16,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -320,6 +321,16 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = NULL, parent_lane_positions = NULL WHERE txid = $1`, belowCheckpoint.TxIDChainHash()[:])
 	require.NoError(t, err)
 
+	// A seeded row (block ID 0, inpoints that list no parent) of the same transaction beside its real
+	// rows, as a plain seed leaves when a node mines the transaction again.
+	emptyInpoints := subtree.NewTxInpoints()
+	noParents, err := emptyInpoints.Serialize()
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height, size_in_bytes, fee, tx_inpoints, locktime, created_at, flags)
+		SELECT txid, mined_height, 0, subtree_idx, created_height, size_in_bytes, fee, $2, locktime, created_at, flags FROM tx_mined WHERE txid = $1 AND block_id = 11`,
+		child.TxIDChainHash()[:], noParents)
+	require.NoError(t, err)
+
 	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = NULL WHERE txid = ANY($1)`,
 		[][]byte{child.TxIDChainHash()[:], ofSplit.TxIDChainHash()[:], ofAbsent.TxIDChainHash()[:]})
 	require.NoError(t, err)
@@ -335,6 +346,12 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	_, err = FillLaneParentCopies(ctx, pool, nil)
 	require.ErrorContains(t, err, "no writer for its genesis row")
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofAbsent))
+
+	// The refused fill may have written another leaf's copy first; clear it so the count below is
+	// the whole fill's.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = NULL WHERE txid = ANY($1)`,
+		[][]byte{child.TxIDChainHash()[:], ofSplit.TxIDChainHash()[:], ofAbsent.TxIDChainHash()[:]})
+	require.NoError(t, err)
 
 	sentinelRows := 0
 	sentinel := func(context.Context) error {
@@ -358,6 +375,10 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 		(SELECT parent_lane_positions FROM tx_mined WHERE txid = $1 AND block_id = 12)`, child.TxIDChainHash()[:]).Scan(&withInpoints, &without))
 	require.Equal(t, lane.AppendPosition(nil, lane.Pack(3, 5)), withInpoints)
 	require.Nil(t, without, "a row without inpoints is left, beside its transaction's row with them")
+
+	var seededCopy []byte
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT parent_lane_positions FROM tx_mined WHERE txid = $1 AND block_id = 0`, child.TxIDChainHash()[:]).Scan(&seededCopy))
+	require.Nil(t, seededCopy, "a seeded row takes no copy from its transaction's real row")
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", belowCheckpoint))
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", ofSplit))
 	require.Nil(t, copyOf(t, ctx, s, "tx_ident", coinbase), "a coinbase needs no copy")

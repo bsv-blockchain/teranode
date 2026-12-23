@@ -419,7 +419,7 @@ type ParentCopyFill struct {
 // are not a coinbase (8 is FlagCoinbase, tested as (flags & 8) < 1 so the planner does not estimate
 // the bit test as one row) and store inpoints. The second %s is empty, or names one leaf of tx_ident
 // (parentCopyScans), whose primary key is (leaf, txid): without the leaf the read sorts the whole
-// table for every page.
+// table for every page; for tx_mined it leaves out the seeded rows (block ID 0).
 const laneParentCopyRowsSQL = `SELECT DISTINCT txid, tx_inpoints FROM %s
  WHERE %sparent_lane_positions IS NULL AND tx_inpoints IS NOT NULL AND (flags & 8) < 1 AND txid > $1
  ORDER BY txid LIMIT $2`
@@ -428,6 +428,11 @@ const laneParentCopyRowsSQL = `SELECT DISTINCT txid, tx_inpoints FROM %s
 // turn from the start: one read of the table by its primary key, or for tx_ident one of each leaf,
 // the leaf written as a literal so the read touches one partition and its index.
 func parentCopyScans(table string) []string {
+	if table == "tx_mined" {
+		// A seeded row (block ID 0) has no inputs, so it never takes a copy: it is not read.
+		return []string{fmt.Sprintf(laneParentCopyRowsSQL, table, "block_id <> 0 AND ")}
+	}
+
 	if table != "tx_ident" {
 		return []string{fmt.Sprintf(laneParentCopyRowsSQL, table, "")}
 	}
@@ -442,7 +447,9 @@ func parentCopyScans(table string) []string {
 
 // The parent copy writes set the copy on each row of a transaction that still has none, is not a
 // coinbase and stores inpoints, as laneParentCopyRowsSQL selected it, in the position writes' shape.
-// Each takes leaf, txid, first key, last key (unused) and copy.
+// Each takes leaf, txid, first key, last key (unused) and copy. The containment write leaves a
+// seeded row (block ID 0) alone: the snapshot gave it no inputs, and another row of the same
+// transaction, mined in a real block, has the inpoints the copy was built from.
 const (
 	laneParentCopyIdentSQL = `UPDATE tx_ident t SET parent_lane_positions = ($3::bytea[])[array_position($2::bytea[], t.txid)]
  WHERE t.leaf = $1::smallint AND t.txid = ANY($2::bytea[]) AND t.parent_lane_positions IS NULL AND t.tx_inpoints IS NOT NULL AND (t.flags & 8) < 1`
@@ -455,13 +462,13 @@ hit AS (
      CROSS JOIN LATERAL (
        SELECT r.txid, r.mined_height, r.block_id
          FROM tx_mined r
-        WHERE r.txid = k.txid AND r.parent_lane_positions IS NULL AND r.tx_inpoints IS NOT NULL AND (r.flags & 8) < 1
+        WHERE r.txid = k.txid AND r.block_id <> 0 AND r.parent_lane_positions IS NULL AND r.tx_inpoints IS NOT NULL AND (r.flags & 8) < 1
        OFFSET 0
      ) AS c
 )
 UPDATE tx_mined t SET parent_lane_positions = hit.val
   FROM hit
- WHERE t.txid >= hit.txid AND t.txid <= hit.txid AND t.mined_height = hit.mined_height AND t.block_id = hit.block_id AND t.parent_lane_positions IS NULL AND t.tx_inpoints IS NOT NULL AND (t.flags & 8) < 1`
+ WHERE t.txid >= hit.txid AND t.txid <= hit.txid AND t.mined_height = hit.mined_height AND t.block_id = hit.block_id AND t.block_id <> 0 AND t.parent_lane_positions IS NULL AND t.tx_inpoints IS NOT NULL AND (t.flags & 8) < 1`
 	laneParentCopyPreservedSQL = `WITH k AS (
     SELECT * FROM unnest($1::smallint[], $2::bytea[], $3::uuid[], $4::uuid[], $5::bytea[]) AS k(leaf, txid, lo, hi, val)
 ),
