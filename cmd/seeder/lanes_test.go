@@ -400,6 +400,27 @@ func (f *seedFixture) seed(force bool) error {
 	return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, force, false, true)
 }
 
+// importWithoutRows imports the headers and the records and stops before the lane rows, the state
+// -recover-checkpoint finishes from.
+func (f *seedFixture) importWithoutRows() *utxoSetTip {
+	f.t.Helper()
+
+	ctx := context.Background()
+	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(f.t, err)
+	require.NoError(f.t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+
+	tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
+	require.NoError(f.t, err)
+	require.NoError(f.t, bc.Close(ctx))
+
+	return tip
+}
+
+func (f *seedFixture) recoverCheckpoint() error {
+	return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
+}
+
 func (f *seedFixture) blockchainStore() blockchain_store.Store {
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 	require.NoError(f.t, err)
@@ -997,40 +1018,29 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 	}
 }
 
-// A seed whose import finished but whose run stopped before its rows and checkpoint is finished by
-// -recover-checkpoint at shadow: from the recorded grant without importing, or, for an import made
-// at off, with the checkpoint alone, as before the seeder stamped positions.
+// -recover-checkpoint at shadow finishes a seed stopped before its rows and checkpoint without
+// importing: from the recorded grant, refusing a changed ordinary record count, or, for an import
+// made at off, with the checkpoint alone.
 func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 	for _, importedAt := range []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationOff} {
 		t.Run(string(importedAt), func(t *testing.T) {
 			f := newSeedFixture(t, importedAt, 8, fixtureHeights)
 			ctx := context.Background()
-
-			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
-			require.NoError(t, err)
-			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
-
-			tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
-			require.NoError(t, err)
+			tip := f.importWithoutRows()
 
 			if importedAt == settings.LaneMigrationShadow {
 				require.NotNil(t, tip.lanes)
 
 				// The recorded grant is this snapshot's; another tip has none.
-				_, ok, grantErr := readSeederGrant(ctx, bc, chainhash.HashH([]byte("another tip")))
+				_, ok, grantErr := readSeederGrant(ctx, f.blockchainStore(), chainhash.HashH([]byte("another tip")))
 				require.NoError(t, grantErr)
 				require.False(t, ok)
 			}
 
-			require.NoError(t, bc.Close(ctx))
-
 			f.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-			recoverCheckpoint := func() error {
-				return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
-			}
 
 			if importedAt == settings.LaneMigrationOff {
-				require.NoError(t, recoverCheckpoint())
+				require.NoError(t, f.recoverCheckpoint())
 
 				exists, err := blockAssemblerStateExists(ctx, f.blockchainStore())
 				require.NoError(t, err)
@@ -1048,7 +1058,7 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, setSeedImported(ctx, bc2, f.tip, false))
 			require.NoError(t, bc2.Close(ctx))
-			require.ErrorContains(t, recoverCheckpoint(), "no import with it that ran to its end")
+			require.ErrorContains(t, f.recoverCheckpoint(), "no import with it that ran to its end")
 
 			bc2, err = blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 			require.NoError(t, err)
@@ -1058,18 +1068,16 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 			// Recovery over a UTXO store that lost the import is refused.
 			imported := f.settings.UtxoStore.UtxoStore
 			f.settings.UtxoStore.UtxoStore = mustURL(t, "sqlite:///"+filepath.Join(t.TempDir(), "empty"))
-			require.ErrorContains(t, recoverCheckpoint(), "does not hold")
+			require.ErrorContains(t, f.recoverCheckpoint(), "does not hold")
 
 			f.settings.UtxoStore.UtxoStore = imported
-			require.NoError(t, recoverCheckpoint())
+			require.NoError(t, f.recoverCheckpoint())
 			f.requireStamped(tip.lanes.grant)
 		})
 	}
-}
 
-// Recovery must compare the imported ordinary-record count even when zero and one both take a
-// grant of one position. An unchanged all-coinbase set remains recoverable.
-func TestSeederRecoverCheckpointOrdinaryCount(t *testing.T) {
+	// Recovery must compare the imported ordinary-record count even when zero and one both take a
+	// grant of one position. An unchanged all-coinbase set remains recoverable.
 	for _, tc := range []struct {
 		name     string
 		ordinary bool
@@ -1089,18 +1097,13 @@ func TestSeederRecoverCheckpointOrdinaryCount(t *testing.T) {
 			f.writeSet()
 
 			ctx := context.Background()
-			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
-			require.NoError(t, err)
-			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
-			_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
-			require.NoError(t, err)
-			require.NoError(t, bc.Close(ctx))
+			f.importWithoutRows()
 
 			if tc.changed {
 				f.records = f.records[1:]
 				f.writeSet()
 			}
-			err = Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
+			err := f.recoverCheckpoint()
 			if tc.changed {
 				require.ErrorContains(t, err, "ordinary records")
 				written, stateErr := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
@@ -1193,7 +1196,7 @@ func TestSeederFailsWhenItCannotRecordItsProgress(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+			require.NoError(t, f.recoverCheckpoint())
 			f.requireStamped(f.recordedGrant())
 
 			written, err := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
@@ -1961,7 +1964,7 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 
 			// Recovering the checkpoint needs none to exist.
 			setState(blockassembly.StateKey, []byte{})
-			requireRefused("-recover-checkpoint", Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+			requireRefused("-recover-checkpoint", f.recoverCheckpoint())
 
 			stored, err := f.blockchainStore().GetState(ctx, key)
 			require.NoError(t, err)
@@ -2365,7 +2368,7 @@ func TestSeederStoresItsFirstLaneFloors(t *testing.T) {
 
 		// The re-run that finishes an imported seed writes the same rows as nothing, which bumps no
 		// late-rows count, and stores the floors.
-		require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+		require.NoError(t, f.recoverCheckpoint())
 
 		lateAfter, err := f.blockchainStore().LaneLateRows(ctx)
 		require.NoError(t, err)
