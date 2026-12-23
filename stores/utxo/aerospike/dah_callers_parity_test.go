@@ -367,7 +367,8 @@ func TestSpendChildDAH(t *testing.T) {
 			client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
 			defer cleanup()
 
-			run := func(t *testing.T, idx int, mined bool, dah *int, wantMaster, wantChild *int) {
+			// conflicting marks both records a double spend loser and spends past the flag.
+			run := func(t *testing.T, idx int, mined, conflicting bool, dah *int, wantMaster, wantChild *int) {
 
 				parent := uniqueTx(bt.NewTx())
 				require.NoError(t, parent.From(
@@ -397,37 +398,62 @@ func TestSpendChildDAH(t *testing.T) {
 						aerospike.NewBin(fields.UnminedSince.String(), nil))
 				}
 
+				childBins := []*aerospike.Bin{dahParityOptionalBin(fields.DeleteAtHeight, dah)}
+				if conflicting {
+					flag := aerospike.NewBin(fields.Conflicting.String(), true)
+					masterBins = append(masterBins, flag)
+					childBins = append(childBins, flag)
+				}
+
 				require.NoError(t, client.PutBins(nil, k0, masterBins...))
-				require.NoError(t, client.PutBins(nil, k1, dahParityOptionalBin(fields.DeleteAtHeight, dah)))
+				require.NoError(t, client.PutBins(nil, k1, childBins...))
 
 				child := bt.NewTx()
 				require.NoError(t, child.From(parentHash.String(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
 				require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
-				_, err = store.Spend(ctx, child, dahParitySpendHeight)
+				_, err = store.Spend(ctx, child, dahParitySpendHeight, utxo.IgnoreFlags{IgnoreConflicting: conflicting})
 				require.NoError(t, err)
 
 				rec0, err := client.Get(nil, k0)
 				require.NoError(t, err)
 				require.Equal(t, dahParityShow(wantMaster), dahParityShow(dahParityBinInt(rec0, fields.DeleteAtHeight)), "master DAH")
 
-				// the follow-up runs asynchronously after the spend completes
-				require.Eventually(t, func() bool {
+				childDAH := func() string {
 					rec1, gErr := client.Get(nil, k1)
 					require.NoError(t, gErr)
 
-					return dahParityShow(dahParityBinInt(rec1, fields.DeleteAtHeight)) == dahParityShow(wantChild)
-				}, 5*time.Second, 50*time.Millisecond, "child DAH should become %s", dahParityShow(wantChild))
+					return dahParityShow(dahParityBinInt(rec1, fields.DeleteAtHeight))
+				}
+
+				// the follow-up runs asynchronously after the spend completes
+				if dahParityShow(wantChild) == dahParityShow(dah) {
+					require.Never(t, func() bool { return childDAH() != dahParityShow(wantChild) },
+						time.Second, 50*time.Millisecond, "child DAH should stay %s", dahParityShow(wantChild))
+
+					return
+				}
+
+				require.Eventually(t, func() bool { return childDAH() == dahParityShow(wantChild) },
+					5*time.Second, 50*time.Millisecond, "child DAH should become %s", dahParityShow(wantChild))
 			}
 
 			t.Run("mined, fully spent -> master set, child set", func(t *testing.T) {
-				run(t, 0, true, nil, dahParityInt(dahParitySpendHeight+retention), dahParityInt(dahParitySpendHeight+retention))
+				run(t, 0, true, false, nil, dahParityInt(dahParitySpendHeight+retention), dahParityInt(dahParitySpendHeight+retention))
 			})
 			t.Run("unmined, fully spent, stale DAH -> master cleared, child cleared", func(t *testing.T) {
-				run(t, 1, false, dahParityInt(5), nil, nil)
+				run(t, 1, false, false, dahParityInt(5), nil, nil)
 			})
 			t.Run("unmined, fully spent at lanes -> master set, child set", func(t *testing.T) {
 				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
-				run(t, 2, false, nil, dahParityInt(dahParitySpendHeight+retention), dahParityInt(dahParitySpendHeight+retention))
+				run(t, 2, false, false, nil, dahParityInt(dahParitySpendHeight+retention), dahParityInt(dahParitySpendHeight+retention))
+			})
+			t.Run("conflicting, stale DAH at lanes -> master cleared, child cleared", func(t *testing.T) {
+				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+				run(t, 3, false, true, dahParityInt(5), nil, nil)
+			})
+			t.Run("conflicting, stale DAH at shadow -> master kept, child kept", func(t *testing.T) {
+				atLaneStep(t, tSettings, settings.LaneMigrationShadow)
+				run(t, 4, false, true, dahParityInt(5), dahParityInt(5), dahParityInt(5))
 			})
 		})
 	}

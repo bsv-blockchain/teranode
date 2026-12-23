@@ -864,7 +864,10 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 //
 // The store is asked once per block for the transactions it currently flags
 // Conflicting, from its conflicting index, and the block's cached subtrees are
-// matched against that set. Normally the set is empty and nothing else is read.
+// matched against that set. While the set is empty nothing else is read. The
+// Aerospike store at utxostore_laneMigration lanes keeps the loser of a double
+// spend for as long as it is one, and while it holds any, each block's cached
+// subtree files are read and matched.
 // No transaction of a cached subtree is read from the UTXO store: on a big block
 // that was a read per transaction, over a billion per block, for an answer that
 // was almost always "none".
@@ -1013,9 +1016,10 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 //
 // It asks once, for the set of transactions the store flags Conflicting, which
 // the store answers from its conflicting index; it never reads the transactions
-// of an already-validated subtree one by one. An empty set, the normal case, ends
-// the check without opening a subtree file. Otherwise each subtree's node hashes
-// are matched against the set. Only a store that cannot answer from its index
+// of an already-validated subtree one by one. An empty set ends the check without
+// opening a subtree file. Otherwise, which at utxostore_laneMigration lanes on
+// Aerospike is every block while the store holds a loser, each subtree's node
+// hashes are matched against the set. Only a store that cannot answer from its index
 // yet (index still building, server too old) sends the check down the
 // per-transaction fallback, cachedSubtreeConflictingNodesFor.
 //

@@ -2377,7 +2377,7 @@ func parentsNotFound(outpoints []utxo.Outpoint) []utxo.ParentOutput {
 	return answers
 }
 
-func setupTestServer(t *testing.T) (*Server, func()) {
+func setupTestServer(t testing.TB) (*Server, func()) {
 	logger := &ulogger.TestLogger{}
 
 	// Create test settings

@@ -78,6 +78,69 @@ func TestSpendDoesNotBlessWithRequireParentOutputs(t *testing.T) {
 	require.ErrorIs(t, err, errors.ErrTxNotFound, "with RequireParentOutputs the record is not proof of prior validation")
 }
 
+// doubleSpendPositions is the lane position each transaction of a double spend is stored with; the
+// zero value stores them with none.
+type doubleSpendPositions struct{ parentP, parentQ, loser, winner uint64 }
+
+// storeDoubleSpend stores parents P and Q, mined in block, a loser spending output 0 of each, and a
+// conflicting winner of P:0 that has yet to win.
+func storeDoubleSpend(t *testing.T, ctx context.Context, store *astore.Store, positions doubleSpendPositions,
+	block utxo.MinedBlockInfo) (parentP, parentQ, loser, winner *bt.Tx) {
+	t.Helper()
+
+	parentP, parentQ = laneParent(t, 1, 2), laneParent(t, 2, 2)
+
+	_, err := store.Create(ctx, parentP, 1000, utxo.WithLanePosition(positions.parentP))
+	require.NoError(t, err)
+	_, err = store.Create(ctx, parentQ, 1000, utxo.WithLanePosition(positions.parentQ))
+	require.NoError(t, err)
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{parentP.TxIDChainHash(), parentQ.TxIDChainHash()}, block)
+	require.NoError(t, err)
+
+	loser = bt.NewTx()
+	for _, parent := range []*bt.Tx{parentP, parentQ} {
+		require.NoError(t, loser.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+	}
+
+	require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1500))
+	_, _, err = store.SpendAndCreate(ctx, loser, 1000, utxo.WithLanePosition(positions.loser))
+	require.NoError(t, err)
+
+	winner = laneChild(t, parentP, 0)
+	_, _, err = store.SpendAndCreate(ctx, winner, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+		utxo.WithLanePosition(positions.winner))
+	require.NoError(t, err)
+
+	return parentP, parentQ, loser, winner
+}
+
+// winDoubleSpend is block taking tx: the conflict is resolved for it and it is marked mined there.
+func winDoubleSpend(t *testing.T, ctx context.Context, store *astore.Store, tx *bt.Tx, block utxo.MinedBlockInfo) {
+	t.Helper()
+
+	_, _, err := utxo.ProcessConflicting(ctx, store, block.BlockHeight, chainhash.Hash{}, []chainhash.Hash{*tx.TxIDChainHash()},
+		map[chainhash.Hash]struct{}{}, utxo.NoAncestryGuard)
+	require.NoError(t, err)
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()}, block)
+	require.NoError(t, err)
+}
+
+// startPrunerService starts the store's pruner service over a ready delete-height index.
+func startPrunerService(t *testing.T, ctx context.Context, store *astore.Store) *apruner.Service {
+	t.Helper()
+
+	astore.UsePrunerServiceForTest(t)
+	require.NoError(t, store.CreateIndexIfNotExists(ctx, apruner.IndexName, fields.DeleteAtHeight.String(), aerospike.NUMERIC))
+	require.NoError(t, store.WaitForIndexReady(ctx, apruner.IndexName))
+
+	svc, err := store.GetPrunerService()
+	require.NoError(t, err)
+
+	return svc.(*apruner.Service)
+}
+
 // TestPrunerDeletesConflictingLoserWithReleasedUncontestedInput is the
 // Aerospike twin of the SQL test of the same name. X spends P:0 and Q:0, and
 // the block's winner W spends P:0 only. ProcessConflicting marks X conflicting
@@ -98,45 +161,11 @@ func TestPrunerDeletesConflictingLoserWithReleasedUncontestedInput(t *testing.T)
 	t.Cleanup(cleanup)
 	require.NoError(t, store.SetBlockHeight(1000))
 
-	newParent := func(seed string) *bt.Tx {
-		parent := bt.NewTx()
-		require.NoError(t, parent.From(seed, 0, "51", 30000))
-		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
-		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4000))
-		_, err := store.Create(ctx, parent, 1000)
-		require.NoError(t, err)
+	_, parentQ, loser, winner := storeDoubleSpend(t, ctx, store, doubleSpendPositions{},
+		utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
+	winDoubleSpend(t, ctx, store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
 
-		return parent
-	}
-
-	parentP := newParent("3333333333333333333333333333333333333333333333333333333333333333")
-	parentQ := newParent("4444444444444444444444444444444444444444444444444444444444444444")
-	_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{parentP.TxIDChainHash(), parentQ.TxIDChainHash()},
-		utxo.MinedBlockInfo{BlockID: 1000, BlockHeight: 1000, OnLongestChain: true})
-	require.NoError(t, err)
-
-	loser := bt.NewTx()
-	for _, parent := range []*bt.Tx{parentP, parentQ} {
-		require.NoError(t, loser.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
-	}
-
-	require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 7000))
-	_, _, err = store.SpendAndCreate(ctx, loser, 1000)
-	require.NoError(t, err)
-
-	winner := bt.NewTx()
-	require.NoError(t, winner.From(parentP.TxID(), 0, parentP.Outputs[0].LockingScript.String(), parentP.Outputs[0].Satoshis))
-	require.NoError(t, winner.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
-	_, _, err = store.SpendAndCreate(ctx, winner, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly())
-	require.NoError(t, err)
-
-	_, _, err = utxo.ProcessConflicting(ctx, store, 1001, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()},
-		map[chainhash.Hash]struct{}{}, utxo.NoAncestryGuard)
-	require.NoError(t, err)
-
-	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{winner.TxIDChainHash()},
-		utxo.MinedBlockInfo{BlockID: 1001, BlockHeight: 1001, OnLongestChain: true})
-	require.NoError(t, err)
+	var err error // the client's calls below return its own error type
 
 	loserKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), loser.TxIDChainHash().CloneBytes())
 	require.NoError(t, err)
@@ -152,15 +181,10 @@ func TestPrunerDeletesConflictingLoserWithReleasedUncontestedInput(t *testing.T)
 	require.NoError(t, err)
 	require.Nil(t, qSpend.SpendingData, "fixture: ProcessConflicting released the uncontested Q:0")
 
-	astore.UsePrunerServiceForTest(t)
-	require.NoError(t, store.CreateIndexIfNotExists(ctx, apruner.IndexName, fields.DeleteAtHeight.String(), aerospike.NUMERIC))
-	require.NoError(t, store.WaitForIndexReady(ctx, apruner.IndexName))
-
-	svc, err := store.GetPrunerService()
-	require.NoError(t, err)
+	svc := startPrunerService(t, ctx, store)
 
 	for _, height := range []uint32{5000, 6000} {
-		_, err = svc.(*apruner.Service).PruneWithPartitions(ctx, height, "conflicting-loser-released", 1)
+		_, err = svc.PruneWithPartitions(ctx, height, "conflicting-loser-released", 1)
 		require.NoError(t, err)
 	}
 
@@ -207,7 +231,7 @@ func installSettledLaneIndex(t *testing.T, settled ...uint64) {
 			rows = append(rows, r...)
 		}
 
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: height, Height: height, Hash: hash(height), Parent: hash(height - 1)}, rows))
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: height + 100, Height: height, Hash: hash(height), Parent: hash(height - 1)}, rows))
 	}
 
 	require.NoError(t, idx.SetTip(hash(30)))
@@ -265,50 +289,26 @@ func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
 				_, err := store.Create(ctx, tx, 1000, utxo.WithLanePosition(position))
 				require.NoError(t, err)
 			}
-			spendAndCreate := func(tx *bt.Tx, position uint64, opts ...utxo.CreateOption) {
-				_, _, err := store.SpendAndCreate(ctx, tx, 1000, append(opts, utxo.WithLanePosition(position))...)
+			spendAndCreate := func(tx *bt.Tx, position uint64) {
+				_, _, err := store.SpendAndCreate(ctx, tx, 1000, utxo.WithLanePosition(position))
 				require.NoError(t, err)
 			}
 
-			parentP, parentQ := laneParent(t, 1, 2), laneParent(t, 2, 2)
-			create(parentP, parentPPos)
-			create(parentQ, parentQPos)
-
-			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{parentP.TxIDChainHash(), parentQ.TxIDChainHash()},
-				utxo.MinedBlockInfo{BlockID: 1000, BlockHeight: 1000, OnLongestChain: true})
-			require.NoError(t, err)
-
-			loser := bt.NewTx()
-			for _, parent := range []*bt.Tx{parentP, parentQ} {
-				require.NoError(t, loser.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
-			}
-
-			require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1500))
-			spendAndCreate(loser, loserPos)
+			// These blocks' IDs differ from their heights, so one stored as the other shows.
+			_, _, loser, winner := storeDoubleSpend(t, ctx, store,
+				doubleSpendPositions{parentP: parentPPos, parentQ: parentQPos, loser: loserPos, winner: winnerPos},
+				utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
 
 			child := laneChild(t, loser, 0)
 			spendAndCreate(child, childPos)
-
-			winner := laneChild(t, parentP, 0)
-			spendAndCreate(winner, winnerPos, utxo.WithConflicting(true), utxo.WithCreateOnly())
 
 			// The control is deleted by the same passes: fully spent, both positions settled.
 			control := laneParent(t, 3, 1)
 			create(control, controlPos)
 			spendAndCreate(laneChild(t, control, 0), controlSpenderPos)
 
-			win := func(tx *bt.Tx, blockID uint32) {
-				_, _, err := utxo.ProcessConflicting(ctx, store, blockID, chainhash.Hash{}, []chainhash.Hash{*tx.TxIDChainHash()},
-					map[chainhash.Hash]struct{}{}, utxo.NoAncestryGuard)
-				require.NoError(t, err)
-
-				_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()},
-					utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: blockID, OnLongestChain: true})
-				require.NoError(t, err)
-			}
-
 			s.UtxoStore.LaneMigration = tc.markedAt
-			win(winner, 1001)
+			winDoubleSpend(t, ctx, store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
 			s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
 			binOf := func(tx *bt.Tx, bin fields.FieldName) interface{} {
@@ -329,17 +329,12 @@ func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
 
 			installSettledLaneIndex(t, controlPos, controlSpenderPos)
 
-			astore.UsePrunerServiceForTest(t)
-			require.NoError(t, store.CreateIndexIfNotExists(ctx, apruner.IndexName, fields.DeleteAtHeight.String(), aerospike.NUMERIC))
-			require.NoError(t, store.WaitForIndexReady(ctx, apruner.IndexName))
-
-			svc, err := store.GetPrunerService()
-			require.NoError(t, err)
+			svc := startPrunerService(t, ctx, store)
 
 			prune := func(height uint32) float64 {
 				before := prunerLosersCleared(t)
 
-				_, err := svc.(*apruner.Service).PruneWithPartitions(ctx, height, "lanes-loser", 1)
+				_, err := svc.PruneWithPartitions(ctx, height, "lanes-loser", 1)
 				require.NoError(t, err)
 
 				return prunerLosersCleared(t) - before
@@ -372,9 +367,11 @@ func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
 			require.Zero(t, prune(6000), "nothing is left to clear")
 
 			// A later block mines the loser.
-			win(loser, 1002)
+			winDoubleSpend(t, ctx, store, loser, utxo.MinedBlockInfo{BlockID: 83, BlockHeight: 1002, OnLongestChain: true})
 
 			require.Equal(t, false, binOf(loser, fields.Conflicting))
+			require.Equal(t, []interface{}{83}, binOf(loser, fields.BlockIDs))
+			require.Equal(t, []interface{}{1002}, binOf(loser, fields.BlockHeights))
 			require.Equal(t, int(lane.ToSigned(loserPos)), binOf(loser, fields.LanePosition))
 			require.Nil(t, binOf(loser, fields.DeleteAtHeight), "unspent outputs give no delete-at height")
 		})

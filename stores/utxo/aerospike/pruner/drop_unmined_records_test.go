@@ -12,20 +12,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDropUnminedRecords(t *testing.T) {
+// newDropTestService is a service that reads the conflicting flag, and a builder of the records of
+// one transaction.
+func newDropTestService(t *testing.T) (*Service, func(num uint32, bins aerospike.BinMap) *aerospike.Result) {
+	t.Helper()
+
 	svc := newTestService(t)
 	svc.fieldConflicting = "conflicting"
 
-	txID := chainhash.HashH([]byte("tx"))
+	return svc, func(num uint32, bins aerospike.BinMap) *aerospike.Result { return unminedRecord(t, svc, num, bins) }
+}
 
-	record := func(num uint32, bins aerospike.BinMap) *aerospike.Result {
-		key, err := aerospike.NewKey(svc.namespace, svc.set, uaerospike.CalculateKeySourceInternal(&txID, num))
-		require.NoError(t, err)
-
-		bins[svc.fieldTxID] = txID.CloneBytes()
-
-		return &aerospike.Result{Record: &aerospike.Record{Key: key, Bins: bins}}
-	}
+func TestDropUnminedRecords(t *testing.T) {
+	svc, record := newDropTestService(t)
 
 	master := func(bins aerospike.BinMap) *aerospike.Result {
 		bins[svc.fieldTotalExtraRecs] = 1
@@ -103,20 +102,8 @@ func TestDropUnminedRecords(t *testing.T) {
 // At lanes a conflict loser is held back and handed over for clearing, judged by its master alone,
 // and counted as no unmined record.
 func TestDropUnminedRecords_LosersAtLanes(t *testing.T) {
-	svc := newTestService(t)
-	svc.fieldConflicting = "conflicting"
+	svc, record := newDropTestService(t)
 	svc.unminedSinceStale = true
-
-	txID := chainhash.HashH([]byte("tx"))
-
-	record := func(num uint32, bins aerospike.BinMap) *aerospike.Result {
-		key, err := aerospike.NewKey(svc.namespace, svc.set, uaerospike.CalculateKeySourceInternal(&txID, num))
-		require.NoError(t, err)
-
-		bins[svc.fieldTxID] = txID.CloneBytes()
-
-		return &aerospike.Result{Record: &aerospike.Record{Key: key, Bins: bins}}
-	}
 
 	loser := aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}
 	read := func(bins aerospike.BinMap) []masterRead { return []masterRead{{record: &aerospike.Record{Bins: bins}}} }
