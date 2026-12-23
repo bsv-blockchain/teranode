@@ -113,8 +113,9 @@ var beforeUnspendHook func()
 type sendOnceKey struct{}
 
 // withSendOnceBefore makes every unspend write under ctx go out at most once, with no client or
-// overload retry, and none of them at or after deadline. The counter writes that follow an unspend on
-// a paginated parent keep their retries.
+// overload retry, and none of them at or after deadline. Since such a caller cannot repeat a pass,
+// unspend also skips a spend that cannot have been made (utxo.IsNeverSpentErr). The counter writes that
+// follow an unspend on a paginated parent keep their retries.
 func withSendOnceBefore(ctx context.Context, deadline time.Time) context.Context {
 	return context.WithValue(ctx, sendOnceKey{}, deadline)
 }
@@ -155,6 +156,8 @@ func (s *Store) unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 
 	var errs []error
 
+	_, sendOnce := ctx.Value(sendOnceKey{}).(time.Time)
+
 	keepBelow, err := s.keepBelowHeight(ctx)
 	if err != nil {
 		return len(spends), err
@@ -190,7 +193,9 @@ loop:
 				// commented change rather than a silent one.
 				s.logger.Debugf("un-spending utxo %s of tx %s:%d, spending data: %v", spend.UTXOHash.String(), spend.TxID.String(), spend.Vout, spend.SpendingData)
 
-				if err = s.unspendLua(ctx, spend, keepBelow); err != nil {
+				// A never-spent error is the answer to the unspend write itself: the counter and
+				// delete-at-height updates that follow a successful one return no such error.
+				if err = s.unspendLua(ctx, spend, keepBelow); err != nil && !(sendOnce && utxo.IsNeverSpentErr(err)) {
 					failed++
 
 					errs = append(errs, err)

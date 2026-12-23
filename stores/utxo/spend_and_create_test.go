@@ -3774,14 +3774,17 @@ func TestFinishRollBackCreating(t *testing.T) {
 		shed, err := NewShedAttempt()
 		require.NoError(t, err)
 
-		for step, finished := range map[ShedRollbackStep]bool{ShedRollbackReversed: true, ShedRollbackCleaned: true, ShedRollbackBusy: false} {
-			f := &fakeSequentialStore{shedSeq: []ShedRollbackStep{step}}
+		// A reversed rollback is given no spends, so it is only ended; an open one is given every input.
+		for reversed, given := range map[bool]int{false: 2, true: 0} {
+			for step, finished := range map[ShedRollbackStep]bool{ShedRollbackReversed: true, ShedRollbackCleaned: true, ShedRollbackBusy: false} {
+				f := &fakeSequentialStore{shedSeq: []ShedRollbackStep{step}}
 
-			got, err := FinishRollBackCreating(ctx, logger, f, tx, shed, false)
-			require.NoError(t, err)
-			require.Equal(t, finished, got, "step %d", step)
-			require.Equal(t, []string{"finishShed"}, f.callSeq, "no hold take and no lease read")
-			require.Len(t, f.shedSpends[0], 2, "every input of the tx")
+				got, err := FinishRollBackCreating(ctx, logger, f, tx, shed, reversed)
+				require.NoError(t, err)
+				require.Equal(t, finished, got, "step %d", step)
+				require.Equal(t, []string{"finishShed"}, f.callSeq, "no hold take and no lease read")
+				require.Len(t, f.shedSpends[0], given, "reversed %t", reversed)
+			}
 		}
 
 		f := &fakeSequentialStore{shedErr: errors.NewStorageError("claim kept")}
@@ -3792,18 +3795,23 @@ func TestFinishRollBackCreating(t *testing.T) {
 
 		// A block that finds another holder at work looks again until the rollback ends, then
 		// clears the hold and spends again.
-		waiting := &fakeSequentialStore{
-			createErrs:  []error{errors.NewTxExistsError("rolling back")},
-			createMeta:  &meta.Data{},
-			existing:    meta.Data{Creating: true, RollingBack: true, Attempt: shed},
-			shedSeq:     []ShedRollbackStep{ShedRollbackBusy, ShedRollbackReversed},
-			clearResult: true,
-			spends:      []*Spend{{}},
-		}
+		// The call spent, so a reversed rollback is opened again to free what it spent.
+		for _, reversed := range []bool{false, true} {
+			waiting := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				createMeta:  &meta.Data{},
+				existing:    meta.Data{Creating: true, RollingBack: true, Reversed: reversed, Attempt: shed},
+				shedSeq:     []ShedRollbackStep{ShedRollbackBusy, ShedRollbackReversed},
+				clearResult: true,
+				spends:      []*Spend{{}},
+			}
 
-		_, _, err = SequentialSpendAndCreate(ctx, logger, waiting, tx, 100, false, WithIgnoreLocked(true))
-		require.NoError(t, err)
-		require.Equal(t, []string{"spend", "create", "getmeta", "finishShed", "getmeta", "finishShed", "clear", "spend", "create"}, waiting.callSeq)
+			_, _, err = SequentialSpendAndCreate(ctx, logger, waiting, tx, 100, false, WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.Equal(t, []string{"spend", "create", "getmeta", "finishShed", "getmeta", "finishShed", "clear", "spend", "create"}, waiting.callSeq)
+			require.Len(t, waiting.shedSpends[0], 2, "every input of the tx, reversed %t", reversed)
+			require.Len(t, waiting.shedSpends[1], 2, "every input of the tx, reversed %t", reversed)
+		}
 
 		// An open or reversed rollback is finished only with every input of the transaction, which frees
 		// the call's own spends, here one of two, with them. A txid the transaction does not hash to

@@ -926,8 +926,8 @@ type Store interface {
 	// While the rollback is open or reversed, spends given must hold a spend of every input of the
 	// transaction: the inputs are recorded as free once the ones given are, and a reversed rollback
 	// given any is opened again, since a submission may have spent an input since the reversal. Use
-	// FinishRollBackCreating there, which builds them from the transaction. A hold may be given any of
-	// them. With none given, a reversed rollback or a hold has nothing freed.
+	// FinishRollBackCreating there with reversed false, which builds them from the transaction. A hold
+	// may be given any of them. With none given, a reversed rollback or a hold has nothing freed.
 	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by

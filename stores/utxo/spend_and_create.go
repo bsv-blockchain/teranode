@@ -1074,7 +1074,8 @@ func (r *rollbackInTheWay) finishAbandoned(ctx context.Context, logger ulogger.L
 	wait := time.Duration(0)
 
 	for {
-		finished, err := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, existing.Reversed)
+		// The call spent, so the rollback of a shed transaction is opened again if it was reversed.
+		finished, err := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, existing.Reversed && !IsShedAttempt(existing.Attempt))
 		if err != nil {
 			logger.Warnf("SpendAndCreate: finishing the open rollback of %s failed: %v", hash.String(), err)
 
@@ -1327,7 +1328,7 @@ func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s 
 					return rollbackReversed, nil
 				}
 			case !r.txidSupplied || hashesTo(tx, hash):
-				finished, finishErr := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, existing.Reversed)
+				finished, finishErr := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, false)
 				if finishErr != nil {
 					return rollbackUndecided, finishErr
 				}
@@ -1604,14 +1605,20 @@ type CreatingRollbackFinisher interface {
 //
 // The rollback of a shed transaction is finished by the store's FinishShedRollback, which claims it
 // by itself. No spend lease can be live on it: the claim of the record required none, and none can
-// start on a record that is rolling back.
+// start on a record that is rolling back. With reversed set it is given no spends. A caller that spent
+// an input, which must be freed, passes false for a shed attempt: the rollback is then opened again.
 func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s CreatingRollbackFinisher, tx *bt.Tx, attempt []byte, reversed bool) (bool, error) {
 	hash := tx.TxIDChainHash()
 
 	if IsShedAttempt(attempt) {
-		inputs, err := inputSpends(tx)
-		if err != nil {
-			return false, err
+		var inputs []*Spend
+
+		if !reversed {
+			var err error
+
+			if inputs, err = inputSpends(tx); err != nil {
+				return false, err
+			}
 		}
 
 		rbCtx, cancel := rollbackContext(ctx, s)

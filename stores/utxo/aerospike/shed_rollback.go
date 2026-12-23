@@ -286,7 +286,9 @@ func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, at
 	case state.reversed && len(spends) == 0:
 		step = utxo.ShedRollbackCleaned
 	case len(spends) == 0:
-		return utxo.ShedRollbackBusy, errors.NewProcessingError("[FinishShedRollback][%s] the rollback is open and no spends were given to reverse", hash.String())
+		// A storage error, so a caller that spent nothing retries: the rollback was opened again after
+		// it read the record.
+		return utxo.ShedRollbackBusy, errors.NewStorageError("[FinishShedRollback][%s] the rollback is open and no spends were given to reverse", hash.String())
 	}
 
 	holdUntil, took, err := s.takeShedClaim(ctx, key, attempt, state, step)
@@ -401,12 +403,17 @@ func (s *Store) finishOpenShedRollback(ctx context.Context, key *aerospike.Key, 
 	return s.cleanShedRollback(ctx, key, hash, attempt, holdUntil)
 }
 
-// freeShedSpends reverses spends under the claim that holdUntil names, each write sent once, skipping
-// an input the transaction can never have spent. No write of an input starts at or after shedDeadline.
+// freeShedSpends reverses spends under the claim that holdUntil names in one pass, each write sent
+// once, skipping an input the transaction can never have spent. Any other failure is returned. No write
+// of an input starts at or after shedDeadline.
 func (s *Store) freeShedSpends(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend) error {
+	if len(spends) == 0 {
+		return nil
+	}
+
 	ctx = withSendOnceBefore(utxo.WithReversedRecord(ctx, hash), shedDeadline(ctx, holdUntil))
 
-	return utxo.UnspendTolerantOfMissingParents(ctx, s, spends)
+	return s.Unspend(ctx, spends)
 }
 
 // markShedReversed records that every input of the rollback is free and renews the claim in the same

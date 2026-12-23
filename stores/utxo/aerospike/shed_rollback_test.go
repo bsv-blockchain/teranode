@@ -314,6 +314,7 @@ func TestShedRollbackRefusals(t *testing.T) {
 		attempt, _ := open.bins(t)[fields.Attempt.String()].([]byte)
 		_, err = store.FinishShedRollback(ctx, open.tx.TxIDChainHash(), attempt, nil)
 		require.Error(t, err)
+		require.True(t, errors.IsRetryableError(err), "a caller that spent nothing reaches this when the rollback is opened again: %v", err)
 		open.requireClaimed(t)
 	})
 }
@@ -756,8 +757,8 @@ func TestShedRollbackBesidePartialSpends(t *testing.T) {
 	}
 }
 
-// A resubmission beside a reversed rollback spends the inputs again. Whatever then fails, the record
-// says what is left to do, so the sweep cannot end the rollback with an input still spent.
+// A resubmission beside a reversed rollback either spends the inputs again or has spent nothing when it
+// finishes the rollback. Whatever then fails, the record says what is left to do.
 func TestShedRollbackReversedFreesTheSpendsGiven(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
@@ -765,32 +766,74 @@ func TestShedRollbackReversedFreesTheSpendsGiven(t *testing.T) {
 
 	bound := tSettings.UtxoStore.SpendRollbackTimeout
 
+	block := []utxo.CreateOption{utxo.WithIgnoreLocked(true)}
+
 	for name, tc := range map[string]struct {
 		opts []utxo.CreateOption
 		// failed is the step that fails while the resubmission runs.
 		failed string
+		// filesGone removes the external transaction file before the resubmission, so that only a
+		// caller that brings the transaction can free an input of an open rollback.
+		filesGone bool
+		// The resubmission has spent nothing when it finishes the rollback.
+		createOnly  bool
+		createFirst bool
 	}{
-		"files cannot be removed, outside block context": {failed: "del"},
-		"files cannot be removed, in block context":      {failed: "del", opts: []utxo.CreateOption{utxo.WithIgnoreLocked(true)}},
-		"input cannot be freed, outside block context":   {failed: "free"},
-		"input cannot be freed, in block context":        {failed: "free", opts: []utxo.CreateOption{utxo.WithIgnoreLocked(true)}},
+		"files cannot be removed, outside block context":  {failed: "del"},
+		"files cannot be removed, in block context":       {failed: "del", opts: block},
+		"input cannot be freed, outside block context":    {failed: "free"},
+		"input cannot be freed, in block context":         {failed: "free", opts: block},
+		"create only, files gone, input cannot be freed":  {failed: "free", opts: block, filesGone: true, createOnly: true},
+		"create first, files gone, input cannot be freed": {failed: "free", opts: block, filesGone: true, createFirst: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			tSettings.UtxoStore.ExternalizeAllTransactions = tc.filesGone
+			t.Cleanup(func() { tSettings.UtxoStore.ExternalizeAllTransactions = false })
+
 			fx := newShedFixture(t, store, ctx)
 			hash := fx.tx.TxIDChainHash()
 
-			fault := &shedFault{step: "del"}
+			// The answer of the first delete is lost. With the files to be gone, that delete landed.
+			fault := &shedFault{step: "del", landed: tc.filesGone}
 			fault.arm(t, store)
 			require.Error(t, fx.unwind())
 			require.Equal(t, true, fx.bins(t)[fields.Reversed.String()], "the rollback stopped after the reversed marker")
 			fx.makeStale(t)
 
-			fault.step = tc.failed
+			if tc.filesGone {
+				exists, err := store.GetExternalStore().Exists(ctx, hash[:], fileformat.FileTypeTx)
+				require.NoError(t, err)
+				require.False(t, exists, "the transaction file is gone")
+			}
+
+			fault.step, fault.landed = tc.failed, false
+
+			opts := tc.opts
+			if tc.createOnly {
+				opts = append(slices.Clone(opts), utxo.WithCreateOnly())
+			}
 
 			// A short rollback bound, so a call that waits behind a claim gives up soon.
 			tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
-			_, _, err := store.SpendAndCreate(ctx, fx.tx, fx.height, tc.opts...)
+			tSettings.UtxoStore.UseCreateFirstOrder = tc.createFirst
+			_, _, err := store.SpendAndCreate(ctx, fx.tx, fx.height, opts...)
 			tSettings.UtxoStore.SpendRollbackTimeout = bound
+			tSettings.UtxoStore.UseCreateFirstOrder = false
+
+			if tc.createOnly || tc.createFirst {
+				// The record ends as the stored transaction, or keeps its reversed marker.
+				if fx.bins(t)[fields.RollingBack.String()] == nil {
+					require.NoError(t, err)
+
+					if tc.createFirst {
+						fx.requireInput(t, true)
+					}
+
+					return
+				}
+
+				require.Equal(t, true, fx.bins(t)[fields.Reversed.String()], "a call that spent nothing does not open the rollback again: %v", err)
+			}
 
 			require.Error(t, err, "the fault persists")
 			require.True(t, errors.IsRetryableError(err), "%v", err)
@@ -1033,20 +1076,61 @@ func TestShedRollbackFreesTheSpendsInOneCall(t *testing.T) {
 		fx.requireHold(t)
 	})
 
+	// missingParent is a spend no transaction can have made: the store has no record of its parent.
+	missingParent := func(t *testing.T, fx *shedFixture) *utxo.Spend {
+		gone := *fx.spends[0]
+		gone.TxID = &chainhash.Hash{1}
+
+		return &gone
+	}
+
+	// wrongHash names an output of the parent by a UTXO hash it does not have.
+	wrongHash := func(t *testing.T, fx *shedFixture) *utxo.Spend {
+		other := *fx.spends[0]
+		other.Vout = 3
+		other.UTXOHash = &chainhash.Hash{2}
+
+		return &other
+	}
+
+	// lastOnItsPage is a spend of the only output on the second record of a paginated parent, so that
+	// freeing it updates the counter on the first.
+	lastOnItsPage := func(t *testing.T, fx *shedFixture) *utxo.Spend {
+		lastVout := uint32(tSettings.UtxoStore.UtxoBatchSize) //nolint:gosec // a small setting
+		paginated := paginatedSpendAndCreateTx(t, fx.parent, 3, 1000, tSettings.UtxoStore.UtxoBatchSize+1)
+
+		_, _, err := store.SpendAndCreate(ctx, paginated, fx.height)
+		require.NoError(t, err)
+
+		spends, err := store.Spend(ctx, paginatedSpendAndCreateTx(t, paginated, lastVout, 1, 1), fx.height, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+
+		return spends[0]
+	}
+
 	for name, tc := range map[string]struct {
-		// fails reports whether the write of this number fails; the spend of the missing parent is
-		// written first.
+		// first is the spend given ahead of the input of the transaction.
+		first func(t *testing.T, fx *shedFixture) *utxo.Spend
+		// fails reports whether the write of this number fails.
 		fails func(write int) bool
-		freed bool
+		// second is given in place of the input, and counterFails fails the batch that updates its counter.
+		second       func(t *testing.T, fx *shedFixture) *utxo.Spend
+		counterFails bool
+		freed        bool
 	}{
-		"a missing parent and a write that goes on failing": {fails: func(write int) bool { return write%2 == 0 }},
-		"a missing parent and a write that fails once":      {fails: func(write int) bool { return write == 2 }, freed: true},
+		"a missing parent and a write that goes on failing": {first: missingParent, fails: func(write int) bool { return write%2 == 0 }},
+		"a missing parent and a write that fails once":      {first: missingParent, fails: func(write int) bool { return write == 2 }},
+		"a missing parent beside a healthy input":           {first: missingParent, freed: true},
+		"a UTXO hash mismatch beside a healthy input":       {first: wrongHash, freed: true},
+		"a missing parent and a counter update that fails":  {first: missingParent, second: lastOnItsPage, counterFails: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fx, attempt := spentBesideHold(t)
 
-			gone := *fx.spends[0]
-			gone.TxID = &chainhash.Hash{1}
+			spends := []*utxo.Spend{tc.first(t, fx), fx.spends[0]}
+			if tc.second != nil {
+				spends[1] = tc.second(t, fx)
+			}
 
 			writes := 0
 			store.SetShedWriteFn(func(step string, write func() as.Error) as.Error {
@@ -1055,7 +1139,7 @@ func TestShedRollbackFreesTheSpendsInOneCall(t *testing.T) {
 				}
 
 				writes++
-				if tc.fails(writes) {
+				if tc.fails != nil && tc.fails(writes) {
 					return &as.AerospikeError{ResultCode: types.TIMEOUT}
 				}
 
@@ -1063,7 +1147,17 @@ func TestShedRollbackFreesTheSpendsInOneCall(t *testing.T) {
 			})
 			t.Cleanup(func() { store.SetShedWriteFn(nil) })
 
-			step, err := store.FinishShedRollback(ctx, fx.tx.TxIDChainHash(), attempt, []*utxo.Spend{&gone, fx.spends[0]})
+			if tc.counterFails {
+				store.SetBatchOperateFn(func(*as.BatchPolicy, []as.BatchRecordIfc) as.Error {
+					return &as.AerospikeError{ResultCode: types.TIMEOUT}
+				})
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+			}
+
+			step, err := store.FinishShedRollback(ctx, fx.tx.TxIDChainHash(), attempt, spends)
+
+			require.Equal(t, len(spends), writes, "each input is written once")
+
 			if tc.freed {
 				require.NoError(t, err)
 				require.Equal(t, utxo.ShedRollbackFreed, step)

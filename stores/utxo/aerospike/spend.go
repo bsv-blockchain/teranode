@@ -1279,7 +1279,8 @@ func (s *Store) partialSpendRollbackDecision(tx *bt.Tx, rollback []*utxo.Spend, 
 // rollback reversed. It reports false while another holder is at work.
 func (s *Store) reverseBesideShed(ctx context.Context, tx *bt.Tx, rollback []*utxo.Spend, spender *meta.Data) (bool, error) {
 	if !spender.Hold {
-		return utxo.FinishRollBackCreating(ctx, s.logger, s, tx, spender.Attempt, spender.Reversed)
+		// The partial spends have to be freed, so a reversed rollback is opened again.
+		return utxo.FinishRollBackCreating(ctx, s.logger, s, tx, spender.Attempt, false)
 	}
 
 	step, err := s.FinishShedRollback(ctx, tx.TxIDChainHash(), spender.Attempt, rollback)
