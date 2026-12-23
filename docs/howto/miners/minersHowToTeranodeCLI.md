@@ -498,8 +498,8 @@ positions then stall the node: spends of them are refused, block validation cann
 cannot judge, and block assembly fails to load such an unmined transaction. A node starting from
 nothing needs no conversion and starts at `lanes` directly; on utxoset, run `prepare-lane-schema`
 before that first start. It runs the
-`audit-lane-coverage` scan over the whole store. On Aerospike it converts only a store synced from
-genesis at `shadow`, where every record already holds its lane position, and records an empty
+`audit-lane-coverage` scan over the whole store. On Aerospike it converts a store that holds records only if
+it was synced from genesis at `shadow`, where every record already holds its lane position, and records an empty
 conversion segment at the best block. Reset a node whose Aerospike store was seeded or holds records
 written at `off`: this build cannot convert it. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
