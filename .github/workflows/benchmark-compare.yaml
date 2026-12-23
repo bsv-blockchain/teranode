@@ -282,6 +282,12 @@ jobs:
           # The anchored lists of the group's other parts, joined into one alternation; empty
           # (skip nothing) for a group that is not split.
           BENCH_SKIP: ${{ matrix.bench_skip && join(matrix.bench_skip, '|') || '' }}
+          # Both sides' binaries are children of this shell, so testcontainers gives them one
+          # session and the second side reuses the first side's reaper. When the two sides pin
+          # different testcontainers versions, the older one does not recognise the newer ryuk
+          # image as its reaper and deadlocks waiting for it. The packages that start containers
+          # stop them in TestMain, so nothing needs the reaper here.
+          TESTCONTAINERS_RYUK_DISABLED: "true"
         run: |
 
           # $1: pr or main, the binaries to run; $2: that side's source root; $3: output file.
