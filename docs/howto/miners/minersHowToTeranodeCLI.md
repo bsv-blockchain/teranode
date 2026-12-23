@@ -34,7 +34,7 @@ Usage: teranode-cli <command> [options]
     loadunminedbench     Benchmark loadUnminedTransactions with CPU and memory profiling
     logs                 Interactive log viewer with filtering and search
     monitor              Live TUI dashboard for monitoring node status
-    prepare-lane-schema  Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)
+    prepare-lane-schema  Install the UTXO store's lane columns, empty (node must be stopped)
     reconsiderblock      Reconsider a block that was previously marked as invalid
     remainderbench       Benchmark processRemainderTransactionsAndDequeue with CPU and memory profiling
     resetblockassembly   Reset block assembly state
@@ -133,9 +133,9 @@ Usage: teranode-cli <command> [options]
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
-| `prepare-lane-schema`| Install the UTXO store's lane columns, empty,  | none                                                             |
-|                      | at lane migration step off (node must be       |                                                                  |
-|                      | stopped; run as the tables' owner)             |                                                                  |
+| `prepare-lane-schema`| Install the UTXO store's lane columns, empty   | none                                                             |
+|                      | (node must be stopped; run as the tables'      |                                                                  |
+|                      | owner)                                         |                                                                  |
 | `rewindblockchain`   | Rewind blockchain DB, UTXO store and subtree   | `--target-height` - Height to rewind to (default: Block Assembly's saved height) |
 |                      | blobs to Block Assembly's persisted height     | `--dry-run` - Report the plan without modifying any store        |
 |                      | (DESTRUCTIVE - node must be stopped)           | `--assume-yes` - Skip the interactive confirmation               |
@@ -520,7 +520,8 @@ It converts only an Aerospike or utxoset UTXO store, so only those reach strict 
 switch a converted node to the SQL or pebble UTXO store. Pebble cannot write lane positions, so a
 converted node refuses it at startup. SQL starts, but does not support the lock block assembly's
 running cap takes on transactions over the cap under strict lane input, so every such lock fails.
-`utxostore_laneMigration=lanes` runs only on Aerospike and refuses any other store at startup.
+`utxostore_laneMigration=lanes` runs only on Aerospike and utxoset, and refuses any other store at
+startup.
 
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment

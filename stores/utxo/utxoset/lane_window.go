@@ -35,12 +35,27 @@ SELECT created_height, txid FROM tx_body
  LIMIT $4`
 
 	// laneWindowCarrySQL pages through tx_body_carry, the bodies of transactions that waited
-	// longer than the body horizon, which the design reads with the window.
+	// longer than the body horizon, which the design reads with the window. A body is carried before
+	// its partition drops, so one the tx_body read returns from height $2 up is left out.
 	laneWindowCarrySQL = `
-SELECT txid FROM tx_body_carry
- WHERE txid > $1::bytea
- ORDER BY txid
- LIMIT $2`
+SELECT c.txid FROM tx_body_carry c
+ WHERE c.txid > $1::bytea
+   AND NOT EXISTS (
+     SELECT 1
+       FROM tx_ident i
+      CROSS JOIN LATERAL (
+        SELECT 1
+          FROM tx_body b
+         WHERE b.created_height = i.created_height
+           AND b.txid = i.txid
+        OFFSET 0
+      ) AS b
+      WHERE i.leaf = (get_byte(c.txid, 0) & 7)::smallint
+        AND i.txid = c.txid
+        AND i.created_height >= $2::int
+     OFFSET 0)
+ ORDER BY c.txid
+ LIMIT $3`
 
 	// laneWindowIdentSQL reads the identity rows of one leaf's transactions: what a reload from the
 	// window reads for each one, its position, fee, size, parents and off_chain_since (the unmined
@@ -78,7 +93,8 @@ type laneWindowRow struct {
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
 // ReadLaneWindow reads block assembly's restart window: every tx_body row created at or above
-// w.FromHeight, then every tx_body_carry row, and one tx_ident read per transaction. A row with no
+// w.FromHeight, then every other tx_body_carry row, and one tx_ident read per transaction. A
+// partition dropped between the two reads can return a carried transaction twice. A row with no
 // identity row is Missing. A record w.Wants comes with its parents and the blocks it is mined in. It
 // needs lane_position on tx_ident.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
@@ -143,7 +159,7 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 	for {
 		page = page[:0]
 
-		rows, err := s.pool.Query(ctx, laneWindowCarrySQL, lastCarry, laneWindowPage)
+		rows, err := s.pool.Query(ctx, laneWindowCarrySQL, lastCarry, from, laneWindowPage)
 		if err != nil {
 			return st, errors.NewStorageError("[utxoset] read tx_body_carry for the restart window", err)
 		}
