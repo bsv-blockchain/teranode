@@ -113,10 +113,10 @@ func (h *txMapHold) release() {
 	}
 
 	g.holds--
-	last := g.holds == 0 && g.empty != nil
+	waiting := g.empty != nil
 	r.mu.Unlock()
 
-	if last {
+	if waiting {
 		r.emptyReleased(g)
 	}
 }
@@ -137,8 +137,7 @@ func (h *txMapHold) gone() bool {
 	return h.generation.gone.Load()
 }
 
-// emptyReleased runs the empty left on g, unless g has ended, or has a new holder, since the release
-// that asked for it.
+// emptyReleased runs the empty left on g, unless g has ended or is held.
 func (r *txMapReaders) emptyReleased(g *txMapGeneration) {
 	r.op.Lock()
 	defer r.op.Unlock()

@@ -117,6 +117,9 @@ func TestDiskTxMapStats_CoversBothHalves(t *testing.T) {
 	stp.diskTxMapHeld = []*DiskTxMap{stp.diskTxMapShadow}
 	require.Equal(t, combined.IndexMemBytes+shadow.IndexMemBytes, stp.diskTxMapStats().IndexMemBytes,
 		"a retired map still held keeps its index memory")
+
+	stp.closeHeldDiskTxMaps()
+	require.Empty(t, stp.diskTxMapHeld, "a closed map is forgotten")
 }
 
 // resetSubtreeState swaps a pair — currentTxMap with its shadow, or the two

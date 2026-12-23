@@ -8695,7 +8695,7 @@ func (stp *SubtreeProcessor) finishReorgDiskTxMaps() {
 
 	if rolledBack {
 		// no map the failed reorg filled is kept: its requests are abandoned with it
-		stp.closeRetiredDiskTxMaps(true)
+		stp.closeRetiredDiskTxMaps(false)
 		stp.closeHeldDiskTxMaps()
 
 		return

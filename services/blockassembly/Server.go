@@ -1708,7 +1708,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	if ok, _ := ba.subtreeStore.Exists(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree); ok {
 		// a meta is built on this path for the stored set: with no build to come the parent map is given
 		// back before the updates below, which can be slow
-		if !metaApplicable || ba.storedSet == nil {
+		if ba.storedSet == nil {
 			subtreeRequest.ReleaseParentTxMap()
 		}
 

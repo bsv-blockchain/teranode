@@ -315,6 +315,13 @@ func TestTxMapReaders_SupersededOnlyWhenEmptiedWhileHeld(t *testing.T) {
 			stp.disableCurrentTxMapPool = true
 			require.NoError(t, stp.resetSubtreeState(true))
 		}},
+		{name: "held after the map was emptied and filled again", act: func(t *testing.T, stp *SubtreeProcessor, req NewSubtreeRequest) {
+			commit(t, stp)
+			commit(t, stp)
+			require.True(t, req.Superseded())
+
+			*req.parents = *stp.holdParentTxMap(stp.currentTxMap)
+		}},
 		{name: "emptied while held, then released twice", want: true, act: func(t *testing.T, stp *SubtreeProcessor, req NewSubtreeRequest) {
 			commit(t, stp)
 			commit(t, stp)
@@ -338,28 +345,38 @@ func TestTxMapReaders_SupersededOnlyWhenEmptiedWhileHeld(t *testing.T) {
 func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.T) {
 	initPrometheusMetrics()
 
-	stp, _, _ := newTxMapReaderProcessor(t, true, 0)
-	held := stp.diskTxMap
-	hold := stp.holdParentTxMap(held)
+	for _, earlier := range []bool{false, true} {
+		t.Run(fmt.Sprintf("earlier failure pending %t", earlier), func(t *testing.T) {
+			stp, _, _ := newTxMapReaderProcessor(t, true, 0)
+			held := stp.diskTxMap
+			hold := stp.holdParentTxMap(held)
 
-	commit(t, stp)
-	sealDir(t, held.basePaths[0])
-	held.recordErr(errors.NewStorageError("an earlier read failed"))
-	held.recordCloseWarn(errors.NewStorageError("an earlier close failed"))
+			commit(t, stp)
+			sealDir(t, held.basePaths[0])
+			held.recordCloseWarn(errors.NewStorageError("an earlier close failed"))
 
-	counter := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_deferred")
-	warnings := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_clear")
-	before, warningsBefore := testutil.ToFloat64(counter), testutil.ToFloat64(warnings)
+			if earlier {
+				held.recordErr(errors.NewStorageError("an earlier read failed"))
+			}
 
-	hold.release()
+			counter := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_deferred")
+			warnings := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_clear")
+			before, warningsBefore := testutil.ToFloat64(counter), testutil.ToFloat64(warnings)
 
-	require.Equal(t, before+1, testutil.ToFloat64(counter))
-	require.Equal(t, warningsBefore+1, testutil.ToFloat64(warnings))
-	require.NoError(t, held.TakeErr())
-	require.NoError(t, stp.diskTxMapErr())
-	require.Equal(t, 1, held.Length(), "a failed rotation leaves the entries")
-	require.False(t, NewSubtreeRequest{parents: hold}.Superseded())
-	require.Error(t, stp.resetSubtreeState(true), "the populated half is not installed")
+			hold.release()
+
+			require.Equal(t, before+1, testutil.ToFloat64(counter))
+			require.Equal(t, warningsBefore+1, testutil.ToFloat64(warnings))
+			require.NoError(t, held.TakeErr())
+			require.Equal(t, 1, held.Length(), "a failed rotation leaves the entries")
+			require.False(t, NewSubtreeRequest{parents: hold}.Superseded())
+
+			held.recordCloseWarn(errors.NewStorageError("an earlier close failed"))
+			require.Error(t, stp.resetSubtreeState(true), "the populated half is not installed")
+			require.Error(t, held.TakeErr(), "the processor's own clear leaves its failure for the processor")
+			require.NoError(t, held.TakeCloseWarn(), "the processor's own clear reports a close warning")
+		})
+	}
 }
 
 // Between the last release and the empty it asks for, the map can be claimed again or taken back by
