@@ -147,7 +147,7 @@ func (r *txMapReaders) emptyReleased(g *txMapGeneration) {
 
 	var empty func(later bool)
 
-	if r.current == g && g.holds == 0 {
+	if g.holds == 0 {
 		empty, g.empty = g.empty, nil
 	}
 

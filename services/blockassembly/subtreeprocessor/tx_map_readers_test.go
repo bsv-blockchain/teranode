@@ -8,6 +8,7 @@ import (
 	"time"
 
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -343,17 +344,47 @@ func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.
 
 	commit(t, stp)
 	sealDir(t, held.basePaths[0])
+	held.recordErr(errors.NewStorageError("an earlier read failed"))
+	held.recordCloseWarn(errors.NewStorageError("an earlier close failed"))
 
 	counter := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_deferred")
-	before := testutil.ToFloat64(counter)
+	warnings := prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("clearCurrentTxMapShadow_clear")
+	before, warningsBefore := testutil.ToFloat64(counter), testutil.ToFloat64(warnings)
 
 	hold.release()
 
 	require.Equal(t, before+1, testutil.ToFloat64(counter))
+	require.Equal(t, warningsBefore+1, testutil.ToFloat64(warnings))
+	require.NoError(t, held.TakeErr())
 	require.NoError(t, stp.diskTxMapErr())
 	require.Equal(t, 1, held.Length(), "a failed rotation leaves the entries")
 	require.False(t, NewSubtreeRequest{parents: hold}.Superseded())
 	require.Error(t, stp.resetSubtreeState(true), "the populated half is not installed")
+}
+
+// Between the last release and the empty it asks for, the map can be claimed again or taken back by
+// the processor: the empty must not run then.
+func TestTxMapReaders_ALastReleaseOvertakenDoesNotEmpty(t *testing.T) {
+	for name, overtake := range map[string]func(r *txMapReaders){
+		"by a new claim":    func(r *txMapReaders) { r.hold() },
+		"by the processor":  func(r *txMapReaders) { r.end() },
+		"by a cancellation": func(r *txMapReaders) { r.cancelEmpty() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &txMapReaders{}
+			emptied := false
+
+			hold := r.hold()
+			require.False(t, r.emptyWhenUnused(func(bool) { emptied = true }))
+
+			// the release has counted down and not yet asked for the empty
+			hold.generation.holds--
+
+			overtake(r)
+			r.emptyReleased(hold.generation)
+			require.False(t, emptied)
+		})
+	}
 }
 
 // Releases from storage workers race the processor's moves; run with -race.

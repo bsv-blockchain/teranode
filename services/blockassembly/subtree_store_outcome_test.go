@@ -1872,6 +1872,10 @@ func TestSubtreeStoreQueued_MapEmptiedBeforeTheSlowWrite(t *testing.T) {
 	}{
 		{name: "meta write", metaStored: true},
 		{
+			name:     "meta write of an existing subtree without one",
+			existing: []fileformat.FileType{fileformat.FileTypeSubtree}, storedSet: true, metaStored: true,
+		},
+		{
 			name:     "DAH update of an existing subtree",
 			existing: []fileformat.FileType{fileformat.FileTypeSubtree},
 			heldDAH:  fileformat.FileTypeSubtree,
