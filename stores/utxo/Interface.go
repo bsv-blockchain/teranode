@@ -395,6 +395,7 @@ type CreateOptions struct {
 	// lane position other than the one the create carries, which the create records on the record
 	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
 	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
+	// A store may record a long list as owing every input (OwedSlotMoves.All).
 	// A pointer, so this struct stays in its size class (TestCreateOptionsSize). Only
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32

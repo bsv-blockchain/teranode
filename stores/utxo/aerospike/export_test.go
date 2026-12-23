@@ -313,6 +313,15 @@ func SetSentinelRowTimeout(d time.Duration) (restore func()) {
 	return func() { sentinelRowTimeout = was }
 }
 
+// SetMaxSlotMovesOwed lowers the most owed slot moves a create records as input indexes, and
+// returns the restore.
+func SetMaxSlotMovesOwed(n int) (restore func()) {
+	old := maxSlotMovesOwed
+	maxSlotMovesOwed = n
+
+	return func() { maxSlotMovesOwed = old }
+}
+
 // SetMaxBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
 func SetMaxBatchKeys(n int) (restore func()) {
 	old := maxBatchKeys

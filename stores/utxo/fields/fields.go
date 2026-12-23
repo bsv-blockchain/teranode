@@ -148,9 +148,16 @@ const (
 	// validator's lane position when its create was written (utxo.AdoptedLanePosition). Only a
 	// create that adopted or found such a slot writes it, in the same write as the record, so a
 	// record without a race has no such bin. Whoever moves a listed slot to the record's own
-	// position removes its index, and the bin goes with the last one (utxo.SlotLaneRewriter).
+	// position removes its index, and the bin goes with the last one (utxo.SlotLaneRewriter). A
+	// create with more moves than it keeps indexes for writes [SlotMovesOwedEveryInput] instead.
 	SlotMovesOwed FieldName = "slotMovesOwed"
 )
+
+// SlotMovesOwedEveryInput is the one entry of a SlotMovesOwed list that owes every input's move. A
+// validation that saw every input's slot right removes it, as does the conversion; the pruner moves
+// the slot it checked and leaves it. A negative entry is no input index, so a build that does not
+// know it reads no debt.
+const SlotMovesOwedEveryInput = -1
 
 // String returns the string representation of the FieldName.
 // This method implements the Stringer interface, allowing FieldName

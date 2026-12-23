@@ -1646,7 +1646,7 @@ func spendWaveGrouped(ctx context.Context, bound time.Duration, multi MultiSpend
 
 			// One batch for the whole call, nothing with no race. A failed rewrite is counted by the
 			// store and changes no result.
-			_ = SendSlotLaneRewrites(callCtx, multi, rewrites)
+			_, _ = SendSlotLaneRewrites(callCtx, multi, rewrites)
 
 			cancel()
 		}

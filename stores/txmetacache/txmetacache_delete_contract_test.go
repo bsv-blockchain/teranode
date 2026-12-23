@@ -399,8 +399,8 @@ type waitBoundedStore struct {
 
 func (b *waitBoundedStore) SpendWaitTimeout() time.Duration { return b.wait }
 
-func (b *waitBoundedStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
-	return lane.Pack(4, 4), nil, nil
+func (b *waitBoundedStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, utxo.OwedSlotMoves, error) {
+	return lane.Pack(4, 4), utxo.OwedSlotMoves{}, nil
 }
 
 // TestTxMetaCache_SpendWaitTimeout_ComesFromTheWrappedStore pins that a create-first rollback sees

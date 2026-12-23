@@ -378,7 +378,7 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 type batchStoreLanes struct {
 	position uint64
 	parents  []uint64
-	owed     []uint32
+	owed     utxo.OwedSlotMoves
 }
 
 // newBatchStoreLanes is the lanes a create carries, nil when it has neither its own position nor
@@ -426,29 +426,28 @@ func (b *BatchStoreItem) longParentLanes() []uint64 {
 	return nil
 }
 
-// slotMovesOwed is the input indexes whose slot moves the item's create records as owed, nil for
-// none.
-func (b *BatchStoreItem) slotMovesOwed() []uint32 {
+// slotMovesOwed is the slot moves the item's create records as owed.
+func (b *BatchStoreItem) slotMovesOwed() utxo.OwedSlotMoves {
 	if b.lanes == nil {
-		return nil
+		return utxo.OwedSlotMoves{}
 	}
 
 	return b.lanes.owed
 }
 
-// maxSlotMovesOwed is the most owed slot moves a create records: the bin limit over the largest
-// input index, a 5-byte msgpack integer. A longer list is left off; the create's own moves still
-// run, and a slot they miss is repaired only by a later validation of the transaction. A variable
-// only so a test can lower it.
+// maxSlotMovesOwed is the most owed slot moves a create records as input indexes: the bin limit
+// over the largest input index, a 5-byte msgpack integer. A longer list is recorded as owing every
+// input. A variable only so a test can lower it.
 var maxSlotMovesOwed = parentLanePositionsBinLimit / 5
 
-// validSlotMovesOwed is owed when it fits under maxSlotMovesOwed, nil otherwise or when empty.
-func validSlotMovesOwed(owed []uint32) []uint32 {
-	if len(owed) == 0 || len(owed) > maxSlotMovesOwed {
-		return nil
+// validSlotMovesOwed is owed as a create records it: the indexes, or every input when there are
+// more than maxSlotMovesOwed.
+func validSlotMovesOwed(owed []uint32) utxo.OwedSlotMoves {
+	if len(owed) > maxSlotMovesOwed {
+		return utxo.OwedSlotMoves{All: true}
 	}
 
-	return owed
+	return utxo.OwedSlotMoves{Inputs: owed}
 }
 
 // parentLanePositionsBinLimit bounds the parentLanePos bin, in bytes, well under the server's write
@@ -496,7 +495,7 @@ func withParentLanes(bins [][]*aerospike.Bin, item *BatchStoreItem) ([][]*aerosp
 		bins[0] = append(bins[0], bin)
 	}
 
-	if owed := item.slotMovesOwed(); owed != nil {
+	if owed := item.slotMovesOwed(); !owed.None() {
 		bins[0] = append(bins[0], slotMovesOwedBin(owed))
 	}
 

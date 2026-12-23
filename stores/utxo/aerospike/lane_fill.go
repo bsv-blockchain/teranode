@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -279,7 +280,7 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 			}
 		}
 
-		if owed := decodeSlotMovesOwed(bins[fields.SlotMovesOwed.String()]); len(owed) > 0 {
+		if owed := decodeSlotMovesOwed(bins[fields.SlotMovesOwed.String()]); !owed.None() {
 			if err = f.planOwedMoves(ctx, rec.Key, txid, binLanePosition(bins[fields.LanePosition.String()]), owed, &inputs, &plan, counts); err != nil {
 				return nil, nil, false, err
 			}
@@ -365,7 +366,7 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 		if len(p.stillOwed) == 0 {
 			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SlotMovesOwed.String(), nil)))
 		} else {
-			ops = append(ops, aerospike.PutOp(slotMovesOwedBin(p.stillOwed)))
+			ops = append(ops, aerospike.PutOp(slotMovesOwedBin(utxo.OwedSlotMoves{Inputs: p.stillOwed})))
 		}
 	}
 
@@ -761,11 +762,18 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 }
 
 // planOwedMoves makes, or on a dry run counts, each slot move the record lists as owed, and
-// settles each one that is done or has nothing left to do.
-func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid chainhash.Hash, own uint64, owed []uint32,
+// settles each one that is done or has nothing left to do. A record that owes every input has each
+// input's move made and counted, and is settled only when none is left to do.
+func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid chainhash.Hash, own uint64, owed utxo.OwedSlotMoves,
 	fi *fillInputs, plan *fillPlan, counts map[LaneFillCount]int64) error {
+	// A record that cannot be worked on counts the mark of every input once.
+	listed := int64(len(owed.Inputs))
+	if owed.All {
+		listed = 1
+	}
+
 	if !lane.Valid(own) {
-		counts[FillOwedNoPosition] += int64(len(owed))
+		counts[FillOwedNoPosition] += listed
 		return nil
 	}
 
@@ -776,11 +784,20 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 
 	switch {
 	case fi.externalMissing:
-		counts[FillOwedNoExternal] += int64(len(owed))
+		counts[FillOwedNoExternal] += listed
 		return nil
 	case len(inputs) == 0:
-		counts[FillOwedNoInputs] += int64(len(owed))
+		counts[FillOwedNoInputs] += listed
 		return nil
+	}
+
+	indexes := owed.Inputs
+
+	if owed.All {
+		indexes = make([]uint32, len(inputs))
+		for i := range indexes {
+			indexes[i] = uint32(i) //nolint:gosec // an input index fits
+		}
 	}
 
 	type owedRead struct {
@@ -796,11 +813,11 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 	)
 
 	// Every replica is read: a parent a migrating replica answers as not found would settle the
-	// move for good. Owed moves are few, so the wider read costs little.
+	// move for good. Only a record left by a race owes moves, so the wider read costs little overall.
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeAP = aerospike.ReadModeAPAll
 
-	for _, in := range owed {
+	for _, in := range indexes {
 		if int(in) >= len(inputs) {
 			counts[FillOwedBadInput]++
 			kept = append(kept, in)
@@ -888,15 +905,10 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 				landed[i] = true
 			}
 		} else {
-			for start := 0; start < len(moves); start += maxBatchKeys {
-				end := min(start+maxBatchKeys, len(moves))
+			var mErr error
 
-				chunk, mErr := f.s.moveSlots(ctx, moves[start:end])
-				if mErr != nil {
-					return mErr
-				}
-
-				copy(landed[start:end], chunk)
+			if landed, mErr = f.s.moveSlots(ctx, moves); mErr != nil {
+				return mErr
 			}
 		}
 
@@ -911,7 +923,8 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 		}
 	}
 
-	if settled > 0 {
+	// The mark of every input goes only with every move done, and is never narrowed to indexes.
+	if settled > 0 && (!owed.All || len(kept) == 0) {
 		plan.settle = true
 		plan.stillOwed = kept
 	}
