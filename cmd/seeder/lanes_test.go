@@ -967,6 +967,7 @@ func requireSeedRecords(t *testing.T, store blockchain_store.Store, tip chainhas
 // The stores lanes runs on take every record's position from the seed, the transactions that
 // span several records and the external-blob path included; utxoset first needs its lane columns.
 func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
+	useUtxoset := func(t *testing.T, s *settings.Settings) { s.UtxoStore.UtxoStore = utxosetURL(t, false) }
 	backends := map[string]func(t *testing.T, s *settings.Settings){
 		"aerospike": func(t *testing.T, s *settings.Settings) {
 			aerospikeURL, teardown, err := testAerospike.InitAerospikeContainer()
@@ -979,8 +980,10 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 			u.RawQuery = q.Encode()
 			s.UtxoStore.UtxoStore = u
 		},
-		"utxoset": func(t *testing.T, s *settings.Settings) {
-			s.UtxoStore.UtxoStore = utxosetURL(t, false)
+		"utxoset": useUtxoset,
+		"utxoset at lanes": func(t *testing.T, s *settings.Settings) {
+			useUtxoset(t, s)
+			s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		},
 		// The seeding route writes coins alone, with no identity row.
 		"utxoset seeding": func(t *testing.T, s *settings.Settings) {
@@ -1001,7 +1004,10 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 				if strings.HasPrefix(name, "utxoset") {
 					require.ErrorContains(t, err, "prepare-lane-schema")
 
-					store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, f.settings, f.settings.UtxoStore.UtxoStore)
+					// The schema is installed at off, since the store does not open at lanes without it.
+					atOff := *f.settings
+					atOff.UtxoStore.LaneMigration = settings.LaneMigrationOff
+					store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, &atOff, f.settings.UtxoStore.UtxoStore)
 					require.NoError(t, err)
 					require.NoError(t, store.PrepareLaneSchema(context.Background()))
 					require.NoError(t, store.Close(context.Background()))
