@@ -266,7 +266,7 @@ func TestHandleBlockNotification_SuppressesConsecutiveDuplicateTip(t *testing.T)
 
 	s, p2pClient := newGateTestServer(t, mockBlockchain)
 	p2pClient.peerID = mustNewPeerID(t)
-	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer"}}
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer", Addrs: []string{"/ip4/127.0.0.1/tcp/9905"}}}
 	s.notificationCh = make(chan *notificationMsg, 64)
 	s.AssetHTTPAddressURL = "http://asset.example"
 

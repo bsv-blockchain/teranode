@@ -11,6 +11,7 @@ import (
 	"time"
 
 	p2pMessageBus "github.com/bsv-blockchain/go-p2p-message-bus"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/p2p/p2p_api"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -56,13 +57,14 @@ type disconnectCapableClient struct {
 	MockServerP2PClient
 	mu           sync.Mutex
 	disconnected []peer.ID
+	err          error
 }
 
 func (d *disconnectCapableClient) DisconnectPeer(_ context.Context, pid peer.ID) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.disconnected = append(d.disconnected, pid)
-	return nil
+	return d.err
 }
 
 func TestExtractIPFromMultiaddr(t *testing.T) {
@@ -315,6 +317,15 @@ func TestServer_DisconnectPeer_RemovesPeer(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.Success)
 	require.Equal(t, 0, reg.Count())
+
+	// A failed close is reported, and the peer still leaves the registry.
+	reg.Register(&blockchain.PeerInfo{ID: pid.String()})
+	s.P2PClient = &disconnectCapableClient{err: errors.NewServiceError("close failed")}
+	resp, err = s.DisconnectPeer(context.Background(), &p2p_api.DisconnectPeerRequest{PeerId: pid.String()})
+	require.NoError(t, err)
+	require.False(t, resp.Success)
+	require.Contains(t, resp.Error, "close failed")
+	require.Equal(t, 0, reg.Count())
 }
 
 func TestServer_DisconnectPeer_InvalidPeerID(t *testing.T) {
@@ -333,7 +344,7 @@ func TestDisconnectBannedPeerByID_UsesNetworkDisconnectWhenAvailable(t *testing.
 	client := &disconnectCapableClient{}
 	s.P2PClient = client
 
-	s.disconnectBannedPeerByID(context.Background(), pid, "test")
+	require.NoError(t, s.disconnectBannedPeerByID(context.Background(), pid, "test"))
 
 	require.Equal(t, []peer.ID{pid}, client.disconnected,
 		"ban path must sever the libp2p connection when the client supports it")

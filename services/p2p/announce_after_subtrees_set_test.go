@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	p2pMessageBus "github.com/bsv-blockchain/go-p2p-message-bus"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
@@ -50,6 +51,7 @@ func newAnnounceTestServer(t *testing.T, mockBlockchain *blockchain.Mock) (*Serv
 
 	s, p2pClient := newGateTestServer(t, mockBlockchain)
 	p2pClient.peerID = mustNewPeerID(t)
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer", Addrs: []string{"/ip4/127.0.0.1/tcp/9905"}}}
 	s.notificationCh = make(chan *notificationMsg, 64)
 	s.AssetHTTPAddressURL = "http://asset.example"
 
