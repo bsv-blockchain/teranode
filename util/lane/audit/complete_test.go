@@ -31,7 +31,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 		ParentsSampleMatch, ParentsSampleUnchecked, SlotPosition, SlotCheckpoint, SlotFrozen,
 		PageWithOwn, PageWithoutOwn, PageNoMaster, CoinWithPosition, JournalWithPosition,
 		CoverUnmined, CoverOffMain, CoverQueued, CoverCovered, CoverCoinQueued, CoverCoinSkipped,
-		BlocksWithRows, SlotConversionMarker, ParentsConversionMarker, ParentsNotNeededBodyless,
+		BlocksWithRows, SlotConversionMarker, ParentsConversionMarker, ParentsNotNeededBodyless, PartRecords, PartOrphan,
 	}
 	require.ElementsMatch(t, accepted, slices.Collect(maps.Keys(emptySegmentAccepts)), "the accepted set is pinned")
 
@@ -47,7 +47,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 		ParentsSampleUnread, PageMasterUnread, BlockIDsUnreadable,
 		CoinWithoutPosition, CoinInvalid, JournalWithoutPosition, JournalInvalid,
 		CoverNoOwn, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverNoRows, CoverMissed,
-		BlocksBeforeWalk, BlocksGap, BlocksGapMined,
+		BlocksBeforeWalk, BlocksGap, BlocksGapMined, ParentsPartsBroken, ParentsPartsUnread, PartMasterUnread,
 	}
 
 	for _, c := range refused {

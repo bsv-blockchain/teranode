@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -321,6 +323,72 @@ func TestDeleteComplete_HalfCompletedCascadeLeavesNoMineableRecord(t *testing.T)
 	store.SetExternalStore(healthy)
 	require.NoError(t, store.DeleteComplete(ctx, hash),
 		"a retry after a failed cascade must not error on the work the first attempt already did")
+}
+
+// A full delete removes the parts of a long parent list. With the creation lock held it leaves them,
+// and the next create of the transaction overwrites them.
+func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
+	ctx := context.Background()
+	tSettings := laneShadowTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	const limit = 2
+
+	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(limit))
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	seed := uint32(7_000)
+
+	for _, outputs := range []int{1, 2*batch + 3} {
+		for _, lockHeld := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d outputs, lock held %v", outputs, lockHeld), func(t *testing.T) {
+				seed += 10
+
+				child, _, want := wideChild(t, ctx, client, store, seed, 5, outputs)
+				opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed)))}
+				txid := child.TxIDChainHash()
+
+				_, _, err := store.SpendAndCreate(ctx, child, 101, opts...)
+				require.NoError(t, err)
+				requireLaneParts(t, client, store, child, limit, want)
+
+				lockKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txid, teranode_aerospike.LockRecordIndex))
+				require.NoError(t, err)
+
+				if lockHeld {
+					require.NoError(t, client.Put(nil, lockKey, aerospike.BinMap{"created_at": 1}))
+				}
+
+				require.NoError(t, store.DeleteComplete(ctx, txid))
+
+				exists, err := client.Exists(nil, masterRecordKey(t, store, txid))
+				require.NoError(t, err)
+				require.False(t, exists)
+
+				if !lockHeld {
+					requireNoLaneParts(t, client, store, txid, 0, 3)
+
+					return
+				}
+
+				for k := range 3 {
+					exists, err = client.Exists(nil, lanePartKey(t, store, txid, k))
+					require.NoError(t, err)
+					require.True(t, exists, "part %d is left for the holder of the lock", k)
+				}
+
+				require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 0), aerospike.BinMap{"stale": 1}))
+				_, err = client.Delete(nil, lockKey)
+				require.NoError(t, err)
+
+				_, _, err = store.SpendAndCreate(ctx, child, 101, append(opts, utxo.WithParentLanePositions(want))...)
+				require.NoError(t, err)
+				requireLaneParts(t, client, store, child, limit, want)
+			})
+		}
+	}
 }
 
 // TestDeleteComplete_AbsentChildrenAreSuccess exercises the cascade's documented

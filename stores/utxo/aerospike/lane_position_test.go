@@ -762,10 +762,9 @@ func laneParentRecordsCounted(t *testing.T, carried string) float64 {
 	return 0
 }
 
-// A parent list too long for the master record is left off it: the create stores the transaction
-// with its own position and counts its parents as not carried, rather than failing at shadow on a
-// wide transaction whose list would pass the server's write block.
-func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
+// A parent list too long for the master record is stored in part records beside it, and counts as
+// carried. A repair leaves it whole.
+func TestCreateStoresAParentListTooLongForTheRecordInParts(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
@@ -798,22 +797,31 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	require.NoError(t, err, "the create stores the transaction")
 	require.Equal(t, own, md.LanePosition)
 
-	_, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-	require.False(t, ok, "the list is left off the record")
+	requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 
 	v, ok := recordBin(t, client, store, child, 0, fields.LanePosition)
 	require.True(t, ok)
 	require.Equal(t, int(lane.ToSigned(own)), v, "the record keeps its own position")
 
-	require.Equal(t, notCarried+1, laneParentRecordsCounted(t, "no"), "the parents count as not carried")
-	require.Equal(t, carried, laneParentRecordsCounted(t, "yes"))
+	require.Equal(t, notCarried, laneParentRecordsCounted(t, "no"))
+	require.Equal(t, carried+1, laneParentRecordsCounted(t, "yes"), "the parents count as carried")
 
-	// A repair of the same list is left off too.
+	// A repair replaces the whole list in parts.
 	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
-		[][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}, nil))
+		[][]uint64{{lane.Pack(9, 6), lane.Pack(9, 7)}}, [][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}))
+	requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
 
+	// One whose held list is not the record's writes nothing.
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
+		[][]uint64{{lane.Pack(9, 8), lane.Pack(9, 9)}}, [][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}))
+	requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
+
+	// A repair to no list removes the parts.
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
+		[][]uint64{nil}, [][]uint64{{lane.Pack(9, 6), lane.Pack(9, 7)}}))
 	_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-	require.False(t, ok, "the repair wrote no list")
+	require.False(t, ok)
+	requireNoLaneParts(t, client, store, child.TxIDChainHash(), 0, 3)
 
 	// A list exactly at the bound is written whole.
 	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(2))
@@ -858,8 +866,7 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 		utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}))
 	require.NoError(t, err)
 
-	_, ok = recordBin(t, client, store, overStrict, 0, fields.ParentLanePositions)
-	require.False(t, ok, "the list is left off the record")
+	requireLaneParts(t, client, store, overStrict, 1, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 }
 
 // Through SpendAndCreate, the route the validator takes, a store with a position source spends with

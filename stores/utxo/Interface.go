@@ -387,8 +387,8 @@ type CreateOptions struct {
 	// or a path that reads no parents. Utxoset writes the list beside the inpoints when it holds
 	// one valid position per distinct parent and the row stores inpoints. Aerospike writes its
 	// parentLanePos bin when every entry is valid, without checking the length against the parent
-	// count, and leaves a list too long for the record off. The SQL column is installed and not
-	// written in this build. A store never reads a parent to fill it.
+	// count, and stores a list too long for the record in part records. The SQL column is
+	// installed and not written in this build. A store never reads a parent to fill it.
 	ParentLanePositions []uint64
 
 	// SlotMovesOwed is the input indexes whose parent slot names this record's transaction at a

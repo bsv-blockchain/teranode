@@ -37,7 +37,6 @@ const (
 const (
 	FillCopyWritten          LaneFillCount = "parent copy: written"
 	FillCopySentinel         LaneFillCount = "parent copy: written, with lane 255 position 1 for each parent whose record is gone"
-	FillCopyTooMany          LaneFillCount = "parent copy: not filled, more distinct parents than the bin holds"
 	FillCopyParentNoPosition LaneFillCount = "parent copy: not filled, a parent's record holds no position"
 	FillCopyNoInputs         LaneFillCount = "parent copy: not filled, the record's inputs are not stored"
 	FillCopyExternalMissing  LaneFillCount = "parent copy: not filled, the record's external transaction is missing from the external store"
@@ -146,9 +145,10 @@ type LaneFillOptions struct {
 //   - on a master record that is not a coinbase and has no copy of its parents' positions, the copy,
 //     from the record's inputs and each parent's own position. A parent with no record gets lane 255
 //     position 1, as a spent slot does: legacy pruning deleted it, so it was mined long before. A
-//     copy is whole or absent: a parent without a position, too many parents for the bin, or no
-//     stored inputs leave it absent. A record stored without its inputs was mined below the
-//     checkpoint, and the audit counts it as needing none;
+//     copy is whole or absent: a parent without a position, or no stored inputs, leave it absent.
+//     A record stored without its inputs was mined below the checkpoint, and the audit counts it as
+//     needing none. A copy too long for the record is written in part records, before the marker
+//     that names them goes into the record (lane_parts.go);
 //   - each slot move a master record lists as owed: the parent's slot is moved to the record's own
 //     position, as the pruner moves it, and the move is settled. A move with nothing left to do (the
 //     parent gone, its output spent by another spender, or its slot already holding the record's
@@ -305,6 +305,14 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 		}
 	}
 
+	// The parts go before the record's write, so a marker never names a part that is not there. A run
+	// stopped between them leaves no bin, and a run again writes both.
+	if len(plan.copy) > maxParentLanePositions {
+		if err = f.s.writeParentLaneParts(&txid, plan.copy); err != nil {
+			return nil, nil, false, errors.NewStorageError("[lane fill] writing the parent copy of %s in parts", txid, err)
+		}
+	}
+
 	policy := util.GetAerospikeWritePolicy(f.s.settings, rec.Generation)
 	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
@@ -340,7 +348,11 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SpendingLanePositions.String(), p.slots)))
 	}
 
-	if p.copy != nil {
+	switch {
+	case len(p.copy) > maxParentLanePositions:
+		// The list itself is in the parts fillOnce wrote.
+		ops = append(ops, aerospike.PutOp(parentLaneMarkerBin(len(p.copy))))
+	case p.copy != nil:
 		bin, err := parentLanePositionsBin(p.copy)
 		if err != nil {
 			return nil, err
@@ -361,6 +373,8 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 }
 
 // apply returns bins as the record holds them after the plan's write, in the types a read returns.
+// A copy stored in parts stands here as the whole list, which is what the audit's tally judges, on
+// a dry run too, when there are no parts to read.
 func (p *fillPlan) apply(bins aerospike.BinMap) aerospike.BinMap {
 	out := maps.Clone(bins)
 
@@ -689,11 +703,6 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 			seen[h] = struct{}{}
 			parents = append(parents, h)
 		}
-	}
-
-	if len(parents) > maxParentLanePositions {
-		counts[FillCopyTooMany]++
-		return nil
 	}
 
 	positions, err := f.ownPositions(ctx, parents, aerospike.ReadModeAPOne)

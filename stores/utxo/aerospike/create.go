@@ -416,6 +416,16 @@ func (b *BatchStoreItem) parentLanes() []uint64 {
 	return b.lanes.parents
 }
 
+// longParentLanes is the item's parents' lane positions when there are more than one record holds
+// (maxParentLanePositions), so they are stored in parts, and nil otherwise.
+func (b *BatchStoreItem) longParentLanes() []uint64 {
+	if positions := b.parentLanes(); len(positions) > maxParentLanePositions {
+		return positions
+	}
+
+	return nil
+}
+
 // slotMovesOwed is the input indexes whose slot moves the item's create records as owed, nil for
 // none.
 func (b *BatchStoreItem) slotMovesOwed() []uint32 {
@@ -447,16 +457,16 @@ func validSlotMovesOwed(owed []uint32) []uint32 {
 // million distinct parents would fail its create at shadow and stall the block it is in.
 const parentLanePositionsBinLimit = 1 << 20
 
-// maxParentLanePositions is the most parent positions a create writes: the bin limit over the
-// largest packed position, a 9-byte msgpack integer. A variable only so a test can lower it.
+// maxParentLanePositions is the most parent positions one record's bin holds: the bin limit over the
+// largest packed position, a 9-byte msgpack integer. A longer list is stored in part records
+// (lane_parts.go). A variable only so a test can lower it.
 var maxParentLanePositions = parentLanePositionsBinLimit / 9
 
 // validParentLanes is positions when every one is a valid lane position, and nil otherwise, so a
 // parent read that found no position leaves the record without a parentLanePos bin rather than
-// with a zero in it. A list longer than maxParentLanePositions is nil too: the create stores the
-// transaction without it and counts its parents as not carried, rather than failing.
+// with a zero in it.
 func validParentLanes(positions []uint64) []uint64 {
-	if len(positions) == 0 || len(positions) > maxParentLanePositions {
+	if len(positions) == 0 {
 		return nil
 	}
 
@@ -470,13 +480,14 @@ func validParentLanes(positions []uint64) []uint64 {
 }
 
 // withParentLanes adds to the master record's bins the parentLanePos bin when the item carries its
-// parents' positions, and the slotMovesOwed bin when it records owed slot moves.
+// parents' positions, and the slotMovesOwed bin when it records owed slot moves. A list stored in
+// parts is left to storeExternallyWithLock, which writes the parts and then the marker.
 func withParentLanes(bins [][]*aerospike.Bin, item *BatchStoreItem) ([][]*aerospike.Bin, error) {
 	if len(bins) == 0 {
 		return bins, nil
 	}
 
-	if positions := item.parentLanes(); positions != nil {
+	if positions := item.parentLanes(); positions != nil && item.longParentLanes() == nil {
 		bin, err := parentLanePositionsBin(positions)
 		if err != nil {
 			return nil, err
@@ -622,6 +633,13 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
+		// A parent list over the limit is written in parts before the master record, which only the
+		// route under the creation lock does, so the transaction is external whatever its size.
+		longList := bItem.longParentLanes() != nil
+		if longList {
+			external = true
+		}
+
 		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), bItem.createdAfter, arena) // false is to say this is a normal record, not external.
 		if err == nil {
 			binsToStore, err = withParentLanes(binsToStore, bItem)
@@ -638,8 +656,8 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 
 		start = stat.NewStat("GetBinsToStore").AddTime(start)
 
-		if len(binsToStore) > 1 {
-			// This tx splits into multiple records and is persisted by a goroutine
+		if len(binsToStore) > 1 || longList {
+			// This tx splits into multiple records, or stores its parent list in parts, and is persisted by a goroutine
 			// that outlives sendStoreBatch (and the per-batch arena). Rebuild its
 			// bins with heap-owned backing (nil arena) so the deferred arena reset
 			// cannot corrupt the bytes the goroutine still references.
@@ -1346,6 +1364,11 @@ func isFilteredOut(err error) bool {
 // attemptTokenLength is the length in bytes of a create-first attempt token.
 const attemptTokenLength = 16
 
+// afterParentLanePartsWritten and afterParentLaneMasterWritten, when set, run after a create that
+// stores its parent list in parts has written them, and after it has written the master record. An
+// error stops the create there. Nil outside tests.
+var afterParentLanePartsWritten, afterParentLaneMasterWritten func() error
+
 // afterChildAdoptionFailure, when set, runs after adoptSurvivingChildren fails and before the create
 // returns. It is nil outside tests, which use it to act as a concurrent roll-forward of the master
 // that the failed create has already published.
@@ -1567,8 +1590,10 @@ func (s *Store) storeExternallyWithLock(
 		defer func() { <-s.externalStoreSem }()
 	}
 
-	// Acquire lock FIRST to prevent duplicate work
-	lockKey, lockToken, err := s.acquireLock(bItem.txHash, len(binsToStore))
+	longList := bItem.longParentLanes()
+
+	// Acquire lock FIRST to prevent duplicate work. Its life covers the parts beside the records.
+	lockKey, lockToken, err := s.acquireLock(bItem.txHash, len(binsToStore)+parentLanePartCount(len(longList)))
 	if err != nil {
 		// A held lock means another attempt is writing the records, or an earlier
 		// attempt's release failed and the lock waits out its TTL. Either way this
@@ -1624,7 +1649,23 @@ func (s *Store) storeExternallyWithLock(
 		return
 	}
 
-	if s.masterRollingBack(bItem.txHash) {
+	// writeParts is whether this call stores the parent list in parts: it is over the limit and there
+	// is no master record, which keeps whatever list it was written with.
+	var rollingBack, writeParts bool
+
+	if longList == nil {
+		rollingBack = s.masterRollingBack(bItem.txHash)
+	} else {
+		master, readErr := s.recoveryMasterState(bItem.txHash)
+		if readErr != nil {
+			bItem.complete(errors.NewStorageError("[%s] reading the master record of %s", funcName, bItem.txHash.String(), readErr))
+			return
+		}
+
+		rollingBack, writeParts = master.rollingBack, master.absent
+	}
+
+	if rollingBack {
 		bItem.complete(errors.NewTxExistsError("transaction already exists: %s", bItem.txHash))
 		return
 	}
@@ -1640,6 +1681,24 @@ func (s *Store) storeExternallyWithLock(
 	}
 
 	prometheusTxMetaAerospikeMapSetExternal.Observe(float64(time.Since(timeStart).Microseconds()) / 1_000_000)
+
+	// The parts go before the master, so a master that holds the marker has every part it names. A
+	// stop here leaves parts with no master, which the next create of the transaction replaces.
+	if writeParts {
+		if err := s.writeParentLaneParts(bItem.txHash, longList); err != nil {
+			bItem.complete(errors.NewStorageError("[%s] writing the parent lane positions of %s", funcName, bItem.txHash.String(), err))
+			return
+		}
+
+		if afterParentLanePartsWritten != nil {
+			if err := afterParentLanePartsWritten(); err != nil {
+				bItem.complete(err)
+				return
+			}
+		}
+
+		binsToStore[0] = append(binsToStore[0], parentLaneMarkerBin(len(longList)))
+	}
 
 	// Create Aerospike records
 	batchRecords := make([]aerospike.BatchRecordIfc, len(binsToStore))
@@ -1674,7 +1733,10 @@ func (s *Store) storeExternallyWithLock(
 
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
-	if err := s.batchOperate(batchPolicy, batchRecords); err != nil {
+	// A batch of one record answers with that record's own error. For a one-page transaction that is
+	// external for its parent list, an existing master is the recovery path below, not a failed batch.
+	err = s.batchOperate(batchPolicy, batchRecords)
+	if err != nil && !(longList != nil && len(batchRecords) == 1 && isKeyExists(batchRecords[0].BatchRec().Err)) {
 		failErr := errors.NewStorageError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
 		if isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
 			bItem.complete(createMayHaveCommittedError(failErr))
@@ -1687,6 +1749,13 @@ func (s *Store) storeExternallyWithLock(
 
 	// Check results - KEY_EXISTS_ERROR means recovery (completing previous attempt)
 	masterCreated, alreadyPresent, failed := classifyCreateBatchResults(batchRecords)
+
+	if masterCreated && writeParts && afterParentLaneMasterWritten != nil {
+		if err := afterParentLaneMasterWritten(); err != nil {
+			bItem.complete(createMayHaveCommittedError(err))
+			return
+		}
+	}
 
 	for _, idx := range alreadyPresent {
 		s.logger.Debugf("[%s] Record %d already exists for tx %s (completing previous attempt)", funcName, idx, bItem.txHash)

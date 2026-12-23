@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -11,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -31,7 +33,8 @@ import (
 //
 // fields.ParentLanePositions is the child's copy of its parents' positions: a list on the master
 // record of Aerospike integers, signed 64-bit, the packed value bit for bit (lane.ToSigned), so
-// lanes 128 to 255 are negative.
+// lanes 128 to 255 are negative. A list too long for the record is stored in part records, and the
+// bin holds a marker (lane_parts.go).
 
 // slotLanePositionSize is the bytes per output in the slot bin.
 const slotLanePositionSize = lane.PositionSize
@@ -122,8 +125,9 @@ func (s *Store) deadlineBatchPolicy(ctx context.Context) (*aerospike.BatchPolicy
 
 // ReadListLanes implements utxo.ListLaneReader: one batch read of the master record of each of txids
 // for its own lane position and its copy of its parents' positions, under ctx's deadline. A record
-// that is missing or cannot be read comes back with Read false. A copy that does not decode comes
-// back nil: a repair rewrites it only when the child's spends answer every parent's position.
+// that is missing or cannot be read comes back with Read false. A copy stored in parts is read
+// whole. A record whose copy cannot be read whole (readParentLaneLists) is logged and comes back with
+// Read false too, so it is never taken for one that holds none.
 func (s *Store) ReadListLanes(ctx context.Context, txids []chainhash.Hash) ([]utxo.StoredListLanes, error) {
 	stored := make([]utxo.StoredListLanes, len(txids))
 	if len(txids) == 0 {
@@ -152,6 +156,8 @@ func (s *Store) ReadListLanes(ctx context.Context, txids []chainhash.Hash) ([]ut
 		return nil, errors.NewStorageError("[ReadListLanes] reading %d records", len(txids), err)
 	}
 
+	values := make([]interface{}, len(txids))
+
 	for i, r := range records {
 		rec := r.BatchRec()
 		if rec.Err != nil || rec.Record == nil {
@@ -164,7 +170,21 @@ func (s *Store) ReadListLanes(ctx context.Context, txids []chainhash.Hash) ([]ut
 			stored[i].Own = lane.FromSigned(int64(p))
 		}
 
-		stored[i].Parents = anyLaneList(rec.Record.Bins[fields.ParentLanePositions.String()])
+		values[i] = rec.Record.Bins[fields.ParentLanePositions.String()]
+	}
+
+	lists, listErrs := s.parentLaneLists(ctx, txids, values)
+
+	for i := range stored {
+		if listErrs[i] != nil {
+			s.logger.Errorf("[ReadListLanes][%s] the record is left unread, its parent lane positions cannot be read whole: %v", txids[i].String(), listErrs[i])
+
+			stored[i] = utxo.StoredListLanes{}
+
+			continue
+		}
+
+		stored[i].Parents = lists[i]
 	}
 
 	return stored, nil
@@ -205,7 +225,8 @@ func ownLanePosition(own uint64) *aerospike.Expression {
 }
 
 // heldParentLanePositions is a filter that passes a record only while its parent lane-position bin
-// is exactly held, as parentLanePositionsBin writes it, or, for nil, while it has no such bin.
+// is exactly held, as parentLanePositionsBin writes it, or, for nil, while it has no such bin. A
+// record whose bin holds a marker passes neither.
 func heldParentLanePositions(held []uint64) *aerospike.Expression {
 	if held == nil {
 		return aerospike.ExpNot(aerospike.ExpBinExists(fields.ParentLanePositions.String()))
@@ -328,6 +349,9 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 // and not at all once it has passed. It is called only by a below-checkpoint list, for a child whose
 // copy turned out missing or wrong. A record whose write fails keeps the copy it had; the counter
 // says how many.
+//
+// A record whose new or held copy is stored in parts cannot take one filtered write; it is replaced
+// on its own, under the creation lock (replaceParentLaneList).
 func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error {
 	if len(txids) == 0 {
 		return nil
@@ -338,6 +362,12 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 	}
 
 	records := make([]aerospike.BatchRecordIfc, 0, len(txids))
+
+	// long are the records replaced on their own, and longWritten and longFailed what became of them.
+	var (
+		long                    []int
+		longWritten, longFailed int
+	)
 
 	for i := range txids {
 		// Every write goes through only while the record holds the own position the caller saw, so
@@ -353,17 +383,16 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 			continue
 		}
 
+		if len(parents[i]) > maxParentLanePositions || len(had) > maxParentLanePositions {
+			long = append(long, i)
+			continue
+		}
+
 		filter := aerospike.ExpAnd(ownLanePosition(own[i]), heldParentLanePositions(had))
 
 		writePolicy := aerospike.NewBatchWritePolicy()
 		writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 		writePolicy.FilterExpression = filter
-
-		// A copy too long for the record is not written, as a create leaves it off (validParentLanes).
-		if len(parents[i]) > maxParentLanePositions {
-			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
-			continue
-		}
 
 		bin, err := repairParentLanePositionsBin(parents[i])
 		if err != nil {
@@ -380,19 +409,44 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		records = append(records, aerospike.NewBatchWrite(writePolicy, key, aerospike.PutOp(bin)))
 	}
 
+	var longErr error
+
+	for _, i := range long {
+		var had []uint64
+		if i < len(held) {
+			had = held[i]
+		}
+
+		replaced, err := s.replaceParentLaneList(ctx, &txids[i], own[i], parents[i], had)
+
+		switch {
+		case err != nil:
+			longFailed++
+			longErr = errors.Join(longErr, err)
+		case replaced:
+			longWritten++
+		}
+	}
+
 	if len(records) == 0 {
+		utxo.CountLaneParentCopyRepairs(laneStoreName, longWritten, longFailed)
+
+		if longErr != nil {
+			return errors.NewStorageError("[RepairParentLanePositions] %d of %d parent lane copies not written", longFailed, len(long), longErr)
+		}
+
 		return nil
 	}
 
 	batchPolicy, err := s.deadlineBatchPolicy(ctx)
 	if err != nil {
-		utxo.CountLaneParentCopyRepairs(laneStoreName, 0, len(records))
+		utxo.CountLaneParentCopyRepairs(laneStoreName, longWritten, longFailed+len(records))
 		return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d parent lane copies", len(records), err)
 	}
 
 	err = s.batchOperate(batchPolicy, records)
 
-	written, failed := 0, 0
+	written, failed := longWritten, longFailed
 
 	for _, r := range records {
 		var aErr *aerospike.AerospikeError
@@ -414,11 +468,135 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		return errors.NewStorageError("[RepairParentLanePositions] writing %d parent lane copies", len(records), err)
 	}
 
+	if longErr != nil {
+		return errors.NewStorageError("[RepairParentLanePositions] %d of %d parent lane copies not written", failed, len(records)+len(long), longErr)
+	}
+
 	if failed > 0 {
-		return errors.NewStorageError("[RepairParentLanePositions] %d of %d parent lane copies not written", failed, len(records))
+		return errors.NewStorageError("[RepairParentLanePositions] %d of %d parent lane copies not written", failed, len(records)+len(long))
 	}
 
 	return nil
+}
+
+// replaceParentLaneList is RepairParentLanePositions for one record whose new or held copy is
+// stored in parts. Under the creation lock it reads the record's own position and whole copy, and
+// writes nothing, reporting false, when they are not own and held. Otherwise it replaces the copy
+// with parents: for a new copy in parts it removes the bin, writes the parts and then puts the
+// marker, each write of the master checked against its generation, so a stop on the way leaves no
+// copy and never a mixed one. Parts the new copy does not use are deleted.
+func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash, own uint64, parents, held []uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	// A bad position is refused before anything is removed.
+	for i, p := range parents {
+		if err := lane.CheckPosition(p); err != nil {
+			return false, errors.NewProcessingError("parent %d", i, err)
+		}
+	}
+
+	newParts, oldParts := 0, 0
+	if len(parents) > maxParentLanePositions {
+		newParts = parentLanePartCount(len(parents))
+	}
+
+	lockKey, lockToken, err := s.acquireLock(txid, 1+max(newParts, parentLanePartCount(len(held))))
+	if err != nil {
+		return false, err
+	}
+
+	defer func() {
+		if releaseErr := s.releaseLock(lockKey, lockToken); releaseErr != nil {
+			s.logger.Warnf("[RepairParentLanePositions][%s] failed to release the lock: %v", txid.String(), releaseErr)
+		}
+	}()
+
+	key, err := aerospike.NewKey(s.namespace, s.setName, txid[:])
+	if err != nil {
+		return false, errors.NewProcessingError("key for %s", txid.String(), err)
+	}
+
+	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.LanePosition.String(), fields.ParentLanePositions.String())
+	if aErr != nil {
+		return false, errors.NewStorageError("reading the record of %s", txid.String(), aErr)
+	}
+
+	current := lane.None
+	if p, ok := rec.Bins[fields.LanePosition.String()].(int); ok {
+		current = lane.FromSigned(int64(p))
+	}
+
+	value := rec.Bins[fields.ParentLanePositions.String()]
+
+	lists, listErrs := s.parentLaneLists(ctx, []chainhash.Hash{*txid}, []interface{}{value})
+	if listErrs[0] != nil {
+		return false, listErrs[0]
+	}
+
+	if current != own || (held == nil) != (value == nil) || !slices.Equal(lists[0], held) {
+		return false, nil
+	}
+
+	if count, _, marked, markerErr := pruner.ParentLaneMarker(value); marked && markerErr == nil {
+		oldParts = count
+	}
+
+	generation := rec.Generation
+
+	writeMaster := func(bin *aerospike.Bin) error {
+		policy := util.GetAerospikeWritePolicy(s.settings, generation)
+		policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
+		policy.RecordExistsAction = aerospike.UPDATE_ONLY
+		policy.Expiration = aerospike.TTLDontUpdate
+
+		written, aErr := s.client.Operate(policy, key, aerospike.PutOp(bin))
+		if aErr != nil {
+			return errors.NewStorageError("writing the parent lane positions of %s", txid.String(), aErr)
+		}
+
+		generation = written.Generation
+
+		return nil
+	}
+
+	if newParts == 0 {
+		bin, err := repairParentLanePositionsBin(parents)
+		if err != nil {
+			return false, err
+		}
+
+		if err := writeMaster(bin); err != nil {
+			return false, err
+		}
+
+		if err := s.deleteParentLaneParts(txid, 0, oldParts); err != nil {
+			return false, err
+		}
+
+		return true, nil
+	}
+
+	if value != nil {
+		if err := writeMaster(aerospike.NewBin(fields.ParentLanePositions.String(), nil)); err != nil {
+			return false, err
+		}
+	}
+
+	if err := s.writeParentLaneParts(txid, parents); err != nil {
+		return false, err
+	}
+
+	if err := s.deleteParentLaneParts(txid, newParts, oldParts); err != nil {
+		return false, err
+	}
+
+	if err := writeMaster(parentLaneMarkerBin(len(parents))); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // countLaneCheckpointSpends counts the outputs of a spend that carried lane.CheckpointSpender, on a

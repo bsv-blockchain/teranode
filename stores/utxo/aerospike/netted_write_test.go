@@ -305,6 +305,11 @@ func TestNettedListWrite(t *testing.T) {
 			require.True(t, store.ClaimableRecord(w.Txs[len(w.Txs)-1]))
 			require.False(t, store.ClaimableRecord(noOutputs), "a transaction with no outputs takes claims")
 
+			// Over the limit of inputs it takes the ordinary create, which alone writes a list in parts.
+			restore := teranode_aerospike.SetMaxParentLanePositions(0)
+			require.False(t, store.ClaimableRecord(w.Txs[len(w.Txs)-1]))
+			restore()
+
 			requireWavesInOrder(t, rec.calls)
 
 			for _, i := range []int{0, len(w.Txs) / 2, len(w.Txs) - 1} {

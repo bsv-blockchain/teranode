@@ -59,7 +59,8 @@ type LaneWindowRecord struct {
 	// utxoset's tx_body row with no tx_ident row, which the deep stamp deletes once a block is
 	// settled, or whose transaction was first seen in a block.
 	Missing bool
-	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
+	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record, or a part
+	// of a parent list too long for its record.
 	NotMaster bool
 	// Creating is an Aerospike record still mid create-first: its input spends are not confirmed, so
 	// the unmined reload leaves it out until recovery finalizes it. Its parents are not read.
@@ -77,11 +78,6 @@ type LaneWindowRecord struct {
 	// ParentLanePositions is the record's copy of its parents' lane positions, one per distinct parent
 	// in Tx.TxInpoints parent order, nil when the record has none.
 	ParentLanePositions []uint64
-
-	// ParentsNotCarried is set for a record whose parents were read and are more than the store
-	// carries positions for (Aerospike's create leaves the parent position bin off above about
-	// 116,500 distinct parents), so ParentLanePositions is nil by design rather than lost.
-	ParentsNotCarried bool
 
 	// Asked is set when the store asked LaneWindow.Wants about the record, and Answer is the lane
 	// index's answer Wants gave.

@@ -136,11 +136,12 @@ const (
 	// ParentLanePositions is the child's copy of its parents' lane positions: a
 	// list on the master record, one signed 64-bit lane position per distinct
 	// parent in TxInpoints parent order. A create with lane positions on writes
-	// it when the list it is given is not empty, every entry is a valid position
-	// and it holds at most maxParentLanePositions (about 116,500); a longer list
-	// is left off and its parents count as not carried. The store does not check
-	// the list's length against the parent count: the caller builds one position
-	// per distinct parent.
+	// it when the list it is given is not empty and every entry is a valid
+	// position. A list of more than maxParentLanePositions entries (about
+	// 116,500) is stored in part records, and this bin then holds the marker
+	// [0, parts, entries] (aerospike/lane_parts.go). The store does not check the
+	// list's length against the parent count: the caller builds one position per
+	// distinct parent.
 	ParentLanePositions FieldName = "parentLanePos"
 	// SlotMovesOwed is the slot moves a transaction's record still owes its parents: a list on
 	// the master record of the input indexes whose parent slot named the transaction at another

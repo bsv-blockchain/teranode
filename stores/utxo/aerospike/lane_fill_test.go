@@ -254,7 +254,6 @@ func TestFillLaneCoverage(t *testing.T) {
 	unfillable := map[teranode_aerospike.LaneFillCount]int64{
 		teranode_aerospike.FillSlotNoPosition:       1,
 		teranode_aerospike.FillCopyParentNoPosition: 2,
-		teranode_aerospike.FillCopyTooMany:          1,
 		teranode_aerospike.FillCopyNoInputs:         1,
 		teranode_aerospike.FillCopyExternalMissing:  1,
 	}
@@ -267,7 +266,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		want := map[teranode_aerospike.LaneFillCount]int64{
 			teranode_aerospike.FillSlotSpender:  3,
 			teranode_aerospike.FillSlotSentinel: 1,
-			teranode_aerospike.FillCopyWritten:  4,
+			teranode_aerospike.FillCopyWritten:  5,
 			teranode_aerospike.FillCopySentinel: 1,
 			teranode_aerospike.FillOwedMoved:    1,
 			teranode_aerospike.FillOwedSettled:  2,
@@ -283,7 +282,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		// The tally counts each record as the run would leave it.
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
 		require.Equal(t, int64(1), tally.Counts[audit.SlotConversionMarker], "the placeholder the fill writes")
-		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(3), tally.Counts[audit.ParentsMissing])
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsConversionMarker], "the orphan's copy")
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
 		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
@@ -318,7 +317,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.GreaterOrEqual(t, sentinelRows, 1, "the genesis row is written before its slot")
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
 		require.Equal(t, int64(1), tally.Counts[audit.SlotConversionMarker], "the placeholder the fill writes")
-		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(3), tally.Counts[audit.ParentsMissing])
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsConversionMarker], "the orphan's copy")
 		require.Equal(t, int64(1), tally.Counts[audit.ParentsNotNeededBodyless], "the body-less record")
 		require.Zero(t, tally.Counts[audit.ParentsConversionOut])
@@ -366,9 +365,11 @@ func TestFillLaneCoverage(t *testing.T) {
 		marker := int(lane.ToSigned(lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)))
 		require.Equal(t, []interface{}{marker}, copyOf(orphan), "a parent gone takes the conversion marker")
 
-		for _, tx := range []*bt.Tx{orphanUnpositioned, unpositionedChild, wide} {
+		for _, tx := range []*bt.Tx{orphanUnpositioned, unpositionedChild} {
 			require.Nil(t, copyOf(tx), "a copy that cannot be whole is left absent")
 		}
+
+		require.Equal(t, []interface{}{0, 2, 3}, copyOf(wide), "a copy over the bound is stored in parts")
 	})
 
 	t.Run("a repeat writes nothing", func(t *testing.T) {
@@ -1031,6 +1032,91 @@ func TestFillLaneCoverage(t *testing.T) {
 		_, owes := recordBin(t, client, store, owing, 0, fields.SlotMovesOwed)
 		require.False(t, owes, "and settled")
 	})
+}
+
+// The conversion gives a stored record whose list is over the limit its list in parts: nothing on a
+// dry run, and a run after one that stopped at the parts finishes it.
+func TestFillLaneCoverageStoresALongParentListInParts(t *testing.T) {
+	tSettings := laneShadowTestSettings(t)
+	client, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
+
+	const limit = 2
+
+	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(limit))
+
+	child, _, want := wideChild(t, ctx, client, store, 9_000, 5, 1)
+	txid := child.TxIDChainHash()
+	_, err := store.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, 9_000)))
+	require.NoError(t, err)
+
+	partitions := make([]int, 4096)
+	for i := range partitions {
+		partitions[i] = i
+	}
+
+	fill := func(dryRun bool) (*audit.Tally, *teranode_aerospike.LaneFillReport, error) {
+		chain := audit.NewChain(nil, 0)
+		chain.Namespace = &audit.Namespace{}
+
+		return store.FillLaneCoverage(ctx, chain, teranode_aerospike.LaneFillOptions{
+			LaneAuditOptions: teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 4},
+			DryRun:           dryRun,
+			SentinelRow:      func(context.Context) error { return nil },
+		})
+	}
+
+	master := masterRecordKey(t, store, txid)
+	before, err := client.Get(nil, master)
+	require.NoError(t, err)
+
+	tally, report, err := fill(true)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), report.Counts[teranode_aerospike.FillCopyWritten])
+	require.Equal(t, int64(6), tally.Counts[audit.ParentsPresent], "the child, and its five parents")
+	require.Zero(t, tally.Counts[audit.ParentsMissing])
+	require.Zero(t, tally.Counts[audit.ParentsPartsBroken], "the dry run judges the list it would write")
+
+	after, err := client.Get(nil, master)
+	require.NoError(t, err)
+	require.Equal(t, before.Generation, after.Generation, "a dry run writes nothing")
+	requireNoLaneParts(t, client, store, txid, 0, 3)
+
+	parts := map[string]bool{}
+	for k := range 3 {
+		parts[string(lanePartKey(t, store, txid, k).Digest())] = true
+	}
+
+	stopped := false
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		if err := client.BatchOperate(policy, records); err != nil {
+			return err
+		}
+
+		for _, record := range records {
+			if _, ok := record.(*aerospike.BatchWrite); ok && parts[string(record.BatchRec().Key.Digest())] {
+				stopped = true
+
+				return aerospike.ErrTimeout
+			}
+		}
+
+		return nil
+	})
+	t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+	_, _, err = fill(false)
+	require.Error(t, err)
+	require.True(t, stopped, "the run stopped after the parts")
+
+	_, listed := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+	require.False(t, listed, "no marker before every part is written")
+
+	store.SetBatchOperateFn(nil)
+
+	_, _, err = fill(false)
+	require.NoError(t, err)
+	requireLaneParts(t, client, store, child, limit, want)
 }
 
 func slotBytes(positions ...uint64) []byte {
