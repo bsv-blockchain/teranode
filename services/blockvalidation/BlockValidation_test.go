@@ -6865,6 +6865,21 @@ func newVerdictHarness(t *testing.T, adjust func(*settings.Settings)) *verdictHa
 	inst := &crashInstance{ctx: ctx, cancel: cancel, plan: plan, bv: bv}
 	t.Cleanup(inst.stop)
 
+	// NewBlockValidation starts the invalid-block producer on a goroutine, and Publish drops a
+	// message sent before it is ready, so publish a probe until the topic shows it.
+	probe := &kafka.Message{Key: []byte("verdict-harness-probe")}
+	require.Eventually(t, func() bool {
+		bv.invalidBlockKafkaProducer.Publish(probe)
+
+		for _, msg := range stack.InvalidBlocks.Messages() {
+			if string(msg.Key) == string(probe.Key) {
+				return true
+			}
+		}
+
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "the invalid-block producer never started")
+
 	timestamp := uint32(time.Now().Unix()) //nolint:gosec
 
 	bits, err := stack.InnerBlockchain.GetNextWorkRequired(ctx, stack.Settings.ChainCfgParams.GenesisHash, int64(timestamp))
@@ -7084,8 +7099,10 @@ func TestVerdictClassHasExactlyItsTableEffects(t *testing.T) {
 
 			if c.class.code == nil {
 				require.Empty(t, matched, "a local failure came back as a verdict: %v", err)
+				require.True(t, isLocalCatchupFault(err), "a local failure is not classed local: %v", err)
 			} else {
 				require.Equal(t, []error{c.class.code}, matched, "not exactly one outcome class: %v", err)
+				require.False(t, isLocalCatchupFault(err), "a verdict is also classed local: %v", err)
 			}
 
 			_, meta, metaErr := h.stack.InnerBlockchain.GetBlockHeader(h.inst.ctx, hash)
