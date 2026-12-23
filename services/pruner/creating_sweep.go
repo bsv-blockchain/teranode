@@ -1003,7 +1003,16 @@ func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *ha
 // failed on the pages leaves the master unlocked. An entry at the unlock stage is therefore not
 // finished by an unlocked master: its unlock runs again, which is idempotent and covers the pages.
 func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
-	md, err := s.utxoStore.Get(ctx, &e.hash, fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs)
+	read := []fields.FieldName{fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs}
+
+	// an announce still owed takes the record's copy of its parents' positions as it is now: the
+	// copy the entry was queued with may be the one the announce was refused for
+	rereadParents := s.storesReorgFiles() && e.stage == stageAnnounce
+	if rereadParents {
+		read = append(read, fields.ParentLanePositions)
+	}
+
+	md, err := s.utxoStore.Get(ctx, &e.hash, read...)
 
 	switch {
 	case err != nil && errors.Is(err, errors.ErrTxNotFound):
@@ -1030,6 +1039,10 @@ func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handO
 
 	if s.blockAssemblyClient == nil {
 		return true
+	}
+
+	if rereadParents {
+		e.parentLanePositions = md.ParentLanePositions
 	}
 
 	if !s.completeHandOff(ctx, blockHeight, e, pass) {

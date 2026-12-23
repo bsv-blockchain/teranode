@@ -55,14 +55,16 @@ func takeParentPositions(item *metaSliceItem, read []uint64) {
 		return
 	}
 
-	// read is the caller's own slice; item.parentPositions can be the txmeta cache's.
+	// read is the caller's own slice; item.parentPositions can point at the txmeta cache's.
+	held := item.parents()
+
 	for i := range read {
-		if !lane.Valid(read[i]) && i < len(item.parentPositions) {
-			read[i] = item.parentPositions[i]
+		if !lane.Valid(read[i]) && i < len(held) {
+			read[i] = held[i]
 		}
 	}
 
-	item.parentPositions = read
+	item.parentPositions = newParentPositions(read)
 }
 
 // checkStoredTxAtHeight runs validator.CheckStoredTxAtHeight on one stored tx, reading it from the

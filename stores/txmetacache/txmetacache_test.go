@@ -2109,7 +2109,7 @@ func TestTxMetaCache_LanesKeepTheParentPositions(t *testing.T) {
 
 			for i := range out {
 				require.Equal(t, lane.Pack(7, 11), out[i].LanePosition)
-				require.Equal(t, parents, out[i].ParentLanePositions)
+				require.Equal(t, parents, out[i].Parents())
 			}
 
 			md := &meta.Data{}
@@ -2125,9 +2125,14 @@ func TestTxMetaCache_LanesKeepTheParentPositions(t *testing.T) {
 			}
 
 			many := make([]chainhash.Hash, intoParentChunk/len(wide)+10)
+			wants := make([][]uint64, len(many))
+
 			for i := range many {
 				many[i] = mixedKey(uint64(2000 + i))
-				md := entry(positions)
+				// each entry's own, so a result given another's positions shows
+				wants[i] = slices.Clone(positions)
+				wants[i][0] = lane.Pack(6, uint64(i+1))
+				md := entry(wants[i])
 				md.TxInpoints = subtree.NewTxInpointsFromPacked(wide, vouts)
 				require.NoError(t, c.SetCache(&many[i], md))
 			}
@@ -2139,7 +2144,7 @@ func TestTxMetaCache_LanesKeepTheParentPositions(t *testing.T) {
 			require.Equal(t, len(many), hits)
 
 			for i := range manyOut {
-				require.Equal(t, positions, manyOut[i].ParentLanePositions, "entry %d", i)
+				require.Equal(t, wants[i], manyOut[i].Parents(), "entry %d", i)
 			}
 
 			// Refused on the way in.

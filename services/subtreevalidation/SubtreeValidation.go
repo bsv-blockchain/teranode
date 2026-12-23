@@ -851,7 +851,10 @@ type metaSliceItem struct {
 	conflicting bool
 	creating    bool
 	isSet       bool
-	txInpoints  subtreepkg.TxInpoints
+	// keptAside marks a tx of a peer subtree that conflicts with a tx this node accepted,
+	// or descends from one. It is not validated or stored until a block references it.
+	keptAside  bool
+	txInpoints subtreepkg.TxInpoints
 	// lanePosition is the transaction's own lane position, 0 when none was known: the txmeta
 	// cache keeps it at utxostore_laneMigration shadow, a store read asks for it then, and a
 	// create returns it. Only the subtree's lane bitmaps read it.
@@ -859,10 +862,32 @@ type metaSliceItem struct {
 	// parentPositions is the lane position of each of its parents, in txInpoints parent order, at
 	// utxostore_laneMigration lanes: the txmeta cache keeps them then, a store read asks for them,
 	// and the validator's answer carries them. Only the subtree's lane positions file reads them.
-	parentPositions []uint64
-	// keptAside marks a tx of a peer subtree that conflicts with a tx this node accepted,
-	// or descends from one. It is not validated or stored until a block references it.
-	keptAside bool
+	// It is nil when unknown, and a pointer to keep the item, held once per transaction, one word
+	// here rather than the three of a slice. Read it with parents.
+	parentPositions *[]uint64
+}
+
+// parents returns the parents' lane positions, or nil when they are unknown.
+func (m *metaSliceItem) parents() []uint64 {
+	if m.parentPositions == nil {
+		return nil
+	}
+
+	return *m.parentPositions
+}
+
+// newParentPositions returns a metaSliceItem's parentPositions for positions read from a record or
+// its metadata, nil when there are none. The slice header is a new one: a pointer to the field the
+// positions came from would keep the whole of that metadata alive.
+func newParentPositions(positions []uint64) *[]uint64 {
+	if len(positions) == 0 {
+		return nil
+	}
+
+	// copied here, so nothing is allocated on the way out above
+	held := positions
+
+	return &held
 }
 
 // subtreeAlreadyHandled reports whether the subtree needs no validation: it is stored as
@@ -1317,7 +1342,7 @@ func subtreeParentPositions(subtreeHash chainhash.Hash, txHashes []chainhash.Has
 
 	for idx := range txHashes {
 		count := len(txMetaSlice[idx].txInpoints.ParentTxHashes)
-		positions := txMetaSlice[idx].parentPositions
+		positions := txMetaSlice[idx].parents()
 
 		if !(lane.TxPositions{Parents: positions}).HasParents(count) {
 			lane.CountStrictRefusal("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
@@ -1946,7 +1971,7 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 						isSet:           true,
 						txInpoints:      txMeta.TxInpoints,
 						lanePosition:    txMeta.LanePosition,
-						parentPositions: txMeta.ParentLanePositions,
+						parentPositions: newParentPositions(txMeta.ParentLanePositions),
 					}
 				}
 

@@ -700,6 +700,9 @@ type intoCarver struct {
 	parents   []chainhash.Hash
 	vouts     []uint32
 	positions []uint64 // parents' lane positions, at utxostore_laneMigration lanes only
+	// headers holds the slice headers that results' ParentLanePositions point at, one per hit with
+	// positions, at utxostore_laneMigration lanes only
+	headers [][]uint64
 }
 
 var intoCarverPool = sync.Pool{
@@ -728,6 +731,19 @@ func (cv *intoCarver) takePositions(n int) []uint64 {
 	}
 
 	return cv.positions
+}
+
+// header stores positions' slice header in the current chunk and returns where, starting a new
+// chunk when the current one is used up. An element is handed out once.
+func (cv *intoCarver) header(positions []uint64) *[]uint64 {
+	if len(cv.headers) == 0 {
+		cv.headers = make([][]uint64, intoParentChunk)
+	}
+
+	h := &cv.headers[0]
+	*h, cv.headers = positions, cv.headers[1:]
+
+	return h
 }
 
 // advance marks np parents and nv vouts as handed out.
@@ -821,7 +837,7 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 			positions = carver.takePositions(needPositions)
 		}
 
-		m, np, nv, err := decodeCachedMeta(entry, parents, vouts, positions)
+		m, held, np, nv, err := decodeCachedMeta(entry, parents, vouts, positions)
 		if err != nil {
 			t.cache.Del(hashes[i][:])
 
@@ -838,7 +854,7 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 			continue
 		}
 
-		if err = t.readStrict(&hashes[i], m.LanePosition, m.ParentLanePositions, len(m.TxInpoints.ParentTxHashes)); err != nil {
+		if err = t.readStrict(&hashes[i], m.LanePosition, held, len(m.TxInpoints.ParentTxHashes)); err != nil {
 			refuse(i, err)
 
 			continue
@@ -856,7 +872,12 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 		}
 
 		carver.advance(np, nv)
-		carver.positions = carver.positions[len(m.ParentLanePositions):]
+
+		if held != nil {
+			carver.positions = carver.positions[len(held):]
+			m.ParentLanePositions = carver.header(held)
+		}
+
 		out[i], found[i] = m, true
 		hits++
 	}

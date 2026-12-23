@@ -1731,11 +1731,11 @@ func TestTakeParentPositions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			item := metaSliceItem{
 				txInpoints:      subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{{1}, {2}}, []uint32{1, 0, 1, 0}),
-				parentPositions: slices.Clone(held),
+				parentPositions: newParentPositions(slices.Clone(held)),
 			}
 
 			takeParentPositions(&item, tc.read)
-			require.Equal(t, tc.want, item.parentPositions)
+			require.Equal(t, tc.want, item.parents())
 		})
 	}
 }

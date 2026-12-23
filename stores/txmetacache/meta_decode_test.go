@@ -23,7 +23,7 @@ func checkDecodeMatchesReference(t *testing.T, b []byte) {
 	ps := make([]chainhash.Hash, parents)
 	vs := make([]uint32, vouts)
 
-	got, np, nv, err := decodeCachedMeta(b, ps, vs, make([]uint64, positions))
+	got, _, np, nv, err := decodeCachedMeta(b, ps, vs, make([]uint64, positions))
 
 	if refErr != nil {
 		require.Error(t, err, "reference rejected %x", b)
@@ -78,7 +78,7 @@ func TestDecodeCachedMeta_MatchesReference(t *testing.T) {
 	require.NoError(t, err)
 	checkDecodeMatchesReference(t, b)
 
-	got, _, _, err := decodeCachedMeta(b, nil, nil, nil)
+	got, _, _, _, err := decodeCachedMeta(b, nil, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, got.TxInpoints.ParentTxHashes, "no parents must decode to nil, like the reference")
 }
@@ -117,7 +117,7 @@ func TestDecodeCachedMeta_ReadsTheOwnLanePosition(t *testing.T) {
 			require.NoError(t, err)
 
 			parents, vouts, _ := metaArenaNeed(cached)
-			m, _, _, err := decodeCachedMeta(cached, make([]chainhash.Hash, parents), make([]uint32, vouts), nil)
+			m, _, _, _, err := decodeCachedMeta(cached, make([]chainhash.Hash, parents), make([]uint32, vouts), nil)
 			require.NoError(t, err)
 			require.Equal(t, d.LanePosition, m.LanePosition)
 			require.Equal(t, d.Fee, m.Fee)
@@ -126,7 +126,7 @@ func TestDecodeCachedMeta_ReadsTheOwnLanePosition(t *testing.T) {
 			require.NoError(t, err)
 
 			parents, vouts, _ = metaArenaNeed(legacy)
-			m, _, _, err = decodeCachedMeta(legacy, make([]chainhash.Hash, parents), make([]uint32, vouts), nil)
+			m, _, _, _, err = decodeCachedMeta(legacy, make([]chainhash.Hash, parents), make([]uint32, vouts), nil)
 			require.NoError(t, err)
 			require.Zero(t, m.LanePosition)
 		})

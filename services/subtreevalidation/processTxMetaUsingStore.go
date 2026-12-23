@@ -373,7 +373,7 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 							isSet:           true,
 							txInpoints:      data.Data.TxInpoints,
 							lanePosition:    data.Data.LanePosition,
-							parentPositions: data.Data.ParentLanePositions,
+							parentPositions: newParentPositions(data.Data.ParentLanePositions),
 						}
 
 						// if the tx is conflicting, we need to check if it is conflicting on the current chain
@@ -473,7 +473,7 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 									isSet:           true,
 									txInpoints:      txMeta.TxInpoints,
 									lanePosition:    txMeta.LanePosition,
-									parentPositions: txMeta.ParentLanePositions,
+									parentPositions: newParentPositions(txMeta.ParentLanePositions),
 								}
 
 								// The batched branch above collects these too; without it here,

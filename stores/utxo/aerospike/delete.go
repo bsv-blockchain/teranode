@@ -60,6 +60,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -258,7 +259,7 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 
 	// The pagination records count their own spends, which the master delete's filter cannot see.
 	if childCount > 0 && s.keepsSpentRecords() {
-		if err := s.refuseSpentPages(hash, childCount); err != nil {
+		if err := s.refuseSpentPages(ctx, hash, childCount); err != nil {
 			return err
 		}
 	}
@@ -333,9 +334,10 @@ func noSpentOutput() *aerospike.Expression {
 	return aerospike.ExpAnd(zero(fields.SpentUtxos), zero(fields.SpentExtraRecs))
 }
 
-// refuseSpentPages reads the pagination records 1..childCount in one batch and returns an error if
-// one of them counts a spent output or cannot be read. An absent record holds no spend.
-func (s *Store) refuseSpentPages(hash *chainhash.Hash, childCount int) error {
+// refuseSpentPages reads the pagination records 1..childCount, in batches of at most maxBatchKeys
+// keys under ctx, and returns an error if one of them counts a spent output or cannot be read. An
+// absent record holds no spend.
+func (s *Store) refuseSpentPages(ctx context.Context, hash *chainhash.Hash, childCount int) error {
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, childCount)
 	readPolicy := util.GetAerospikeBatchReadPolicy(s.settings)
 
@@ -348,18 +350,29 @@ func (s *Store) refuseSpentPages(hash *chainhash.Hash, childCount int) error {
 		batchRecords = append(batchRecords, aerospike.NewBatchRead(readPolicy, key, []string{fields.SpentUtxos.String()}))
 	}
 
-	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
-		return errors.NewStorageError("complete delete of %s refused: cannot read its pagination records for a spent output", hash.String(), err)
+	for start := 0; start < len(batchRecords); start += maxBatchKeys {
+		policy, err := s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			return errors.NewContextCanceledError("complete delete of %s refused: no time left to read its pagination records for a spent output", hash.String(), err)
+		}
+
+		if aErr := s.batchOperate(policy, batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); aErr != nil {
+			return errors.NewStorageError("complete delete of %s refused: cannot read its pagination records for a spent output", hash.String(), aErr)
+		}
 	}
 
 	for _, br := range batchRecords {
 		rec := br.BatchRec()
-		if rec.Err != nil {
-			if errors.Is(rec.Err, aerospike.ErrKeyNotFound) {
-				continue
-			}
 
+		switch {
+		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR):
+			continue
+		case rec.Err != nil:
 			return errors.NewStorageError("complete delete of %s refused: cannot read its pagination records for a spent output", hash.String(), rec.Err)
+		case rec.Record == nil && rec.ResultCode == types.KEY_NOT_FOUND_ERROR:
+			continue
+		case rec.Record == nil:
+			return errors.NewStorageError("complete delete of %s refused: no record and no error read for one of its pagination records (result %v)", hash.String(), rec.ResultCode)
 		}
 
 		if spent, _ := rec.Record.Bins[fields.SpentUtxos.String()].(int); spent > 0 {
@@ -437,8 +450,8 @@ func (s *Store) deleteChildRecordsWithRetry(ctx context.Context, hash *chainhash
 	return lastErr
 }
 
-// deleteChildRecords batch-deletes the pagination records 1..childCount for a
-// transaction. It follows the child-key walk precedent used by
+// deleteChildRecords deletes the pagination records 1..childCount for a
+// transaction, in batches of at most maxBatchKeys keys. It follows the child-key walk precedent used by
 // SetDAHForChildRecordsMulti (children start at index 1). A missing child record
 // is not an error — the cascade is idempotent.
 func (s *Store) deleteChildRecords(hash *chainhash.Hash, childCount int, filter *aerospike.Expression) error {
@@ -457,8 +470,10 @@ func (s *Store) deleteChildRecords(hash *chainhash.Hash, childCount int, filter 
 		batchRecords = append(batchRecords, aerospike.NewBatchDelete(deletePolicy, childKey))
 	}
 
-	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
-		return errors.NewStorageError("error batch deleting pagination records for complete delete", err)
+	for start := 0; start < len(batchRecords); start += maxBatchKeys {
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords[start:min(start+maxBatchKeys, len(batchRecords))]); err != nil {
+			return errors.NewStorageError("error batch deleting pagination records for complete delete", err)
+		}
 	}
 
 	var aggErr error

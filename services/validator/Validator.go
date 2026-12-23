@@ -1785,6 +1785,13 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		}
 	}
 
+	// An outpoint-only spend read no parent, so its parents' positions are the ones its spends
+	// answered, which the store has checked under strict lane input. Block assembly, the txmeta and
+	// the answer all take them. A store whose spends answer none, as SQL's do, gives no list.
+	if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneShadow() {
+		parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
+	}
+
 	if addToBlockAssembly {
 		var txInpoints subtree.TxInpoints
 
@@ -2066,21 +2073,11 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// announce it as a fresh mempool tx.
 		txMetaData.InBlock = validationOptions.InBlock
 
-		// An outpoint-only spend read no parent, so its parents' positions are the ones its spends
-		// answered, which the store has checked under strict lane input. A store whose spends answer
-		// none, as SQL's do, gives no list, and the txmeta is skipped as parents_not_read.
-		if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneShadow() {
-			parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
-		}
-
+		// Without the parents' positions of an outpoint-only spend the txmeta is skipped as
+		// parents_not_read.
 		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes, validationOptions.SkipUtxoCreation); txMetaErr != nil {
 			v.logger.Errorf("[Validate][%s] failed to serialize/enqueue txmeta for kafka, continuing to 2PC: %v", txID, txMetaErr)
 		}
-	}
-
-	// An outpoint-only spend read no parent: the answer's positions are the ones its spends gave.
-	if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneParents() {
-		parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
 	}
 
 	v.setParentPositions(txMetaData, parentLanes)

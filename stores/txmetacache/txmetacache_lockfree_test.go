@@ -165,7 +165,6 @@ func TestTxMetaCache_GetMetaCachedInto_AllocationsDoNotScaleWithHits(t *testing.
 		t.Skip("the race detector adds allocations of its own")
 	}
 
-	c := newTestTxMetaCache(t, Lockfree)
 	ctx := context.Background()
 
 	const n = 1024
@@ -173,24 +172,58 @@ func TestTxMetaCache_GetMetaCachedInto_AllocationsDoNotScaleWithHits(t *testing.
 	hashes := make([]chainhash.Hash, n)
 	for i := range hashes {
 		hashes[i] = mixedKey(uint64(i))
-		require.NoError(t, c.SetCacheFromBytes(hashes[i][:], appendMixedValue(nil, uint64(i))))
 	}
 
-	allocsFor := func(m int) float64 {
-		out := make([]CachedMeta, m)
-		found := make([]bool, m)
-
-		return testing.AllocsPerRun(50, func() {
-			if hits, err := c.GetMetaCachedInto(ctx, hashes[:m], nil, out, found); err != nil || hits != m {
-				t.Fatal("expected every lookup to hit")
+	for _, tc := range []struct {
+		name string
+		fill func(t *testing.T) *TxMetaCache
+	}{
+		{name: "off", fill: func(t *testing.T) *TxMetaCache {
+			c := newTestTxMetaCache(t, Lockfree)
+			for i := range hashes {
+				require.NoError(t, c.SetCacheFromBytes(hashes[i][:], appendMixedValue(nil, uint64(i))))
 			}
+
+			return c
+		}},
+		// every entry hands out parents' positions too
+		{name: "lanes", fill: func(t *testing.T) *TxMetaCache {
+			c := newLaneInputCache(t, Lockfree, settings.LaneMigrationLanes, false)
+			for i := range hashes {
+				md := &meta.Data{
+					LanePosition:        lane.Pack(7, uint64(i+1)),
+					ParentLanePositions: []uint64{lane.Pack(3, uint64(i+1)), lane.Pack(4, uint64(i+1))},
+					TxInpoints:          subtree.NewTxInpointsFromPacked([]chainhash.Hash{{1}, {2}}, []uint32{1, 0, 1, 0}),
+				}
+
+				cached, err := md.LaneCacheBytesInto(nil)
+				require.NoError(t, err)
+				require.NoError(t, c.SetCacheFromBytes(hashes[i][:], cached))
+			}
+
+			return c
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.fill(t)
+
+			allocsFor := func(m int) float64 {
+				out := make([]CachedMeta, m)
+				found := make([]bool, m)
+
+				return testing.AllocsPerRun(50, func() {
+					if hits, err := c.GetMetaCachedInto(ctx, hashes[:m], nil, out, found); err != nil || hits != m {
+						t.Fatal("expected every lookup to hit")
+					}
+				})
+			}
+
+			// A handful per call at most (a 256 KB decode chunk per few thousand
+			// hits), never one or more per hit as GetMetaCached does.
+			require.LessOrEqual(t, allocsFor(16), 2.0)
+			require.LessOrEqual(t, allocsFor(n), 10.0)
 		})
 	}
-
-	// A handful per call at most (a 256 KB decode chunk per few thousand
-	// hits), never one or more per hit as GetMetaCached does.
-	require.LessOrEqual(t, allocsFor(16), 2.0)
-	require.LessOrEqual(t, allocsFor(n), 10.0)
 }
 
 func TestTxMetaCache_GetMetaCachedInto_ShortOutputsAreAnError(t *testing.T) {

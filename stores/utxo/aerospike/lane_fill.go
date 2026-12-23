@@ -219,9 +219,10 @@ func goneSinceScan(rec *aerospike.Record, aErr aerospike.Error) bool {
 	return (aErr != nil && aErr.Matches(types.KEY_NOT_FOUND_ERROR)) || (aErr == nil && rec == nil)
 }
 
-// maxBatchKeys is the most keys one batch of the fill or of a conflict restore's spender read
-// sends. Aerospike refuses a batch over its batch-max-requests, 5,000 keys by default, and one
-// transaction can name more parents or owed moves.
+// maxBatchKeys is the most keys one batch of the fill, of a conflict restore's spender read or of a
+// complete delete's pagination records sends. Aerospike refuses a batch over its batch-max-requests,
+// 5,000 keys by default, and one transaction can name more parents, owed moves or pagination
+// records.
 var maxBatchKeys = 1_000
 
 // batchInChunks sends records in batches of at most maxBatchKeys, each under ctx's deadline.

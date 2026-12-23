@@ -2019,6 +2019,39 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	parent := chainhash.Hash{0xd2}
 	copied := []uint64{lane.Pack(210, 1)}
 
+	t.Run("at lanes, a copy repaired after a refused announce", func(t *testing.T) {
+		txA := oneOutputTx(1)
+		hashA := *txA.TxIDChainHash()
+		inpoints := subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}
+
+		store := &fakeSweepStore{
+			NullStore: ns,
+			stale:     []chainhash.Hash{hashA},
+			getResp: map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490,
+				LanePosition: lane.Pack(210, 3), TxInpoints: inpoints}},
+		}
+		store.getResp[parent] = &meta.Data{LanePosition: lane.Pack(9, 9)}
+
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+		s := newSweepServer(t, &windowStore{fakeSweepStore: store, filed: map[chainhash.Hash]uint32{hashA: 490}})
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+
+		s.sweepCreatingTxs(context.Background(), 500)
+		require.Zero(t, ba.calls, "a record without its parents' positions is not announced")
+		require.Empty(t, store.unlocked)
+		require.Len(t, s.handOffs, 1)
+
+		// finalized and still locked, with its copy repaired
+		store.stale = nil
+		store.getResp[hashA] = &meta.Data{Locked: true, ParentLanePositions: copied}
+
+		s.sweepCreatingTxs(context.Background(), 501)
+		require.Equal(t, [][]uint64{copied}, ba.copies)
+		require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+		require.Empty(t, s.handOffs)
+	})
+
 	for name, tc := range map[string]struct {
 		migration settings.LaneMigration
 		position  uint64
