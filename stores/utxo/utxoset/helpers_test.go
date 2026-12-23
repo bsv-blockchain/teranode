@@ -46,8 +46,8 @@ func dropIdentityRow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) {
 	require.NoError(t, err)
 }
 
-// atLanes runs the rest of the test with s at utxostore_laneMigration lanes, which New refuses: the
-// store reads the step at each call.
+// atLanes runs the rest of the test with s at utxostore_laneMigration lanes, without opening it again:
+// the store reads the step at each call.
 func atLanes(t *testing.T, s *Store) {
 	t.Helper()
 
