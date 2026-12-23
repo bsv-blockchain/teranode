@@ -39,6 +39,9 @@ type queryFault struct {
 	seen  int
 	fired int
 	armed bool
+	// failFetch, when set, fails that row fetch of every result of a matching statement and
+	// leaves preparing it alone.
+	failFetch int
 }
 
 // arm makes the next `limit` occurrences of a statement containing `match` fail, after
@@ -49,6 +52,37 @@ func (f *queryFault) arm(match string, skip, limit int) {
 
 	f.match, f.skip, f.limit = match, skip, limit
 	f.seen, f.fired, f.armed = 0, 0, true
+	f.failFetch = 0
+}
+
+// armFetch makes the nth row fetch of each result of a statement containing `match` fail,
+// until disarmed.
+func (f *queryFault) armFetch(match string, nth int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.match, f.failFetch = match, nth
+	f.fired, f.armed = 0, true
+}
+
+func (f *queryFault) failsFetchesOf(query string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.armed && f.failFetch > 0 && strings.Contains(query, f.match)
+}
+
+func (f *queryFault) fetchFires(fetch int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if !f.armed || fetch != f.failFetch {
+		return false
+	}
+
+	f.fired++
+
+	return true
 }
 
 func (f *queryFault) disarm() {
@@ -69,7 +103,7 @@ func (f *queryFault) fires(query string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if !f.armed || !strings.Contains(query, f.match) {
+	if !f.armed || f.failFetch > 0 || !strings.Contains(query, f.match) {
 		return false
 	}
 
@@ -122,11 +156,22 @@ func (c *faultingConn) PrepareContext(ctx context.Context, query string) (driver
 		return nil, errors.NewStorageError("injected fault preparing query")
 	}
 
+	var (
+		stmt driver.Stmt
+		err  error
+	)
+
 	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
-		return pc.PrepareContext(ctx, query)
+		stmt, err = pc.PrepareContext(ctx, query)
+	} else {
+		stmt, err = c.Conn.Prepare(query)
 	}
 
-	return c.Conn.Prepare(query)
+	if err != nil || !c.fault.failsFetchesOf(query) {
+		return stmt, err
+	}
+
+	return &faultingStmt{Stmt: stmt, fault: c.fault}, nil
 }
 
 func (c *faultingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -135,6 +180,49 @@ func (c *faultingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driv
 	}
 
 	return c.Conn.Begin()
+}
+
+// fetchFaultError is what a failed row fetch returns: a driver failure with no teranode code.
+type fetchFaultError struct{}
+
+func (fetchFaultError) Error() string { return "injected fault fetching a row" }
+
+// faultingStmt wraps a statement whose row fetches are to fail.
+type faultingStmt struct {
+	driver.Stmt
+
+	fault *queryFault
+}
+
+func (stmt *faultingStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	queryer, ok := stmt.Stmt.(driver.StmtQueryContext)
+	if !ok {
+		return nil, errors.NewProcessingError("the sqlite statement has no QueryContext")
+	}
+
+	rows, err := queryer.QueryContext(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+
+	return &faultingRows{Rows: rows, fault: stmt.fault}, nil
+}
+
+type faultingRows struct {
+	driver.Rows
+
+	fault   *queryFault
+	fetches int
+}
+
+func (rows *faultingRows) Next(dest []driver.Value) error {
+	rows.fetches++
+
+	if rows.fault.fetchFires(rows.fetches) {
+		return fetchFaultError{}
+	}
+
+	return rows.Rows.Next(dest)
 }
 
 // faultingDriverSeq keeps each registered driver name unique; database/sql panics on a

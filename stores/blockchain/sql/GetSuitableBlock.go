@@ -149,6 +149,10 @@ func (s *SQL) GetSuitableBlock(ctx context.Context, hash *chainhash.Hash) (*mode
 		suitableBlockCandidates = append(suitableBlockCandidates, suitableBlock)
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, errors.NewStorageError("failed to read suitable block candidates", err)
+	}
+
 	// we have 3 candidates - now sort them by time and choose the median
 	b, err := getMedianBlock(suitableBlockCandidates)
 	if err != nil {

@@ -5063,7 +5063,7 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 		qCheckExists = fmt.Sprintf(`SELECT hash FROM transactions WHERE hash IN %s ORDER BY id FOR NO KEY UPDATE`, inClause)
 	}
 
-	rows, err := txn.QueryContext(ctx, qCheckExists, inArgs...)
+	rows, err := txn.QueryContext(ctx, qCheckExists, inArgs...) //nolint:rowserrcheck // readExistingHashes checks rows.Err
 	if err != nil {
 		return nil, errors.NewStorageError("SQL error checking transaction existence: %v", err)
 	}
@@ -5311,7 +5311,7 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 		ORDER BY t.hash, b.block_id
 	`, inClause4)
 
-	rows, err = txn.QueryContext(ctx, qGetBlockIDs, inArgs4...)
+	rows, err = txn.QueryContext(ctx, qGetBlockIDs, inArgs4...) //nolint:rowserrcheck // readBlockIDs checks rows.Err
 	if err != nil {
 		return nil, errors.NewStorageError("SQL error fetching block IDs: %v", err)
 	}
@@ -7515,26 +7515,15 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to migrate the block_ids table in SQLite
-	rows, err := db.Query(`
+	var columnCount int
+	if err := db.QueryRow(`
 		SELECT COUNT(*)
 		FROM pragma_table_info('block_ids')
 		WHERE name IN ('block_height', 'subtree_idx')
-	`)
-	if err != nil {
+	`).Scan(&columnCount); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check block_ids columns - [%+v]", err)
 	}
-
-	var columnCount int
-
-	if rows.Next() {
-		if err := rows.Scan(&columnCount); err != nil {
-			_ = db.Close()
-			return errors.NewStorageError("could not scan column count - [%+v]", err)
-		}
-	}
-
-	rows.Close()
 
 	// Only perform migration if the new columns don't exist
 	if columnCount < 2 {
@@ -7563,21 +7552,17 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to migrate the inputs table (check if ON DELETE CASCADE is missing)
-	rows, err = db.Query(`
-		SELECT sql FROM sqlite_master
+	var inputsWithoutCascade int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND name='inputs'
 		AND sql NOT LIKE '%ON DELETE CASCADE%'
-	`)
-	if err != nil {
+	`).Scan(&inputsWithoutCascade); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check inputs table - [%+v]", err)
 	}
 
-	needsInputsMigration := rows.Next()
-
-	rows.Close()
-
-	if needsInputsMigration {
+	if inputsWithoutCascade > 0 {
 		if _, err := db.Exec(`
 			CREATE TABLE IF NOT EXISTS inputs_new (
 				transaction_id               INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE
@@ -7604,21 +7589,17 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to migrate the outputs table (check if ON DELETE CASCADE is missing)
-	rows, err = db.Query(`
-		SELECT sql FROM sqlite_master
+	var outputsWithoutCascade int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND name='outputs'
 		AND sql NOT LIKE '%ON DELETE CASCADE%'
-	`)
-	if err != nil {
+	`).Scan(&outputsWithoutCascade); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check outputs table - [%+v]", err)
 	}
 
-	needsOutputsMigration := rows.Next()
-
-	rows.Close()
-
-	if needsOutputsMigration {
+	if outputsWithoutCascade > 0 {
 		if _, err := db.Exec(`
 			CREATE TABLE IF NOT EXISTS outputs_new (
 				transaction_id    INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE
@@ -7642,26 +7623,15 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to add the unmined_since column to transactions table
-	rows, err = db.Query(`
+	var unminedSinceColumnCount int
+	if err := db.QueryRow(`
 		SELECT COUNT(*)
 		FROM pragma_table_info('transactions')
 		WHERE name = 'unmined_since'
-	`)
-	if err != nil {
+	`).Scan(&unminedSinceColumnCount); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check transactions table for unmined_since column - [%+v]", err)
 	}
-
-	var unminedSinceColumnCount int
-
-	if rows.Next() {
-		if err := rows.Scan(&unminedSinceColumnCount); err != nil {
-			_ = db.Close()
-			return errors.NewStorageError("could not scan unmined_since column count - [%+v]", err)
-		}
-	}
-
-	rows.Close()
 
 	// Add unmined_since column if it doesn't exist
 	if unminedSinceColumnCount == 0 {
@@ -7674,26 +7644,15 @@ func createSqliteSchema(db *usql.DB) error {
 	}
 
 	// Check if we need to add the preserve_until column to transactions table
-	rows, err = db.Query(`
+	var preserveUntilColumnCount int
+	if err := db.QueryRow(`
 		SELECT COUNT(*)
 		FROM pragma_table_info('transactions')
 		WHERE name = 'preserve_until'
-	`)
-	if err != nil {
+	`).Scan(&preserveUntilColumnCount); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not check transactions table for preserve_until column - [%+v]", err)
 	}
-
-	var preserveUntilColumnCount int
-
-	if rows.Next() {
-		if err := rows.Scan(&preserveUntilColumnCount); err != nil {
-			_ = db.Close()
-			return errors.NewStorageError("could not scan preserve_until column count - [%+v]", err)
-		}
-	}
-
-	rows.Close()
 
 	// Add preserve_until column if it doesn't exist
 	if preserveUntilColumnCount == 0 {

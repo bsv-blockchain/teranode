@@ -5107,3 +5107,57 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 
 	tests.DeleteCompleteAndUnspendContract(t, db)
 }
+
+// A failed fetch in a migration probe read as "no columns" reruns the block_ids migration, which
+// rewrites every block_height and subtree_idx as 0. Each driver call must fail the open instead.
+func TestCreateSqliteSchema_ADriverFaultIsReportedAndMigratesNothing(t *testing.T) {
+	const (
+		minedHeight = uint32(1000)
+		minedIdx    = 7
+	)
+
+	store, faults, ctx := faultBackends()[0].open(t)
+
+	_, err := store.Create(ctx, tests.Tx, minedHeight, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{
+		BlockID: 1, BlockHeight: minedHeight, SubtreeIdx: minedIdx, OnLongestChain: true,
+	}))
+	require.NoError(t, err)
+
+	var swallowed []int
+
+	for n := 1; ; n++ {
+		require.Less(t, n, 200, "createSqliteSchema must finish within 200 driver calls")
+
+		// A failing createSqliteSchema closes its pool, so each run opens a new one on the file.
+		run := &driverFaults{connector: faults.connector}
+		pool := usql.WrapDB(sql.OpenDB(run))
+		pool.SetRetryConfig(usql.RetryConfig{Enabled: false})
+
+		run.arm(n)
+		err := createSqliteSchema(pool)
+		reached := run.callCount() >= n
+		run.arm(0)
+
+		require.NoError(t, pool.Close())
+
+		if !reached {
+			require.NoError(t, err)
+			break
+		}
+
+		if err == nil {
+			swallowed = append(swallowed, n)
+		}
+	}
+
+	require.Empty(t, swallowed, "driver calls whose failure createSqliteSchema did not report")
+
+	var (
+		height     uint32
+		subtreeIdx int
+	)
+
+	require.NoError(t, store.db.QueryRowContext(ctx, `SELECT block_height, subtree_idx FROM block_ids`).Scan(&height, &subtreeIdx))
+	require.Equal(t, minedHeight, height)
+	require.Equal(t, minedIdx, subtreeIdx)
+}

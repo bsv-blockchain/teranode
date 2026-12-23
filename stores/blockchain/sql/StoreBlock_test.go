@@ -1445,3 +1445,31 @@ func TestForkLockWaitErrorIsNotRetriedByRetryTx(t *testing.T) {
 func TestForkLockTimeoutStatementMatchesTheTimeout(t *testing.T) {
 	require.Equal(t, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, forkLockTimeout.Milliseconds()), forkLockTimeoutStatement)
 }
+
+// A failed fetch of the INSERT's returned id leaves no row to read, like a block that is already
+// stored. Callers treat "already exists" as success, so it must be a storage error.
+func TestStoreBlock_AFailedRowFetchIsNotBlockExists(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup []*model.Block
+		block *model.Block
+	}{
+		{name: "extending the best block", setup: []*model.Block{block1}, block: block2},
+		{name: "fork block", setup: []*model.Block{block1, block2}, block: blockAlternative2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, fault := newFaultingStore(t)
+
+			storeBlocks(t, store, tc.setup...)
+
+			fault.armFetch("INSERT INTO blocks", 1)
+
+			_, _, err := store.StoreBlock(context.Background(), tc.block, "peer")
+
+			fault.disarm()
+			require.Equal(t, 1, fault.fireCount(), "the fetch fault must have fired")
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.NotErrorIs(t, err, errors.ErrBlockExists)
+		})
+	}
+}
