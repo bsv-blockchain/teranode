@@ -309,7 +309,7 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 	// The parts go before the record's write, so a marker never names a part that is not there. A run
 	// stopped between them leaves no bin, and a run again writes both.
 	if len(plan.copy) > maxParentLanePositions {
-		if err = f.s.writeParentLaneParts(ctx, &txid, plan.copy); err != nil {
+		if err = f.s.writeParentLaneParts(ctx, &txid, 0, plan.copy); err != nil {
 			return nil, nil, false, errors.NewStorageError("[lane fill] writing the parent copy of %s in parts", txid, err)
 		}
 	}
@@ -352,7 +352,7 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 	switch {
 	case len(p.copy) > maxParentLanePositions:
 		// The list itself is in the parts fillOnce wrote.
-		ops = append(ops, aerospike.PutOp(parentLaneMarkerBin(len(p.copy))))
+		ops = append(ops, aerospike.PutOp(parentLaneMarkerBin(len(p.copy), 0)))
 	case p.copy != nil:
 		bin, err := parentLanePositionsBin(p.copy)
 		if err != nil {

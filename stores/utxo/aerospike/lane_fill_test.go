@@ -369,7 +369,7 @@ func TestFillLaneCoverage(t *testing.T) {
 			require.Nil(t, copyOf(tx), "a copy that cannot be whole is left absent")
 		}
 
-		require.Equal(t, []interface{}{0, 2, 3}, copyOf(wide), "a copy over the bound is stored in parts")
+		require.Equal(t, []interface{}{0, 2, 3, 0}, copyOf(wide), "a copy over the bound is stored in parts")
 	})
 
 	t.Run("a repeat writes nothing", func(t *testing.T) {
@@ -1083,7 +1083,7 @@ func TestFillLaneCoverageStoresALongParentListInParts(t *testing.T) {
 
 	parts := map[string]bool{}
 	for k := range 3 {
-		parts[string(lanePartKey(t, store, txid, k).Digest())] = true
+		parts[string(lanePartKey(t, store, txid, 0, k).Digest())] = true
 	}
 
 	stopped := false
@@ -1116,7 +1116,7 @@ func TestFillLaneCoverageStoresALongParentListInParts(t *testing.T) {
 
 	_, _, err = fill(false)
 	require.NoError(t, err)
-	requireLaneParts(t, client, store, child, limit, want)
+	requireLaneParts(t, client, store, child, limit, 0, want)
 }
 
 func slotBytes(positions ...uint64) []byte {

@@ -2,6 +2,7 @@ package aerospike
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -12,13 +13,15 @@ import (
 )
 
 // A parent lane-position list of more than maxParentLanePositions entries is stored whole, in part
-// records. The master's parentLanePos bin holds the marker [0, parts, entries] in place of the list
-// (pruner.ParentLaneMarker). Part k, from 0, is the record at index pruner.ParentLanePartBase+k in
-// the same set, with two bins: txid, and parentLanePos holding entries k*maxParentLanePositions
-// up to the next part's, encoded as an inline list. A part is not counted in totalExtraRecs and has
-// no delete height, so whatever deletes a master deletes its parts too.
+// records. The master's parentLanePos bin holds the marker [0, parts, entries, side] in place of
+// the list (pruner.ParentLaneMarker). A transaction has two sides of part records. Part k, from 0,
+// of a side is the record at pruner.ParentLanePartKey in the same set, with two bins: txid, and
+// parentLanePos holding entries k*maxParentLanePositions up to the next part's, encoded as an
+// inline list. A part is not counted in totalExtraRecs and has no delete height, so whatever
+// deletes a master deletes the parts of both sides too.
 //
-// Parts are written before the marker, so a master that holds a marker has every part it names.
+// Parts are written before the marker, so a master that holds a marker has every part it names. A
+// replacement writes the side the marker does not name, then the marker, then deletes the old side.
 
 // parentLanePartBatch is the most part records one batch reads, writes or deletes; each holds up to
 // parentLanePositionsBinLimit bytes.
@@ -31,21 +34,27 @@ func parentLanePartCount(entries int) int {
 }
 
 // parentLaneMarkerBin is the master's parentLanePos bin for a list of entries entries stored in
-// parts.
-func parentLaneMarkerBin(entries int) *aerospike.Bin {
-	return aerospike.NewBin(fields.ParentLanePositions.String(), []interface{}{0, parentLanePartCount(entries), entries})
+// parts on side.
+func parentLaneMarkerBin(entries, side int) *aerospike.Bin {
+	return aerospike.NewBin(fields.ParentLanePositions.String(), []interface{}{0, parentLanePartCount(entries), entries, side})
 }
 
-// writeParentLaneParts writes the part records of positions, replacing whatever holds their keys.
-// No batch starts after ctx has ended.
-func (s *Store) writeParentLaneParts(ctx context.Context, txid *chainhash.Hash, positions []uint64) error {
+// lockBoundContext is ctx ended no later than a creation lock taken, at or after locked, for
+// records records runs out.
+func lockBoundContext(ctx context.Context, locked time.Time, records int) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(ctx, locked.Add(time.Duration(calculateLockTTL(records))*time.Second))
+}
+
+// writeParentLaneParts writes the part records of positions on side, replacing whatever holds their
+// keys. No batch starts after ctx has ended.
+func (s *Store) writeParentLaneParts(ctx context.Context, txid *chainhash.Hash, side int, positions []uint64) error {
 	policy := util.GetAerospikeBatchWritePolicy(s.settings)
 	policy.RecordExistsAction = aerospike.REPLACE
 
 	records := make([]aerospike.BatchRecordIfc, 0, parentLanePartBatch)
 
 	for k, start := 0, 0; start < len(positions); k, start = k+1, start+maxParentLanePositions {
-		key, err := pruner.ParentLanePartKey(s.namespace, s.setName, txid, k)
+		key, err := pruner.ParentLanePartKey(s.namespace, s.setName, txid, side, k)
 		if err != nil {
 			return errors.NewProcessingError("key of part %d of the parent lane positions of %s", k, txid.String(), err)
 		}
@@ -82,16 +91,28 @@ func (s *Store) writeParentLaneParts(ctx context.Context, txid *chainhash.Hash, 
 	return nil
 }
 
-// deleteParentLaneParts deletes parts from up to, and not including, to of txid's list. A missing
-// part is not an error. No batch starts after ctx has ended.
-func (s *Store) deleteParentLaneParts(ctx context.Context, txid *chainhash.Hash, from, to int) error {
+// deleteAllParentLaneParts deletes parts 0 to parts-1 of both sides of txid's list, for whatever
+// deletes its master.
+func (s *Store) deleteAllParentLaneParts(ctx context.Context, txid *chainhash.Hash, parts int) error {
+	for side := range pruner.ParentLaneSides {
+		if err := s.deleteParentLaneParts(ctx, txid, side, parts); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// deleteParentLaneParts deletes parts 0 to parts-1 of side of txid's list. A missing part is not an
+// error. No batch starts after ctx has ended.
+func (s *Store) deleteParentLaneParts(ctx context.Context, txid *chainhash.Hash, side, parts int) error {
 	policy := aerospike.NewBatchDeletePolicy()
 
-	for start := from; start < to; start += parentLanePartBatch {
+	for start := 0; start < parts; start += parentLanePartBatch {
 		records := make([]aerospike.BatchRecordIfc, 0, parentLanePartBatch)
 
-		for k := start; k < min(start+parentLanePartBatch, to); k++ {
-			key, err := pruner.ParentLanePartKey(s.namespace, s.setName, txid, k)
+		for k := start; k < min(start+parentLanePartBatch, parts); k++ {
+			key, err := pruner.ParentLanePartKey(s.namespace, s.setName, txid, side, k)
 			if err != nil {
 				return errors.NewProcessingError("key of part %d of the parent lane positions of %s", k, txid.String(), err)
 			}
@@ -193,7 +214,7 @@ func readParentLaneLists(namespace, set string, batch func([]aerospike.BatchReco
 			continue
 		}
 
-		count, entries, marked, err := pruner.ParentLaneMarker(v)
+		marker, marked, err := pruner.ParentLaneMarker(v)
 
 		switch {
 		case err != nil:
@@ -203,10 +224,10 @@ func readParentLaneLists(namespace, set string, batch func([]aerospike.BatchReco
 				errs[i] = errors.NewProcessingError("the %s bin of %s is not a list of positions", fields.ParentLanePositions, txids[i].String())
 			}
 		default:
-			wanted[i] = entries
+			wanted[i] = marker.Entries
 
-			for k := 0; k < count && errs[i] == nil; k++ {
-				key, keyErr := pruner.ParentLanePartKey(namespace, set, &txids[i], k)
+			for k := 0; k < marker.Parts && errs[i] == nil; k++ {
+				key, keyErr := pruner.ParentLanePartKey(namespace, set, &txids[i], marker.Side, k)
 				if keyErr != nil {
 					errs[i] = errors.NewProcessingError("key of part %d of the parent lane positions of %s", k, txids[i].String(), keyErr)
 					break

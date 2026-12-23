@@ -257,12 +257,12 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 			childCount = v
 		}
 
-		parts, _, _, markerErr := pruner.ParentLaneMarker(masterRecord.Bins[fields.ParentLanePositions.String()])
+		marker, _, markerErr := pruner.ParentLaneMarker(masterRecord.Bins[fields.ParentLanePositions.String()])
 		if markerErr != nil {
 			s.logger.Warnf("[DeleteComplete][%s] any parts of its parent lane positions are left behind: %v", hash.String(), markerErr)
 		}
 
-		laneParts = parts
+		laneParts = marker.Parts
 	}
 
 	// 1. Delete the master record first, so any failure from here on leaves nothing
@@ -330,11 +330,19 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 	return s.deleteExternalBlobs(ctx, hash)
 }
 
-// deleteMasterlessLaneParts deletes the parts of a master record just deleted, under the creation
-// lock and only while there is still no master: a create of the same transaction writes its parts
-// under that lock, before its master. With the lock held the parts are left, and the create that
-// holds it replaces them.
+// deleteMasterlessLaneParts deletes the parts of both sides of a master record just deleted, under
+// the creation lock and only while there is still no master: a create of the same transaction writes
+// its parts under that lock, before its master. With the lock held the parts are left, and the
+// create that holds it replaces those of side 0. No delete starts after ctx has ended or the lock's
+// life, since a later create may then write fresh parts.
 func (s *Store) deleteMasterlessLaneParts(ctx context.Context, hash *chainhash.Hash, parts int) error {
+	if err := ctx.Err(); err != nil {
+		return errors.NewStorageError("no time left to delete the parts of the parent lane positions of %s", hash.String(), err)
+	}
+
+	// Taken before the acquire, so the deletes end no later than the lock does.
+	locked := time.Now()
+
 	lockKey, lockToken, err := s.acquireLock(hash, 1+parts)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxExists) {
@@ -361,7 +369,10 @@ func (s *Store) deleteMasterlessLaneParts(ctx context.Context, hash *chainhash.H
 		return nil
 	}
 
-	return s.deleteParentLaneParts(ctx, hash, 0, parts)
+	deleteCtx, cancel := lockBoundContext(ctx, locked, 1+parts)
+	defer cancel()
+
+	return s.deleteAllParentLaneParts(deleteCtx, hash, parts)
 }
 
 // deleteExternalBlobs deletes the external blob(s) of a transaction. Del treats a missing blob as

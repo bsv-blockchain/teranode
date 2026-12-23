@@ -398,13 +398,13 @@ func (s *Store) deleteRolledBackLaneParts(ctx context.Context, key *aerospike.Ke
 		return errors.NewStorageError("reading the parent lane-position marker of %s", hash.String(), aErr)
 	}
 
-	parts, _, _, markerErr := pruner.ParentLaneMarker(rec.Bins[fields.ParentLanePositions.String()])
+	marker, _, markerErr := pruner.ParentLaneMarker(rec.Bins[fields.ParentLanePositions.String()])
 	if markerErr != nil {
 		s.logger.Warnf("[EndCreateFirstRollback][%s] any parts of its parent lane positions are left behind: %v", hash.String(), markerErr)
 		return nil
 	}
 
-	return s.deleteParentLaneParts(ctx, hash, 0, parts)
+	return s.deleteAllParentLaneParts(ctx, hash, marker.Parts)
 }
 
 // markReversed records on the master that every spend of the rolling back attempt has been

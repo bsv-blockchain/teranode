@@ -139,7 +139,7 @@ const (
 	// it when the list it is given is not empty and every entry is a valid
 	// position. A list of more than maxParentLanePositions entries (about
 	// 116,500) is stored in part records, and this bin then holds the marker
-	// [0, parts, entries] (aerospike/lane_parts.go). The store does not check the
+	// [0, parts, entries, side] (aerospike/lane_parts.go). The store does not check the
 	// list's length against the parent count: the caller builds one position per
 	// distinct parent.
 	ParentLanePositions FieldName = "parentLanePos"

@@ -666,6 +666,8 @@ type listLaneStore interface {
 // removes the copy. A record is rewritten only if it still holds own[i] as its own lane position
 // (lane.None: none) and held[i] as its copy (nil: none), the ones the list wrote or read, so a record
 // deleted and created again, or a copy another attempt wrote, since the list saw it is left as it is.
+// A replacement that fails or stops leaves a record naming one whole copy, the old one or the new.
+// Aerospike compares a copy stored in parts under its creation lock, not in the write itself.
 type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }

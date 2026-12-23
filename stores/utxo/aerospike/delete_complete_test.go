@@ -341,6 +341,36 @@ func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
 	batch := tSettings.UtxoStore.UtxoBatchSize
 	seed := uint32(7_000)
 
+	t.Run("an ended context takes no lock and leaves the parts", func(t *testing.T) {
+		seed += 10
+
+		child, _, want := wideChild(t, ctx, client, store, seed, 5, 1)
+		txid := child.TxIDChainHash()
+
+		_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, uint64(seed))))
+		require.NoError(t, err)
+
+		locks := 0
+
+		store.SetLockPutFn(func(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+			locks++
+			return client.PutBins(policy, key, bins...)
+		})
+		t.Cleanup(func() { store.SetLockPutFn(nil) })
+
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+
+		require.ErrorIs(t, store.DeleteComplete(ended, txid), errors.ErrStorageError)
+		require.Zero(t, locks)
+
+		for k := range len(want)/limit + 1 {
+			exists, err := client.Exists(nil, lanePartKey(t, store, txid, 0, k))
+			require.NoError(t, err)
+			require.True(t, exists, "part %d is left", k)
+		}
+	})
+
 	t.Run("a master written again before the parts go keeps them", func(t *testing.T) {
 		child, _, want := wideChild(t, ctx, client, store, 7_500, 5, 1)
 		txid := child.TxIDChainHash()
@@ -366,7 +396,7 @@ func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
 		require.True(t, rewritten)
 
 		for k := range len(want)/limit + 1 {
-			exists, err := client.Exists(nil, lanePartKey(t, store, txid, k))
+			exists, err := client.Exists(nil, lanePartKey(t, store, txid, 0, k))
 			require.NoError(t, err)
 			require.True(t, exists, "part %d belongs to the master written since", k)
 		}
@@ -383,7 +413,7 @@ func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
 
 				_, _, err := store.SpendAndCreate(ctx, child, 101, opts...)
 				require.NoError(t, err)
-				requireLaneParts(t, client, store, child, limit, want)
+				requireLaneParts(t, client, store, child, limit, 0, want)
 
 				lockKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txid, teranode_aerospike.LockRecordIndex))
 				require.NoError(t, err)
@@ -405,18 +435,18 @@ func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
 				}
 
 				for k := range 3 {
-					exists, err = client.Exists(nil, lanePartKey(t, store, txid, k))
+					exists, err = client.Exists(nil, lanePartKey(t, store, txid, 0, k))
 					require.NoError(t, err)
 					require.True(t, exists, "part %d is left for the holder of the lock", k)
 				}
 
-				require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 0), aerospike.BinMap{"stale": 1}))
+				require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 0, 0), aerospike.BinMap{"stale": 1}))
 				_, err = client.Delete(nil, lockKey)
 				require.NoError(t, err)
 
 				_, _, err = store.SpendAndCreate(ctx, child, 101, append(opts, utxo.WithParentLanePositions(want))...)
 				require.NoError(t, err)
-				requireLaneParts(t, client, store, child, limit, want)
+				requireLaneParts(t, client, store, child, limit, 0, want)
 			})
 		}
 	}

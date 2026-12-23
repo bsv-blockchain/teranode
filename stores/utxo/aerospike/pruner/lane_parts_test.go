@@ -14,46 +14,51 @@ import (
 
 func TestParentLaneMarker(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		bin            interface{}
-		parts, entries int
-		marked, bad    bool
+		name        string
+		bin         interface{}
+		want        ParentLaneParts
+		marked, bad bool
 	}{
 		{name: "absent"},
 		{name: "not a list", bin: 7},
 		{name: "empty list", bin: []interface{}{}},
-		{name: "inline list", bin: []interface{}{5, 6, 7}},
-		{name: "marker", bin: []interface{}{0, 2, 3}, parts: 2, entries: 3, marked: true},
+		{name: "inline list", bin: []interface{}{5, 6, 7, 8}},
+		{name: "marker", bin: []interface{}{0, 2, 3, 0}, want: ParentLaneParts{Parts: 2, Entries: 3}, marked: true},
+		{name: "marker on the second side", bin: []interface{}{0, 2, 3, 1}, want: ParentLaneParts{Parts: 2, Entries: 3, Side: 1}, marked: true},
 		{name: "no entry count", bin: []interface{}{0, 2}, marked: true, bad: true},
-		{name: "no parts", bin: []interface{}{0, 0, 5}, marked: true, bad: true},
-		{name: "fewer entries than parts", bin: []interface{}{0, 3, 2}, marked: true, bad: true},
-		{name: "more parts than record indexes", bin: []interface{}{0, maxParentLaneParts + 1, maxParentLaneParts + 1}, marked: true, bad: true},
-		{name: "a count that is not an integer", bin: []interface{}{0, "2", 3}, marked: true, bad: true},
+		{name: "no side", bin: []interface{}{0, 2, 3}, marked: true, bad: true},
+		{name: "a side that is neither", bin: []interface{}{0, 2, 3, 2}, marked: true, bad: true},
+		{name: "a negative side", bin: []interface{}{0, 2, 3, -1}, marked: true, bad: true},
+		{name: "no parts", bin: []interface{}{0, 0, 5, 0}, marked: true, bad: true},
+		{name: "fewer entries than parts", bin: []interface{}{0, 3, 2, 0}, marked: true, bad: true},
+		{name: "more parts than record indexes", bin: []interface{}{0, maxParentLaneParts + 1, maxParentLaneParts + 1, 0}, marked: true, bad: true},
+		{name: "a count that is not an integer", bin: []interface{}{0, "2", 3, 0}, marked: true, bad: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parts, entries, marked, err := ParentLaneMarker(tc.bin)
+			got, marked, err := ParentLaneMarker(tc.bin)
 			require.Equal(t, tc.marked, marked)
-			require.Equal(t, tc.parts, parts)
-			require.Equal(t, tc.entries, entries)
+			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.bad, err != nil, "%v", err)
 		})
 	}
 
-	// A part number a marker cannot name has no key: it would be another record's index.
+	// A part a marker cannot name has no key: it would be another record's index.
 	for _, tc := range []struct {
-		name string
-		part int
-		bad  bool
+		name       string
+		side, part int
+		bad        bool
 	}{
-		{name: "the first part", part: 0},
-		{name: "the last part", part: maxParentLaneParts - 1},
+		{name: "the first part"},
+		{name: "the last part of the second side", side: 1, part: maxParentLaneParts - 1},
 		{name: "a negative part", part: -1, bad: true},
-		{name: "the creation lock's index", part: maxParentLaneParts, bad: true},
+		{name: "a part past its side", part: maxParentLaneParts, bad: true},
+		{name: "a side that is neither", side: 2, bad: true},
+		{name: "a negative side", side: -1, bad: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txid := chainhash.Hash{1}
 
-			key, err := ParentLanePartKey("test", "test", &txid, tc.part)
+			key, err := ParentLanePartKey("test", "test", &txid, tc.side, tc.part)
 			if tc.bad {
 				require.ErrorIs(t, err, errors.ErrInvalidArgument)
 				return
@@ -63,6 +68,8 @@ func TestParentLaneMarker(t *testing.T) {
 			require.NotNil(t, key)
 		})
 	}
+
+	require.Less(t, ParentLanePartBase+uint32(ParentLaneSides*maxParentLaneParts-1), uint32(0xFFFFFFFE), "below the creation lock's index")
 }
 
 // A part has no delete height, so only its master's marker leads to it: the pruner keeps a master
@@ -81,14 +88,14 @@ func TestPrunerKeepsTheMasterUntilItsParentListPartsAreDeleted(t *testing.T) {
 		fields.External.String():            true,
 		fields.TotalExtraRecs.String():      0,
 		fields.DeleteAtHeight.String():      5,
-		fields.ParentLanePositions.String(): []interface{}{0, 2, 3},
+		fields.ParentLanePositions.String(): []interface{}{0, 2, 3, 0},
 	}))
 
 	keys := append(make([]*aerospike.Key, 0, 3), master)
 	partDigests := map[string]bool{}
 
 	for k := range 2 {
-		part, keyErr := ParentLanePartKey("test", "test", &txid, k)
+		part, keyErr := ParentLanePartKey("test", "test", &txid, 0, k)
 		require.NoError(t, keyErr)
 		require.NoError(t, client.Put(nil, part, aerospike.BinMap{fields.TxID.String(): txid[:]}))
 

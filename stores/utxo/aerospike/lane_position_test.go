@@ -801,7 +801,7 @@ func TestCreateStoresAParentListTooLongForTheRecordInParts(t *testing.T) {
 	require.NoError(t, err, "the create stores the transaction")
 	require.Equal(t, own, md.LanePosition)
 
-	requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
+	requireLaneParts(t, client, store, child, 1, 0, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 
 	v, ok := recordBin(t, client, store, child, 0, fields.LanePosition)
 	require.True(t, ok)
@@ -813,14 +813,15 @@ func TestCreateStoresAParentListTooLongForTheRecordInParts(t *testing.T) {
 	// A repair replaces the whole list in parts.
 	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
 		[][]uint64{{lane.Pack(9, 6), lane.Pack(9, 7)}}, [][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}))
-	requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
+	requireLaneParts(t, client, store, child, 1, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
 
 	// One whose held list is not the record's writes nothing.
 	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
 		[][]uint64{{lane.Pack(9, 8), lane.Pack(9, 9)}}, [][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}))
-	requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
+	requireLaneParts(t, client, store, child, 1, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
 
-	// A repair to no list removes the parts.
+	// A repair to no list removes the parts, one an earlier replacement left on the other side too.
+	require.NoError(t, client.Put(nil, lanePartKey(t, store, child.TxIDChainHash(), 0, 0), aerospike.BinMap{fields.TxID.String(): child.TxIDChainHash().CloneBytes()}))
 	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
 		[][]uint64{nil}, [][]uint64{{lane.Pack(9, 6), lane.Pack(9, 7)}}))
 	_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
@@ -870,7 +871,7 @@ func TestCreateStoresAParentListTooLongForTheRecordInParts(t *testing.T) {
 		utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}))
 	require.NoError(t, err)
 
-	requireLaneParts(t, client, store, overStrict, 1, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
+	requireLaneParts(t, client, store, overStrict, 1, 0, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 }
 
 // Through SpendAndCreate, the route the validator takes, a store with a position source spends with
@@ -1699,7 +1700,7 @@ func TestOwedSlotMovesPastTheCapAreAllOwed(t *testing.T) {
 			utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}), utxo.WithSlotMovesOwed([]uint32{0, 1}))
 		require.NoError(t, err)
 
-		requireLaneParts(t, client, store, child, 1, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
+		requireLaneParts(t, client, store, child, 1, 0, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 
 		v, _ := recordBin(t, client, store, child, 0, fields.SlotMovesOwed)
 		require.Equal(t, allOwed, v)

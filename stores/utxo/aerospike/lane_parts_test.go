@@ -26,8 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lanePartBase is the record index of part 0 of a parent list stored in parts.
-const lanePartBase = uint32(0xFFF00000)
+// lanePartBase is the record index of part 0 of a parent list stored in parts, on side 0, and
+// lanePartsPerSide how far each index of side 1 lies above the same part's on side 0.
+const (
+	lanePartBase     = uint32(0xFFF00000)
+	lanePartsPerSide = uint32(524287)
+)
 
 // The audit's counts of lists stored in parts, by the text its report prints.
 const (
@@ -36,13 +40,29 @@ const (
 	auditPartOrphan = audit.Count("part record: orphan, its master record is gone or holds no list in parts")
 )
 
-func lanePartKey(t *testing.T, store *teranodeaerospike.Store, txid *chainhash.Hash, k int) *aerospike.Key {
+func lanePartKey(t *testing.T, store *teranodeaerospike.Store, txid *chainhash.Hash, side, k int) *aerospike.Key {
 	t.Helper()
 
-	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txid, lanePartBase+uint32(k)))
+	index := lanePartBase + uint32(side)*lanePartsPerSide + uint32(k)
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txid, index))
 	require.NoError(t, err)
 
 	return key
+}
+
+// lanePartDigests are the digests of parts 0 to parts-1 of both sides of txid's list.
+func lanePartDigests(t *testing.T, store *teranodeaerospike.Store, txid *chainhash.Hash, parts int) map[string]bool {
+	t.Helper()
+
+	digests := make(map[string]bool, 2*parts)
+
+	for side := range 2 {
+		for k := range parts {
+			digests[string(lanePartKey(t, store, txid, side, k).Digest())] = true
+		}
+	}
+
+	return digests
 }
 
 func masterRecordKey(t *testing.T, store *teranodeaerospike.Store, txid *chainhash.Hash) *aerospike.Key {
@@ -70,7 +90,7 @@ func writeLaneParts(t *testing.T, client *uaerospike.Client, store *teranodeaero
 	parts := 0
 
 	for start := 0; start < len(positions); start += limit {
-		require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, parts), aerospike.BinMap{
+		require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 0, parts), aerospike.BinMap{
 			fields.TxID.String():                txid.CloneBytes(),
 			fields.ParentLanePositions.String(): signedPositions(positions[start:min(start+limit, len(positions))]),
 		}))
@@ -78,23 +98,32 @@ func writeLaneParts(t *testing.T, client *uaerospike.Client, store *teranodeaero
 	}
 
 	require.NoError(t, client.Put(nil, masterRecordKey(t, store, txid), aerospike.BinMap{
-		fields.ParentLanePositions.String(): []interface{}{0, parts, len(positions)},
+		fields.ParentLanePositions.String(): []interface{}{0, parts, len(positions), 0},
 	}))
+}
+
+// requireNoLaneSide asserts that side of txid's list has none of the parts from to to-1.
+func requireNoLaneSide(t *testing.T, client *uaerospike.Client, store *teranodeaerospike.Store, txid *chainhash.Hash, side, from, to int) {
+	t.Helper()
+
+	for k := from; k < to; k++ {
+		exists, err := client.Exists(nil, lanePartKey(t, store, txid, side, k))
+		require.NoError(t, err)
+		require.False(t, exists, "part %d of side %d of %s", k, side, txid)
+	}
 }
 
 func requireNoLaneParts(t *testing.T, client *uaerospike.Client, store *teranodeaerospike.Store, txid *chainhash.Hash, from, to int) {
 	t.Helper()
 
-	for k := from; k < to; k++ {
-		exists, err := client.Exists(nil, lanePartKey(t, store, txid, k))
-		require.NoError(t, err)
-		require.False(t, exists, "part %d of %s", k, txid)
+	for side := range 2 {
+		requireNoLaneSide(t, client, store, txid, side, from, to)
 	}
 }
 
-// requireLaneParts asserts the raw records of a list stored in parts: the marker on the master and
-// each part, with no part past the last.
-func requireLaneParts(t *testing.T, client *uaerospike.Client, store *teranodeaerospike.Store, tx *bt.Tx, limit int, want []uint64) {
+// requireLaneList asserts the raw records of the list the master names: the marker, on side, and
+// each of its parts.
+func requireLaneList(t *testing.T, client *uaerospike.Client, store *teranodeaerospike.Store, tx *bt.Tx, limit, side int, want []uint64) {
 	t.Helper()
 
 	txid := tx.TxIDChainHash()
@@ -102,18 +131,30 @@ func requireLaneParts(t *testing.T, client *uaerospike.Client, store *teranodeae
 
 	marker, ok := recordBin(t, client, store, tx, 0, fields.ParentLanePositions)
 	require.True(t, ok, "the master holds the marker")
-	require.Equal(t, []interface{}{0, parts, len(want)}, marker)
+	require.Equal(t, []interface{}{0, parts, len(want), side}, marker)
 
 	for k := range parts {
-		rec, err := client.Get(nil, lanePartKey(t, store, txid, k))
+		rec, err := client.Get(nil, lanePartKey(t, store, txid, side, k))
 		require.NoError(t, err, "part %d", k)
 		require.Equal(t, aerospike.BinMap{
 			fields.TxID.String():                txid.CloneBytes(),
 			fields.ParentLanePositions.String(): signedPositions(want[k*limit : min((k+1)*limit, len(want))]),
 		}, rec.Bins, "part %d", k)
 	}
+}
 
-	requireNoLaneParts(t, client, store, txid, parts, parts+2)
+// requireLaneParts is requireLaneList with no other part: none past the last, and none on the other
+// side.
+func requireLaneParts(t *testing.T, client *uaerospike.Client, store *teranodeaerospike.Store, tx *bt.Tx, limit, side int, want []uint64) {
+	t.Helper()
+
+	requireLaneList(t, client, store, tx, limit, side, want)
+
+	txid := tx.TxIDChainHash()
+	parts := (len(want) + limit - 1) / limit
+
+	requireNoLaneSide(t, client, store, txid, side, parts, parts+2)
+	requireNoLaneSide(t, client, store, txid, 1-side, 0, parts+2)
 }
 
 // requireFinished asserts that the master and every page are there with no creating flag.
@@ -210,7 +251,7 @@ func TestCreateStoresALongParentListInParts(t *testing.T) {
 					require.NoError(t, err)
 
 					requireFinished(t, client, store, child, (outputs+batch-1)/batch)
-					requireLaneParts(t, client, store, child, limit, want)
+					requireLaneParts(t, client, store, child, limit, 0, want)
 
 					got, err := store.ReadListLanes(ctx, []chainhash.Hash{*child.TxIDChainHash()})
 					require.NoError(t, err)
@@ -246,7 +287,7 @@ func TestCreateStoresALongParentListInParts(t *testing.T) {
 
 		_, err = store.Create(ctx, child, 101, utxo.WithParentLanePositions(reversed))
 		require.ErrorIs(t, err, errors.ErrTxExists)
-		requireLaneParts(t, client, store, child, limit, want)
+		requireLaneParts(t, client, store, child, limit, 0, want)
 	})
 
 	t.Run("a tentative create stays creating, with its parts written", func(t *testing.T) {
@@ -258,7 +299,7 @@ func TestCreateStoresALongParentListInParts(t *testing.T) {
 
 		_, creating := recordBin(t, client, store, child, 0, fields.Creating)
 		require.True(t, creating)
-		requireLaneParts(t, client, store, child, limit, want)
+		requireLaneParts(t, client, store, child, limit, 0, want)
 	})
 
 	t.Run("a master that cannot be read fails the create, which writes nothing", func(t *testing.T) {
@@ -364,7 +405,14 @@ func TestRollForwardWritesTheParentListBeforeTheFinalize(t *testing.T) {
 					requireFinished(t, client, store, child, 1)
 
 					if parents > limit {
-						requireLaneParts(t, client, store, child, limit, want)
+						// A wrong list is replaced, on the other side from the one the create wrote.
+						side := 0
+						if carried == "wrong" {
+							side = 1
+						}
+
+						requireLaneParts(t, client, store, child, limit, side, want)
+
 						return
 					}
 
@@ -452,8 +500,8 @@ func TestWriteCreatingParentLanePositionsAnswersEachRecord(t *testing.T) {
 	}
 }
 
-// A list stored in parts is left alone on a finished record, and a part write that fails leaves the
-// record creating with no list, which a repeat finishes.
+// A list stored in parts is replaced beside the one the record names, so a replacement that fails or
+// stops leaves the record its old list whole, and a repeat puts the new one.
 func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 	const (
 		limit  = 3
@@ -492,12 +540,12 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 
 		errs := store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})
 		require.NoError(t, errs[0])
-		requireLaneParts(t, client, store, child, limit, reversed)
+		requireLaneParts(t, client, store, child, limit, 0, reversed)
 	})
 
 	t.Run("a failed part write is finished by a repeat", func(t *testing.T) {
-		child, attempt, want, _ := stopped(t, 0x7f10)
-		second := lanePartKey(t, store, child.TxIDChainHash(), 1)
+		child, attempt, want, reversed := stopped(t, 0x7f10)
+		second := lanePartKey(t, store, child.TxIDChainHash(), 1, 1)
 
 		var failing atomic.Bool
 
@@ -528,26 +576,25 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 		require.False(t, completed)
 		require.True(t, isCreating(t, client, store, child))
 
-		_, listed := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-		require.False(t, listed, "no list rather than a mixed one")
+		requireLaneList(t, client, store, child, limit, 0, reversed)
 
 		failing.Store(false)
 
 		_, _, err = store.SpendAndCreate(ctx, child, height)
 		require.True(t, utxo.IsRolledForward(err), "%v", err)
 		requireFinished(t, client, store, child, 1)
-		requireLaneParts(t, client, store, child, limit, want)
+		requireLaneParts(t, client, store, child, limit, 1, want)
 	})
 
 	// duringTheParts runs f once, ahead of the first batch that writes the parts of txid's list.
 	duringTheParts := func(t *testing.T, txid *chainhash.Hash, f func()) {
 		t.Helper()
 
-		first := lanePartKey(t, store, txid, 0)
+		parts := lanePartDigests(t, store, txid, 1)
 		ran := false
 
 		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-			if write, ok := records[0].(*aerospike.BatchWrite); ok && !ran && slices.Equal(write.Key.Digest(), first.Digest()) {
+			if write, ok := records[0].(*aerospike.BatchWrite); ok && !ran && parts[string(write.Key.Digest())] {
 				ran = true
 
 				f()
@@ -583,7 +630,7 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 		})
 
 		require.NoError(t, repair(ctx, child, own, want, reversed))
-		requireLaneParts(t, client, store, child, limit, want)
+		requireLaneParts(t, client, store, child, limit, 1, want)
 	})
 
 	t.Run("a tentative record written during the replacement still takes the new list", func(t *testing.T) {
@@ -597,47 +644,265 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 
 		errs := store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})
 		require.NoError(t, errs[0])
-		requireLaneParts(t, client, store, child, limit, want)
+		requireLaneParts(t, client, store, child, limit, 1, want)
 	})
 
-	t.Run("a finished record's replacement outlives its caller's context", func(t *testing.T) {
+	t.Run("a record whose own position changed during the replacement keeps its list", func(t *testing.T) {
 		child, own, want, reversed := finished(t, 0x7f40)
-		caller, cancel := context.WithCancel(ctx)
-		t.Cleanup(cancel)
-
-		duringTheParts(t, child.TxIDChainHash(), cancel)
-
-		require.NoError(t, repair(caller, child, own, want, reversed))
-		requireLaneParts(t, client, store, child, limit, want)
-	})
-
-	t.Run("a tentative record's replacement stops with its caller's context", func(t *testing.T) {
-		child, attempt, want, _ := stopped(t, 0x7f50)
-		caller, cancel := context.WithCancel(ctx)
-		t.Cleanup(cancel)
-
-		duringTheParts(t, child.TxIDChainHash(), cancel)
-
-		errs := store.WriteCreatingParentLanePositions(caller, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})
-		require.ErrorIs(t, errs[0], errors.ErrStorageError)
-		require.True(t, isCreating(t, client, store, child))
-
-		_, listed := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-		require.False(t, listed, "no list rather than a mixed one")
-	})
-
-	t.Run("a record that changed once its list was removed is an error", func(t *testing.T) {
-		child, own, want, reversed := finished(t, 0x7f70)
 
 		duringTheParts(t, child.TxIDChainHash(), func() {
 			moved := aerospike.NewBin(fields.LanePosition.String(), lane.ToSigned(lane.Pack(8, 8)))
 			require.NoError(t, client.PutBins(nil, masterRecordKey(t, store, child.TxIDChainHash()), moved))
 		})
 
-		require.ErrorIs(t, repair(ctx, child, own, want, reversed), errors.ErrStorageError)
+		require.NoError(t, repair(ctx, child, own, want, reversed))
+		requireLaneList(t, client, store, child, limit, 0, reversed)
+	})
 
-		_, listed := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-		require.False(t, listed, "no list rather than a mixed one")
+	// masterWrites counts the batch writes of child's master, and passes every other record on to then.
+	masterWrites := func(t *testing.T, child *bt.Tx, then func(records []aerospike.BatchRecordIfc) aerospike.Error) *int {
+		t.Helper()
+
+		master := masterRecordKey(t, store, child.TxIDChainHash()).Digest()
+		writes := new(int)
+
+		store.SetBatchOperateFn(func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if write, ok := records[0].(*aerospike.BatchWrite); ok && slices.Equal(write.Key.Digest(), master) {
+				*writes++
+			}
+
+			return then(records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		return writes
+	}
+
+	send := func(records []aerospike.BatchRecordIfc) aerospike.Error {
+		return client.BatchOperate(aerospike.NewBatchPolicy(), records)
+	}
+
+	for i, tc := range []struct {
+		name              string
+		tentative, ending bool
+	}{
+		{name: "a finished record's replacement that fails on its parts"},
+		{name: "a finished record's replacement whose context ends at its parts", ending: true},
+		{name: "a tentative record's replacement that fails on its parts", tentative: true},
+		{name: "a tentative record's replacement whose context ends at its parts", tentative: true, ending: true},
+	} {
+		t.Run(tc.name+" keeps the old list", func(t *testing.T) {
+			var (
+				child          *bt.Tx
+				want, reversed []uint64
+				replace        func(ctx context.Context) error
+			)
+
+			seed := uint32(0x7fa0 + 0x10*i)
+
+			if tc.tentative {
+				var attempt []byte
+
+				child, attempt, want, reversed = stopped(t, seed)
+				replace = func(ctx context.Context) error {
+					return store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})[0]
+				}
+			} else {
+				var own uint64
+
+				child, own, want, reversed = finished(t, seed)
+				replace = func(ctx context.Context) error { return repair(ctx, child, own, want, reversed) }
+			}
+
+			caller, cancel := context.WithCancel(ctx)
+			t.Cleanup(cancel)
+
+			parts := lanePartDigests(t, store, child.TxIDChainHash(), 2)
+			stops := 0
+
+			writes := masterWrites(t, child, func(records []aerospike.BatchRecordIfc) aerospike.Error {
+				if _, ok := records[0].(*aerospike.BatchWrite); !ok || !parts[string(records[0].BatchRec().Key.Digest())] {
+					return send(records)
+				}
+
+				stops++
+
+				// The parts land, and nothing may follow them.
+				if tc.ending {
+					cancel()
+					return send(records)
+				}
+
+				// The first part lands and the rest do not.
+				for _, record := range records[1:] {
+					record.BatchRec().Err = aerospike.ErrTimeout
+				}
+
+				return send(records[:1])
+			})
+
+			require.ErrorIs(t, replace(caller), errors.ErrStorageError)
+			require.Equal(t, 1, stops)
+			require.Zero(t, *writes, "the marker is not sent")
+			requireLaneList(t, client, store, child, limit, 0, reversed)
+
+			store.SetBatchOperateFn(nil)
+
+			require.NoError(t, replace(ctx))
+			requireLaneParts(t, client, store, child, limit, 1, want)
+		})
+	}
+
+	for i, whole := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a marker write that fails deletes nothing, whole batch %v", whole), func(t *testing.T) {
+			child, own, want, reversed := finished(t, 0x8010+uint32(0x10*i))
+			deletes := 0
+
+			writes := masterWrites(t, child, func(records []aerospike.BatchRecordIfc) aerospike.Error {
+				if _, ok := records[0].(*aerospike.BatchDelete); ok {
+					deletes++
+				}
+
+				if !slices.Equal(records[0].BatchRec().Key.Digest(), masterRecordKey(t, store, child.TxIDChainHash()).Digest()) {
+					return send(records)
+				}
+
+				if whole {
+					return aerospike.ErrTimeout
+				}
+
+				records[0].BatchRec().Err = aerospike.ErrTimeout
+
+				return nil
+			})
+
+			require.ErrorIs(t, repair(ctx, child, own, want, reversed), errors.ErrStorageError)
+			require.Equal(t, 1, *writes)
+			require.Zero(t, deletes)
+			requireLaneList(t, client, store, child, limit, 0, reversed)
+		})
+	}
+
+	t.Run("an old side that cannot be deleted is left for the record's delete", func(t *testing.T) {
+		child, own, want, reversed := finished(t, 0x7fe0)
+		txid := child.TxIDChainHash()
+		refused := 0
+
+		store.SetBatchOperateFn(func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if _, ok := records[0].(*aerospike.BatchDelete); ok {
+				refused++
+				return aerospike.ErrTimeout
+			}
+
+			return send(records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		require.NoError(t, repair(ctx, child, own, want, reversed))
+		require.Equal(t, 1, refused)
+		requireLaneList(t, client, store, child, limit, 1, want)
+
+		exists, err := client.Exists(nil, lanePartKey(t, store, txid, 0, 0))
+		require.NoError(t, err)
+		require.True(t, exists, "the old side is still there")
+
+		store.SetBatchOperateFn(nil)
+
+		require.NoError(t, store.DeleteComplete(ctx, txid))
+		requireNoLaneParts(t, client, store, txid, 0, 3)
+	})
+
+	t.Run("two replacements end on the first side", func(t *testing.T) {
+		child, own, want, reversed := finished(t, 0x7ff0)
+
+		require.NoError(t, repair(ctx, child, own, want, reversed))
+		requireLaneParts(t, client, store, child, limit, 1, want)
+
+		require.NoError(t, repair(ctx, child, own, reversed, want))
+		requireLaneParts(t, client, store, child, limit, 0, reversed)
+	})
+
+	t.Run("a repair of a record with a missing part is an error and writes nothing", func(t *testing.T) {
+		child, own, want, reversed := finished(t, 0x8000)
+
+		_, err := client.Delete(nil, lanePartKey(t, store, child.TxIDChainHash(), 0, 1))
+		require.NoError(t, err)
+
+		writes := 0
+
+		store.SetBatchOperateFn(func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if _, ok := records[0].(*aerospike.BatchWrite); ok {
+				writes++
+			}
+
+			return send(records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		require.ErrorIs(t, repair(ctx, child, own, want, reversed), errors.ErrProcessing)
+		require.Zero(t, writes)
+
+		marker, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.True(t, ok)
+		require.Equal(t, []interface{}{0, 2, 5, 0}, marker)
+	})
+
+	// stored is the list the production reader finds on child's record.
+	stored := func(t *testing.T, child *bt.Tx) []uint64 {
+		t.Helper()
+
+		got, err := store.ReadListLanes(ctx, []chainhash.Hash{*child.TxIDChainHash()})
+		require.NoError(t, err)
+
+		return got[0].Parents
+	}
+
+	t.Run("a record finalized while its list is replaced keeps the old list", func(t *testing.T) {
+		child, attempt, want, reversed := stopped(t, 0x7f80)
+
+		duringTheParts(t, child.TxIDChainHash(), func() {
+			require.NoError(t, store.FinalizeTransaction(ctx, child, attempt, attempt))
+		})
+
+		errs := store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})
+
+		require.Equal(t, reversed, stored(t, child), "the finished record holds its old list")
+		require.NoError(t, errs[0])
+		requireFinished(t, client, store, child, 1)
+		requireLaneList(t, client, store, child, limit, 0, reversed)
+	})
+
+	t.Run("a list that can be neither read nor replaced stays", func(t *testing.T) {
+		child, attempt, want, reversed := stopped(t, 0x7f90)
+		parts := lanePartDigests(t, store, child.TxIDChainHash(), 2)
+
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			send := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+			for _, record := range records {
+				if parts[string(record.BatchRec().Key.Digest())] {
+					record.BatchRec().Err = aerospike.ErrTimeout
+					continue
+				}
+
+				send = append(send, record)
+			}
+
+			if len(send) == 0 {
+				return nil
+			}
+
+			return client.BatchOperate(policy, send)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		errs := store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})
+		require.ErrorIs(t, errs[0], errors.ErrStorageError)
+
+		store.SetBatchOperateFn(nil)
+
+		require.Equal(t, reversed, stored(t, child), "the old list is whole once it can be read")
+		requireLaneList(t, client, store, child, limit, 0, reversed)
 	})
 
 	t.Run("a repair that fails keeps the cause's class and the whole old list", func(t *testing.T) {
@@ -647,13 +912,13 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 		bad[len(bad)-1] = lane.None
 
 		require.ErrorIs(t, repair(ctx, child, own, bad, reversed), errors.ErrProcessing)
-		requireLaneParts(t, client, store, child, limit, reversed)
+		requireLaneParts(t, client, store, child, limit, 0, reversed)
 
 		ended, cancel := context.WithCancel(ctx)
 		cancel()
 
 		require.ErrorIs(t, repair(ended, child, own, want, reversed), errors.ErrContextCanceled)
-		requireLaneParts(t, client, store, child, limit, reversed)
+		requireLaneParts(t, client, store, child, limit, 0, reversed)
 	})
 }
 
@@ -709,7 +974,7 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 					require.Equal(t, stop.afterMaster, exists)
 
 					for k := range 3 {
-						exists, existsErr = client.Exists(nil, lanePartKey(t, store, child.TxIDChainHash(), k))
+						exists, existsErr = client.Exists(nil, lanePartKey(t, store, child.TxIDChainHash(), 0, k))
 						require.NoError(t, existsErr)
 						require.True(t, exists, "part %d is written before the master", k)
 					}
@@ -720,7 +985,7 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 					require.True(t, err == nil || errors.Is(err, errors.ErrTxExists), "%v", err)
 
 					requireFinished(t, client, store, child, (outputs+batch-1)/batch)
-					requireLaneParts(t, client, store, child, limit, want)
+					requireLaneParts(t, client, store, child, limit, 0, want)
 				})
 			}
 		}
@@ -807,17 +1072,19 @@ func TestUnreadableParentListIsAnError(t *testing.T) {
 		count  audit.Count
 	}{
 		{"a part is missing", func(t *testing.T) {
-			_, err := client.Delete(nil, lanePartKey(t, store, txid, 1))
+			_, err := client.Delete(nil, lanePartKey(t, store, txid, 0, 1))
 			require.NoError(t, err)
 		}, auditPartBroken},
 		{"a part is short", func(t *testing.T) {
-			require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 1), aerospike.BinMap{
+			require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 0, 1), aerospike.BinMap{
 				fields.ParentLanePositions.String(): signedPositions(want[2:3]),
 			}))
 		}, auditPartBroken},
-		{"the parts hold fewer entries than the marker says", marker(0, 3, 6), auditPartBroken},
+		{"the parts hold fewer entries than the marker says", marker(0, 3, 6, 0), auditPartBroken},
 		{"the marker has no total", marker(0, 3), audit.ParentsMalformed},
-		{"the marker names no part", marker(0, 0, 5), audit.ParentsMalformed},
+		{"the marker has no side", marker(0, 3, 5), audit.ParentsMalformed},
+		{"the marker names a side that is neither", marker(0, 3, 5, 2), audit.ParentsMalformed},
+		{"the marker names no part", marker(0, 0, 5, 0), audit.ParentsMalformed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeLaneParts(t, client, store, txid, limit, want)
@@ -907,8 +1174,13 @@ func TestPrunerRemovesTheParentListParts(t *testing.T) {
 	// Due for deletion while still unmined: the pruner keeps it, so its parts stay too.
 	require.NoError(t, client.Put(nil, masterRecordKey(t, store, unmined.TxIDChainHash()), aerospike.BinMap{fields.DeleteAtHeight.String(): 200}))
 
-	requireLaneParts(t, client, store, wide, limit, want)
-	requireLaneParts(t, client, store, paged, limit, pagedWant)
+	requireLaneParts(t, client, store, wide, limit, 0, want)
+	requireLaneParts(t, client, store, paged, limit, 0, pagedWant)
+
+	// A replacement that could not delete the old side leaves parts the marker does not name.
+	for k := range 3 {
+		require.NoError(t, client.Put(nil, lanePartKey(t, store, wide.TxIDChainHash(), 1, k), aerospike.BinMap{fields.TxID.String(): wide.TxIDChainHash().CloneBytes()}))
+	}
 
 	txBlob := blobless.TxIDChainHash().CloneBytes()
 	require.NoError(t, store.GetExternalStore().Del(ctx, txBlob, fileformat.FileTypeTx))
@@ -935,7 +1207,7 @@ func TestPrunerRemovesTheParentListParts(t *testing.T) {
 		requireNoLaneParts(t, client, store, tx.TxIDChainHash(), 0, 3)
 	}
 
-	requireLaneParts(t, client, store, unmined, limit, unminedWant)
+	requireLaneParts(t, client, store, unmined, limit, 0, unminedWant)
 
 	stored, err := store.ReadListLanes(ctx, []chainhash.Hash{*unmined.TxIDChainHash()})
 	require.NoError(t, err)

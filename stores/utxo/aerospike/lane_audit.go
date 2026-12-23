@@ -688,7 +688,7 @@ func binBlockIDs(v interface{}) ([]uint32, bool) {
 // copy whose parts are missing or short is ParentsPartsBroken, and one whose parts cannot be read
 // is ParentsPartsUnread.
 func (r *laneAuditReader) masterParentCopy(coinbase bool, txid chainhash.Hash, v interface{}, tally *audit.Tally) (audit.Count, []uint64) {
-	_, _, marked, markerErr := pruner.ParentLaneMarker(v)
+	_, marked, markerErr := pruner.ParentLaneMarker(v)
 
 	switch {
 	case coinbase || !marked:
@@ -760,7 +760,7 @@ func (r *laneAuditReader) countPart(masterKey *aerospike.Key, tally *audit.Tally
 		return nil
 	}
 
-	if _, _, marked, _ := pruner.ParentLaneMarker(master.Bins[fields.ParentLanePositions.String()]); marked {
+	if _, marked, _ := pruner.ParentLaneMarker(master.Bins[fields.ParentLanePositions.String()]); marked {
 		tally.Inc(audit.PartRecords, 1)
 	} else {
 		tally.Inc(audit.PartOrphan, 1)

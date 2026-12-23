@@ -296,7 +296,7 @@ func (s *Store) laneWindowRecord(ctx context.Context, bins as.BinMap, w utxo.Lan
 	}
 
 	// A list stored in parts is read by laneWindowTx, only for a record it returns.
-	if _, _, marked, _ := pruner.ParentLaneMarker(bins[fields.ParentLanePositions.String()]); !marked {
+	if _, marked, _ := pruner.ParentLaneMarker(bins[fields.ParentLanePositions.String()]); !marked {
 		rec.ParentLanePositions = anyLaneList(bins[fields.ParentLanePositions.String()])
 	}
 
@@ -358,7 +358,7 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 	}
 
 	if value := bins[fields.ParentLanePositions.String()]; value != nil {
-		if _, _, marked, _ := pruner.ParentLaneMarker(value); marked {
+		if _, marked, _ := pruner.ParentLaneMarker(value); marked {
 			lists, listErrs := s.parentLaneLists(ctx, []chainhash.Hash{rec.Hash}, []interface{}{value})
 			if listErrs[0] != nil {
 				return nil, errors.NewProcessingError("[aerospike] failed to read the parent lane positions of %s in the restart window", rec.Hash.String(), listErrs[0])

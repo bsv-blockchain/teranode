@@ -113,8 +113,10 @@ type LanePositionReader interface {
 
 // checkParentLanes is the strict refusal of SequentialSpendAndCreate, for a store that reads lane
 // positions (LanePositionReader) while lane input is strict: it reads each distinct parent of tx
-// and refuses the first that holds none. A caller that brings a valid position for every parent
-// (WithParentLanePositions) has read and checked them already, so nothing is read again. A store
+// and refuses the first that holds none. When the call brings a valid position for every parent,
+// nothing is read here. A caller of WithParentLanePositions has read and checked them. A list's
+// proposals (WithProposedParentLanePositions) have not been checked: a parent that holds no
+// position is then met after the spends (listInPlaceOfProposals, correctCreatedParentList). A store
 // that checks in its own spend, as utxoset does, is not a LanePositionReader.
 //
 // It returns the positions it read, so that a spend that could not answer its parent's position (an
