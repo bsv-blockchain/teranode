@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -4207,31 +4208,57 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 	}
 }
 
-// trimCallStore records the size of each RemoveBlockIDs call.
+// trimCallStore records each RemoveBlockIDs call, and fails the call numbered failOn (from 1).
 type trimCallStore struct {
 	utxo.Store
-	sizes []int
+	calls  [][]utxo.BlockIDsRemoval
+	failOn int
 }
 
 func (s *trimCallStore) RemoveBlockIDs(_ context.Context, removals []utxo.BlockIDsRemoval) error {
-	s.sizes = append(s.sizes, len(removals))
+	s.calls = append(s.calls, slices.Clone(removals))
+	if len(s.calls) == s.failOn {
+		return errors.NewStorageError("injected trim failure")
+	}
 
 	return nil
 }
 
 // A block that shares thousands of transactions with a kept block must not reach the store as one
-// batch, which Aerospike refuses past 5,000 keys a node.
+// batch, which Aerospike refuses past 5,000 keys a node; every trim is sent once, and a failed call stops the flush.
 func TestFlushCollector_SplitsTheTrimsIntoBoundedCalls(t *testing.T) {
-	store := &trimCallStore{}
-	e := &env{utxoStore: store, stats: &Stats{}}
-	c := newRemovalCollector()
+	trims := func() *removalCollector {
+		c := newRemovalCollector()
+		for i := range 2_001 {
+			hash := chainhash.Hash{byte(i), byte(i >> 8)}
+			c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: &hash, BlockIDs: []uint32{1}})
+		}
 
-	for range 2*maxBlockIDTrimsPerCall + 1 {
-		c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: &chainhash.Hash{}, BlockIDs: []uint32{1}})
+		return c
 	}
 
+	store := &trimCallStore{}
+	e := &env{utxoStore: store, stats: &Stats{}}
+	c := trims()
+	want := slices.Clone(c.blockIDTrims)
+
 	require.NoError(t, e.flushCollector(t.Context(), c))
-	require.Equal(t, []int{maxBlockIDTrimsPerCall, maxBlockIDTrimsPerCall, 1}, store.sizes)
-	require.Equal(t, 2*maxBlockIDTrimsPerCall+1, e.stats.TxsBlockIDsTrimmed)
+	require.Len(t, store.calls, 3)
+
+	var sent []utxo.BlockIDsRemoval
+	for _, call := range store.calls {
+		require.LessOrEqual(t, len(call), 1_000)
+		sent = append(sent, call...)
+	}
+
+	require.Equal(t, want, sent, "every trim reaches the store once, in order")
+	require.Equal(t, 2_001, e.stats.TxsBlockIDsTrimmed)
 	require.Empty(t, c.blockIDTrims)
+
+	failing := &trimCallStore{failOn: 2}
+	e = &env{utxoStore: failing, stats: &Stats{}}
+
+	require.ErrorContains(t, e.flushCollector(t.Context(), trims()), "injected trim failure")
+	require.Len(t, failing.calls, 2, "no call follows a failed one")
+	require.Equal(t, len(failing.calls[0]), e.stats.TxsBlockIDsTrimmed)
 }
