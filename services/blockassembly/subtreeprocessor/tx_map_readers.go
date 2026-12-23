@@ -52,13 +52,9 @@ func (r *txMapReaders) currentLocked() *txMapGeneration {
 	return r.current
 }
 
-// holdLocked claims g, for a caller that holds mu. If g is gone the hold reports it, and releasing
-// it does nothing.
+// holdLocked claims g, for a caller that holds mu. A claim on a generation that is gone reports it
+// gone, and releasing it gives nothing back.
 func (r *txMapReaders) holdLocked(g *txMapGeneration) *txMapHold {
-	if g.gone.Load() {
-		return &txMapHold{readers: r, generation: g, released: true, overtaken: true}
-	}
-
 	g.holds++
 
 	return &txMapHold{readers: r, generation: g}

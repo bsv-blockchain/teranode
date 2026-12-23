@@ -732,6 +732,7 @@ func TestStoreQueue_ASubtreeStillBeingStoredIsNotSentAgain(t *testing.T) {
 
 	stp.sendChainedSubtreeAgain(0, chainRoot(stp, 0), time.Now())
 	require.Equal(t, before, q.Len(), "a worker has had the first for as long as the watch waited: it is sent again")
+	requireQueuedClaimTheTxMap(t, ctx, q)
 }
 
 func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {
@@ -811,6 +812,19 @@ func TestStoreQueue_ARetiredSubtreesQueuedRequestGoesBeforeItIsUnmapped(t *testi
 	require.False(t, held, "its callback ran while it was mapped")
 
 	require.Empty(t, q.takeCleanups(), "and no callback is left that would read it after")
+}
+
+// requireQueuedClaimTheTxMap takes the queued requests and asserts each claims the tx map it carries.
+func requireQueuedClaimTheTxMap(t *testing.T, ctx context.Context, q *StoreQueue) {
+	t.Helper()
+
+	require.NotZero(t, q.Len())
+
+	for q.Len() > 0 {
+		req, _, ok := q.Take(ctx)
+		require.True(t, ok)
+		require.NotNil(t, req.parents, "a request was queued without a claim on the tx map it carries")
+	}
 }
 
 func newMmapQueueProcessor(t *testing.T, limit uint64) (*SubtreeProcessor, *StoreQueue) {
@@ -944,6 +958,7 @@ func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 
 			require.NotEmpty(t, mapped)
 			require.True(t, samePointers(mapped, stp.storagePins.Pinned()), "a request was sent without a pin on its subtree")
+			requireQueuedClaimTheTxMap(t, takeCtx, q)
 		})
 	}
 }

@@ -7,7 +7,8 @@ import "sync/atomic"
 // still held it, because the processor needed the map again. A meta build that cannot find a parent
 // has then not failed on its own: the build is cancelled, not failed and not retried. The zero value,
 // a request made without a processor, is never superseded. A request that afterBlockSnapshot.storeOnce
-// makes carries no reset token, only its claim on the map.
+// makes carries the token of the state its snapshot was taken from, and its claim on what the map held
+// then.
 func (r NewSubtreeRequest) Superseded() bool {
 	return (r.superseded != nil && r.superseded.Load()) || r.parents.gone()
 }
@@ -26,9 +27,9 @@ func (stp *SubtreeProcessor) supersedeToken() *atomic.Bool {
 
 // supersedeStoreRequests marks the store requests stamped with the current token as superseded and
 // starts a new state for the requests made from now on. The requests afterBlockSnapshot.storeOnce
-// makes carry no token: they are superseded through the tx map they hold. It sets a flag and waits
-// for nothing, so reset() never waits for a store. It runs before the tx map is cleared: a build that
-// misses a parent because of the clear then finds the flag set.
+// makes carry the token current when their snapshot was taken. It sets a flag and waits for nothing,
+// so reset() never waits for a store. It runs before the tx map is cleared: a build that misses a
+// parent because of the clear then finds the flag set.
 func (stp *SubtreeProcessor) supersedeStoreRequests() {
 	if old := stp.supersedeFlag.Swap(new(atomic.Bool)); old != nil {
 		old.Store(true)

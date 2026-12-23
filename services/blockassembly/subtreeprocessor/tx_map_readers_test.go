@@ -113,6 +113,17 @@ func TestTxMapReaders_OnlyARequestInFlightKeepsTheRetiredMap(t *testing.T) {
 			require.NoError(t, stp.parallelBuildRemainderSubtrees(context.Background(), nodes, nil, true))
 			require.Len(t, requests, 1)
 		}},
+		{name: "after-block snapshot stored with subtree meta off", buffered: 1, tweak: func(s *settings.Settings) { s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false }, send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, requests chan NewSubtreeRequest) {
+			snapshot := stp.newAfterBlockSnapshot(&PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			// the store answers the caller and has not ended the request
+			go func() { (<-requests).ErrChan <- nil }()
+
+			require.True(t, snapshot.storeOnce(ctx, stp))
+		}},
 		{name: "dropped by the store queue", send: func(t *testing.T, stp *SubtreeProcessor, st *subtreepkg.Subtree, _ chan NewSubtreeRequest) {
 			stp.storeQueue = NewStoreQueue(1 << 20)
 			stp.sendForAwait(st, stp.storeQueue.Push)
@@ -230,38 +241,47 @@ func TestTxMapReaders_ASecondReleaseDoesNotCountForAnotherRequest(t *testing.T) 
 	}
 }
 
-// The after-block snapshot is stored later than it is taken: a map emptied in between must read as
-// gone, or a meta build that misses its parents there counts as a store failure.
-func TestTxMapReaders_ASnapshotOfAMapEmptiedSinceIsSuperseded(t *testing.T) {
-	for _, disk := range []bool{false, true} {
-		t.Run(fmt.Sprintf("disk %t", disk), func(t *testing.T) {
-			stp, st, requests := newTxMapReaderProcessor(t, disk, 1)
-			snapshot := stp.newAfterBlockSnapshot(&PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}})
+// The after-block snapshot is stored later than it is taken: what the processor took back in between
+// must supersede it, or a meta build that misses its parents there counts as a store failure.
+func TestTxMapReaders_ASnapshotOfStateTakenBackSinceIsSuperseded(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		since func(t *testing.T, stp *SubtreeProcessor)
+	}{
+		{name: "the map emptied", since: commit},
+		// the fast reorg path does this and then deletes from the current map in place
+		{name: "the store requests superseded", since: func(_ *testing.T, stp *SubtreeProcessor) { stp.supersedeStoreRequests() }},
+	} {
+		for _, disk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, disk %t", tc.name, disk), func(t *testing.T) {
+				stp, st, requests := newTxMapReaderProcessor(t, disk, 1)
+				snapshot := stp.newAfterBlockSnapshot(&PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}})
 
-			commit(t, stp)
-			stp.currentTxMap.Set(makeHash(0x5B), &subtreepkg.TxInpoints{})
+				tc.since(t, stp)
+				stp.currentTxMap.Set(makeHash(0x5B), &subtreepkg.TxInpoints{})
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
 
-			sent := make(chan NewSubtreeRequest, 1)
+				sent := make(chan NewSubtreeRequest, 1)
 
-			go func() {
-				select {
-				case req := <-requests:
-					req.ErrChan <- nil
-					sent <- req
-				case <-ctx.Done():
-				}
-			}()
+				go func() {
+					select {
+					case req := <-requests:
+						req.ErrChan <- nil
+						sent <- req
+					case <-ctx.Done():
+					}
+				}()
 
-			require.True(t, snapshot.storeOnce(ctx, stp))
-			req := <-sent
+				require.True(t, snapshot.storeOnce(ctx, stp))
+				req := <-sent
 
-			require.True(t, req.Superseded())
-			req.Done()
-			require.True(t, stp.currentTxMap.Exists(makeHash(0x5B)))
-		})
+				require.True(t, req.Superseded())
+				req.Done()
+				require.True(t, stp.currentTxMap.Exists(makeHash(0x5B)))
+			})
+		}
 	}
 }
 

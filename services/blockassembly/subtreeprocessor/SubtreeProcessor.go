@@ -1840,6 +1840,7 @@ type afterBlockSnapshot struct {
 	data        *PrecomputedMiningData
 	parentTxMap TxInpointsMap // captured on the processing goroutine
 	parents     *txMapMark    // what parentTxMap held when it was captured
+	superseded  *atomic.Bool  // the reset token of the state it was captured from
 
 	mu            sync.Mutex // guards pending, pendingResult and stored
 	pending       chan error // ErrChan of the store request in flight, if any
@@ -1849,9 +1850,10 @@ type afterBlockSnapshot struct {
 
 // newAfterBlockSnapshot is the snapshot of data over the current tx map. It marks what the map holds
 // now without claiming it, so that a snapshot no caller asks for holds nothing. If the map has been
-// emptied by the time one does, the store request reports its parents gone.
+// emptied, or the store requests superseded, by the time one does, the request reports it. It runs on
+// the processing goroutine.
 func (stp *SubtreeProcessor) newAfterBlockSnapshot(data *PrecomputedMiningData) *afterBlockSnapshot {
-	snapshot := &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap}
+	snapshot := &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap, superseded: stp.supersedeToken()}
 
 	if counted, ok := stp.currentTxMap.(countedTxMap); ok && stp.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta {
 		snapshot.parents = counted.mark()
@@ -1882,6 +1884,7 @@ func (a *afterBlockSnapshot) storeOnce(ctx context.Context, stp *SubtreeProcesso
 			Subtree:     a.data.Subtrees[0],
 			ParentTxMap: a.parentTxMap,
 			parents:     a.parents.hold(),
+			superseded:  a.superseded,
 			ErrChan:     make(chan error, 1), // the worker never blocks on a caller that gave up
 			Class:       StoreClassSnapshot,
 		}
@@ -11900,7 +11903,7 @@ func (stp *SubtreeProcessor) Stop(ctx context.Context) {
 		// Storage errors still pending at shutdown have no operation left to fail.
 		stp.drainAndLogDiskTxMapErr("stop")
 
-		stp.closeRetiredDiskTxMaps(true)
+		stp.closeRetiredDiskTxMaps(false)
 		stp.closeHeldDiskTxMaps()
 	})
 }
