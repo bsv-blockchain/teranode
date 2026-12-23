@@ -33,7 +33,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -4294,6 +4296,49 @@ func (capture *laneLog) Warnf(format string, args ...any)                { captu
 func (capture *laneLog) Errorf(format string, args ...any)               { capture.add("ERROR", format, args...) }
 func (capture *laneLog) Fatalf(format string, args ...any)               { capture.add("FATAL", format, args...) }
 
+// laneStoreOpener opens the UTXO store a laneProof runs on, built with the test's settings.
+type laneStoreOpener interface {
+	open(t *testing.T, tSettings *settings.Settings) laneProofStore
+}
+
+// laneProofStore is a UTXO store a laneProof can run on.
+type laneProofStore interface {
+	utxo.Store
+	Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error)
+}
+
+// laneUtxoset opens a utxoset store on a database of its own in the shared Postgres container, with
+// every lane column, as after prepare-lane-schema and a restart.
+type laneUtxoset struct{}
+
+func (laneUtxoset) open(t *testing.T, tSettings *settings.Settings) laneProofStore {
+	t.Helper()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	storeURL, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	// The lane schema is prepared with the node stopped, at shadow; lanes refuses to open without it.
+	shadow := *tSettings
+	shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, &shadow, storeURL)
+	require.NoError(t, err)
+	require.NoError(t, store.PrepareLaneSchema(context.Background()))
+	require.NoError(t, store.Close(context.Background()))
+
+	store, err = utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	return store
+}
+
 // laneAerospike is one Aerospike container for a test, opened as a UTXO store on a set of its own
 // for each call.
 type laneAerospike struct {
@@ -4321,7 +4366,7 @@ func newLaneAerospike(t *testing.T) *laneAerospike {
 }
 
 // open returns a UTXO store on a set no other store of the container uses, built with tSettings.
-func (aero *laneAerospike) open(t *testing.T, tSettings *settings.Settings) *utxoaerospike.Store {
+func (aero *laneAerospike) open(t *testing.T, tSettings *settings.Settings) laneProofStore {
 	t.Helper()
 
 	aero.once.Do(func() {
@@ -4366,7 +4411,7 @@ func (aero *laneAerospike) open(t *testing.T, tSettings *settings.Settings) *utx
 // lane position its block's row takes.
 type laneProof struct {
 	items     *baTestItems
-	store     *utxoaerospike.Store
+	store     laneProofStore
 	stp       *subtreeprocessor.SubtreeProcessor
 	log       *laneLog
 	blobs     *laneBlobStore
@@ -4496,7 +4541,7 @@ func withoutRecentRuleChange(tSettings *settings.Settings) {
 // newLaneProof builds the fixture: block assembly and its subtree processor at lanes on a store of
 // aero, and the lane index following the blockchain store's best block. opts adjust the settings
 // before any store is built.
-func newLaneProof(t *testing.T, aero *laneAerospike, opts ...func(*settings.Settings)) *laneProof {
+func newLaneProof(t *testing.T, aero laneStoreOpener, opts ...func(*settings.Settings)) *laneProof {
 	t.Helper()
 	initPrometheusMetrics()
 	ctx := t.Context()
@@ -4854,7 +4899,7 @@ type laneForkShape struct {
 
 // skippedForkAtLanesShaped builds that chain as shape asks. By default Y's only mined state is a lane
 // row of F, and Y spends the funding tx, which A1's row took.
-func skippedForkAtLanesShaped(t *testing.T, aero *laneAerospike, shape laneForkShape) *laneSkippedFork {
+func skippedForkAtLanesShaped(t *testing.T, aero laneStoreOpener, shape laneForkShape) *laneSkippedFork {
 	t.Helper()
 	ctx := t.Context()
 
@@ -4980,14 +5025,17 @@ func (proof *laneProof) createCreating(t *testing.T, parent *bt.Tx, pos uint64, 
 	stuck := laneTestChild(t, parent)
 	proof.positions[*stuck.TxIDChainHash()] = pos
 
-	created, err := proof.store.Create(ctx, stuck, 1, utxo.WithCreating(true), utxo.WithLanePosition(pos))
+	store, ok := proof.store.(*utxoaerospike.Store)
+	require.True(t, ok, "creating records are the Aerospike store's")
+
+	created, err := store.Create(ctx, stuck, 1, utxo.WithCreating(true), utxo.WithLanePosition(pos))
 	require.NoError(t, err)
 
 	if stamp {
 		rival := laneTestChild(t, parent)
 		rival.Outputs[0].Satoshis = 400
 
-		_, err = proof.store.Spend(ctx, rival, 2, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+		_, err = store.Spend(ctx, rival, 2, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
 		require.NoError(t, err)
 		require.NoError(t, proof.store.ReleaseSpendLease(ctx, stuck.TxIDChainHash(), created.Attempt, created.Attempt))
 		require.Error(t, proof.store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*stuck.TxIDChainHash()}, true))
@@ -5030,6 +5078,8 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 		// windowPagesY makes the window read return a pagination record with Y's hash, as Aerospike
 		// does for a paged record, instead of Y's master: the reload must still read Y by hash.
 		windowPagesY bool
+		// utxoset runs the pass on a real utxoset store, whose mark off writes nothing.
+		utxoset bool
 	}{
 		{name: "best-tip order not served"},
 		{name: "replay moves onto the tip and back", orderServed: true},
@@ -5039,9 +5089,15 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 		{name: "fork block that never was the best tip", shape: laneForkShape{neverBest: true}},
 		{name: "mark writes nothing and the window misses Y", markWritesNothing: true},
 		{name: "window returns only a pagination record of Y", windowPagesY: true},
+		{name: "utxoset store", utxoset: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fork := skippedForkAtLanesShaped(t, aero, tc.shape)
+			var opener laneStoreOpener = aero
+			if tc.utxoset {
+				opener = laneUtxoset{}
+			}
+
+			fork := skippedForkAtLanesShaped(t, opener, tc.shape)
 			items := fork.items
 			ba := items.blockAssembler
 			ctx := t.Context()
@@ -5081,6 +5137,11 @@ func TestFollowBestHeader_AtLanesPoolsTheTxOnlyASkippedTipTook(t *testing.T) {
 					require.Equal(t, [][]chainhash.Hash{{*fork.y.TxIDChainHash()}}, paged.onlyReads, "the reload read Y by hash")
 					require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 					require.Empty(t, ba.skippedForkPoolable, "the load that read Y by hash cleared it")
+				}
+
+				if tc.utxoset {
+					require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+					require.Empty(t, ba.skippedForkPoolable, "the load that read Y cleared it")
 				}
 
 				if tc.markWritesNothing {
@@ -5134,6 +5195,12 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 			ba := items.blockAssembler
 			ctx := t.Context()
 
+			// Where F is given up for good, the window does not hold Y's record, so the reload it owes must read Y by hash.
+			givenUp := then == "subtree gone" || then == "below the floor"
+			if givenUp {
+				fork.markWritesNothing()
+			}
+
 			ba.blockchainClient = &noBestTipOrderClient{ClientI: items.blockchainClient}
 			ba.processNewBlockAnnouncement(ctx)
 
@@ -5152,11 +5219,18 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 				require.Len(t, block.Subtrees, 1)
 				require.NoError(t, items.blobStore.Del(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtree))
 
+				// F is given up for good, so the reload the pass owes pools Y, which the index judges once its rows land.
+				fork.landRows(t)
+
 				ba.skippedForkMarkRetryAt = time.Time{}
 				ba.processNewBlockAnnouncement(ctx)
 
 				require.Contains(t, ba.skippedForkBlocksMarked, *fork.f.Hash(), "F is given up")
 				require.NotContains(t, ba.skippedForkUnjudged, *fork.f.Hash(), "F's entry is dropped with it")
+				require.True(t, fork.inPool(fork.y), "the pool holds Y")
+				require.Equal(t, 1, fork.log.count("the lane window did not return 1 transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
+				require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
+				require.Empty(t, ba.skippedForkPoolable, "the load that read Y by hash cleared it")
 
 				return
 			}
@@ -5175,6 +5249,7 @@ func TestFollowBestHeader_AtLanesIndexBehindKeepsTheForkBlockForALaterRun(t *tes
 				ba.processNewBlockAnnouncement(ctx)
 
 				require.True(t, fork.inPool(fork.y), "the pool holds Y")
+				require.Equal(t, 1, fork.log.count("the lane window did not return 1 transactions of skipped fork blocks"), "the window missed Y and the reload read it by hash")
 				require.False(t, ba.skippedForkWorkOwed(), "nothing is owed")
 				require.Empty(t, ba.skippedForkUnjudged, "nothing waits for the index")
 

@@ -356,9 +356,9 @@ func (b *BlockAssembler) openLaneWindowLoad(ctx context.Context, rc *reloadCap, 
 
 		l.stats, l.err = reader.ReadLaneWindow(readCtx, window, judge)
 
-		// The window does not hold every record a skipped fork block's transactions may be in (on
-		// Aerospike, one last updated before its start), so those it did not return are read by hash.
-		// On utxoset the window reads every body on disk, so this reads only what it did not return.
+		// The window may not hold every record a skipped fork block's transactions are in (on Aerospike,
+		// one last updated before its start), so those it did not return are read by hash. On utxoset
+		// the window reads every body still on disk, so this reads only what it did not return.
 		if unseen := l.unseenPoolable(); l.err == nil && len(unseen) > 0 {
 			b.logger.Infof("[loadUnminedTransactions] the lane window did not return %d transactions of skipped fork blocks, reading them by hash", len(unseen))
 
