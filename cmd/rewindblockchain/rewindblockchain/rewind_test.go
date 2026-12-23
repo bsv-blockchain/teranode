@@ -3036,8 +3036,8 @@ func TestRewind_RerunAfterAFailedDeleteCompletes(t *testing.T) {
 }
 
 // A store that deletes and restores in one transaction stops the rewind on a spend it cannot account
-// for, except for a conflicting transaction of phase 1's conflicting pass, which it keeps: an old loser's
-// coin was taken by another so long ago that nothing records it.
+// for. It keeps a conflicting transaction instead, met in the conflicting pass or as a spender of one
+// being deleted: an old loser's coin was taken by another so long ago that nothing records it.
 func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 	// takeRootLongAgo mines a spender of root's first output and lets its undo row expire.
 	takeRootLongAgo := func(c *rewindChain) *bt.Tx {
@@ -3061,6 +3061,8 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		failWith error
 		stored   []*bt.Tx
 		gone     []*bt.Tx
+		// parent, when set, is a deleted transaction that the kept one spends output 0 of.
+		parent *bt.Tx
 	}
 
 	cases := []struct {
@@ -3069,8 +3071,8 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		// stops is true when the rewind must fail, with message in its error.
 		stops   bool
 		message string
-		// kept and purged are checked for a run that completes.
-		kept, purged int
+		// kept, deleted (TxsDeleted) and purged (by phase 1) are checked for a run that completes.
+		kept, deleted, purged int
 	}{
 		{name: "an old loser is kept", kept: 1, setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
@@ -3080,7 +3082,7 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
 		}},
-		{name: "a loser whose child holds its output loses the child and is kept", kept: 1, purged: 1, setup: func(c *rewindChain) expected {
+		{name: "a loser whose child holds its output loses the child and is kept", kept: 1, deleted: 1, purged: 1, setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
 			loser := spender(c.t, 2, outpoint{c.root, 0})
 			child := spender(c.t, 1, outpoint{loser, 0})
@@ -3124,25 +3126,65 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 			return expected{stored: []*bt.Tx{parent, child}}
 		}},
-		{name: "a loser reached from the transaction it spends", stops: true, setup: func(c *rewindChain) expected {
-			takeRootLongAgo(c)
+		{name: "a loser reached from the transaction it spends", kept: 1, deleted: 1, purged: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
 			parent := spender(c.t, 2, outpoint{c.root, 1})
 			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
 			c.create(parent, 2_000)
 			createLoser(c, loser)
 			c.block(c.block1)
 
-			return expected{unmined: []*bt.Tx{parent}, stored: []*bt.Tx{parent, loser}}
+			return expected{unmined: []*bt.Tx{parent}, conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
 		}},
-		{name: "a loser reached from a conflicting transaction it spends", stops: true, setup: func(c *rewindChain) expected {
-			takeRootLongAgo(c)
+		{name: "a loser reached from a conflicting transaction it spends", kept: 1, deleted: 1, purged: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
 			parent := spender(c.t, 2, outpoint{c.root, 1})
 			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
 			createLoser(c, parent)
 			createLoser(c, loser)
 			c.block(c.block1)
 
-			return expected{conflicting: []*bt.Tx{parent, loser}, stored: []*bt.Tx{parent, loser}}
+			return expected{conflicting: []*bt.Tx{parent, loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
+		}},
+		{name: "a loser kept in phase 1 whose parent is in a rewound block", kept: 1, deleted: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			parent := spender(c.t, 2, outpoint{c.root, 1})
+			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, parent)
+			c.create(parent, 2_000, c.minedIn(id2, 2))
+			createLoser(c, loser)
+
+			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
+		}},
+		{name: "a loser with a conflicting child, reached from the transaction it spends", kept: 1, deleted: 2, purged: 2, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			parent := spender(c.t, 2, outpoint{c.root, 1})
+			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{loser, 0})
+			c.create(parent, 2_000)
+			createLoser(c, loser)
+			createLoser(c, child)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{child, parent}, parent: parent}
+		}},
+		{name: "a shortfall of a spender that is not conflicting", stops: true, message: "injected shortfall", setup: func(c *rewindChain) expected {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			c.create(child, 2)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, fail: child, failWith: shortfall, stored: []*bt.Tx{parent, child}}
+		}},
+		{name: "another error of a conflicting spender", stops: true, message: "injected failure", setup: func(c *rewindChain) expected {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			createLoser(c, child)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, fail: child, failWith: errors.NewStorageError("injected failure"), stored: []*bt.Tx{parent, child}}
 		}},
 	}
 
@@ -3180,10 +3222,10 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 				require.NoError(t, err)
 				require.Equal(t, tc.kept, stats.ConflictingKept)
-				require.Equal(t, tc.purged, stats.ConflictingPurged)
-				require.Equal(t, tc.purged, stats.TxsDeleted)
+				require.Equal(t, tc.deleted, stats.TxsDeleted)
+				require.Equal(t, tc.purged, stats.UnminedPurged+stats.ConflictingPurged)
 
-				// A rerun meets the kept transaction again, keeps it again and completes.
+				// A rerun over the store's own iterators meets the kept transaction again, keeps it and completes.
 				for range 2 {
 					c.requireStored(want.stored...)
 					c.requireGone(want.gone...)
@@ -3195,10 +3237,16 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 					_, _, spendErr := c.utxoStore.SpendAndCreate(c.ctx, spender(t, 3, outpoint{c.root, 0}), 2_000)
 					require.Error(t, spendErr, "the coin another transaction took must not be live")
 
-					stats, err = run()
+					stats, err = c.rewind(c.utxoStore)
 					require.NoError(t, err)
 					require.Equal(t, tc.kept, stats.ConflictingKept)
 					require.Zero(t, stats.TxsDeleted)
+				}
+
+				// A deleted parent can be stored again, and its output spent.
+				if want.parent != nil {
+					c.create(want.parent, c.target+1)
+					c.create(spender(t, 3, outpoint{want.parent, 0}), c.target+1)
 				}
 			})
 		}
