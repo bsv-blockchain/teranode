@@ -1074,11 +1074,9 @@ func TestSeederRecoverCheckpointOrdinaryCount(t *testing.T) {
 		name     string
 		ordinary bool
 		changed  bool
-		legacy   bool
 	}{
-		{"changed from one to zero", true, true, false},
-		{"unchanged all coinbase", false, false, false},
-		{"version 2 all coinbase", false, false, true},
+		{"changed from one to zero", true, true},
+		{"unchanged all coinbase", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
@@ -1102,34 +1100,14 @@ func TestSeederRecoverCheckpointOrdinaryCount(t *testing.T) {
 				f.records = f.records[1:]
 				f.writeSet()
 			}
-			if tc.legacy {
-				key := seederStateKey(seederGrantKeyPrefix, f.tip)
-				store := f.blockchainStore()
-				record, readErr := store.GetState(ctx, key)
-				require.NoError(t, readErr)
-				record[0] = 2
-				binary.LittleEndian.PutUint64(record[33:41], 1)
-				require.NoError(t, store.SetState(ctx, key, record))
-			}
-
 			err = Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
-			if tc.changed || tc.legacy {
-				if tc.legacy {
-					require.ErrorContains(t, err, "version 2 grant")
-				} else {
-					require.ErrorContains(t, err, "ordinary records")
-				}
+			if tc.changed {
+				require.ErrorContains(t, err, "ordinary records")
 				written, stateErr := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
 				require.NoError(t, stateErr)
 				require.False(t, written)
-				if tc.legacy {
-					require.NoError(t, f.seed(true))
-					recorded, ok, grantErr := readSeederGrant(ctx, f.blockchainStore(), f.tip)
-					require.NoError(t, grantErr)
-					require.True(t, ok)
-					require.Equal(t, byte(seederGrantVersion), recorded.version)
-					require.Zero(t, recorded.records)
-				}
+				// Zero and one ordinary record take a grant of the same length, so only the count refuses.
+				require.ErrorContains(t, f.seed(true), "taken for 1 ordinary records, and this file of that tip holds 0: seed it into a blockchain database and UTXO store that are both empty")
 				return
 			}
 			require.NoError(t, err)
@@ -1267,7 +1245,7 @@ func TestSeederGrantAfterAnUnrecordedOne(t *testing.T) {
 	require.Empty(t, pending)
 
 	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, s, tip, 6)
-	require.ErrorContains(t, err, "this file of that tip needs 6")
+	require.ErrorContains(t, err, "taken for 5 ordinary records, and this file of that tip holds 6")
 
 	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, s, chainhash.HashH([]byte("another seed")), 5)
 	require.ErrorContains(t, err, "has handed out lane positions before")
@@ -1345,17 +1323,19 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 	_, _, err = readSeederGrant(ctx, errStateStore{Store: store}, tip)
 	require.ErrorContains(t, err, "refused")
 
-	// A version 1 record was written by a build that numbered coinbases in the grant: it is refused,
-	// naming the tip, with the wipe to do.
-	old := append([]byte(nil), good...)
-	old[0] = 1
-	require.NoError(t, store.SetState(ctx, key, old))
+	// A version 1 or 2 record was written by an earlier build: it is refused, naming its version and
+	// the tip, with the wipe to do.
+	for _, version := range []byte{1, 2} {
+		old := append([]byte(nil), good...)
+		old[0] = version
+		require.NoError(t, store.SetState(ctx, key, old))
 
-	_, ok, err = readSeederGrant(ctx, store, tip)
-	require.False(t, ok)
-	require.ErrorContains(t, err, "version 1")
-	require.ErrorContains(t, err, tip.String())
-	require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store")
+		_, ok, err = readSeederGrant(ctx, store, tip)
+		require.False(t, ok, "version %d", version)
+		require.ErrorContains(t, err, fmt.Sprintf("is version %d, from an earlier build", version))
+		require.ErrorContains(t, err, tip.String())
+		require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store, then run the seeder again without -force")
+	}
 }
 
 // failCheckpointReadStore is a blockchain store whose failAt-th read of the BlockAssembler
@@ -1948,45 +1928,47 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 		require.ErrorContains(t, f.seed(false), "records no lane grant for the seed")
 	})
 
-	t.Run("a completed seed of an older build", func(t *testing.T) {
-		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
-		require.NoError(t, f.seed(false))
+	for _, version := range []byte{1, 2} {
+		t.Run(fmt.Sprintf("a completed seed of an older build, grant version %d", version), func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+			require.NoError(t, f.seed(false))
 
-		// The grant record as the build that numbered coinbases inside the grant wrote it.
-		ctx := context.Background()
-		key := seederStateKey(seederGrantKeyPrefix, f.tip)
-		setState := func(key string, data []byte) {
-			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+			// The grant record with the version byte an earlier build wrote.
+			ctx := context.Background()
+			key := seederStateKey(seederGrantKeyPrefix, f.tip)
+			setState := func(key string, data []byte) {
+				bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+				require.NoError(t, err)
+				require.NoError(t, bc.SetState(ctx, key, data))
+				require.NoError(t, bc.Close(ctx))
+			}
+
+			record, err := f.blockchainStore().GetState(ctx, key)
 			require.NoError(t, err)
-			require.NoError(t, bc.SetState(ctx, key, data))
-			require.NoError(t, bc.Close(ctx))
-		}
 
-		record, err := f.blockchainStore().GetState(ctx, key)
-		require.NoError(t, err)
+			old := slices.Clone(record)
+			old[0] = version
+			setState(key, old)
 
-		old := slices.Clone(record)
-		old[0] = 1
-		setState(key, old)
+			requireRefused := func(route string, err error) {
+				require.ErrorContains(t, err, fmt.Sprintf("is version %d, from an earlier build", version), route)
+				require.ErrorContains(t, err, f.tip.String(), route)
+				require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store", route)
+			}
 
-		requireRefused := func(route string, err error) {
-			require.ErrorContains(t, err, "version 1", route)
-			require.ErrorContains(t, err, f.tip.String(), route)
-			require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store", route)
-		}
+			requireRefused("a plain re-run", f.seed(false))
+			requireRefused("-force", f.seed(true))
 
-		requireRefused("a plain re-run", f.seed(false))
-		requireRefused("-force", f.seed(true))
+			// Recovering the checkpoint needs none to exist.
+			setState(blockassembly.StateKey, []byte{})
+			requireRefused("-recover-checkpoint", Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
 
-		// Recovering the checkpoint needs none to exist.
-		setState(blockassembly.StateKey, []byte{})
-		requireRefused("-recover-checkpoint", Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
-
-		stored, err := f.blockchainStore().GetState(ctx, key)
-		require.NoError(t, err)
-		require.Equal(t, old, stored, "no refusal replaces the record")
-		require.Equal(t, 1, handoutCount(t, f.blockchainStore()), "no refusal takes a new grant")
-	})
+			stored, err := f.blockchainStore().GetState(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, old, stored, "no refusal replaces the record")
+			require.Equal(t, 1, handoutCount(t, f.blockchainStore()), "no refusal takes a new grant")
+		})
+	}
 
 	t.Run("a completed seed after a refused forced one", func(t *testing.T) {
 		f := newSeedFixture(t, settings.LaneMigrationOff, 8, fixtureHeights)
