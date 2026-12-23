@@ -9,10 +9,12 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
 )
@@ -308,6 +310,37 @@ func TestStoreSeedHeadersRefusesWhatItCannotStore(t *testing.T) {
 			},
 		},
 		{
+			name: "a hash with a reservation in memory only",
+			run: func(_ *testing.T, _ context.Context, s *SQL, chain []*model.Block) []*model.Block {
+				s.blockIDReservations.Set(*chain[5].Hash(), 999, ttlcache.DefaultTTL)
+
+				return chain[3:8]
+			},
+		},
+		{
+			name: "a best block that another node invalidated since it was cached",
+			run: func(t *testing.T, ctx context.Context, s *SQL, chain []*model.Block) []*model.Block {
+				id, _, err := s.getBestBlockID(ctx)
+				require.NoError(t, err)
+
+				_, err = s.db.ExecContext(ctx, `UPDATE blocks SET invalid = true WHERE id = $1`, id)
+				require.NoError(t, err)
+
+				return chain[3:8]
+			},
+		},
+		{
+			// Hashed first, so the header's hash is cached and the missing parent hash is read only here.
+			name: "a block with no parent hash",
+			run: func(t *testing.T, _ context.Context, _ *SQL, chain []*model.Block) []*model.Block {
+				orphan := seedHeaderBlock(t, 4, 4, chain[3].Hash(), 1_500_000_400)
+				orphan.Hash()
+				orphan.Header.HashPrevBlock = nil
+
+				return []*model.Block{chain[3], orphan}
+			},
+		},
+		{
 			name: "a hash with a reservation in the table only",
 			run: func(t *testing.T, ctx context.Context, s *SQL, chain []*model.Block) []*model.Block {
 				_, err := s.AssignBlockID(ctx, chain[5].Hash())
@@ -408,10 +441,228 @@ func TestStoreSeedHeadersFailureLeavesNothing(t *testing.T) {
 
 		stored, err := s.StoreSeedHeaders(ctx, bad, "headers", seedHeaderOptions()...)
 		require.ErrorContains(t, err, "coinbase transaction height")
+		require.ErrorContains(t, err, bad[17].Hash().String(), "the error names the block that failed")
 		require.False(t, stored)
 		require.Equal(t, before, dumpSeedBlocks(t, ctx, s), "no block of the run is stored")
+		require.Zero(t, s.blockTimestampCache.Len(), "the median cache holds nothing of the rolled-back run")
 
 		storeSeedRun(t, ctx, s, good, 30)
 		requireMedians(t, ctx, s, good)
+	})
+}
+
+// A call waits for slowPathMu, which every write to the chain takes, and leaves it free when it returns.
+func TestStoreSeedHeadersWaitsForTheSlowPathMutex(t *testing.T) {
+	runSeedHeaderTests(t, "slow path mutex", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		s := newStore()
+		chain := seedHeaderChain(t, ctx, s, 5, 0, 0)
+
+		s.slowPathMu.Lock()
+
+		done := make(chan error, 1)
+
+		go func() {
+			stored, err := s.StoreSeedHeaders(ctx, chain, "headers", seedHeaderOptions()...)
+			if err == nil && !stored {
+				err = errors.NewProcessingError("the run was not stored")
+			}
+
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			s.slowPathMu.Unlock()
+			require.Failf(t, "the call did not wait for slowPathMu", "returned %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+
+		s.slowPathMu.Unlock()
+
+		require.NoError(t, <-done)
+		require.Equal(t, 6, blockRowCount(t, s))
+		require.True(t, s.slowPathMu.TryLock(), "the call left slowPathMu free")
+		s.slowPathMu.Unlock()
+	})
+}
+
+// A run holding a block that is stored already, though not at its start, is answered with the error
+// StoreBlock gives for it, ErrBlockExists, which the seeder falls back to StoreBlock on, and writes
+// nothing.
+func TestStoreSeedHeadersAnswersAStoredBlockInTheRunWithBlockExists(t *testing.T) {
+	runSeedHeaderTests(t, "stored block in the run", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		s := newStore()
+		chain := seedHeaderChain(t, ctx, s, 10, 0, 0)
+		storeBlocksOneByOne(t, ctx, s, chain[:3])
+
+		// A row of the hash of chain[5] under no chain: the run cannot reach it by walking its parents.
+		_, err := s.db.ExecContext(ctx, `INSERT INTO blocks (parent_id, version, hash, previous_hash, merkle_root, block_time, n_bits, nonce, height, chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id)
+			SELECT parent_id, version, $1, previous_hash, merkle_root, block_time, n_bits, nonce, height, chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id FROM blocks WHERE id = 0`, chain[5].Hash()[:])
+		require.NoError(t, err)
+
+		before := dumpSeedBlocks(t, ctx, s)
+
+		stored, err := s.StoreSeedHeaders(ctx, chain[3:8], "headers", seedHeaderOptions()...)
+		require.ErrorIs(t, err, errors.ErrBlockExists)
+		require.ErrorContains(t, err, chain[5].Hash().String(), "the error names the block that exists")
+		require.False(t, stored)
+		require.Equal(t, before, dumpSeedBlocks(t, ctx, s), "nothing is written")
+	})
+}
+
+// Each read a run makes before its transaction that fails is the error of that read, and nothing is
+// stored: a later statement that fails the same way does not stand in for it.
+func TestStoreSeedHeadersStatementFailures(t *testing.T) {
+	renameColumn := func(table, from, to string) func(t *testing.T, s *SQL) {
+		return func(t *testing.T, s *SQL) {
+			t.Helper()
+
+			_, err := s.db.Exec(`ALTER TABLE ` + table + ` RENAME COLUMN ` + from + ` TO ` + to)
+			require.NoError(t, err)
+		}
+	}
+
+	renameTable := func(from, to string) func(t *testing.T, s *SQL) {
+		return func(t *testing.T, s *SQL) {
+			t.Helper()
+
+			_, err := s.db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to)
+			require.NoError(t, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		// fail makes one read fail, undo puts the schema back so the store can be read.
+		fail, undo func(t *testing.T, s *SQL)
+		// want is the text of the failing read's error. A typed read names itself and is a storage
+		// error; the parent read's error comes back as the driver gave it.
+		want                     string
+		wantSQLite, wantPostgres string
+		typed                    bool
+	}{
+		{name: "the read of the stored prefix", fail: renameColumn("blocks", "hash", "hash_gone"), undo: renameColumn("blocks", "hash_gone", "hash"), want: "failed to look up block id by hash", typed: true},
+		{name: "the read of the best block", fail: renameColumn("blocks", "chain_work", "chain_work_gone"), undo: renameColumn("blocks", "chain_work_gone", "chain_work"), want: "getBestBlockID query failed", typed: true},
+		{name: "the read of the reservations", fail: renameTable("block_id_reservations", "reservations_gone"), undo: renameTable("reservations_gone", "block_id_reservations"), want: "failed to look up the durable block-id reservations of a run of blocks", typed: true},
+		{name: "the read of the parent", fail: renameColumn("blocks", "height", "height_gone"), undo: renameColumn("blocks", "height_gone", "height"), wantSQLite: "no such column", wantPostgres: "does not exist"},
+		{name: "the read of the parent's ancestors", fail: renameColumn("blocks", "block_time", "block_time_gone"), undo: renameColumn("blocks", "block_time_gone", "block_time"), want: "failed to walk parent chain", typed: true},
+	} {
+		runSeedHeaderTests(t, tc.name, func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+			s := newStore()
+			chain := seedHeaderChain(t, ctx, s, 10, 0, 0)
+			storeBlocksOneByOne(t, ctx, s, chain[:3])
+			s.ResetResponseCache()
+
+			before := dumpSeedBlocks(t, ctx, s)
+
+			tc.fail(t, s)
+
+			want := tc.want
+			if want == "" {
+				want = tc.wantSQLite
+				if s.engine == util.Postgres {
+					want = tc.wantPostgres
+				}
+			}
+
+			stored, err := s.StoreSeedHeaders(ctx, chain[3:8], "headers", seedHeaderOptions()...)
+			require.ErrorContains(t, err, want)
+			require.False(t, stored)
+
+			var typed *errors.Error
+			require.Equal(t, tc.typed, errors.As(err, &typed), "typed: %v", err)
+
+			if tc.typed {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+			}
+
+			tc.undo(t, s)
+			require.Equal(t, before, dumpSeedBlocks(t, ctx, s), "nothing is written")
+		})
+	}
+}
+
+// A run clears the median cache of what it was not given, reads the parent's ancestors once, and
+// leaves the best block ID cache holding the run's last block.
+func TestStoreSeedHeadersKeepsTheCachesRight(t *testing.T) {
+	runSeedHeaderTests(t, "caches", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		s := newStore()
+		chain := seedHeaderChain(t, ctx, s, 30, 0, 0)
+
+		storeSeedRun(t, ctx, s, chain[:15], 15)
+
+		const strayID = 999_999
+
+		s.blockTimestampCache.Add(strayID, 0, 7)
+		walks := s.parentWalkQueries.Load()
+
+		storeSeedRun(t, ctx, s, chain[15:], 15)
+
+		require.Nil(t, s.blockTimestampCache.Ancestors(strayID, 1), "an entry the run was not given is dropped")
+		require.Equal(t, walks+1, s.parentWalkQueries.Load(), "the parent's 11 blocks are read once, and the run reads no more")
+
+		_, meta, err := s.GetBlockHeader(ctx, chain[29].Hash())
+		require.NoError(t, err)
+
+		queries := s.bestBlockIDQueries.Load()
+
+		id, hash, err := s.getBestBlockID(ctx)
+		require.NoError(t, err)
+		require.Equal(t, meta.ID, id)
+		require.Equal(t, chain[29].Hash(), hash)
+
+		if s.cacheTTL > 0 {
+			require.Equal(t, queries, s.bestBlockIDQueries.Load(), "the run leaves the best block cached")
+		}
+	})
+}
+
+// On SQLite a store whose first block has no parent row (blocks.parent_id is NULL) takes a run from
+// that block, reading as many ancestors as exist, one.
+func TestStoreSeedHeadersFromABlockWithNoParentRow(t *testing.T) {
+	runSeedHeaderTests(t, "no parent row", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		s := newStore()
+		if s.engine == util.Postgres {
+			t.Skip("blocks.parent_id is NOT NULL on Postgres, where the first block is its own parent")
+		}
+
+		chain := seedHeaderChain(t, ctx, s, 5, 0, 0)
+
+		_, err := s.db.ExecContext(ctx, `UPDATE blocks SET parent_id = NULL WHERE id = 0`)
+		require.NoError(t, err)
+
+		storeSeedRun(t, ctx, s, chain, 5)
+		require.Equal(t, 6, blockRowCount(t, s))
+	})
+}
+
+// A commit that fails (a constraint checked at commit, on PostgreSQL) with a duplicate-key error leaves
+// nothing stored, an empty median cache, and an error that names the run's first block, no block of
+// the run being the one that failed.
+func TestStoreSeedHeadersCommitFailure(t *testing.T) {
+	runSeedHeaderTests(t, "commit failure", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+		s := newStore()
+		if s.engine != util.Postgres {
+			t.Skip("SQLite has no constraint that is checked at commit")
+		}
+
+		chain := seedHeaderChain(t, ctx, s, 10, 0, 0)
+		before := dumpSeedBlocks(t, ctx, s)
+
+		_, err := s.db.ExecContext(ctx, `CREATE FUNCTION injected_commit_failure() RETURNS trigger AS 'BEGIN RAISE EXCEPTION ''injected commit failure'' USING ERRCODE = ''unique_violation''; END' LANGUAGE plpgsql`)
+		require.NoError(t, err)
+
+		_, err = s.db.ExecContext(ctx, `CREATE CONSTRAINT TRIGGER injected_commit_failure AFTER INSERT ON blocks DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION injected_commit_failure()`)
+		require.NoError(t, err)
+
+		stored, err := s.StoreSeedHeaders(ctx, chain[:5], "headers", seedHeaderOptions()...)
+		require.ErrorIs(t, err, errors.ErrBlockExists)
+		require.ErrorContains(t, err, chain[0].Hash().String(), "the error names the first block of the run")
+		require.False(t, stored)
+		require.Zero(t, s.blockTimestampCache.Len())
+
+		_, err = s.db.ExecContext(ctx, `DROP TRIGGER injected_commit_failure ON blocks`)
+		require.NoError(t, err)
+		require.Equal(t, before, dumpSeedBlocks(t, ctx, s), "nothing is written")
 	})
 }

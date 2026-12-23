@@ -115,13 +115,9 @@ func (s *SQL) StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerI
 			failing = block
 
 			// The driver's error comes back unwrapped, for RetryTx to classify; it is typed below.
-			id, height, chainWork, invalid, parentOfBlock, storeErr := s.storeBlockOnParent(ctx, tx, block, peerID, storeBlockOptions, true, parent, true)
+			id, height, chainWork, _, parentOfBlock, storeErr := s.storeBlockOnParent(ctx, tx, block, peerID, storeBlockOptions, true, parent, true)
 			if storeErr != nil {
 				return storeErr
-			}
-
-			if invalid {
-				return errors.NewProcessingError("[StoreSeedHeaders][%s] the block was written invalid, so the run is not stored", block.Hash().String())
 			}
 
 			s.blockTimestampCache.Add(id, parentOfBlock, block.Header.Timestamp)
