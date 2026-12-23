@@ -9145,7 +9145,7 @@
 <tr>
 <td><code>teranode_validator_shed_unwind_unowned_record_total</code></td>
 <td>Counter</td>
-<td>Number of spend-only (<code>SkipUtxoCreation</code>) shed unwinds aborted because a record this call did not create is present, so its inputs must not be freed. Kept apart from the reappearance counter: that one means a record came back after this call deleted it, this one means a record was there all along — a different operator problem</td>
+<td>Number of spend-only (<code>SkipUtxoCreation</code>) shed unwinds aborted with the inputs left spent: because a record this call did not create is present, or, on utxoset, because the journal recorded a spend to restore at least half the retention below the store's height. Through the validator that happens only at off or shadow: under strict lane input the validator refuses the spend-only shape with block assembly before it spends. Kept apart from the reappearance counter: that one means a record came back after this call deleted it, this one that a record or such a spend was there when the unwind read</td>
 </tr>
 <tr>
 <td><code>teranode_validator_shed_dropped_total</code></td>

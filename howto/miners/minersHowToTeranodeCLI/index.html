@@ -7910,7 +7910,7 @@
 </span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="s1">    loadunminedbench     Benchmark loadUnminedTransactions with CPU and memory profiling</span>
 </span><span id="__span-0-24"><a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="s1">    logs                 Interactive log viewer with filtering and search</span>
 </span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a><span class="s1">    monitor              Live TUI dashboard for monitoring node status</span>
-</span><span id="__span-0-26"><a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="s1">    prepare-lane-schema  Install the UTXO store'</span>s<span class="w"> </span>lane<span class="w"> </span>columns,<span class="w"> </span>empty,<span class="w"> </span>at<span class="w"> </span>lane<span class="w"> </span>migration<span class="w"> </span>step<span class="w"> </span>off<span class="w"> </span><span class="o">(</span>node<span class="w"> </span>must<span class="w"> </span>be<span class="w"> </span>stopped<span class="o">)</span>
+</span><span id="__span-0-26"><a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="s1">    prepare-lane-schema  Install the UTXO store'</span>s<span class="w"> </span>lane<span class="w"> </span>columns,<span class="w"> </span>empty<span class="w"> </span><span class="o">(</span>node<span class="w"> </span>must<span class="w"> </span>be<span class="w"> </span>stopped<span class="o">)</span>
 </span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a><span class="w">    </span>reconsiderblock<span class="w">      </span>Reconsider<span class="w"> </span>a<span class="w"> </span>block<span class="w"> </span>that<span class="w"> </span>was<span class="w"> </span>previously<span class="w"> </span>marked<span class="w"> </span>as<span class="w"> </span>invalid
 </span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="w">    </span>remainderbench<span class="w">       </span>Benchmark<span class="w"> </span>processRemainderTransactionsAndDequeue<span class="w"> </span>with<span class="w"> </span>CPU<span class="w"> </span>and<span class="w"> </span>memory<span class="w"> </span>profiling
 </span><span id="__span-0-29"><a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a><span class="w">    </span>resetblockassembly<span class="w">   </span>Reset<span class="w"> </span>block<span class="w"> </span>assembly<span class="w"> </span>state
@@ -8271,17 +8271,17 @@
 </tr>
 <tr>
 <td><code>prepare-lane-schema</code></td>
-<td>Install the UTXO store's lane columns, empty,</td>
+<td>Install the UTXO store's lane columns, empty</td>
 <td>none</td>
 </tr>
 <tr>
 <td></td>
-<td>at lane migration step off (node must be</td>
+<td>(node must be stopped; run as the tables'</td>
 <td></td>
 </tr>
 <tr>
 <td></td>
-<td>stopped; run as the tables' owner)</td>
+<td>owner)</td>
 <td></td>
 </tr>
 <tr>
@@ -8647,7 +8647,8 @@ and records the segment complete.</p>
 switch a converted node to the SQL or pebble UTXO store. Pebble cannot write lane positions, so a
 converted node refuses it at startup. SQL starts, but does not support the lock block assembly's
 running cap takes on transactions over the cap under strict lane input, so every such lock fails.
-<code>utxostore_laneMigration=lanes</code> runs only on Aerospike and refuses any other store at startup.</p>
+<code>utxostore_laneMigration=lanes</code> runs only on Aerospike and utxoset, and refuses any other store at
+startup.</p>
 <p>The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. <code>--count-only</code> writes that numbering to the assignment
 manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
