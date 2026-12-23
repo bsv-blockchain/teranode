@@ -339,7 +339,9 @@ func TestFillLaneParentCopiesUtxoset(t *testing.T) {
 	_, err = s.Create(ctx, coinbase, 100)
 	require.NoError(t, err)
 
-	LaneConversionBatch = 2
+	// One row a page, so child's seeded row, if read, would end a page and the next page would
+	// start past child and miss its real rows.
+	LaneConversionBatch = 1
 	t.Cleanup(func() { LaneConversionBatch = 5_000 })
 
 	// A copy that needs the marker is refused without a writer for its genesis row.
