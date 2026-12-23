@@ -3126,18 +3126,24 @@ func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.N
 		return nil
 	}
 
-	missing := 0
-	first := -1
+	// A batch without a position per transaction is refused whole. Ranging over the positions keeps
+	// the bounds check out of a loop that runs once per transaction.
+	missing := len(nodes)
+	first := 0
 
-	for i := range nodes {
-		if positions != nil && lane.Valid(positions[i].Own) {
-			continue
-		}
+	if len(positions) >= len(nodes) {
+		missing, first = 0, -1
 
-		missing++
+		for i := range positions[:len(nodes)] {
+			if lane.Valid(positions[i].Own) {
+				continue
+			}
 
-		if first < 0 {
-			first = i
+			missing++
+
+			if first < 0 {
+				first = i
+			}
 		}
 	}
 

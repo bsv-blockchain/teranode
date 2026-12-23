@@ -43,6 +43,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // laneReaderAnswer is teranode_lane_reader_answers_total for one reader and kind, over every via.
@@ -583,6 +585,8 @@ func TestBlockValidationJudgesParentsFromTheLaneRowsAtLanes(t *testing.T) {
 		{name: "rpc, cancelled while reading the subtree meta", migration: lanes, parentPos: lane.Pack(3, 1), rpc: true, cancelMetaRead: true, wantErr: context.Canceled},
 		{name: "rpc, off, cancelled during the old block ID check", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, cancelOldIDCheck: true, wantErr: context.Canceled},
 		{name: "rpc, off, the old block ID check cannot be made", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, oldIDCheckErr: errors.NewStorageError("store down"), wantErr: errors.ErrStorageError},
+		// as the blockchain client returns it: no code of ours says the service was down
+		{name: "rpc, off, the blockchain service is down for the old block ID check", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, oldIDCheckErr: errors.UnwrapGRPC(status.Error(codes.Unavailable, "connection refused")), wantErr: errors.ErrProcessing},
 		{name: "rpc, off, a parent mined off the chain", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, wantErr: errors.ErrBlockInvalid, invalid: true},
 	} {
 		t.Run(c.name, func(t *testing.T) { judgesParentsAtLanes(t, c) })

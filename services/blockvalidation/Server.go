@@ -1888,8 +1888,8 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 	}
 
 	if err = u.blockValidation.checkOldBlockIDs(ctx, oldBlockIDsMap, block); err != nil {
-		// a check that could not be made says nothing about the block
-		if isCallerSpecificResult(err) || errors.Is(err, errors.ErrStorageError) || errors.Is(err, errors.ErrServiceError) {
+		// only this error is a verdict on the block: any other says the check could not be made
+		if !errors.Is(err, errors.ErrBlockInvalid) {
 			return nil, errors.WrapGRPC(err)
 		}
 

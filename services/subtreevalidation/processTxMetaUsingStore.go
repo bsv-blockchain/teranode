@@ -337,6 +337,9 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 						return err
 					}
 
+					// the slice headers the batch's parentPositions point at, in one allocation
+					var headers [][]uint64
+
 					for _, data := range missingTxHashesCompacted {
 						if data.Data == nil || data.Err != nil {
 							newMissed := missed.Add(1)
@@ -365,15 +368,24 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 						}
 
 						txMetaSlice[data.Idx] = metaSliceItem{
-							fee:             data.Data.Fee,
-							sizeInBytes:     data.Data.SizeInBytes,
-							coinbase:        data.Data.IsCoinbase,
-							conflicting:     data.Data.Conflicting,
-							creating:        data.Data.Creating,
-							isSet:           true,
-							txInpoints:      data.Data.TxInpoints,
-							lanePosition:    data.Data.LanePosition,
-							parentPositions: newParentPositions(data.Data.ParentLanePositions),
+							fee:          data.Data.Fee,
+							sizeInBytes:  data.Data.SizeInBytes,
+							coinbase:     data.Data.IsCoinbase,
+							conflicting:  data.Data.Conflicting,
+							creating:     data.Data.Creating,
+							isSet:        true,
+							txInpoints:   data.Data.TxInpoints,
+							lanePosition: data.Data.LanePosition,
+						}
+
+						if positions := data.Data.ParentLanePositions; len(positions) > 0 {
+							if headers == nil {
+								headers = make([][]uint64, 0, len(missingTxHashesCompacted))
+							}
+
+							// never grown past its capacity, so the pointers stay good
+							headers = append(headers, positions)
+							txMetaSlice[data.Idx].parentPositions = &headers[len(headers)-1]
 						}
 
 						// if the tx is conflicting, we need to check if it is conflicting on the current chain
