@@ -2559,7 +2559,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 		}},
 		{"aerospike", openLanesAerospikeStore},
 	} {
-		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction", "a second rewind cannot reach below what the pruner worked at", "a target below the newest floor anchor is refused", "a floor less than the lane depth below the tip does not refuse", "an unreadable lane floor stops the rewind"} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction", "a second rewind cannot reach below what the pruner worked at", "a target below the newest floor anchor is refused", "a floor less than the lane depth below the tip does not refuse", "an unreadable lane floor stops the rewind", "a record from before the switch loses its deleted block ID"} {
 			t.Run(backend.name+" "+tc, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				t.Cleanup(cancel)
@@ -2568,13 +2568,14 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 					"no lane rows at the target": {noRows: 2},
 					"no lane rows at a fork tip": {noRows: 6},
 					// Tips at heights 101, 102 and 103: 99, 100 and 101 blocks above height 2.
-					"99 blocks below the highest block is accepted":         {emptyBlocks: 97},
-					"deeper than 99 blocks is refused":                      {emptyBlocks: 98},
-					"deeper than 100 blocks gets the lanes refusal":         {emptyBlocks: 99},
-					"a block above the tip counts towards the depth":        {invalidAbove: true},
-					"a fork that joins below the window":                    {noRows: 9, deepFork: true, shortTip: true},
-					"a two-block fork inside the window":                    {deepFork: true},
-					"a kept block holds a spender of a rewound transaction": {keptSpender: true},
+					"99 blocks below the highest block is accepted":              {emptyBlocks: 97},
+					"deeper than 99 blocks is refused":                           {emptyBlocks: 98},
+					"deeper than 100 blocks gets the lanes refusal":              {emptyBlocks: 99},
+					"a block above the tip counts towards the depth":             {invalidAbove: true},
+					"a fork that joins below the window":                         {noRows: 9, deepFork: true, shortTip: true},
+					"a two-block fork inside the window":                         {deepFork: true},
+					"a kept block holds a spender of a rewound transaction":      {keptSpender: true},
+					"a record from before the switch loses its deleted block ID": {beforeSwitch: true},
 				}[tc]
 
 				if shape.keptSpender && backend.name == "aerospike" {
@@ -2754,7 +2755,7 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 
 					return
 
-				case "99 blocks below the highest block is accepted", "the lane depth is accepted":
+				case "99 blocks below the highest block is accepted", "the lane depth is accepted", "a record from before the switch loses its deleted block ID":
 					_, err := f.rewind(t, ctx, f.chain, f.store)
 					require.NoError(t, err)
 
@@ -2807,6 +2808,12 @@ func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
 				}
 
 				require.Equal(t, want, f.state(t, ctx))
+
+				if shape.beforeSwitch {
+					data, err := f.store.Get(ctx, f.txs["D"].TxIDChainHash(), utxofields.BlockIDs)
+					require.NoError(t, err)
+					require.Equal(t, []uint32{f.keptBlockID}, data.BlockIDs, "D names no deleted block")
+				}
 
 				for _, coinbase := range f.keptCoinbases {
 					_, err := f.store.Get(ctx, coinbase)
@@ -3380,6 +3387,8 @@ type lanesRewindShape struct {
 	shortTip    bool   // no block 4, so the tip is at height 3 and B is in no block
 	// invalidAbove is an invalid block at height 5, above the best tip.
 	invalidAbove bool
+	// beforeSwitch gives D the block IDs of block 2 and of the fork block above it.
+	beforeSwitch bool
 }
 
 // lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to H,
@@ -3397,6 +3406,8 @@ type lanesRewindFixture struct {
 	rewoundCoinbases []*chainhash.Hash
 	// forkTip is the valid fork block at height 2, off the target's chain.
 	forkTip *chainhash.Hash
+	// keptBlockID is block 2's ID.
+	keptBlockID uint32
 	// forceDeep and dryRun are the rewind's options; a chain with empty blocks starts with forceDeep.
 	forceDeep bool
 	dryRun    bool
@@ -3527,6 +3538,8 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		id, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
 		require.NoError(t, err)
 
+		b.ID = uint32(id) //nolint:gosec // a block id fits uint32
+
 		rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(id))
 		require.NoError(t, err)
 
@@ -3573,7 +3586,8 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 		require.NoError(t, err)
 	}
 
-	block(block2.Hash(), 3, cbFork, "D")
+	forkAbove := block(block2.Hash(), 3, cbFork, "D")
+	f.keptBlockID = block2.ID
 
 	cbF, cbG := coinbase(6, 1), coinbase(7, 1)
 	f.forkTip = block(block1.Hash(), 2, cbF, "F").Hash()
@@ -3613,6 +3627,26 @@ func newLanesRewindFixture(t *testing.T, ctx context.Context,
 	// S spends B, so B's record comes first.
 	if shape.keptSpender {
 		create("S")
+	}
+
+	if shape.beforeSwitch {
+		// The store refuses the mined write at lanes, so it is made as a node did before it moved.
+		dHash := f.txs["D"].TxIDChainHash()
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		for _, info := range []utxo.MinedBlockInfo{
+			{BlockID: block2.ID, BlockHeight: 2, OnLongestChain: true},
+			{BlockID: forkAbove.ID, BlockHeight: 3},
+		} {
+			_, err = f.store.SetMinedMulti(ctx, []*chainhash.Hash{dHash}, info)
+			require.NoError(t, err)
+		}
+
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		data, err := f.store.Get(ctx, dHash, utxofields.BlockIDs)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []uint32{block2.ID, forkAbove.ID}, data.BlockIDs)
 	}
 
 	require.NoError(t, f.chain.SetFSMState(ctx, "IDLE"))

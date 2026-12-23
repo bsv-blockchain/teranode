@@ -184,8 +184,8 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 // deleteTxWithParents implements the full helper described in the plan:
 //   - Fetches tx + metadata.
 //   - If the tx is still referenced by a surviving block, trims only the
-//     deleted block IDs (queued onto the collector). At lanes a surviving tx
-//     is left as it is.
+//     deleted block IDs (queued onto the collector). At lanes too a surviving
+//     tx has only its deleted block IDs trimmed.
 //   - At lanes a coinbase is left as it is; phase 2 (deleteCoinbase) deletes
 //     those of the blocks it rewinds.
 //   - Otherwise: unspends its inputs, removes it from its parents'
@@ -198,13 +198,13 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 // trimmed from it and it is marked unmined, and countKept adds it to ConflictingKept.
 //
 // It returns how many transactions it deleted, those deleted before an error included, or 1 for a
-// txHash it only trimmed because a surviving block holds it (below lanes only). A kept txHash is not
-// counted. At lanes the record is judged by its lane position; only a kept txHash has its block IDs
-// read, for the trim.
+// txHash that a surviving block holds; at lanes that is 1 only if a trim was queued, and 0
+// otherwise. A kept txHash is not counted. At lanes the record is judged by its lane position, and
+// its block IDs are read only to trim the deleted ones, from a surviving or a kept txHash.
 func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector, countKept bool) (int, error) {
 	want := []fields.FieldName{fields.Tx, pf.judgedField(), fields.Conflicting}
 	if pf.judge != nil {
-		want = append(want, fields.IsCoinbase)
+		want = append(want, fields.IsCoinbase, fields.BlockIDs)
 	}
 
 	data, err := e.utxoStore.Get(ctx, txHash, want...)
@@ -226,11 +226,13 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		return 0, err
 	}
 
-	if survives {
-		if pf.judge != nil {
-			return 0, nil
-		}
+	// At lanes survivesRewind returns no trims, and a record mined before the switch can still name a
+	// block this rewind deletes.
+	if pf.judge != nil {
+		deletedHits, _ = pf.partitionBlockIDs(data.BlockIDs)
+	}
 
+	if survives {
 		// Tx is still on at least one surviving block. Trim BlockIDs rather
 		// than deleting.
 		if len(deletedHits) > 0 {
@@ -238,7 +240,10 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 				TxHash:   txHash,
 				BlockIDs: deletedHits,
 			})
+		} else if pf.judge != nil {
+			return 0, nil
 		}
+
 		return 1, nil
 	}
 
@@ -278,17 +283,6 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		if shortLoser(data.Conflicting, err) {
 			e.logger.Warnf("keeping conflicting tx %s, a coin it wanted to spend is not accounted for: %v", txHash.String(), err)
 
-			// At lanes it was judged by its lane position, but a loser mined before the switch can still
-			// name a block this rewind deletes. That ID goes too, as below lanes: a later block can take it.
-			if pf.judge != nil {
-				ids, getErr := e.utxoStore.Get(ctx, txHash, fields.BlockIDs)
-				if getErr != nil {
-					return deleted, errors.NewStorageError("failed to Get the block IDs of kept tx %s", txHash.String(), getErr)
-				}
-
-				deletedHits, _ = pf.partitionBlockIDs(ids.BlockIDs)
-			}
-
 			if len(deletedHits) > 0 {
 				// In no block and not marked unmined, it would lose its body to the pruner, and the
 				// next rewind would stop on it. Marked first, so a stop in between leaves it in a block.
@@ -296,6 +290,7 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 					return deleted, errors.NewStorageError("marking kept tx %s unmined", txHash.String(), err)
 				}
 
+				// A deleted ID left on the record can later read as a main-chain block.
 				c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: txHash, BlockIDs: deletedHits})
 			}
 
