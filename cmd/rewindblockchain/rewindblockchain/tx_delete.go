@@ -199,8 +199,8 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 //
 // It returns how many transactions it deleted, those deleted before an error included, or 1 for a
 // txHash it only trimmed because a surviving block holds it (below lanes only). A kept txHash is not
-// counted. At lanes the record is judged by its lane position and its block IDs are not read, so a
-// kept txHash is neither trimmed nor marked unmined there.
+// counted. At lanes the record is judged by its lane position; only a kept txHash has its block IDs
+// read, for the trim.
 func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, pf *preflightResult, c *removalCollector, countKept bool) (int, error) {
 	want := []fields.FieldName{fields.Tx, pf.judgedField(), fields.Conflicting}
 	if pf.judge != nil {
@@ -277,6 +277,17 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 	if err = e.deleteAndClearParents(ctx, txHash, data.Tx, data.Conflicting); err != nil {
 		if shortLoser(data.Conflicting, err) {
 			e.logger.Warnf("keeping conflicting tx %s, a coin it wanted to spend is not accounted for: %v", txHash.String(), err)
+
+			// At lanes it was judged by its lane position, but a loser mined before the switch can still
+			// name a block this rewind deletes. That ID goes too, as below lanes: a later block can take it.
+			if pf.judge != nil {
+				ids, getErr := e.utxoStore.Get(ctx, txHash, fields.BlockIDs)
+				if getErr != nil {
+					return deleted, errors.NewStorageError("failed to Get the block IDs of kept tx %s", txHash.String(), getErr)
+				}
+
+				deletedHits, _ = pf.partitionBlockIDs(ids.BlockIDs)
+			}
 
 			if len(deletedHits) > 0 {
 				// In no block and not marked unmined, it would lose its body to the pruner, and the

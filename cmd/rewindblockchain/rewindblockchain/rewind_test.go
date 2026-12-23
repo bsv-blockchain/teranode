@@ -3950,6 +3950,9 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 		message string
 		// kept, deleted (TxsDeleted) and purged (by phase 1) are checked for a run that completes.
 		kept, deleted, purged int
+		// firstRunOnly skips the reruns: at lanes the unmined mark does nothing, so a loser mined before
+		// the switch loses its body to the pruner and the next rewind stops (a stated limit).
+		firstRunOnly bool
 	}{
 		{name: "an old loser is kept", kept: 1, setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
@@ -4045,6 +4048,18 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 			return want
 		}},
+		{name: "a loser that names a rewound block's ID, at lanes from before the switch", kept: 1, firstRunOnly: true, setup: func(c *rewindChain) expected {
+			if !c.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+				c.t.Skip("below lanes this is the row above")
+			}
+
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, loser)
+			createLoser(c, loser, c.minedIn(id2, 2))
+
+			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
+		}},
 		{name: "a loser mined in a rewound block that cannot be marked", stops: true, message: "injected mark failure", setup: func(c *rewindChain) expected {
 			winner := takeRootLongAgo(c)
 			loser := spender(c.t, 2, outpoint{c.root, 0})
@@ -4134,6 +4149,10 @@ func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
 
 					_, _, spendErr := c.utxoStore.SpendAndCreate(c.ctx, spender(t, 3, outpoint{c.root, 0}), 2_000)
 					require.Error(t, spendErr, "the coin another transaction took must not be live")
+
+					if tc.firstRunOnly {
+						break
+					}
 
 					stats, err = c.rewind(c.utxoStore)
 					require.NoError(t, err)
