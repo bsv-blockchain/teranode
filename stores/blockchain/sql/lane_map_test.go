@@ -80,13 +80,6 @@ func TestLaneMapRowsInsertAndRead(t *testing.T) {
 		none, err := s.LaneMapRows(ctx, 999)
 		require.NoError(t, err)
 		require.Empty(t, none)
-
-		// The query's own driver error, here an expired deadline that RetryTx would retry, comes back as a storage error.
-		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-		defer cancel()
-
-		_, err = s.LaneMapRows(expired, 1_000)
-		require.ErrorIs(t, err, errors.ErrStorageError)
 	})
 }
 
@@ -1553,6 +1546,46 @@ func TestLaneFloorDeletesNameTheGrantTheRoleLacks(t *testing.T) {
 
 	require.NoError(t, owner.InsertLaneFloors(ctx, id(50), 0, []lane.Floor{{Lane: 7, Position: 100}}))
 	require.ErrorContains(t, s.InsertLaneMapRows(ctx, id(3), holedRows(t, 7, 5, 9)), "needs DELETE on lane_floor")
+
+	_, err := s.WriteLaneMapBatch(ctx, lane.RowsInsert, []lane.BlockRowSet{{BlockID: id(3), Rows: holedRows(t, 7, 5, 9)}})
+	require.ErrorContains(t, err, "needs DELETE on lane_floor", "a batch that marks a late block")
+}
+
+// The lane map reads and the batch write give back a driver error that RetryTx would retry, here an
+// expired deadline, as a storage error: the transaction, if any, is over, so nothing retries it.
+func TestLaneMapCallsReturnStorageErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(ctx context.Context, s *SQL) error
+	}{
+		{"rows of a block", func(ctx context.Context, s *SQL) error {
+			_, err := s.LaneMapRows(ctx, 1_000)
+
+			return err
+		}},
+		{"rows ending above", func(ctx context.Context, s *SQL) error {
+			_, err := s.LaneMapRowsEndingAbove(ctx, 7, 5, 100)
+
+			return err
+		}},
+		{"rows ending above floors", func(ctx context.Context, s *SQL) error {
+			_, err := s.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 7, Above: 5, MaxHeight: 100}, {Lane: 9, Above: 5, MaxHeight: 100}})
+
+			return err
+		}},
+		{"batch write", func(ctx context.Context, s *SQL) error {
+			_, err := s.WriteLaneMapBatch(ctx, lane.RowsInsert, []lane.BlockRowSet{{BlockID: 1_000, Rows: holedRows(t, 7, 5, 9)}})
+
+			return err
+		}},
+	} {
+		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
+			expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			defer cancel()
+
+			require.ErrorIs(t, tc.call(expired, s), errors.ErrStorageError)
+		})
+	}
 }
 
 // holdFloorLock takes the floor lock as a floor write does, on Postgres the floor advisory lock and on
