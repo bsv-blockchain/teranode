@@ -755,59 +755,73 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 
 	tests.DeleteCompleteAndUnspendContract(t, store, tests.UnwindTraits{Refuses: true, LeavesHold: true})
 
-	t.Run("a record with pagination records is kept", func(t *testing.T) {
-		parent := uniqueTx(tests.Tx.Clone())
+	for _, shape := range []struct {
+		name    string
+		outputs int
+		// keptLarge: with nothing else to keep it, the record is kept for its pagination records.
+		keptLarge bool
+	}{
+		{name: "a record with pagination records is kept", outputs: tSettings.UtxoStore.UtxoBatchSize + 2, keptLarge: true},
+		{name: "a record without pagination records that is relied on is refused", outputs: 2},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			parent := uniqueTx(tests.Tx.Clone())
 
-		_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
-		require.NoError(t, err)
+			_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+			require.NoError(t, err)
 
-		tx := paginatedSpendAndCreateTx(t, parent, 4, 6002, tSettings.UtxoStore.UtxoBatchSize+2)
-		hash := tx.TxIDChainHash()
+			tx := paginatedSpendAndCreateTx(t, parent, 4, 6002, shape.outputs)
+			hash := tx.TxIDChainHash()
 
-		_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
-		require.NoError(t, err)
+			_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+			require.NoError(t, err)
 
-		unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
-		require.True(t, ok)
-		require.Equal(t, utxo.UnwindKeptLarge, unwind.Outcome, "%v", unwind)
+			if shape.keptLarge {
+				unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+				require.True(t, ok)
+				require.Equal(t, utxo.UnwindKeptLarge, unwind.Outcome, "%v", unwind)
 
-		got := &meta.Data{}
-		require.NoError(t, store.GetMeta(ctx, hash, got))
-		require.False(t, got.RollingBack, "nothing is written")
-		require.True(t, got.Locked)
+				got := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, hash, got))
+				require.False(t, got.RollingBack, "nothing is written")
+				require.True(t, got.Locked)
+			}
 
-		// Anything else that keeps the record refuses it, pagination records or not.
-		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
-		require.NoError(t, err)
+			// Anything else that keeps the record refuses it, pagination records or not.
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.NoError(t, err)
 
-		requireRefused := func(state string) {
-			unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
-			require.True(t, ok, state)
-			require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%s: %v", state, unwind)
-		}
+			requireRefused := func(state string) {
+				unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+				require.True(t, ok, state)
+				require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%s: %v", state, unwind)
+			}
 
-		policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
-		policy.Expiration = aerospike.TTLDontUpdate
+			policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+			policy.Expiration = aerospike.TTLDontUpdate
 
-		for state, tc := range map[string]struct {
-			bin      fields.FieldName
-			set, was any
-		}{
-			"unlocked":     {bin: fields.Locked, set: false, was: true},
-			"conflicting":  {bin: fields.Conflicting, set: true, was: false},
-			"in a block":   {bin: fields.BlockIDs, set: []interface{}{1}},
-			"creating":     {bin: fields.Creating, set: true},
-			"rolling back": {bin: fields.RollingBack, set: true},
-		} {
-			require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.set)))
-			requireRefused(state)
-			require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.was)))
-		}
+			for state, tc := range map[string]struct {
+				bin      fields.FieldName
+				set, was any
+			}{
+				"unlocked":       {bin: fields.Locked, set: false, was: true},
+				"conflicting":    {bin: fields.Conflicting, set: true, was: false},
+				"in a block":     {bin: fields.BlockIDs, set: []interface{}{1}},
+				"marked":         {bin: fields.BlockSeen, set: true},
+				"creating":       {bin: fields.Creating, set: true},
+				"rolling back":   {bin: fields.RollingBack, set: true},
+				"a spent output": {bin: fields.SpentUtxos, set: 1, was: 0},
+			} {
+				require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.set)))
+				requireRefused(state)
+				require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.was)))
+			}
 
-		_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 1001, OnLongestChain: true})
-		require.NoError(t, err)
-		requireRefused("mined")
-	})
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 1001, OnLongestChain: true})
+			require.NoError(t, err)
+			requireRefused("mined")
+		})
+	}
 }
 
 // A block's create of T that lands inside the unwind must not be left with T gone or its input

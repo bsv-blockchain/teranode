@@ -317,6 +317,43 @@ func TestShedRollbackRefusals(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, errors.IsRetryableError(err), "a caller that spent nothing reaches this when the rollback is opened again: %v", err)
 		open.requireClaimed(t)
+
+		// The token of another attempt has nothing to do on the record, whatever state it is in.
+		other, err := utxo.NewShedAttempt()
+		require.NoError(t, err)
+
+		step, err := store.FinishShedRollback(ctx, open.tx.TxIDChainHash(), other, nil)
+		require.NoError(t, err)
+		require.Equal(t, utxo.ShedRollbackBusy, step)
+	})
+
+	t.Run("a cancelled caller attempts no write", func(t *testing.T) {
+		stored := newShedFixture(t, store, ctx)
+		held := newShedFixture(t, store, ctx)
+		require.NoError(t, held.unwind())
+
+		attempt, _ := held.bins(t)[fields.Attempt.String()].([]byte)
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		var steps []string
+
+		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+			steps = append(steps, at)
+
+			return write()
+		})
+		t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+		unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(cancelled, stored.tx.TxIDChainHash(), stored.spends, true))
+		require.True(t, ok)
+		require.Empty(t, steps, "no claim is attempted")
+		require.Equal(t, utxo.UnwindDeleteFailed, unwind.Outcome, "%v", unwind)
+
+		_, err := store.FinishShedRollback(cancelled, held.tx.TxIDChainHash(), attempt, held.spends)
+		require.Empty(t, steps, "no take is attempted")
+		require.True(t, errors.IsContextError(err), "%v", err)
 	})
 }
 
@@ -387,6 +424,55 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 		(&shedFault{step: "claim", landed: true}).arm(t, store)
 
 		require.NoError(t, fx.unwind(), "the record carries the token of the call, so it carries on")
+		fx.requireHold(t)
+
+		// A caller cancelled with the answer reads nothing back, so the claim is not known to be on it.
+		cancelled := newShedFixture(t, store, ctx)
+		callCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+			if at != "claim" {
+				return write()
+			}
+
+			require.NoError(t, write())
+			cancel()
+
+			return &as.AerospikeError{ResultCode: types.TIMEOUT}
+		})
+
+		unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(callCtx, cancelled.tx.TxIDChainHash(), cancelled.spends, true))
+		require.True(t, ok)
+		require.Equal(t, utxo.UnwindDeleteUnverified, unwind.Outcome, "%v", unwind)
+		cancelled.requireClaimed(t)
+	})
+
+	// A namespace that forbids a time to live refuses the take of a hold, which is then sent without one.
+	t.Run("a forbidden take of a hold is sent again", func(t *testing.T) {
+		fx := newShedFixture(t, store, ctx)
+		require.NoError(t, fx.unwind())
+
+		attempt, _ := fx.bins(t)[fields.Attempt.String()].([]byte)
+		takes := 0
+
+		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+			if at == "take" {
+				takes++
+
+				if takes == 1 {
+					return &as.AerospikeError{ResultCode: types.FAIL_FORBIDDEN}
+				}
+			}
+
+			return write()
+		})
+		t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+		step, err := store.FinishShedRollback(ctx, fx.tx.TxIDChainHash(), attempt, fx.spends)
+		require.NoError(t, err)
+		require.Equal(t, utxo.ShedRollbackFreed, step)
+		require.Equal(t, 2, takes)
 		fx.requireHold(t)
 	})
 
@@ -678,8 +764,8 @@ func TestShedRollbackKeepsItsHoldAgainstASubmissionThatSpentBeforeIt(t *testing.
 	require.NotErrorIs(t, err, errors.ErrTxExists)
 }
 
-// A holder whose claim another has taken over can write neither the reversed marker nor the hold,
-// nor release the claim.
+// The claim names its holder and ends at a set time. A holder whose claim another has taken over can
+// write neither the reversed marker nor the hold, nor release the claim.
 func TestShedRollbackExpiredHolder(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
@@ -718,6 +804,57 @@ func TestShedRollbackExpiredHolder(t *testing.T) {
 		bins := fx.bins(t)
 		require.Equal(t, ahead, bins[fields.HoldUntil.String()])
 		require.Nil(t, bins[fields.Busy.String()])
+	})
+
+	// Marking the inputs free renews the claim for a full period, which the rest of the rollback has.
+	t.Run("the reversed marker renews the claim", func(t *testing.T) {
+		fx := newShedFixture(t, store, ctx)
+
+		bound := tSettings.UtxoStore.SpendRollbackTimeout
+		tSettings.UtxoStore.SpendRollbackTimeout = 10 * time.Second
+		t.Cleanup(func() { tSettings.UtxoStore.SpendRollbackTimeout = bound })
+
+		var claimed, renewed int
+
+		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+			err := write()
+
+			switch at {
+			case "claim":
+				// The claim has its short end by now; what follows is measured in the full period.
+				tSettings.UtxoStore.SpendRollbackTimeout = bound
+				claimed, _ = fx.bins(t)[fields.HoldUntil.String()].(int)
+			case "reversed":
+				renewed, _ = fx.bins(t)[fields.HoldUntil.String()].(int)
+			}
+
+			return err
+		})
+		t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+		require.NoError(t, fx.unwind())
+		require.Greater(t, renewed-claimed, int(bound/time.Second)-20, "the claim is renewed from now")
+	})
+
+	// A record that changed while its files were removed is an error, not a rollback that ended.
+	t.Run("the record changes while the files are removed", func(t *testing.T) {
+		fx := newShedFixture(t, store, ctx)
+
+		other, err := utxo.NewShedAttempt()
+		require.NoError(t, err)
+
+		healthy := store.GetExternalStore()
+		store.SetExternalStore(&hookedDelBlobStore{Store: healthy, onDel: func() {
+			policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+			policy.Expiration = as.TTLDontUpdate
+			require.NoError(t, store.GetClient().PutBins(policy, fx.key(t), as.NewBin(fields.Attempt.String(), other)))
+		}})
+		t.Cleanup(func() { store.SetExternalStore(healthy) })
+
+		unwind, ok := utxo.AsUnwindError(fx.unwind())
+		require.True(t, ok, "the rollback did not end")
+		require.Equal(t, utxo.UnwindUnspendFailed, unwind.Outcome, "%v", unwind)
+		require.Nil(t, fx.bins(t)[fields.Hold.String()])
 	})
 
 	for _, step := range []string{"reversed", "hold", "release"} {
@@ -790,6 +927,73 @@ func TestShedRollbackExpiredHolder(t *testing.T) {
 			if step == "hold" {
 				require.Nil(t, bins[fields.Hold.String()])
 			}
+		})
+	}
+}
+
+// A take writes only while the record has the token and the state that were read: a step run on any
+// other state would undo what another holder did.
+func TestShedRollbackTakesOnlyTheStateItRead(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.TestLogger{})
+	t.Cleanup(cleanup)
+
+	other, err := utxo.NewShedAttempt()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		// failed is the step of the unwind that fails, which leaves the state read; none leaves a hold.
+		failed string
+		spends bool
+		// bin is set to value, nil to remove it, between the read and the take.
+		bin   fields.FieldName
+		value any
+	}{
+		{name: "the token changed", failed: "free", spends: true, bin: fields.Attempt, value: other},
+		{name: "a hold became an open rollback", spends: true, bin: fields.Hold},
+		{name: "a reversed rollback was opened again", failed: "del", bin: fields.Reversed},
+		{name: "an open rollback was reversed", failed: "free", spends: true, bin: fields.Reversed, value: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newShedFixture(t, store, ctx)
+
+			if tc.failed == "" {
+				require.NoError(t, fx.unwind())
+			} else {
+				fault := &shedFault{step: tc.failed}
+				fault.arm(t, store)
+				require.Error(t, fx.unwind())
+				fx.makeStale(t)
+				fault.on.Store(false)
+			}
+
+			attempt, _ := fx.bins(t)[fields.Attempt.String()].([]byte)
+
+			var spends []*utxo.Spend
+			if tc.spends {
+				spends = fx.spends
+			}
+
+			var moved as.BinMap
+
+			store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+				if at == "take" {
+					policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+					policy.Expiration = as.TTLDontUpdate
+					require.NoError(t, store.GetClient().PutBins(policy, fx.key(t), as.NewBin(tc.bin.String(), tc.value)))
+
+					moved = fx.bins(t)
+				}
+
+				return write()
+			})
+			t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+			step, err := store.FinishShedRollback(ctx, fx.tx.TxIDChainHash(), attempt, spends)
+			require.NoError(t, err)
+			require.Equal(t, utxo.ShedRollbackBusy, step)
+			require.Equal(t, moved, fx.bins(t), "the record is untouched")
 		})
 	}
 }
@@ -1158,11 +1362,21 @@ func TestShedRollbackFreesTheSpendsInOneCall(t *testing.T) {
 		calls := 0
 		t.Cleanup(teranode_aerospike.SetBeforeUnspendHook(func() { calls++ }))
 
+		// A hold near its end, which the take has to renew and no later write may clear.
+		policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+		policy.Expiration = 30
+		require.NoError(t, store.GetClient().Touch(policy, fx.key(t)))
+
 		step, err := store.FinishShedRollback(ctx, fx.tx.TxIDChainHash(), attempt, []*utxo.Spend{fx.spends[0], fx.spends[0]})
 		require.NoError(t, err)
 		require.Equal(t, utxo.ShedRollbackFreed, step)
 		require.Equal(t, 1, calls)
 		fx.requireHold(t)
+
+		rec, err := store.GetClient().Get(nil, fx.key(t))
+		require.NoError(t, err)
+		require.Greater(t, rec.Expiration, uint32(30), "the take renews the time to live of the hold")
+		require.LessOrEqual(t, rec.Expiration, uint32(2*tSettings.UtxoStore.SpendRollbackTimeout/time.Second), "the hold still expires")
 	})
 
 	// missingParent is a spend no transaction can have made: the store has no record of its parent.
@@ -1285,10 +1499,12 @@ func TestMarkBlockSeenSendsInBatches(t *testing.T) {
 		// cancelAfter cancels the context once that many batches were answered; 0 before the call.
 		cancelAfter int
 		batches     []int
+		// stopped is what the error says of the records that were done.
+		stopped string
 	}{
 		"each batch holds at most the limit": {cancelAfter: -1, batches: []int{2, 2, 1}},
-		"no batch after the context ends":    {cancelAfter: 1, batches: []int{2}},
-		"no batch with an ended context":     {cancelAfter: 0},
+		"no batch after the context ends":    {cancelAfter: 1, batches: []int{2}, stopped: "stopped after 2 of 5 records"},
+		"no batch with an ended context":     {cancelAfter: 0, stopped: "stopped after 0 of 5 records"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
@@ -1313,7 +1529,8 @@ func TestMarkBlockSeenSendsInBatches(t *testing.T) {
 			require.Equal(t, tc.batches, batches)
 
 			if tc.cancelAfter >= 0 {
-				require.Error(t, err)
+				require.ErrorContains(t, err, tc.stopped)
+				require.True(t, errors.IsContextError(err), "%v", err)
 
 				return
 			}

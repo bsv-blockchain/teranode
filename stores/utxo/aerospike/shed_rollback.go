@@ -447,17 +447,13 @@ func (s *Store) markShedReversed(ctx context.Context, key *aerospike.Key, hash *
 // record into a hold, under the claim that holdUntil names. The claim of the record refused one with
 // pagination records, so there are none to remove.
 func (s *Store) cleanShedRollback(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte, holdUntil int64) error {
-	deadline := time.Unix(holdUntil, 0)
-	if !time.Now().Before(deadline) {
-		return errors.NewStorageError("the claim on %s ran out before its files were removed", hash.String())
-	}
+	cleanupCtx, cancel := context.WithDeadline(ctx, time.Unix(holdUntil, 0))
+	defer cancel()
 
-	if err := ctx.Err(); err != nil {
+	// The caller was cancelled, or the claim or the caller's time ran out: no removal starts.
+	if err := cleanupCtx.Err(); err != nil {
 		return errors.NewContextCanceledError("the files of %s were not removed", hash.String(), err)
 	}
-
-	cleanupCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
 
 	if err := s.deleteExternalBlobs(cleanupCtx, hash, options.WithSingleAttempt()); err != nil {
 		return err
