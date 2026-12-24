@@ -1065,8 +1065,10 @@ func TestBelowReturnedPositionsOfADroppedPartition(t *testing.T) {
 
 			switch {
 			case tc.inStep:
+				before := tests.ReadLaneBurns(t, "utxoset")
 				d.scans(tc.step, func() { failed = write() })
 				require.NoError(t, d.pass(belowFirstPass+wait))
+				require.Equal(t, tests.LaneBurns{"refused/unknown": 2}, tests.ReadLaneBurns(t, "utxoset").Since(before))
 			case tc.hold == "":
 				failed = write()
 				require.NoError(t, d.pass(belowFirstPass+wait))
