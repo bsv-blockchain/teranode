@@ -223,35 +223,57 @@ func TestNettedBelowUnspendableTransactionInTheList(t *testing.T) {
 // its spends. In the list it is not written again, and its child in the list spends its coin
 // for real rather than netting it.
 func TestNettedBelowRebroadcastTransactionStoredBeforeItsBlock(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
-	s, ctx := newTestStore(t)
-
 	const height = 820
 
-	w := tests.BuildMultiWorkload(t, 0x74, 2, 2)
-	w.StoreRoots(t, s, height-1)
+	for _, lanes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lanes %t", lanes), func(t *testing.T) {
+			parallelOnOwnDatabase(t)
 
-	parent := w.Txs[0]
+			var (
+				s       *Store
+				ctx     context.Context
+				options = belowCheckpointOptions(height)
+			)
 
-	// The parent arrives unmined first: identity route, its own spends journalled.
-	_, _, err := s.SpendAndCreate(ctx, parent, height-1)
-	require.NoError(t, err)
+			if lanes {
+				s, ctx, _ = newBelowStore(t, 16)
+				options = belowOptions(height, 1)
+			} else {
+				s, ctx = newTestStore(t)
+			}
 
-	list := outpointOnly(w.Txs)
+			w := tests.BuildMultiWorkload(t, 0x74, 2, 2)
+			w.StoreRoots(t, s, height-1)
 
-	results, err := s.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
-	require.NoError(t, err)
-	require.Equal(t, utxo.MultiTxExisted, results[0].Status, "the parent was already stored")
+			parent := w.Txs[0]
 
-	for i, r := range results[1:] {
-		require.Equal(t, utxo.MultiTxCreated, r.Status, "tx %d: %v", i+1, r.Err)
+			// The parent arrives unmined first: identity route, its own spends journalled.
+			_, _, err := s.SpendAndCreate(ctx, parent, height-1)
+			require.NoError(t, err)
+
+			list := outpointOnly(w.Txs)
+
+			results, err := s.SpendAndCreateMulti(ctx, list, height, options...)
+			require.NoError(t, err)
+			require.Equal(t, utxo.MultiTxExisted, results[0].Status, "the parent was already stored")
+
+			for i, r := range results[1:] {
+				require.Equal(t, utxo.MultiTxCreated, r.Status, "tx %d: %v", i+1, r.Err)
+			}
+
+			got := readNetState(t, s, ctx, w.Roots, list, height)
+			want := expectedNetState(w.Roots, list)
+
+			require.Equal(t, want.coins, got.coins, "the parent's coins its children spend are gone, the rest live once")
+
+			// At lanes the identity row stays the parent's one record, and no block is written for it.
+			if lanes {
+				requireNoMined(t, s, ctx)
+				require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", parent))
+				require.Zero(t, rowCount(t, s, ctx, "tx_below", parent))
+			}
+		})
 	}
-
-	got := readNetState(t, s, ctx, w.Roots, list, height)
-	want := expectedNetState(w.Roots, list)
-
-	require.Equal(t, want.coins, got.coins, "the parent's coins its children spend are gone, the rest live once")
 }
 
 // A coin the list spends from outside that is not in the store is a store fault below the
